@@ -38,7 +38,8 @@ public:
     const CheckedProfile* checked_profile() const;
     void first_guest();
     void checked_attempt();
-    void checked_cost(uint64_t pc, uint64_t retired, uint64_t ticks);
+    void checked_cost(uint64_t pc, uint64_t next, uint64_t retired, uint64_t ticks);
+    void trace_boundary(bool service);
     void checked_snapshot(uint64_t frame, uint64_t (*ns)(uint64_t), bool timed) const;
     void checked_sites(uint64_t (*ns)(uint64_t)) const;
     // True only for a checked handoff at bank.pc. A normal stop, service,

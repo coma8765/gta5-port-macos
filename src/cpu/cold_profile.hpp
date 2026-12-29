@@ -16,6 +16,7 @@ public:
     enum Reason { semantics, prefix, memory, alignment, target, vector, capacity, unknown, count };
     struct Totals {
         uint64_t calls{}, retired{}, ticks{}, retries{}, invalidated{};
+        uint64_t cycle_calls{}, cycle_retired{}, cycle_ticks{};
         void add(uint64_t n, uint64_t elapsed, bool retry, bool changed) {
             ++calls;
             retired+=n;
@@ -78,7 +79,7 @@ public:
         reason=site && site->prefix && why==semantics?prefix:why;
         retry=false;
     }
-    void record(uint64_t pc, uint64_t retired, uint64_t ticks) {
+    Totals& record(uint64_t pc, uint64_t retired, uint64_t ticks) {
         auto& site=current && current->pc==pc?*current:other;
         const auto kind=&site==&other && reason!=capacity?unknown:reason;
         site.total.add(retired,ticks,retry,site.changed);
@@ -86,6 +87,7 @@ public:
         site.changed=false;
         retry=!retired && current && current->pc==pc;
         if (retired) select(nullptr,unknown);
+        return (*site.group)[kind];
     }
     void snapshot(uint64_t frame, Scale ns, bool timed) const {
         if (frame!=1 && frame!=1821 && frame!=1940) return;
@@ -107,6 +109,10 @@ public:
             std::fprintf(stderr,"ARM_CHECKED_FORM %llu %s %u %s %s %llu %llu %llu %llu %llu\n",
                          frame,form.family.data(),form.bits,form.address.data(),names[i],
                          r.calls,r.retired,ns(r.ticks),r.retries,r.invalidated);
+            if (r.cycle_calls)
+                std::fprintf(stderr,"ARM_CHECKED_CYCLE_FORM %llu %s %u %s %s %llu %llu %llu\n",
+                             frame,form.family.data(),form.bits,form.address.data(),names[i],
+                             r.cycle_calls,r.cycle_retired,ns(r.cycle_ticks));
         }
     }
     void report_sites(Scale ns) const {

@@ -26,35 +26,76 @@ def run(trace):
         for line in job.stderr.splitlines():
             if line.startswith(tag + ' '):
                 record = {k: int(v) for k, v in (s.split('=') for s in line.split()[1:])}
-                check(record.pop('frame') == len(records)+1, 'wrong sequence')
+                check(record.pop('frame') == (1821 if len(records)==12 else len(records)+1),
+                      'wrong sequence')
                 records.append(record)
         return records
 
     cpu, hot = rows('ARM_COLD'), rows('ARM_COLD_HOT')
-    check(len(cpu) == len(hot) == 8, 'missing cold owner')
+    check(len(cpu) == len(hot) == 13, 'missing cold owner')
     check(cpu[0]['compiled'] == 2 and not cpu[0]['checked'] and
           cpu[1]['checked'] >= 257 and cpu[1]['unsupported'] == 257, 'wrong checked handoff')
-    check([h['queued'] for h in hot] == [0]*7+[1], 'promotion threshold changed')
+    check([h['queued'] for h in hot] == [0]*7+[1]*6, 'promotion threshold changed')
     memory = rows('ARM_COLD_MEMORY')
     if memory:
         check(memory[0]['proofs'] == 1 and memory[0]['reuse'] == 256 and
               memory[1]['proofs'] == 258 and memory[1]['reuse'] == 256, 'grant survived handoff')
     admission, shapes, weight = map(rows, ('ARM_COLD_ADMISSION', 'ARM_COLD_SHAPES', 'ARM_COLD_WEIGHT'))
-    check(len(admission) == len(shapes) == len(weight) == 8*trace, 'diagnostic routing')
+    check(len(admission) == len(shapes) == len(weight) == 13*trace, 'diagnostic routing')
     expected = ['two_memory', 'checked', 'two_vector', 'many', 'condition', 'no_flags', None, 'eligible']
     for i, (a, s, w) in enumerate(zip(admission, shapes, weight)):
         check(sum(s.values()) == a['hot'] and sum(w.values())+a['warmup'] == a['taken'],
               'unattributed branch')
+        if i >= 8:
+            continue
         check(a['backward'] == min(i+1, 7) and a['eligible'] == (i >= 6), 'incorrect shape count')
         shape = expected[i]
         if shape:
             check(s[shape] == 1 and w[shape] == (1 if i == 7 else 193), 'wrong ' + shape)
         else:
             check(a['hot'] == 6 and not s['eligible'], '63 edges reached threshold')
+    cycles = rows('ARM_COLD_CYCLES')
+    detail = [line for line in job.stderr.splitlines() if line.startswith('ARM_COLD_CYCLE ')]
+    forms = [line.split() for line in job.stderr.splitlines() if line.startswith('ARM_CHECKED_CYCLE_FORM ')]
+    check(len(cycles) == 13*trace and bool(detail) == bool(forms) == trace, 'cycle routing')
     if trace:
-        last = admission[-1]
+        last = admission[7]
         check(last['with_memory'] == 3 and last['with_vector'] == last['negative'] ==
               last['live_flags'] == last['other_condition'] == 1, 'lost split attributes')
+        for summary, totals in zip(cycles, cpu):
+            check(summary['attempts'] == totals['checked'] ==
+                  sum(summary[k] for k in ('checked', 'zero', 'bulk')), 'checked accounting')
+            check(summary['backward'] == sum(summary[k] for k in ('open','unmatched','overlap','laps')),
+                  'unattributed return')
+            check(summary['events'] <= sum(summary[k] for k in ('native','checked','helpers')),
+                  'overlapping event credit')
+        check(cycles[0]['laps'] == 255 and cycles[0]['events'] == 510 and
+              cycles[1]['laps'] == 255 and cycles[1]['zero'] >= 257, 'unretired LAHF formed a cycle')
+        check(cycles[9]['laps'] == cycles[8]['laps'] and
+              cycles[9]['open']-cycles[8]['open'] == cycles[9]['external']-cycles[8]['external'] == 65
+              and weight[9]['control'] == 2, 'hot acyclic jump became a cycle')
+        check(cycles[-1]['to_checked'] == cycles[-1]['to_native'] == 257, 'checked transition loss')
+        groups = {}
+        for line in detail:
+            if line.startswith('ARM_COLD_CYCLE frame=1821 '):
+                fields = dict(pair.split('=') for pair in line.split()[1:])
+                name = fields.pop('shape')
+                groups[name] = {k: int(v) for k, v in fields.items()}
+        check(sum(g['laps'] for g in groups.values()) == cycles[-1]['laps'], 'lost path')
+        expected = {'existing':'one','one_read':'two','reads':'three_four','vector':'two',
+                    'live_flags':'one','condition':'one','lea':'two','control':'two','checked':'three_four'}
+        check(groups.keys() == expected.keys(), 'wrong path classes')
+        for name, size in expected.items():
+            g = groups[name]
+            check(g['runs'] == 1 and g['laps'] == g[size] == (62 if name == 'existing' else 255) and
+                  g['hot'] == (0 if name == 'existing' else 193), 'wrong repeat count for '+name)
+        check(groups['one_read']['loads'] == 255 and groups['reads']['loads'] == 510 and
+              groups['control']['branches'] == 510 and groups['vector']['vector'] == 255 and
+              groups['live_flags']['live'] == 255, 'wrong cycle traits')
+        c = groups['checked']
+        check(c['charges'] == 1275 and c['native'] == 510 and c['checked'] == 255 and
+              forms == [['ARM_CHECKED_CYCLE_FORM','1821','neg','32','reg','semantics',
+                         '255','255',str(c['checked_ns'])]], 'checked cycle form or timing')
     return [[row[k] for k in ('charges', 'entries', 'checked', 'compiled', 'invalidations')] for row in cpu]
 
 

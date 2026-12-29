@@ -352,6 +352,61 @@ Neither queued a job. The arithmetic control queued its first job on the
 64th taken edge. Both trace modes matched Unicorn state. Promotion behavior
 is unchanged. Gameplay attribution requires a new instrumented replay.
 
+### Measure repeated paths (#1169)
+
+The same diagnostic observer keeps the last 16 retired steps per owner.
+One step is a complete native leaf, one checked instruction or an inlined
+service transition (CALL and PLT jump). Emitted self-loops contribute their
+actual iteration count without replaying them. The observer clears history
+at an external service or other continuous-call exit, a text generation
+change, a discontinuity or a checked dispatch with hidden interior edges.
+No address, site identifier or instruction bytes appear in these rows.
+
+At a backward or self edge, search the last eight steps for the nearest
+visit to its destination. Confirm only two adjacent equal paths with the
+same actual successors, step kinds, attributes and instruction counts.
+Credit the second and subsequent laps. A step can receive credit once.
+Longer cycles, alternate paths and overlapping rotations can be missed.
+This measures a lower bound on repeated work. It makes no admission or
+memory-safety decision.
+
+* `ARM_COLD_CYCLES` reconciles `backward = open + unmatched + overlap + laps`.
+  Open edges have no recent destination. Unmatched paths lack a matching
+  first lap. Overlap would reuse previously credited steps. `events` counts
+  all credited steps. `attempts = checked + zero + bulk` separates single
+  retirements, zero-work attempts and multi-instruction checked dispatches.
+  `to_checked`, `to_native` and `adjacent` count native-to-checked,
+  checked-to-native and consecutive checked retirements. `helpers` counts
+  committed inline CALL and PLT pairs, including declined helpers.
+  `external` counts exits at a service.
+* `ARM_COLD_CYCLE` partitions confirmed laps by `shape`. For a gameplay
+  interval subtract frame 1821 from 1940 within each shape. Missing rows
+  start at zero. Rank by `native` leaf visits and `charges` retired guest
+  instructions. `runs` counts repeated sequences. `hot` counts laps from
+  the 64th consecutive completion. Length bins count laps. `loads` and
+  `branches` count native operations. Other attributes count laps with at
+  least one matching obstacle, including `wide` above the 16-instruction cap.
+  Compare `registers` and `lea` first, then `one_read` if a future design can
+  retain full proofs for every iteration. Inspect `control`, `vector`,
+  `live_flags`, `stores` and `checked` separately. A successful past read
+  cannot authorize a future one.
+* At frames 1, 1821 and 1940, `ARM_CHECKED_CYCLE_FORM` gives frame, family,
+  width, address class, reason, calls, retirements and elapsed checked
+  nanoseconds. Include retries only when the same instruction eventually
+  retires in a credited lap. Use `checked_ns` only with `timed=1`.
+
+In `cpu.cold_admission`, 65 independent backward jumps made a static edge
+hot and contributed zero confirmed laps. A 257-trip RAM loop confirmed
+255 repeats with 510 native visits, 193 after the warmup threshold. LAHF
+produced 257 zero-work checked attempts and no confirmed laps. NEG
+retired 257 times under checked execution, including 255 in credited laps.
+The test compares trace on and off against Unicorn and verifies the depth
+bound, service cuts and retry accounting. With tracing off, four serial
+`cold_load_tail_test --benchmark` runs per build showed median thread CPU
+times of 204–209 µs before and 191–198 µs after instrumentation. The p95
+ranges overlapped. This synthetic check found no slowdown with diagnostics
+disabled. Traced runs include observation cost.
+
 ## Byte loads (#1165)
 
 The cold owner now lowers `0F B6 /r` memory sources with 32- or 64-bit

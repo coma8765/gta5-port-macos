@@ -4,6 +4,7 @@
 #include "cold_access.hpp"
 #include "cold_vector.hpp"
 #include "cold_profile.hpp"
+#include "cold_cycles.hpp"
 #include "fex_memory.hpp"
 #include "fex_operand.hpp"
 #include "guest_integer.hpp"
@@ -64,6 +65,7 @@ struct Block {
     Link links[2]{};
     unsigned replace{};
     bool load_tail{};
+    uint16_t traits{};
     CheckedProfile::Site* site{};
     bool indirect() const { return edge==Edge::indirect || edge==Edge::call_reg || edge==Edge::ret; }
 };
@@ -95,6 +97,19 @@ struct Admission {
     }
 
     void decode(Block& b, uint64_t pc, bool step) {
+        using C=CycleProfile;
+        if (ram(b)) b.traits|=b.operand.store ? C::write : C::read;
+        if (b.vector) b.traits|=C::vector;
+        if (b.operand.lea) b.traits|=C::lea;
+        if (b.edge==Edge::branch) b.traits|=C::branch;
+        if (b.indirect() || b.edge==Edge::call) b.traits|=C::transfer;
+        if (b.edge==Edge::push || b.edge==Edge::pop || b.edge==Edge::call ||
+            b.edge==Edge::call_reg || b.edge==Edge::ret) b.traits|=C::stack;
+        if (b.flags!=Flags::none) b.traits|=C::flags;
+        if (b.flags==Flags::dec || (b.condition!=16 && b.flags==Flags::none)) b.traits|=C::live;
+        if (b.condition!=16 && b.condition!=4 && b.condition!=5) b.traits|=C::other_cc;
+        if (b.backedge && b.flags!=Flags::none) b.traits|=C::eligible;
+        if (step) b.traits|=C::split;
         if (step) { ++single; b.sampled=UINT8_MAX; }
         else if (b.edge==Edge::service) ++services;
         else if (!b.count) ++negative;
@@ -841,6 +856,7 @@ struct Compiler::Impl {
     arm_native::WindowCache windows;
     AccessStats access;
     std::unique_ptr<CheckedProfile> profile=trace_enabled()?std::make_unique<CheckedProfile>():nullptr;
+    std::unique_ptr<CycleProfile> cycles=profile?std::make_unique<CycleProfile>(threshold,max_insns):nullptr;
     uint64_t epoch{};
     std::unique_ptr<NativeRebuilds> rebuilds;
     std::unordered_map<uint64_t,Block> index;
@@ -1077,10 +1093,17 @@ void Compiler::first_guest() {
     if (!started) { started=true; trace_guest(); }
 }
 void Compiler::checked_attempt() { ++impl->links.checked; first_guest(); }
-void Compiler::checked_cost(uint64_t pc, uint64_t retired, uint64_t ticks) {
-    if (impl->profile) impl->profile->record(pc,retired,ticks);
+void Compiler::checked_cost(uint64_t pc, uint64_t next, uint64_t retired, uint64_t ticks) {
+    if (impl->profile) {
+        auto& form=impl->profile->record(pc,retired,ticks);
+        impl->cycles->attempt(pc,next,retired,ticks,form);
+    }
+}
+void Compiler::trace_boundary(bool service) {
+    if (impl->cycles) impl->cycles->boundary(service);
 }
 void Compiler::checked_snapshot(uint64_t frame, CheckedProfile::Scale ns, bool timed) const {
+    if (impl->cycles) impl->cycles->report(frame,ns,timed);
     if (impl->profile) impl->profile->snapshot(frame,ns,timed);
 }
 void Compiler::checked_sites(CheckedProfile::Scale ns) const {
@@ -1096,6 +1119,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
     // Text changes only at paused-engine boundaries. No code pointer or
     // memory grant survives this call outside the epoch-keyed index.
     if (s.epoch!=mem.text_epoch()) {
+        if (s.cycles) s.cycles->boundary(false);
         if (s.rebuilds) s.rebuilds->invalidate(mem.trace_mutations());
         else if (trace_enabled()) s.rebuilds=std::make_unique<NativeRebuilds>(mem.trace_mutations());
         if (s.epoch) ++s.invalidations;
@@ -1111,10 +1135,12 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
     Block* previous=nullptr;
     const bool diagnose=trace_enabled();
     Access access(mem, s.windows, s.access, diagnose ? &s.grants : nullptr);
+    auto* cycles=diagnose?s.cycles.get():nullptr;
     while (bank.left && bank.pc && bank.pc<limit && bank.pc!=stop && bank.pc!=service &&
            !std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
         const auto pc=bank.pc;
         if (scalar && !service && access.service(bank, *scalar, stop, [this] { first_guest(); })) {
+            if (cycles) cycles->scalar(pc,bank.pc);
             previous = nullptr;
             s.charges += 2;
             if (scalar->calls.pending_ret || s.epoch != mem.text_epoch()) break;
@@ -1200,6 +1226,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                     --bank.left;
                     ++s.charges;
                     ++s.entries;
+                    if (cycles) cycles->native(pc,bank.pc,b->traits|CycleProfile::unaligned,1);
                     previous = b;
                     continue;
                 }
@@ -1268,8 +1295,14 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         s.entries+=repeated+1;
         s.probes+=repeated;
         s.links.direct_hits+=repeated;
-        if (diagnose && b->edge==Edge::branch && b->target<=pc) [[unlikely]]
-            s.admission.visit(*b,pc,repeated+uint64_t(bank.pc==b->target),s.threshold,s.index);
+        if (diagnose) [[unlikely]] {
+            if (b->edge==Edge::branch && b->target<=pc)
+                s.admission.visit(*b,pc,repeated+uint64_t(bank.pc==b->target),s.threshold,s.index);
+            if (cycles) {
+                const bool misaligned=data_operand && !m.lea && (addr & (m.width-1));
+                cycles->native(pc,bank.pc,b->traits|(misaligned?CycleProfile::unaligned:0),b->count,repeated);
+            }
+        }
         if (b->backedge && s.optimize && !std::atomic_ref(cancel).load(std::memory_order_relaxed))
             s.observe(*b,mem,pc,repeated+uint64_t(bank.pc==pc));
         previous=b;

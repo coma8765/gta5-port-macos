@@ -1267,6 +1267,9 @@ struct FexExecutor::Impl {
 #endif
         fenv_t env;
         auto leave = [&](Boundary boundary) {
+#ifdef PS5_HAS_COLD_COMPILER
+            if (cold_owner && cold::trace_enabled()) cold_owner->trace_boundary(boundary==Boundary::service);
+#endif
             if (imported) {
                 fesetenv(&env);
                 if (r.remaining != initial
@@ -1705,7 +1708,7 @@ struct FexExecutor::Impl {
 #ifdef PS5_HAS_COLD_COMPILER
         if (cold_owner && cold::trace_enabled()) {
             cold_retired += retired;
-            cold_owner->checked_cost(r.pc,retired,ticks);
+            cold_owner->checked_cost(r.pc,cpu.rip,retired,ticks);
         }
 #endif
 #ifdef PS5_ARM_DISPATCH_STATS
