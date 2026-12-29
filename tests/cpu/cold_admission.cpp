@@ -1,6 +1,8 @@
 // A real checked handoff and a native RAM cycle. Neither can enter C9.
 #include "cpu/cold_trace.hpp"
 #include "cpu/cold_cycles.hpp"
+#include "cpu/cold_compiler.hpp"
+#include "cpu/fex_memory.hpp"
 #include "ps5/cpu.hpp"
 #include <algorithm>
 #include <bit>
@@ -32,6 +34,9 @@ constexpr uint8_t address[]{0x8d,0x12,0x01,0xd6,0x83,0xe9,1,0x75,0xf7,0xcc};
 constexpr uint8_t acyclic[]{0xeb,7,0x01,0xd6,0x83,0xe9,1,0xeb,2,0xeb,0xf7,0xcc};
 // Same arithmetic on an actual path with a forward jump in every lap.
 constexpr uint8_t control[]{0xeb,2,0x90,0x90,0x01,0xd6,0x83,0xe9,1,0x75,0xf5,0xcc};
+// ADD / JMP over padding, SUB / JNZ back to ADD, MOV on the exit path.
+constexpr uint8_t paired[]{0x01,0xd6,0xeb,4,0x90,0x90,0x90,0x90,
+                           0x83,0xe9,1,0x75,0xf3,0x89,0xf0,0xcc};
 // TEST AL,AL retires with the checked owner, whereas LAHF needs a further handoff.
 constexpr uint8_t mixed[]{0x8b,0x17,0x84,0xc0,0x01,0xd6,0x83,0xe9,1,0x75,0xf5,0xcc};
 // Nine distinct MOV leaves before the arithmetic branch. The returning
@@ -62,6 +67,49 @@ void profile_boundaries() {
         p.attempt(9,1,1,11,t);
     }
     if (t.cycle_calls!=2) throw std::runtime_error("cycle exceeded depth bound");
+}
+
+void direct_cuts() {
+    FexMemory mem;
+    auto* text=mem.map(code,4096,5);
+    std::copy_n(paired,sizeof(paired),text);
+    cold::Compiler c;
+    uint64_t regs[16]{0,1,3};
+    arm_native::Bank bank{regs,nullptr,nullptr,code,2,0,2,0,false};
+    uint8_t cancel{};
+    auto run=[&](unsigned left, uint64_t offset) {
+        bank.left=left;
+        if (c.run(mem,bank,0,0,cancel) || bank.pc!=code+offset || bank.left!=(cancel?left:0))
+            throw std::runtime_error("direct edge boundary");
+    };
+    run(2,8); // An owner exit after A cannot complete a pair with a later B.
+    cancel=1;
+    run(2,8);
+    cancel=0;
+    run(2,13);
+    bank.pc=code;
+    regs[1]=1;
+    run(3,11); // A followed by only the SUB, single-step B.
+    c.checked_snapshot(4,[](uint64_t n){return n;},false);
+
+    using C=cold::CycleProfile;
+    C p(2,16);
+    cold::CheckedProfile::Totals form;
+    auto a=[&]{ p.native(16,64,C::branch,2,0,true,{20,64}); };
+    auto b=[&]{ p.native(64,70,0,1,0,true,{70}); };
+    a(); p.attempt(64,64,0,0,form); b();
+    a(); p.attempt(64,64,1,0,form); b();
+    a(); p.incomplete(); b();
+    a(); p.scalar(64,64); b();
+    a(); p.boundary(true); b();
+    a(); p.owner_start(); b();
+    p.report(5,[](uint64_t n){return n;},false);
+    // Two distinct keys with the same slot. Neither can inherit a visit.
+    a(); b();
+    p.native(18,65,C::branch,2,0,true,{22,65});
+    p.native(65,70,0,1,0,true,{70});
+    a(); b();
+    p.report(6,[](uint64_t n){return n;},false);
 }
 
 struct Guest {
@@ -113,6 +161,17 @@ int main(int argc, char** argv) try {
     if (argc>=2 && std::string_view(argv[1])=="--trace") cold::observer=&sink;
     auto oracle=unicorn(), candidate=fexcore();
     Guest a(*oracle), b(*candidate);
+    if (argc==3 && std::string_view(argv[2])=="--edges") {
+        for (unsigned frame=1;frame<=3;++frame) {
+            const unsigned rounds=frame==1?69:3;
+            if (a.run(paired,rounds,frame!=2)!=b.run(paired,rounds,frame!=2))
+                throw std::runtime_error("direct edge state");
+            candidate->profile_frame(frame);
+        }
+        direct_cuts();
+        cold::observer=nullptr;
+        return 0;
+    }
     if (argc==3 && std::string_view(argv[2])=="--benchmark") {
         std::array<uint64_t,31> times{};
         b.run(longer,4096,true,&times[0]);
