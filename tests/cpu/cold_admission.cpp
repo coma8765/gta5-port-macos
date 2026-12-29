@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <string_view>
 
@@ -112,6 +113,66 @@ void direct_cuts() {
     p.report(6,[](uint64_t n){return n;},false);
 }
 
+void straight_groups() {
+    FexMemory mem;
+    auto* text=mem.map(code,4096,5);
+    auto* ram=mem.map(data,8192,6);
+    auto* target=mem.map(data+16384,4096,6); // Same grant slot, different allocation.
+    constexpr uint8_t mix[]{
+        0x8b,7,0xc5,0xf8,0x28,0x17, // MOV EAX,[RDI] / VMOVAPS XMM2,[RDI]
+        0xc5,0xfa,0x11,0x57,8,0x89,0x47,24, // VMOVSS [RDI+8],XMM2 / MOV [RDI+24],EAX
+        0xc5,0xf8,0x57,0xc0,0x01,0xc2,0xcc}; // VXORPS / ADD EDX,EAX
+    constexpr uint8_t streams[]{0x8b,7,0x89,6,0x8b,7,0x89,6,0xcc};
+    constexpr uint8_t pointer[]{0x48,0x8b,0x47,32,0x8b,0x10,0x89,0x57,16,0xcc};
+    std::copy_n(mix,sizeof(mix),text);
+    std::copy_n(streams,sizeof(streams),text+64);
+    std::copy_n(pointer,sizeof(pointer),text+128);
+    std::array<uint64_t,16> regs{};
+    std::array<uint8_t,256> lo{},hi{};
+    cold::Compiler c;
+    uint8_t cancel{};
+    auto run=[&](unsigned frame,unsigned offset,unsigned size,unsigned count) {
+        regs[7]=data;
+        regs[6]=data+16384;
+        arm_native::Bank bank{regs.data(),lo.data(),hi.data(),code+offset,32,0,2,0,false};
+        if (c.run(mem,bank,0,0,cancel) || bank.pc!=code+offset+size-1 || bank.left!=32-count)
+            throw std::runtime_error("straight group boundary");
+        c.checked_snapshot(frame,[](uint64_t n){return n;},false);
+    };
+    ram[0]=17;
+    run(1,0,sizeof(mix),6);
+    // Narrow the read to a read-only grant without touching the target bytes.
+    mem.fence_gpu_pages(std::array{GpuWriteRange{data+4096,1}});
+    run(2,0,sizeof(mix),6);
+    if (ram[8]!=17 || ram[24]!=17 || regs[2]!=34) throw std::runtime_error("mixed access");
+    mem.release_gpu_pages();
+    run(3,64,sizeof(streams),4);
+    if (target[0]!=17) throw std::runtime_error("separate allocations");
+    const uint64_t next=data+64;
+    std::memcpy(ram+32,&next,8);
+    ram[64]=31;
+    run(4,128,sizeof(pointer),3);
+    if (ram[16]!=31) throw std::runtime_error("dependent address");
+
+    using C=cold::CycleProfile;
+    C p(64,16);
+    cold::CheckedProfile::Totals form;
+    unsigned pc=1;
+    auto leaf=[&](unsigned n=1, unsigned traits=0){
+        p.native(pc,pc+n,traits,n,0,true,{pc+n});
+        pc+=n;
+    };
+    leaf(9); leaf(8); leaf(8); // 9+8 crosses the instruction cap. 8+8 fits.
+    p.owner_start(1);
+    for (unsigned i=0;i<9;++i) leaf();
+    p.owner_start(2);
+    leaf(); p.attempt(pc,pc,0,0,form);
+    leaf(); p.incomplete();
+    leaf(); p.boundary(true);
+    leaf(); leaf(1,C::split); leaf(); leaf(1,C::transfer); leaf();
+    p.report(5,[](uint64_t n){return n;},false);
+}
+
 struct Guest {
     Engine& cpu;
     unsigned thread;
@@ -159,6 +220,11 @@ int main(int argc, char** argv) try {
     }
     Sink sink;
     if (argc>=2 && std::string_view(argv[1])=="--trace") cold::observer=&sink;
+    if (argc==3 && std::string_view(argv[2])=="--groups") {
+        straight_groups();
+        cold::observer=nullptr;
+        return 0;
+    }
     auto oracle=unicorn(), candidate=fexcore();
     Guest a(*oracle), b(*candidate);
     if (argc==3 && std::string_view(argv[2])=="--edges") {
