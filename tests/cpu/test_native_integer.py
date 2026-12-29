@@ -72,10 +72,29 @@ class NativeInteger(unittest.TestCase):
         self.assertEqual(len(blocks[pc]), 2)
         self.assertFalse(arm_native.fuse(blocks[pc], stack_singles=True, data_singles=True))
         self.assertEqual(arm_native.native_region.grants([pc], blocks), ([], {}))
-        for code in ('f0ff07', 'f048ff0f'):
+        for code in ('f0fe07', 'f0fe0f', 'f0ff07', 'f048ff0f'):
             i = decode(code)
             self.assertEqual(graph_state.effects(i, *arm_native.lower(i)),
                              (1 << 7 | graph_state.FLAGS, graph_state.FLAGS))
+
+    def test_indexed_prefetchnta(self):
+        # PREFETCHNTA [rdi + r8*2 + 1] followed by a carry-dependent backedge.
+        pc, hint = 0x100000, '420f18444701'
+        rows = [dict(pc=pc, hex=hint + '72f8', sources=['entry'])]
+        blocks, spans, observed = arm_native.inventory(rows, 1)
+        seq = blocks[pc]
+        self.assertEqual(seq[0][1:], ([], [pc + 6], None))
+        self.assertEqual(graph_state.effects(*seq[0]), (0, 0))
+        self.assertFalse(arm_native.fuse(seq, stack_singles=True, data_singles=True))
+        graph, = native_graph.select_static(blocks, spans, {}, pc)
+        text = '\n'.join(arm_native.emit(blocks, spans, observed, graphs=[graph], offsets={},
+                                         data_offsets=True, edge_accounting=True, flag_flow=True))
+        self.assertIn('if (credit < 2)', text)  # The hint still costs one instruction.
+        self.assertNotIn('ram<', text)
+        self.assertNotIn('m.inventory(', text)
+        for prefix in ('64', '66', '67'):
+            with self.subTest(prefix=prefix), self.assertRaises(aot.Unsupported):
+                arm_native.lower(decode(prefix + hint))
 
     def test_rep_restart(self):
         pc = 0x100000
@@ -168,7 +187,8 @@ class NativeInteger(unittest.TestCase):
 
     def test_refuse_unsupported(self):
         # Locked memory RMW, segment base, high byte, segmented indirect, vector.
-        for code in ('f066010f', '640fb707', '0f94c4', '64ff10', '0f28c1', '670fb707', 'f0fe07'):
+        for code in ('f066010f', '67f0fe07', '64f0fe0f', '640fb707', '0f94c4',
+                     '64ff10', '0f28c1', '670fb707'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
 
@@ -179,9 +199,9 @@ class NativeInteger(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
 
-    def test_refuse_unsupported_inc_dec_btr(self):
-        # Locked byte update, bit strings and immediate BTR.
-        for code in ('f0fe0f', '480fb317', '480fbaf001'):
+    def test_refuse_unsupported_btr(self):
+        # Bit strings and immediate BTR.
+        for code in ('480fb317', '480fbaf001'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
 
