@@ -122,6 +122,31 @@ struct Admission {
         // The target can equal the fallthrough PC. Use the committed flags.
         return {b.end,b.target,other,b.condition!=16,b.condition!=16 && integer::cond(flags,b.condition)};
     }
+    // The full observer sees an already completed leaf. Scalar register
+    // bodies and load tails lack a complete write mask, so later effective
+    // addresses conservatively treat every GPR as changed.
+    [[gnu::noinline]] static void retired(CycleProfile& cycles, const Block& b, const Access& access,
+            uint64_t pc, const arm_native::Bank& bank, uint64_t addr, uint64_t repeated, bool invoked) {
+        const auto& m=b.operand;
+        const bool misaligned=ram(b) && (addr & (m.width-1));
+        GroupOperand o;
+        if (b.edge==Edge::fallthrough && !(b.traits&CycleProfile::split)) {
+            if (ram(b)) {
+                o.address=addr;
+                o.width=m.width;
+                o.range=access.observed(addr,m.width,m.store);
+                o.copy=misaligned && (m.compare || b.load_tail);
+                if (m.base!=FexOperand::none) o.inputs|=1u<<m.base;
+                if (m.index!=FexOperand::none) o.inputs|=1u<<m.index;
+            }
+            if (!b.vector) {
+                if (!m.length || b.load_tail) o.outputs=UINT16_MAX;
+                else if (!m.store && !m.compare) o.outputs=1u<<m.reg;
+            }
+        }
+        cycles.native(pc,bank.pc,b.traits|(misaligned?CycleProfile::unaligned:0),
+                      b.count,repeated,invoked,extent(b,bank.flags),o);
+    }
 
     void decode(Block& b, uint64_t pc, bool step) {
         if (step) { ++single; b.sampled=UINT8_MAX; }
@@ -1544,9 +1569,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             if (b->edge==Edge::branch && b->target<=pc)
                 s.admission.visit(*b,pc,repeated+uint64_t(bank.pc==b->target),s.threshold,s.index);
             if (cycles) {
-                const bool misaligned=data_operand && !m.lea && (addr & (m.width-1));
-                cycles->native(pc,bank.pc,b->traits|(misaligned?CycleProfile::unaligned:0),
-                               b->count,repeated,!(s.linking && b->empty_branch),Admission::extent(*b,bank.flags));
+                Admission::retired(*cycles,*b,access,pc,bank,addr,repeated,!(s.linking && b->empty_branch));
             } else if (s.samples && (repeated || bank.pc<=pc)) {
                 const auto kind=b->edge==Edge::ret ? Recurrence::ret :
                     b->edge==Edge::indirect ? Recurrence::indirect :

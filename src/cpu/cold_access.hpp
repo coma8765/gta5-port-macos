@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arm_native.hpp"
+#include "cold_groups.hpp"
 #include "native_service_text.hpp"
 #include <atomic>
 #include <cstdio>
@@ -69,6 +70,16 @@ public:
     Access(FexMemory& memory, arm_native::WindowCache& windows, AccessStats& stats,
            GrantTrace* trace=nullptr)
         : memory(memory), windows(windows), stats(stats), trace(trace) {}
+
+    // Full observer only, immediately after retirement. Mirror query's
+    // slot preference without probing a window, a TLB or guest bytes.
+    ObservedRange observed(uint64_t address, unsigned width, bool write) const {
+        const auto& slot=grants[(address>>12)%grants.size()];
+        ObservedRange extent{slot.base,slot.bytes,true};
+        if (extent.contains(address,width)) return extent;
+        if (!write) return {readable.base,readable.bytes,false};
+        return {};
+    }
 
     [[gnu::always_inline]] uint8_t* resolve(uint64_t address, unsigned width, bool write,
                                            GrantTrace::Source source=GrantTrace::scalar) {
