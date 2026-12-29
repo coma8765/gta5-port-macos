@@ -180,6 +180,8 @@ static checks and both synthetic gains remain available.
 
 ## Reproduce the experiments
 
+For the optional static ARM64 build, see [how a selection becomes a signed worker](docs/architecture/STATIC_COMPILATION_ARCHITECTURE.md).
+
 In a checked Release build, run `build/ps5_live "$SOURCE"` with a package
 or extracted directory. Both inputs use the common session. Add `--auto OPTIONS`
 to supply session options, or use `--prepare-session` to check startup without

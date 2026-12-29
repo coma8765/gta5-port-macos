@@ -905,6 +905,7 @@ bool Program::matches(std::span<const Span> required, FexMemory& memory) const {
     return true;
 }
 
+// https://github.com/coma8765/gta5-port-macos/blob/master/docs/architecture/STATIC_COMPILATION_ARCHITECTURE.md#runtime-admission
 bool Dispatcher::validate_generation(FexMemory& memory) {
     if (generation != memory.text_epoch()) {
         owner_generation = 0;
