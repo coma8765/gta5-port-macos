@@ -1,4 +1,5 @@
 """Reachability and inventory tests using synthetic x86-64 bytes only."""
+from inspect import signature
 from pathlib import Path
 import sys
 import unittest
@@ -150,6 +151,14 @@ class StaticProgram(unittest.TestCase):
         blocks, spans, _ = inventory(rows, len(rows))
         self.assertEqual(set(blocks), {BASE, BASE+2})
         self.assertEqual([(pc, data.hex()) for pc, data in spans], [(BASE, '90'), (BASE+2, '31c0c3')])
+
+    def test_expanded_instruction_budget(self):
+        for operation in (discover, audit):
+            self.assertEqual(signature(operation).parameters["limit"].default, 5_000_000)
+        for limit in (500_000, 500_001, 5_000_000):
+            self.assertEqual(self.rows('c3', limit=limit), self.rows('c3'))
+        with self.assertRaisesRegex(ValueError, 'instruction budget'):
+            self.rows('c3', limit=5_000_001)
 
     def test_budget_includes_decode_failures(self):
         stats = {}
