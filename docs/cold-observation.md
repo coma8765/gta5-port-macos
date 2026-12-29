@@ -7,7 +7,7 @@ separate empty directories for PS5_ARM_INPUT_ROOT and PS5_ARM_CACHE_ROOT.
 Set PS5_EXPERIMENT_ARM_COLD=1, PS5_ARM_COLD_CASE=cold, PS5_FEX_TIMING=1 and
 PS5_EXPERIMENT_ARM_HOST_TIMING=1. Record the options, build inventory from
 arm_startup.build_inventory(build, 'cold'), and normal replay receipts.
-Keep all logs, hashes and site addresses private.
+Keep all logs and hashes private.
 
 Run the pinned lag-one replay, including GPU drain. Compare against the
 corresponding local reference after the process exits.
@@ -32,6 +32,57 @@ FEX. Calls, retirements and reference fallbacks differ. Counts and clocks
 are diagnostic. Neither a partial sample nor a shared-host mean qualifies
 the production latency gates. The report checks post-run inventories.
 Archive the initial inventory separately to document the empty starting state.
+
+## Rank reached checked forms (#1165, #1155)
+
+Use the same C8 diagnostic settings above. No additional rollout option is
+needed. In the full report, inspect `checked_forms`. For a standalone
+breakdown, run the following on the local worker log.
+
+    python3 -B tools/arm_checked_forms.py STDERR
+
+`startup` ends at guest return 1. `gameplay` subtracts the counters at
+return 1821 from those at 1940, covering 119 returns. `through_1940` is
+cumulative. These are guest return windows and exclude the final GPU
+drain. Each list is sorted by elapsed nanoseconds and then by calls.
+
+* `ARM_CHECKED_TOTAL` records return, calls, retired instructions, elapsed
+  nanoseconds and whether timing is enabled. The report independently
+  reconciles site totals against form totals, ARM_COLD, ARM_CHECKED_CHARGES
+  and FEX_FRAME. Integer clock conversion can truncate each form by less
+  than one nanosecond.
+* `ARM_CHECKED_FORM` records return, family, width in bits, addressing
+  form, decline reason, calls, retired instructions, elapsed nanoseconds,
+  retries and first attempts after invalidation. Reasons distinguish
+  unsupported semantics and prefixes from memory denials, unavailable
+  targets, vector state and capacity limits. Unsupported classifications
+  remain unknown. VEX scalar widths are element widths. Packed widths
+  reflect the vector length.
+* A zero-progress retry within the same checked handoff counts as another
+  call. `after_invalidation` marks the first checked attempt at a previously
+  classified site in a new executable generation. It does not prove that
+  the instruction itself changed or that FEX recompiled it.
+* Elapsed time uses the existing FEX dispatch clock, including cold
+  compilation and any preemption. It excludes subsequent reference
+  execution. It cannot establish thread CPU usage or total frame cost.
+  With PS5_FEX_TIMING=0, `timed` is false and only counts are meaningful.
+
+The diagnostic caches a classification on the reached block and keeps
+at most 65,536 sites per engine. Excess sites are grouped as unknown.
+ARM_COLD_GAP and ARM_CHECKED_SITE share session-local numeric IDs. Zero
+denotes an unattributed bucket. Normalized forms preserve previous costs
+when the same site changes instruction family. Raw bytes and addresses
+are absent from these records.
+
+Build the signed `cold_forms_test` target and repeat the test with CTest.
+
+    ctest --test-dir build -R '^cpu\.cold_forms$' --repeat until-fail:2
+
+The fixture isolates MOV and TEST immediates, byte arithmetic, an
+unsupported segment prefix, scalar and packed VEX, a denied store,
+a refill, an unknown instruction and a native-only control. Rewriting
+MOV to TEST at one site checks separation across the gameplay boundary.
+The parser also rejects missing counters and mismatched totals.
 
 ## Evaluate available gates (#1131)
 

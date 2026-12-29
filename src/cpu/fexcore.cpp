@@ -733,8 +733,6 @@ struct FexExecutor::Impl {
     std::unique_ptr<invert::Bridge> inversion;
 #ifdef PS5_HAS_COLD_COMPILER
     std::unique_ptr<cold::Compiler> cold_owner;
-    struct Gap { uint64_t calls{}, retired{}, ticks{}; };
-    std::unordered_map<uint64_t, Gap> cold_gaps;
     uint64_t cold_retired{};
     cold::cache::Session recipes;
 #endif
@@ -1690,11 +1688,7 @@ struct FexExecutor::Impl {
 #ifdef PS5_HAS_COLD_COMPILER
         if (cold_owner && cold::trace_enabled()) {
             cold_retired += retired;
-            // Bucket zero covers excess sites, keeping diagnostic memory bounded.
-            auto& gap = cold_gaps[cold_gaps.size() < 65536 || cold_gaps.contains(r.pc) ? r.pc : 0];
-            ++gap.calls;
-            gap.retired += retired;
-            gap.ticks += ticks;
+            cold_owner->checked_cost(r.pc,retired,ticks);
         }
 #endif
 #ifdef PS5_ARM_DISPATCH_STATS
@@ -2166,9 +2160,7 @@ struct FexExecutor::Impl {
     }
     ~Impl() {
 #ifdef PS5_HAS_COLD_COMPILER
-        for (const auto& [pc, gap] : cold_gaps)
-            std::fprintf(stderr, "ARM_CHECKED_SITE %llu %llu %llu %llu\n",
-                         pc, gap.calls, gap.retired, ticks_to_ns(gap.ticks));
+        if (cold_owner) cold_owner->checked_sites(ticks_to_ns);
         recipes.finish(cold_owner, memory);
 #endif
 #ifdef PS5_ARM_SERVICE_RESUME
@@ -2521,8 +2513,10 @@ void FexExecutor::frame(uint64_t sequence) {
 #ifdef PS5_HAS_COLD_COMPILER
     if (impl->cold_owner) {
         impl->cold_owner->report(sequence);
-        if (cold::trace_enabled())
+        if (cold::trace_enabled()) {
             std::fprintf(stderr, "ARM_CHECKED_CHARGES %llu %llu\n", sequence, impl->cold_retired);
+            impl->cold_owner->checked_snapshot(sequence,ticks_to_ns,impl->detailed_timing);
+        }
         if (impl->detailed_timing) {
             std::fprintf(stderr, "ARM_DUE %llu %llu %llu\n",
                          sequence, impl->frame_deadline_reads, impl->frame_deadline_bypasses);

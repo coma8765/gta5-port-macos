@@ -2,6 +2,7 @@
 #include "cold_trace.hpp"
 #include "cold_access.hpp"
 #include "cold_vector.hpp"
+#include "cold_profile.hpp"
 #include "fex_memory.hpp"
 #include "fex_operand.hpp"
 #include "guest_integer.hpp"
@@ -55,6 +56,7 @@ struct Block {
     struct Link { uint64_t pc{}; Block* block{}; };
     Link links[2]{};
     unsigned replace{};
+    CheckedProfile::Site* site{};
     bool indirect() const { return edge==Edge::indirect || edge==Edge::call_reg || edge==Edge::ret; }
 };
 
@@ -389,6 +391,7 @@ struct Compiler::Impl {
     size_t used{};
     arm_native::WindowCache windows;
     AccessStats access;
+    std::unique_ptr<CheckedProfile> profile=trace_enabled()?std::make_unique<CheckedProfile>():nullptr;
     uint64_t epoch{};
     std::unordered_map<uint64_t,Block> index;
     const bool linking;
@@ -526,7 +529,10 @@ struct Compiler::Impl {
         compile_ns+=generated-start;
         trace_interval("codegen",start,generated);
         if (!b.count) {
-            if (b.edge!=Edge::service) trace_miss(pc,out.why,generated-start);
+            if (b.edge!=Edge::service) {
+                trace_miss(pc,out.why,generated-start);
+                if (profile) b.site=profile->decode(pc,epoch,Fetch{}.at(mem,pc));
+            }
             return &b;
         }
         if (size>capacity-used) {
@@ -606,10 +612,20 @@ void Compiler::first_guest() {
     if (!started) { started=true; trace_guest(); }
 }
 void Compiler::checked_attempt() { ++impl->links.checked; first_guest(); }
+void Compiler::checked_cost(uint64_t pc, uint64_t retired, uint64_t ticks) {
+    if (impl->profile) impl->profile->record(pc,retired,ticks);
+}
+void Compiler::checked_snapshot(uint64_t frame, CheckedProfile::Scale ns, bool timed) const {
+    if (impl->profile) impl->profile->snapshot(frame,ns,timed);
+}
+void Compiler::checked_sites(CheckedProfile::Scale ns) const {
+    if (impl->profile) impl->profile->report_sites(ns);
+}
 
 bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64_t service,
                    uint8_t& cancel, arm_native::ScalarRun* scalar, VectorInputs* vectors) {
     auto& s=*impl;
+    if (s.profile) s.profile->select(nullptr,CheckedProfile::unknown);
     ++s.links.owner_runs;
     if (!s.slab) return true;
     // Text changes only at paused-engine boundaries. No code pointer or
@@ -641,17 +657,24 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         ++s.probes;
         if (b && (bank.left<b->count || stop-pc<b->end-pc || service-pc<b->end-pc))
             b=s.get(mem,pc,true);
+        auto checked=[&](CheckedProfile::Reason why) {
+            if (s.profile) {
+                if (b && !b->site) b->site=s.profile->decode(pc,s.epoch,Fetch{}.at(mem,pc));
+                s.profile->select(b?b->site:nullptr,why);
+            }
+            return true;
+        };
         if (!b || !b->entry) {
             auto* code=mem.text(pc);
             if (!code || *code==0xcc) break;
             ++s.unsupported;
-            return true;
+            return checked(b?CheckedProfile::semantics:CheckedProfile::capacity);
         }
         if ((b->edge==Edge::indirect || b->edge==Edge::call_reg) &&
             (bank.gpr[b->target]>=limit || !bank.gpr[b->target]))
-            return true;
+            return checked(CheckedProfile::target);
         if (b->vector) {
-            if (!bank.lo || !bank.hi) return true;
+            if (!bank.lo || !bank.hi) return checked(CheckedProfile::vector);
             if (vectors) {
                 vectors->request = b->vector.reads & ~(vectors->live | bank.dirty);
                 if (vectors->request) return false;
@@ -663,7 +686,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             const auto addr=bank.gpr[4]-(push?8:0);
             if (addr<limit && !(addr&7))
                 operand=reinterpret_cast<uintptr_t>(access.resolve(addr, 8, push));
-            if (!operand) { ++s.denied; return true; }
+            if (!operand) { ++s.denied; return checked(CheckedProfile::memory); }
         }
         const auto& m=b->operand;
         if (m.length && (!b->vector || b->vector.memory)) {
@@ -671,7 +694,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             if (m.lea) operand=addr;
             else {
                 auto* p = access.resolve(addr, m.width, m.store);
-                if (!p) { ++s.denied; return true; }
+                if (!p) { ++s.denied; return checked(CheckedProfile::memory); }
                 if (!b->vector && (addr & (m.width-1))) {
                     first_guest();
                     access.unaligned(p, bank.gpr[m.reg], m.width, m.store);
@@ -692,7 +715,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         bank.dirty |= b->vector.writes;
         ++s.links.invocations;
         if (b->edge==Edge::ret) {
-            if (!result.value || result.value>=limit) return true;
+            if (!result.value || result.value>=limit) return checked(CheckedProfile::target);
             bank.gpr[4]+=8;
         }
         if (b->flags==Flags::logic) integer::logic(bank.flags,result.value,b->bits);

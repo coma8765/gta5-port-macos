@@ -12,6 +12,9 @@ struct Trace {
     std::atomic<uint64_t> first_guest{};
     virtual void interval(const char* stage, uint64_t begin, uint64_t end) = 0;
     virtual void miss(uint64_t pc, const char* reason, uint64_t elapsed) = 0;
+    // Only the legacy gap and checked-site ledgers need a join key.
+    // Derived observers may assign opaque session ordinals at report time.
+    virtual uint64_t site_id(uint64_t) { return 0; }
     virtual ~Trace() = default;
 };
 

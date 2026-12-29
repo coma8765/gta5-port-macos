@@ -6,6 +6,7 @@ import statistics
 from pathlib import Path
 
 from arm_host_time import require, stats, unique
+from arm_checked_forms import checked_forms
 from arm_outer_clock import measure
 from arm_startup import build_inventory, decode, inventory
 from fex_compare import identity
@@ -46,6 +47,8 @@ def summary(lines):
                   negative_entries=count.most_common(), negative_compile_ns=cost.most_common())
     if cold:
         result['last_owner'] = cold[-1]
+    if rows('ARM_CHECKED_TOTAL') or rows('ARM_CHECKED_FORM'):
+        result['checked_forms'] = checked_forms(lines)
     reasons = {pc: why for pc, why, _, _ in rows('ARM_COLD_GAP')}
     calls, durations = Counter(), Counter()
     for pc, n, retired, elapsed in rows('ARM_CHECKED_SITE'):
