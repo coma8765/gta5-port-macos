@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import time
 from bisect import bisect_right
 from dataclasses import dataclass
 from itertools import chain
@@ -547,7 +548,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         yield '};'
 
 
-def main(*, seeds=(), providers=(), units=None):
+def main(*, seeds=(), providers=(), units=None, timings=None):
     cli = argparse.ArgumentParser(description=__doc__)
     source = cli.add_mutually_exclusive_group(required=True)
     source.add_argument('--profile', type=Path)
@@ -670,8 +671,12 @@ def main(*, seeds=(), providers=(), units=None):
         import native_warm
         text = native_warm.StartupText(str(args.base), args.static)
         stats = {}
+        if timings is not None:
+            start = time.monotonic_ns()
         rows = arm_static.discover(text.data, text.base, args.entry, stats=stats,
                                    seeds=seeds, providers=providers)
+        if timings is not None:
+            timings['discovery_ms'] = (time.monotonic_ns() - start) / 1e6
         print('ARM_STATIC', json.dumps(stats, sort_keys=True))
     elif args.raw:
         rows = [dict(pc=args.base, hex=args.raw.read_bytes().hex(), retired=1)]

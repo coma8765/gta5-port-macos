@@ -46,6 +46,8 @@ struct ReplaySession {
     MetalRenderer renderer;
 };
 
+static uint64_t appStartNS;
+
 @interface LiveApp : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @end
 
@@ -263,6 +265,8 @@ struct ReplaySession {
         [self showWindow:nil];
         [NSApp activate];
     }
+    if (appStartNS)
+        fprintf(stderr, "ARM_APP main_to_ready_ms=%.3f\n", (staticLaunchTimeNS() - appStartNS) / 1e6);
     if (_smokeInteractive) {
         if (!_viewport.device || !NSScreen.mainScreen) exit(77);
         dispatch_async(dispatch_get_main_queue(), ^{ [self smokeInteractive]; });
@@ -568,6 +572,7 @@ struct ReplaySession {
 
 - (void)selectSource:(NSURL *)url {
     if (_busy || _quitting || ![_source select:url]) return;
+    _runner.selectionNS = staticLaunchTimeNS();
 #ifdef LIVE_RUNNER
     if (url.hasDirectoryPath || ps5::runtime::static_selection_enabled()) {
         [_mode selectItemAtIndex:0];
@@ -724,6 +729,7 @@ struct ReplaySession {
 
 - (void)run:(NSButton *)sender {
     if (_busy || (!_source.url && !(_runtimeProbe && sender == _launch))) return;
+    if (sender == _launch) _runner.launchNS = staticLaunchTimeNS();
     NSString *worker = workerPath(@STATIC_RUNNER);
     NSString *operation = sender.title;
     NSArray *args;
@@ -920,6 +926,7 @@ struct ReplaySession {
 @end
 
 int main() {
+    appStartNS = staticLaunchTimeNS();
     @autoreleasepool {
         NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
         if (arguments.count > 1 && [arguments[1] hasPrefix:@"--generated-"])

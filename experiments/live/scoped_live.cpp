@@ -428,6 +428,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     uint64_t skipped{};
     uint32_t window_sequence{};
     auto surface_flip = [&](const ScopedGraphicsResult& flip, uint64_t ticks) {
+        launch_timing.flip();
         batch_flip(flip.argument, ticks);
         session.begin_scoped_flip_interval();
         if (menu.enabled() && !menu.select(video.retired_surface_sequence(flip.index))) return;
@@ -605,6 +606,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     // Native admission examines the fresh loader image, before restoring
     // the execution marker or allowing any guest instruction.
     const bool static_worker = static_selection_enabled();
+    launch_timing.prepare();
     const bool prepared = !options.legacy_checkpoint() && cpu::arm_native_active(engine) &&
                           cpu::prepare_arm_session(engine, session.current_deadline());
     const bool require_native = options.native_checkpoint || static_worker || options.request == CpuRequest::native_arm64;

@@ -24,7 +24,7 @@ the compiler as trusted. A warm hit still extracts and checks the image,
 verifies the signature and requires runtime admission. Indirect targets
 outside the discovered graph may incur checked fallback.
 
-The ARM_PREBUILD record measures preparation from selection in standby mode
+The ARM_PREBUILD record measures preparation from request receipt in standby mode
 or helper entry in command-line mode through signed worker readiness. It
 excludes process startup and subsequent guest launch. Compare an empty
 private worker cache and the next selection of the same image on the same
@@ -35,11 +35,47 @@ filesystem or compiler module caches.
   fingerprint and all extracted input hashes. `verify_ms` measures the cache
   check after taking the slot lock, including manifest, worker hash and strict
   signature verification on a hit.
+- `emit_ms` includes `discovery_ms` inside the static discover call and
+  `generation_ms` for the remaining generator work, including setup and
+  closing the split headers. All three are zero on a cache hit.
 - `compile_ms` is wall time. On misses, `owner_ms` and `slowest_image_ms`
   overlap and should not be added. `image_units` excludes the owner.
 - `total_ms` also includes setup, lock waits, publication, cleanup and the
   build identity recheck on a miss. Compare this total with 70 ms. A cache
   hit still requires runtime admission before execution.
+
+## Launch milestones
+
+Set `PS5_ARM_LAUNCH_TIMING=1` alongside `PS5_EXPERIMENT_ARM_STATIC=1` in
+the picker. Run under the exclusive host lease. Keep stderr private and
+share only aggregate durations. The picker forwards timing records without
+forwarding the worker log. Its stdout report and cancellation path are unchanged.
+
+- ARM_APP reports main to window setup and the synchronous cost of starting
+  each standby. These overlap. The first ARM_LAUNCH measures spawn to ready through
+  Python initialization and imports, including `preload_ms` inside helper main.
+- Selection is the accepted picker choice before inspection. A repeat launch
+  without a new selection starts at Launch. `selection_to_launch_ms` includes
+  inspection and user delay. `selection_during_preload` marks early selection.
+  Selection and Launch readiness waits are the positive remainders until
+  imports finish. Only the latter blocks a submitted launch. It overlaps
+  `launch_to_request_ms`, which ends when the helper has read the request.
+- `selection_to_prepared_ms` includes all of the above after selection and
+  `total_ms`. With CLI --source the origin is helper main by default.
+  For a fresh process, a parent can pass its selection timestamp immediately
+  before spawn as `PS5_ARM_SPAWN_NS` (Darwin Python time.monotonic_ns).
+  `spawn_to_main_ms` is null without that timestamp. Label CLI runs separately.
+- ARM_LAUNCH reports exec handoff to worker main, then successful admission
+  from immediately before session preparation through owner validation.
+  `entry_to_admission_ms` also includes qualification and loading.
+  `selection_to_first_flip_ms` ends at the first retired realtime frame
+  or completed scoped surface before presentation. Skipped draws and blank
+  flips do not qualify. Missing milestones stay absent on failure or Stop.
+  All selection totals are cumulative. Never sum overlapping intervals.
+
+These measurements use the same Darwin uptime clock across processes. No
+launch timestamp participates in the cache key. Disabled launches do not
+sample the clock for these milestones, and timing stops after the first flip.
 
 ## Startup diagnostics
 

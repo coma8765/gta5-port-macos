@@ -125,7 +125,7 @@ class ImageUnits:
         self.next = (self.next + 1) % len(self.parts)
 
 
-def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds):
+def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timings):
     from functools import partial
     import arm_tables
     import arm_native
@@ -143,7 +143,7 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds):
             providers = (pointers(slots), partial(arm_tables.targets, readonly=readonly))
             with contextlib.ExitStack() as files:
                 units = ImageUnits(files)
-                arm_native.main(seeds=seeds, providers=providers, units=units)
+                arm_native.main(seeds=seeds, providers=providers, units=units, timings=timings)
                 return [header, *(Path(out.name) for out in units.parts)]
     except (SystemExit, ValueError) as exc:
         raise Failure('static_generation_failed') from exc
@@ -227,8 +227,10 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds):
     header, worker = stage / 'program.hpp', stage / 'ps5_live'
     start = time.monotonic_ns()
     headers = generate(rx, base, entry, header, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
-                       stage / 'callbacks', stage / 'tables', seeds=seeds)
+                       stage / 'callbacks', stage / 'tables', seeds=seeds, timings=result)
     result['emit_ms'] = elapsed(start)
+    # Keep the original wall total. Generation includes setup and file closure.
+    result['generation_ms'] = result['emit_ms'] - result['discovery_ms']
     start = time.monotonic_ns()
     def compile_unit(path):
         command = compile_args.copy()
@@ -316,14 +318,25 @@ def main():
     os.environ.pop('PS5_FEX_CHECKED_PLAN', None)
     os.environ.pop('PS5_EXPERIMENT_ARM_COLD', None)
     os.environ['PS5_EXPERIMENT_ARM_STATIC'] = '1'
-    result = dict(cache_hit=False, emit_ms=0, compile_ms=0, link_ms=0, sign_ms=0)
+    timing = os.getenv('PS5_ARM_LAUNCH_TIMING') == '1'
+    os.environ.pop('PS5_ARM_EXEC_NS', None)
+    os.environ.pop('PS5_ARM_SELECTION_NS', None)
+    spawn = os.environ.pop('PS5_ARM_SPAWN_NS', '')
+    result = dict(cache_hit=False, emit_ms=0, discovery_ms=0, generation_ms=0,
+                  compile_ms=0, link_ms=0, sign_ms=0)
     try:
+        spawned = int(spawn) if timing and spawn.isdecimal() and len(spawn) <= 20 else 0
+        if not 0 < spawned <= start:
+            spawned = 0
+        # A CLI launcher can stamp selection immediately before spawning us.
+        selection = spawned or start
         if opts.standby:
             # This process receives a single selection, then execs the signed
             # worker so the app's stop signal and stdout still follow its PID.
             import arm_native, arm_static, native_graph, native_graph_emit, native_warm
             import graph_offsets, graph_scalar, graph_state
-            result['preload_ms'] = elapsed(start)
+            ready = time.monotonic_ns()
+            result['preload_ms'] = (ready - start) / 1e6
             data = sys.stdin.buffer.read(32769)
             if not data:
                 return 0
@@ -336,14 +349,34 @@ def main():
                 raise Failure('invalid_selection')
             os.environ['PS5_SELECTED_EXECUTABLE_SHA256'] = selected
             opts.source = Path(source)
+            if timing:
+                selection, launch = request.get('selection_ns'), request.get('launch_ns')
+                if not (type(selection) is int and type(launch) is int and 0 < selection <= launch <= start):
+                    raise Failure('invalid_selection')
+                standby = dict(
+                    spawn_to_ready_ms=(ready - spawned) / 1e6 if spawned else None,
+                    selection_to_launch_ms=(launch - selection) / 1e6,
+                    selection_during_preload=selection < ready,
+                    selection_to_ready_wait_ms=max(0, ready - selection) / 1e6,
+                    launch_to_ready_wait_ms=max(0, ready - launch) / 1e6,
+                    launch_to_request_ms=(start - launch) / 1e6)
+                print('ARM_LAUNCH', json.dumps(standby), file=sys.stderr, flush=True)
+        elif timing:
+            result['spawn_to_main_ms'] = (start - spawned) / 1e6 if spawned else None
         source = opts.source.absolute()
         build = opts.build_dir.resolve(strict=True)
         if opts.launch is not None and not os.getenv('PS5_SELECTED_EXECUTABLE_SHA256'):
             inspected = run([build / 'ps5run', 'inspect', source, '--json'], build, 'static_inspect_failed')
             os.environ['PS5_SELECTED_EXECUTABLE_SHA256'] = json.loads(inspected)['executable_sha256']
         worker = prepare(build, source, result)
-        result['total_ms'] = elapsed(start)
+        prepared = time.monotonic_ns()
+        result['total_ms'] = (prepared - start) / 1e6
+        if timing:
+            result['selection_to_prepared_ms'] = (prepared - selection) / 1e6
         print('ARM_PREBUILD', json.dumps(result, sort_keys=True), file=sys.stderr, flush=True)
+        if timing and (opts.standby or opts.launch is not None):
+            os.environ['PS5_ARM_SELECTION_NS'] = str(selection)
+            os.environ['PS5_ARM_EXEC_NS'] = str(time.monotonic_ns())
         if opts.standby:
             os.execv(worker, [str(worker), '--window', str(source), '--auto'])
         if opts.launch is not None:
