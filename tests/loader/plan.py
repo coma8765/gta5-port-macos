@@ -326,9 +326,10 @@ def make_compact(root, name, count, dependency_tag=0):
 def generate(root, llvm):
     make_offline(root, llvm)
     make_compact(root, "compact", 65537)
-    make_compact(root, "compact-main", 524288, 1)  # DT_NEEDED
-    make_compact(root, "compact-child", 524289, 14)  # DT_SONAME
-    make_compact(root, "compact-limit", 1 << 20)
+    limit = 1 << 21
+    make_compact(root, "compact-main", limit // 2, 1)  # DT_NEEDED
+    make_compact(root, "compact-child", limit // 2 + 1, 14)  # DT_SONAME
+    make_compact(root, "compact-limit", limit)
     make_native(root, llvm)
     make_typed(root, llvm)
     calls = root / "calls"

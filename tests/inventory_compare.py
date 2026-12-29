@@ -350,7 +350,7 @@ with tempfile.TemporaryDirectory() as scratch:
     entry.write_bytes(image)
     # Exceed the aggregate budget with two individually backed tables.
     with entry.open("r+b") as stream:
-        limit_end = start + ((1 << 20) + 1) * 24
+        limit_end = start + ((1 << 21) + 1) * 24
         stream.truncate(limit_end)
         stream.seek(64 + 32)
         stream.write(struct.pack("<QQ", limit_end, limit_end))
