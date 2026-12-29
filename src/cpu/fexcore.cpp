@@ -30,6 +30,7 @@
 #define PS5_HAS_COLD_COMPILER
 #include "cold_compiler.hpp"
 #include "cold_trace.hpp"
+#include "cold_rebuild.hpp"
 #include "cold_recipe_session.hpp"
 #include "native_service_text.hpp"
 #endif
@@ -132,6 +133,19 @@ struct Hooks final : HLE::SyscallHandler {
     Core::CpuStateFrame* frame{};
     void PreCompile() override {
         if (collecting) collecting->observe_cold(run.CompiledBlocks, frame->DebugLastCompiledGuestRip);
+    }
+#elif defined(PS5_HAS_COLD_COMPILER) && defined(FEXCORE_CHECKED_METRICS_V1)
+    std::unique_ptr<cold::CheckedRebuilds> rebuilds;
+    Core::CpuStateFrame* measured_frame{};
+    void PreCompile() override {
+        if (rebuilds) rebuilds->sample(run.CompiledBlocks, run.CompileNS, run.EmittedBytes,
+                                      measured_frame->DebugLastCompiledGuestRip);
+    }
+    void finish_compiles() {
+        if (rebuilds) {
+            PreCompile();
+            rebuilds->drain();
+        }
     }
 #endif
     HLE::CheckedRun* GetCheckedRun() override { return guest ? &run : nullptr; }
@@ -1679,6 +1693,9 @@ struct FexExecutor::Impl {
         ctx->ExecuteThread(thread);
         const auto ticks = detailed_timing ? mach_absolute_time() - t : 0;
         fex_ticks += ticks;
+#if defined(PS5_HAS_COLD_COMPILER) && defined(FEXCORE_CHECKED_METRICS_V1)
+        if (compiled != run.CompiledBlocks) hooks.finish_compiles();
+#endif
         ++calls;
         if (compiled == run.CompiledBlocks) ++hits;
         else cold_ticks += ticks;
@@ -2156,6 +2173,15 @@ struct FexExecutor::Impl {
         thread = ctx->CreateThread(0, 0);
         if (!thread) throw std::runtime_error("fex_thread");
         auto& frame = *thread->CurrentFrame;
+#ifdef PS5_HAS_COLD_COMPILER
+        if (cold_owner && cold::trace_enabled()) {
+            memory.trace_mutations();
+#ifdef FEXCORE_CHECKED_METRICS_V1
+            hooks.rebuilds = std::make_unique<cold::CheckedRebuilds>();
+            hooks.measured_frame = &frame;
+#endif
+        }
+#endif
         auto& s = frame.State;
         s.cs_idx = 0x33;
         s.segment_arrays[0] = s.private_gdt;
@@ -2315,9 +2341,9 @@ void FexExecutor::invalidate_jump_pages() {
 #endif
 }
 
-void FexExecutor::invalidate() {
+void FexExecutor::invalidate([[maybe_unused]] uint64_t address, [[maybe_unused]] uint64_t size) {
 #ifdef PS5_HAS_COLD_COMPILER
-    if (impl->cold_owner) impl->memory.bump_text_epoch();
+    if (impl->cold_owner) impl->memory.bump_text_epoch(cold::Mutation::write, address, size);
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
     if (impl->primary_execution) impl->memory.bump_text_epoch();
@@ -2332,7 +2358,12 @@ void FexExecutor::invalidate() {
     if (impl->vector_hints) impl->vector_hints->fill(0);
     impl->checked_plan.recording = false; // Text no longer matches the training digest.
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
-    if (impl->hooks.guest && impl->used) impl->ctx->ClearCodeCache(impl->thread);
+    if (impl->hooks.guest && impl->used) {
+#if defined(PS5_HAS_COLD_COMPILER) && defined(FEXCORE_CHECKED_METRICS_V1)
+        if (impl->hooks.rebuilds) impl->hooks.rebuilds->clear();
+#endif
+        impl->ctx->ClearCodeCache(impl->thread);
+    }
 #endif
 }
 
@@ -2509,7 +2540,12 @@ bool FexExecutor::enable_coverage(uint64_t sequence) {
     if (!precise || std::string_view(precise) != "0") {
         // Reservations are baked into the generated code. At delayed
         // activation discard every old link before compiling precise guards.
-        if (impl->used) impl->ctx->ClearCodeCache(impl->thread);
+        if (impl->used) {
+#if defined(PS5_HAS_COLD_COMPILER) && defined(FEXCORE_CHECKED_METRICS_V1)
+            if (impl->hooks.rebuilds) impl->hooks.rebuilds->clear();
+#endif
+            impl->ctx->ClearCodeCache(impl->thread);
+        }
         impl->hooks.run.PrecisePolls = true;
     }
 #endif
@@ -2520,6 +2556,12 @@ bool FexExecutor::enable_coverage(uint64_t sequence) {
 void FexExecutor::frame(uint64_t sequence) {
 #ifdef PS5_HAS_COLD_COMPILER
     if (impl->cold_owner) {
+#ifdef FEXCORE_CHECKED_METRICS_V1
+        if (impl->hooks.rebuilds) {
+            impl->hooks.finish_compiles();
+            impl->hooks.rebuilds->report(sequence);
+        }
+#endif
         impl->cold_owner->report(sequence);
         if (cold::trace_enabled())
             std::fprintf(stderr, "ARM_CHECKED_CHARGES %llu %llu\n", sequence, impl->cold_retired);

@@ -1,5 +1,6 @@
 #include "cold_compiler.hpp"
 #include "cold_trace.hpp"
+#include "cold_rebuild.hpp"
 #include "cold_access.hpp"
 #include "cold_vector.hpp"
 #include "fex_memory.hpp"
@@ -390,6 +391,7 @@ struct Compiler::Impl {
     arm_native::WindowCache windows;
     AccessStats access;
     uint64_t epoch{};
+    std::unique_ptr<NativeRebuilds> rebuilds;
     std::unordered_map<uint64_t,Block> index;
     const bool linking;
     bool prune{};
@@ -551,6 +553,7 @@ struct Compiler::Impl {
         const auto end=now();
         publish_ns+=end-before;
         trace_interval("publish",before,end);
+        if (rebuilds) rebuilds->published(key, pc, b.end, generated-start + (end-before));
         return &b;
     }
 
@@ -615,6 +618,8 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
     // Text changes only at paused-engine boundaries. No code pointer or
     // memory grant survives this call outside the epoch-keyed index.
     if (s.epoch!=mem.text_epoch()) {
+        if (s.rebuilds) s.rebuilds->invalidate(mem.trace_mutations());
+        else if (trace_enabled()) s.rebuilds=std::make_unique<NativeRebuilds>(mem.trace_mutations());
         if (s.epoch) ++s.invalidations;
         // Lazily reset stale nodes before their next use. Reusing an
         // existing key counts a recompilation rather than a new block.
@@ -721,6 +726,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
 }
 
 void Compiler::report(uint64_t sequence) const {
+    if (impl->rebuilds) impl->rebuilds->report(sequence);
     const auto& s=*impl;
     const auto& h=s.hot;
     std::fprintf(stderr,"ARM_COLD_HOT frame=%llu hinted=%llu queued=%llu coalesced=%llu deferred=%llu stale=%llu "
