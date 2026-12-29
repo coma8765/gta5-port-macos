@@ -60,6 +60,14 @@ class ScopedWriteSet {
     };
     std::unique_ptr<IndexedInputs> indexed;
     std::unique_ptr<IndexedArrayInputs> arrays;
+    struct Rg16Sample {
+        gpu::TiledSurface surface;
+        std::vector<uint8_t> initial;
+        std::optional<size_t> output;
+    };
+    std::map<uint64_t,Rg16Sample> rg16_samples;
+    std::map<std::pair<size_t,gpu::Word>,gpu::TiledSurface> rg16_uses;
+    size_t rg16_bytes{};
     std::vector<Write> writes;
     // One verified dispatch, one contiguous pending image, possibly several
     // independently checked snapshot and rollback entries.
@@ -140,6 +148,9 @@ class ScopedWriteSet {
     }
 
     void check_input_alias(uint64_t address, size_t n) const {
+        for (const auto& [base,image] : rg16_samples)
+            if (!image.output && overlaps(address,n,base,image.surface.size))
+                throw std::runtime_error("scoped_write_input_alias");
         for (const auto& r : immutable)
             if (overlaps(address,n,r.address,r.bytes))
                 throw std::runtime_error("scoped_write_input_alias");
@@ -381,6 +392,67 @@ public:
         arrays->stream(use,[&](auto a,auto data){return read_target(a,data);},upload);
         verify_owners();
         closed=false;
+    } catch (...) { discard(); throw; }
+
+    // Only a full, matching R64KB_X output can replace an RG16
+    // sample. Before that transition it is protected like any input.
+    void pin_rg16(size_t draw, gpu::Word slot, gpu::TiledSurface image) try {
+        const auto address=image.address;
+        const auto n=image.size;
+        validate_feedback_image(image,n);
+        verify_owners();
+        if (closed || !writes.empty() || slot>24 || slot%4 ||
+            !rg16_uses.emplace(std::pair{draw,slot},image).second ||
+            !mappings.gpu_readable(engine,address,n) || command_alias(address,n))
+            throw gpu::Error{"invalid_indexed_rg16_sample",draw};
+        if (auto it=rg16_samples.find(address); it!=rg16_samples.end()) {
+            if (it->second.surface!=image) throw gpu::Error{"indexed_rg16_shape_change",draw};
+            return;
+        }
+        check_input_alias(address,n);
+        if (n>(8u<<20)-rg16_bytes) throw gpu::Error{"indexed_rg16_sample_budget",draw};
+        rg16_bytes+=n;
+        Rg16Sample sample{image,std::vector<uint8_t>(n),{}};
+        if (!read_target(address,sample.initial))
+            throw gpu::Error{"unreadable_indexed_rg16_sample",draw};
+        rg16_samples.emplace(address,std::move(sample));
+    } catch (...) { discard(); throw; }
+
+    std::vector<uint8_t> read_rg16(size_t draw, gpu::Word slot, gpu::TiledSurface image) try {
+        begin();
+        verify_owners();
+        const auto use=rg16_uses.find({draw,slot});
+        if (use==rg16_uses.end() || use->second!=image)
+            throw gpu::Error{"unverified_indexed_rg16_sample",draw};
+        const auto& sample=rg16_samples.at(image.address);
+        const auto bytes=sample.output ? std::span<const uint8_t>(pending).subspan(*sample.output,image.size)
+                                       : std::span<const uint8_t>(sample.initial);
+        std::vector<uint8_t> result(bytes.begin(),bytes.end());
+        rg16_uses.erase(use);
+        closed=false;
+        return result;
+    } catch (...) { discard(); throw; }
+
+    void stage_rg16_transfer(gpu::TiledSurface image, std::span<const uint8_t> data) try {
+        begin();
+        verify_owners();
+        validate_feedback_image(image,data.size());
+        check_target(image.address,image.size);
+        auto it=rg16_samples.try_emplace(image.address,Rg16Sample{image,{},{}}).first;
+        auto& sample=it->second;
+        if (sample.surface!=image) throw std::runtime_error("indexed_rg16_shape_change");
+        if (sample.output) {
+            std::memcpy(pending.data()+*sample.output,data.data(),data.size());
+            closed=false;
+            return;
+        }
+        if (image.size>(8u<<20)-dense_bytes) throw std::runtime_error("invalid_scoped_dense_image");
+        dense_bytes+=image.size;
+        // The immutable write entry takes over the entire protection and
+        // the first snapshot. No other alias or partial overlap is relaxed.
+        sample.output=pending.size();
+        append(image.address,data,false,true,nullptr,sample.initial);
+        std::vector<uint8_t>().swap(sample.initial);
     } catch (...) { discard(); throw; }
 
     // A resolved chain retains the actual address of each command buffer.
@@ -1092,6 +1164,15 @@ public:
         for (const auto& parent : parents) verify(parent);
         if (!chain) verify(commands); // verify_indexed checks every physical segment.
         if (indexed) verify_indexed(live);
+        if (!rg16_uses.empty()) throw gpu::Error{"unbound_indexed_rg16_sample",rg16_uses.begin()->first.first};
+        for (const auto& [base,sample] : rg16_samples) {
+            verify_owners();
+            if (sample.output) continue; // checked against the original write below
+            live.resize(sample.initial.size());
+            if (!mappings.gpu_readable(engine,base,live.size()) ||
+                !read_target(base,live) || live!=sample.initial)
+                throw std::runtime_error("stale_indexed_rg16_sample");
+        }
         if (arrays) {
             verify_owners();
             arrays->verify([&](auto a,auto data){return read_target(a,data);});

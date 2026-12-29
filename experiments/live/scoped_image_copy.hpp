@@ -6,6 +6,8 @@
 #include "scoped_copy_plan.hpp"
 #include "scoped_copy_shader.hpp"
 #include "scoped_dcc_copy.hpp"
+#include "scoped_linear_copy.hpp"
+#include "scoped_constant_pixel.hpp"
 
 namespace ps5::runtime::live_profile {
 struct ScopedImageCopy {
@@ -81,6 +83,48 @@ inline void stage_dcc_copy(ScopedWriteSet& journal, const services::ScopedMap& m
     journal.stage_wave_image(op.target.keys.address, metadata);
 }
 
+// Full, uncompressed linear integer copies. The copy ISA and its
+// scalar ranges have already been proved by bind_scoped_copy.
+inline void stage_linear_transfer(ScopedWriteSet& journal, const ScopedCopyShader& shader,
+        const std::array<uint32_t,12>& c, const std::array<uint32_t,8>& dst, size_t& budget) try {
+    validate_image_copy_dispatch(shader,c,dst);
+    const auto src=scoped_copy_shape(shader.source);
+    const auto out=scoped_copy_shape(dst);
+    const auto address=[](auto& d){return (uint64_t(d[0])<<8)|(uint64_t(d[1]&255)<<40);};
+    const auto from=address(shader.source), to=address(dst);
+    const auto w=src.width, h=src.height;
+    const bool rg=src.format==27;
+    if (shader.array || w!=out.width || h!=out.height || c[8]!=w || c[9]!=h ||
+        !std::ranges::equal(shader.source,std::span(shader.user).first<8>()) ||
+        shader.constants!=gpu::Float4Buffer(std::span(shader.user).subspan<8,4>(),3).address() ||
+        shader.destination!=(uint64_t(shader.user[12])|(uint64_t(shader.user[13])<<32)))
+        throw std::runtime_error("invalid_scoped_linear_copy");
+    const auto bytes=size_t(w)*h*(rg ? 4 : 1);
+    if (rg) validate_linear_copy(shader.user,c,dst,shader.grid,from,to,w,h);
+    else {
+        // R8_UINT, X001, linear mip zero with a 256-byte aligned pitch.
+        auto valid=[&](const auto& d) {
+            return address(d) && !(address(d)%65536) && (d[1]&~255u)==0xc0500000 &&
+                   d[3]==0x90000204 && !d[4] && d[5]==0x700000 && !d[6] && !d[7];
+        };
+        if (src.format!=5 || w%256 || bytes%65536 || !valid(shader.source) || !valid(dst))
+            throw std::runtime_error("invalid_scoped_linear_copy");
+        gpu::check_resource_range(from,bytes);
+        gpu::check_resource_range(to,bytes);
+        validate_copy_ranges(from,bytes,to,bytes,shader.constants,shader.destination);
+        validate_copy_ranges(to,bytes,from,bytes,shader.constants,shader.destination);
+    }
+    if (bytes>(4u<<20) || bytes>budget)
+        throw gpu::Error{"scoped_copy_batch_budget",shader.dispatch_offset,0,bytes,"target_slice"};
+    std::vector<uint8_t> data(bytes);
+    journal.read_ordered_image(from,data);
+    if (rg) {
+        const auto surface=gpu::color_tiles(to,w,h,gpu::TiledPixelFormat::rg16_float);
+        journal.stage_rg16_transfer(surface,feedback_tile(surface,data));
+    } else journal.stage_dense_image(to,data);
+    budget-=bytes;
+} catch (...) { journal.discard(); throw; }
+
 inline void stage_image_copy(cpu::Engine& engine, const services::ScopedMap& mappings,
         ScopedWriteSet& journal, const ScopedCopyShader& shader,
         std::span<const gpu::Snapshot> memory, size_t& budget) {
@@ -92,6 +136,8 @@ inline void stage_image_copy(cpu::Engine& engine, const services::ScopedMap& map
         stage_dcc_copy(journal, mappings, plan_dcc_copy(shader, c, dst), budget, shader.dispatch_offset);
         return;
     }
+    if (shader.source[3]==0x9000022c || shader.source[3]==0x90000204)
+        return stage_linear_transfer(journal,shader,c,dst,budget);
     const auto op = plan_image_copy(shader, c, dst);
     check_copy_allocation(op, shader.dispatch_offset, budget);
     journal.check_standard_view({op.target.address,op.target.footprint}, shader.dispatch_offset);

@@ -17,6 +17,13 @@ class IndexedPassMemory {
 public:
     IndexedPassMemory(ScopedWriteSet& writes, const gpu::IndexedAttachment& attachment, size_t offset=0)
         : journal(writes), target(attachment), draw(offset) {}
+    std::vector<uint8_t> read_rg16(gpu::Word slot, const std::array<gpu::Word,8>& descriptor) const {
+        const auto image=feedback_surface(descriptor);
+        for (auto r : {target.color,target.keys})
+            if (r.bytes && image.address < r.address+r.bytes && r.address < image.address+image.size)
+                throw std::runtime_error("indexed_pass_self_alias");
+        return journal.read_rg16(draw,slot,image);
+    }
     void stream_array(gpu::Word slot, const std::array<gpu::Word,8>& descriptor, auto&& upload) const {
         const auto range=gpu::indexed_standard_input(descriptor,draw).plane;
         for (auto r : {target.color,target.keys})

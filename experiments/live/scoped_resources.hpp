@@ -36,6 +36,7 @@ struct CapturedResources {
     std::vector<gpu::BufferRange> missing;
     const char* first_failure = "missing_indexed_dependency";
     std::vector<IndexedArrayUse> arrays;
+    std::vector<IndexedArrayUse> rg16;
 };
 
 // Observation only. The original packets, including unsupported ones, remain
@@ -104,7 +105,8 @@ class Snapshotter {
     size_t fork_budget = 1u << 20; // aggregate register entries copied
     const gpu::OfflineDisplay* display;
     bool indexed_inputs = false;
-    bool borrow_arrays = false;
+    bool borrow_images = false;
+    std::set<std::pair<Address,size_t>> rg16_reads;
     bool copy_inputs = false;
     const services::ScopedVm* independent_vm{};
     const services::ScopedVm* display_vm{};
@@ -593,7 +595,7 @@ class Snapshotter {
                     // Only the paused independent executor has a journal
                     // consumer for a complete, mapped direct array. Other
                     // captures still need a self-contained snapshot.
-                    if (borrow_arrays && &words==&state.sh && (*image)[3]==0xd0900fac) {
+                    if (borrow_images && &words==&state.sh && (*image)[3]==0xd0900fac) {
                         if (!mappings.gpu_readable(engine,base,bytes))
                             throw gpu::Error{"unreadable_indexed_array",draw,base,bytes,"resource"};
                         result.arrays.push_back({draw,i,*image});
@@ -657,6 +659,18 @@ class Snapshotter {
                     fetch(address, size_t(stride) * d[2]);
                 } else if (auto image = image_words();
                            image && (d[3] == 0x91b00fac || d[3] == 0x91b0022c)) {
+                    if (borrow_images && bank==0xc && declared && declared->direct_images[i] &&
+                        &words==&state.sh && d[3]==0x91b0022c && ((d[1]>>20)&511)==29) {
+                        const auto surface=feedback_surface(*image);
+                        if (!mappings.gpu_readable(engine,surface.address,surface.size))
+                            throw gpu::Error{"unreadable_indexed_rg16_sample",draw};
+                        if (rg16_reads.emplace(surface.address,surface.size).second) {
+                            if (surface.size>read_budget) throw gpu::Error{"indexed_rg16_sample_budget",draw};
+                            read_budget-=surface.size;
+                        }
+                        result.rg16.push_back({draw,i,*image});
+                        continue;
+                    }
                     if (independent_vm && bank == 0xc && pixel && !pixel->extended_words &&
                         declared->direct_images[i] && (*image)[6] &&
                         ordered_dcc_sample(state,*declared,bound,*image)) continue;
@@ -1120,7 +1134,7 @@ public:
     }
 
     CapturedResources independent_dependencies(const services::ScopedVm& vm) {
-        borrow_arrays = true;
+        borrow_images = true;
         return indexed_dependencies(0,0,&vm);
     }
 
