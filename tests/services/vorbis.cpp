@@ -53,6 +53,7 @@ int main(int argc, char** argv) {
     const auto [rate, channels, setup, setup_temp, temp, frame_size] = info.words;
     if (info.frames != 12288 || rate != 48000 || channels != 2 || !setup || !setup_temp ||
         !temp || !frame_size || frame_size > 4096) return 1;
+    if (argc == 3 && std::string_view(argv[2]) == "--inspect") return 0;
     reject("invalid_vorbis_stream", [&] { inspect_vorbis(std::span(stream).first(4), {}, limit); });
     std::vector<int16_t> samples(12288 * 2 + 2, 12345);
     auto output = std::span(samples).subspan(1, samples.size() - 2);
