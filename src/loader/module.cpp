@@ -215,7 +215,8 @@ NativeImports native_imports(const Module& m, Bytes dynamic, Bytes strings, cons
     return out;
 }
 
-void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts, NativeImports* imports) {
+void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts, NativeImports* imports,
+               bool plugin) {
     if (dynamic.size() % 16 || dynamic.size() > 65536)
         throw std::runtime_error("invalid_dynamic");
     std::map<uint64_t, uint64_t> tags;
@@ -236,6 +237,8 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
         else {
             if ((tag == 12 || tag == 25 || tag == 27 || tag == 32 || tag == 33) && tags.contains(tag))
                 throw std::runtime_error("duplicate_initializer_tag");
+            if (plugin && (tag == 13 || tag == 26 || tag == 28) && tags.contains(tag))
+                throw std::runtime_error("duplicate_finalizer_tag");
             if (tags.contains(tag) &&
                 (tag == 2 || tag == 7 || tag == 8 || tag == 9 || tag == 20 || tag == 23))
                 duplicate_relocation_tag = true;
@@ -261,27 +264,32 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
     // DT_INIT, DT_INIT_ARRAY and DT_PREINIT_ARRAY (including size tags).
     m.has_initializers = tags.contains(12) || tags.contains(25) || tags.contains(27) ||
                          tags.contains(32) || tags.contains(33);
-    // DT_INIT is a code address. DT_INIT_ARRAY is a range of pointers
-    // whose final values can only be checked after applying relocations.
-    if (tags.contains(12)) {
-        m.init = tags.at(12);
-        if (!std::any_of(m.segments.begin(), m.segments.end(), [&](const Segment& s) {
-                return (s.flags & 1) && *m.init >= s.vaddr && *m.init - s.vaddr < s.filesz;
+    // DT_INIT/DT_FINI are code addresses. The corresponding arrays contain
+    // pointers whose final targets must be checked after relocation.
+    auto lifecycle = [&](bool fini) {
+        const auto direct = fini ? 13 : 12, array = fini ? 26 : 25, size = fini ? 28 : 27;
+        if (tags.contains(direct)) {
+            const auto target = tags.at(direct);
+            if (std::ranges::none_of(m.segments, [&](const Segment& s) {
+                    return (s.flags & 1) && target >= s.vaddr && target - s.vaddr < s.filesz;
+                }))
+                throw std::runtime_error(fini ? "invalid_finalizer" : "invalid_initializer");
+            (fini ? m.fini : m.init) = target;
+        }
+        if (tags.contains(array) != tags.contains(size))
+            throw std::runtime_error(fini ? "missing_finalizer_tag" : "missing_initializer_tag");
+        if (!tags.contains(size) || !tags.at(size)) return;
+        const auto address = tags.at(array), bytes = tags.at(size);
+        if (bytes % 8 || bytes > 65536 || std::ranges::none_of(m.segments, [&](const Segment& s) {
+                return (s.flags & 4) && address >= s.vaddr && bytes <= s.memsz &&
+                       address - s.vaddr <= s.memsz - bytes;
             }))
-            throw std::runtime_error("invalid_initializer");
-    }
-    if (tags.contains(25) != tags.contains(27))
-        throw std::runtime_error("missing_initializer_tag");
-    if (tags.contains(25) && tags.at(27)) {
-        m.init_array = tags.at(25);
-        m.init_array_size = tags.at(27);
-        if (m.init_array_size % 8 || m.init_array_size > 65536 ||
-            !std::any_of(m.segments.begin(), m.segments.end(), [&](const Segment& s) {
-                return (s.flags & 4) && *m.init_array >= s.vaddr && s.memsz >= m.init_array_size &&
-                       *m.init_array - s.vaddr <= s.memsz - m.init_array_size;
-            }))
-            throw std::runtime_error("invalid_initializer_array");
-    }
+            throw std::runtime_error(fini ? "invalid_finalizer_array" : "invalid_initializer_array");
+        (fini ? m.fini_array : m.init_array) = address;
+        (fini ? m.fini_array_size : m.init_array_size) = bytes;
+    };
+    lifecycle(false);
+    if (plugin) lifecycle(true);
     m.unsupported_preinit = tags.contains(32) != tags.contains(33) || (tags.contains(33) && tags.at(33));
     m.bind_now = tags.contains(24) || (tags[30] & 8) || (tags[0x6ffffffb] & 1);
     m.versioned = tags.contains(0x6ffffff0) || tags.contains(0x6ffffffc) || tags.contains(0x6ffffffe);
@@ -413,7 +421,8 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
     }
 }
 
-Module parse(Bytes file, bool main_program, RelocationInventory* counts, NativeImports* imports = nullptr) {
+Module parse(Bytes file, bool main_program, RelocationInventory* counts, NativeImports* imports = nullptr,
+             bool plugin = false) {
     Wrapper wrapper(file);
     Bytes elf = wrapper.elf;
     auto type = get<uint16_t>(elf, 16);
@@ -478,7 +487,7 @@ Module parse(Bytes file, bool main_program, RelocationInventory* counts, NativeI
         return offset;
     };
     if (m.tls && m.tls->filesz) m.tls->offset = physical(*m.tls);
-    if (dynamic) inventory(m, file, range(file, physical(*dynamic), dynamic->filesz), counts, imports);
+    if (dynamic) inventory(m, file, range(file, physical(*dynamic), dynamic->filesz), counts, imports, plugin);
     return m;
 }
 }
@@ -490,6 +499,17 @@ Module inspect(Bytes file, bool main_program) {
 Module inspect_scoped(Bytes file, NativeImports& imports, bool main_program) {
     imports = {};
     return parse(file, main_program, nullptr, &imports);
+}
+
+bool valid_plugin_path(std::string_view path) {
+    constexpr std::string_view root = "Media/Plugins/";
+    return path.starts_with(root) && path.ends_with(".prx") && path.size() <= root.size() + 255 &&
+           path.size() > root.size() + 4 && valid_name(path.substr(root.size(), path.size() - root.size() - 4));
+}
+
+Module inspect_plugin(Bytes file, NativeImports& imports) {
+    imports = {};
+    return parse(file, false, nullptr, &imports, true);
 }
 
 RelocationInventory count_relocations(Bytes file, NativeImports& imports) {

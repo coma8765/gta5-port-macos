@@ -109,6 +109,11 @@ struct Plan {
     std::set<std::string> stateless_dependencies; // validated runtime profiles
 };
 Plan plan_typed(std::string entry, const Reader&, const LinkOptions&);
+// A plugin borrows resident startup exports without relinking those images.
+// The caller owns the guest mapping and rejects plans with blockers.
+bool valid_plugin_path(std::string_view path);
+Plan plan_plugin(std::string path, std::span<const uint8_t> file, uint64_t bias,
+                 const LinkOptions&, std::span<const Mapping> resident = {});
 Plan plan(std::string entry, const Reader&);
 // Legacy matches are diagnostic only. Use plan_typed for runtime bindings.
 Plan plan(std::string entry, const Reader&, const std::map<std::string, uint64_t>& services);

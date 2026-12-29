@@ -80,6 +80,11 @@ public:
         }
     }
 
+    // Use the same session providers for the lifetime of a loaded guest PRX.
+    ServiceRegistry for_targets(const std::map<uint64_t, const loader::Binding*>& targets) const {
+        return {random, counter, system, intent, heap, targets, files};
+    }
+
     static std::optional<Handler> resolve(const loader::Binding& b, uint64_t pc) {
         if (!pc || pc == UINT64_MAX || !b.required.module) return {};
         if (auto query = services::agc_size_query(b, pc)) return Handler{Op::size, *query};

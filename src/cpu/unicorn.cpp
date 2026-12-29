@@ -1387,19 +1387,33 @@ public:
     // Check the original access before MMIO-style alignment or splitting.
     // Unicorn still reports some vector stores as separate writes. Preserve
     // up to one 64-byte operand across fragments of the same instruction.
-    uint64_t tail_end{};
+    struct Tail {
+        CheckedEngine* owner;
+        uint64_t end;
+        uc_hook hook{};
+    };
+    // Stable hook contexts. Each image can end at a different byte of an
+    // otherwise private Unicorn page. FEX never maps the padded page.
+    std::map<uint64_t, Tail> tails;
+    uint64_t saved_end{};
+
+    bool is_tail(uint64_t start, uint64_t end) const {
+        const auto it = tails.find(start);
+        return it != tails.end() && it->second.end == end;
+    }
 
     // Checked operations bypass the Unicorn tail hook. The host page
-    // exists, but guest access ends at tail_end. Report the first denied
+    // exists, but guest access ends at the tail. Report the first denied
     // byte just as tail_access does for ordinary loads and stores.
     VectorStep tail_fault(VectorStep step) const {
-        if (!tail_end || !step.fault || !step.detail ||
-            (*step.fault >> 12) != (tail_end >> 12)) return step;
+        if (tails.empty() || !step.fault || !step.detail) return step;
+        const auto tail = tails.find(*step.fault & ~uint64_t{4095});
+        if (tail == tails.end()) return step;
         const std::string_view detail(step.detail);
         if (detail == "write_unmapped") step.detail = "write_protected";
         else if (detail == "read_unmapped") step.detail = "read_protected";
         else return step;
-        step.fault = std::max(*step.fault, tail_end);
+        step.fault = std::max(*step.fault, tail->second.end);
         return step;
     }
     std::array<uint8_t, 64> saved{};
@@ -1418,47 +1432,61 @@ public:
 #ifdef UC_X86_PAIRED_STORES
         if (paired_stores) { saved_bytes = count; return; }
 #endif
-        saved_start = count ? tail_end - count : UINT64_MAX;
+        saved_start = count ? saved_end - count : UINT64_MAX;
     }
 
     uint64_t saved_tail() const {
 #ifdef UC_X86_PAIRED_STORES
         if (paired_stores) return saved_bytes;
 #endif
-        return saved_start == UINT64_MAX ? 0 : tail_end - saved_start;
+        return saved_start == UINT64_MAX ? 0 : saved_end - saved_start;
     }
 
     static void tail_access(uc_engine* uc, uc_mem_type type, uint64_t address, int width,
                             int64_t, void* arg) {
-        auto& self = *static_cast<CheckedEngine*>(arg);
+        const auto& tail = *static_cast<Tail*>(arg);
+        auto& self = *tail.owner;
         // uc_emu_stop can finish the current store, including the valid
         // prefix of a rejected operand. Snapshot that prefix first.
-        if (type == UC_MEM_WRITE && address < self.tail_end && !self.saved_tail()) {
-            const auto count = self.tail_end - address;
+        if (type == UC_MEM_WRITE && address < tail.end && !self.saved_tail()) {
+            const auto count = tail.end - address;
             if (count > self.saved.size() ||
                 uc_mem_read(uc, address, self.saved.data(), count) != UC_ERR_OK) {
                 self.halt(Reason::fault, "tail_snapshot_failed");
                 return;
             }
+            self.saved_end = tail.end;
             self.save_tail(count);
         }
-        if (address < self.tail_end && uint64_t(width) <= self.tail_end - address) return;
+        if (address < tail.end && uint64_t(width) <= tail.end - address) return;
         if (type == UC_MEM_WRITE) self.rejected_tail_write = true;
-        if (!self.fault_address) self.fault_address = std::max(address, self.tail_end);
+        if (!self.fault_address) self.fault_address = std::max(address, tail.end);
         self.halt(Reason::fault, type == UC_MEM_WRITE ? "write_protected" : "read_protected");
     }
 
     void map_tail(uint64_t address, uint64_t size) override {
-        if (tail_end || address % 4096 || address > UINT64_MAX - 4096 || !size || size >= 4096)
+        if (address % 4096 || address > UINT64_MAX - 4096 || !size || size >= 4096 ||
+            checked.device_page(address))
             throw std::invalid_argument("invalid_tail");
-        if (checked.device_page(address)) throw std::invalid_argument("invalid_tail");
-        tail_end = address + size;
-        check(uc_mem_map(engine.get(), address, 4096, UC_PROT_READ | UC_PROT_WRITE));
-        uc_hook hook;
-        check(uc_hook_add(engine.get(), &hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
-                          reinterpret_cast<void*>(tail_access), this,
-                          tail_end > saved.size() ? tail_end - saved.size() : 0, address + 4095));
-        checked.record(address, size, 6);
+        const auto end = address + size;
+        auto [it, added] = tails.emplace(address, Tail{this, end});
+        if (!added) throw std::invalid_argument("invalid_tail");
+        try {
+            checked.record(address, size, 6, [&] {
+                check(uc_mem_map(engine.get(), address, 4096, UC_PROT_READ | UC_PROT_WRITE));
+                auto& tail = it->second;
+                const auto status = uc_hook_add(engine.get(), &tail.hook, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                    reinterpret_cast<void*>(tail_access), &tail,
+                    end > saved.size() ? end - saved.size() : 0, address + 4095);
+                if (status != UC_ERR_OK) {
+                    check(uc_mem_unmap(engine.get(), address, 4096));
+                    check(status);
+                }
+            });
+        } catch (...) {
+            tails.erase(it);
+            throw;
+        }
 #ifdef PS5_ARM_SERVICE_PROBE
         ++service_mutations;
 #endif
@@ -2143,8 +2171,8 @@ public:
 
 #ifdef PS5_NATIVE_CHECKED_RET
     const char* checked_return_mapping(uint64_t pc, uint64_t rsp, uint64_t stop) {
-        if (tail_end && rsp >= (tail_end > saved.size() ? tail_end - saved.size() : 0) &&
-            rsp <= (tail_end & ~uint64_t{4095}) + 4095)
+        const auto tail = tails.lower_bound(rsp & ~uint64_t{4095});
+        if (tail != tails.end() && (rsp >= tail->second.end || tail->second.end - rsp <= saved.size()))
             return "tail";
         if (gpu_failure || pending_access(rsp, 8) || (uma_reads && uma_reads->overlaps(rsp, 8))) return "gpu";
         if (!checked.ordinary_data(rsp, 8, false)) return "stack_mapping";
@@ -2611,7 +2639,7 @@ public:
         // the saved bytes belong to a store that already completed.
         if (saved_tail() && (rejected_tail_write || result == UC_ERR_WRITE_UNMAPPED ||
                             result == UC_ERR_WRITE_PROT))
-            write(tail_end - saved_tail(), std::span(saved).first(saved_tail()));
+            write(saved_end - saved_tail(), std::span(saved).first(saved_tail()));
         if (resident != context) check(uc_context_save(engine.get(), context));
         executing = false;
         const auto regs = state();
@@ -2912,19 +2940,35 @@ protected:
 #endif
 public:
     void unmap_data(uint64_t address, uint64_t size) override {
+        unmap(address, size, false);
+    }
+    void unmap_module_segment(uint64_t address, uint64_t size) override {
+        if (executing) throw std::logic_error("module_unmap_during_execution");
+        unmap(address, size, true);
+    }
+
+private:
+    void unmap(uint64_t address, uint64_t size, bool module) {
         if (retirement_depth) throw std::logic_error("unmap_during_retirement");
         join_gpu("mapping");
-        // Only ordinary data may be removed. GPU-visible fragments must
-        // remain aligned for protect_data during checkpoint restoration.
         auto& layout = checked.mappings;
         const auto region = layout.upper_bound(address);
-        if (!size || (address | size) % 4096 || region == layout.end() ||
-            region->second.start > address || size > region->first - address ||
-            (region->second.gpu != CheckedMemory::gpu_only && !checked.ordinary_data(address, size, false)))
-            throw std::invalid_argument("invalid_data_unmap");
+        if (!size || address % 4096 || region == layout.end() ||
+            region->second.start > address || size > region->first - address)
+            throw std::invalid_argument(module ? "invalid_module_unmap" : "invalid_data_unmap");
         const auto original = region->second;
-        if (original.gpu && (address | size) % (16 * 1024))
+        if (module) {
+            if (original.start != address || region->first != address + size || original.gpu ||
+                (size % 4096 && !is_tail(address, region->first)) ||
+                ((original.flags & 3) != 1 && original.flags != 4 && original.flags != 6))
+                throw std::invalid_argument("invalid_module_unmap");
+        } else if (size % 4096 ||
+                   (original.gpu != CheckedMemory::gpu_only && !checked.ordinary_data(address, size, false)) ||
+                   (original.gpu && (address | size) % (16 * 1024))) {
+            // GPU-visible fragments must remain aligned for protect_data
+            // during checkpoint restoration. Never detach code as data.
             throw std::invalid_argument("invalid_data_unmap");
+        }
 
         // Prepare both surviving records before changing the backend. The
         // checkpoint visitor serializes this same exclusive-end map.
@@ -2937,10 +2981,25 @@ public:
         auto detach = [&] {
             if (!original.device) check(uc_mem_unmap(engine.get(), address, size));
         };
+        // Flush while the backing is live. A cached branch to unloaded
+        // code must fault even before a replacement image is installed.
+        check(uc_ctl_flush_tlb(engine.get()));
+        check(uc_ctl_flush_tb(engine.get()));
+        if (size % 4096) {
+            // A partial mapping owns its whole private page and access hook.
+            const auto tail = tails.find(address);
+            check(uc_mem_unmap(engine.get(), address, 4096));
+            check(uc_hook_del(engine.get(), tail->second.hook));
+            tails.erase(tail);
+        } else
 #ifdef PS5_FEXCORE
         if (shared_memory) {
-            if (executor) executor->invalidate_jump_pages();
-            shared_memory->unmap_data(address, size, detach);
+            if (executor) {
+                if (original.flags & 1) executor->invalidate(address, size);
+                else executor->invalidate_jump_pages();
+            }
+            if (module) shared_memory->unmap_module_segment(address, size, detach);
+            else shared_memory->unmap_data(address, size, detach);
         } else
 #endif
         {
@@ -2957,8 +3016,6 @@ public:
         ++service_mutations;
 #endif
         checked.invalidate_text();
-        check(uc_ctl_flush_tlb(engine.get()));
-        check(uc_ctl_flush_tb(engine.get()));
     }
 };
 

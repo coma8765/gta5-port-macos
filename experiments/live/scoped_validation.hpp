@@ -391,6 +391,17 @@ public:
     }
     // Only call at sites with a known zero-on-success contract.
     void provider_error() { calls[next].rejected = true; }
+    // A guest module may call other services before returning. Update the
+    // original attempt only if it still belongs to the retained history.
+    void callback_result(uint64_t event, uint32_t value) {
+        for (size_t i = 1; i <= count; ++i) {
+            auto& call = calls[(next + calls.size() - i) % calls.size()];
+            if (call.event != event) continue;
+            call.returned = true;
+            call.result = value;
+            return;
+        }
+    }
     void returned(uint64_t result) {
         auto& c = calls[next];
         c.returned = true;

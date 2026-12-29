@@ -14,9 +14,10 @@ struct Constructor {
     std::string_view owner;
 };
 
-// Resolve the loader-owned steps against relocated, file-backed guest code.
+// Resolve loader-owned calls against relocated, file-backed guest code.
+// Finalization visits the array in reverse, then DT_FINI.
 std::vector<Constructor> startup_constructors(cpu::Engine&, const loader::Plan&,
-                                              std::span<const loader::ModuleStartup>);
+                                              std::span<const loader::ModuleStartup>, bool finalize = false);
 
 // The owner verifies the call site, reserves the byte following the trap
 // and writes RET there. Omission retains stop-before-handler behavior.

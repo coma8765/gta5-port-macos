@@ -306,7 +306,7 @@ void validate_writes(const Mapping& image) {
 }
 
 void link(Plan& plan, const LinkOptions& options, const LegacyServices& services,
-          const NativeImports& scoped) {
+          const NativeImports& scoped, PluginResidents resident) {
     auto imports = collect_imports(plan);
     LinkOptions native;
     const bool profile = options.scoped_native || options.select_requested_dependencies ||
@@ -323,7 +323,7 @@ void link(Plan& plan, const LinkOptions& options, const LegacyServices& services
             for (const auto& image : plan.modules) {
                 const auto& tags = &image == &plan.modules.front() ? scoped : image.native_imports;
                 auto& local = qualified[&image];
-                error = qualify_scoped(plan, image, tags, options, local, addresses);
+                error = qualify_scoped(plan, image, tags, options, local, addresses, resident);
                 if (!error.empty()) break;
                 if (!qualify(imports, local.runtime)) {
                     error = "invalid_import_metadata";
