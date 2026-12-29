@@ -45,6 +45,9 @@
 
 #if (defined(PS5_ARM_SERVICE_RESUME) || defined(PS5_ARM_COLD_OWNER)) && defined(PS5_NATIVE_CHECKED_RET) && !defined(PS5_FEX_REPLAY) && !defined(PS5_ARM_TRACE_FRAME) && !defined(PS5_ARM_WINDOW_REPLAY)
 #define PS5_NATIVE_COMPILED_SERVICES 1
+#ifdef PS5_ARM_NATIVE_HEADER
+#define PS5_NATIVE_SCOPED_RET 1
+#endif
 #endif
 
 #if __has_include(<unicorn/x86-resident-dispatch.h>)
@@ -572,6 +575,15 @@ protected:
     uint64_t service_mutations{};
 #endif
     uint64_t checked_deadline_reads{}, checked_deadline_bypasses{};
+#ifdef PS5_NATIVE_SCOPED_RET
+    struct ScopedReturn {
+        unsigned thread;
+        Exit trap;
+        uint64_t caller;
+    };
+    std::optional<ScopedReturn> scoped_return;
+    uint64_t service_epoch{};
+#endif
 #ifdef PS5_ARM_SERVICE_RESUME
     FexExecutor::Controls offered_controls{}, checked_controls{};
     void clear_controls() { offered_controls = checked_controls = {}; }
@@ -2303,6 +2315,10 @@ public:
     template<bool PrimaryFex>
     Exit run_quantum(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop,
                      [[maybe_unused]] arm_native::ScalarRun* scalar = nullptr) {
+#ifdef PS5_NATIVE_SCOPED_RET
+        // Consume even on rotation, cancellation or a zero budget.
+        auto offer = std::exchange(scoped_return, std::nullopt);
+#endif
         if (gpu_failure) std::rethrow_exception(gpu_failure);
         auto& t = threads.at(thread);
         auto* context = t.saved.get();
@@ -2343,6 +2359,16 @@ public:
             if (std::atomic_ref(cancelled).load()) return {Reason::cancelled, state(), "cancelled"};
             if (deadline_expired(limit)) return {Reason::cancelled, state(), "deadline"};
         }
+#endif
+#ifdef PS5_NATIVE_SCOPED_RET
+        // Scoped execution has no stop at the caller. The validator debits
+        // remaining once on success. Restore the ordinary checkpoint below
+        // and execute the rest of this same quantum.
+        if (offer && offer->thread == thread && !stop && !scalar && budget > 1 &&
+            service_epoch == shared_memory->text_epoch() && resident_owner(thread) &&
+            (!retire || shared_memory->has_gpu_fences()) &&
+            CheckedEngine::try_checked_service_ret(thread, budget, limit, offer->caller, offer->trap))
+            executor->record_scoped_return();
 #endif
         executing = true;
         deadline = limit;
@@ -3144,6 +3170,13 @@ public:
         std::memcpy(out.data(), code, out.size());
         return true;
     }
+#ifdef PS5_NATIVE_SCOPED_RET
+    void offer_scoped_return(unsigned thread, const Exit& trap, uint64_t caller) {
+        if (paused_at_service && admitted && thread < first_child && resident_owner(thread) &&
+            service_epoch == pages.text_epoch())
+            scoped_return.emplace(ScopedReturn{thread, trap, caller});
+    }
+#endif
     Exit run_with_scalar(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop,
                          NativeScalarService& calls) override {
 #ifdef PS5_NATIVE_COMPILED_SERVICES
@@ -3384,6 +3417,9 @@ private:
         native.end(budget - unspent(), result.reason == Reason::budget);
 #ifdef PS5_ARM_OWNER
         paused_at_service = result.reason == Reason::service && result.detail == "int3";
+#ifdef PS5_NATIVE_SCOPED_RET
+        if (paused_at_service) service_epoch = pages.text_epoch();
+#endif
 #ifdef PS5_ARM_SERVICE_PROBE
         if (paused_at_service) observation.paused = result.state;
 #endif
@@ -3495,6 +3531,17 @@ bool arm_session_active(const Engine& engine) {
     (void)engine;
 #endif
     return false;
+}
+
+void offer_scoped_return(Engine& engine, unsigned thread, const Exit& trap, uint64_t caller) {
+#ifdef PS5_NATIVE_SCOPED_RET
+    if (auto* fex = dynamic_cast<FexEngine*>(&engine)) fex->offer_scoped_return(thread, trap, caller);
+#else
+    (void)engine;
+    (void)thread;
+    (void)trap;
+    (void)caller;
+#endif
 }
 
 bool prepare_arm_session(Engine& engine, Clock::time_point limit) {

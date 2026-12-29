@@ -15,4 +15,7 @@ bool arm_diagnostic_build();
 // A first-touch owner validates each new PC before publishing its leaf.
 bool arm_session_active(const Engine&);
 bool prepare_arm_session(Engine&, std::chrono::steady_clock::time_point);
+// Offer a completed scoped import for the next quantum only. No guest
+// state changes until the owner revalidates the live RET and stack slot.
+void offer_scoped_return(Engine&, unsigned thread, const Exit&, uint64_t caller);
 }

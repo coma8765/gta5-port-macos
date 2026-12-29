@@ -57,6 +57,7 @@ public:
     bool write_pending(int reg, uint64_t value);
 #ifdef PS5_ARM_NATIVE_HEADER
     bool arm_direct_memory() const;
+    void record_scoped_return();
     bool prepare_arm_session(uint8_t&, std::chrono::steady_clock::time_point);
     struct Controls { uint64_t pc{}; uint32_t flags{}, mxcsr{}; uint64_t tls{}; };
     Boundary run_native(uc_engine*, Run&, Controls&);

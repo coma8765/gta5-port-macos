@@ -759,6 +759,7 @@ struct FexExecutor::Impl {
     std::unique_ptr<arm_native::Dispatcher> arm;
     uint64_t owner_runs{}, adapter_runs{}, fallback_requests{};
     uint64_t fex_retired{};
+    uint64_t scoped_returns{}, empty_stub_returns{}, guarded_stub_returns{};
     void report_progress(const char* kind) const {
         const auto& p = arm->progress;
         std::fprintf(stderr, "ARM_CHECKED_%s requests=%llu entries=%llu native_charges=%llu "
@@ -1733,7 +1734,21 @@ struct FexExecutor::Impl {
 #ifdef FEXCORE_CHECKED_VEX_V1
             if (retired) attempt.resume_native = false;
 #endif
-            if (detailed_timing) arm->fallback(r.pc, retired);
+            if (detailed_timing) {
+                arm->fallback(r.pc, retired);
+                // Count the INT3/C3 shape across all sites, including refills
+                // and sites below the top-N cutoff. This is not a binding proof.
+                if (!retired && r.pc) {
+                    const auto* op = memory.text(r.pc);
+                    if (op && *op == 0xc3) {
+                        const auto* prev = memory.text(r.pc - 1);
+                        if (prev && *prev == 0xcc) {
+                            ++empty_stub_returns;
+                            guarded_stub_returns += run.GuardExit == 3;
+                        }
+                    }
+                }
+            }
         }
 #endif
         native += retired;
@@ -2619,6 +2634,9 @@ void FexExecutor::frame(uint64_t sequence) {
         auto& a = *x.arm;
         if (x.detailed_timing) {
             a.report_fallbacks(sequence);
+            std::fprintf(stderr, "ARM_SCOPED_RET %llu %llu\n", sequence, x.scoped_returns);
+            std::fprintf(stderr, "ARM_STUB_RET %llu %llu %llu\n",
+                         sequence, x.empty_stub_returns, x.guarded_stub_returns);
             std::fprintf(stderr, "ARM_OWNER %llu %llu %llu %llu\n",
                          sequence, x.owner_runs, x.adapter_runs, x.fallback_requests);
             std::fprintf(stderr, "ARM_DUE %llu %llu %llu\n",
@@ -2672,6 +2690,13 @@ void FexExecutor::frame(uint64_t sequence) {
     );
 }
 #ifdef PS5_ARM_NATIVE_HEADER
+void FexExecutor::record_scoped_return() {
+    // The host completed one control transfer. Keep it out of the
+    // reference instruction remainder without adding a dispatch.
+    ++impl->jumps;
+    ++impl->scoped_returns;
+}
+
 bool FexExecutor::arm_direct_memory() const {
     return impl->arm && impl->arm->direct_memory;
 }
