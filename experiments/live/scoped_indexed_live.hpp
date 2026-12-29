@@ -117,6 +117,12 @@ public:
           raster(tools && !resumed ? IndexedRasterQueue::initial() : IndexedRasterQueue{}),
           retained(std::move(renderer)) {}
 
+    // The scoped archive identity distinguishes indexed sessions. Leave
+    // the no-tools wire unchanged and never serialize compiler objects.
+    void checkpoint(auto& ar, uint32_t graphics_serial) {
+        if (tools) raster.checkpoint(ar,graphics_serial);
+    }
+
     void suspend(uint32_t serial) {
         if (tools) raster = IndexedRasterQueue::after_suspend(serial);
     }

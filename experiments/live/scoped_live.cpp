@@ -189,7 +189,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              const services::ScopedProcess& process, const content::Tree& tree,
              const content::Application& application, Progress& progress,
              const std::atomic_bool& interrupted, const Checkpoints& options, const SessionHeap& layout,
-             Window* host) {
+             Window* host, const std::optional<IndexedCompilerTools>& indexed_tools) {
     using scoped_detail::check;
     std::optional<ScopedCpuTiming> timing;
     if (options.skip_draw_flips || ScopedCpuTiming::enabled()) timing.emplace(progress.calls, progress.indexed_flips, progress.chain_flips);
@@ -264,7 +264,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::Counter counter;
     services::Heap heap;
     std::stop_source file_stop;
-    const auto indexed_tools = indexed_live_tools();
     IndexedLiveQueue indexed_queue(indexed_tools,bool(options.load),file_stop.get_token(),
                                    live_mixed_renderer(indexed_tools));
     services::GuestFiles files(tree, file_stop.get_token());
@@ -506,6 +505,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
            cxx, vm, direct, mappings, video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json, json_init,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches);
+        indexed_queue.checkpoint(ar,progress.serials[0]);
         if (options.render) ar(suspended_serial);
         video.validate_checkpoint(engine, mappings);
         if (mapper.amm_base && !vm.contains(mapper.amm_base, mapper.window))
@@ -1665,6 +1665,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         const auto libc = read_planned_module(*tree, path, remaining);
         if (!image || !libc) throw std::runtime_error("missing_scoped_module");
         services::NativeObjects objects(*libc, object_base);
+        const auto indexed_tools = indexed_live_tools();
         checkpoint::Hash hash;
         auto module = [&](std::string_view name, const auto& data) {
             if (options.enabled() && data) {
@@ -1688,6 +1689,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             hash.string("PS5STATE/4/scoped-abi2/services43-np-callbacks/unicorn-2.1.4/x86_64");
             if (options.render) hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
+            if (indexed_tools) hash.string("indexed-raster-v1");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");
@@ -1721,7 +1723,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         try {
             if (!options.prepare_only)
                 execute(*engine, plan, startup, objects, cxx, process, *tree, application, progress,
-                        interrupted, options, layout, host);
+                        interrupted, options, layout, host, indexed_tools);
         } catch (...) {
             if (progress.menu.enabled()) engine->profile_frame(progress.menu.sequence);
             if (progress.stream) progress.stream->finish();
