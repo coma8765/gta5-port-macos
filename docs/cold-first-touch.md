@@ -1,0 +1,308 @@
+# First-touch owner (#1125)
+
+Enable `PS5_EXPERIMENT_ARM_COLD=1` in a generic Release arm64 build with
+the checked FEX frontend, checked IR and vector support. Leave both
+precompiled headers empty. The checked engine must be continuous and
+primary. A linked program or an inversion study retains its existing route.
+The compiler accepts no external ARM payload. A failed JIT allocation
+reports `ARM_COLD_UNAVAILABLE` and leaves execution with checked FEX.
+
+A session owns one 16 MiB MAP_JIT slab and a bounded index of 131,072
+positive and negative records. Decode begins at a reached guest PC.
+Each block ends at a transfer, data operation, service, unsupported
+instruction or 16 instructions. Both halves of an instruction crossing
+a page require immutable executable access. Publication copies only
+compiler-generated words under JIT write protection and synchronizes
+the instruction cache. A text generation change revokes every entry before
+space is reused. Exhaustion uses checked execution.
+
+The supported subset includes 32/64-bit MOV, LEA, register and immediate
+arithmetic, direct and conditional jumps and register JMP. A single
+naturally aligned RAM operand uses the existing page-rights and GPU checks,
+then an acquire load or release store. The owner reconstructs arithmetic
+flags from the final definition. It leaves TLS, SIMD and FP state with
+the existing engine. Finite requests retain their original poll cadence.
+Unlimited native work checks cancellation at block boundaries.
+
+The owner lends checked FEX one instruction at an unsupported PC. A refill
+can retry the same PC. No progress and no new proof returns control to
+the existing precise reference adapter. An INT3 advances the resume PC
+exactly once. Cumulative `ARM_COLD` rows separate native charges, checked
+attempts, memory denials and compile and publication time. Combine them
+with `FEX_COMPILE` and `FEX_FRAME` for checked compiler and reference costs.
+The optional trace sink receives monotonic intervals and miss reasons.
+
+Build `cold_guest_test` and `fex_frontend_chain_test`, then run
+`ctest --test-dir build -R '^cpu.cold_(guest|first_touch)$' --repeat until-fail:2`.
+The fixture checks the disabled control, LAHF handoff, service resume,
+direct loops, cancellation, SIMD continuity, invalid instructions, precise
+faults, prefix cuts and a second-page rewrite. The direct-loop sample
+covers 31 batches of 8,192 iterations. In a shared-host diagnostic the
+initial C5 test emitted three blocks (80 bytes) and recorded one negative
+lookup, one checked attempt and one reference charge. The warm loop
+retired 761,856 native instructions without further compilation or
+checked calls. Application startup and frame costs remain unqualified.
+
+## Native links (#1126)
+
+The same opt-in now includes relative CALL, register CALL and near RET.
+A call validates its full aligned stack write before pushing a return
+PC. RET reads the live stack slot, validates the target and commits RSP.
+Each indirect site caches two guest PCs and their verified entries.
+Overflow uses the bounded index. A direct edge retains the destination
+entry for each successor. Only unconditional and final-ZF register-only
+self-loops branch inside emitted code. Those loops poll the cancellation
+byte and honor the original charge limit. Other edges stay in the native
+owner and call an emitted leaf.
+
+Workers transfer ownership synchronously. No job retains an entry when
+the next job starts. Index keys encode normal or single-step mode, and
+every record carries the executable generation. Old records reset lazily
+before reuse. The table drops stale records under capacity pressure.
+`ARM_COLD_LINKS` counts generated invocations separately from logical
+block visits, including visits linked within one invocation. Use the
+invocation count for native calls when comparing against checked calls.
+
+Run `cpu.cold_links` and `cold_links_test --benchmark` from the same build.
+The unlinked control uses the same emitter with lookup caches disabled
+and a single iteration per leaf. These shared-host diagnostics used 31
+alternating pairs on an Apple M3 Pro. Times are microseconds per batch.
+
+| Case | Unlinked median / p95 | Linked median / p95 |
+|---|---:|---:|
+| Direct loop | 75.750 / 79.417 | 16.208 / 16.458 |
+| Register CALL, one target | 390.125 / 818.458 | 283.375 / 496.958 |
+| Alternating two targets | 371.459 / 848.542 | 292.250 / 516.542 |
+| Cycling 32 targets | 379.500 / 971.250 | 351.833 / 673.084 |
+| Two worker transfers with invalidation | 22.792 / 46.125 | 24.042 / 44.459 |
+
+The four branch rows measure thread CPU for 8,192 iterations including
+the loop work and final state checks. The worker row measures wall time
+for two handoffs and recompilation. It shows no median improvement.
+The engine fixture separately verified one emitted invocation per warm
+batch and zero further checked calls. These fixtures do not measure
+gameplay dispatcher share.
+
+## Cold memory, services and workers (#1127)
+
+The same opt-in reuses the generated owner's host-worker and GPU retirement
+paths. The first guest runs on the caller. Each runnable child gets one
+persistent host thread. A timer, queue wait or parked import keeps its
+worker until retirement or explicit release. GPU callbacks borrow the
+caller synchronously. Guest quanta remain serialized.
+
+```text
+Cold owner
+  MOV / CALL / RET -> dispatch-local RW range -> full-width access
+                       miss -> checked window -> decline at exact PC
+  E8 -> FF25 -> live slot, stack and helper policy
+                       hit -> update XMM0 -> checked RET -> continuation
+                       declined -> INT3 with pushed return
+                       interrupted after effect -> pending C3
+  child -> persistent worker -> park / wake on same host -> release
+```
+
+The cold owner borrows RW ranges only for one exclusive run. Every access
+checks the full width against its range. The underlying window checks page
+rights, GPU fences, watches and mapping epochs on a miss. Unaligned MOV
+uses an ordered copy after proving all bytes. Local ranges are cleared
+before calling a service. A paused mapping change invalidates the retained
+window through the existing memory epoch. Debug assertions independently
+check borrowed pointers.
+
+The scalar path requires an admitted session, an unrestricted main-thread
+request and the runtime's validated import policy. It handles only a direct
+CALL through a RIP-relative PLT jump. The helper runs under the current
+caller, slot, stub, stack and FP checks. It updates only XMM0's low float.
+A changed return or cancellation after the effect publishes a pending RET.
+A checked instruction ends eligibility in this dispatch. Unsupported calls
+and service families keep their ordinary exits. Cumulative
+`ARM_COLD_SERVICES` records helper calls, admission declines and pending
+returns. `ARM_DEADLINE` and `ARM_DUE` count per-frame deadline reads and
+bypasses when detailed timing is enabled. Finite limits still apply.
+
+### Synthetic checks
+
+Use the checked Release build above with Unicorn checked RET support.
+Build `cold_owner_test`, `cold_threads_test` and `cold_waits_test`. Run
+`ctest --test-dir build -R '^(cpu|runtime)\.cold_(owner|threads|waits)$' --repeat until-fail:2`.
+The signed fixtures check carry across DEC, cross-page accesses, revocation,
+GPU handoff, the live vector and stack image against Unicorn, helper
+cancellation, interrupted waits and worker retirement. A 260-dispatch
+unlimited wait run had zero deadline reads and 260 entry bypasses. The
+finite control had 260 reads and zero bypasses.
+
+Use `PS5_EXPERIMENT_ARM_COLD=1` with `cold_owner_test --bench-ram` and
+`cold_owner_test --bench`. In a separate generated fixture build with
+`PS5_ARM_NATIVE_FIXTURE=ON` and `PS5_ARM_SERVICE_RESUME=ON` run
+`native_service_resume_test --bench compiled`. The table reports nine
+shared-host diagnostic medians after a warm-up. Service pairs alternated
+order. Times include the fixture loop.
+
+| Workload | Optimized | Cold |
+|---|---:|---:|
+| 1,000,003 dependent 8-byte RAM loads, thread CPU ns/load | 1.800 | 1.805 |
+| 100,000 cosf continuations, elapsed ns/call | 43.29 | 60.73 |
+
+The RAM comparison calls the optimized WindowCache and the cold range
+helper on the same shuffled 4 KiB ring. A separate build with
+`PS5_ARM_MEMORY_STATS=ON` recorded one proof and 1,000,002 reuses.
+The median time in mapping queries divided by loop thread CPU was
+0.00875%. This covers misses only. The range check stays in the loop.
+The measurement excludes initialization, GPU traffic, other mappings
+and game execution. It cannot establish the 2% gameplay goal.
+
+Both service paths completed 100,000 native returns with result bits
+`3f3d34b0`. Cold continuation took about 40% longer. The next experiment
+should separate the repeated CALL and PLT decode cost from the live
+operand checks. Keep the dynamic authorization and post-effect checks
+on every call.
+
+## Register loop promotion (#1129)
+
+Under the same cold opt-in a linked self-loop becomes eligible after
+64 taken backedges. An epoch, PC and extent hint can skip sampling.
+Both paths use a freshly decoded immutable loop. Up to seven guest
+registers stay in volatile ARM registers between iterations. Every
+exit spills the dirty values and the final arithmetic operands. The
+original stop, charge and cancellation rules apply. Calls, memory
+operations and services stay with the existing owner, including its
+checked memory windows and scalar continuation. No grant escapes.
+
+One lazy background QoS thread per session receives only copied guest
+instructions (at most 240 bytes) and identifiers. It sleeps when idle.
+Eight slots bound work in flight, including completed results. Duplicates
+coalesce and pressure defers new submissions. The owner can still run
+the baseline. On entry it takes at most one ready result, checks the
+generation and extent, copies generated words to fresh MAP_JIT space,
+synchronizes the instruction cache and publishes the replacement. Links
+point at the stable record. The session reserves at most 256 KiB of its
+existing slab for promotions. Reuse waits for a paused epoch change.
+Shutdown stops and joins the worker before releasing the slab.
+
+Run `cpu.cold_optimizer` and `cold_optimizer_test --benchmark`. The fixture
+compares all GPRs, flags, PC and remaining charge, including budget cuts.
+It also exercises an invalidated pending job across owner handoff, queue
+saturation, two simultaneous sessions, cancellation and shutdown with
+pending jobs. These shared-host Apple M3 Pro diagnostics used 31 alternating
+pairs of 8,192 iterations. Times are thread CPU microseconds per warm
+batch, reported as median / p95 / max.
+
+| Loop | Linked baseline | Promoted |
+|---|---:|---:|
+| ADD, SUB, JNZ | 17.125 / 20.083 / 20.333 | 4.792 / 6.166 / 6.209 |
+| 64-bit ADD, 32-bit XOR, SUB, JNZ | 19.334 / 24.083 / 24.084 | 7.000 / 8.833 / 8.875 |
+| MOV to R8, DEC, JNZ | 19.500 / 20.417 / 24.541 | 5.917 / 6.250 / 6.291 |
+
+Across those three `ARM_COLD_HOT` rows, peak owner submission and
+publication wall times were 20.834 and 0.333 microseconds. Each added
+80–108 bytes and cost 1.208–1.750 microseconds of worker CPU. Queue
+delay reached 27.625 microseconds. `ARM_COLD` recorded zero checked
+attempts in these cases. A single short visit might never recover
+submission cost. Worker priority and queue pressure are the current
+throttles. Application frame stalls and savings remain unqualified.
+The existing `native_graph_emit.py` produces C++ requiring a toolchain
+and linked symbols. Keep it offline until a multi-block emitter can
+prove transfer, memory and service state with comparable bounded costs.
+
+## Inspect loop eligibility (#1169)
+
+The existing C8 observer (`PS5_EXPERIMENT_ARM_COLD=1` and
+`PS5_ARM_COLD_CASE=cold` in the live process) adds three cumulative rows
+per return. No new option or title-specific input is needed. For gameplay
+subtract frame 1821 from 1940, field by field, excluding `frame`.
+
+* `ARM_COLD_ADMISSION` counts decode outcomes per executable generation.
+  Single-step variants stay separate. `transfer` covers calls, returns and
+  indirect jumps. `interior` jumps into the same leaf. `backward` counts
+  direct branches to or before the leaf start. Its `eligible` subset has
+  the self-loop and local arithmetic flags required for C9 sampling.
+  `hot` counts sites reaching 64 taken edges. `live_flags`, `other_condition`,
+  `with_memory` and `with_vector` are overlapping traits of these hot sites.
+* `ARM_COLD_SHAPES` partitions `hot`. At threshold, inspect at most eight
+  previously decoded fallthrough leaves in the same generation. A direct
+  self-loop may be eligible, lack locally defined flags or use another
+  condition. One preceding leaf gives a `two_*` category. Longer chains
+  ending at the branch count as `many`. Stop at a negative entry (`checked`),
+  control transfer, unobserved or overlapping boundary (`unknown`) or the
+  depth limit. These are structural candidates. The inspection makes no
+  memory grant and cannot prove that every intervening leaf executed.
+* `ARM_COLD_WEIGHT` counts taken edges by shape starting with edge 64.
+  Its sum plus `warmup` equals `taken`. Compare hot eligible sites against
+  `ARM_COLD_HOT` for queueing, declines, publications and optimized calls.
+  Cache hints can bypass sampling. Checked attempts come from `ARM_COLD`.
+
+Run `cpu.cold_admission` with a signed checked build, optionally adding
+`PS5_ARM_MEMORY_STATS=ON` for grant counts. The synthetic 257-trip RAM
+fixture executed two native leaves per trip with one proof and 256 reuses.
+Adding LAHF between the load and arithmetic produced 257 checked attempts
+and 257 proofs. Each case had 256 taken edges and 193 weighted edges.
+Neither queued a job. The arithmetic control queued its first job on the
+64th taken edge. Both trace modes matched Unicorn state. Promotion behavior
+is unchanged. Gameplay attribution requires a new instrumented replay.
+
+## Byte loads (#1165)
+
+The cold owner now lowers `0F B6 /r` memory sources with 32- or 64-bit
+destinations. The shared address decoder handles SIB, displacement and
+RIP-relative addressing. Compute the address before assigning an aliased
+destination. Borrow exactly one byte through the ordinary access path.
+`LDARB W8,[X1]` clears the upper bits, including for REX.W, and leaves
+flags untouched. An unavailable grant exits at the original PC. Segment
+overrides stay checked.
+
+Run `cpu.cold_movzx` for Unicorn parity, fault boundaries, truncated
+instructions, rights changes, remapping, GPU watches and fences. To time
+the same page scan, invoke `cold_movzx_test --bench` with
+`PS5_EXPERIMENT_ARM_COLD=1 PS5_FEX_PRIMARY=1 PS5_FEX_CONTINUOUS=1
+PS5_FEX_PREFIX_POLLS=1 PS5_FEX_AOT_CACHE=`. A signed Release fixture
+with memory statistics enabled compared the previous owner against this
+one on a shared Apple M3 Pro. Each process ran one warm-up and 31 timed
+scans of 4,096 bytes. Times include the arithmetic and branch on each byte.
+
+| Owner | First scan checked attempts | Median / p95 / max thread CPU µs |
+|---|---:|---:|
+| Before byte lowering | 4,097 | 380.875 / 392.333 / 397.541 |
+| Native byte load | 0 | 69.292 / 72.125 / 77.208 |
+
+The native scan used one proof and 4,095 reuses. The load stays in its own
+leaf, so the two-block cycle still requires separate promotion work.
+These synthetic results do not measure application startup or gameplay.
+
+## Widening moves (#1165)
+
+The first-touch owner extends register or memory bytes to 16, 32 or 64
+bits and words to 32 or 64 bits for MOVSX and MOVZX. REX.W MOVSXD also
+accepts a register source. A REX prefix suppresses AH through BH, even
+when all its extension bits are clear. A 16-bit destination preserves
+the other 48 bits. Every 32-bit destination clears the upper 32 bits.
+Redundant prefixes and non-widening forms stay checked.
+
+An ordinary register source folds extension into the bank load. For
+example, MOVSX EAX,AH becomes `LDRSB W8,[X0,#1]` and `STR X8,[X0]`.
+Promoted loops extract directly from resident registers and preserve
+the last arithmetic flags. A memory load still needs its own leaf and
+a grant for the exact input width. An unaligned word first proves both
+bytes and then uses the existing copy and acquire fence.
+
+Run `cpu.cold_widen` for direct bank checks, a cross-page GPU fence,
+precise denial and Unicorn comparisons at every instruction cut.
+`cpu.cold_optimizer` also tests an AH alias inside a promoted loop.
+With the same settings as the byte scan, `cold_widen_test --bench`
+sums 4,096 signed words plus a zero-extended byte per iteration.
+
+Signed Release binaries with memory statistics used the same benchmark
+object linked against the owner at `2424ca79` and the widened owner.
+The shared-host comparison reversed launch order on the second pass.
+Each process ran one warm-up and 31 timed scans. Values are thread CPU
+microseconds per scan.
+
+| Pass | Before median / p95 / max | Widened median / p95 / max |
+|---|---:|---:|
+| Before first | 915.709 / 959.084 / 978.250 | 75.625 / 76.750 / 78.375 |
+| Widened first | 837.250 / 917.750 / 973.625 | 78.333 / 89.917 / 90.541 |
+
+The first scan dropped from 12,290 checked attempts to zero. It retired
+28,672 native instructions with two memory proofs and 4,094 grant reuses.
+These numbers isolate an extension-heavy loop. Application impact still
+requires matched frame captures.

@@ -1,5 +1,6 @@
 #pragma once
 #include "fex_memory.hpp"
+#include "native_program.hpp"
 #include <array>
 #include <span>
 #include <memory>
@@ -9,7 +10,6 @@
 namespace ps5::cpu::arm_native {
 struct Machine;
 struct ScalarRun;
-struct Program;
 // Internal register convention for generated blocks only. Every direct
 // edge, resume wrapper and indirect function pointer must agree.
 #if defined(__aarch64__) && defined(__clang__)
@@ -35,24 +35,34 @@ public:
     }
 };
 
-// One guest owns the resident bank until publication to a service, a
-// different guest or the reference engine. The split SIMD and integer
-// slots are shared with checked execution, never copied between backends.
-// TLS is preserved in the guest context. Generated code cannot modify it.
-struct Bank {
-    uint64_t* gpr;
-    void* lo;
-    void* hi;
-    uint64_t pc, left, tls;
-    uint32_t flags, mxcsr;
-    bool fp_enabled;
-    uint16_t dirty{};
+// Trusted bindings for a linked program. Entry and span ordinals are
+// their indices in these tables. Machine is private to this adapter.
+struct Span { uint64_t pc; std::span<const uint8_t> bytes; };
+struct Program {
+    std::span<const Span> text;
+    std::span<const Entry> code;
+    std::span<const uint64_t> hints{};
+    std::span<const Span> bridge_text{};
+    std::span<const Entry> bridges{};
+    ProgramDescriptor descriptor{};
+    std::span<const Relocation> relocations{};
+
+    bool compatible() const;
+    bool matches(std::span<const Span>, FexMemory&) const;
 };
-enum class Exit { service, stop, yield, cancelled, invalidated, fetch, fence, unsupported };
 
 // No generated program can select a host pointer. A guest target must match
 // an entry compiled into this binary and the immutable text generation.
 class Dispatcher {
+    // The aliasing owner pins all backing tables and code, and is released
+    // after the last indexed entry and grant. Built-in tables are static.
+    std::shared_ptr<const Program> pin;
+    std::vector<const Program*> candidates;
+    void bind(std::span<const Program>);
+    uint64_t execute_resolved(Block, FexMemory&, uint64_t* regs, void* xmm, void* high,
+                              uint32_t& mxcsr, uint16_t& modified, uint32_t& flags,
+                              uint64_t& pc, uint64_t limit, uint64_t stop, uint64_t service,
+                              uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun*);
     uint64_t generation{};
     const Program* selected{};
     const Program* admitted{};
@@ -62,7 +72,7 @@ class Dispatcher {
     WindowCache windows;
     // Keep the layout independent of private build definitions.
     std::unique_ptr<class PrivateTrace> trace;
-    void index(const Program&);
+    bool index(const Program&);
     struct Residual { uint64_t calls{}, retired{}, empty{}; };
     std::unordered_map<uint64_t, Residual> residuals;
 public:
@@ -100,7 +110,13 @@ public:
     bool trace_links{};
     bool data_offsets{};
     bool direct_memory{};
+private:
+    // Explicitly supplied (including null) pins never consult a catalog.
+    bool resolve_module{};
+public:
     Dispatcher();
+    explicit Dispatcher(std::shared_ptr<const Program>);
+    static std::span<const Program> linked_programs();
     static bool only_owner_programs();
     std::span<const uint64_t> warm_sites() const;
     bool validate_generation(FexMemory&);

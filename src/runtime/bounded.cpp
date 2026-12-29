@@ -1,3 +1,6 @@
+#ifdef PS5_ARM_OUTER_CLOCK
+#include "cpu/cold_trace.hpp"
+#endif
 #include <cinttypes>
 #include "runtime/bounded.hpp"
 #include "runtime/uma_capture.hpp"
@@ -643,7 +646,7 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
 #ifdef PS5_ARM_OUTER_CLOCK
         const auto* host_timing = std::getenv("PS5_EXPERIMENT_ARM_HOST_TIMING");
         const bool measure_outer = live_progression && limits.profile_live_cpu && host_timing &&
-            std::string_view(host_timing) == "1" && cpu::arm_native_active(engine);
+            std::string_view(host_timing) == "1" && (cpu::arm_native_active(engine) || cpu::cold::trace_enabled());
         const auto* boundaries = measure_outer ? std::getenv("PS5_EXPERIMENT_ARM_OUTER_BOUNDARIES") : nullptr;
         const auto* upper = measure_outer ? std::getenv("PS5_EXPERIMENT_ARM_OUTER_UPPER") : nullptr;
         const bool upper_only = upper && std::string_view(upper) == "1";

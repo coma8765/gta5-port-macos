@@ -186,7 +186,7 @@ class GraphTest(unittest.TestCase):
         rows = [(0, '488b05f9efffff'), (16, '488905e9efffff'), (32, '488b05d5ffffff')]
         blocks, spans = inventory(rows)
         text = '\n'.join(arm.emit(blocks, spans, set(blocks), arm_runtime=True,
-                                  image_range=(BASE, 4096), offsets={(BASE, BASE+16): 9}))
+                                  image=(BASE, bytes(4096)), offsets={(BASE, BASE+16): 9}))
         self.assertEqual(text.count('m.fixed_read<'), 1)
         self.assertIn('m.fixed_read<0xff000ULL, true>()', text)
         self.assertIn('fixed_read_pages{0xff000ULL}', text)

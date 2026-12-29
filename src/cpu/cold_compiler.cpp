@@ -1,0 +1,1108 @@
+#include "cold_compiler.hpp"
+#include "cold_trace.hpp"
+#include "cold_rebuild.hpp"
+#include "cold_access.hpp"
+#include "cold_vector.hpp"
+#include "cold_profile.hpp"
+#include "fex_memory.hpp"
+#include "fex_operand.hpp"
+#include "guest_integer.hpp"
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#include <pthread/qos.h>
+#include <sys/mman.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <optional>
+#include <system_error>
+#include <thread>
+#include <unordered_map>
+
+namespace ps5::cpu::cold {
+namespace {
+constexpr uint64_t limit = 1ull<<47;
+constexpr unsigned max_insns = 16;
+uint64_t now() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Generated leaves only see the session banks, one freshly checked RAM grant
+// (or a LEA value), and a private result. No host branches to guest values.
+struct Result { uint64_t value, rhs; };
+// Only isolated vector leaves borrow X5/X6 for the split banks and Q0/Q1
+// as scratch. Integer leaves may freely clobber these caller-saved registers.
+using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*, void*, void*);
+enum class Flags { none, add, sub, logic, dec };
+enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, push, pop, service };
+enum class Tier { baseline, queued, optimized, declined };
+enum class Shape : uint8_t {
+    eligible, no_flags, condition, two_memory, two_vector, two_lea, two_other,
+    many, checked, control, unknown, depth, count
+};
+struct Block {
+    Entry entry{};
+    uint64_t generation{};
+    uint64_t end{}, target{};
+    FexOperand operand{};
+    VectorLeaf vector;
+    unsigned count{}, bits{}, condition{16};
+    Flags flags{};
+    Edge edge{};
+    bool backedge{};
+    uint8_t sampled{};
+    Shape shape{};
+    Tier tier{};
+    unsigned taken{};
+    // Direct edges use fixed taken/fallthrough slots. An indirect site
+    // uses the same space as a two-entry polymorphic cache.
+    struct Link { uint64_t pc{}; Block* block{}; };
+    Link links[2]{};
+    unsigned replace{};
+    CheckedProfile::Site* site{};
+    bool indirect() const { return edge==Edge::indirect || edge==Edge::call_reg || edge==Edge::ret; }
+};
+
+// Diagnostic only. Sample direct backward edges once at the optimizer's
+// threshold. Inspect already decoded records without fetching or installing
+// targets. A backwards jump alone does not prove that a cycle executed.
+struct Admission {
+    struct Counts {
+        uint64_t n[static_cast<unsigned>(Shape::count)]{};
+        uint64_t& operator[](Shape kind) { return n[static_cast<unsigned>(kind)]; }
+        void report(const char* tag, uint64_t frame) const {
+            auto count=[&](Shape kind) { return n[static_cast<unsigned>(kind)]; };
+            std::fprintf(stderr,"%s frame=%llu eligible=%llu no_flags=%llu condition=%llu "
+                         "two_memory=%llu two_vector=%llu two_lea=%llu two_other=%llu many=%llu "
+                         "checked=%llu control=%llu unknown=%llu depth=%llu\n",tag,frame,
+                         count(Shape::eligible),count(Shape::no_flags),count(Shape::condition),
+                         count(Shape::two_memory),count(Shape::two_vector),count(Shape::two_lea),
+                         count(Shape::two_other),count(Shape::many),count(Shape::checked),
+                         count(Shape::control),count(Shape::unknown),count(Shape::depth));
+        }
+    } sites, edges;
+    uint64_t single{}, negative{}, services{}, memory{}, vector{}, lea{}, max_length{}, other_split{},
+             transfers{}, forward{}, interior{}, backward{}, eligible{}, taken{}, warmup{}, hot{},
+             live_flags{}, other_condition{}, with_memory{}, with_vector{};
+
+    static bool ram(const Block& b) {
+        return b.vector ? b.vector.memory : b.operand.length && !b.operand.lea;
+    }
+
+    void decode(Block& b, uint64_t pc, bool step) {
+        if (step) { ++single; b.sampled=UINT8_MAX; }
+        else if (b.edge==Edge::service) ++services;
+        else if (!b.count) ++negative;
+        else if (b.vector) ++vector;
+        else if (ram(b)) ++memory;
+        else if (b.operand.lea) ++lea;
+        else if (b.edge==Edge::fallthrough) {
+            if (b.count==max_insns) ++max_length;
+            else ++other_split;
+        } else if (b.edge!=Edge::branch) ++transfers;
+        else if (b.target>=b.end) ++forward;
+        else if (b.target>pc) ++interior;
+        else {
+            ++backward;
+            eligible+=b.backedge && b.flags!=Flags::none;
+        }
+    }
+
+    Shape classify(const Block& b, uint64_t pc, const auto& index) {
+        live_flags+=b.condition!=16 && b.flags==Flags::none;
+        other_condition+=b.condition!=16 && b.condition!=4 && b.condition!=5;
+        if (b.target==pc) {
+            if (b.flags==Flags::none) return Shape::no_flags;
+            return b.backedge ? Shape::eligible : Shape::condition;
+        }
+        bool data=false, simd=false;
+        auto head=b.target;
+        for (unsigned i=0;i<8;++i) {
+            auto it=index.find(head);
+            if (it==index.end() || it->second.generation!=b.generation) return Shape::unknown;
+            const auto& part=it->second;
+            if (part.edge!=Edge::fallthrough) return Shape::control;
+            if (!part.entry) return Shape::checked;
+            if (!data && ram(part)) { ++with_memory; data=true; }
+            if (!simd && part.vector) { ++with_vector; simd=true; }
+            if (part.end>pc || part.end<=head) return Shape::unknown;
+            if (part.end==pc) {
+                if (i) return Shape::many;
+                if (simd) return Shape::two_vector;
+                if (data) return Shape::two_memory;
+                return part.operand.lea ? Shape::two_lea : Shape::two_other;
+            }
+            head=part.end;
+        }
+        return Shape::depth;
+    }
+
+    [[gnu::noinline]] void visit(Block& b, uint64_t pc, uint64_t count,
+                                 unsigned threshold, const auto& index) {
+        if (!count || b.sampled==UINT8_MAX) return;
+        taken+=count;
+        if (b.sampled<threshold) {
+            const auto early=std::min<uint64_t>(count,threshold-1-b.sampled);
+            b.sampled+=early;
+            warmup+=early;
+            count-=early;
+            if (!count) return;
+            ++b.sampled;
+            ++hot;
+            b.shape=classify(b,pc,index);
+            ++sites[b.shape];
+        }
+        edges[b.shape]+=count;
+    }
+
+    void report(uint64_t frame) const {
+        std::fprintf(stderr,"ARM_COLD_ADMISSION frame=%llu single=%llu negative=%llu service=%llu "
+                     "memory=%llu vector=%llu lea=%llu max_length=%llu other_split=%llu "
+                     "transfer=%llu forward=%llu interior=%llu backward=%llu eligible=%llu "
+                     "taken=%llu warmup=%llu hot=%llu live_flags=%llu other_condition=%llu "
+                     "with_memory=%llu with_vector=%llu\n",frame,single,negative,services,memory,vector,
+                     lea,max_length,other_split,transfers,forward,interior,backward,eligible,taken,
+                     warmup,hot,live_flags,other_condition,with_memory,with_vector);
+        sites.report("ARM_COLD_SHAPES",frame);
+        edges.report("ARM_COLD_WEIGHT",frame);
+    }
+};
+
+// Only bytes of immutable executable pages, including a separately checked
+// second page for a straddling instruction. All immediate fields are bounded.
+struct Fetch {
+    uint8_t tail[15];
+    std::span<const uint8_t> at(FexMemory& mem, uint64_t pc) {
+        if (!pc || pc>=limit) return {};
+        const auto* p = mem.text(pc);
+        if (!p) return {};
+        const unsigned n = 4096 - pc%4096;
+        if (n>=15) return {p,15};
+        auto* next = pc+n<limit ? mem.text(pc+n) : nullptr;
+        if (!next) return {p,n};
+        std::memcpy(tail,p,n);
+        std::memcpy(tail+n,next,15-n);
+        return tail;
+    }
+};
+
+// x0 = GPRs, x1 = operand, x2 = result, x3 = extra iterations,
+// x4 = cancellation byte. x8-x11 are scratch. A call is always isolated.
+struct Registers {
+    // Never allocate platform X18, callee-saved registers or the scratch
+    // registers of the original emitter. Over-capacity leaves stay baseline.
+    static constexpr unsigned pool[]{5,6,7,12,13,14,15};
+    unsigned host[16]{}, count{}, dirty{};
+    bool overflow{};
+    unsigned map(unsigned reg) {
+        if (host[reg]) return host[reg];
+        if (count==std::size(pool)) { overflow=true; return pool[0]; }
+        return host[reg]=pool[count++];
+    }
+};
+using Words=std::array<uint32_t,8*max_insns+24>;
+struct Builder {
+    Words code;
+    Registers* resident{};
+    unsigned used{};
+    const char* why{"opcode"};
+    void word(uint32_t value) { code.at(used++) = value; }
+    void load(unsigned reg, unsigned dst, bool wide) {
+        if (resident) word((wide?0xaa0003e0:0x2a0003e0) | (resident->map(reg)<<16) | dst);
+        else word((wide ? 0xf9400000 : 0xb9400000) | (reg << (wide?10:11)) | dst);
+    }
+    void store(unsigned reg, unsigned src) {
+        if (resident) {
+            resident->dirty |= 1u<<reg;
+            word(0xaa0003e0 | (src<<16) | resident->map(reg));
+        } else word(0xf9000000 | (reg<<10) | src);
+    }
+    void literal(unsigned dst, uint64_t value) {
+        word(0xd2800000 | ((value & 0xffff)<<5) | dst); // MOVZ
+        for (unsigned i=1; (value>>=16)!=0; ++i)
+            word(0xf2800000 | (i<<21) | ((value & 0xffff)<<5) | dst); // MOVK
+    }
+    void push_x8() {
+        word(0xc89ffc28); // STLR X8,[X1]
+        load(4,8,true);
+        word(0xd1002108); // SUB X8,X8,#8
+        store(4,8);
+    }
+    void push_return(uint64_t pc) {
+        literal(8,pc);
+        push_x8();
+    }
+    void stack_register(Block& b, unsigned reg, bool push) {
+        b.edge=push ? Edge::push : Edge::pop;
+        if (push) {
+            load(reg,8,true); // PUSH RSP stores its value before the decrement.
+            push_x8();
+        } else {
+            word(0xc8dffc28); // LDAR X8,[X1]
+            store(reg,8);
+            if (reg==4) return; // POP RSP overwrites the implicit increment.
+            load(4,8,true);
+            word(0x91002108); // ADD X8,X8,#8
+            store(4,8);
+        }
+    }
+
+    // i points at ModRM after a recognized widening opcode. All source
+    // bits are read before the destination is updated, including AH -> AX.
+    unsigned widen(Block& b, std::span<const uint8_t> s, unsigned rex, unsigned i,
+                   bool partial=false) {
+        if (i>=s.size()) return 0;
+        const auto op=s[i-1];
+        const bool sign=op==0x63 || op==0xbe || op==0xbf;
+        const unsigned width=op==0x63 ? 4 : 1+(op&1);
+        const unsigned modrm=s[i], dst=((modrm>>3)&7) | ((rex&4)<<1);
+        if (modrm<0xc0) {
+            if (b.count || resident) return 0;
+            // Use the full offset including any 66 and REX prefixes so
+            // RIP-relative operands are based on the next instruction.
+            auto m=decode_address(s,i,rex,{.width=width,.wide=bool(rex&8),
+                                          .extended=op!=0x63,.opcode=op});
+            if (!m.length) return 0;
+            if (partial) m.inputs|=1u<<dst;
+            b.operand=m;
+            word(width==1?0x08dffc28:width==2?0x48dffc28:0x88dffc28); // LDARB/H/W W8,[X1]
+            if (sign) {
+                const auto extend=rex&8?0x93400108u:0x13000108u; // SXTB/H/W X8/W8,W8
+                word(extend | ((width*8-1)<<10));
+            }
+            i=m.length;
+        } else {
+            unsigned src=(modrm&7) | ((rex&1)<<3);
+            const bool high=width==1 && !rex && src>=4;
+            if (high) src-=4;
+            if (resident) {
+                // SBFX X8/W8 or UBFX W8. W8 always clears the upper half.
+                const auto extract=sign ? (rex&8?0x93400008u:0x13000008u) : 0x53000008u;
+                const unsigned shift=high?8:0;
+                word(extract | (shift<<16) | ((shift+width*8-1)<<10) | (resident->map(src)<<5));
+            } else {
+                // Combine extraction and extension in one bank load:
+                // LDRB/H W8, LDRSB/H W8 or X8, or LDRSW X8.
+                const auto opc=!sign ? 1u : rex&8 ? 2u : 3u;
+                const auto size=width==1 ? 0u : width==2 ? 1u : 2u;
+                word(0x39000008 | (size<<30) | (opc<<22) | (((8*src+high)/width)<<10));
+            }
+            ++i;
+        }
+        if (!partial) store(dst,8);
+        else if (!resident) word(0x79000008 | (dst<<12)); // STRH W8,[X0,#8*dst]
+        else {
+            word(0xb3403d00 | resident->map(dst)); // BFXIL Xdst,X8,#0,#16
+            resident->dirty |= 1u<<dst;
+        }
+        return i;
+    }
+
+    unsigned compare_memory(Block& b, std::span<const uint8_t> s) {
+        if (b.count || resident) return 0;
+        const bool half=s[0]==0x66;
+        unsigned i=half;
+        if (i==s.size()) return 0;
+        const unsigned rex=(s[i]&0xf0)==0x40 ? s[i++] : 0;
+        if (i==s.size() || (rex&8)) return 0;
+        const auto op=s[i++];
+        const bool immediate=op==0x81 || op==0x83;
+        if (!immediate && (half || (op!=0x39 && op!=0x3b))) return 0;
+        auto m=decode_address(s,i,rex,{});
+        if (!m.length) return 0;
+        m.width=half?2:4;
+        m.opcode=op;
+        m.compare=true;
+        if (immediate) {
+            const unsigned n=op==0x83?1:m.width;
+            if ((m.reg&7)!=7 || s.size()-m.length<n) return 0;
+            uint64_t value{};
+            std::memcpy(&value,s.data()+m.length,n);
+            m.length+=n; // RIP-relative addressing includes the trailing immediate.
+            if (n==1) value=integer::sext(value,8)&integer::mask(m.width*8);
+            literal(9,value);
+        } else {
+            m.inputs|=1u<<m.reg;
+            load(m.reg,op==0x3b?8:9,false);
+        }
+        // 39 and /7 subtract from memory, 3B subtracts from the register.
+        // Pass result and RHS to the usual flag helper without a GPR write.
+        word(half?0x48dffc28:op==0x3b?0x88dffc29:0x88dffc28); // LDARH W8 or LDAR W9/W8,[X1]
+        word(0x4b09010a); // SUB W10,W8,W9
+        word(0xa900244a); // STP X10,X9,[X2]
+        b.operand=m;
+        b.flags=Flags::sub;
+        b.bits=m.width*8;
+        return m.length;
+    }
+
+    unsigned narrow_move(Block& b, std::span<const uint8_t> s, unsigned rex) {
+        const bool half=s[0]==0x66;
+        if (half) {
+            unsigned i=1;
+            if (i<s.size() && (s[i]&0xf0)==0x40) rex=s[i++];
+            if (!(rex&8) && i+1<s.size() && s[i]==0x0f && (s[i+1]==0xb6 || s[i+1]==0xbe))
+                return widen(b,s,rex,i+2,true);
+        }
+        if (b.count || resident) return 0;
+        FexOperand m;
+        bool high=false;
+        if (half) {
+            m=decode_operand(s);
+            if (!m.length || !m.word_move || m.width!=2) return 0;
+        } else {
+            const unsigned opcode_index=!!rex;
+            m=decode_address(s,opcode_index+1,rex,{});
+            if (!m.length) return 0;
+            m.width=1;
+            m.opcode=s[opcode_index];
+            m.store=m.opcode==0x88;
+            // Any REX prefix, even 0x40, suppresses AH/CH/DH/BH.
+            high=!rex && m.reg>=4;
+            if (high) m.reg-=4;
+            m.inputs|=1u<<m.reg;
+        }
+        b.operand=m;
+        // X1 holds the already proved operand. Select only the requested
+        // byte(s) of the little-endian GPR bank so loads preserve every
+        // other bit, including when the destination formed the address.
+        const unsigned offset=((8*m.reg+high)/m.width)<<10;
+        if (m.store) {
+            word((half?0x79400008:0x39400008)|offset); // LDRH/B W8,[X0,#offset]
+            word(half?0x489ffc28:0x089ffc28); // STLRH/B W8,[X1]
+        } else {
+            word(half?0x48dffc28:0x08dffc28); // LDARH/B W8,[X1]
+            word((half?0x79000008:0x39000008)|offset); // STRH/B W8,[X0,#offset]
+        }
+        return m.length;
+    }
+
+    unsigned instruction(Block& b, std::span<const uint8_t> s) {
+        if (s.empty()) { why="fetch"; return 0; }
+        if (s[0]==0xc4 || s[0]==0xc5) {
+            why="vex";
+            if (b.count) return 0;
+            return b.vector.build(s,b.operand,[&](uint32_t op){ word(op); });
+        }
+        if (s[0]==0xcc) {
+            if (!b.count) b.edge=Edge::service;
+            return 0;
+        }
+        const unsigned rex = (s[0]&0xf0)==0x40 ? s[0] : 0;
+        unsigned i = !!rex;
+        if (i==s.size()) { why="truncated"; return 0; }
+        const auto op = s[i++];
+        const bool compare=op==0x81 || op==0x83 || op==0x39 || op==0x3b;
+        if (s[0]==0x66 || (compare && i<s.size() && s[i]<0xc0)) {
+            if (auto length=compare_memory(b,s)) return length;
+        }
+        if (s[0]==0x66 || op==0x88 || op==0x8a) return narrow_move(b,s,rex);
+        const bool wide = rex&8;
+        const auto bits = wide ? 64u : 32u;
+        auto immediate = [&](unsigned n) {
+            uint64_t v{};
+            std::memcpy(&v,s.data()+i,n);
+            i+=n;
+            return v;
+        };
+        if (op==0x90 && !rex) { word(0xd503201f); return i; }
+        if (op>=0xb8 && op<=0xbf) {
+            if (s.size()-i < bits/8) return 0;
+            literal(8,immediate(bits/8));
+            store((op&7) | ((rex&1)<<3),8);
+            return i;
+        }
+        // Long-mode register PUSH/POP default to 64 bits, including with
+        // REX.B alone. Isolate the access like CALL/RET for precise retry.
+        const bool group_push=op==0xff && i<s.size() && (s[i]&0xf8)==0xf0;
+        const bool group_pop=op==0x8f && i<s.size() && (s[i]&0xf8)==0xc0;
+        if ((op&0xf0)==0x50 || group_push || group_pop) {
+            if (b.count) return 0;
+            const auto field=group_push || group_pop ? s[i++] : op;
+            stack_register(b,(field&7) | ((rex&1)<<3),group_push || (op&0xf8)==0x50);
+            return i;
+        }
+        if (!rex && op==0xe8) {
+            if (b.count || s.size()-i<4) return 0;
+            const auto delta=integer::sext(immediate(4),32);
+            const auto target=b.end+i+delta;
+            if (!target || target>=limit) return 0;
+            b.edge=Edge::call;
+            b.target=target;
+            push_return(b.end+i);
+            return i;
+        }
+        if (!rex && op==0xc3) {
+            if (b.count) return 0;
+            b.edge=Edge::ret;
+            word(0xc8dffc28); // LDAR X8,[X1]
+            word(0xf9000048); // STR X8,[X2]. Commit RSP only after target validation.
+            return i;
+        }
+        if (!rex && (op==0xeb || op==0xe9 || (op&0xf0)==0x70 ||
+                     (op==0x0f && i<s.size() && (s[i]&0xf0)==0x80))) {
+            const auto cc = op==0x0f ? s[i++] : op;
+            const unsigned size = op==0x0f || op==0xe9 ? 4 : 1;
+            if (s.size()-i < size) return 0;
+            const auto delta = integer::sext(immediate(size),8*size);
+            const auto target = b.end + i + delta;
+            if (!target || target>=limit) return 0;
+            b.edge=Edge::branch;
+            b.target=target;
+            if (op!=0xeb && op!=0xe9) b.condition=cc&15;
+            return i;
+        }
+        if (op==0x0f) {
+            why="extended";
+            if (i<s.size() && (s[i]==0xb6 || s[i]==0xb7 || s[i]==0xbe || s[i]==0xbf))
+                return widen(b,s,rex,i+1);
+            return 0;
+        }
+        if (op==0x63 && wide) return widen(b,s,rex,i);
+        if (op==0xe8 || op==0xc3 || op==0xff) why="control";
+        if (i>=s.size()) return 0;
+        const unsigned modrm=s[i++];
+        const unsigned rm=(modrm&7) | ((rex&1)<<3), reg=((modrm>>3)&7) | ((rex&4)<<1);
+        // SUB r32,m32 only. Resolve the address from the original bank
+        // before committing a destination that may alias base or index.
+        if (modrm<0xc0 && op==0x2b && !wide) {
+            if (b.count) return 0;
+            const auto m=decode_operand(s);
+            if (!m.length || m.width!=4 || m.store) return 0;
+            b.operand=m;
+            load(m.reg,8,false);
+            word(0x88dffc29); // LDAR W9,[X1]
+            word(0x4b09010a); // SUB W10,W8,W9
+            store(m.reg,10);
+            word(0xa900244a); // STP X10,X9,[X2] for arithmetic flags
+            b.flags=Flags::sub;
+            b.bits=32;
+            return m.length;
+        }
+        if (modrm<0xc0) {
+            // A data operand is a separate block. A failed proof cannot
+            // skip a prior register change or replay a completed store.
+            if (b.count || (op!=0x8b && op!=0x89 && op!=0x8d)) return 0;
+            auto m=decode_operand(s);
+            if (!m.length || (m.width!=4 && m.width!=8)) return 0;
+            b.operand=m;
+            if (m.store) {
+                load(m.reg,8,wide);
+                word(wide?0xc89ffc28:0x889ffc28); // STLR X8/W8,[X1]
+            } else {
+                if (m.lea) word(wide?0xaa0103e8:0x2a0103e8); // MOV X8/W8,X1/W1
+                else word(wide?0xc8dffc28:0x88dffc28); // LDAR X8/W8,[X1]
+                store(m.reg,8);
+            }
+            return m.length;
+        }
+        // DEC after a scalar continuation preserves the incoming CF. If
+        // earlier arithmetic set it, publish those flags in a separate leaf.
+        if (op==0xff && ((modrm>>3)&7)==1) {
+            if (b.flags!=Flags::none) return 0;
+            load(rm,8,wide);
+            literal(9,1);
+            word(wide?0xcb09010a:0x4b09010a); // SUB X10/W10,X8/W8,X9/W9
+            store(rm,10);
+            if (!resident) word(0xa900244a);
+            b.flags=Flags::dec;
+            b.bits=bits;
+            return i;
+        }
+        if (op==0xff && ((reg&7)==4 || (reg&7)==2) && !b.count) {
+            b.edge=(reg&7)==2 ? Edge::call_reg : Edge::indirect;
+            b.target=rm;
+            load(rm,8,true);
+            word(0xf9000048); // STR X8,[X2]. Only the owner resolves this guest PC.
+            if (b.edge==Edge::call_reg) push_return(b.end+i);
+            return i;
+        }
+        if (op==0x89 || op==0x8b) {
+            load(op==0x89?reg:rm,8,wide);
+            store(op==0x89?rm:reg,8);
+            return i;
+        }
+        const bool imm=op==0x83 || op==0x81;
+        const bool test=op==0x85;
+        if (!imm && !test && !(op<=0x3b && (op&5)==1)) return 0;
+        const unsigned kind=imm ? ((modrm>>3)&7) : test ? 4 : op>>3;
+        // ADD, OR, AND, SUB, XOR, CMP. ADC/SBB consume earlier flags.
+        constexpr uint32_t alu[]{0x0b09010a,0x2a09010a,0,0,0x0a09010a,0x4b09010a,0x4a09010a,0x4b09010a};
+        const auto n=op==0x83 ? 1u : 4u;
+        if (!alu[kind] || (imm && s.size()-i<n)) return 0;
+        const bool reverse=!imm && (op&2);
+        const auto dst=reverse?reg:rm;
+        load(dst,8,wide);
+        if (imm) literal(9,integer::sext(immediate(n),n*8));
+        else load(reverse?rm:reg,9,wide);
+        word(alu[kind] | (wide?0x80000000:0)); // ALU X10/W10,X8/W8,X9/W9
+        if (!test && kind!=7) store(dst,10);
+        if (!resident) word(0xa900244a); // STP X10,X9,[X2] for the last arithmetic flags
+        b.flags=kind==0 ? Flags::add : kind==5 || kind==7 ? Flags::sub : Flags::logic;
+        b.bits=bits;
+        return i;
+    }
+
+    void build(Block& b, FexMemory& mem, uint64_t pc, bool single) {
+        b.end=pc;
+        Fetch fetch;
+        do {
+            const auto length=instruction(b,fetch.at(mem,b.end));
+            if (!length) break;
+            b.end+=length;
+            ++b.count;
+        } while (!single && b.count<max_insns && b.edge==Edge::fallthrough && !b.operand.length);
+        finish(b,pc);
+    }
+
+    void finish(Block& b, uint64_t pc) {
+        if (!b.count) return;
+        // A promoted loop imports the bank once and spills on every exit,
+        // including cancellation and a partial remaining budget.
+        unsigned head{};
+        if (resident) {
+            std::move_backward(code.begin(),code.begin()+used,code.begin()+used+resident->count);
+            for (unsigned i=0; i<16; ++i)
+                if (resident->host[i]) code[head++]=0xf9400000 | (i<<10) | resident->host[i];
+            used+=head;
+        }
+        // A register-only loop can consume its own ZF from the final
+        // arithmetic result in X10. Never cross a stop or a budget cut.
+        if (b.edge==Edge::branch && b.target==pc && (b.condition==16 ||
+            ((b.condition==4 || b.condition==5) && b.flags!=Flags::none))) {
+            b.backedge=true;
+            if (b.condition!=16)
+                word(b.condition==5?0xb40000ca:0xb50000ca); // CBZ/CBNZ X10,done
+            word(0xb40000a3); // CBZ X3,done
+            word(0x08dffc8b); // LDARB W11,[X4]
+            word(0x3500006b); // CBNZ W11,done
+            word(0xd1000463); // SUB X3,X3,#1
+            word(0x14000000 | ((head-used) & 0x03ffffff)); // B loop body
+        }
+        if (resident) {
+            word(0xa900244a); // STP X10,X9,[X2]
+            for (unsigned i=0; i<16; ++i)
+                if ((resident->dirty>>i)&1) word(0xf9000000 | (i<<10) | resident->host[i]);
+        }
+        word(0xaa0303e0); // done: MOV X0,X3
+        word(0xd65f03c0);
+    }
+};
+
+// The worker never sees a live engine, host pointer, grant or executable
+// address. The owner snapshots at most one validated register-only loop.
+struct Job {
+    uint64_t pc{}, generation{}, submitted{};
+    unsigned length{};
+    uint8_t bytes[15*max_insns]{};
+};
+struct Product {
+    Words words{};
+    unsigned used{};
+    uint64_t queue_ns{}, cpu_ns{};
+    void build(const Job& job) {
+        Registers regs;
+        Builder out;
+        out.resident=&regs;
+        Block b;
+        b.end=job.pc;
+        auto input=std::span(job.bytes,job.length);
+        while (!input.empty() && b.count<max_insns && b.edge==Edge::fallthrough) {
+            auto length=out.instruction(b,input.first(std::min<size_t>(15,input.size())));
+            if (!length || b.operand.length || regs.overflow) return;
+            input=input.subspan(length);
+            b.end+=length;
+            ++b.count;
+        }
+        if (!input.empty() || b.edge!=Edge::branch || b.target!=job.pc ||
+            !regs.dirty || b.flags==Flags::none) return;
+        out.finish(b,job.pc);
+        if (!b.backedge) return;
+        used=out.used;
+        std::copy_n(out.code.begin(),used,words.begin());
+    }
+};
+
+// One bounded producer/consumer ring. Only the serialized engine owner
+// submits and drains. The worker sleeps when idle and yields CPU priority
+// under contention. The owner never waits for an optional compilation.
+class Optimizer {
+    struct Slot { Job job; Product output; };
+    std::array<Slot,8> slots;
+    std::atomic<uint64_t> submitted{}, ready{};
+    uint64_t consumed{};
+    static constexpr uint64_t stop=UINT64_MAX;
+    std::thread worker;
+    void loop() {
+        pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND,0);
+        uint64_t cursor{};
+        for (;;) {
+            auto tail=submitted.load(std::memory_order_acquire);
+            if (tail==stop) return;
+            if (cursor==tail) {
+                submitted.wait(tail);
+                continue;
+            }
+            auto& [job,out]=slots[cursor%slots.size()];
+            out.used=0;
+            out.queue_ns=now()-job.submitted;
+            const auto start=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+            if (job.generation==generation.load(std::memory_order_acquire)) out.build(job);
+            out.cpu_ns=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-start;
+            ready.store(++cursor,std::memory_order_release);
+        }
+    }
+public:
+    std::atomic<uint64_t> generation;
+    explicit Optimizer(uint64_t epoch) : generation(epoch) { worker=std::thread([this]{loop();}); }
+    ~Optimizer() {
+        submitted.store(stop,std::memory_order_release);
+        submitted.notify_one();
+        worker.join();
+    }
+    bool enqueue(const Job& input) {
+        auto tail=submitted.load(std::memory_order_relaxed);
+        if (tail-consumed>=slots.size()) return false;
+        slots[tail%slots.size()].job=input;
+        submitted.store(tail+1,std::memory_order_release);
+        submitted.notify_one();
+        return true;
+    }
+    void consume(auto accept) {
+        if (consumed==ready.load(std::memory_order_acquire)) return;
+        auto& slot=slots[consumed%slots.size()];
+        accept(slot.job,slot.output);
+        ++consumed;
+    }
+};
+}
+
+struct Compiler::Impl {
+    static constexpr size_t capacity=16u<<20, max_entries=131072;
+    uint8_t* slab{};
+    size_t used{};
+    arm_native::WindowCache windows;
+    AccessStats access;
+    std::unique_ptr<CheckedProfile> profile=trace_enabled()?std::make_unique<CheckedProfile>():nullptr;
+    uint64_t epoch{};
+    std::unique_ptr<NativeRebuilds> rebuilds;
+    std::unordered_map<uint64_t,Block> index;
+    const bool linking;
+    bool prune{};
+    Links links;
+    bool optimize;
+    std::optional<Optimizer> optimizer;
+    Promotions hot;
+    static constexpr unsigned threshold=64;
+    static_assert(threshold>0 && threshold<UINT8_MAX);
+    Admission admission;
+    size_t promoted_bytes{};
+    struct Hint { uint32_t size; uint64_t generation; };
+    std::unordered_map<uint64_t,Hint> hints;
+    uint64_t probes{}, entries{}, charges{}, misses{}, compiled{}, bytes{}, setup_ns{},
+             compile_ns{}, publish_ns{}, unsupported{}, denied{}, invalidations{}, full{};
+
+    explicit Impl(bool enable, bool promote) : linking(enable), optimize(enable && promote) {
+        auto begin=now();
+        if (pthread_jit_write_protect_supported_np()) {
+            auto* p=mmap(nullptr,capacity,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_ANON|MAP_PRIVATE|MAP_JIT,-1,0);
+            if (p!=MAP_FAILED) slab=static_cast<uint8_t*>(p);
+        }
+        auto end=now();
+        setup_ns=end-begin;
+        trace_interval("lookup",begin,end);
+        if (!slab) std::fprintf(stderr,"ARM_COLD_UNAVAILABLE jit_allocation\n");
+    }
+    ~Impl() {
+        optimizer.reset();
+        if (slab) munmap(slab,capacity);
+    }
+
+    Entry publish(const uint32_t* words, size_t size) {
+        auto* address=slab+used;
+        pthread_jit_write_protect_np(0);
+        std::memcpy(address,words,size);
+        pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(address,size);
+        used+=size;
+        bytes+=size;
+        return reinterpret_cast<Entry>(address);
+    }
+
+    void observe(Block& b, FexMemory& mem, uint64_t pc, uint64_t taken) {
+        if (b.tier==Tier::optimized) { ++hot.invocations; return; }
+        if (b.tier==Tier::queued) { ++hot.coalesced; return; }
+        if (b.tier==Tier::declined || b.flags==Flags::none) return;
+        b.taken+=std::min<uint64_t>(threshold,taken);
+        if (b.taken<threshold) return;
+        const auto begin=now();
+        Job job{pc,epoch,0,static_cast<unsigned>(b.end-pc)};
+        Fetch fetch;
+        for (unsigned offset=0;offset<job.length;) {
+            auto s=fetch.at(mem,pc+offset);
+            if (s.empty()) return;
+            const auto n=std::min<size_t>(s.size(),job.length-offset);
+            std::memcpy(job.bytes+offset,s.data(),n);
+            offset+=n;
+        }
+        if (!optimizer) {
+            try { optimizer.emplace(epoch); }
+            catch (const std::system_error&) { optimize=false; ++hot.declined; return; }
+        }
+        job.submitted=now();
+        if (optimizer->enqueue(job)) {
+            b.tier=Tier::queued;
+            ++hot.queued;
+        } else {
+            b.taken=0;
+            ++hot.deferred;
+        }
+        const auto end=now();
+        hot.peak_schedule_ns=std::max(hot.peak_schedule_ns,end-begin);
+        trace_interval("queue",begin,end);
+    }
+
+    void install(FexMemory& mem) {
+        // At most one result per safe owner boundary. Until the release
+        // store, all links still name the untouched baseline entry.
+        optimizer->consume([&](const Job& job,const Product& out) {
+            hot.queue_ns+=out.queue_ns;
+            hot.cpu_ns+=out.cpu_ns;
+            auto it=index.find(job.pc);
+            if (epoch!=job.generation || epoch!=mem.text_epoch() || it==index.end() ||
+                it->second.generation!=epoch || it->second.tier!=Tier::queued ||
+                it->second.end-job.pc!=job.length) {
+                ++hot.stale;
+                return;
+            }
+            auto& b=it->second;
+            const size_t size=out.used*sizeof(uint32_t);
+            if (!size || size>capacity-used || promoted_bytes+size>256*1024) {
+                b.tier=Tier::declined;
+                ++hot.declined;
+                return;
+            }
+            const auto begin=now();
+            auto replacement=publish(out.words.data(),size);
+            std::atomic_ref(b.entry).store(replacement,std::memory_order_release);
+            b.tier=Tier::optimized;
+            ++hot.published;
+            hot.bytes+=size;
+            promoted_bytes+=size;
+            const auto end=now();
+            publish_ns+=end-begin;
+            hot.publish_ns+=end-begin;
+            hot.peak_publish_ns=std::max(hot.peak_publish_ns,end-begin);
+            trace_interval("publish",begin,end);
+        });
+    }
+
+    Block* get(FexMemory& mem, uint64_t pc, bool single=false) {
+        const auto key=pc | (uint64_t(single)<<63);
+        const auto lookup=trace_now();
+        const auto it=index.find(key);
+        const bool prior=it!=index.end();
+        if (prior && it->second.generation==epoch) return &it->second;
+        const bool rebuilding=prior && it->second.entry;
+        if (!prior && index.size()>=max_entries) {
+            if (prune) {
+                std::erase_if(index,[&](const auto& p){return p.second.generation!=epoch;});
+                prune=false;
+            }
+            if (index.size()>=max_entries) { ++full; return nullptr; }
+        }
+        const auto start=now();
+        trace_interval("lookup",lookup,start);
+        auto& b=index[key];
+        b={};
+        b.generation=epoch;
+        Builder out;
+        out.build(b,mem,pc,single);
+        if (trace_enabled()) admission.decode(b,pc,single);
+        if (b.edge!=Edge::service) ++misses;
+        const size_t size=out.used*sizeof(uint32_t);
+        const auto generated=now();
+        compile_ns+=generated-start;
+        trace_interval("codegen",start,generated);
+        if (!b.count) {
+            if (b.edge!=Edge::service) {
+                trace_miss(pc,out.why,generated-start);
+                if (profile) b.site=profile->decode(pc,epoch,Fetch{}.at(mem,pc));
+            }
+            return &b;
+        }
+        if (size>capacity-used) {
+            b={};
+            ++full;
+            trace_miss(pc,"capacity",generated-start);
+            return nullptr;
+        }
+        // All entries in this slab are produced by this emitter. A guest
+        // never supplies ARM bytes, pointer values or a writable code alias.
+        const auto before=now();
+        b.entry=publish(out.code.data(),size);
+        if (optimize && b.backedge && b.flags!=Flags::none && !single) {
+            auto hint=hints.find(pc);
+            if (hint!=hints.end() && hint->second.generation==epoch && hint->second.size==b.end-pc) {
+                b.taken=threshold;
+                ++hot.hinted;
+            }
+        }
+        ++compiled;
+        links.recompiled+=rebuilding;
+        const auto end=now();
+        publish_ns+=end-before;
+        trace_interval("publish",before,end);
+        if (rebuilds) rebuilds->published(key, pc, b.end, generated-start + (end-before));
+        return &b;
+    }
+
+    // Node addresses survive hash-table growth. An owner changes epochs
+    // only with all prior readers drained. No link crosses that boundary.
+    Block* resolve(FexMemory& mem, Block* from, uint64_t pc) {
+        if (!linking || !from) return get(mem,pc);
+        const bool dynamic=from->indirect();
+        const auto slot=dynamic ? from->replace : unsigned(pc!=from->target);
+        auto& link=from->links[slot];
+        if (dynamic) {
+            for (const auto& target : from->links) {
+                if (target.pc==pc && target.block && target.block->generation==epoch) {
+                    ++links.indirect_hits;
+                    return target.block;
+                }
+            }
+            ++links.indirect_misses;
+        } else {
+            if (link.pc==pc && link.block && link.block->generation==epoch) {
+                ++links.direct_hits;
+                return link.block;
+            }
+            ++links.direct_misses;
+        }
+        auto* target=get(mem,pc);
+        if (target && target->entry) {
+            link={pc,target};
+            if (dynamic) from->replace^=1;
+        }
+        return target;
+    }
+};
+
+Compiler::Compiler(bool linking, bool optimize) : impl(std::make_unique<Impl>(linking,optimize)) {}
+Compiler::~Compiler() = default;
+bool Compiler::active() const { return impl->slab; }
+const Links& Compiler::links() const { return impl->links; }
+const Promotions& Compiler::promotions() const { return impl->hot; }
+void Compiler::hint_register_loop(uint64_t pc, uint32_t size, uint64_t epoch) {
+    if (pc && pc<limit && size && size<=15*max_insns && impl->hints.size()<4096)
+        impl->hints[pc]={size,epoch};
+}
+std::vector<std::pair<uint64_t,uint32_t>> Compiler::completed_register_loops(uint64_t epoch) const {
+    std::vector<std::pair<uint64_t,uint32_t>> out;
+    if (impl->epoch==epoch && impl->hot.published)
+        for (const auto& [pc,b] : impl->index)
+            if (b.generation==epoch && b.tier==Tier::optimized)
+                out.emplace_back(pc,static_cast<uint32_t>(b.end-pc));
+    return out;
+}
+void Compiler::first_guest() {
+    if (!started) { started=true; trace_guest(); }
+}
+void Compiler::checked_attempt() { ++impl->links.checked; first_guest(); }
+void Compiler::checked_cost(uint64_t pc, uint64_t retired, uint64_t ticks) {
+    if (impl->profile) impl->profile->record(pc,retired,ticks);
+}
+void Compiler::checked_snapshot(uint64_t frame, CheckedProfile::Scale ns, bool timed) const {
+    if (impl->profile) impl->profile->snapshot(frame,ns,timed);
+}
+void Compiler::checked_sites(CheckedProfile::Scale ns) const {
+    if (impl->profile) impl->profile->report_sites(ns);
+}
+
+bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64_t service,
+                   uint8_t& cancel, arm_native::ScalarRun* scalar, VectorInputs* vectors) {
+    auto& s=*impl;
+    if (s.profile) s.profile->select(nullptr,CheckedProfile::unknown);
+    ++s.links.owner_runs;
+    if (!s.slab) return true;
+    // Text changes only at paused-engine boundaries. No code pointer or
+    // memory grant survives this call outside the epoch-keyed index.
+    if (s.epoch!=mem.text_epoch()) {
+        if (s.rebuilds) s.rebuilds->invalidate(mem.trace_mutations());
+        else if (trace_enabled()) s.rebuilds=std::make_unique<NativeRebuilds>(mem.trace_mutations());
+        if (s.epoch) ++s.invalidations;
+        // Lazily reset stale nodes before their next use. Reusing an
+        // existing key counts a recompilation rather than a new block.
+        s.prune=true;
+        s.used=0;
+        s.epoch=mem.text_epoch();
+        s.promoted_bytes=0;
+        if (s.optimizer) s.optimizer->generation.store(s.epoch,std::memory_order_release);
+    }
+    if (s.optimizer && !std::atomic_ref(cancel).load(std::memory_order_relaxed)) s.install(mem);
+    Block* previous=nullptr;
+    const bool diagnose=trace_enabled();
+    Access access(mem, s.windows, s.access);
+    while (bank.left && bank.pc && bank.pc<limit && bank.pc!=stop && bank.pc!=service &&
+           !std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
+        const auto pc=bank.pc;
+        if (scalar && !service && access.service(bank, *scalar, stop, [this] { first_guest(); })) {
+            previous = nullptr;
+            s.charges += 2;
+            if (scalar->calls.pending_ret || s.epoch != mem.text_epoch()) break;
+            continue;
+        }
+        auto* b=s.resolve(mem,previous,pc);
+        if (b && b->edge==Edge::service) break;
+        ++s.probes;
+        if (b && (bank.left<b->count || stop-pc<b->end-pc || service-pc<b->end-pc))
+            b=s.get(mem,pc,true);
+        auto checked=[&](CheckedProfile::Reason why) {
+            if (s.profile) {
+                if (b && !b->site) b->site=s.profile->decode(pc,s.epoch,Fetch{}.at(mem,pc));
+                s.profile->select(b?b->site:nullptr,why);
+            }
+            return true;
+        };
+        if (!b || !b->entry) {
+            auto* code=mem.text(pc);
+            if (!code || *code==0xcc) break;
+            ++s.unsupported;
+            return checked(b?CheckedProfile::semantics:CheckedProfile::capacity);
+        }
+        if ((b->edge==Edge::indirect || b->edge==Edge::call_reg) &&
+            (bank.gpr[b->target]>=limit || !bank.gpr[b->target]))
+            return checked(CheckedProfile::target);
+        const auto& m=b->operand;
+        const bool data_operand=m.length && (!b->vector || b->vector.memory);
+        const auto addr=data_operand ? m.address(bank.gpr,pc) : 0;
+        if (b->vector) {
+            // The checked path reports the alignment fault before any
+            // page probe. No lazy source import is needed for a fault.
+            if (data_operand && !m.unaligned && (addr & (m.width-1))) {
+                ++s.denied;
+                return checked(CheckedProfile::alignment);
+            }
+            if (!bank.lo || !bank.hi) return checked(CheckedProfile::vector);
+            if (vectors) {
+                vectors->request = b->vector.reads & ~(vectors->live | bank.dirty);
+                if (vectors->request) return false;
+            }
+        }
+        uint64_t operand{};
+        const bool push=b->edge==Edge::call || b->edge==Edge::call_reg || b->edge==Edge::push;
+        if (push || b->edge==Edge::ret || b->edge==Edge::pop) {
+            const auto addr=bank.gpr[4]-(push?8:0);
+            if (addr<limit && !(addr&7))
+                operand=reinterpret_cast<uintptr_t>(access.resolve(addr, 8, push));
+            if (!operand) { ++s.denied; return checked(CheckedProfile::memory); }
+        }
+        uint64_t compare_input;
+        if (data_operand) {
+            if (m.lea) operand=addr;
+            else {
+                auto* p = access.resolve(addr, m.width, m.store);
+                if (!p) { ++s.denied; return checked(CheckedProfile::memory); }
+                if (m.compare && (addr & (m.width-1))) {
+                    // LDAR requires alignment. Copy only the granted width.
+                    // Both paths execute the same operand order and flag code.
+                    first_guest();
+                    compare_input=0;
+                    access.unaligned(p,compare_input,m.width,false);
+                    p=reinterpret_cast<uint8_t*>(&compare_input);
+                } else if (!b->vector && (addr & (m.width-1))) {
+                    first_guest();
+                    auto& dst=bank.gpr[m.reg];
+                    if (m.opcode==0x2b) {
+                        uint64_t rhs{};
+                        access.unaligned(p,rhs,4,false);
+                        dst=integer::add(bank.flags,dst,rhs,32,true);
+                    } else {
+                        access.unaligned(p,dst,m.width,m.store);
+                        if (m.opcode==0x63) dst=integer::sext(dst,32);
+                        else if (m.extended) {
+                            // Only word sources can reach this extension path.
+                            dst=m.opcode==0xbf ? integer::sext(dst,16) : uint16_t(dst);
+                            if (!m.wide) dst=uint32_t(dst);
+                        }
+                    }
+                    bank.pc = b->end;
+                    --bank.left;
+                    ++s.charges;
+                    ++s.entries;
+                    previous = b;
+                    continue;
+                }
+                operand = reinterpret_cast<uintptr_t>(p);
+            }
+        }
+        Result result{};
+        first_guest();
+        const auto extra=s.linking && b->backedge ? bank.left/b->count-1 : 0;
+        const auto left=b->entry(bank.gpr,operand,&result,extra,&cancel,bank.lo,bank.hi);
+        bank.dirty |= b->vector.writes;
+        ++s.links.invocations;
+        if (b->edge==Edge::ret) {
+            if (!result.value || result.value>=limit) return checked(CheckedProfile::target);
+            bank.gpr[4]+=8;
+        }
+        if (b->flags==Flags::logic) integer::logic(bank.flags,result.value,b->bits);
+        else if (b->flags!=Flags::none) {
+            const bool sub=b->flags==Flags::sub || b->flags==Flags::dec;
+            const auto lhs=sub ? result.value+result.rhs : result.value-result.rhs;
+            integer::add(bank.flags,lhs,result.rhs,b->bits,sub,b->flags==Flags::dec);
+        }
+        bank.pc=b->end;
+        if (b->indirect()) bank.pc=result.value;
+        if (b->edge==Edge::call || (b->edge==Edge::branch &&
+            (b->condition==16 || integer::cond(bank.flags,b->condition))))
+            bank.pc=b->target;
+        const auto repeated=extra-left;
+        const auto retired=(repeated+1)*b->count;
+        bank.left-=retired;
+        s.charges+=retired;
+        s.entries+=repeated+1;
+        s.probes+=repeated;
+        s.links.direct_hits+=repeated;
+        if (diagnose && b->edge==Edge::branch && b->target<=pc) [[unlikely]]
+            s.admission.visit(*b,pc,repeated+uint64_t(bank.pc==b->target),s.threshold,s.index);
+        if (b->backedge && s.optimize && !std::atomic_ref(cancel).load(std::memory_order_relaxed))
+            s.observe(*b,mem,pc,repeated+uint64_t(bank.pc==pc));
+        previous=b;
+    }
+    return false;
+}
+
+void Compiler::report(uint64_t sequence) const {
+    if (impl->rebuilds) impl->rebuilds->report(sequence);
+    const auto& s=*impl;
+    const auto& h=s.hot;
+    std::fprintf(stderr,"ARM_COLD_HOT frame=%llu hinted=%llu queued=%llu coalesced=%llu deferred=%llu stale=%llu "
+                 "declined=%llu published=%llu invocations=%llu queue_ns=%llu cpu_ns=%llu "
+                 "publish_ns=%llu peak_publish_ns=%llu peak_schedule_ns=%llu bytes=%llu\n",
+                 sequence,h.hinted,h.queued,h.coalesced,h.deferred,h.stale,h.declined,h.published,h.invocations,
+                 h.queue_ns,h.cpu_ns,h.publish_ns,h.peak_publish_ns,h.peak_schedule_ns,h.bytes);
+    const auto& a = s.access;
+    std::fprintf(stderr,"ARM_COLD_SERVICES frame=%llu calls=%llu declined=%llu pending=%llu\n",
+                 sequence, a.calls, a.declined, a.pending);
+#ifdef PS5_ARM_MEMORY_STATS
+    std::fprintf(stderr,"ARM_COLD_MEMORY frame=%llu proofs=%llu reuse=%llu slow=%llu unaligned=%llu mapping_ns=%llu\n",
+                 sequence, a.proofs, a.reuse, a.slow, a.unaligned, a.mapping_ns);
+#endif
+    std::fprintf(stderr,"ARM_COLD frame=%llu probes=%llu entries=%llu charges=%llu misses=%llu "
+                 "compiled=%llu bytes=%llu setup_ns=%llu compile_ns=%llu publish_ns=%llu "
+                 "checked=%llu unsupported=%llu memory=%llu invalidations=%llu full=%llu\n",
+                 sequence,s.probes,s.entries,s.charges,s.misses,s.compiled,s.bytes,s.setup_ns,
+                 s.compile_ns,s.publish_ns,s.links.checked,s.unsupported,s.denied,s.invalidations,s.full);
+    const auto& l=s.links;
+    if (trace_enabled()) s.admission.report(sequence);
+    std::fprintf(stderr,"ARM_COLD_LINKS frame=%llu owner_runs=%llu invocations=%llu direct_hits=%llu "
+                 "direct_misses=%llu indirect_hits=%llu indirect_misses=%llu checked=%llu recompiled=%llu\n",
+                 sequence,l.owner_runs,l.invocations,l.direct_hits,l.direct_misses,
+                 l.indirect_hits,l.indirect_misses,l.checked,l.recompiled);
+}
+}

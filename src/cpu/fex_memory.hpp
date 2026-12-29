@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "cold_mutations.hpp"
 #include <array>
 #include <cassert>
 #include <map>
@@ -156,6 +157,7 @@ private:
     static uint64_t next_epoch();
     uint64_t data_epoch{next_epoch()};
     uint64_t code_epoch{data_epoch};
+    std::shared_ptr<cold::Mutations> mutations;
     template<bool Host = false> uint8_t* fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const;
     uint8_t* resolve(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
         if (!size || !required || required > 7) return nullptr;
@@ -216,7 +218,14 @@ public:
         }
     };
     uint64_t text_epoch() const { return code_epoch; }
-    void bump_text_epoch() { code_epoch = next_epoch(); }
+    std::shared_ptr<const cold::Mutations> trace_mutations() {
+        if (!mutations) mutations = std::make_shared<cold::Mutations>();
+        return mutations;
+    }
+    void bump_text_epoch(cold::Mutation cause = cold::Mutation::unknown, uint64_t start = 0, uint64_t size = 0) {
+        code_epoch = next_epoch();
+        if (mutations) mutations->record(cause, start, size);
+    }
 
     // Read-only for the lifetime of one ExecuteThread call. No guest
     // address or guest code can choose the table's backing address.
