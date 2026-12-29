@@ -185,6 +185,45 @@ the synthetic profile. This proves retirement, not graph coverage.
    attempts divided by productive ARM entries plus checked attempts including
    zero-progress retries. Publish only aggregate evidence.
 
+## Compare the four rendered replays (#1269)
+
+Start with the [181-flip diagnostic](#require-native-execution-in-scoped-benchmarks).
+Keep it separate from the rendered replays. After a complete diagnostic,
+use the frozen protocol above and keep each private replay in its own
+`fex_bench` output directory. Save the chosen runtime settings in
+`options.json` alongside the inputs, context, load monitor and exit status.
+Use the same settings across runs except for these switches.
+
+| Setting | Timing | Dispatch diagnostic |
+| --- | --- | --- |
+| PS5_FEX_TIMING | 0 | 1 |
+| PS5_EXPERIMENT_ARM_OUTER_UPPER | 1 | unset |
+| PS5_ARM_DISPATCH_STATS (build) | OFF | ON |
+
+Set PS5_EXPERIMENT_ARM_STATIC=1 only for the static worker. Use
+PS5_EXPERIMENT_ARM_HOST_TIMING=1 in both modes. Keep the selected
+executable digest private. Do not pass profiles or warm hints to static
+generation. Compare each cache condition separately.
+
+```sh
+python3 -B tools/arm_qualification.py "$TRAINED" "$STATIC" "$TRAINED_DIAG" "$STATIC_DIAG"
+```
+
+The report compares guest state, rendered captures, service counts, worker
+counts and guest charges across all four launches. The timing pair supplies
+CPU upper bounds and GPU-adjusted host costs. The diagnostic pair supplies
+dispatch and instruction shares. The worst interval and number of misses
+remain visible even if the pooled share is below 1%. A successful command
+means the evidence was comparable. Inspect the individual thresholds.
+
+Keep separate receipts for the Release configuration, cold and warm
+preparation, admission and first flip. Checked compilation excludes external
+generation and linking (#1258). Worker counts alone cannot prove thread
+identity or eliminate serialization (#1249). The synthetic
+`runtime.static_worker` test compares A → B → warm A with reference service
+and lifecycle records. Neither this fixture nor a replay comparison
+establishes the held-out coverage or the complete #1250 gameplay gate.
+
 ## Build an owner program from one RX image
 
 The compiler CLI accepts loader-confirmed file-backed bytes at their runtime
