@@ -76,6 +76,7 @@ void buffer_fill(bool vector) {
 
 #include "scoped_mixed_copy_test.hpp"
 #include "scoped_split_copy_test.hpp"
+#include "scoped_dcc_transfer_test.hpp"
 #include "scoped_block_move_test.hpp"
 
 static int register_tests() {
@@ -154,6 +155,7 @@ int main() try {
     mixed_copy_test();
     block_move_test();
     split_copy_test();
+    dcc_transfer_test();
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;

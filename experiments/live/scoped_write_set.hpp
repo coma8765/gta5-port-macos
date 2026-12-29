@@ -26,6 +26,8 @@
 
 namespace ps5::runtime::live_profile {
 
+struct ScopedDccCopy;
+
 // One paused submission, one publication attempt. CPU copies only. No guest
 // code may run between decoding, snapshot collection and publication.
 class ScopedWriteSet {
@@ -69,6 +71,14 @@ class ScopedWriteSet {
     std::map<std::pair<size_t,gpu::Word>,gpu::TiledSurface> rg16_uses;
     size_t rg16_bytes{};
     std::vector<Write> writes;
+    struct DccTransfer {
+        size_t color, keys, mip_offset, mip_bytes, slice_bytes;
+    };
+    // Entry indices refer exclusively to a validated pair of dense copy
+    // outputs. A same-size ordinary store never grants update authority.
+    std::map<uint64_t,DccTransfer> dcc_transfers;
+    friend void stage_dcc_copy(ScopedWriteSet&,const services::ScopedMap&,
+                               const ScopedDccCopy&,size_t&,size_t);
     // One verified dispatch, one contiguous pending image, possibly several
     // independently checked snapshot and rollback entries.
     struct ComputeImage {

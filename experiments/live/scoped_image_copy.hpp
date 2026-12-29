@@ -62,11 +62,16 @@ inline void check_copy_allocation(const ScopedImageCopy& op,
 // Both output planes share the existing rollback and stale-memory checks.
 // A failure during staging leaves all guest bytes unpublished.
 inline void stage_dcc_copy(ScopedWriteSet& journal, const services::ScopedMap& mappings,
-                           const ScopedDccCopy& op, size_t& budget, size_t offset) {
+                           const ScopedDccCopy& op, size_t& budget, size_t offset) try {
+    if (journal.closed || &mappings!=&journal.mappings)
+        throw std::runtime_error("invalid_scoped_copy_journal");
+    journal.verify_owners();
     const auto bytes = op.target.color.bytes + op.target.keys.bytes;
-    if (bytes > budget)
+    const auto prior = journal.dcc_transfers.find(op.target.color.address);
+    // Charge the padded pair once. Later dispatches update only mip zero
+    // of their selected layer, after checking the complete pending planes.
+    if (prior==journal.dcc_transfers.end() && bytes > budget)
         throw gpu::Error{"scoped_copy_batch_budget", offset, 0, bytes, "dcc_target_planes"};
-    budget -= bytes;
     auto read = [&](gpu::BufferRange r, bool output, const char* stage) {
         require_copy_mapping(mappings, r, offset, stage);
         std::vector<uint8_t> data(r.bytes);
@@ -76,12 +81,47 @@ inline void stage_dcc_copy(ScopedWriteSet& journal, const services::ScopedMap& m
     };
     const auto source = read(op.source.color, false, "dcc_source_color");
     const auto keys = read(op.source.keys, false, "dcc_source_keys");
+    if (prior!=journal.dcc_transfers.end()) {
+        journal.begin();
+        const auto& entry=prior->second;
+        if (op.mip_offset!=entry.mip_offset || op.mip_bytes!=entry.mip_bytes ||
+            op.slice_bytes!=entry.slice_bytes)
+            throw std::runtime_error("mismatched_scoped_copy_planes");
+        auto plane=[&](size_t index,gpu::BufferRange range) {
+            const auto& write=journal.writes.at(index);
+            if (write.owned || write.address!=range.address || write.size!=range.bytes)
+                throw std::runtime_error("mismatched_scoped_copy_planes");
+            journal.check_target(write.address,write.size);
+            // append(dense) reserves each entire plane against ordinary
+            // stores. Only its own reservation may overlap the new version.
+            size_t reservations=0;
+            for (const auto& r:journal.immutable) {
+                if (!journal.overlaps(write.address,write.size,r.address,r.bytes)) continue;
+                if (r.address!=write.address || r.bytes!=write.size || ++reservations>1)
+                    throw std::runtime_error("scoped_write_input_alias");
+            }
+            if (!reservations) throw std::runtime_error("mismatched_scoped_copy_planes");
+            for (const auto& [base,surface]:journal.captured)
+                if (journal.overlaps(write.address,write.size,base,surface.bytes))
+                    throw std::runtime_error("scoped_write_input_alias");
+            return std::span(journal.pending).subspan(write.offset,write.size);
+        };
+        auto color=plane(entry.color,op.target.color);
+        auto metadata=plane(entry.keys,op.target.keys);
+        apply_dcc_copy(op,source,keys,color,metadata);
+        journal.closed=false;
+        return;
+    }
     auto target = read(op.target.color, true, "dcc_target_color");
     auto metadata = read(op.target.keys, true, "dcc_target_keys");
     apply_dcc_copy(op, source, keys, target, metadata);
+    const auto first=journal.writes.size();
     journal.stage_dense_image(op.target.color.address, target);
     journal.stage_wave_image(op.target.keys.address, metadata);
-}
+    journal.dcc_transfers.emplace(op.target.color.address,ScopedWriteSet::DccTransfer{
+        first,first+1,op.mip_offset,op.mip_bytes,op.slice_bytes});
+    budget-=bytes;
+} catch (...) { journal.discard(); throw; }
 
 // Full, uncompressed linear integer copies. The copy ISA and its
 // scalar ranges have already been proved by bind_scoped_copy.
