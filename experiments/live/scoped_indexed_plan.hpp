@@ -160,6 +160,10 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             at += sync_words;
             continue;
         }
+        if (flipped && n<=p.size() && scoped_queue_user_write(p.first(n))) {
+            at+=n;
+            continue;
+        }
         require(!flipped && (!predicate || p[0] == 0xc004105c));
         require(n <= p.size());
         if ((p[0] == 0xc0017a00 && p[1] == 0x10000242) ||
