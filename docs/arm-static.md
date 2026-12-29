@@ -193,3 +193,25 @@ For offline investigation, run
 loader-extracted image. It counts direct call targets and short conditional
 backedges outside entry-rooted discovery. Embedded data can resemble code.
 These counts are speculative and never change the production inventory.
+
+## Loader metadata seeds
+
+The launch helper requests a private `--seeds PATH` from `ps5_native_text`
+alongside RX. Both outputs use the same pinned snapshot. The worker key
+includes both digests. To reproduce this provider offline, pass the first
+result of `arm_prebuild.read_seeds(path)` as `seeds` to generation and
+[coverage comparison](static-coverage.md). Keep the file private.
+
+| Input | ELF and mapped SELF | Synthetic test wrapper |
+| --- | --- | --- |
+| Functions | Defined, unversioned dynamic STT_FUNC with complete file-backed executable extent, plus DT_INIT | Same |
+| Unwind | Read-only PT_GNU_EH_FRAME v1 index with signed 32-bit relative entries and matching x86-64 zR frame records in the same load | Unavailable |
+| Relocations | Ordinary R_X86_64_RELATIVE including compact tables, with loader-checked writes and relocated values inside RX | Same |
+
+Section-only symbols, unsupported encodings, unresolved symbolic bindings
+and PLT records supply no starts. A stripped image may have no proposals.
+The aggregate metadata report identifies the format, unwind status, distinct
+proposals and per-source counts. An omitted category contributes zero.
+Aliases retain source labels. Discovery decides which proposals survive
+instruction conflicts and the shared budget. An oversized batch falls back
+to entry traversal. No metadata is a visit count or runtime admission proof.

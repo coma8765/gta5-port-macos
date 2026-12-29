@@ -11,6 +11,7 @@ struct NativeText {
         content::Bytes bytes;
         std::string sha256;
     };
+    content::Bytes snapshot;
     loader::Mapping image;
     uint64_t entry{};
     std::string executable_sha256;
@@ -28,8 +29,9 @@ struct NativeText {
 // again at admission. Both digests derive from the same bounded snapshot.
 inline NativeText native_text(const content::Tree& tree, std::optional<std::string_view> selected = {}) {
     const auto entry = content::describe(tree).entry;
-    const auto file = read_entry_snapshot(tree, entry);
     NativeText text;
+    text.snapshot = read_entry_snapshot(tree, entry);
+    const auto& file = text.snapshot;
     text.executable_sha256 = source_sha256(file);
     if (selected && *selected != text.executable_sha256)
         throw std::runtime_error("selected_executable_changed");

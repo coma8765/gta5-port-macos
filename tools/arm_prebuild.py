@@ -1,5 +1,6 @@
 """Prepare a signed worker using the existing Release build and owner ABI."""
 import argparse
+from collections import Counter
 import contextlib
 import fcntl
 import hashlib
@@ -82,7 +83,21 @@ def fingerprint(build, recipe_args):
     return h.hexdigest()
 
 
-def generate(rx, base, entry, header, stats):
+def read_seeds(path):
+    """Read the extractor's RX-relative proposals from the private stage."""
+    with path.open(encoding='ascii') as stream:
+        image_format, unwind = next(stream).split()
+        seeds = []
+        for line in stream:
+            if line == 'overflow\n':
+                return (), dict(format=image_format, unwind=unwind, overflow=True)
+            offset, source = line.split()
+            seeds.append((int(offset), source))
+    return seeds, dict(format=image_format, unwind=unwind, starts=len({p for p, _ in seeds}),
+                       sources=Counter(source for _, source in seeds))
+
+
+def generate(rx, base, entry, header, stats, *, seeds):
     import arm_native
     original = sys.argv
     try:
@@ -91,7 +106,7 @@ def generate(rx, base, entry, header, stats):
         if stats:
             sys.argv.append('--dispatch-stats')
         with contextlib.redirect_stdout(sys.stderr):
-            arm_native.main()
+            arm_native.main(seeds=seeds)
     except (SystemExit, ValueError) as exc:
         raise Failure('static_generation_failed') from exc
     finally:
@@ -117,11 +132,11 @@ def elapsed(start):
     return (time.monotonic_ns() - start) / 1e6
 
 
-def compile_worker(build, args, rx, base, entry, stage, result):
+def compile_worker(build, args, rx, base, entry, stage, result, *, seeds):
     compile_args, link, macro = args
     header, obj, worker = stage / 'program.hpp', stage / 'owner.o', stage / 'ps5_live'
     start = time.monotonic_ns()
-    generate(rx, base, entry, header, '-DPS5_ARM_DISPATCH_STATS' in compile_args)
+    generate(rx, base, entry, header, '-DPS5_ARM_DISPATCH_STATS' in compile_args, seeds=seeds)
     result['emit_ms'] = elapsed(start)
     start = time.monotonic_ns()
     compile_args = compile_args.copy()
@@ -153,17 +168,19 @@ def prepare(build, source, result):
         stage = Path(temp)
         rx = stage / 'image'
         start = time.monotonic_ns()
-        coords = run([build / 'ps5_native_text', source, rx], build, 'static_image_failed')
+        metadata = stage / 'seeds'
+        coords = run([build / 'ps5_native_text', source, rx, '--seeds', metadata], build, 'static_image_failed')
         base, entry = map(int, coords.split())
+        seeds, result['metadata'] = read_seeds(metadata)
         result['extract_ms'] = elapsed(start)
         identity = fingerprint(build, args)
-        key = hashlib.sha256(json.dumps([identity, base, entry, digest(rx)]).encode()).hexdigest()
+        key = hashlib.sha256(json.dumps([identity, base, entry, digest(rx), digest(metadata)]).encode()).hexdigest()
         slot = directory / key
         with open(directory / (key + '.lock'), 'a', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             result['cache_hit'] = valid(slot, key)
             if not result['cache_hit']:
-                worker = compile_worker(build, args, rx, base, entry, stage, result)
+                worker = compile_worker(build, args, rx, base, entry, stage, result, seeds=seeds)
                 if fingerprint(build, recipe(build)) != identity:
                     raise Failure('static_build_changed')
                 publish = stage / 'publish'

@@ -377,6 +377,8 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     if(PS5_ARM_STATIC_LAUNCH)
         target_compile_definitions(ps5_live PRIVATE PS5_STATIC_FIXTURES="${CMAKE_BINARY_DIR}/fixtures")
         add_dependencies(ps5_live ps5_native_text)
+        add_test(NAME runtime.native_seeds COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/runtime/native_seeds.py" "$<TARGET_FILE:ps5_native_text>")
         add_test(NAME runtime.static_worker COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/static_worker.py" "${CMAKE_BINARY_DIR}"
             "$<TARGET_FILE:scoped_validation_fixture>")

@@ -1,4 +1,4 @@
-#include "runtime/native_text.hpp"
+#include "runtime/native_seeds.hpp"
 
 #include <cerrno>
 #include <fcntl.h>
@@ -23,8 +23,8 @@ void write_new(const char* path, std::span<const uint8_t> bytes) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::cerr << "usage: ps5_native_text SOURCE NEW_FILE\n";
+    if (argc != 3 && !(argc == 5 && std::string_view(argv[3]) == "--seeds")) {
+        std::cerr << "usage: ps5_native_text SOURCE NEW_FILE [--seeds PATH]\n";
         return 2;
     }
     try {
@@ -33,6 +33,15 @@ int main(int argc, char** argv) {
         const auto text = ps5::runtime::native_text(*ps5::content::open_tree(argv[1]), selected);
         const auto& range = text.single_range();
         write_new(argv[2], range.bytes);
+        if (argc == 5) {
+            try {
+                const auto seeds = ps5::runtime::native_seeds(text);
+                write_new(argv[4], {reinterpret_cast<const uint8_t*>(seeds.data()), seeds.size()});
+            } catch (...) {
+                unlink(argv[2]);
+                throw;
+            }
+        }
         std::cout << range.base << ' ' << text.entry << '\n';
         return 0;
     } catch (const std::runtime_error& error) {
