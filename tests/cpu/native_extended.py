@@ -80,11 +80,17 @@ COMPARISONS = {
         'c4a174c24447fc00 c5f4c20702',  # VCMPEQPS, VCMPLEPS
 }
 
-# YMM2/XMM2 transfers, with independent expected memory widths.
+# Transfers and packed operands targeting YMM2/XMM2. Keep the expected
+# memory width independent of the destination register size.
 TRANSFERS = {
+    2: 'c4a279225447fc',                             # VPMOVSXBQ
+    4: 'c4a279245487f8 c4a2793454c7f0',             # VPMOVSXWQ, VPMOVZXWQ
     8: 'c4a1791754c7f0',                             # VMOVHPD [rdi+r8*8-16], xmm2
     16: 'c4a27d1a5407fe c4e37d1917fe c4e37d1917ff',  # VBROADCASTF128, VEXTRACTF128
-    32: 'c4a17f705487f84e c5ec1517',                 # VPSHUFLW, VUNPCKHPS
+    32: 'c4a17f705487f84e c5ec1517 '                 # VPSHUFLW, VUNPCKHPS
+        'c4a175fc5447fc c4a175fb5487f8 '             # VPADDB, VPSUBQ
+        'c4e27d1e17 c4a27d1e54c7f0 '                 # VPABSD, plain and indexed
+        'c5f5d517 c4e2f54517 c5f5d817',              # VPMULLW, VPSRLVQ, VPSUBUSB
 }
 
 

@@ -2801,6 +2801,11 @@ void avx2_integer_registers() {
     trial({0xc5, 0xfd, 0xfc, 0xc9}, a, b,
           std::bit_cast<Ymm>(Words{0xffffff01, 0x80000020, 64, 44, 6, 0xffffff04, 10, 0x40008007}),
           "VPADDB YMM byte wrap");
+    trial({0xc5, 0xfd, 0xd8, 0xc9}, a, b,
+          std::bit_cast<Ymm>(Words{0xfffffffd, 0x80000000, 0, 0, 0, 0xfffffff8, 0, 0x400080f7}),
+          "VPSUBUSB YMM unsigned byte saturation");
+    trial({0xc5, 0xf9, 0xd8, 0xc9}, a, b,
+          std::bit_cast<Ymm>(Words{0xfffffffd, 0x80000000}), "VPSUBUSB XMM upper clearing");
     trial({0xc4, 0xe3, 0xfd, 0x00, 0xc9, 0x1b}, a, b,
           std::bit_cast<Ymm>(Words{7, 8, 5, 6, 32, 33, 2, 31}), "VPERMQ in-place reverse");
     trial({0xc4, 0xe2, 0x7d, 0x21, 0xc9}, b, a,

@@ -513,7 +513,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool min_position = map == 2 && pp == 1 && opcode == 0x41;
     if ((absolute && lhs) || (min_position && (wide || lhs))) return {};
     const bool average = map == 1 && pp == 1 && (opcode == 0xe0 || opcode == 0xe3);
-    const bool saturating = map == 1 && pp == 1 && (opcode == 0xdc || opcode == 0xd9);
+    const bool saturating = map == 1 && pp == 1 && (opcode == 0xd8 || opcode == 0xd9 || opcode == 0xdc);
     const bool sad_bytes = map == 1 && pp == 1 && opcode == 0xf6;
     const bool packed_or = map == 1 && ((pp <= 1 && opcode == 0x56) || (pp == 1 && opcode == 0xeb));
     const bool sign_bytes = map == 2 && pp == 1 && opcode == 0x08;
@@ -1560,12 +1560,13 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             for (unsigned i = 0; i < length / sizeof(T); ++i) {
                 if (average) result[i] = (a[i] + b[i] + 1) >> 1;
                 else if (opcode == 0xdc) result[i] = std::min<unsigned>(a[i] + b[i], 255);
-                else if (opcode == 0xd9) result[i] = a[i] < b[i] ? 0 : a[i] - b[i];
+                else if (saturating) result[i] = a[i] < b[i] ? 0 : a[i] - b[i];
                 else result[i] = static_cast<T>(subtract ? a[i] - b[i] : a[i] + b[i]);
             }
             return std::bit_cast<Vector>(result);
         };
-        if (kind == Kind::add_bytes || kind == Kind::subtract_bytes || opcode == 0xe0 || opcode == 0xdc)
+        if (kind == Kind::add_bytes || kind == Kind::subtract_bytes || opcode == 0xe0 ||
+            opcode == 0xd8 || opcode == 0xdc)
             value = calculate.template operator()<uint8_t>();
         else if (kind == Kind::add_words || kind == Kind::subtract_words || opcode == 0xe3 || opcode == 0xd9)
             value = calculate.template operator()<uint16_t>();

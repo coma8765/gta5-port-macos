@@ -81,7 +81,7 @@ struct Op {
 const Op& fp_op(std::initializer_list<uint8_t> bytes) {
     for (const auto& op : ops)
         if (bytes.size() == op.length && !std::memcmp(bytes.begin(), op.bytes, op.length)) return op;
-    throw std::runtime_error("missing floating-point test encoding");
+    throw std::runtime_error("missing differential test encoding");
 }
 
 #include "native_arithmetic_checks.hpp"
@@ -434,7 +434,7 @@ bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsig
 int main() try {
     check_permutations();
     check_fma();
-    check_byte_pairs();
+    check_packed_integer();
     check_sqrt();
     check_conversions();
     check_dot();

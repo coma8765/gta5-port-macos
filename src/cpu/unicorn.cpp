@@ -913,7 +913,7 @@ private:
             case 0x52: case 0x53: return !(op[prefix - 1] & 1); // VRSQRT and VRCP, PS/SS
             case 0xd0: return op[prefix - 1] & 1; // VADDSUBPS/PD
             case 0xda: case 0xde: case 0xea: case 0xee: return (op[prefix - 1] & 3) == 1; // VPMIN/MAXUB/SW
-            case 0xd5: case 0xd9: case 0xdc: // VPMULLW, VPSUBUSW, VPADDUSB
+            case 0xd5: case 0xd8: case 0xd9: case 0xdc: // VPMULLW, VPSUBUSB/W, VPADDUSB
             case 0xe0: case 0xe3: // VPAVGB/W
             case 0xf8: case 0xf9: case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBB/W/Q
             case 0xe7: return (op[prefix - 1] & 3) == 1; // VMOVNTDQ
