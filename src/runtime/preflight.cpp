@@ -203,6 +203,16 @@ void mapping(Json& j, const loader::Mapping& image, const loader::Plan& plan) {
         j << R"(,"selected":)" << (c.reason.empty() ? "true" : "false");
         j << R"(,"soname":)"; j.quote(c.soname);
         j << R"(,"dependencies":)"; j.names(c.dependencies);
+        if (c.native_exports) {
+            const auto& tags = *c.native_exports;
+            j << R"(,"observed_native_exports":{"module":)"; j.quote(tags.module.name);
+            j << R"(,"version":)" << tags.module.version << R"(,"libraries":)";
+            j.array(tags.libraries, [&](const auto& lib) {
+                j << R"({"id":)" << unsigned(lib.first) << R"(,"name":)"; j.quote(lib.second.name);
+                j << R"(,"version":)" << lib.second.version << "}";
+            });
+            j << "}";
+        }
         j << R"(,"observed_startup":)";
         if (c.startup) {
             j << R"({"tls":)";

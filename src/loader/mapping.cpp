@@ -76,6 +76,7 @@ std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader
                 c.soname = module.soname;
                 c.abi = module.abi;
                 c.elf_type = module.elf_type;
+                c.native_exports = std::move(module.native_exports);
                 c.dependencies = module.dependencies;
                 auto bias = 0x50000000ull + (plan.modules.size()-1) * 0x10000000ull;
                 Mapping image{path, std::move(module), bias, {}, {}};
@@ -288,7 +289,10 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
                 }
             }
             const auto& found = seen.at(dep);
-            for (const auto& candidate : found) records += candidate.dependencies.size();
+            for (const auto& candidate : found) {
+                records += candidate.dependencies.size();
+                if (candidate.native_exports) records += 1 + candidate.native_exports->libraries.size();
+            }
             if (records > 262144) {
                 result.blockers.push_back(result.modules[i].name + ":metadata_limit");
                 return result;
