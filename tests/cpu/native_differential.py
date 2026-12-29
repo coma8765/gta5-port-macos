@@ -6,15 +6,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_native import REG, decoder, lower
 from fex_regions_aot import Unsupported
 from native_region import FLAGS, modified
+import native_arithmetic_cases
 import native_fp_cases
 import native_masked_cases
 import native_packed_cases
 import native_permute_cases
 import native_scalar_cases
+import native_shift_cases
 import native_transfer_cases
+import native_widen_cases
 
 
-def vaes_forms():
+def crypto_forms():
+    # Distinct, aliased and unaligned indexed memory round operands.
+    for op in ('dc', 'dd', 'de', 'df'):
+        yield from (f'c4e271{op}07', f'c4e279{op}07', f'c4a271{op}444701')
+    yield from ('c4e279db07', 'c4a279db444701')
+    for imm in ('00', '01', '10', '11', 'ee', 'ff'):
+        yield from (f'c4e379dfc1{imm}', f'c4e379dfc0{imm}', f'c4e37144c2{imm}')
+    yield from ('c4e37144ca11', 'c4e37144d210', 'c4437944c101', 'c44379dfc11b')
+
     # Only the register forms where the VEX first input is also the
     # destination agree with the checked frontend's two-operand helper.
     for opcode in (0xde, 0xdf):
@@ -28,12 +39,12 @@ def vaes_forms():
 
 
 def check_vaes_exclusions():
-    # Distinct first input (including a high-register mismatch), memory,
+    # Distinct first input (including a high-register mismatch),
     # address/segment overrides, L=1, W=1, noncanonical X, SSE and EVEX.
     for op in ('de', 'df'):
         for prefix, suffix in (('c4e271', 'c1'), ('c46279', 'c1'), ('c4e271', 'c0'),
-                               ('c4e279', '07'), ('c4e279', '4701'), ('67c4e279', 'c1'),
-                               ('64c4e279', '07'), ('c4e27d', 'c1'), ('c4e2f9', 'c1'),
+                               ('67c4e279', 'c1'), ('64c4e279', '07'),
+                               ('c4e27d', 'c1'), ('c4e2f9', 'c1'),
                                ('c4a279', 'c1'), ('660f38', 'c1'), ('62f27d08', 'c1')):
             raw = bytes.fromhex(prefix + op + suffix)
             insn = next(decoder.disasm(raw, 0x100000), None)
@@ -263,7 +274,7 @@ def forms():
     yield from move_compare_forms()
     yield from packed_forms()
     yield from packed_lane_forms()
-    yield from vaes_forms()
+    yield from crypto_forms()
     # Distinct high destination and high second source, first source in xmm0.
     yield from ('c4417a5dc1', 'c4417a5fc1')
     # XOR CL,AH and XOR AL,AH. The same ModRM with REX reads SPL or R12B.
@@ -271,6 +282,9 @@ def forms():
     yield from add_and_bit_forms()
     yield from transfer_forms()
     yield from native_packed_cases.forms()
+    yield from native_arithmetic_cases.forms()
+    yield from native_shift_cases.forms()
+    yield from native_widen_cases.forms()
     yield from native_scalar_cases.forms()
     yield from native_fp_cases.forms()
     yield from native_permute_cases.forms()
@@ -300,8 +314,9 @@ def generate(encodings=None):
     check_vaes_exclusions()
     for encoded in (*native_packed_cases.excluded(), *native_fp_cases.excluded(),
                     *native_permute_cases.excluded(), *native_transfer_cases.excluded(),
-                    *native_masked_cases.excluded(),
-                    'c4e2f9dbc0', 'c4a279dbc1', 'c4e279db07', '67c4e27d5907', '64c4e3791717ff'):
+                    *native_masked_cases.excluded(), *native_arithmetic_cases.excluded(),
+                    *native_shift_cases.excluded(), *native_widen_cases.excluded(),
+                    'c4e2f9dbc0', 'c4a279dbc1', 'c4e2f9dc07', 'c4e3f944c211', '67c4e27d5907', '64c4e3791717ff'):
         i = next(decoder.disasm(bytes.fromhex(encoded), 0x100000))
         try:
             lower(i)

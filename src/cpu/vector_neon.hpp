@@ -22,10 +22,11 @@ inline constexpr bool packed_binary(VectorKind kind) {
     using enum VectorKind;
     switch (kind) {
     case unpack_low_bytes: case unpack_high_bytes: case unpack_low_words: case unpack_high_words:
-    case unpack_low: case unpack_high: case sad_bytes:
+    case unpack_low: case unpack_high: case sad_bytes: case multiply_low: case horizontal_add:
     case xor_bits: case equal: case equal_bytes: case equal_qwords: case equal_words: case add: case minimum: case maximum:
     case add_bytes: case add_words: case add_qwords: case subtract_bytes: case subtract_words: case subtract_qwords:
-    case shift_right: case shift_left: case subtract: case bit_and: case bit_or: case and_not:
+    case shift_right: case shift_left: case arithmetic_dword_shift:
+    case subtract: case bit_and: case bit_or: case and_not:
         return true;
     default: return false;
     }
@@ -83,8 +84,8 @@ inline bool horizontal_ps_neon(const Packed& left, const Packed& right, Packed& 
 // supplies a constant kind and maps the same operation over split banks.
 inline bool apply_packed_neon(VectorKind kind, auto apply) {
     using enum VectorKind;
-    // USHL interprets only the low signed byte. Clamp the full unsigned
-    // count first so every overshift (even 0x100) yields zero.
+    // USHL and SSHL inspect only the low signed byte. Clamp the full
+    // unsigned count first so even 0x100 yields zero or the sign fill.
     auto counts = [](uint32x4_t b) {
         return vreinterpretq_s32_u32(vminq_u32(b, vdupq_n_u32(32)));
     };
@@ -137,10 +138,15 @@ inline bool apply_packed_neon(VectorKind kind, auto apply) {
         return vreinterpretq_u32_u64(vsubq_u64(vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b)));
     });
     case add:        return apply([](auto a, auto b) { return vaddq_u32(a, b); });
+    case multiply_low: return apply([](auto a, auto b) { return vmulq_u32(a, b); });
+    case horizontal_add: return apply([](auto a, auto b) { return vpaddq_u32(a, b); });
     case minimum:    return apply([](auto a, auto b) { return vminq_u32(a, b); });
     case maximum:    return apply([](auto a, auto b) { return vmaxq_u32(a, b); });
     case shift_right: return apply([&](auto a, auto b) { return vshlq_u32(a, vnegq_s32(counts(b))); });
     case shift_left: return apply([&](auto a, auto b) { return vshlq_u32(a, counts(b)); });
+    case arithmetic_dword_shift: return apply([&](auto a, auto b) {
+        return vreinterpretq_u32_s32(vshlq_s32(vreinterpretq_s32_u32(a), vnegq_s32(counts(b))));
+    });
     case subtract:   return apply([](auto a, auto b) { return vsubq_u32(a, b); });
     case bit_and:    return apply([](auto a, auto b) { return vandq_u32(a, b); });
     case bit_or:     return apply([](auto a, auto b) { return vorrq_u32(a, b); });

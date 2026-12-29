@@ -1067,9 +1067,15 @@ When generating a private program with `--graph-offsets`, the compiler can keep 
 
 Every external entry starts without a pending value. A block can inherit one only if every incoming path has a definition. The incoming values may differ. A failed load leaves the previous value intact, and all guest memory reads and writes still occur in order with their original widths and permissions. A vector helper, an edge losing the definition or any exit publishes the last successful value first. This includes failed stack checks, ordinary execution on a short budget, and cancellation. Rebuild both the training and scoring releases when comparing generated programs.
 
-### Register-only VEX round instructions
+### Packed integer and VEX.128 instructions
 
-For VAESDEC and VAESDECLAST the checked frontend delegates to a two-operand implementation that reads the old destination and preserves the upper half. The native compiler accepts only register-only VEX.128 forms where the first source equals the destination. The helper also requires a zero upper destination at execution time. Both conditions make the checked and architectural results agree. It reads both operands before publishing the result. If the destination upper half is nonzero or the host feature is unavailable, the helper declines before modifying guest state. Memory forms and other widths remain on the existing path. Each accepted instruction still costs one guest charge.
+Packed integer widening reads only the source bytes consumed by the selected lane sizes. A shared shift count uses the low 64 bits of an XMM register or a checked 16-byte memory operand. Per-lane shifts use the full unsigned count of each lane, including counts greater than the lane width. Regenerate manually supplied private headers with the current compiler to pick up the shared widening, shift and VEX.128 helpers.
+
+The checked CPU model supplies AES and PCLMULQDQ in CPUID leaf 1. The emulator provides VEX execution through split AVX banks independently of the checked CPU's AVX bit. The differential test checks the two family bits against the pinned CPU and compares individual operations with legacy XMM instructions. Guest CPUID responses are unchanged.
+
+Memory VAESENC, VAESENCLAST, VAESDEC and VAESDECLAST read the explicit first source and a checked 16-byte operand. VAESIMC also accepts a 16-byte memory source. Register VAESKEYGENASSIST and VPCLMULQDQ consume one immediate byte. All publish one XMM result and clear the upper half after successful input checks.
+
+For register VAESDEC and VAESDECLAST the checked frontend delegates to a two-operand implementation that reads the old destination and preserves the upper half. The native compiler requires the first source to equal the destination and the upper destination to be zero. A failed guard or unavailable host feature leaves guest state unchanged. Each accepted instruction still costs one guest charge.
 
 ### Per-frame runtime checks
 

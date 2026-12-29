@@ -160,6 +160,17 @@ int main() try {
             std::optional<uint64_t> fault;
             if (masked) fault = mask_boundary(s,e,k);
             if (streaming && decline && !cancel) fault = s.r[7];
+            // Checked reads retain each family's split-fault contract. The
+            // denied instruction must leave both vector banks and RIP intact.
+            if (e.op.starts_with("vaes") && !vex128::available) decline = true;
+            else if (e.width && !e.relative && (k == 28 || k == 29)) {
+                if (e.op.starts_with("vaes") || e.op == "vpmullw" || e.op == "vpabsd" ||
+                    e.op == "vpsubusw" || e.op == "vpaddusb" || e.op == "vpavgw" || e.op == "vphminposuw")
+                    fault = end;
+                else if (e.op.starts_with("vpmov") || e.op == "vpaddq" || e.op == "vpmulld" ||
+                         e.op == "vpsrlvq" || e.op == "vpsravd" || e.op == "vpsrlq")
+                    fault = s.r[7];
+            }
             decline |= fault.has_value();
             if (e.op == "vsubpd" || e.op == "vhaddpd") {
                 constexpr uint64_t values[]{0,1ULL<<63,0x7ff0000000000000,0xfff0000000000000,

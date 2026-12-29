@@ -64,13 +64,4 @@ inline void insert_half(auto& m, unsigned d, unsigned l, auto src) {
     else put_ymm(m, d, half, vld1q_u8(m.high + 16*l));
 }
 #endif
-
-inline bool vaesimc(auto& m, unsigned d, unsigned s) {
-#if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
-    put_xmm(m, d, vaesimcq_u8(vld1q_u8(m.xmm + 16*s)));
-    return true;
-#else
-    return false;
-#endif
-}
 }

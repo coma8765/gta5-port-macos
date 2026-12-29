@@ -160,20 +160,18 @@ class NativeInteger(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
 
-    def test_refuse_unsupported_inc_dec_btr_and_packed_add(self):
-        # Locked or narrow memory updates, bit strings, immediate or narrow
-        # BTR, and VPADDB with a memory source or 128-bit destination.
-        for code in ('f048ff07', 'f048ff0f', 'fe0f', '480fb317', '480fbaf001',
-                     '0fb3d0', 'c5f5fc07', 'c5f1fcc0'):
+    def test_refuse_unsupported_inc_dec_btr(self):
+        # Locked or narrow memory updates, bit strings, immediate or narrow BTR.
+        for code in ('f048ff07', 'f048ff0f', 'fe0f', '480fb317', '480fbaf001', '0fb3d0'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
 
     def test_refuse_unsupported_packed_variants(self):
         # Keep other operand widths, memory directions and register forms checked.
-        for code in ('c4e27d20c1', 'c5f56b07', 'c5f564c2',
-                     'c5fdd7c1', 'c5f567ca', 'c5f1d4ca', 'c5f17c0f', 'c5f17507',
+        for code in ('c5f56b07', 'c5f564c2',
+                     'c5fdd7c1', 'c5f17c0f', 'c5f17507',
                      'c4e2713e07', '67c5fd6f07', '64c5f97f07', 'c4a17d6fc2',
-                     '67c4e27d5907', 'c4e279db07'):
+                     '67c4e27d5907'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
 

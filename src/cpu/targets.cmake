@@ -708,7 +708,8 @@ if(PS5_FEXCORE)
                         tests/cpu/native_differential.py tests/cpu/native_fp_cases.py
                         tests/cpu/native_packed_cases.py tests/cpu/native_scalar_cases.py
                         tests/cpu/native_permute_cases.py tests/cpu/native_transfer_cases.py
-                        tests/cpu/native_masked_cases.py VERBATIM)
+                        tests/cpu/native_arithmetic_cases.py tests/cpu/native_shift_cases.py
+                        tests/cpu/native_widen_cases.py tests/cpu/native_masked_cases.py VERBATIM)
             add_executable(native_differential_test tests/cpu/native_differential.cpp "${diff_header}")
             target_include_directories(native_differential_test PRIVATE src/cpu "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
             target_link_libraries(native_differential_test PRIVATE ps5_cpu)
