@@ -146,7 +146,7 @@ class ShaderReportTests(unittest.TestCase):
                 frame = root / subdir
                 frame.mkdir(parents=True)
                 (frame / "shader-export.log").write_text(
-                    "private traceback\nRT_SHADER_TIMING guest_export_us=250 compile_us=910\n"
+                    "private traceback\nRT_SHADER_TIMING guest_export_us=250\nRT_SHADER_TIMING compile_us=910\n"
                     f"RT_EXPORT_HANDOFF pid=777 elapsed_us={elapsed}\n")
             (root / "cold").write_text("\n".join([MISS, QUEUE, PROJECT, IMPORT, DRAW, END, ""]))
             (root / "warm").write_text("RT_SHADER_FRAME 2 draws=5 wait_us=1")

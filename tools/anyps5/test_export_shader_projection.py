@@ -35,6 +35,8 @@ class WorkerTest(unittest.TestCase):
             for name in ("export", "pack"):
                 self.assertFalse(os.path.lexists(frame / name))
             return log
+        self.assertRegex(log, r"(?m)^RT_SHADER_TIMING guest_export_us=\d+$")
+        self.assertRegex(log, r"(?m)^RT_SHADER_TIMING compile_us=\d+$")
         self.assertFalse((frame / "draw70-storage-proof.json").exists())
         self.assertEqual((frame / "registration.json").exists(), not projected)
         pack = json.loads((frame / "pack/pack.json").read_bytes())
@@ -75,7 +77,9 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(changed, self.request(2, projected=True, capacity=7))
 
     def test_failed_verification_does_not_seed_the_cache(self):
-        self.assertIn("missing Metal entry point", self.request(1, fault="symbols"))
+        log = self.request(1, fault="symbols")
+        self.assertIn("missing Metal entry point", log)
+        self.assertRegex(log, r"(?m)^RT_SHADER_TIMING compile_us=\d+$")
         self.request(2)
         self.assertEqual(self.calls()["translate_stage run"], 4)
         self.assertEqual(self.calls()["metallib run"], 2)
@@ -94,7 +98,9 @@ class WorkerTest(unittest.TestCase):
                 self.assertIn(reason, self.request(seq, fault=fault))
         for seq, tool in enumerate(("spirv-val", "air-validate"), 15):
             self.assertIn(tool, self.request(seq, fault=tool))
-        self.assertIn("wrong_live_capture_sequence", self.request(19, projected=True, fault="sequence"))
+        log = self.request(19, projected=True, fault="sequence")
+        self.assertIn("wrong_live_capture_sequence", log)
+        self.assertNotIn("RT_SHADER_TIMING", log)
         for seq, fault in enumerate(("proof", "omitted"), 21):
             self.assertIn("projection_requires_full_capture", self.request(seq, projected=True, fault=fault))
             self.request(seq)

@@ -37,6 +37,9 @@ REASONS = {
     "shader_store_create", "shader_store_read", "shader_store_publish", "shader_store_size",
     "invalid_window_shader_workspace", "window_shader_config_write_failed", "export_poll_failed",
     "export_spawn_actions", "export_spawn_attributes",
+    "invalid_realtime_shader_toolchain", "unverified_realtime_shader_artifact", "realtime_shader_input_mismatch",
+    "realtime_shader_changed_during_import", "compiled_storage_proof_identity_mismatch",
+    "ordered_pack_library_hash_mismatch", "compiled_image_metadata_mismatch", "missing_range",
 }
 
 

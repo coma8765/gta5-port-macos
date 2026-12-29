@@ -73,9 +73,13 @@ decimal fields, except for the end marker. Attempts include failures.
 is the successful worker batch duration. `RT_EXPORT_WORKER` reports the
 request and, where measured, process spawn or setup wait. A separate
 `RT_EXPORT_STARTUP` can report spawn and complete setup once. Worker
-`RT_EXPORT_HANDOFF.elapsed_us` measures the worker side. Guest export and
-compile require explicit phase samples. These intervals can overlap. Never
-sum them or use them as frame stalls. See the [performance suite](anyps5/shader-perf.md)
+`RT_EXPORT_HANDOFF.elapsed_us` measures the worker side. In each request's
+private log, `RT_SHADER_TIMING.guest_export_us` covers guest export and its
+manifest checks. `RT_SHADER_TIMING.compile_us` covers the verified Metal pack
+build, including cache reuse and validation. Both record failed attempts.
+Unreached phases and older logs without these samples stay null. These intervals
+can overlap. Never sum them or use them as frame stalls.
+See the [performance suite](anyps5/shader-perf.md)
 for matched cold, worker-ready, disk and resident measurements and bytewise
 GPU comparisons. The live report alone cannot prove pixel equivalence or
 gameplay.
@@ -86,5 +90,5 @@ gameplay.
 python3 -B tools/test_shader_report.py
 python3 -B tools/anyps5/test_shader_perf.py
 ctest --test-dir build --output-on-failure \
-  -R '^(gpu\.(shader_report|shader_perf\.contract|shader\.projection|realtime\.shader_cache|arm_host_time)|live\.(window\.(export|shader_store)|shader\.queue)|integration\.animal_well\.runner)$'
+  -R '^(gpu\.(shader_report|shader_export_worker|shader_perf\.contract|shader\.projection|realtime\.shader_cache|arm_host_time)|live\.(window\.(export|shader_store)|shader\.queue)|integration\.animal_well\.runner)$'
 ```
