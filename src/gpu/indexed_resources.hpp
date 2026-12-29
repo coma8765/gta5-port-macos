@@ -3,6 +3,7 @@
 #include "gpu/compiled_sampling.hpp"
 #include "gpu/indexed_standard_input.hpp"
 #include "gpu/dcc_sample.hpp"
+#include "gpu/indexed_display_sample.hpp"
 #include "gpu/indexed_fetch.hpp"
 #include "gpu/indexed_vertex_fetch.hpp"
 #include "gpu/indexed_bgra.hpp"
@@ -70,7 +71,7 @@ struct IndexedResources {
     std::vector<uint8_t> indices;
     std::vector<IndexedStream> streams;
     std::vector<std::vector<uint8_t>> vertex, fragment;
-    std::variant<std::monostate,IndexedSampleView,IndexedBgraSample,IndexedOrderedSamples> sample;
+    std::variant<std::monostate,IndexedSampleView,IndexedBgraSample,IndexedOrderedSamples,IndexedDisplaySample> sample;
 };
 
 namespace indexed_resources {
@@ -303,9 +304,11 @@ class Resolver {
                 used |= mask;
             }
             require(used==all,"invalid_indexed_sample");
+            // Direct display windows use a linear unit image. Independent
+            // passes resolve the same Standard256 control with ordered sampling.
             const auto control = image->guest_descriptor[3];
             if (layered || image->count>1 || sampler->count>1 || control==0x91b0022c ||
-                control==0x90100fac || control==0x90100f2e) {
+                (control==0x90100fac && in.read_rg16) || control==0x90100f2e) {
                 require(bool(in.read_rg16),"invalid_indexed_sample");
                 IndexedOrderedSamples samples;
                 samples.sampler_count = sampler->count;
@@ -373,6 +376,20 @@ class Resolver {
             match(layout.direct_images,table.direct_images,image->guest_descriptor);
             match(layout.direct_samplers,table.direct_samplers,sampler->guest_descriptor);
             const auto t = std::span(image->guest_descriptor).first<8>();
+            if (indexed_unit_image(t)) {
+                require(std::ranges::equal(sampler->guest_descriptor,
+                        std::array<Word,4>{0x92,0xfff000,0x06500000,0}),"invalid_indexed_sampler");
+                out.sample = IndexedDisplaySample{1,1,read(Address(t[0])<<8,256)};
+                return;
+            }
+            if (const auto bytes = scoped_mip_allocation(t)) {
+                require(std::ranges::equal(sampler->guest_descriptor,
+                        std::array<Word,4>{0x600,0xfff000,0x06f00000,0}),"invalid_indexed_sampler");
+                const Word width = scoped_small_mip_descriptor(t) ? 128 : 512;
+                const Word height = scoped_rect_mip_descriptor(t) ? 256 : width;
+                out.sample = IndexedDisplaySample{width,height,read(Address(t[0])<<8,bytes)};
+                return;
+            }
             if (t[3] != 0x91b00fac) {
                 const auto view = indexed_bgra_layout(t);
                 require(view.has_value(),"invalid_indexed_bgra");

@@ -57,16 +57,16 @@ inline gpu::IndexedManifestHash inventory_digest(const IndexedLiveInventory& inv
     return digest(data);
 }
 
-inline auto compiler(const MixedIndexedRun& run, const IndexedCompilerTools& tools) {
-    return [hash=inventory_digest(run.inventory),stop=run.stop,tools,total=run.offsets.size(),
-            batch=std::unique_ptr<IndexedWindowBatch>{},next=size_t{}](
+inline auto compiler(const auto& run, const IndexedCompilerTools& tools, size_t first=0) {
+    return [hash=inventory_digest(run.inventory),stop=run.stop,tools,first,total=first+run.offsets.size(),
+            batch=std::unique_ptr<IndexedWindowBatch>{},next=first](
             const IndexedCompilerWindow& w, const gpu::IndexedPairRequest& request) mutable {
         active(stop);
         const auto context=indexed_context_wire(w.ordinal,w.pass,hash);
         if (w.ordinal!=next || next>=total || request.ordinal!=w.ordinal || request.offset!=w.pass.draw ||
             !same_pass(w.pass,decode_indexed_context(w.capture,w.ordinal,context)))
             throw std::runtime_error("indexed_window_selection_mismatch");
-        if (!(next%gpu::max_submission_resources))
+        if (!((next-first)%gpu::max_submission_resources))
             batch=std::make_unique<IndexedWindowBatch>(tools,next,
                     std::min(total-next,gpu::max_submission_resources),stop);
         auto pair=batch->compile(w.capture,request,context);
@@ -120,7 +120,7 @@ inline std::vector<IndexedPassRaster> preflight(const MixedIndexedBindings& bind
 }
 
 inline gpu::IndexedPairRequest request(const IndexedCompilerWindow& window, size_t ordinal, const IndexedPassBindings& pass,
-        const IndexedPassRaster& state, const IndexedLiveInventory& inventory) {
+        const IndexedPassRaster& state, const IndexedLiveInventory& inventory, bool display=false) {
     const auto& capture = window.capture;
     const auto& root = inventory.diagnostic();
     if (window.ordinal != ordinal || !same_pass(window.pass,pass) ||
@@ -135,7 +135,7 @@ inline gpu::IndexedPairRequest request(const IndexedCompilerWindow& window, size
                     return r.address==a && r.bytes.size()==n;
                 }))
                 throw gpu::Error{"unverified_retained_descriptor",pass.draw,a,n,"resource"};
-        });
+        },display ? &inventory : nullptr);
     };
     verify(true,window.vertex_layout);
     verify(false,window.fragment_layout);
@@ -150,26 +150,19 @@ inline gpu::IndexedPairRequest request(const IndexedCompilerWindow& window, size
     return {ordinal,pass.draw,pass.index,indexed_detail::get(pass.uc,0x24a),vs.entry,ps.entry,
             state.target_mask,state.shader_mask,state.export_formats};
 }
-} // namespace retained_detail
-
-// The owner supplies the same compiler windows as the mixed reducer and a
-// trusted importer verifying the receipt against the window and request.
-// The legacy single-capture pin cannot authenticate a projected draw.
-// Only the caller owns the initial plane, dense producer and publication.
-inline std::vector<uint8_t> replay_mixed_retained(id<MTLCommandQueue> queue,
-        const MixedIndexedRun& run, const gpu::IndexedAttachment& target,
-        std::span<const uint8_t> initial, auto&& authenticate) {
-    using namespace retained_detail;
-    active(run.stop);
-    if (!queue.device.hasUnifiedMemory || !run.project ||
-        run.work.frame != &run.inventory.diagnostic() || initial.size() != target.color.bytes)
-        throw std::runtime_error("invalid_retained_inputs");
-    const auto raster = preflight(run.bindings,run.offsets,run.inherited,target,run.stop);
-
+inline auto prepare_layers(id<MTLCommandQueue> queue, const auto& run,
+        const gpu::IndexedAttachment& attachment, std::span<const IndexedBindingBatch> batches,
+        std::span<const IndexedPassRaster> raster, auto&& authenticate) {
+    if (batches.empty() || raster.empty() || raster.size()!=run.offsets.size())
+        throw std::runtime_error("incomplete_indexed_layers");
+    const auto first = batches.front().first_ordinal;
     // Modules and immutable inventory outlive all synchronous encodes.
     // Never retain a second copy of shared streams or images per draw.
-    std::deque<gpu::CompiledDraw> modules;
-    std::vector<gpu::RetainedIndexedDraw> draws;
+    auto layers = std::make_shared<gpu::IndexedLayers>();
+    layers->target = attachment;
+    const auto& target = layers->target;
+    auto& modules = layers->modules;
+    auto& draws = layers->draws;
     draws.reserve(raster.size());
     // Function reuse is local to this queue and device, after per-draw
     // authentication. Descriptors and push data are never cached.
@@ -199,14 +192,17 @@ inline std::vector<uint8_t> replay_mixed_retained(id<MTLCommandQueue> queue,
             charge(b.image_samplers.size()*8);
         }
     };
-    for (const auto& batch : run.bindings.prefix) {
+    for (const auto& batch : batches) {
         for (size_t local = 0; local < batch.passes.size(); ++local) {
             active(run.stop);
             const auto ordinal = batch.first_ordinal+local;
             const auto& pass = batch.passes[local];
-            const auto& state = raster[ordinal];
+            if (ordinal != first+draws.size() || draws.size() >= raster.size() ||
+                pass.draw != run.offsets[draws.size()])
+                throw gpu::Error{"invalid_indexed_batch_order",pass.draw};
+            const auto& state = raster[draws.size()];
             auto window = run.project(batch.first_ordinal,local);
-            const auto identity = request(window,ordinal,pass,state,run.inventory);
+            const auto identity = request(window,ordinal,pass,state,run.inventory,pass.draw>run.bindings.plan.render_wait);
             charge(window.capture.resources.size()*sizeof(gpu::Snapshot));
             std::vector<gpu::Snapshot> selected;
             selected.reserve(window.capture.resources.size());
@@ -222,7 +218,7 @@ inline std::vector<uint8_t> replay_mixed_retained(id<MTLCommandQueue> queue,
             charge_module(d.vertex);
             charge_module(d.fragment);
             const auto& draw = modules.emplace_back(std::move(pair.draw));
-            const IndexedPassRequest r{window.capture,pass,ordinal,target,initial,{run.journal,target},{}};
+            const IndexedPassRequest r{window.capture,pass,ordinal,target,{},{run.journal,target},{}};
             auto inputs = indexed_binding_inputs(r,draw);
             // Drop both callbacks borrowing this transient request. Only
             // projected spans, verified against inventory above, are readable.
@@ -256,7 +252,27 @@ inline std::vector<uint8_t> replay_mixed_retained(id<MTLCommandQueue> queue,
         }
     }
     active(run.stop);
-    auto pixels = gpu::replay_retained_indexed_batch(queue,initial,draws);
+    if (draws.size()!=raster.size()) throw std::runtime_error("incomplete_indexed_layers");
+    return layers;
+}
+} // namespace retained_detail
+
+// The owner supplies the same compiler windows as the mixed reducer and a
+// trusted importer verifying the receipt against the window and request.
+// The legacy single-capture pin cannot authenticate a projected draw.
+// Only the caller owns the initial plane, dense producer and publication.
+inline std::vector<uint8_t> replay_mixed_retained(id<MTLCommandQueue> queue,
+        const MixedIndexedRun& run, const gpu::IndexedAttachment& target,
+        std::span<const uint8_t> initial, auto&& authenticate) {
+    using namespace retained_detail;
+    active(run.stop);
+    if (!queue.device.hasUnifiedMemory || !run.project ||
+        run.work.frame != &run.inventory.diagnostic() || initial.size() != target.color.bytes)
+        throw std::runtime_error("invalid_retained_inputs");
+    const auto raster = preflight(run.bindings,run.offsets,run.inherited,target,run.stop);
+
+    auto layers = prepare_layers(queue,run,target,run.bindings.prefix,raster,authenticate);
+    auto pixels = gpu::replay_retained_indexed_batch(queue,initial,layers->draws);
     active(run.stop);
     if (pixels.size() != initial.size()) throw std::runtime_error("invalid_indexed_pass_result");
     return pixels;

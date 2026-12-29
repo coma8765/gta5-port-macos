@@ -455,6 +455,7 @@ void test_mask_draw(Mask kind) {
 }
 
 #include "scoped_mixed_live_test.hpp"
+#include "scoped_display_test.hpp"
 
 void mixed_bindings(bool compiler = false, bool retained = false, bool segmented = false) {
     Fixture f;
@@ -1089,10 +1090,15 @@ int main(int argc, char** argv) try {
         }
         return 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--display") {
+        display_window(true);
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--retained") {
         mixed_bindings(true,true);
         return 0;
     }
+    display_window(false);
     check_array_texture();
     mixed_bindings(true);
     mixed_bindings();

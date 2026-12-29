@@ -175,6 +175,7 @@ struct Progress {
                       << R"(,"shared_feedback_draws":)" << indexed_audit.shared_feedback_draws
                       << R"(,"cpu_feedback_draws":)" << indexed_audit.cpu_feedback_draws
                       << R"(,"shared_indexed_flips":)" << indexed_audit.shared_flips
+                      << R"(,"translated_display_draws":)" << indexed_audit.translated_display_draws
                       << R"(,"specialized_attempts":)" << indexed_audit.specialized_attempts << ',';
         }
         std::cout << std::boolalpha << "\"executed\":" << executed

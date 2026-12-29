@@ -683,6 +683,8 @@ int run_indexed(const char* path, std::string_view selector, const std::filesyst
     const auto bytes = read_file(path);
     const auto capture = ps5::gpu::decode_submission(bytes);
     const auto pass = [&]() -> IndexedPassBindings {
+        // Only the verified window carries immutable display registers.
+        // A bare PS5S has no registered display or inventory authority.
         if (context) return decode_indexed_context(capture,ordinal,read_file(context));
         std::optional<IndexedCommandChain> chain;
         if (terminal) {
@@ -800,7 +802,7 @@ int main(int argc, char** argv) {
     const bool compile_mode = pair_mode || (argc >= 3 && argc <= 5) && std::string_view(argv[1]) == "--compile";
     const char* path = window || indexed || compile_mode || frame_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
     if (path == nullptr) {
-        std::fprintf(stderr, "usage: first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --indexed-pair CAPTURE.ps5s ORDINAL NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
+        std::fprintf(stderr, "usage: first_draw --indexed-window CAPTURE.ps5s ORDINAL NEW_DIRECTORY CONTEXT | first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --indexed-pair CAPTURE.ps5s ORDINAL NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
         return 2;
     }
     try {

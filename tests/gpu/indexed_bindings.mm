@@ -288,6 +288,29 @@ void reject(std::string_view reason, auto run) {
     throw std::runtime_error("accepted invalid binding");
 }
 void check_resources() {
+    for (bool mip : {false,true}) {
+        Fixture f;
+        f.bgra();
+        auto& ps=f.draw.fragment;
+        auto bind=[&](Word slot,Word binding,Words descriptor) {
+            ps.bindings[binding].guest_descriptor=descriptor;
+            for (Word i=0;i<descriptor.size();++i) f.bindings.sh[12+slot+i]=descriptor[i];
+            std::memcpy(ps.push_constants.data()+4*slot,descriptor.data(),4*descriptor.size());
+        };
+        bind(0,1,mip ? Words{0x100,0xc8200000,0x001fc01f,0x90970f2e,0,0x700070,0,0}
+                     : Words{0x100,0x03800000,0,0x90100fac,0,0x700000,0,0});
+        auto resolve=[&] { return indexed_resources::Resolver(indexed_binding_inputs(f,f.draw)).resolve(); };
+        reject("invalid_indexed_sampler",resolve);
+        bind(12,2,mip ? Words{0x600,0xfff000,0x06f00000,0} : Words{0x92,0xfff000,0x06500000,0});
+        auto& tiles=f.capture.resources.back().bytes;
+        tiles.resize(mip ? scoped_small_mip_bytes : 256);
+        auto result=resolve();
+        const auto& sample=std::get<IndexedDisplaySample>(result.sample);
+        if (sample.width!=(mip ? 128 : 1) || sample.height!=sample.width || sample.tiles!=tiles)
+            throw std::runtime_error("wrong display sample");
+        tiles.pop_back();
+        reject("missing_range",resolve);
+    }
     {
         Fixture f;
         f.bgra();

@@ -494,6 +494,20 @@ scratch directory and pass both paths to
 `scoped_indexed_draw_test --compiled-window FRAME CONTEXT`. This exercises
 global ordinals 255 and 256 through one real compiler job and importer.
 
+With the same tools, run `scoped_indexed_draw_test --display` on a unified
+memory Metal device. The generated fixture registers both guest stages,
+selects two indexed draws after the render wait, and checks the committed
+BGRA pixel and completion. The `translated_display_draws` audit count
+advances only after ordered Metal execution and journal commit. A shared
+flip alone does not establish translated execution.
+
+Display windows use the same global ordinal and per-draw receipt as the
+prefix. They also admit verified 1×1 RGBA8 and tiled BGRA8 sRGB mip chains
+with their matching samplers. Uniform CMASK selects load or transparent
+clear. An unresolved mask fails because a translated draw has no proven
+opaque coverage. Pre-metadata primitives retain the legacy path. Once a
+declared layout selects compilation, an invalid stage aborts the submission.
+
 For final acceptance, rebuild the scoped runner and `first_draw` from the
 same revision and rebuild `translate_stage` from `tools/anyps5/metal`.
 Configure the runner against that checkout so its CMake-selected Python

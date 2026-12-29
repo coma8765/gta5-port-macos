@@ -1,5 +1,8 @@
 #pragma once
 #include "indexed_batch.hpp"
+#include "gpu/metal/ordered_runs.hpp"
+#include <deque>
+#include <memory>
 #include "gpu/indexed_resources.hpp"
 
 namespace ps5::gpu {
@@ -19,6 +22,15 @@ struct RetainedIndexedDraw {
     NSDictionary* vertex_abi;
     IndexedBindingInputs inputs;
 };
+
+// Inputs borrow modules and the attachment until the last ordered run.
+struct IndexedLayers {
+    IndexedAttachment target;
+    std::deque<CompiledDraw> modules;
+    std::vector<RetainedIndexedDraw> draws;
+};
+std::unique_ptr<metal::OrderedRuns> prepare_compiled_display(id<MTLCommandQueue>,
+    std::shared_ptr<const IndexedLayers>, metal::InitialColor8);
 
 std::vector<uint8_t> replay_retained_indexed_batch(id<MTLCommandQueue>,
     std::span<const uint8_t> initial, std::span<const RetainedIndexedDraw>);

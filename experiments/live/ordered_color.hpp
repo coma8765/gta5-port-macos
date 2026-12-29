@@ -11,9 +11,9 @@
 namespace ps5::runtime::live_profile {
 // scoped_indexed_draws has verified BGRA8, single sample, both zero
 // clear words and full RGBA exports. Only uniform CMASK states are known.
-inline auto prepare_indexed_display(ScopedWriteSet& journal, gpu::TiledSurface surface,
+inline auto with_display_load(ScopedWriteSet& journal, gpu::TiledSurface surface,
         std::span<const uint8_t> original, uint64_t mask, size_t mask_size,
-        std::span<const gpu::ScopedIndexedDraw> inputs) {
+        auto&& prepare) {
     if (surface != gpu::rgba_tiles(surface.address, surface.width, surface.height) ||
         original.size() != surface.size)
         throw std::runtime_error("invalid_indexed_display_surface");
@@ -25,8 +25,15 @@ inline auto prepare_indexed_display(ScopedWriteSet& journal, gpu::TiledSurface s
         gpu::realtime_detail::unpack_attachment(surface, original, rows);
         initial = rows;
     }
-    return gpu::prepare_indexed_runs(surface.width, surface.height, inputs, initial,
-                                     load == ScopedWriteSet::ColorLoad::require_overwrite);
+    return prepare(initial,load == ScopedWriteSet::ColorLoad::require_overwrite);
+}
+
+inline auto prepare_indexed_display(ScopedWriteSet& journal, gpu::TiledSurface surface,
+        std::span<const uint8_t> original, uint64_t mask, size_t mask_size,
+        std::span<const gpu::ScopedIndexedDraw> inputs) {
+    return with_display_load(journal,surface,original,mask,mask_size,[&](auto initial,bool overwrite) {
+        return gpu::prepare_indexed_runs(surface.width,surface.height,inputs,initial,overwrite);
+    });
 }
 
 namespace ordered_color_detail {
