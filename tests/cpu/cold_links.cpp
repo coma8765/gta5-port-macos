@@ -178,130 +178,6 @@ void branches(unsigned sites, bool benchmark) {
     report(name,true,times[1]);
 }
 
-void increment() {
-    Fixture f(0);
-    cold::Compiler c(true,false);
-    uint8_t cancel{};
-    std::array<uint64_t,16> regs{};
-    arm_native::Bank b{regs.data(),nullptr,nullptr,code,1,0,2,0,false};
-    auto install=[&](std::initializer_list<uint8_t> bytes) {
-        std::copy(bytes.begin(),bytes.end(),f.text);
-        f.text[bytes.size()]=0xcc;
-        f.memory.bump_text_epoch();
-        b.pc=code;
-        b.left=1;
-    };
-    auto retire=[&](unsigned length) {
-        const auto before=c.links().invocations;
-        check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+length &&
-              c.links().invocations==before+1,"register form did not retire natively");
-    };
-    for (unsigned cf : {0,1}) {
-        for (auto [value,flags] : std::initializer_list<std::pair<uint64_t,unsigned>>{
-                {0,0}, {15,0x10}, {INT64_MAX,0x894}, {UINT64_MAX,0x54}}) {
-            install({0x49,0xff,0xc7}); // INC R15
-            b.flags=0xad6|cf;
-            regs[15]=value;
-            retire(3);
-            check(regs[15]==value+1 && b.flags==(0x202|flags|cf),"INC flags");
-        }
-        install({0xff,0xc0});
-        regs[0]=UINT64_MAX;
-        b.flags=2|cf;
-        retire(2);
-        check(!regs[0] && b.flags==(0x56|cf),"INC EAX extension");
-    }
-    // INC RAX, JNZ back to INC. The final iteration wraps to zero.
-    install({0x48,0xff,0xc0,0x75,0xfb});
-    regs[0]=UINT64_MAX-2;
-    b.flags=3;
-    b.left=6;
-    check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+5 &&
-          !regs[0] && b.flags==0x57,"INC loop flags or retirement");
-
-    install({0x83,0xf8,1,0x48,0xff,0xc1}); // CMP EAX,1 sets carry before INC RCX.
-    regs[0]=0;
-    regs[1]=UINT64_MAX;
-    b.left=2;
-    b.flags=2;
-    check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+6 &&
-          !regs[1] && b.flags==0x57,"INC lost preceding carry");
-
-    // INC RAX, SBB ECX,0. Check entry carry across a budget cut.
-    for (unsigned cf : {0,1}) {
-        for (unsigned budget : {1,2}) {
-            install({0x48,0xff,0xc0,0x83,0xd9,0});
-            regs[0]=0;
-            regs[1]=1;
-            b.flags=2|cf;
-            b.left=budget;
-            if (budget==1) {
-                check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+3 &&
-                      regs[0]==1 && regs[1]==1 && b.flags==(2|cf),"INC cut before SBB");
-                b.left=1;
-            }
-            check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+6 &&
-                  regs[0]==1 && regs[1]==1-cf && b.flags==(cf?0x46u:2u),"INC to SBB carry");
-        }
-    }
-    // INC RAX, SBB ECX,0, JMP back. The first borrow clears CF.
-    install({0x48,0xff,0xc0,0x83,0xd9,0,0xeb,0xf8});
-    regs[0]=0;
-    regs[1]=2;
-    b.flags=3;
-    b.left=6;
-    check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code &&
-          regs[0]==2 && regs[1]==1 && b.flags==2,"INC loop reused stale carry");
-
-    // INC RAX sets ZF for SETE CL and leaves CF for SETB DL.
-    for (unsigned cf : {0,1}) {
-        install({0x48,0xff,0xc0,0x0f,0x94,0xc1,0x0f,0x92,0xc2});
-        regs[0]=UINT64_MAX;
-        regs[1]=regs[2]=0x1234;
-        b.left=3;
-        b.flags=2|cf;
-        check(!c.run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+9 &&
-              !regs[0] && regs[1]==0x1201 && regs[2]==(0x1200|cf) &&
-              b.flags==(0x56|cf),"INC predicate inputs");
-    }
-
-    // MOV RAX,[RSI], INC RAX, SETE CL, SBB EDX,0. Only the linked
-    // compiler should fuse the load and INC before the predicate boundary.
-    cold::Compiler plain(false,false);
-    install({0x48,0x8b,0x06,0x48,0xff,0xc0,0x0f,0x94,0xc1,0x83,0xda,0});
-    std::memset(f.ram,0xff,8);
-    for (auto* owner : {&plain,&c}) {
-        for (unsigned cf : {0,1}) {
-            const auto tails=owner->links().load_tails;
-            regs[0]=0;
-            regs[1]=0x1234;
-            regs[2]=1;
-            regs[6]=stack;
-            b.pc=code;
-            b.left=3;
-            b.flags=2|cf;
-            check(!owner->run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+9 &&
-                  owner->links().load_tails==tails+(owner==&c) && !regs[0] &&
-                  regs[1]==0x1201 && regs[2]==1 && b.flags==(0x56|cf),"INC load and SETE");
-            b.left=1;
-            check(!owner->run(f.memory,b,0,0,cancel) && !b.left && b.pc==code+12 &&
-                  regs[2]==1-cf && b.flags==(cf?0x46u:2u),"INC carry after SETE");
-        }
-    }
-
-    const auto before=regs;
-    const auto flags=b.flags;
-    for (auto bytes : {std::initializer_list<uint8_t>{0x48,0xff,0x00}, {0x66,0xff,0xc0}}) {
-        install(bytes);
-        check(c.run(f.memory,b,0,0,cancel) && b.pc==code && b.left==1 &&
-              regs==before && b.flags==flags,"imprecise INC refusal");
-    }
-    install({0x48,0xff,0xc0});
-    cancel=1;
-    check(!c.run(f.memory,b,0,0,cancel) && b.pc==code && b.left==1 &&
-          regs==before && b.flags==flags,"cancelled INC");
-}
-
 void handoff(bool benchmark) {
     Fixture f(1), remapped(1);
     cold::Compiler plain(false), linked(true,false);
@@ -581,7 +457,6 @@ int main(int argc,char** argv) try {
     saturation();
     for (unsigned sites : {0,1,2,32}) branches(sites,bench);
     handoff(bench);
-    increment();
     stack_guards();
     fixed_boundaries();
     empty_branches();

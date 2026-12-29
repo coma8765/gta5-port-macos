@@ -568,7 +568,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         if (validation) validation->lifecycle.boundary(progress.events);
         auto next = [&] { return session.waits.next(allowed); };
+        const auto ticks_before = validation ? session.ticks() : 0;
         auto event = pending ? std::move(*pending) : (timing ? timing->next(next) : next());
+        const bool dispatched = validation && ScopedValidation::dispatched(session, ticks_before, event.thread);
+        const auto preserved = validation ? ScopedValidation::sample_preserved(
+            engine, event.thread, event.exit, dispatched) : std::nullopt;
         // Direct guest stores can release the tail between two service calls.
         if (parked) resume_graphics();
         if (menu.complete() || (options.skip_draw_flips && skipped == options.skip_draw_flips)) return;
@@ -595,7 +599,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         const auto& exit = event.exit;
         const auto& regs = exit.state;
         const auto pc = exit.trap_pc;
-        if (validation) validation->select(thread, exit, progress.events, progress.calls);
+        if (validation) validation->select(thread, exit, progress.events, progress.calls, dispatched, preserved);
         progress.pc = regs.rip;
         progress.trap = pc;
         progress.caller = 0;

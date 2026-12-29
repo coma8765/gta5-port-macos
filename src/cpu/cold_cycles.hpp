@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cold_profile.hpp"
+#include "cold_groups.hpp"
 #include <algorithm>
 
 namespace ps5::cpu::cold {
@@ -178,8 +179,9 @@ private:
         }
     } edges;
 
+    GroupProfile straight_groups;
     void cut_linear() { plain.length=linear.length=terminal.length=0; }
-    void cut_run() { cut_linear(); edges.cut(); }
+    void cut_run() { cut_linear(); edges.cut(); straight_groups.cut(); }
 
     void reset() {
         cut_run();
@@ -291,6 +293,7 @@ public:
         ++plain.excluded;
         ++linear.excluded;
         ++terminal.excluded;
+        straight_groups.cut(true);
         cut_run();
     }
 
@@ -300,13 +303,17 @@ public:
     }
 
     void native(uint64_t pc, uint64_t next, unsigned traits, unsigned charges, uint64_t repeated=0,
-                bool invoked=true, DirectExtent code={}) {
+                bool invoked=true, DirectExtent code={}, const GroupOperand& operand={}) {
         if (valid && pc!=expected) { ++discontinuities; reset(); }
         edges.native({pc,traits,charges},next,code,repeated!=0,invoked,warmup+1,max_insns);
-        if (!invoked) cut_linear();
+        if (!invoked) { cut_linear(); straight_groups.cut(); }
         else {
             const bool basic=!repeated && !(traits&(stack|transfer|split));
             const bool straight=basic && !(traits&branch);
+            if (straight && code.end==next && next>pc && charges && charges<=max_insns)
+                straight_groups.add(operand,charges,max_insns,traits&vector,traits&write,
+                                    traits&flags,traits&live,traits&unaligned);
+            else straight_groups.cut(true);
             plain.add(straight && !(traits&(live|flags|unaligned)),traits,charges);
             linear.add(straight,traits,charges);
             terminal.add(basic,traits,charges);
@@ -346,8 +353,9 @@ public:
         append({pc,fallback,1},next);
     }
 
-    void report(uint64_t frame, CheckedProfile::Scale ns, bool timed) const {
+    void report(uint64_t frame, CheckedProfile::Scale ns, bool timed) {
         edges.report(frame);
+        straight_groups.report(frame);
         plain.report(frame,"plain");
         linear.report(frame,"linear");
         terminal.report(frame,"terminal");

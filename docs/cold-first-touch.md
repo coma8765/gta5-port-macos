@@ -523,6 +523,53 @@ loop and its conditional exit against Unicorn. It also exercises owner
 cuts, cancellation, a short budget, checked retries, colliding keys and
 text replacement at the same addresses.
 
+### Count adjacent fallthrough calls (#1169)
+
+The same full observer measures consecutive completed fallthrough leaves.
+For each `kind` subtract cumulative rows at the two return boundaries.
+The observer reads only metadata for already retired operations. It does
+not fetch guest data, request new grants or emit fused code.
+
+`ARM_COLD_GROUP` gives three independent left-to-right partitions of
+native invocations. Never add their savings. Start a fresh group before
+exceeding eight leaves or 16 guest instructions. Only adjacent PCs in
+one owner run can join. Branches (even when untaken), stack transfers,
+repetitions, single steps and incomplete invocations count as `excluded`.
+An elided branch or owner-side copy breaks adjacency without adding an
+invocation. Checked work including retries, helper calls, discontinuities,
+epoch changes, owner exits and snapshots also break adjacency.
+
+* `all` counts structural opportunities, including address dependencies.
+* `single` also requires the first RAM operand's actual grant to cover
+  every subsequent byte with sufficient rights. Count cuts for range
+  misses in `extent` and for a store requiring a write upgrade in `rights`.
+  A new address can be in the same allocation yet outside this grant.
+* `independent` adds `dependency` cuts when a prior leaf may write a later
+  RAM base or index. Scalar register bodies and scalar load tails conservatively
+  clobber all GPRs. Exclude incoming flags and owner-assisted unaligned
+  inputs in `state`. This tests whether address inputs could be available
+  on entry. Any future emitter must still check grants, maintain memory
+  order and vector liveness, preserve flags and poll at every original cut.
+
+For each policy, `one` through `eight` count disjoint groups by leaf count.
+Weight each bin by its size and add `excluded` to reconcile with
+`ARM_COLD_LINKS.invocations`. A group of N contributes N−1 to `removable`.
+`cap` counts capacity cuts. Missing grant metadata fails closed and
+increments `missing`, a subset of `excluded`. Only groups of two or more
+contribute `charges` and the six scalar/vector operation counters. Classify
+each leaf once by its RAM operation, if present, otherwise as register work
+(including LEA). A load with register suffix counts as one load leaf.
+
+`ARM_COLD_GROUP_MIX` partitions multi-leaf groups of `all` into no memory
+(`registers`), one memory access (`one`), several covered by the first grant
+(`shared`) and several requiring another range or rights check (`distinct`).
+The last case cannot establish how many physical allocations were used.
+`scalar`, `vector` and `mixed` partition groups. Other attributes overlap.
+`mixed_ram` requires RAM access from both classes, `read_write` requires
+both loads and stores and `alias` requires overlapping byte ranges with
+at least one store. The signed `cpu.cold_admission` fixture checks these
+distinctions, grant-slot collisions, pointer dependence, caps and cuts.
+
 ### Measure repeated paths (#1169)
 
 With `PS5_ARM_COLD_CYCLES=full` the observer keeps the last 16 retired steps per owner.

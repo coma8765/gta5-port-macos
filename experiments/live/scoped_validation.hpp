@@ -33,15 +33,43 @@ class ScopedValidation {
     uint64_t rip{}, trap{};
     std::optional<uint64_t> fault;
 
-    // Only selected dispatches, never samples of guest memory or registers.
+    // Bit order covers every GPR in cpu::Registers. Only one private baseline
+    // per live slot. The ring retains endpoint relationships, never raw banks.
+    using Bank = std::array<uint64_t, 10>;
+    struct Masks {
+        unsigned changed{}, zero{}, decrement{};
+        void compare(unsigned bit, uint64_t before, uint64_t now) {
+            if (before != now) changed |= bit;
+            if (!now) zero |= bit;
+            if (before && before - 1 == now) decrement |= bit;
+        }
+    };
+    using Preserved = std::array<uint64_t, 5>;
+    struct Relations {
+        std::optional<uint64_t> previous;
+        Masks full, low;
+
+        void compare(const auto& before, const auto& now) {
+            for (size_t i = 0; i < now.size(); ++i) {
+                full.compare(1u << i, before[i], now[i]);
+                low.compare(1u << i, uint32_t(before[i]), uint32_t(now[i]));
+            }
+        }
+    };
     struct Observation {
         uint64_t event, services, local_services, pc, trap;
         const char* kind;
         std::optional<uint64_t> caller, sleep_us, ticks;
+        std::string_view source{"unavailable"};
+        Relations ordinary{};
+        std::optional<Relations> preserved{};
     };
     struct Worker {
         std::array<Observation, 32> ring{};
         uint64_t seen{}, completed{};
+        Bank bank{};
+        std::optional<Preserved> preserved;
+        std::optional<uint64_t> baseline;
         Observation& latest() { return ring[(seen - 1) % ring.size()]; }
     };
     // The scheduler bounds live slots. Discard retired generations before reuse.
@@ -53,9 +81,29 @@ class ScopedValidation {
         else out << "null";
     }
 
+    static void write_masks(std::ostream& out, const Masks& m, bool comparable) {
+        out << R"({"zero":)" << m.zero << R"(,"changed":)";
+        number(out, comparable ? std::optional{m.changed} : std::nullopt);
+        out << R"(,"decrement":)";
+        number(out, comparable ? std::optional{m.decrement} : std::nullopt);
+        out << '}';
+    }
+
+    static void write_relations(std::ostream& out, const Relations& bank) {
+        out << R"({"previous_event":)";
+        number(out, bank.previous);
+        out << R"(,"u64":)";
+        write_masks(out, bank.full, bank.previous.has_value());
+        out << R"(,"u32":)";
+        write_masks(out, bank.low, bank.previous.has_value());
+        out << '}';
+    }
+
     void write_worker(std::ostream& out) const {
         const auto& w = *selected;
         const auto first = w.seen > w.ring.size() ? w.seen - w.ring.size() : 0;
+        out << R"(,"gpr_order":["rax","rcx","rdx","rsp","rbp","rsi","rdi","r8","r9","r11"])";
+        out << R"(,"preserved_order":["rbx","r12","r13","r14","r15"])";
         out << R"(,"worker_evicted":)" << first << R"(,"worker_history":[)";
         for (auto i = first; i < w.seen; ++i) {
             const auto& row = w.ring[i % w.ring.size()];
@@ -68,6 +116,12 @@ class ScopedValidation {
             number(out, row.sleep_us);
             out << R"(,"ticks":)";
             number(out, row.ticks);
+            out << R"(,"gpr_source":")" << row.source << R"(","gpr":)";
+            if (row.source == "fresh") write_relations(out, row.ordinary);
+            else out << "null";
+            out << R"(,"preserved":)";
+            if (row.preserved) write_relations(out, *row.preserved);
+            else out << "null";
             out << '}';
         }
         out << ']';
@@ -145,15 +199,69 @@ public:
         thread.reset();
         fault.reset();
     }
-    void select(unsigned id, const cpu::Exit& exit, uint64_t event, uint64_t services) {
+    // A timer can return a saved import after a different worker spent a
+    // quantum. Inspect only the scheduler's last owner and dispatch count
+    // through its existing visitor, without serializing or changing state.
+    static bool dispatched(auto& session, unsigned before, unsigned id) {
+        bool ran = false;
+        auto inspect = [&](const auto&, const auto&, const auto&, const auto&,
+                           const std::optional<unsigned>& owner, const cpu::Registers&,
+                           unsigned, unsigned ticks) {
+            ran = ticks != before && owner == id;
+        };
+        session.checkpoint_dispatch(inspect);
+        return ran;
+    }
+    // Only the paused owner knows whether a complete bank is available.
+    // A saved import can refer to a different dispatch, so never sample it.
+    static std::optional<Preserved> sample_preserved(const auto& engine, unsigned id,
+                                                     const cpu::Exit& exit, bool dispatched) {
+        if (!dispatched || (exit.reason != cpu::Reason::service && exit.reason != cpu::Reason::fault))
+            return {};
+        try {
+            if (const auto r = engine.observe_preserved_gprs(id))
+                return Preserved{r->rbx, r->r12, r->r13, r->r14, r->r15};
+        } catch (const std::exception&) {
+            // A diagnostic read failure must not replace the guest outcome.
+        }
+        return {};
+    }
+    void select(unsigned id, const cpu::Exit& exit, uint64_t event, uint64_t services, bool dispatched,
+                std::optional<Preserved> preserved = {}) {
         thread = id;
         rip = exit.state.rip;
         trap = exit.trap_pc;
         fault = exit.fault_address;
         selected = &workers[id];
         ++selected->seen;
-        selected->latest() = {event, services, selected->completed, rip, trap,
-                              exit.reason == cpu::Reason::fault ? "fault" : "dispatch", {}, {}, {}};
+        auto& row = selected->latest();
+        row = {event, services, selected->completed, rip, trap,
+               exit.reason == cpu::Reason::fault ? "fault" : "dispatch", {}, {}, {}};
+        // Session cancellation can carry another thread's last state.
+        if (exit.reason != cpu::Reason::service && exit.reason != cpu::Reason::fault) {
+            selected->baseline.reset();
+            selected->preserved.reset();
+            return;
+        }
+        if (!dispatched) {
+            row.source = "saved";
+            return;
+        }
+        // Both checked backends publish the complete exposed bank on these
+        // exits, including the lazy register overlay. No engine reads here.
+        const auto& r = exit.state;
+        const Bank now{r.rax, r.rcx, r.rdx, r.rsp, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r11};
+        row.source = "fresh";
+        row.ordinary.previous = selected->baseline;
+        row.ordinary.compare(selected->bank, now);
+        if (preserved) {
+            auto& extra = row.preserved.emplace();
+            if (selected->preserved) extra.previous = selected->baseline;
+            extra.compare(selected->preserved.value_or(*preserved), *preserved);
+        }
+        selected->preserved = preserved;
+        selected->bank = now;
+        selected->baseline = event;
     }
     void completed() {
         if (selected) ++selected->completed;

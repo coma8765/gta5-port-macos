@@ -50,6 +50,69 @@ def direct_cases(cmd, env):
           'aliased edge inherited training')
 
 
+sizes = 'one two three four five six seven eight'.split()
+ops = 'scalar_load scalar_store scalar_reg vector_load vector_store vector_reg'.split()
+
+
+def check_groups(rows, exact):
+    links = rows('ARM_COLD_LINKS')
+    policies = [rows('ARM_COLD_GROUP', k) for k in ('all', 'single', 'independent')]
+    shapes = [rows('ARM_COLD_GROUP_MIX', k) for k in ('registers', 'one', 'shared', 'distinct')]
+    for group in policies+shapes:
+        check(len(group) == 14*exact, 'straight group routing')
+    for policy in policies:
+        for p, link in zip(policy, links):
+            calls = sum(i*p[k] for i, k in enumerate(sizes, 1))
+            check(calls+p['excluded'] == link['invocations'] and not p['missing'],
+                  'lost invocation or grant metadata')
+            check(calls-p['one'] == sum(p[k] for k in ops) and
+                  calls-sum(p[k] for k in sizes) == p['removable'], 'overlapping group')
+    for p, *parts in zip(policies[0], *shapes):
+        check(sum(t['groups'] for t in parts) == sum(p[k] for k in sizes[1:]) and
+              sum(t['removable'] for t in parts) == p['removable'], 'lost group shape')
+        for t in parts:
+            check(t['groups'] == t['scalar']+t['vector']+t['mixed'] and
+                  t['mixed_ram'] <= t['mixed'], 'lost mixed group')
+
+
+def group_cases(cmd, env):
+    job = subprocess.run(cmd+['--groups'], capture_output=True, text=True, env=env, timeout=10)
+    if job.returncode:
+        sys.stderr.write(job.stderr)
+        job.check_returncode()
+    tables = {}
+    for line in job.stderr.splitlines():
+        if not line.startswith('ARM_COLD_GROUP'):
+            continue
+        tag, *fields = line.split()
+        row = dict(s.split('=') for s in fields)
+        key = tag, row.pop('kind'), int(row.pop('frame'))
+        tables[key] = {k: int(v) for k, v in row.items()}
+    def delta(kind, frame):
+        tag = 'ARM_COLD_GROUP' if kind in ('all','single','independent') else 'ARM_COLD_GROUP_MIX'
+        p = tables[tag,kind,frame]
+        if frame in (1,5):
+            return p
+        return {k: v-tables[tag,kind,frame-1][k] for k, v in p.items()}
+    first, mixed = delta('independent',1), delta('shared',1)
+    check(first['six'] == 1 and first['removable'] == 5 and all(first[k] == 1 for k in ops),
+          'scalar/vector grant reuse')
+    check(all(mixed[k] == 1 for k in ('mixed','mixed_ram','read_write','with_reg','alias','flags')),
+          'incorrect mixed register/memory classification')
+    upgrade = delta('single',2)
+    check(upgrade['two'] == upgrade['four'] == upgrade['rights'] == delta('distinct',2)['groups'] == 1,
+          'used read grant for write')
+    streams = delta('single',3)
+    check(streams['extent'] == delta('all',3)['removable'] == 3 and streams['one'] == 4 and
+          not streams['removable'], 'joined disjoint grants')
+    pointer = delta('independent',4)
+    check(pointer['dependency'] == delta('shared',4)['dependent'] == pointer['removable'] == 1 and
+          delta('single',4)['removable'] == 2, 'ignored clobbered address register')
+    cuts = delta('all',5)
+    check(cuts['two'] == cuts['eight'] == 1 and cuts['cap'] == 2 and cuts['one'] == 8 and
+          cuts['excluded'] == 3 and cuts['removable'] == 8, 'crossed cap, epoch, split or handoff')
+
+
 def run(trace, mode='', grants=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_PREFIX_POLLS='1',
@@ -111,8 +174,10 @@ def run(trace, mode='', grants=False):
     exact = trace and mode == 'full'
     sampled = trace and mode == 'sampled'
     check_edges(rows, exact)
+    check_groups(rows, exact)
     if exact and not grants:
         direct_cases(cmd, env)
+        group_cases(cmd, env)
     check(len(cycles) == 14*exact and bool(detail) == bool(forms) == exact, 'cycle routing')
     for kind in ('plain', 'linear', 'terminal'):
         histogram = rows('ARM_COLD_LINEAR', kind)

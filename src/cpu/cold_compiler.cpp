@@ -42,10 +42,7 @@ struct Result { uint64_t value, rhs; };
 // Only vector leaves borrow X5/X6 for the split banks and Q0/Q1
 // as scratch. Integer leaves may freely clobber these caller-saved registers.
 using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*, void*, void*);
-enum class Flags { none, add, sub, inc, dec, logic, imul, shift_left, shift_right, sbb };
-constexpr bool preserves_carry(Flags flags) {
-    return flags==Flags::inc || flags==Flags::dec;
-}
+enum class Flags { none, add, sub, dec, logic, imul, shift_left, shift_right, sbb };
 enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, push, pop, service };
 enum class Tier { baseline, queued, optimized, declined };
 enum class Shape : uint8_t {
@@ -115,7 +112,7 @@ struct Admission {
         if (b.edge==Edge::push || b.edge==Edge::pop || b.edge==Edge::call ||
             b.edge==Edge::call_reg || b.edge==Edge::ret) b.traits|=C::stack;
         if (b.flags!=Flags::none) b.traits|=C::flags;
-        if (preserves_carry(b.flags) || b.predicate!=16 || (b.condition!=16 && b.flags==Flags::none)) b.traits|=C::live;
+        if (b.flags==Flags::dec || b.predicate!=16 || (b.condition!=16 && b.flags==Flags::none)) b.traits|=C::live;
         if (b.condition!=16 && b.condition!=4 && b.condition!=5) b.traits|=C::other_cc;
         if (b.backedge && b.flags!=Flags::none) b.traits|=C::eligible;
         if (step) b.traits|=C::split;
@@ -125,6 +122,31 @@ struct Admission {
             (b.flags!=Flags::add && b.flags!=Flags::sub && b.flags!=Flags::logic));
         // The target can equal the fallthrough PC. Use the committed flags.
         return {b.end,b.target,other,b.condition!=16,b.condition!=16 && integer::cond(flags,b.condition)};
+    }
+    // The full observer sees an already completed leaf. Scalar register
+    // bodies and load tails lack a complete write mask, so later effective
+    // addresses conservatively treat every GPR as changed.
+    [[gnu::noinline]] static void retired(CycleProfile& cycles, const Block& b, const Access& access,
+            uint64_t pc, const arm_native::Bank& bank, uint64_t addr, uint64_t repeated, bool invoked) {
+        const auto& m=b.operand;
+        const bool misaligned=ram(b) && (addr & (m.width-1));
+        GroupOperand o;
+        if (b.edge==Edge::fallthrough && !(b.traits&CycleProfile::split)) {
+            if (ram(b)) {
+                o.address=addr;
+                o.width=m.width;
+                o.range=access.observed(addr,m.width,m.store);
+                o.copy=misaligned && (m.compare || b.load_tail);
+                if (m.base!=FexOperand::none) o.inputs|=1u<<m.base;
+                if (m.index!=FexOperand::none) o.inputs|=1u<<m.index;
+            }
+            if (!b.vector) {
+                if (!m.length || b.load_tail) o.outputs=UINT16_MAX;
+                else if (!m.store && !m.compare) o.outputs=1u<<m.reg;
+            }
+        }
+        cycles.native(pc,bank.pc,b.traits|(misaligned?CycleProfile::unaligned:0),
+                      b.count,repeated,invoked,extent(b,bank.flags),o);
     }
 
     void decode(Block& b, uint64_t pc, bool step) {
@@ -733,17 +755,16 @@ struct Builder {
             }
             return m.length;
         }
-        // INC and DEC preserve the incoming CF. If
+        // DEC after a scalar continuation preserves the incoming CF. If
         // earlier arithmetic set it, publish those flags in a separate leaf.
-        if (op==0xff && (reg&7)<=1) {
-            const bool dec=reg&1;
+        if (op==0xff && ((modrm>>3)&7)==1) {
             if (b.flags!=Flags::none) return 0;
             load(rm,8,wide);
             literal(9,1);
-            word((dec?0x4b09010a:0x0b09010a) | (wide?0x80000000:0)); // SUB/ADD
+            word(wide?0xcb09010a:0x4b09010a); // SUB X10/W10,X8/W8,X9/W9
             store(rm,10);
             if (!resident) word(0xa900244a);
-            b.flags=dec ? Flags::dec : Flags::inc;
+            b.flags=Flags::dec;
             b.bits=bits;
             return i;
         }
@@ -777,7 +798,7 @@ struct Builder {
         }
         if (op==0x83 && (reg&7)==3 && !wide && i<s.size()) {
             // SBCS needs C = !CF. SUBS and SBCS already leave that sense.
-            if (b.flags==Flags::none || preserves_carry(b.flags)) {
+            if (b.flags==Flags::none || b.flags==Flags::dec) {
                 // Reuse the entry predicate for CF, including loop refresh.
                 if (resident || (b.predicate!=16 && b.predicate!=2)) return 0;
                 b.predicate=2;
@@ -1599,7 +1620,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         } else if (b->flags!=Flags::none) {
             const bool sub=b->flags==Flags::sub || b->flags==Flags::dec;
             const auto lhs=sub ? result.value+result.rhs : result.value-result.rhs;
-            integer::add(bank.flags,lhs,result.rhs,b->bits,sub,preserves_carry(b->flags));
+            integer::add(bank.flags,lhs,result.rhs,b->bits,sub,b->flags==Flags::dec);
         }
         if (b->edge==Edge::branch && m.length) {
             if (m.compare) {
@@ -1635,9 +1656,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             if (b->edge==Edge::branch && b->target<=pc)
                 s.admission.visit(*b,pc,repeated+uint64_t(bank.pc==b->target),s.threshold,s.index);
             if (cycles) {
-                const bool misaligned=data_operand && !m.lea && (addr & (m.width-1));
-                cycles->native(pc,bank.pc,b->traits|(misaligned?CycleProfile::unaligned:0),
-                               b->count,repeated,!(s.linking && b->empty_branch),Admission::extent(*b,bank.flags));
+                Admission::retired(*cycles,*b,access,pc,bank,addr,repeated,!(s.linking && b->empty_branch));
             } else if (s.samples && (repeated || bank.pc<=pc)) {
                 const auto kind=b->edge==Edge::ret ? Recurrence::ret :
                     b->edge==Edge::indirect ? Recurrence::indirect :
