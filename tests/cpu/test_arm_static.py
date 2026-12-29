@@ -4,10 +4,12 @@ from io import BytesIO
 from pathlib import Path
 import sys
 import unittest
+import weakref
 from unittest.mock import patch
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+import arm_native
 from arm_native import candidates, continuations, emit, inventory
 from native_warm import StartupText
 from arm_static import discover
@@ -80,6 +82,31 @@ class StaticProgram(unittest.TestCase):
             for pc in (BASE-1, BASE, BASE+len(data)):
                 with self.assertRaises(ValueError):
                     inventory([dict(pc=pc, hex='90', retired=1)], 1, image=image)
+
+    def test_bounded_details_and_repeatable_emission(self):
+        # More than two full blocks. Verify eviction across repeated emission
+        # and the same PCs with different memory operands.
+        raw = '48 8b 47 08 48 03 47 10 48 89 47 18 ' * 64 + 'c3'
+        rows = self.rows(raw)
+        references = []
+        disasm = arm_native.decoder.disasm
+
+        def track(*args):
+            for insn in disasm(*args):
+                references.append(weakref.ref(insn))
+                yield insn
+
+        with patch.object(arm_native.decoder, 'disasm', track):
+            plan = inventory(rows, len(rows))
+            self.assertTrue(references)
+            self.assertFalse(any(ref() for ref in references))
+            output = list(emit(*plan, resume_all=True))
+            self.assertLessEqual(sum(ref() is not None for ref in references), 64)
+            other = inventory(self.rows(raw.replace('47 08', '47 20')), len(rows))
+            for (blocks, _, _), displacement in ((plan, 8), (other, 32)):
+                first, *_ = blocks[BASE][0]
+                self.assertEqual(first.operands[1].mem.disp, displacement)
+            self.assertEqual(output, list(emit(*plan, resume_all=True)))
 
     def test_conflicts_and_checked_interiors(self):
         def trained(offset, raw):
