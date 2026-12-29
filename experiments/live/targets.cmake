@@ -8,6 +8,14 @@ if(PS5_ARM_PC_SAMPLE AND (NOT fex_supported OR NOT TARGET ps5_cpu OR NOT BUILD_T
     message(FATAL_ERROR "PS5_ARM_PC_SAMPLE requires a native macOS arm64 ps5_live build")
 endif()
 
+if(BUILD_TESTING)
+    find_package(Threads REQUIRED)
+    add_executable(live_shader_queue_test tests/live/shader_queue.cpp)
+    target_link_libraries(live_shader_queue_test PRIVATE Threads::Threads)
+    add_test(NAME live.shader.queue COMMAND live_shader_queue_test)
+    set_tests_properties(live.shader.queue PROPERTIES TIMEOUT 15)
+endif()
+
 if(APPLE AND BUILD_TESTING)
     add_executable(scoped_validation_fixture tests/runtime/scoped_validation_fixture.cpp)
 
@@ -340,11 +348,6 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_include_directories(window_checkpoint_test PRIVATE experiments/live src include)
     target_compile_features(window_checkpoint_test PRIVATE cxx_std_20)
     add_test(NAME live.window.checkpoint COMMAND window_checkpoint_test)
-
-    add_executable(live_shader_queue_test tests/live/shader_queue.cpp)
-    target_compile_features(live_shader_queue_test PRIVATE cxx_std_20)
-    add_test(NAME live.shader.queue COMMAND live_shader_queue_test)
-    set_tests_properties(live.shader.queue PROPERTIES TIMEOUT 15)
 
     add_executable(ps5_live experiments/live/main.cpp experiments/live/progression.mm)
     target_link_libraries(ps5_live PRIVATE live_session ZLIB::ZLIB "-framework Foundation")

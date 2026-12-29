@@ -69,6 +69,7 @@ gpu.synthetic.vertex
 gpu.vertex_attributes
 gpu.vertex_views
 live.indexed.compiler
+live.shader.queue
 live.window.export
 live.window.shader_config
 live.window.shader_store
