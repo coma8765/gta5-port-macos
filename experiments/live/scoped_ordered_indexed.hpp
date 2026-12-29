@@ -95,7 +95,7 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
         boundary(offset,buffer && previous_buffer &&
                  std::ranges::binary_search(plan.buffer_continuations,offset));
         previous_buffer = false;
-        if (launch.copy || buffer) {
+        if (launch.copy || launch.move || buffer) {
             if (launch.copy && launch.copy->dispatch_offset != offset)
                 throw gpu::Error{"mismatched_indexed_copy",offset};
             work.stage(engine,mappings,capture,journal,offset);

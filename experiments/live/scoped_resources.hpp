@@ -2,6 +2,7 @@
 #include "scoped_vertex_matrix.hpp"
 #include "scoped_empty_fetch.hpp"
 #include "scoped_graphics_sync.hpp"
+#include "scoped_block_move.hpp"
 #include <functional>
 #include "../gpu/scoped_mip.hpp"
 #include "scoped_feedback_layout.hpp"
@@ -885,6 +886,14 @@ class Snapshotter {
             // Missing controls in a partial snapshot are checked at bind time.
             if (indexed_inputs && !copy_inputs && active_buffers.empty()) {
                 const auto control = at<1>(state.sh, 0x213);
+                // A complete direct buffer bank may describe a block move.
+                // Snapshot only program evidence here. Resolve all buffer
+                // ranges after authenticating the actual compute shader.
+                if (op == 0x15 && control && control->front() == block_move_resource2 &&
+                    at<2>(state.sh,0x20c) && at<16>(state.sh,0x240)) {
+                    program(state,0x20c);
+                    break;
+                }
                 if (control && control->front() != copy_resource2 && control->front() != 0x90 &&
                     control->front() != 0xb98) {
                     const auto offset = size_t(p.data() - submission.commands.words.data());

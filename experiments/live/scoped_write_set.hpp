@@ -649,6 +649,16 @@ public:
             throw std::runtime_error("unreadable_scoped_wave_range");
     }
 
+    // A scattered store may leave gaps. Keep the original full buffer
+    // used to initialize Metal as the stale check and rollback snapshot.
+    void stage_record_buffer(uint64_t address, std::span<const uint8_t> before,
+                             std::span<const uint8_t> result) {
+        begin();
+        if (result.empty() || result.size()!=before.size() || result.size()%16 || address%4)
+            throw std::runtime_error("invalid_record_buffer");
+        append(address,result,false,true,nullptr,before);
+    }
+
     // Linear images can be smaller than a tile. Keep their own exact
     // extent, but charge them against the same exclusive dense-store budget.
     void stage_wave_image(uint64_t address, std::span<const uint8_t> data) {
