@@ -312,6 +312,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     add_test(NAME runtime.live_texture COMMAND live_texture_test)
     set_tests_properties(runtime.live_texture PROPERTIES SKIP_RETURN_CODE 77)
     if(TEST services.vorbis.tone)
+        add_dependencies(live_texture_test vorbis_test)
         add_test(NAME runtime.sample_stream COMMAND live_texture_test "${tone}")
         set_tests_properties(runtime.sample_stream PROPERTIES FIXTURES_REQUIRED vorbis_tone
                             TIMEOUT 10 SKIP_RETURN_CODE 77)
