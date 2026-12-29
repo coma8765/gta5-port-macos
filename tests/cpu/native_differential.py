@@ -243,6 +243,8 @@ def forms():
     yield from vaes_forms()
     # Distinct high destination and high second source, first source in xmm0.
     yield from ('c4417a5dc1', 'c4417a5fc1')
+    # XOR CL,AH and XOR AL,AH. The same ModRM with REX reads SPL or R12B.
+    yield from ('30e1', '30e0', '4030e1', '4030e0', '4430e1')
     yield from add_and_bit_forms()
 
 
