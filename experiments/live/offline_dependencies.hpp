@@ -54,7 +54,7 @@ inline void extend_scoped_dependencies(loader::LinkOptions& options) {
     add("libSceFont-module", "libSceFont", "libSceFont");
     add("libSceContentSearch", "libSceContentSearch", "libSceContentSearch", 0x100);
     for (auto name : {"libSceVoice", "libSceContentDelete", "libSceSigninDialog", "libSceSharePlay",
-                      "libSceNpEntitlementAccess", "libSceTextToSpeech2", "libSceRemoteplay"})
+                      "libSceNpEntitlementAccess", "libSceTextToSpeech2", "libSceRemoteplay", "libSceRudp"})
         add(name, name, name);
     for (auto name : {"libSceRazorCpu", "libSceNpUtility", "libSceAudio3d"})
         add(name, name, name, 0x101, NativeStartup::offline_unused);

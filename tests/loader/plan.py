@@ -313,16 +313,20 @@ def offline_image(root, llvm, filename, names):
 
 
 def make_offline(root, llvm):
-    names = ["libSceRemoteplay", "libSceRtc", "libSceAudio3d", "libSceRandom"]
-    data, _, policy = offline_image(root, llvm, "services", names)
-    (root / "services").write_bytes(data)
-    for variant, suffix in (("rtc", b"#C#B"), ("audio", b"#B#C"), ("cross", b"#C#A")):
-        (root / ("services-" + variant)).write_bytes(data.replace(b"AnotherCall#D#A", b"AnotherCall" + suffix))
-    obj = data.copy()
-    obj[first_symbol_info(obj)] = 0x11  # STB_GLOBAL | STT_OBJECT
-    (root / "services-data").write_bytes(obj)
-    struct.pack_into("<Q", data, policy, 24)
-    (root / "services-now").write_bytes(data)
+    for fixture, service in (("services", "libSceRemoteplay"), ("rudp", "libSceRudp")):
+        names = [service, "libSceRtc", "libSceAudio3d", "libSceRandom"]
+        data, _, policy = offline_image(root, llvm, fixture, names)
+        (root / fixture).write_bytes(data)
+        if fixture == "rudp":
+            (root / "rudp-unused").write_bytes(data.replace(b"#D#A", b"#C#B"))
+        else:
+            for variant, suffix in (("rtc", b"#C#B"), ("audio", b"#B#C"), ("cross", b"#C#A")):
+                (root / ("services-" + variant)).write_bytes(data.replace(b"AnotherCall#D#A", b"AnotherCall" + suffix))
+        obj = data.copy()
+        obj[first_symbol_info(obj)] = 0x11  # STB_GLOBAL | STT_OBJECT
+        (root / (fixture + "-data")).write_bytes(obj)
+        struct.pack_into("<Q", data, policy, 24)
+        (root / (fixture + "-now")).write_bytes(data)
 
     names = ["libSceSsl", "libSceIme", "libSceRandom", "libSceContentExport"]
     data, dynamic, policy = offline_image(root, llvm, "offline", names)
