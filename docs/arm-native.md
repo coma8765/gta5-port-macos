@@ -1077,6 +1077,12 @@ When the MXCSR precision flag is already set and all active inputs pass
 the exponent checks, the compiler can emit packed ARM64 fused instructions.
 Otherwise the shared lane helper computes the result and exception flags.
 
+Packed floating-point equality, less-than, less-than-or-equal and extrema
+use vector comparisons when every active input is zero, normal or infinite.
+MIN and MAX select the second input on ties, preserving its sign of zero.
+Any NaN or subnormal routes the operation through the shared lane helper
+for NaN payloads, denormal handling and MXCSR flags.
+
 `VDPPS` reads the whole memory operand even when the product mask is zero.
 It rounds each enabled product and each pairwise sum separately. The low
 mask selects output lanes after the arithmetic. The ARM64 fast paths for

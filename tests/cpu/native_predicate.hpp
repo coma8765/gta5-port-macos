@@ -88,6 +88,16 @@ void check_predicates() {
         packed(eq128, left, right, PS{yes,yes}, 0, 16);
         packed(eq256, left, right, PS{yes,yes,0,0,0,0,yes,yes}, 1, 32);
     }
-    packed(fp_op({0xc5,0xf4,0xc2,0xc2,0x02}), PS{}, PS{pos,neg,sign,0x7fc01234,neg,pos,0,sign},
+    const auto& le = fp_op({0xc5,0xf4,0xc2,0xc2,0x02});
+    packed(le, PS{}, PS{pos,neg,sign,0x7fc01234,neg,pos,0,sign},
            PS{yes,0,yes,0,0,yes,yes,yes}, 1);
+    // Ordinary inputs exercise packed compares. A subnormal in the last
+    // lane alone requires the checked denormal flag.
+    constexpr uint32_t inf = 0x7f800000;
+    PS ordered{0, pos, neg, inf, sign | inf, 0, sign, pos};
+    packed(eq256, ordered, y, PS{yes,yes,0,0,0,0,yes,yes}, 0, 32);
+    packed(le, ordered, y, PS{yes,yes,yes,0,yes,yes,yes,yes}, 0);
+    packed(le, y, ordered, PS{yes,yes,0,yes,0,0,yes,yes}, 0);
+    ordered.back() = 1;
+    packed(eq256, ordered, y, PS{yes,yes,0,0,0,0,yes,0}, 2, 32);
 }
