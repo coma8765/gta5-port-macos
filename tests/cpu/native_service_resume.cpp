@@ -160,7 +160,113 @@ auto state(const Exit& e) {
 }
 }
 
+#ifdef PS5_ARM_SERVICE_RESUME
+namespace ps5::cpu::compiled_service {
+enum class Return { normal, refill, changed, invalid, unmapped, opcode, pending, limited, stopped, cancelled, worker, resident };
+
+// The import lives outside the generated program. The same scheduler quantum
+// must cover its C3, the generated caller and the next service boundary.
+auto scoped(Engine& cpu, Return test, bool offer) {
+    auto* native = native_service_text(cpu);
+    if (native && test == Return::resident) enable_native_instruction_guard(cpu);
+    constexpr uint64_t service = 0x70000000, caller = code + 5, alias = sp - 4096 + (1 << 20);
+    cpu.map(code - 4096, 12288, 5);
+    cpu.map(service, 4096, 5);
+    if (test == Return::refill) cpu.map(alias, 4096, 6);
+    cpu.map(data, 16384, 6);
+    cpu.write(code, service_image);
+    cpu.write(code - 4096, service_seed);
+    cpu.write(done, std::array<uint8_t, 1>{0xcc});
+    cpu.write(done + 1, service_dump);
+    std::array<uint8_t, 4096> stubs;
+    stubs.fill(0xcc);
+    stubs[1] = 0xc3;
+    cpu.write(service, stubs);
+    cpu.write(slot, std::bit_cast<Word>(service));
+    std::array<uint8_t, 512> seed;
+    for (unsigned i = 0; i < seed.size(); ++i) seed[i] = uint8_t(3 + 37 * i);
+    cpu.write(data, seed);
+    if (test == Return::worker) cpu.create({.rip=done, .rsp=sp+512});
+    const auto id = cpu.create({.rip=code-4096, .rsp=sp, .fs=tls, .rax=5, .rdi=data,
+                                .rsi=data+1024, .rdx=1, .r8=code, .r9=47, .rbp=sp+128});
+    if (native) check(prepare_arm_session(cpu, Clock::now() + std::chrono::seconds(5)), "scoped admission");
+    check(cpu.run(id, 64, forever, code).reason == Reason::stopped, "scoped seed");
+    const auto trap = cpu.run(id, 64, forever);
+    check(trap.reason == Reason::service && trap.trap_pc == service && trap.state.rsp == sp-8,
+          "missing scoped service");
+    Word link{};
+    check(cpu.memory().read(sp-8, link) == CopyResult::ok && std::bit_cast<uint64_t>(link) == caller,
+          "scoped caller");
+    cpu.set_rax(id, 0x1234);
+    cpu.set_r11(id, 0x123456789abcdef0ULL);
+    cpu.set_scalar_result(id, -0.0f);
+    const auto target = test == Return::invalid ? data+16384 : caller;
+    if (test == Return::invalid) cpu.write(sp-8, std::bit_cast<Word>(target));
+    if (offer) offer_scoped_return(cpu, id, trap, target);
+    if (test == Return::changed) cpu.write(sp-8, std::bit_cast<Word>(code+0x40));
+    // Replace the shared data TLB slot without touching the return word.
+    if (test == Return::refill) cpu.read(alias, link);
+    if (test == Return::unmapped) cpu.unmap_data(data+4096, 4096);
+    if (test == Return::opcode) cpu.write(service+1, std::array<uint8_t, 2>{0x90, 0xc3});
+    if (test == Return::cancelled) cpu.cancel();
+    if (test == Return::worker) {
+        const auto other = cpu.run(0, 64, forever);
+        check(other.reason == Reason::service && other.trap_pc == done && other.state.rsp == sp+512,
+              "wrong thread consumed return");
+    }
+    if (native) cpu.profile_frame(1);
+    const auto first = cpu.run(id, test == Return::pending ? 0 : test == Return::limited ? 1 : 64,
+                               forever, test == Return::stopped ? service+1 : 0);
+    auto last = first;
+    if (test == Return::unmapped || test == Return::invalid) {
+        const bool stack = test == Return::unmapped;
+        check(first.reason == Reason::fault && first.fault_address == (stack ? sp-8 : data+16384) &&
+              first.state.rsp == (stack ? sp-8 : sp), "scoped fault ordering");
+    } else if (test == Return::cancelled) {
+        check(first.reason == Reason::cancelled && first.state.rip == service+1, "scoped cancellation");
+    } else {
+        if (test == Return::pending || test == Return::limited || test == Return::stopped) {
+            check(first.reason == (test == Return::stopped ? Reason::stopped : Reason::budget) &&
+                  first.state.rip == (test == Return::limited ? caller : service+1), "scoped RET budget");
+            last = cpu.run(id, 64, forever);
+        }
+        check(last.reason == Reason::service && last.trap_pc == done && last.state.rsp == sp &&
+              last.state.rax == 0x1234, "scoped continuation");
+    }
+    if (native) cpu.profile_frame(2);
+    if (last.reason == Reason::service) {
+        last = cpu.run(id, 64, forever);
+        check(last.reason == Reason::service && last.trap_pc == done+sizeof(service_dump), "scoped flags and YMM");
+    }
+    std::array<uint8_t, 2048> memory;
+    cpu.read(data, memory);
+    const auto s = cpu.jump_state(id);
+    return std::tuple{observe(trap), observe(first), observe(last), memory,
+                      s.rbx, s.r12, s.r13, s.r14, s.r15, s.fpcw, s.mxcsr};
+}
+
+void compare_scoped() {
+    configure();
+    setenv("PS5_FEX_TIMING", "1", 1);
+    for (auto test : {Return::normal, Return::refill, Return::changed, Return::invalid, Return::unmapped, Return::opcode,
+                      Return::pending, Return::limited, Return::stopped, Return::cancelled, Return::worker, Return::resident}) {
+        std::fprintf(stderr, "scoped case=%d\n", int(test));
+        const auto reference = scoped(*fexcore(), test, false);
+        check(reference == scoped(*fexcore(), test, true), "scoped return changed guest state");
+        if (test == Return::normal)
+            check(reference == scoped(*unicorn(), test, false), "scoped reference changed guest state");
+    }
+}
+}
+#endif
+
 int main(int argc, char** argv) try {
+#ifdef PS5_ARM_SERVICE_RESUME
+    if (argc == 2 && std::string_view(argv[1]) == "--scoped") {
+        compiled_service::compare_scoped();
+        return 0;
+    }
+#endif
     if (argc == 2 && std::string_view(argv[1]) == "--compiled") {
 #ifdef PS5_ARM_SERVICE_RESUME
         using Test = compiled_service::Case;

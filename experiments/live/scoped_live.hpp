@@ -17,7 +17,7 @@ struct Checkpoints {
     SessionRender render;
     std::string_view nid;
     uint64_t calls{}, submissions{}, before_event{};
-    bool initialized{}, failure{}, varied{}, until_submission{};
+    bool native_checkpoint{}, initialized{}, failure{}, varied{}, until_submission{};
     uint64_t observe{}, expected_prefix{};
     bool prepare_only{}, extended_mappings{}, validate_runtime{}, large_mappings{};
     MenuProbe menu;
@@ -32,7 +32,7 @@ struct Checkpoints {
     // Select before automatic heap defaults obscure an explicit --extended-mappings.
     bool automatic_allocations{};
     void select_direct_allocations() {
-        automatic_allocations = !enabled() && !extended_mappings && !large_mappings;
+        automatic_allocations = !legacy_checkpoint() && !extended_mappings && !large_mappings;
     }
 
     bool valid_seconds() const {
@@ -40,6 +40,7 @@ struct Checkpoints {
     }
 
     bool enabled() const { return load || save || observe; }
+    bool legacy_checkpoint() const { return enabled() && !native_checkpoint; }
     bool automatic_direct{};
     bool expanded_shader_registry() const { return automatic_direct || large_mappings; }
     services::AprReadBudget apr_read_budget() const {
@@ -52,7 +53,7 @@ struct Checkpoints {
         return large_mappings ? Limit::live : Limit::standard;
     }
     void apply_automatic_defaults() {
-        if (enabled() || extended_mappings || large_mappings) return;
+        if (legacy_checkpoint() || extended_mappings || large_mappings) return;
         extended_mappings = true; // Keep the expanded session heap.
         automatic_direct = true;
     }
@@ -82,6 +83,7 @@ struct Checkpoints {
                 extended_mappings = true;
                 continue;
             }
+            if (flag == "--native-checkpoint" && !native_checkpoint) { native_checkpoint = true; continue; }
             if (flag == "--checkpoint-on-varied-flip" && !varied) { varied = true; continue; }
             if (flag == "--checkpoint-after-init" && !initialized) { initialized = true; continue; }
             if (flag == "--checkpoint-before-failure" && !failure) { failure = true; continue; }
@@ -131,7 +133,11 @@ struct Checkpoints {
         if ((menu.enabled() || until_submission) && (enabled() || capture || gpu_directory)) return false;
         // Neither archive size profile covers the large direct-memory budget.
         if (large_mappings && (extended_mappings || enabled())) return false;
-        // Checkpoints assume Unicorn with deadlines relative to the unscaled host clock.
+        // Native saves are one-shot, after a completed dispatcher iteration.
+        if (native_checkpoint && ((!load && !save) || request != CpuRequest::automatic ||
+            extended_mappings || large_mappings || capture || shader_library ||
+            varied || failure || before_event || !nid.empty())) return false;
+        // Checkpoint deadlines are relative to the unscaled host clock.
         if (enabled() && guest_clock_divisor != 1) return false;
         return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }

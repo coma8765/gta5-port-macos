@@ -9,6 +9,8 @@ if(BUILD_TESTING AND PS5_CPU)
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_profile.py")
         add_test(NAME cpu.arm_runtime_criteria COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_runtime_criteria.py")
+        add_test(NAME cpu.arm_transitions COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tools/test_arm_transitions.py")
         add_test(NAME cpu.arm_inventory COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_inventory.py")
         add_test(NAME cpu.static_coverage COMMAND "${Python3_EXECUTABLE}" -B
@@ -559,7 +561,7 @@ if(PS5_FEXCORE)
             add_custom_command(OUTPUT "${span_header}" "${CMAKE_CURRENT_BINARY_DIR}/native_spans.inc"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_spans.py" "${span_header}"
                 DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
-                        tests/cpu/native_spans.py VERBATIM)
+                        tools/arm_static.py tools/arm_tables.py tests/cpu/native_spans.py VERBATIM)
             add_executable(native_spans_test tests/cpu/native_spans.cpp src/cpu/arm_native.cpp
                            src/cpu/fex_memory.cpp "${span_header}")
             target_compile_definitions(native_spans_test PRIVATE PS5_ARM_NATIVE_HEADER="${span_header}")

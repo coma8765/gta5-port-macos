@@ -248,6 +248,27 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     ps5_sign_cpu(ordered_color_test)
     add_test(NAME runtime.ordered_color COMMAND ordered_color_test)
     set_tests_properties(runtime.ordered_color PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    if(PS5_ARM_STATIC_LAUNCH)
+        add_test(NAME runtime.native_checkpoint_graphics COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/runtime/native_checkpoint.py" "${CMAKE_BINARY_DIR}"
+            "$<TARGET_FILE:scoped_validation_fixture>" "$<TARGET_FILE:gpu_replay>")
+        set_tests_properties(runtime.native_checkpoint_graphics PROPERTIES RUN_SERIAL TRUE TIMEOUT 540)
+    endif()
+    if(TARGET native_owner_test)
+        # Reuse the generated owner and its checked gap. Do not race the
+        # existing custom command which produces the two fixture includes.
+        add_executable(native_checkpoint_test tests/runtime/native_checkpoint.cpp src/cpu/arm_native.cpp)
+        add_dependencies(native_checkpoint_test native_owner_test)
+        target_compile_definitions(native_checkpoint_test PRIVATE
+            PS5_ARM_NATIVE_HEADER="${CMAKE_CURRENT_BINARY_DIR}/native_owner.hpp")
+        target_include_directories(native_checkpoint_test PRIVATE src experiments/live
+            "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+        target_link_libraries(native_checkpoint_test PRIVATE ps5_cpu)
+        ps5_sign_cpu(native_checkpoint_test)
+        add_test(NAME runtime.native_checkpoint COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/runtime/native_checkpoint.py" "$<TARGET_FILE:native_checkpoint_test>")
+        set_tests_properties(runtime.native_checkpoint PROPERTIES TIMEOUT 30)
+    endif()
     add_executable(live_limits_test tests/runtime/live_limits.cpp)
     target_link_libraries(live_limits_test PRIVATE live_session)
     add_test(NAME runtime.live_limits COMMAND live_limits_test)

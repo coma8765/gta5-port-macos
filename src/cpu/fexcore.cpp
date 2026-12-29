@@ -67,6 +67,9 @@
 #include <string>
 
 namespace ps5::cpu {
+#ifdef PS5_ARM_NATIVE_HEADER
+using arm_native::Transitions;
+#endif
 namespace {
 using namespace FEXCore;
 uint64_t now() {
@@ -759,6 +762,7 @@ struct FexExecutor::Impl {
     std::unique_ptr<arm_native::Dispatcher> arm;
     uint64_t owner_runs{}, adapter_runs{}, fallback_requests{};
     uint64_t fex_retired{};
+    uint64_t scoped_returns{}, empty_stub_returns{}, guarded_stub_returns{};
     void report_progress(const char* kind) const {
         const auto& p = arm->progress;
         std::fprintf(stderr, "ARM_CHECKED_%s requests=%llu entries=%llu native_charges=%llu "
@@ -1228,7 +1232,7 @@ struct FexExecutor::Impl {
         FexFPHelper fp{};
         uint16_t* vector_hint{};
         bool resume_native{};
-#ifdef PS5_ARM_DISPATCH_STATS
+#ifdef PS5_ARM_NATIVE_HEADER
         uint64_t refill_budget{};
 #endif
     };
@@ -1692,8 +1696,10 @@ struct FexExecutor::Impl {
         // No tag survives a refill, protection change or GPU fence.
         if (run.DirectPage) run.StackPage.Tag = run.DataPage.Tag = 0;
 #endif
-#ifdef PS5_ARM_DISPATCH_STATS
+#ifdef PS5_ARM_NATIVE_HEADER
         const bool retry = attempt.refill_budget == r.remaining;
+#endif
+#ifdef PS5_ARM_DISPATCH_STATS
         if (primary_execution && detailed_timing) arm->dispatch.retries += retry;
 #endif
 #ifdef PS5_HAS_COLD_COMPILER
@@ -1730,10 +1736,27 @@ struct FexExecutor::Impl {
 #ifdef PS5_ARM_NATIVE_HEADER
         if (primary_execution) {
             fex_retired += retired;
+            if (arm->transitions.enabled)
+                arm->transitions.add(retry ? (retired ? Transitions::retry_checked : Transitions::retry_empty)
+                                           : (retired ? Transitions::checked : Transitions::empty), ticks);
 #ifdef FEXCORE_CHECKED_VEX_V1
             if (retired) attempt.resume_native = false;
 #endif
-            if (detailed_timing) arm->fallback(r.pc, retired);
+            if (detailed_timing) {
+                arm->fallback(r.pc, retired);
+                // Count the INT3/C3 shape across all sites, including refills
+                // and sites below the top-N cutoff. This is not a binding proof.
+                if (!retired && r.pc) {
+                    const auto* op = memory.text(r.pc);
+                    if (op && *op == 0xc3) {
+                        const auto* prev = memory.text(r.pc - 1);
+                        if (prev && *prev == 0xcc) {
+                            ++empty_stub_returns;
+                            guarded_stub_returns += run.GuardExit == 3;
+                        }
+                    }
+                }
+            }
         }
 #endif
         native += retired;
@@ -1797,7 +1820,7 @@ struct FexExecutor::Impl {
             }
             if (!mapped) return store ? Decline::memory_write : Decline::memory_read;
             ++refills;
-#ifdef PS5_ARM_DISPATCH_STATS
+#ifdef PS5_ARM_NATIVE_HEADER
             attempt.refill_budget = r.remaining;
 #endif
             return {};
@@ -1867,7 +1890,7 @@ struct FexExecutor::Impl {
             if (attempt.vector_hint) *attempt.vector_hint |= static_cast<uint16_t>(missing);
             run.VectorLive |= missing;
             run.VectorRequest = 0;
-#ifdef PS5_ARM_DISPATCH_STATS
+#ifdef PS5_ARM_NATIVE_HEADER
             attempt.refill_budget = r.remaining;
 #endif
             return {};
@@ -2112,6 +2135,8 @@ struct FexExecutor::Impl {
                 detailed_timing = !timing || std::string_view(timing) != "0";
 #ifdef PS5_ARM_NATIVE_HEADER
                 arm->trace_links = detailed_timing;
+                const auto* profile = std::getenv("PS5_FEX_TRANSITIONS");
+                arm->transitions.enabled = detailed_timing && profile && std::string_view(profile) == "1";
 #endif
                 if (!detailed_timing) std::fprintf(stderr, "FEX_TIMING counters_only\n");
 #ifdef FEXCORE_CHECKED_PRECISE_POLLS_V1
@@ -2455,8 +2480,14 @@ void FexExecutor::materialize(uc_engine* uc) {
     if (!x.pending) return;
     FexExit out{0, 0, nullptr, false};
     FexRegs regs{.write = 0xffff, .vwrite = x.dirty_vectors, .banks = x.banks};
+#ifdef PS5_ARM_NATIVE_HEADER
+    const auto start = x.arm ? x.arm->transitions.start() : 0;
+#endif
     if (!transfer(uc, *x.ctx, x.thread, regs, &out))
         throw std::runtime_error("fex_guest_spill");
+#ifdef PS5_ARM_NATIVE_HEADER
+    if (x.arm) x.arm->transitions.finish(regs.vwrite ? Transitions::mixed : Transitions::registers, start);
+#endif
     ++x.spills;
     x.pending = false;
     x.dirty_vectors = x.live_vectors = 0;
@@ -2503,7 +2534,9 @@ bool FexExecutor::read_pending_xmm(int reg, void* value) {
     }
     const auto& lanes = x.thread->CurrentFrame->State.xmm.sse.data[i];
     static_assert(sizeof(lanes) == 16);
+    const auto t = x.arm->transitions.start();
     std::memcpy(value, lanes, sizeof(lanes));
+    x.arm->transitions.finish(Transitions::vector, t);
     if (x.detailed_timing) ++x.xmm_reads;
     return true;
 }
@@ -2514,7 +2547,9 @@ bool FexExecutor::write_pending_xmm(int reg, const void* value) {
     if (!x.primary_execution || !x.pending || reg != UC_X86_REG_XMM0 || !(x.live_vectors & 1)) return false;
     auto& lanes = x.thread->CurrentFrame->State.xmm.sse.data[0];
     static_assert(sizeof(lanes) == 16);
+    const auto t = x.arm->transitions.start();
     std::memcpy(lanes, value, sizeof(lanes));
+    x.arm->transitions.finish(Transitions::vector, t);
     x.dirty_vectors |= 1;
     if (x.detailed_timing) ++x.xmm_writes;
     return true;
@@ -2619,6 +2654,10 @@ void FexExecutor::frame(uint64_t sequence) {
         auto& a = *x.arm;
         if (x.detailed_timing) {
             a.report_fallbacks(sequence);
+            std::fprintf(stderr, "ARM_SCOPED_RET %llu %llu\n", sequence, x.scoped_returns);
+            std::fprintf(stderr, "ARM_STUB_RET %llu %llu %llu\n",
+                         sequence, x.empty_stub_returns, x.guarded_stub_returns);
+            if (a.transitions.enabled) a.transitions.report(sequence, ticks_to_ns);
             std::fprintf(stderr, "ARM_OWNER %llu %llu %llu %llu\n",
                          sequence, x.owner_runs, x.adapter_runs, x.fallback_requests);
             std::fprintf(stderr, "ARM_DUE %llu %llu %llu\n",
@@ -2672,6 +2711,13 @@ void FexExecutor::frame(uint64_t sequence) {
     );
 }
 #ifdef PS5_ARM_NATIVE_HEADER
+void FexExecutor::record_scoped_return() {
+    // The host completed one control transfer. Keep it out of the
+    // reference instruction remainder without adding a dispatch.
+    ++impl->jumps;
+    ++impl->scoped_returns;
+}
+
 bool FexExecutor::arm_direct_memory() const {
     return impl->arm && impl->arm->direct_memory;
 }
@@ -2847,6 +2893,9 @@ void FexExecutor::begin() {
     impl->service_charges = 0;
 #endif
     impl->before = impl->fallback_calls;
+#ifdef PS5_ARM_NATIVE_HEADER
+    if (impl->arm) impl->arm->transitions.returning = false;
+#endif
     if (impl->detailed_timing) impl->start = now();
 }
 void FexExecutor::end(uint64_t charged, bool budget) {
@@ -2944,6 +2993,8 @@ void FexExecutor::charge_invalid() {
     if (impl->current_vex) ++impl->current_vex->instructions;
 }
 
+uint64_t FexExecutor::reference_paths() const { return impl->fallback_calls; }
+
 void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
     auto& c = *impl->current;
     ++c.calls;
@@ -2956,6 +3007,13 @@ void FexExecutor::record_fallback(uint64_t instructions, uint64_t ns) {
     }
     impl->fallback_ns += ns;
     ++impl->fallback_calls;
+#ifdef PS5_ARM_NATIVE_HEADER
+    if (impl->arm && impl->arm->transitions.enabled) {
+        auto& profile = impl->arm->transitions;
+        profile.add(Transitions::reference, ns);
+        if (instructions) profile.resume();
+    }
+#endif
 #ifdef PS5_ARM_DISPATCH_STATS
     if (impl->primary_execution && impl->detailed_timing) ++impl->arm->dispatch.reference;
 #endif
@@ -2991,6 +3049,7 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
 #endif
     // Only a checked RET can forward controls from a previous service.
     // All other resumptions read the real paused guest, including FS.
+    auto& profile = x.arm->transitions;
     Controls controls{};
 #ifdef PS5_ARM_SERVICE_RESUME
     const auto previous = std::exchange(handoff, {});
@@ -3001,8 +3060,15 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
     {
         constexpr int ids[]{UC_X86_REG_RIP, UC_X86_REG_EFLAGS, UC_X86_REG_MXCSR, UC_X86_REG_FS_BASE};
         void* values[]{&controls.pc, &controls.flags, &controls.mxcsr, &controls.tls};
+        const auto t = profile.start();
         if (uc_reg_read_batch(uc, ids, values, 4) != UC_ERR_OK)
             throw std::runtime_error("arm_guest_controls");
+        if (profile.enabled) {
+            // The dispatcher checks the live opcode before attributing
+            // checked work. Do not fetch text early for diagnostics.
+            profile.service = r.resumed_service && controls.pc == r.resumed_service;
+            profile.finish(Transitions::controls, t);
+        }
     }
 #ifdef PS5_ARM_SERVICE_RESUME
     if (reuse) {
@@ -3015,6 +3081,7 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
         ++x.resumed;
         ++x.reused_mxcsr;
         controls = previous;
+        profile.service = false;
     }
 #endif
     r.pc = controls.pc;
@@ -3030,8 +3097,12 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
         inputs.read = 0;
         inputs.vread = static_cast<uint16_t>(~x.live_vectors);
     }
-    if ((inputs.read || inputs.vread) && !transfer(uc, *x.ctx, x.thread, inputs, nullptr))
-        throw std::runtime_error("arm_guest_import");
+    if (inputs.read || inputs.vread) {
+        const auto t = profile.start();
+        if (!transfer(uc, *x.ctx, x.thread, inputs, nullptr))
+            throw std::runtime_error("arm_guest_import");
+        profile.finish(inputs.read ? Transitions::mixed : Transitions::vector, t);
+    }
     fenv_t env;
     fegetenv(&env);
     uint64_t fpcr{};
@@ -3063,7 +3134,9 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
         run.VectorLive = 0xffff;
         run.VectorDirty = b.dirty;
         run.VectorRequest = 0;
+        const auto input = x.arm->transitions.start();
         x.ctx->SetFlagsFromCompactedEFLAGS(x.thread, b.flags);
+        x.arm->transitions.finish(Transitions::flags, input);
         r.pc = b.pc;
         r.remaining = b.left;
         Impl::Attempt attempt{b.left, b.pc};
@@ -3087,7 +3160,9 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
         } while (r.remaining == b.left);
         b.pc = r.pc;
         b.left = r.remaining;
+        const auto output = x.arm->transitions.start();
         b.flags = x.ctx->ReconstructCompactedEFLAGS(x.thread, false, nullptr, 0);
+        x.arm->transitions.finish(Transitions::flags, output);
         b.dirty |= run.VectorDirty;
         b.mxcsr = attempt.fp.mxcsr;
         return true;
@@ -3137,8 +3212,10 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
             x.dirty_vectors = x.live_vectors = 0;
             ++x.spills;
         }
+        const auto t = profile.start();
         if (!transfer(uc, *x.ctx, x.thread, publish, &out))
             throw std::runtime_error("arm_guest_export");
+        profile.finish(publish.vwrite ? Transitions::mixed : Transitions::registers, t);
         if (result == Boundary::service && r.primary && !bridge.used && x.pending &&
             bank.fp_enabled && x.arm->charges != before) {
 #ifdef PS5_ARM_SERVICE_PROBE
@@ -3176,7 +3253,10 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r, Controls& han
 #endif
     auto& x = *impl;
 #ifdef PS5_ARM_NATIVE_HEADER
-    if (x.primary_execution && x.detailed_timing) ++x.adapter_runs;
+    if (x.primary_execution && x.detailed_timing) {
+        ++x.adapter_runs;
+        x.arm->transitions.service = x.arm->transitions.returning = false;
+    }
 #endif
 #ifdef PS5_ARM_DISPATCH_STATS
     if (x.primary_execution && x.detailed_timing) {

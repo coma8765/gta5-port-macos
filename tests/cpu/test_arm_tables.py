@@ -25,8 +25,8 @@ def image(code):
 
 
 def switch(relative=True, guard='48 83 ff 03 77', prefix='', between='',
-           entries=(FIRST, SECOND, FIRST, 256, EXTRA)):
-    tail = bytes.fromhex('48 63 04 ba 48 01 d0 ff e0' if relative else 'ff 24 fa')
+           entries=(FIRST, SECOND, FIRST, 256, EXTRA), scheduled=''):
+    tail = bytes.fromhex(scheduled + ' 48 63 04 ba 48 01 d0 ff e0' if relative else 'ff 24 fa')
     head = bytes.fromhex(prefix + ' ' + guard)
     gap = bytes.fromhex(between)
     if guard:
@@ -82,6 +82,52 @@ class Dispatch(unittest.TestCase):
                           between='48 8b 7c 24 ' + offset)
         self.assertEqual(self.starts(spilled('f8')), {FIRST, SECOND})
         self.assertFalse(self.starts(spilled('f0')))
+
+    def test_zero_extended_index_spill(self):
+        def spilled(copy='89 c1', store='48 89 4d f8', check='83 e8 03 77',
+                    reload='48 8b 7d f8'):
+            return self.starts(switch(prefix=copy+' '+store, guard=check, between=reload))
+
+        self.assertEqual(spilled(), {FIRST, SECOND})
+        self.assertEqual(spilled(store='48 89 4c 24 f8', reload='48 8b 7c 24 f8'), {FIRST, SECOND})
+        self.assertFalse(spilled(copy='', store='48 89 45 f8', check='48 83 e8 03 77'))
+        self.assertFalse(spilled(copy='89 d1'))  # different checked register
+        self.assertFalse(spilled(copy='48 89 c1'))  # upper half unknown
+        self.assertFalse(spilled(store='48 89 55 f8'))  # different saved value
+        self.assertFalse(spilled(reload='48 8b 75 f8'))  # different table index
+        self.assertFalse(spilled(reload='48 8b 7d f0'))  # different slot
+        self.assertFalse(spilled(reload='48 8b 7c 24 f8'))  # different base
+        self.assertFalse(spilled(copy='89 e9', check='83 ed 03 77'))  # SUB changes EBP
+        self.assertFalse(spilled(reload='90 48 8b 7d f8'))  # intervening instruction
+
+    def test_wide_frame_spill_needs_matching_zero_extension(self):
+        def spilled(producer):
+            return self.starts(switch(prefix=producer+' 48 89 45 f8', guard='48 83 e8 03 77',
+                                      between='48 8b 7d f8'))
+        self.assertEqual(spilled('0f b6 c1'), {FIRST, SECOND})
+        self.assertFalse(spilled('0f b6 d1'))
+        self.assertFalse(spilled('66 0f b6 c1'))
+
+    def test_scheduled_switch_preserves_all_address_inputs(self):
+        def scheduled(extra='', prefix='89 cf 0f 45 fe'):
+            return self.starts(switch(prefix=prefix, guard='83 ff 03 77', scheduled=extra))
+        # MOV EDI, ECX then CMOVNE EDI, ESI. Either path cleared the upper bits.
+        self.assertEqual(scheduled('c5 fb 10 03 0f b6 33 c5 fb 5a c0'), {FIRST, SECOND})
+        self.assertFalse(scheduled(prefix='0f 45 fe'))
+        self.assertFalse(scheduled(prefix='89 cf 48 89 f7'))
+        self.assertFalse(scheduled('66 0f b6 3b'))  # DI aliases the index
+        self.assertFalse(scheduled('0f b6 13'))  # EDX aliases the table base
+        self.assertFalse(scheduled('c5 fb 11 03'))  # store
+        self.assertFalse(scheduled('31 ff'))  # unknown effects
+
+    def test_recovered_case_keeps_call_continuation(self):
+        data = switch(prefix='89 cf', guard='83 ff 03 77', entries=(FIRST,)*4)
+        data[FIRST:FIRST+7] = bytes.fromhex('e8 03 00 00 00 90 c3')
+        rows = discover(data, BASE, BASE, providers=(targets,))
+        blocks, _, _ = inventory(rows, len(rows))
+        self.assertEqual(blocks[BASE+FIRST][-1][2], [BASE+SECOND, BASE+FIRST+5])
+        self.assertIn(BASE+FIRST+5, blocks)
+        self.assertNotIn(BASE+FIRST+1, blocks)
 
     def test_separate_readonly_range_and_malformed_snapshots(self):
         data = switch()

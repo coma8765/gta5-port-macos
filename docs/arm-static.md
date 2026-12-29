@@ -14,11 +14,32 @@ For the picker set PS5_EXPERIMENT_ARM_STATIC=1 before launching the UI.
 The helper prepares one selected image and replaces itself with a signed
 worker. Omitting --launch prepares and prints the worker path. The private
 .arm-static directory under the build holds signed workers and metadata.
-Only the owner translation unit is compiled per image. The remaining objects
-and link command come from the local build. Treat that build, its cache and
+The helper compiles the owner tables and dispatcher alongside two to eight
+image units. Each graph stays with its entry wrappers, and each ordinary
+block stays with its resume code. All units use the same Machine, calling
+convention, fixed-page plan and CMake flags. The single-header generator
+remains available for offline comparisons and trained builds. The remaining
+objects and link command come from the local build. Treat that build, its cache and
 the compiler as trusted. A warm hit still extracts and checks the image,
 verifies the signature and requires runtime admission. Indirect targets
 outside the discovered graph may incur checked fallback.
+
+The ARM_PREBUILD record measures preparation from selection in standby mode
+or helper entry in command-line mode through signed worker readiness. It
+excludes process startup and subsequent guest launch. Compare an empty
+private worker cache and the next selection of the same image on the same
+build under an exclusive host lease. A cold worker cache says nothing about
+filesystem or compiler module caches.
+
+- `extract_ms` includes loader metadata. `identity_ms` covers the build
+  fingerprint and all extracted input hashes. `verify_ms` measures the cache
+  check after taking the slot lock, including manifest, worker hash and strict
+  signature verification on a hit.
+- `compile_ms` is wall time. On misses, `owner_ms` and `slowest_image_ms`
+  overlap and should not be added. `image_units` excludes the owner.
+- `total_ms` also includes setup, lock waits, publication, cleanup and the
+  build identity recheck on a miss. Compare this total with 70 ms. A cache
+  hit still requires runtime admission before execution.
 
 ## Startup diagnostics
 
@@ -72,8 +93,8 @@ selects a different backend.
 ## Shared candidate API
 
 For #1266–1268 use the keyword arguments on
-`arm_static.discover(data, base, entry, limit=500000, *, stats=None, seeds=(), providers=())`.
-The static path of `arm_native.main(*, seeds=(), providers=())` forwards both
+`arm_static.discover(data, base, entry, limit=5_000_000, *, stats=None, seeds=(), providers=())`.
+The static path of `arm_native.main(*, seeds=(), providers=(), units=None)` forwards both
 collections. The default needs only the verified relocated RX bytes, their
 runtime base and the absolute entry PC. There is no profile or trace input.
 
@@ -181,7 +202,7 @@ enters the instruction inventory.
 The worklist starts at the entry, follows direct targets, both conditional
 successors and known call continuations. It stops at returns, traps, indirect
 jumps and invalid decodes. It never scans unreachable bytes for apparent
-functions. ARM_STATIC reports aggregate discovery counts. A cap of 500,000
+functions. ARM_STATIC reports aggregate discovery counts. A cap of 5,000,000
 decode attempts bounds exploration. A cap hit leaves partial coverage.
 Overlapping encodings and an empty native graph fail generation.
 
@@ -250,6 +271,13 @@ For offline comparisons pass the same provider to `static_inventory` using
 `partial(arm_tables.targets, readonly=tuple(arm_tables.ranges(snapshot)))`.
 The provider checks unsigned fallthrough guards and RIP-relative bases,
 then reads signed table-relative dwords or absolute runtime pointers.
+For a 32-bit comparison it requires a zero-extended index before using
+the full register. It tracks 32-bit conditional moves back to a defining
+move and recognizes matching stack spills of the pre-subtraction index.
+A frame-pointer spill needs a local zero-extension proof. Interleaved
+VMOVSD, VCVTSD2SS and MOVZX instructions must target registers and
+preserve the registers used to load the table and select the destination.
+
 A virtual slot requires an immutable receiver and a constant slot in its
 immutable table. The provider examines up to 256 cases per switch and
 16,384 slots per round. Shared discovery handles boundaries and recursion.

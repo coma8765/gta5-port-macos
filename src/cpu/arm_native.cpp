@@ -567,6 +567,7 @@ struct Machine {
 #if defined(PS5_ARM_DISPATCH_STATS) && defined(PS5_FEXCORE) && !defined(PS5_ARM_DISPATCH_PLAN)
 #error "Regenerate the private ARM header with tools/arm_native.py --dispatch-stats"
 #endif
+#ifndef PS5_ARM_IMAGE_UNIT
 #ifndef PS5_ARM_NATIVE_REGISTRY
 static constexpr Program programs[] = {{spans, entries,
 #ifdef PS5_ARM_WARM_SITES
@@ -601,6 +602,7 @@ static_assert([] {
     return true;
 }());
 #endif
+#endif // PS5_ARM_IMAGE_UNIT
 
 #if defined(PS5_ARM_FIXED_PAGES) && !defined(PS5_ARM_FIXED_READ_PLAN)
 #error "Regenerate the private ARM header with tools/arm_native.py --graph-offsets before using fixed pages"
@@ -647,6 +649,7 @@ const uint8_t* Machine::ram(PageRead<Address, Ordinary>, unsigned size) const {
 }
 #endif
 
+#ifndef PS5_ARM_IMAGE_UNIT
 static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }
 
 std::span<const Program> Dispatcher::linked_programs() { return programs; }
@@ -983,6 +986,15 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
         ++probes;
         uint64_t retired{};
         const auto b = owned_lookup(bank.pc);
+        // Stop before executing the target. A hit need not retire.
+        if (transitions.enabled) {
+            if (transitions.returning) {
+                transitions.service = transitions.return_service;
+                transitions.finish(b ? Transitions::reentry : Transitions::miss, start);
+                transitions.returning = transitions.service = false;
+            }
+            transitions.service = transitions.service && *code == 0xc3;
+        }
         if (b) {
             uint16_t modified{};
             uint32_t status = bank.fp_enabled ? bank.mxcsr : 0;
@@ -1015,7 +1027,10 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
             --bank.left; // The INT3 committed, but RIP still points at C3.
             return Exit::stop;
         }
-        if (retired) continue;
+        if (retired) {
+            if (transitions.enabled) transitions.service = false;
+            continue;
+        }
         // A cancelled block can refuse without progress. Do not charge
         // that instruction or treat cancellation as unsupported execution.
         if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) return Exit::cancelled;
@@ -1026,6 +1041,7 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
         const auto left = bank.left;
         if (!step(opaque, bank)) return Exit::unsupported;
         if (trace_links && bank.left < left) {
+            if (transitions.enabled) transitions.resume();
             ++progress.steps;
             checked = true;
         }
@@ -1135,4 +1151,5 @@ uint64_t Dispatcher::execute_resolved(Block b, FexMemory& memory, uint64_t* regs
     entries += retired != 0;
     return retired;
 }
+#endif // PS5_ARM_IMAGE_UNIT
 }

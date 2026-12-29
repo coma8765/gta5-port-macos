@@ -17,6 +17,9 @@ public:
     size_t submit(const SubmissionCapture&, const std::filesystem::path& source = {},
                   std::span<const uint64_t> ticks = {}, const OfflineDisplay* display = nullptr,
                   bool fresh_graphics = false);
+    // Consume the prefix state. No later submission can observe speculative writes.
+    void replay_rejected(const SubmissionCapture&, std::span<const uint64_t>,
+                         const OfflineDisplay*, bool fresh_graphics) &&;
     struct ImageReport {
         Word width, height;
         size_t nonblack_pixels;

@@ -12,6 +12,8 @@ sys.path.insert(0, str(REPO / 'tools'))
 import arm_native
 import fex_regions_aot as aot
 import graph_flag_flow
+import graph_flags
+import graph_state
 import native_graph
 import native_integer
 
@@ -38,6 +40,22 @@ class NativeInteger(unittest.TestCase):
         self.assertEqual(len(blocks[0x100000]), 2)
         self.assertFalse(arm_native.fuse(blocks[0x100000]))
         for code in ('480fb10f', 'f00fb10f', '64f0480fb10f', '67f0480fb10f'):
+            with self.subTest(code=code), self.assertRaises(aot.Unsupported):
+                arm_native.lower(decode(code))
+
+    def test_legacy_byte_effects(self):
+        flags = graph_state.FLAGS
+        for code, uses, writes in (
+                ('84e0', 1, flags),       # TEST AL,AH
+                ('08ef', 10, 8 | flags), # OR BH,CH
+                ('0aef', 10, 2 | flags), # OR CH,BH
+                ('f6d4', 1, 1),          # NOT AH
+                ('40f6d4', 16, 16)):     # NOT SPL
+            with self.subTest(code=code):
+                i = decode(code)
+                body, _, _ = arm_native.lower(i)
+                self.assertEqual(graph_state.gpr_effects(i, body), (uses, writes))
+        for code in ('8427', '0827', '0a27', 'f617', '6684e0', '6708e0', '64f6d4'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
 
@@ -76,6 +94,25 @@ class NativeInteger(unittest.TestCase):
         self.assertEqual(recipe, flow.writers[0, 0])
         self.assertIn(recipe.recover(), flow.recover(flow.states[0][1], 'call_fault'))
         self.assertIn(recipe.recover(), flow.recover(flow.states[2][0], 'ret_fault'))
+
+    def test_xor_high_source_graph(self):
+        # A partial write needs the old destination even when the source aliases it.
+        for code, dst, src in (('30e1', 1, 0), ('30e0', 0, 0), ('4030e1', 1, 4),
+                               ('4030e0', 0, 4), ('4430e1', 1, 12)):
+            with self.subTest(code=code):
+                insn = decode(code)
+                body, edges, cc = arm_native.lower(insn)
+                self.assertEqual(edges, [insn.address + insn.size])
+                self.assertIsNone(cc)
+                self.assertEqual(graph_state.gpr_effects(insn, body),
+                                 ((1 << src) | (1 << dst), graph_state.FLAGS | (1 << dst)))
+                self.assertEqual(graph_flags.producer(insn, body), graph_flags.Recipe('logic', 8))
+
+    def test_xor_high_source_refusals(self):
+        # High destination, reverse opcode, memory destination and legacy override.
+        for code in ('30c4', '30e4', '32cc', '3027', '6630e1'):
+            with self.subTest(code=code), self.assertRaises(aot.Unsupported):
+                arm_native.lower(decode(code))
 
     def test_keep_original_lowering(self):
         for code in ('89d1', '48c7c0feffffff', 'e809000000', '7402', 'c3'):

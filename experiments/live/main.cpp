@@ -490,13 +490,15 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
             profile::Checkpoints options;
             if (!options.parse(argc, argv) || ((options.until_submission || options.menu.enabled() || options.skip_draw_flips) && window)) {
                 std::cerr << "usage: ps5_live IMAGE " << mode << " [--shader-library DIR [--shader-requests NEW_DIR [--shader-exporter DIR [--shader-store DIR]]]] [--stop-after-first-submission | --skip-draw-flips N | --menu-probe-flips A,B,C] [--scoped-seconds 1..1800 (1..5400 with --menu-probe-flips)] [--guest-clock-divisor 1..32 (no checkpoints above 1)] [--native-arm64 | --unicorn | --unset-experimental-arm64-batching | --experimental-fexcore | --experimental-arm64-batching | --experimental-native-blocks (no acceleration with checkpoints)] [--validate-runtime] [--extended-mappings | --large-mappings (8 GiB, no checkpoints)] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
-                             "[--checkpoint-load FILE] [--checkpoint-observe-from COUNT] "
+                             "[--native-checkpoint (headless --auto only)] [--checkpoint-load FILE] [--checkpoint-observe-from COUNT] "
                              "[--checkpoint-save NEW_FILE (--checkpoint-after-init | "
                              "--checkpoint-after-calls COUNT | --checkpoint-before-import NID | "
                              "--checkpoint-after-submission COUNT | --checkpoint-on-varied-flip | --checkpoint-before-event NUMBER | "
                              "--checkpoint-before-failure)]\n";
                 return 2;
             }
+            if (options.native_checkpoint && (!automatic || window))
+                throw std::invalid_argument("native_checkpoint_requires_headless_auto");
             if (automatic) {
                 options.select_direct_allocations();
                 std::error_code ec;
@@ -508,9 +510,12 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                 options.apply_automatic_defaults();
             }
             const auto plan = profile::select_cpu(options.request, caps,
-                profile::scoped_requirements(options.enabled()));
+                profile::scoped_requirements(options.legacy_checkpoint()));
+            if (options.native_checkpoint && (plan.backend != ps5::runtime::Backend::fex ||
+                plan.arm_runtime != profile::ArmRuntime::required || !plan.primary_defaults))
+                throw std::invalid_argument("native_checkpoint_requires_arm_owner");
             if (int status = prepare_cpu(plan, false, true)) return status;
-            if (options.shader_library || (automatic && !options.enabled() && !options.skip_draw_flips)) {
+            if (options.shader_library || (automatic && !options.legacy_checkpoint() && !options.skip_draw_flips)) {
                 profile::RealtimeOptions shaders;
                 shaders.shader_library = options.shader_library ? std::filesystem::path(options.shader_library)
                     : std::filesystem::path(LIVE_BUILD).parent_path() / "optimized";

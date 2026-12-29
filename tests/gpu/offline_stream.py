@@ -33,6 +33,55 @@ def triangle(path):
 
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
+    prefix = root / "prefix"
+    subprocess.run([fixture, prefix, "prefix"], check=True)
+    assert not (prefix / "rejected.ps5gpu").exists()
+    # The same replayable packets must not certify an unrelated restored suffix.
+    gap, dest = root / "gap", root / "gap-out"
+    subprocess.run([fixture, gap, "gap"], check=True)
+    for rows in (run(gap), run(gap, dest, 1)):
+        assert rows[0]["type"] == "missing_prefix"
+        assert rows[-2]["replay"] == "missing_evidence" and not rows[-2]["prefix_complete"]
+        assert rows[-1]["frames"] == 0 and not dest.exists()
+    limited = root / "limited"
+    subprocess.run([fixture, limited, "limited"], check=True)
+    rows = run(limited, root / "limited-out", 1)
+    assert rows[-2]["reason"] == "original_failure" and rows[-2]["stage"] == "execute"
+    assert rows[-2]["replay"] == "missing_evidence" and not rows[-2]["commands_complete"]
+    assert rows[-1]["submissions"] == 0 and not (limited / "1").exists()
+    for mode, outcome in [("reject", "reproduced"), ("missing", "missing_evidence"),
+                          ("mismatch", "mismatch"), ("success", "mismatch"), ("no-root", "missing_evidence")]:
+        path = root / mode
+        subprocess.run([fixture, path, mode], check=True)
+        count = 0 if mode == "no-root" else 2
+        side = path / "rejected.ps5gpu"
+        assert side.stat().st_mode & 0o077 == 0
+        assert not (path / "3").exists()
+        if count:
+            assert (path / "stream.ps5gpu").read_bytes() == (prefix / "stream.ps5gpu").read_bytes()
+        inventory = run(path)
+        assert inventory[-2]["replay"] == ("missing_evidence" if "missing" in outcome else "not_requested")
+        dest = root / (mode + "-out")
+        rows = run(path, dest, int(mode != "reject"))
+        attempt, summary = rows[-2:]
+        assert len(rows) == count + 2 and attempt["type"] == "rejected_attempt"
+        assert attempt["after"] == summary["submissions"] == count
+        assert attempt["replay"] == outcome and attempt["commands_complete"] == bool(count)
+        assert attempt["resources_complete"] == (outcome != "missing_evidence")
+        assert "retired_at_capture" not in attempt and "writes" not in attempt
+        assert not list(dest.iterdir()) and summary["frames"] == summary["blank_flips"] == 0
+        if mode == "success":
+            assert attempt["unexpected_success"]
+        if mode == "mismatch":
+            assert attempt["observed"]["reason"] == "unsupported_operation"
+    journal = root / "reject/stream.ps5gpu"
+    body = journal.read_bytes().rsplit(b"end ", 1)[0].replace(b"suspend 1 1", b"suspend 2 1")
+    journal.write_bytes(body + f"end 2 {zlib.crc32(body)}\n".encode())
+    assert run(journal.parent, status=1)[-1]["reason"] == "rejection_prefix_mismatch"
+    side = root / "missing/rejected.ps5gpu"
+    side.write_bytes(side.read_bytes()[:-1])
+    assert run(side.parent, status=1)[-1]["reason"] == "rejection_checksum"
+
     stream = root / "capture"
     subprocess.run([fixture, stream], check=True)
     rows = run(stream)

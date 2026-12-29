@@ -133,7 +133,7 @@ OfflineReadback ordered(const SubmissionCapture& capture, const fs::path& direct
 struct OfflineRenderer::State {
     fs::path output;
     size_t count{}, blanks{};
-    bool failed{}, seen_graphics{}, known_graphics{};
+    bool diagnostic_only{}, failed{}, seen_graphics{}, known_graphics{};
     struct ComputeBindings {
         CommandReducer registers{};
         std::optional<Word> instances;
@@ -233,7 +233,7 @@ struct OfflineRenderer::State {
         report.reset();
         if (original.commands.words.empty()) throw Error{"empty_submission_buffer", 0};
         auto emit = [&](const OfflineReadback& image, bool registered = false) {
-            write_png(output / ("frame-" + std::to_string(count + 1) + ".png"), image);
+            if (!diagnostic_only) write_png(output / ("frame-" + std::to_string(count + 1) + ".png"), image);
             size_t nonblack = 0;
             for (size_t i = 0; i < image.rgba.size(); i += 4)
                 nonblack += (image.rgba[i] | image.rgba[i + 1] | image.rgba[i + 2]) != 0;
@@ -365,6 +365,14 @@ std::optional<OfflineRenderer::ImageReport> OfflineRenderer::last_image() const 
     return state->report;
 }
 size_t OfflineRenderer::frames() const { return state->count; }
+void OfflineRenderer::replay_rejected(const SubmissionCapture& capture, std::span<const uint64_t> ticks,
+                                      const OfflineDisplay* display, bool fresh) && {
+    auto terminal = std::move(state);
+    if (!terminal || terminal->failed) throw Error{"offline_stream_failed", 0};
+    terminal->diagnostic_only = true;
+    terminal->run(capture, {}, ticks, display, fresh);
+}
+
 size_t OfflineRenderer::submit(const SubmissionCapture& capture, const fs::path& source,
                                std::span<const uint64_t> ticks, const OfflineDisplay* display,
                                bool fresh_graphics) {

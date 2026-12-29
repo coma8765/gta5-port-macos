@@ -190,6 +190,8 @@ def forms():
     # No-op encodings do not access the nominal RAM operand. LZCNT
     # covers zero, overlapping registers, high GPRs and unaligned loads.
     yield from ('6690', '666690', '0f1fc0', '2e660f1f4701')
+    yield from ('400f1fc0', '410f1f00', '66430f1f440080', '4f0f1f042501000000',
+                '66'*5 + '2e4b0f1f843701000000')
     for n in range(1, 7):
         yield '66'*n + '2e0f1f843701000000'
     for prefix in ('66f3', 'f366', 'f3', 'f348'):
@@ -200,6 +202,10 @@ def forms():
     # Non-atomic RMW with register and sign-extended immediate sources.
     yield from """010f 66010f 48010f 290f 48290f 2007 0807 3007 800f80
         8307ff 486307 f7d0 f7d8 48f7d0 48f7d8 66f7d0 66f7d8 f6d0 f6d8""".split()
+    # Legacy high bytes, both alias directions, and identical ModRM under REX.
+    yield from ('84e0', '84f5', '08e0', '0ae0', '08ef', '0afe', '08e4',
+                'f6d4', 'f6d5', 'f6d6', 'f6d7', '4084e0', '4008e0', '400ae0',
+                '40f6d4', '4584e0', '4d08e0', '450ae0', '49f6d4')
     # VEX GPR shifts and logic, including source and count aliases.
     for mode in (0, 1, 2, 3, 0x81, 0x82, 0x83):
         for rm in ('c0', 'c1', 'd1', '4701'):
@@ -239,10 +245,30 @@ def forms():
     yield from vaes_forms()
     # Distinct high destination and high second source, first source in xmm0.
     yield from ('c4417a5dc1', 'c4417a5fc1')
+    # XOR CL,AH and XOR AL,AH. The same ModRM with REX reads SPL or R12B.
+    yield from ('30e1', '30e0', '4030e1', '4030e0', '4430e1')
     yield from add_and_bit_forms()
 
 
+def check_rex_nop_exclusions():
+    # Capstone also names nonzero extensions and redundant REX forms NOP.
+    longest = '66'*5 + '2e4b0f1f843701000000'
+    invalid = ['410f1f%02x' % (ext << 3) for ext in range(1, 8)]
+    invalid += ['40410f1f00', '41660f1f00', '4090', '66' + longest]
+    invalid += [longest[:n] for n in range(2, len(longest), 2)]
+    for encoded in invalid:
+        insn = next(decoder.disasm(bytes.fromhex(encoded), 0x100000, 1), None)
+        if insn is None:
+            continue
+        try:
+            lower(insn)
+        except Unsupported:
+            continue
+        raise ValueError('unexpected native NOP: ' + encoded)
+
+
 def generate(encodings=None):
+    check_rex_nop_exclusions()
     check_vaes_exclusions()
     yield 'static const Op ops[] = {'
     for j, encoded in enumerate(forms() if encodings is None else encodings):

@@ -34,6 +34,9 @@ public:
         Decline decline{Decline::unsupported};
         bool profitable_reentry{};
         arm_native::ScalarRun* scalar{};
+#ifdef PS5_ARM_NATIVE_HEADER
+        uint64_t resumed_service{};
+#endif
     };
     void enable_scoped_ss();
     bool enable_lazy_state();
@@ -57,6 +60,7 @@ public:
     bool write_pending(int reg, uint64_t value);
 #ifdef PS5_ARM_NATIVE_HEADER
     bool arm_direct_memory() const;
+    void record_scoped_return();
     bool prepare_arm_session(uint8_t&, std::chrono::steady_clock::time_point);
     struct Controls { uint64_t pc{}; uint32_t flags{}, mxcsr{}; uint64_t tls{}; };
     Boundary run_native(uc_engine*, Run&, Controls&);
@@ -73,6 +77,7 @@ public:
     void observe_reentry(uint64_t pc, uint64_t instructions);
     void select_fallback(Decline, Policy);
     void record_fallback(uint64_t instructions, uint64_t ns);
+    uint64_t reference_paths() const;
     void charge_invalid();
     void invalidate_jump_pages();
     void after_reference_resume(bool invalid_instruction);

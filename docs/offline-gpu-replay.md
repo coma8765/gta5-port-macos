@@ -42,6 +42,20 @@ with `frame.ps5s`, or numerically named files or subdirectories in sequence.
 For stream captures always pass the root directory. A loose file has no journal
 clock observations. Existing single-file modes and raw output remain available.
 
+## Rejected attempts
+
+An explicitly rejected submission can leave one private `rejected.ps5gpu`
+beside the sealed journal. Keep the directory together. The sidecar binds
+to the journal length, checksum and submission count, including intervening
+suspends and clock observations. It adds no submission, retirement or probe index.
+
+`--analyze-all` reports the failure stage, reason and snapshot completeness
+without executing the attempt. `--render` replays a complete attempt once
+after the retired prefix, discarding speculative state and suppressing image
+output for the attempt. Only a matching stage and reason give `reproduced`.
+Missing evidence, unexpected success and a different error return nonzero.
+The summary counts prefix work only.
+
 ## Reading the result
 
 * Both modes write one JSON object per submission followed on success by a summary.

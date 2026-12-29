@@ -1,5 +1,6 @@
 // Use the real FexEngine on generated code with and without profile gaps.
 #include "cpu/native_session.hpp"
+#include "cpu/arm_transitions.hpp"
 
 #include <algorithm>
 #include <array>
@@ -59,6 +60,17 @@ auto banks(Engine& cpu) {
 }
 
 void verify(Engine& cpu) {
+    using arm_native::Transitions;
+    Transitions profile;
+    uint64_t reads{};
+    auto clock = [&] { return ++reads; };
+    profile.finish(Transitions::flags, profile.start(clock), clock);
+    check(!reads && !profile.costs[0][Transitions::flags].calls, "disabled transition clock");
+    profile.enabled = profile.service = true;
+    profile.finish(Transitions::flags, profile.start(clock), clock);
+    const auto service = profile.costs[1][Transitions::flags];
+    check(reads == 2 && service.calls == 1 && service.elapsed == 1, "service transition cost");
+
     auto ref = unicorn();
     setup(*ref);
     unsigned frame{};
@@ -112,7 +124,16 @@ void verify(Engine& cpu) {
     check(b.reason == Reason::service && observe(a) == observe(b) && banks(*ref) == banks(cpu),
           "finite mixed continuation");
     cpu.profile_frame(++frame);
-    check_loop(compare(checked_offset,rounds,Reason::service),code+checked_offset);
+    const auto paused = compare(checked_offset,rounds,Reason::service);
+    check_loop(paused,code+checked_offset);
+    // Resume the same thread at the live C3 following INT3.
+    const auto target = std::bit_cast<std::array<uint8_t,8>>(code+10);
+    for (auto* engine : {ref.get(), &cpu}) engine->write(paused.state.rsp,target);
+    const auto expected = ref->run(0,512001,unlimited);
+    const auto resumed = cpu.run(0,512001,unlimited);
+    check(resumed.reason == Reason::service && resumed.state.rsp == paused.state.rsp+8 &&
+          observe(expected) == observe(resumed) && banks(*ref) == banks(cpu), "service RET");
+    cpu.profile_frame(++frame);
 }
 
 void benchmark(Engine& cpu) {

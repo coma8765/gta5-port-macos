@@ -35,6 +35,47 @@ if compiled.returncode != 77:  # A single-program build has no compiled scalar f
                     delta(b'ARM_OWNER ', index)[1:] != [1, 0, 0]):
                 raise RuntimeError(f'unexpected compiled service dispatch {index=} {stats=} {trace=}')
 
+    scoped = subprocess.run([sys.argv[1], '--scoped'], env=clean, stderr=subprocess.PIPE)
+    if scoped.returncode:
+        sys.stderr.buffer.write(scoped.stderr[-4000:])
+        scoped.check_returncode()
+    cases = scoped.stderr.split(b'scoped case=')[1:]
+    if len(cases) != 12:
+        raise RuntimeError('missing scoped return scenarios')
+    for case, log in enumerate(cases):
+        def counters(tag):
+            return [list(map(int, line.split()[1:])) for line in log.splitlines() if line.startswith(tag)]
+
+        # Each case runs without and with an offer. Only the unchanged
+        # main, worker or resident return may commit, and only once.
+        if counters(b'ARM_SCOPED_RET ') != [[1, 0], [2, 0], [1, 0], [2, int(case in (0, 1, 10, 11))]]:
+            raise RuntimeError(f'wrong scoped return admission {case=}')
+        if case >= 2:
+            continue
+        for offered in (0, 1):
+            def change(tag):
+                a, b = counters(tag)[2*offered:2*offered+2]
+                return [y-x for x, y in zip(a, b, strict=True)]
+
+            # A colliding data page forces one refill before guard 3.
+            reference = 1 - offered
+            refills = case * reference
+            attempts = reference + refills
+            arm, fex = change(b'ARM_NATIVE '), change(b'FEX_FRAME ')
+            owner = change(b'ARM_OWNER ')
+            # One C3, two generated instructions and one INT3. Neither
+            # the checked miss nor the reference C3 is another service.
+            if (arm[2:4] != [1, 2] or arm[7] or fex[1:3] != [4, 2] or
+                    fex[7] != 1 or fex[19] != reference or fex[22:24] != [1, offered] or
+                    owner[1:] != [1 + reference, 0, reference]):
+                raise RuntimeError(f'wrong scoped return accounting {offered=} {arm=} {fex=} {owner=}')
+            if (fex[3] != attempts or change(b'ARM_STUB_RET ')[1:] != [attempts, reference] or
+                    (counters(b'FEX_COMPILE ') and change(b'FEX_COMPILE ')[4] != refills)):
+                raise RuntimeError(f'wrong checked attempts or refills {offered=}')
+        sites = [row for row in counters(b'ARM_CALLSITE ') if row[0] == 2]
+        if sites != [[2, 0x70000001, 1 + case, 1 + case, 0, 0]]:
+            raise RuntimeError('unexpected empty attempts at the uncompiled RET')
+
 for mode, lazy in [('0',1), ('1',0), ('verify',1), ('1',1)]:
     env = clean.copy()
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1',

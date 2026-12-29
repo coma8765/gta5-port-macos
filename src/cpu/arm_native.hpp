@@ -1,5 +1,6 @@
 #pragma once
 #include "fex_memory.hpp"
+#include "arm_transitions.hpp"
 #include "native_program.hpp"
 #include <array>
 #include <span>
@@ -111,6 +112,7 @@ public:
     std::unique_ptr<class WindowReplay> replay;
     void report_windows(uint64_t frame);
 #endif
+    Transitions transitions;
     bool trace_links{};
     bool data_offsets{};
     bool direct_memory{};

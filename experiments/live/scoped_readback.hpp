@@ -125,6 +125,8 @@ class ScopedReadback {
 public:
     // Bound first-frame diagnostics independently of the existing PPM stream.
     static constexpr unsigned record_limit = 256;
+    // After the initial history, only newly saved changes can consume this reserve.
+    static constexpr unsigned late_change_limit = 16;
 
     void capture(const gpu::OfflineDisplay& display, uint32_t index, uint64_t sequence,
                  std::string_view directory, bool changes_only, cpu::GuestMemory& memory, auto&& publish) {
@@ -157,7 +159,8 @@ public:
             next = display;
         }
         auto frame = saved;
-        const bool record = records < record_limit;
+        const bool record = records < record_limit ||
+                            (changes_only && write && records < record_limit + late_change_limit);
         if (record && write) {
             const auto rgb = std::span(ppm).last(size_t(display.width) * display.height * 3);
             frame.saved_sequence = sequence;
