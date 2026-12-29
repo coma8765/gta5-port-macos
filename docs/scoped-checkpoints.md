@@ -43,7 +43,8 @@ save path to the load command.
 
 Indexed compiler sessions record the graphics queue serial and the verified
 raster registers. Unknown history stays unknown. The indexed archive identity
-excludes older sessions lacking these fields. Archives without indexed tools
+binds the exporter, validator and translator paths and excludes older sessions
+lacking these fields. Archives without indexed tools
 retain their previous layout. Checked FEX restores guest registers and shared
 memory into a fresh engine and rebuilds host translations. The CPU version
 field rejects loads across backends.
@@ -88,6 +89,9 @@ save. The save never resets the writer or its budget. Each launch allows
 and one bounded rejection sidecar. On payload or submission count exhaustion,
 `capture_limit` ends the recorded history. Execution continues. A later
 rejection can still report its stage and reason with `missing_evidence`.
+A deferred compute wait ends the synchronous recording at the preceding
+boundary with `capture_limit` and reports `reason=deferred_compute` on stderr.
+The queue still waits for the guest signal. No retirement is inferred.
 Recording failures report `gpu_capture_incomplete=1` on stderr. An unfinished
 index cannot establish replay.
 

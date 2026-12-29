@@ -139,6 +139,20 @@ void split_copy_test() {
         auto denied=journal(&separate);
         deny("scoped_copy_split_mapping",[&]{reverse(denied);});
         deny("closed_scoped_write_set",[&]{denied.commit();});
+        for (auto address : {out,image}) {
+            ScopedWriteSet alias(*engine,mappings,capture,address+extent-8,&vm);
+            try { alias.read_copy_slice(address,result,15); check(false); }
+            catch (const gpu::Error& e) {
+                check(std::string_view(e.reason)=="agc_descriptor_alias" && e.address==address);
+            }
+            deny("closed_scoped_write_set",[&]{ alias.commit(); });
+        }
+        auto stale=journal(&vm);
+        reverse(stale);
+        engine->write(out+extent-1,std::array<uint8_t,1>{0});
+        deny("stale_scoped_image_input",[&]{ stale.commit(); });
+        check(!read(image) && !read(image+3*tile));
+        engine->write(out,original);
         auto pending=journal(&vm);
         reverse(pending);
         check(!read(image) && !read(image+3*tile));

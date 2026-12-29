@@ -11,6 +11,7 @@ class ScopedComputeSubmission {
     gpu::SubmissionCapture packet;
     ScopedComputeQueuePlan plan;
     uint64_t descriptor;
+    uint64_t mapping_generation;
     SyncStep wait{};
     ScopedWaveProgram program{};
     std::vector<uint64_t> timestamps;
@@ -43,7 +44,8 @@ public:
     ScopedComputeSubmission(cpu::Engine& engine,const services::ScopedMap& mappings,
             const services::ScopedShader& shaders, const gpu::SubmissionCapture& capture,
             uint64_t desc, auto&& owned, auto&& ticks)
-        : packet(capture),plan(plan_scoped_compute_queue(packet)),descriptor(desc) {
+        : packet(capture),plan(plan_scoped_compute_queue(packet)),descriptor(desc),
+          mapping_generation(mappings.generation()) {
         if (!packet.resources.empty() || !descriptor || descriptor%8 || descriptor>UINT64_MAX-16)
             throw std::runtime_error("invalid_scoped_compute_packet");
         for (const auto& step:plan.effects) if (step.kind==SyncStep::wait) wait=step;
@@ -66,6 +68,10 @@ public:
     auto queue() const { return packet.queue_id; }
 
     bool ready(cpu::Engine& engine,const services::ScopedMap& mappings) const {
+        // The post-wait journal is new. Do not let it adopt a replacement
+        // mapping even when the signal, descriptors and code are identical.
+        if (mapping_generation != mappings.generation())
+            throw std::runtime_error("stale_scoped_mapping");
         std::array<uint8_t,8> value{};
         if (!mappings.gpu_readable(engine,wait.address,8) ||
             engine.memory().read(wait.address,value)!=cpu::CopyResult::ok)

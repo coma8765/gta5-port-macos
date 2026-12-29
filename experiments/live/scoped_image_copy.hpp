@@ -76,7 +76,7 @@ inline void stage_dcc_copy(ScopedWriteSet& journal, const services::ScopedMap& m
         require_copy_mapping(mappings, r, offset, stage);
         std::vector<uint8_t> data(r.bytes);
         if (output) journal.read_wave_range(r.address, data, true);
-        else journal.read_dcc_copy_source(r.address, data, r.address==op.source.keys.address);
+        else journal.read_dcc_copy_source(r.address, data, r.address==op.source.keys.address, offset);
         return data;
     };
     const auto source = read(op.source.color, false, "dcc_source_color");

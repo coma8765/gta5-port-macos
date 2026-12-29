@@ -125,6 +125,22 @@ inline void check_upload(const std::array<uint32_t,52>& volume) {
         const std::vector<uint8_t> original(p.target.bytes,0x5a);
         host->write(p.target.address,original);
         auto read=[&]{auto bytes=original;host->read(p.target.address,bytes);return bytes;};
+        host->write(p.source.address,src);
+        for (auto input : {p.constants,p.source}) {
+            for (auto distance : {0u,8u,16u}) {
+                ScopedWriteSet journal(*host,owners,frame,input.address-distance);
+                ScopedIndexedWork work;
+                work.launches.push_back({state,{},{},true});
+                try {
+                    work.stage(*host,owners,frame,journal,state.offset);
+                    check(distance==16);
+                } catch (const gpu::Error& e) {
+                    check(distance<16 && std::string_view(e.reason)=="agc_descriptor_alias" &&
+                          e.address==input.address && e.bytes==input.bytes);
+                }
+                check(read()==original);
+            }
+        }
         for (bool stale : {true,false}) {
             host->write(p.source.address,src);
             ScopedWriteSet journal(*host,owners,frame,commands+512);

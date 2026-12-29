@@ -139,5 +139,32 @@ static void submission() {
             expected_image[at+1]=expected_image[at+2]=0;
         }
     verify();
+
+    // Suspend a second dispatch, then replace just the output page at
+    // the same virtual and physical address with byte-identical contents.
+    store(signal,uint64_t{0});
+    auto stale=prepare(input,desc);
+    check(stale.defer(*engine,mappings)==2);
+    expected_labels[0]=203;
+    expected_labels[1]=204;
+    expected_image.fill(0x39);
+    store(image,expected_image);
+    services::ScopedDirect direct;
+    constexpr uint64_t page=0x4000, offset=image-base;
+    auto allocate=[&](uint64_t size) {
+        check(!direct.dispatch(services::scoped_direct_nids[1],engine->memory(),
+                              {.rdi=size,.rsi=page,.rdx=10,.rcx=slot}));
+    };
+    allocate(0x100000);
+    check(!mappings.release_direct(*engine,direct,offset,page));
+    allocate(page);
+    check(direct.contains(offset,page));
+    store(slot,uint64_t{image});
+    check(!mappings.map(*engine,{.rdi=slot,.rsi=page,.rdx=0x32,.rcx=0x10,.r8=offset},all,all));
+    store(image,expected_image);
+    store(signal,uint64_t{1});
+    denied("stale_scoped_mapping",[&]{ (void)stale.ready(*engine,mappings); });
+    denied("stale_scoped_mapping",[&]{ (void)stale.execute(*engine,mappings,shaders,owned,ticks); });
+    check(now==204);
 }
 }

@@ -1017,15 +1017,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         complete_offscreen([&] { result=job.execute(engine,mappings,shaders,owned,clock_ticks); });
                         progress.submission="compute";
                     } else {
-                        // A stream currently records one synchronous retirement.
-                        // Do not claim it can replay a cross-queue dependency.
-                        if (progress.stream || pending_compute)
+                        if (pending_compute)
                             throw std::runtime_error("unsupported_deferred_compute_queue");
                         complete_offscreen([&] {
                             result.releases=job.defer(engine,mappings);
                         });
                         pending_compute.emplace(std::move(job));
                         deferred_compute=true;
+                        if (progress.stream) progress.stream->deferred_compute();
                     }
                     break;
                 }
@@ -1846,7 +1845,12 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             else hash.string("PS5STATE/4/scoped-abi2/services43-np-callbacks/unicorn-2.1.4/x86_64");
             if (options.render) hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
-            if (!options.native_checkpoint && indexed_tools) hash.string("indexed-raster-v1");
+            if (!options.native_checkpoint && indexed_tools) {
+                hash.string("indexed-raster-v2");
+                hash.string(indexed_tools->first_draw.string());
+                hash.string(indexed_tools->spirv_val.string());
+                hash.string(indexed_tools->translate_stage.string());
+            }
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");

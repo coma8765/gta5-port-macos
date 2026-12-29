@@ -1,5 +1,6 @@
 """Start independently generated ELF guests through the common session CLI."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,9 +12,9 @@ from parity import pack
 live, fixture = sys.argv[1:]
 
 
-def run(root, *options, status=1):
+def run(root, *options, status=1, env=None):
     result = subprocess.run([live, root, *options],
-                            capture_output=True, text=True, timeout=80)
+                            capture_output=True, text=True, timeout=80, env=env)
     if '"reason":"backend_unqualified"' in result.stdout:
         print(result.stderr[-2000:], file=sys.stderr)
         sys.exit(77)
@@ -63,6 +64,19 @@ with tempfile.TemporaryDirectory() as tmp:
     assert restored["return_pc"] == callbacks["return_pc"], restored
     mismatch = run(other, "--auto", "--checkpoint-load", state)
     assert not mismatch["executed"] and mismatch["reason"] == "checkpoint_incompatible", mismatch
+    indexed = Path(tmp) / "indexed"
+    tools = {key: str(Path(tmp) / key) for key in
+             ("PS5_INDEXED_FIRST_DRAW", "PS5_INDEXED_SPIRV_VAL", "PS5_INDEXED_TRANSLATE_STAGE")}
+    environment = {**os.environ, **tools}
+    saved = run(tree, "--auto", "--checkpoint-save", indexed, "--checkpoint-after-init",
+                status=0, env=environment)
+    assert saved["reason"] == "checkpoint_saved", saved
+    same = run(tree, "--auto", "--checkpoint-load", indexed, env=environment)
+    assert same["executed"] and same["return_pc"] == callbacks["return_pc"], same
+    for key in tools:
+        mismatch = run(tree, "--auto", "--checkpoint-load", indexed,
+                       env={**environment, key: tools[key] + "-changed"})
+        assert not mismatch["executed"] and mismatch["reason"] == "checkpoint_incompatible", mismatch
     assert package.read_bytes() == original and pack(tree, clusters=208) == original
 
     (tree / "sce_module/libc.prx").unlink()
