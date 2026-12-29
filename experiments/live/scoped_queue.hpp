@@ -5,7 +5,7 @@
 namespace ps5::runtime::live_profile {
 // Choose the decoder from packet boundaries, never by attempting publication
 // and retrying a failed executor. Every decoder still validates its payloads.
-enum class ScopedQueueWork { releases, registers, sync, register_sync, copy, indexed, automatic, initial, chain };
+enum class ScopedQueueWork { releases, registers, sync, register_sync, copy, indexed, automatic, initial, chain, compute_dispatch };
 
 inline ScopedQueueWork scoped_queue_work(const gpu::SubmissionCapture& capture, bool fresh) {
     using Work = ScopedQueueWork;
@@ -15,7 +15,7 @@ inline ScopedQueueWork scoped_queue_work(const gpu::SubmissionCapture& capture, 
     const size_t flip = !words.empty() && words.front() == 0xc0001200 ? 2 : 0;
     const bool ordered = capture.queue_id == 1 && words.size() >= flip + 6 &&
                          words[flip] == 0xc004105c && words[flip+2] != UINT32_MAX;
-    bool automatic = false;
+    bool automatic = false, direct = false;
     size_t sync_words = 0;
     bool sync = true, releases = !words.empty(), display = false, indexed = false;
     while (!words.empty()) {
@@ -28,6 +28,7 @@ inline ScopedQueueWork scoped_queue_work(const gpu::SubmissionCapture& capture, 
         if (h == 0xc0023f00) return Work::chain;
         releases &= h == 0xc0064900 && words[2] != 0x42000000;
         if (h == 0xc004105c && words[2] != UINT32_MAX) display = true;
+        direct |= h == 0xc0031500;
         automatic |= h == 0xc0012d00;
         indexed |= h == 0xc0033500 || h == 0xc0042700;
         sync &= sync_words >= n || h == 0xc004105c;
@@ -36,6 +37,7 @@ inline ScopedQueueWork scoped_queue_work(const gpu::SubmissionCapture& capture, 
     }
     if (releases) return Work::releases;
     if (ordered && automatic && !indexed) return Work::automatic;
+    if (direct && capture.queue_id != 1) return Work::compute_dispatch;
     if (sync || capture.queue_id != 1) return Work::sync;
     if (ScopedQueueRegisters::matches(capture)) return Work::registers;
     if (matches_scoped_register_sync(capture)) return Work::register_sync;

@@ -1,4 +1,6 @@
 #include "scoped_sync.hpp"
+#include "scoped_compute_queue_test.hpp"
+#include "scoped_compute_submission_test.hpp"
 #include "scoped_submit.hpp"
 
 #include <algorithm>
@@ -79,11 +81,15 @@ constexpr auto blank_stream() {
 
 #include "scoped_chain_test.hpp"
 #include "scoped_wave_dispatch_test.hpp"
+#include "scoped_wave_dcc_store_test.hpp"
 #include "scoped_triangle_test.hpp"
 #include "scoped_effect_vertex_test.hpp"
 #include "scoped_effect_pixel_test.hpp"
 
 int main() try {
+    compute_queue_tests::generated();
+    compute_queue_tests::submission();
+    test_wave_dcc_store();
     auto engine = cpu::unicorn();
     auto store = [&](uint64_t address, auto value) {
         engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));

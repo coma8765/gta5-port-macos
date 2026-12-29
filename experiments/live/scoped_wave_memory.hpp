@@ -1,5 +1,5 @@
 #pragma once
-#include "scoped_wave_image.hpp"
+#include "scoped_wave_dcc.hpp"
 #include "scoped_wave.hpp"
 #include "scoped_write_set.hpp"
 
@@ -23,6 +23,8 @@ class ScopedWaveMemory {
         ScopedWaveImage image;
         std::vector<uint8_t> data;
         std::vector<uint64_t> texels, written;
+        gpu::BufferRange keys{};
+        std::vector<uint8_t> original, metadata;
     };
     // First accesses only. The checked dispatcher rejects zero scalar
     // addresses, so address zero denotes an image binding by index.
@@ -51,7 +53,7 @@ private:
     std::vector<Access> order;
     Scalars scalars;
     std::vector<Binding> images;
-    size_t bytes{}, accesses{};
+    size_t bytes{}, dcc_bytes{}, accesses{};
     uint64_t failed_read{};
     size_t read_size{};
     Descriptor last{};
@@ -68,24 +70,50 @@ private:
         std::ranges::copy(descriptor, last.begin());
         mask = dmask;
         if (images.size() >= 8) throw std::runtime_error("scoped_wave_image_limit");
-        ScopedWaveImage image(descriptor, store, dmask);
+        std::optional<ScopedWaveDcc> dcc;
+        if (store && (descriptor[6] & (1u<<21)))
+            dcc=plan_wave_dcc(descriptor,store,dmask);
+        auto image = dcc ? dcc->image : ScopedWaveImage(descriptor, store, dmask);
+        const auto keys = dcc ? dcc->keys : gpu::BufferRange{};
         const auto n = image.bytes;
-        if (!n || n > (4u << 20) || n > (8u << 20) - bytes ||
+        if (!n || n > (4u << 20) || (dcc ? n > (16u << 20) - dcc_bytes : n > (8u << 20) - bytes) ||
             !image.address || image.address > UINT64_MAX - n)
             throw std::runtime_error("invalid_scoped_wave_image");
         for (const auto& b : images) {
             if (!(store || b.store)) continue;
-            const auto other = b.image.address;
-            if (image.address >= other ? image.address - other < b.image.bytes : other - image.address < n)
-                throw std::runtime_error("scoped_wave_image_alias");
+            for (auto a : {gpu::BufferRange{image.address,n},keys})
+                for (auto other : {gpu::BufferRange{b.image.address,b.image.bytes},b.keys})
+                    if (a.bytes && other.bytes && a.address < other.address+other.bytes &&
+                        other.address < a.address+a.bytes)
+                        throw std::runtime_error("scoped_wave_image_alias");
         }
-        std::vector<uint8_t> data(n);
-        journal.read_wave_range(image.address, data, store);
-        images.push_back({last, store, dmask, std::move(image), std::move(data), {}, {}});
+        Binding b{last,store,dmask,std::move(image),std::vector<uint8_t>(n),{},{},keys,{},{}};
+        journal.read_wave_range(b.image.address,b.data,store);
+        if (dcc) {
+            b.original=b.data;
+            b.metadata.resize(keys.bytes);
+            journal.read_wave_range(keys.address,b.metadata,true);
+            expand_wave_dcc(*dcc,b.data,b.metadata);
+        }
+        images.push_back(std::move(b));
         if (recording) order.push_back({0,images.size()-1});
-        bytes += n;
+        // At most 16 MiB of retained DCC color and one key per 256 bytes.
+        // Original planes are dropped as soon as the journal owns them.
+        if (dcc) dcc_bytes+=n;
+        else bytes+=n;
         binding_failed = false;
         return images.back();
+    }
+
+    void stage_binding(Binding& b) {
+        if (!b.keys.bytes) journal.stage_wave_image(b.image.address,b.data);
+        else {
+            journal.stage_wave_dcc(b.image.address,b.data,b.original,b.keys,b.metadata);
+            // Replay must expand the current planes before applying its
+            // written-texel mask. Never retain old rollback images.
+            std::vector<uint8_t>().swap(b.original);
+            std::vector<uint8_t>().swap(b.metadata);
+        }
     }
 
 public:
@@ -96,7 +124,7 @@ public:
         // checked input prefix is still protected in the same journal.
         scalars.clear();
         images.clear();
-        bytes = 0;
+        bytes = dcc_bytes = 0;
         recording = true;
     }
 
@@ -148,8 +176,8 @@ public:
     }
 
     void stage() {
-        for (const auto& b : images)
-            if (b.store && !b.texels.empty()) journal.stage_wave_image(b.image.address, b.data);
+        for (auto& b : images)
+            if (b.store && !b.texels.empty()) stage_binding(b);
     }
 
     Snapshot save() && {
@@ -213,7 +241,7 @@ public:
                     }
                 }
             }
-            journal.stage_wave_image(now.image.address,now.data);
+            stage_binding(now);
         }
         return true;
     }

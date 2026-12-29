@@ -853,6 +853,27 @@ public:
         append(address,result,false,true,nullptr,before);
     }
 
+private:
+    friend class ScopedWaveMemory;
+    // A verified volume store owns both expanded planes. Use the shared
+    // attachment ceiling without extending ordinary dense write authority.
+    void stage_wave_dcc(uint64_t address, std::span<const uint8_t> color,
+                        std::span<const uint8_t> before, gpu::BufferRange keys,
+                        std::span<const uint8_t> metadata) {
+        begin();
+        if (!address || address%65536 || color.empty() || color.size()%65536 ||
+            color.size()>(4u<<20) || before.size()!=color.size() ||
+            !keys.address || keys.address%4096 || keys.bytes!=color.size()/256 ||
+            metadata.size()!=keys.bytes ||
+            color.size()+keys.bytes>(64u<<20)-attachment_bytes-captured_bytes)
+            throw std::runtime_error("invalid_scoped_wave_dcc_storage");
+        attachment_bytes+=color.size()+keys.bytes;
+        append(address,color,false,true,nullptr,before);
+        begin();
+        append(keys.address,std::vector<uint8_t>(keys.bytes,0xff),false,true,nullptr,metadata);
+    }
+
+public:
     // Linear images can be smaller than a tile. Keep their own exact
     // extent, but charge them against the same exclusive dense-store budget.
     void stage_wave_image(uint64_t address, std::span<const uint8_t> data) {
