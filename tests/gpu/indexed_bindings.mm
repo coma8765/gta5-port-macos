@@ -64,8 +64,9 @@ struct Fixture {
         void stream_array(Word slot,const std::array<Word,8>& image,auto&& upload) const {
             if (slot!=8 || image[0]!=0x400) throw std::runtime_error("wrong streamed image slot");
             for (Word i=0; i<2; ++i) {
-                Word packed = i ? 1023u : 0u;
-                upload(i,0,0,1,1,{reinterpret_cast<const uint8_t*>(&packed),4});
+                const Word width=1+(image[1]>>30);
+                const Word packed[]{i ? 1023u : 0u,0u};
+                upload(i,0,0,width,1,{reinterpret_cast<const uint8_t*>(packed),4*width});
             }
         }
         std::vector<uint8_t> read_rg16(Word slot, const std::array<Word,8>& image) const {
@@ -205,6 +206,27 @@ struct Fixture {
         lookup[4]=1<<8; // Standard4KB byte 17 at (1,1).
         add(0x10000,lookup);
         add(0x11000,Words(64,0x80ff));
+    }
+    void inline_filter() {
+        // Same MSL and texture order, with two texels in each array
+        // layer. The linear sample at 0.5 must now average the pair.
+        auto& ps=draw.fragment;
+        const Words code{0xb0040092,0x92058c8c,0xbe8603ff,0x05500000,0xbe870380,
+                         0xf09c0f28,0x00220000,0xbf810000};
+        for (auto& r : capture.resources) if (r.address==0x4000) {
+            auto set=[&](size_t i, Word value){std::memcpy(r.bytes.data()+4*i,&value,4);};
+            set(17,Word(code.size()*4));
+            set(42,8);
+            set(44,2<<16);
+            set(53,16|(0x8024u<<16));
+        }
+        std::erase_if(capture.resources,[](const auto& r){return r.address==0x5000 || r.address==0xc000;});
+        add(0x5000,code);
+        add(0xc000,{0x92,0xfff000,0x05000000,0,0xa000,16<<16,2,0x4dfac});
+        ps.indexed_sampler_sites=IndexedSamplerSites{0,1,2,4,5};
+        ps.bindings[2].guest_descriptor[2]=0x05500000;
+        const Word width=bindings.sh[12+9]=ps.bindings.back().guest_descriptor[1]|=1u<<30;
+        std::memcpy(ps.push_constants.data()+9*4,&width,4);
     }
     void indirect_uv(bool sample=false) {
         // Move one V# and optionally the T# and S# into a table. Slots 16:17
@@ -634,6 +656,25 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
         array[@"shape"]=@"2d_array";
         f.draw.fragment.bindings.back().guest_descriptor[4]++;
         reject("indexed_descriptor_mismatch",execute);
+        f.draw.fragment.bindings.back().guest_descriptor[4]--;
+        f.inline_filter();
+        const auto blended=execute();
+        if (blended.size()!=initial.size()) throw std::runtime_error("short inline sampler output");
+        for (size_t i=0;i<blended.size();i+=4)
+            if (blended[i]!=255 || std::abs(int(blended[i+1])-55)>1 ||
+                std::abs(int(blended[i+2])-128)>1 || blended[i+3]!=255)
+                throw std::runtime_error("wrong verified inline sampler");
+        auto& ps=f.draw.fragment;
+        ps.bindings[2].guest_descriptor[2]^=1;
+        reject("invalid_indexed_literal_sampler",execute);
+        ps.bindings[2].guest_descriptor[2]^=1;
+        ps.bindings[1].image_samplers[1]|=1;
+        reject("invalid_indexed_literal_sampler",execute);
+        ps.bindings[1].image_samplers[1]^=1;
+        ps.indexed_sampler_sites->at(0)=1;
+        reject("invalid_indexed_binding_state",execute);
+        ps.indexed_sampler_sites.reset();
+        reject("invalid_indexed_sample",execute);
     }
     item.fragment = [library newFunctionWithName:@"ps_bgra"];
     ps[@"entry_point"]=@"ps_bgra";

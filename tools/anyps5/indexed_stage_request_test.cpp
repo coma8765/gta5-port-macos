@@ -1,4 +1,5 @@
 #include "indexed_stage_request.hpp"
+#include "indexed_literal_sampler.hpp"
 #include "../../experiments/live/scoped_indexed_context_wire.hpp"
 
 #include <fstream>
@@ -199,6 +200,30 @@ void ordinary_draw() {
 }
 
 int main(int argc, char** argv) try {
+    {
+        // GFX10 immediate MOVK, BFM, MOV literal, MOV zero, sample_lz and end.
+        const Words program{0xb0040092,0x92058c8c,0xbe8603ff,0x05500000,0xbe870380,
+                            0xf09c0f28,0x00220000,0xbf810000};
+        auto proof=indexed_literals::prove(program);
+        check(proof && *proof==ps5::gpu::IndexedSamplerSites{0,1,2,4,5});
+        auto result=ps5::gpu::indexed_literal_sampler(program,*proof);
+        check(result && result->image_slot==8 &&
+              result->descriptor==std::array<Word,4>{0x92,0xfff000,0x05500000,0});
+        for (Word prefix : {0xbf880001u,0xbe880380u}) {
+            auto bad=program;
+            bad.insert(bad.begin(),prefix); // branch into definitions or overwrite the image
+            check(!indexed_literals::prove(bad));
+        }
+        auto bad=program;
+        bad[4]=0xbe870318; // scalar source, not a literal
+        check(!indexed_literals::prove(bad));
+        bad=program;
+        bad.insert(bad.end()-1,0xbf88fff9); // back edge
+        check(!indexed_literals::prove(bad));
+        bad=program;
+        bad.insert(bad.begin()+5,0xbe840318); // clobber the first definition
+        check(!indexed_literals::prove(bad));
+    }
     const bool primitive = argc == 3 && std::string_view(argv[1]) == "--write-primitive";
     const auto bytes = synthetic_pair(primitive);
     if (argc==4 && std::string_view(argv[1])=="--write-window") {

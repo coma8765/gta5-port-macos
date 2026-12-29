@@ -45,6 +45,7 @@ struct IndexedBindingInputs {
     using Upload = std::function<void(Word,Word,Word,Word,Word,std::span<const uint8_t>)>;
     using StreamArray = std::function<void(const IndexedArrayUse&,const Upload&)>;
     StreamArray stream_array{};
+    std::optional<IndexedLiteralSampler> literal{};
 };
 
 struct IndexedStream {
@@ -54,7 +55,7 @@ struct IndexedStream {
     std::vector<uint8_t> bytes;
 };
 
-struct IndexedNearestSamples {
+struct IndexedOrderedSamples {
     struct Image {
         TiledSurface view;
         std::vector<uint8_t> bytes;
@@ -62,14 +63,14 @@ struct IndexedNearestSamples {
     };
     std::optional<IndexedArrayUse> layered;
     std::vector<Image> images;
-    Word sampler_count{};
+    Word sampler_count{}, linear_mask{};
 };
 
 struct IndexedResources {
     std::vector<uint8_t> indices;
     std::vector<IndexedStream> streams;
     std::vector<std::vector<uint8_t>> vertex, fragment;
-    std::variant<std::monostate,IndexedSampleView,IndexedBgraSample,IndexedNearestSamples> sample;
+    std::variant<std::monostate,IndexedSampleView,IndexedBgraSample,IndexedOrderedSamples> sample;
 };
 
 namespace indexed_resources {
@@ -278,11 +279,13 @@ class Resolver {
         }
         require(table.direct_buffers.none() && (image ||
                 (table.direct_images.none() && table.direct_samplers.none())),"unused_indexed_extended_descriptor");
+        const auto* literal = !vertex && in.literal ? &*in.literal : nullptr;
+        require(!literal || (layered && module.indexed_sampler_sites),"invalid_indexed_literal_sampler");
         require(!layered || image,"incomplete_indexed_array_binding");
         require(bool(image) == bool(sampler),"incomplete_indexed_sample");
         if (image) {
             require(layout.direct_images.count()+table.direct_images.count() == image->count+bool(layered) &&
-                    layout.direct_samplers.count()+table.direct_samplers.count() == sampler->count,
+                    layout.direct_samplers.count()+table.direct_samplers.count()+bool(literal) == sampler->count,
                     "invalid_indexed_sample");
             const auto all = (uint64_t{1}<<sampler->count)-1;
             uint64_t used = 0;
@@ -296,16 +299,24 @@ class Resolver {
             if (layered) {
                 const auto mask = layered->image_samplers.front();
                 require(mask && !(mask & ~all),"invalid_indexed_sample");
+                if (literal) require(std::has_single_bit(mask) && !(mask & used),"invalid_indexed_literal_sampler");
                 used |= mask;
             }
             require(used==all,"invalid_indexed_sample");
             const auto control = image->guest_descriptor[3];
             if (layered || image->count>1 || sampler->count>1 || control==0x91b0022c || control==0x90100fac) {
                 require(bool(in.read_rg16),"invalid_indexed_sample");
-                IndexedNearestSamples samples;
+                IndexedOrderedSamples samples;
                 samples.sampler_count = sampler->count;
                 for (Word i=0; i<sampler->count; ++i) {
                     const auto s = std::span(sampler->guest_descriptor).subspan(i*4,4).first<4>();
+                    if (literal && (layered->image_samplers.front() & (1u<<i))) {
+                        require(std::ranges::equal(s,literal->descriptor) &&
+                                literal->descriptor==std::array<Word,4>{0x92,0xfff000,0x05500000,0},
+                                "invalid_indexed_literal_sampler");
+                        samples.linear_mask |= 1u<<i;
+                        continue;
+                    }
                     match(layout.direct_samplers,table.direct_samplers,s);
                     require(decode_compiled_sampler(s,in.draw.packet_word_offset)==CompiledSampler::nearest_clamp,
                             "invalid_indexed_sampler");
@@ -317,6 +328,7 @@ class Resolver {
                     require(use.slot<=24 && use.descriptor[3]==0xd0900fac &&
                             indexed_standard_input(use.descriptor,use.draw).plane.bytes<=indexed_array_limit,
                             "invalid_indexed_array_binding");
+                    require(!literal || use.slot==literal->image_slot,"invalid_indexed_literal_sampler");
                     samples.layered=use;
                 }
                 for (Word i=0; i<image->count; ++i) {
@@ -340,7 +352,7 @@ class Resolver {
                             pixels[size_t(y)*view.width+x]=value;
                         });
                         samples.images.push_back({{view.plane.address,view.width,view.height,view.plane.bytes},
-                            std::move(pixels),IndexedNearestSamples::Image::Encoding::r8});
+                            std::move(pixels),IndexedOrderedSamples::Image::Encoding::r8});
                     } else {
                         // A 1x1 Standard256 color view stores its sole texel at
                         // byte zero. Verify the entire allocation, including padding.
@@ -349,7 +361,7 @@ class Resolver {
                         require((srgb || (t[3]==0x90100fac && (t[1]&~255u)==(56u<<20))) &&
                                 !t[2] && !t[4] && t[5]==0x700000 && !t[6] && !t[7],
                                 "unsupported_indexed_nearest_image");
-                        using Encoding = IndexedNearestSamples::Image::Encoding;
+                        using Encoding = IndexedOrderedSamples::Image::Encoding;
                         samples.images.push_back({{base,1,1,256},read(base,256),
                                                   srgb ? Encoding::bgra_srgb : Encoding::color});
                     }

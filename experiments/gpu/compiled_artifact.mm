@@ -233,6 +233,13 @@ StageInput stage(NSString* capture_hash, CompiledStage expected, const char* spv
     if (id offset = fields[@"memory_offset_dword"]) module.memory_offset_dword = word(offset);
     if (id count = fields[@"shader_data_dwords"]) module.shader_data_dwords = word(count);
     if (id registers = fields[@"shader_data_user_words"]) module.shader_data_user_words = words(registers);
+    if (id raw = fields[@"indexed_sampler_sites"]) {
+        if (!indexed || !reflection_hash || expected!=CompiledStage::fragment)
+            fail("invalid_indexed_literal_sampler");
+        const auto sites=words(raw);
+        if (sites.size()!=5) fail("invalid_indexed_literal_sampler");
+        std::ranges::copy(sites,module.indexed_sampler_sites.emplace().begin());
+    }
     if (!module.guest_entry || module.guest_entry % 4 || !module.runtime_abi ||
         code.size() % 4 || code.size() / 4 != word(fields[@"spirv_words"]))
         fail("invalid_compiled_stage_metadata");
@@ -3050,8 +3057,9 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
         id<MTLSamplerState> sampler = nil;
         std::array<id<MTLTexture>,8> textures{};
         id<MTLTexture> layered = nil;
-        const auto* nearest = std::get_if<IndexedNearestSamples>(&data.sample);
-        if (nearest) {
+        id<MTLSamplerState> linear_sampler = nil;
+        const auto* ordered = std::get_if<IndexedOrderedSamples>(&data.sample);
+        if (ordered) {
             auto desc = [MTLSamplerDescriptor new];
             desc.normalizedCoordinates = YES;
             desc.sAddressMode = desc.tAddressMode = desc.rAddressMode = MTLSamplerAddressModeClampToEdge;
@@ -3060,9 +3068,14 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
             desc.lodMaxClamp = 4095.f/256.f;
             sampler = [device newSamplerStateWithDescriptor:desc];
             if (!sampler) fail("indexed_sample_upload");
-            for (size_t i=0; i<nearest->images.size(); ++i) {
-                const auto& [view,bytes,encoding] = nearest->images[i];
-                using Encoding = IndexedNearestSamples::Image::Encoding;
+            if (ordered->linear_mask) {
+                desc.minFilter = desc.magFilter = MTLSamplerMinMagFilterLinear;
+                linear_sampler = [device newSamplerStateWithDescriptor:desc];
+                if (!linear_sampler) fail("indexed_sample_upload");
+            }
+            for (size_t i=0; i<ordered->images.size(); ++i) {
+                const auto& [view,bytes,encoding] = ordered->images[i];
+                using Encoding = IndexedOrderedSamples::Image::Encoding;
                 const bool rg = view.format==TiledPixelFormat::rg16_float;
                 const auto format = rg ? MTLPixelFormatRG16Float :
                     encoding==Encoding::r8 ? MTLPixelFormatR8Unorm :
@@ -3081,9 +3094,9 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
                     fail("indexed_sample_upload");
                 textures.at(i)=texture;
             }
-            if (nearest->layered)
-                layered=indexed_array_texture(device,*nearest->layered,[&](auto upload) {
-                    in.stream_array(*nearest->layered,upload);
+            if (ordered->layered)
+                layered=indexed_array_texture(device,*ordered->layered,[&](auto upload) {
+                    in.stream_array(*ordered->layered,upload);
                 });
         } else if (!std::holds_alternative<std::monostate>(data.sample)) {
             auto desc = [MTLSamplerDescriptor new];
@@ -3125,12 +3138,13 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
             if (ps.push) bind_stage(device,encoder,ps.storage,false,in.draw.packet_word_offset,nullptr);
             for (size_t i = 0; i < streams.size(); ++i)
                 [encoder setVertexBuffer:streams[i].buffer offset:streams[i].offset atIndex:first+i];
-            if (nearest) {
+            if (ordered) {
                 if (layered) [encoder setFragmentTexture:layered atIndex:ps.layered];
-                for (size_t i=0; i<nearest->images.size(); ++i)
+                for (size_t i=0; i<ordered->images.size(); ++i)
                     [encoder setFragmentTexture:textures[i] atIndex:ps.texture+i];
-                for (size_t i=0; i<nearest->sampler_count; ++i)
-                    [encoder setFragmentSamplerState:sampler atIndex:ps.sampler+i];
+                for (size_t i=0; i<ordered->sampler_count; ++i)
+                    [encoder setFragmentSamplerState:((ordered->linear_mask & (1u<<i)) ? linear_sampler : sampler)
+                                           atIndex:ps.sampler+i];
             } else if (image) {
                 [encoder setFragmentTexture:image atIndex:ps.texture];
                 [encoder setFragmentSamplerState:sampler atIndex:ps.sampler];

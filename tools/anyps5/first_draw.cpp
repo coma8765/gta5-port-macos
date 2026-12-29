@@ -1,4 +1,5 @@
 #include "indexed_stage_request.hpp"
+#include "indexed_literal_sampler.hpp"
 #include "indexed_vertex_launch.hpp"
 #include "../../experiments/live/scoped_indexed_context_wire.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -7,6 +8,7 @@
 #include <type_traits>
 
 #include "CacheKey.hpp"
+#include "ShaderDiskCache.hpp"
 #include "SceShaders.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "gpu/vertex_range.hpp"
@@ -245,6 +247,14 @@ void write_metadata(const char* path, const RecompileResult& result, const auto&
     if constexpr (std::is_same_v<std::remove_cvref_t<decltype(draw)>, IndexedSelection>) {
         if (fragment) {
             const indexed_request::Registers regs{draw.pass};
+            if (std::ranges::any_of(result.bindings,[](const auto& b) {
+                    return b.binding==69 && b.imageShape==DescriptorImageShape::Image2DArray;
+                })) {
+                if (const auto sites=indexed_literals::prove(binary.code)) {
+                    out << R"(,"indexed_sampler_sites":)";
+                    numbers(*sites);
+                }
+            }
             out << R"(,"color_exports":{"shader_mask":)" << require_context(regs, 0x8f)
                 << R"(,"target_mask":)" << require_context(regs, 0x8e)
                 << R"(,"export_formats":)" << require_context(regs, 0x1c5) << '}';
@@ -695,6 +705,9 @@ int run_indexed(const char* path, std::string_view selector, const std::filesyst
         write_module((directory / "fragment.spv").c_str(), *fragment);
         write_metadata((directory / "fragment.json").c_str(), *fragment, draw, capture, hash, ps.shader);
     },context!=nullptr);
+    // This tool exits after one pair. Complete queued writes before a
+    // subsequent process attempts to verify the warm cache, if enabled.
+    ShaderDiskCache::Flush();
     return 0;
 }
 
