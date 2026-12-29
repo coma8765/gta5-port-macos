@@ -27,7 +27,8 @@ struct NativeText {
 // The picker pins the entire file. The owner validates the effective RX bytes
 // again at admission. Both digests derive from the same bounded snapshot.
 inline NativeText native_text(const content::Tree& tree, std::optional<std::string_view> selected = {},
-                              loader::NativeImports* imports = nullptr) {
+                              loader::NativeImports* imports = nullptr,
+                              content::Bytes* tables = nullptr) {
     const auto entry = content::describe(tree).entry;
     const auto file = read_entry_snapshot(tree, entry);
     NativeText text;
@@ -40,22 +41,39 @@ inline NativeText native_text(const content::Tree& tree, std::optional<std::stri
     uint64_t remaining = 64u << 20;
     bool found = false;
     for (const auto& segment : image.module.segments) {
-        if (!(segment.flags & 1) || !segment.filesz) continue;
+        const bool readonly = tables && segment.flags == 4;
+        if ((!readonly && !(segment.flags & 1)) || !segment.filesz) continue;
         const auto base = image.bias + segment.vaddr;
-        if (!base || segment.filesz > remaining || segment.offset > file.size() ||
-            segment.filesz > file.size() - segment.offset)
-            throw std::runtime_error("invalid_text_range");
         // Startup maps each executable segment in whole guest pages. Never
         // let a byte-disjoint writable neighbour share the same page.
         constexpr uint64_t page = 4096;
         const auto begin = segment.vaddr & ~(page - 1);
         const auto end = (segment.vaddr + segment.memsz + page - 1) & ~(page - 1);
-        if (image.module.elf_type == 0xfe10 && begin != segment.vaddr)
-            throw std::runtime_error("unsupported_text_alignment");
+        bool shared = false;
         for (const auto& other : image.module.segments)
             if (&other != &segment && other.memsz && other.vaddr < end &&
                 begin < other.vaddr + other.memsz)
-                throw std::runtime_error("shared_text_page");
+                shared = true;
+        if (readonly) {
+            // Only isolated, file-backed R pages from this loader snapshot.
+            // No writable relocation or zero-fill can supply a table word.
+            constexpr size_t cap = 64u << 20;
+            if (shared || segment.vaddr != begin || segment.offset > file.size() ||
+                segment.filesz > file.size() - segment.offset ||
+                tables->size() + 16 + segment.filesz > cap) continue;
+            for (uint64_t word : {uint64_t(base), uint64_t(segment.filesz)})
+                for (unsigned shift = 0; shift < 64; shift += 8)
+                    tables->push_back(static_cast<uint8_t>(word >> shift));
+            const auto bytes = std::span(file).subspan(segment.offset, segment.filesz);
+            tables->insert(tables->end(), bytes.begin(), bytes.end());
+            continue;
+        }
+        if (!base || segment.filesz > remaining || segment.offset > file.size() ||
+            segment.filesz > file.size() - segment.offset)
+            throw std::runtime_error("invalid_text_range");
+        if (image.module.elf_type == 0xfe10 && begin != segment.vaddr)
+            throw std::runtime_error("unsupported_text_alignment");
+        if (shared) throw std::runtime_error("shared_text_page");
         remaining -= segment.filesz;
         // Mapping validation rejects W+X and requires every relocation to
         // write wholly inside a writable segment, leaving file-backed X intact.
