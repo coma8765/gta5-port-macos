@@ -10,8 +10,16 @@ Module inspect_scoped(std::span<const uint8_t>, NativeImports&, bool main_progra
 std::string match_application_library(const Mapping&, const NativeImports&, std::string_view,
                                       const LinkOptions&);
 void validate_writes(const Mapping&);
-std::string qualify_scoped(const Plan&, const NativeImports&, const std::vector<NativeDependency>&,
-                           LinkOptions&, std::set<std::string>&);
+// Native suffixes are private to an importing image. Only the qualifier
+// can construct guest offers, and only from a mapped dependency.
+struct ScopedOffers {
+    LinkOptions runtime;
+    std::map<std::string, std::pair<const Mapping*, Provider>> guest;
+    std::set<std::string> stateless;
+};
+std::string qualify_scoped(const Plan&, const Mapping&, const NativeImports&,
+                           const LinkOptions&, ScopedOffers&,
+                           std::map<uint64_t, const NativeExport*>&);
 void link(Plan&, const LinkOptions&, const LegacyServices&, const NativeImports&);
 std::vector<Provider> guest_exports(const Mapping&);
 }

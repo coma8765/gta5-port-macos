@@ -308,6 +308,115 @@ static void check_pointer(const fs::path& root) {
     }
 }
 
+static void check_scoped_link(const fs::path& root) {
+    // Reuse the generated provider but add a nested system call. Its raw
+    // spelling is also a main-image import from a different source.
+    Plan graph;
+    graph.modules.resize(2);
+    auto& main = graph.modules.front();
+    auto& child = graph.modules.back();
+    main.name = "eboot.bin";
+    main.bias = 0x800000;
+    main.module = inspect_scoped(load(root / "scoped"), main.native_imports);
+    child.name = "Media/Modules/audio.prx";
+    child.bias = 0x50000000;
+    child.module = inspect_scoped(load(root / "guest-provider"), child.native_imports, false);
+    main.module.candidates.push_back({"audio.prx", child.name, {}, {}, 0x209, {}});
+    for (const auto& s : child.module.symbols) {
+        if (!s.section) continue;
+        child.exports.emplace(s.name, child.bias + s.value);
+        if ((s.info & 15) == 2) child.functions.insert(s.name);
+    }
+    auto& m = child.module;
+    const auto index = uint32_t(m.symbols.size());
+    m.symbols.push_back({"PrintNumber#-#-", 0, 0, 0, 0x12, 0});
+    m.dependencies.push_back("system.prx");
+    m.candidates.push_back({"system.prx", "system.prx", "missing_dependency", {}, 0, {}});
+    m.relocations = {{0x3590, 0, 7, index, true}};
+    child.native_imports.modules[63] = {"System", "system.prx", 0x101};
+    child.native_imports.libraries[63] = {"SystemLibrary", {}, 2};
+    child.native_imports.symbols.push_back({"PrintNumber", 63, 63, 2, false, index});
+
+    LinkOptions options;
+    options.scoped_native = true;
+    options.native_dependencies.push_back({"system.prx", "System", "SystemLibrary", 0x101, 2,
+        0x209, NativeStartup::stateless, {{"PrintNumber", SymbolKind::function, 0x60000000}}});
+    auto bind = [&] {
+        auto result = graph;
+        link(result, options, {}, result.modules.front().native_imports);
+        return result;
+    };
+    auto result = bind();
+    check(result.blockers.empty() && result.bindings.size() == 6);
+    check(result.stateless_dependencies == std::set<std::string>{"system.prx"});
+    for (const auto& b : result.bindings) {
+        check(b.decision == BindingDecision::bound && b.selected);
+        if (b.module == child.name) {
+            check(b.provider == "runtime" && b.value == 0x60000000);
+            check(b.required.module == "system.prx" && b.selected->source == ProviderSource::runtime);
+        } else {
+            check(b.provider == child.name && b.selected->source == ProviderSource::guest);
+            check(b.required.module == "audio.prx");
+            const auto suffix = b.symbol.ends_with("#a#-") ? "#-#A" : "#D#A";
+            check(b.value == child.exports.at(b.symbol.substr(0, 11) + suffix));
+        }
+    }
+    // Two paths to one guest library use different IDs for the same pair.
+    auto diamond = graph;
+    diamond.modules.emplace_back();
+    auto& leaf = diamond.modules.back();
+    leaf.name = "Media/Modules/time.prx";
+    leaf.bias = 0x51000000;
+    leaf.module = inspect_scoped(load(root / "guest-provider"), leaf.native_imports, false);
+    leaf.module.native_exports->module.name = "Clock";
+    leaf.module.native_exports->libraries.at(3).name = "ClockLibrary";
+    leaf.module.relocations.clear();
+    leaf.exports.emplace("PrintNumber#D#A", leaf.bias + leaf.module.entry);
+    leaf.functions.emplace("PrintNumber#D#A");
+    auto request = [&](Mapping& caller, uint8_t id) {
+        auto& image = caller.module;
+        image.dependencies.push_back("time.prx");
+        image.candidates.push_back({"time.prx", leaf.name, {}, {}, 0x209, {}});
+        const auto symbol = uint32_t(image.symbols.size());
+        const char letter = native_alphabet[id];
+        image.symbols.push_back({std::string("PrintNumber#") + letter + "#" + letter,
+                                 0, 0, 0, 0x12, 0});
+        image.segments.push_back({0, 0x8000, 0, 8, 6});
+        image.relocations.push_back({0x8000, 0, 7, symbol, true});
+        caller.native_imports.modules[id] = {"Clock", "time.prx", 0x102};
+        caller.native_imports.libraries[id] = {"ClockLibrary", {}, 7};
+        caller.native_imports.symbols.push_back({"PrintNumber", id, id, 2, false, symbol});
+    };
+    request(diamond.modules[0], 1);
+    request(diamond.modules[1], 2);
+    link(diamond, options, {}, diamond.modules.front().native_imports);
+    check(diamond.blockers.empty() && diamond.bindings.size() == 8);
+    check(diamond.bindings[5].symbol == "PrintNumber#B#B");
+    check(diamond.bindings[7].symbol == "PrintNumber#C#C");
+    for (auto i : {5, 7})
+        check(diamond.bindings[i].provider == leaf.name &&
+              diamond.bindings[i].value == leaf.exports.at("PrintNumber#D#A"));
+
+    auto& system = options.native_dependencies.front();
+    system.exports.clear();
+    auto lazy = bind();
+    check(lazy.blockers.empty() && lazy.bindings.back().deferred && !lazy.bindings.back().selected);
+    m.bind_now = true;
+    rejected(bind().bindings.back(), "unresolved_symbol");
+    m.bind_now = false;
+    system.exports.push_back({"PrintNumber", SymbolKind::function, main.bias + main.module.entry});
+    check(bind().blockers.at(0) == "invalid_provider_address");
+    system.exports.front().address = 0x60000000;
+    ++system.library_bits;
+    check(bind().blockers.at(0) == "version_mismatch");
+    --system.library_bits;
+    options.native_dependencies.push_back({"audio.prx", "AudioModule", "AudioLibrary"});
+    check(bind().blockers.at(0) == "ambiguous_dependency");
+    options.native_dependencies.pop_back();
+    child.exports.erase("PrintNumber#D#A");
+    check(bind().blockers.at(0) == "unresolved_symbol");
+}
+
 static void check_typed_calls(const fs::path& root) {
     Files files{{"eboot.bin", load(root/"now")}};
     const SymbolIdentity required{"audio", 0, "1", SymbolKind::function, "work"};
@@ -1003,6 +1112,7 @@ int main(int argc, char** argv) {
     check_defined(extra);
     check_got(extra);
     check_pointer(extra);
+    check_scoped_link(extra);
     check_typed_calls(extra);
     check_typed_data(extra);
     check_native_profile(extra);

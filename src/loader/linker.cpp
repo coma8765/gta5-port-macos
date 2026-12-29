@@ -51,20 +51,38 @@ struct Offer {
     const Mapping* image;
     bool valid_address{true};
 };
-using Scope = std::map<std::string, std::vector<Offer>>;
+using Offers = std::map<std::string, std::vector<Offer>>;
+struct Scope {
+    Offers shared;
+    std::map<const Mapping*, Offers> local;
+};
+struct Descriptors {
+    const LinkOptions& shared;
+    const std::map<const Mapping*, ScopedOffers>& local;
+};
 
-Scope scope(const Plan& plan, const LinkOptions& options) {
+Scope scope(const Plan& plan, const Descriptors& descriptors) {
     Scope result;
     for (const auto& image : plan.modules) {
+        auto& offers = descriptors.local.empty() ? result.shared : result.local[&image];
         for (auto& provider : guest_exports(image))
-            result[provider.identity.identifier].push_back({std::move(provider), &image});
+            offers[provider.identity.identifier].push_back({std::move(provider), &image});
     }
     // Only the mapped ELF graph can supply guest exports. Keep an empty
     // bucket for a forged source so it cannot trigger weak or lazy fallback.
-    for (const auto& provider : options.providers) {
-        auto& offers = result[provider.identity.identifier];
-        if (provider.source == ProviderSource::runtime)
-            offers.push_back({provider, nullptr, valid_runtime_address(plan, provider)});
+    auto runtime = [&](Offers& table, const LinkOptions& options) {
+        for (const auto& provider : options.providers) {
+            auto& offers = table[provider.identity.identifier];
+            if (provider.source == ProviderSource::runtime)
+                offers.push_back({provider, nullptr, valid_runtime_address(plan, provider)});
+        }
+    };
+    runtime(result.shared, descriptors.shared);
+    for (const auto& [image, local] : descriptors.local) {
+        auto& table = result.local.at(image);
+        runtime(table, local.runtime);
+        for (const auto& [name, guest] : local.guest)
+            table[name].push_back({guest.second, guest.first});
     }
     return result;
 }
@@ -200,7 +218,7 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
         const auto& sym = m.symbols[r.symbol];
         b.symbol = sym.name;
         use = &imports.at({image.name, r.symbol});
-        native = !sym.section && (m.elf_type == 0xfe10 || m.module_kind == "self");
+        native = !sym.section && (m.elf_type == 0xfe10 || m.elf_type == 0xfe18 || m.module_kind == "self");
         if (native && (sym.visibility & 3)) conflict = "unsupported_import_visibility";
         else conflict = requirements(image, *use, r, b);
     }
@@ -221,13 +239,14 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
     if (sym.section && (visibility == 1 || visibility == 2)) return "unsupported_local_definition";
     if ((sym.info & 15) > 2 || ((sym.info >> 4) != 1 && (sym.info >> 4) != 2))
         return "unsupported_symbol";
-    const auto offers = providers->find(b.symbol);
+    const auto& table = providers->local.empty() ? providers->shared : providers->local.at(&image);
+    const auto offers = table.find(b.symbol);
     // Guest exports precede runtime offers. A definition without a guest
     // match cannot be supplied by a service or deferred to lazy lookup.
-    if (sym.section && (offers == providers->end() || offers->second.empty() ||
+    if (sym.section && (offers == table.end() || offers->second.empty() ||
                         !offers->second.front().image))
         return "unresolved_symbol";
-    if (offers == providers->end() && services.contains(b.symbol))
+    if (offers == table.end() && services.contains(b.symbol))
         return "legacy_provider_untyped";
     if (!conflict.empty()) return conflict;
     auto unresolved = [&](std::string reason) {
@@ -237,7 +256,7 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
         }
         return reason;
     };
-    if (offers != providers->end()) {
+    if (offers != table.end()) {
         std::span<const Offer> candidates = offers->second;
         // STV_PROTECTED binds locally only for references in the defining image.
         if (sym.section && visibility == 3) {
@@ -280,16 +299,26 @@ void link(Plan& plan, const LinkOptions& options, const LegacyServices& services
     LinkOptions native;
     const bool profile = options.scoped_native || options.select_requested_dependencies ||
                          !options.native_dependencies.empty();
-    std::set<std::string> stateless;
+    std::map<const Mapping*, ScopedOffers> qualified;
     std::vector<NativeDependency> selected;
     const auto* dependencies = &options.native_dependencies;
     std::string error;
     if (profile) {
         if (!options.imports.empty() || !options.providers.empty())
             error = "mixed_native_providers";
-        else if (options.scoped_native)
-            error = qualify_scoped(plan, scoped, *dependencies, native, stateless);
-        else {
+        else if (options.scoped_native) {
+            std::map<uint64_t, const NativeExport*> addresses;
+            for (const auto& image : plan.modules) {
+                const auto& tags = &image == &plan.modules.front() ? scoped : image.native_imports;
+                auto& local = qualified[&image];
+                error = qualify_scoped(plan, image, tags, options, local, addresses);
+                if (!error.empty()) break;
+                if (!qualify(imports, local.runtime)) {
+                    error = "invalid_import_metadata";
+                    break;
+                }
+            }
+        } else {
             if (options.select_requested_dependencies && plan.modules.size() == 1) {
                 const auto& names = plan.modules.front().module.dependencies;
                 const std::set<std::string_view> requested(names.begin(), names.end());
@@ -300,12 +329,19 @@ void link(Plan& plan, const LinkOptions& options, const LegacyServices& services
             error = qualify_native(plan, *dependencies, native);
         }
     }
-    const auto& descriptors = profile ? native : options;
-    if (error.empty() && !qualify(imports, descriptors)) error = "invalid_import_metadata";
+    const Descriptors descriptors{profile ? native : options, qualified};
+    if (error.empty() && !qualify(imports, descriptors.shared)) error = "invalid_import_metadata";
     const bool valid = error.empty();
     if (!valid) plan.blockers.push_back(error);
-    else if (options.scoped_native) plan.stateless_dependencies = std::move(stateless);
-    else {
+    else if (options.scoped_native) {
+        // The plan-wide set may only certify a replacement if every importer
+        // of that dependency independently qualified it.
+        for (const auto& [image, local] : qualified)
+            plan.stateless_dependencies.insert(local.stateless.begin(), local.stateless.end());
+        for (const auto& [image, local] : qualified)
+            for (const auto& dep : image->module.dependencies)
+                if (!local.stateless.contains(dep)) plan.stateless_dependencies.erase(dep);
+    } else {
         for (const auto& dep : *dependencies)
             plan.stateless_dependencies.insert(dep.dependency);
     }
