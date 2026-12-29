@@ -200,6 +200,10 @@ def forms():
     # Non-atomic RMW with register and sign-extended immediate sources.
     yield from """010f 66010f 48010f 290f 48290f 2007 0807 3007 800f80
         8307ff 486307 f7d0 f7d8 48f7d0 48f7d8 66f7d0 66f7d8 f6d0 f6d8""".split()
+    # Legacy high bytes, both alias directions, and identical ModRM under REX.
+    yield from ('84e0', '84f5', '08e0', '0ae0', '08ef', '0afe', '08e4',
+                'f6d4', 'f6d5', 'f6d6', 'f6d7', '4084e0', '4008e0', '400ae0',
+                '40f6d4', '4584e0', '4d08e0', '450ae0', '49f6d4')
     # VEX GPR shifts and logic, including source and count aliases.
     for mode in (0, 1, 2, 3, 0x81, 0x82, 0x83):
         for rm in ('c0', 'c1', 'd1', '4701'):

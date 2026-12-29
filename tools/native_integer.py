@@ -3,6 +3,32 @@ from capstone.x86_const import X86_OP_REG, X86_OP_MEM, X86_OP_IMM
 from fex_regions_aot import COND, REG, Unsupported, literal, lower as base_lower, require
 
 
+HIGH_BYTES = ('ah', 'ch', 'dh', 'bh')
+
+
+def byte_lane(i, operand):
+    """Return (parent GPR index, bit offset) for a decoded byte register."""
+    require(operand.type == X86_OP_REG and operand.size == 1)
+    name = i.reg_name(operand.reg)
+    if name in HIGH_BYTES:
+        require(not i.rex)
+        return HIGH_BYTES.index(name), 8
+    require(name in REG and (i.rex or REG[name] < 4))
+    return REG[name], 0
+
+
+def byte_read(lane):
+    reg, shift = lane
+    return f'uint8_t(m.r[{reg}] >> {shift})'
+
+
+def byte_write(lane, value):
+    # Keep direct parent reads and writes visible to graph state transfer.
+    reg, shift = lane
+    dst = f'm.r[{reg}]'
+    return f'{dst} = ({dst} & ~{literal(0xff << shift)}) | (uint64_t(uint8_t({value})) << {shift});'
+
+
 def lower(i, operand=None):
     """Emit one instruction. Every dynamic refusal precedes any guest update."""
     try:
@@ -101,11 +127,28 @@ def lower(i, operand=None):
         # The checked backend clears the undefined arithmetic flags.
         emit(f'm.flags = (m.flags & ~0x8d5u) | (zeros == {bits}) | (zeros ? 0u : 64u);')
         return out, [end], None
-    high = ('ah', 'ch', 'dh', 'bh')
+    # Keep ordinary low bytes on the existing lowering paths.
+    # Accept only the two-byte register encodings with a legacy high lane.
+    if (op in ('test', 'or', 'not') and bits == 8 and not i.rex and i.size == 2
+            and i.modrm >= 0xc0 and i.bytes[0] in (0x84, 0x08, 0x0a, 0xf6)
+            and any(i.reg_name(x.reg) in HIGH_BYTES for x in args if x.type == X86_OP_REG)):
+        dst = byte_lane(i, a)
+        lhs = byte_read(dst)
+        if op == 'not':
+            require(len(args) == 1 and (i.modrm & 0x38) == 0x10)
+            emit(byte_write(dst, f'~{lhs}'))
+        else:
+            require(len(args) == 2)
+            rhs = byte_read(byte_lane(i, args[1]))
+            if op == 'test':
+                emit(f'(void)m.logic({lhs} & {rhs}, 8);')
+            else:
+                emit(byte_write(dst, f'm.logic({lhs} | {rhs}, 8)'))
+        return out, [end], None
     if (op == 'movzx' and len(args) == 2 and args[1].type == X86_OP_REG and
-            (name := i.reg_name(args[1].reg)) in high):
+            (name := i.reg_name(args[1].reg)) in HIGH_BYTES):
         require(not i.rex and bits in (16, 32))
-        write(a, f'uint8_t(m.r[{high.index(name)}] >> 8)')
+        write(a, f'uint8_t(m.r[{HIGH_BYTES.index(name)}] >> 8)')
         return out, [end], None
     if op == 'bswap':
         require(len(args) == 1 and bits == 64 and a.type == X86_OP_REG and not i.prefix[2])

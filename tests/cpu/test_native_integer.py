@@ -12,6 +12,7 @@ sys.path.insert(0, str(REPO / 'tools'))
 import arm_native
 import fex_regions_aot as aot
 import graph_flag_flow
+import graph_state
 import native_graph
 import native_integer
 
@@ -38,6 +39,22 @@ class NativeInteger(unittest.TestCase):
         self.assertEqual(len(blocks[0x100000]), 2)
         self.assertFalse(arm_native.fuse(blocks[0x100000]))
         for code in ('480fb10f', 'f00fb10f', '64f0480fb10f', '67f0480fb10f'):
+            with self.subTest(code=code), self.assertRaises(aot.Unsupported):
+                arm_native.lower(decode(code))
+
+    def test_legacy_byte_effects(self):
+        flags = graph_state.FLAGS
+        for code, uses, writes in (
+                ('84e0', 1, flags),       # TEST AL,AH
+                ('08ef', 10, 8 | flags), # OR BH,CH
+                ('0aef', 10, 2 | flags), # OR CH,BH
+                ('f6d4', 1, 1),          # NOT AH
+                ('40f6d4', 16, 16)):     # NOT SPL
+            with self.subTest(code=code):
+                i = decode(code)
+                body, _, _ = arm_native.lower(i)
+                self.assertEqual(graph_state.gpr_effects(i, body), (uses, writes))
+        for code in ('8427', '0827', '0a27', 'f617', '6684e0', '6708e0', '64f6d4'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
 
