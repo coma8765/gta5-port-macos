@@ -59,6 +59,7 @@ class ScopedWriteSet {
         }
     };
     std::unique_ptr<IndexedInputs> indexed;
+    std::unique_ptr<IndexedArrayInputs> arrays;
     std::vector<Write> writes;
     // One verified dispatch, one contiguous pending image, possibly several
     // independently checked snapshot and rollback entries.
@@ -361,6 +362,26 @@ public:
             throw std::runtime_error("invalid_scoped_image_input");
         immutable.push_back({address, bytes});
     }
+
+    void pin_array(const IndexedArrayUse& use, std::stop_token stop) try {
+        if (closed || !writes.empty()) throw std::runtime_error("invalid_scoped_image_input");
+        if (!arrays) arrays=std::make_unique<IndexedArrayInputs>();
+        verify_owners();
+        arrays->pin(use,stop,[&](uint64_t address,size_t bytes) {
+            check_input_alias(address,bytes);
+            protect_image(address,bytes);
+        },[&](auto a,auto data){return read_target(a,data);});
+        verify_owners();
+    } catch (...) { discard(); throw; }
+
+    void stream_array(const IndexedArrayUse& use, auto&& upload) try {
+        if (!arrays) throw gpu::Error{"unverified_indexed_array",use.draw};
+        begin();
+        verify_owners();
+        arrays->stream(use,[&](auto a,auto data){return read_target(a,data);},upload);
+        verify_owners();
+        closed=false;
+    } catch (...) { discard(); throw; }
 
     // A resolved chain retains the actual address of each command buffer.
     // Revalidate each parent at commit just like the terminal command span.
@@ -1071,6 +1092,10 @@ public:
         for (const auto& parent : parents) verify(parent);
         if (!chain) verify(commands); // verify_indexed checks every physical segment.
         if (indexed) verify_indexed(live);
+        if (arrays) {
+            verify_owners();
+            arrays->verify([&](auto a,auto data){return read_target(a,data);});
+        }
         // No guest store until every snapshot, including the original
         // compressed inputs, has compared equal.
         auto matches = [&](uint64_t address, std::span<const uint8_t> before, bool stream) {

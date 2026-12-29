@@ -138,6 +138,8 @@ public:
         return raster.pending(inventory);
     }
 
+    std::stop_token cancellation() const { return stop; }
+
     void require_active() const {
         if (stop.stop_requested()) throw std::runtime_error("cancelled");
     }

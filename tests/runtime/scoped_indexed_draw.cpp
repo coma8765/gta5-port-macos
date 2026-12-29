@@ -15,6 +15,7 @@
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
 
+void check_array_texture();
 void check_mixed_retained(const MixedIndexedRun&,const std::function<void(IndexedCompilerTools)>&);
 
 namespace {
@@ -1071,6 +1072,7 @@ int main(int argc, char** argv) try {
         mixed_bindings(true,true);
         return 0;
     }
+    check_array_texture();
     mixed_bindings(true);
     mixed_bindings();
     mixed_bindings(false,false,true);

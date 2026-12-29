@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_dcc_sample.hpp"
+#include "scoped_array_stream_test.hpp"
 
 namespace {
 void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, auto make, auto write,
@@ -102,6 +103,7 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
         w[37]=0xd0900fac;
         w[38]=1;
         check(has(observe(array),image,2*65536));
+        array_stream_test(engine,mappings,registry,array,base,image);
         auto fails=[&](std::string_view reason,size_t size) {
             try { (void)observe(array); check(false); }
             catch (const gpu::Error& e) {

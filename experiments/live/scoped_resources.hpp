@@ -9,7 +9,7 @@
 #include "scoped_feedback_layout.hpp"
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
-#include "gpu/indexed_standard_input.hpp"
+#include "scoped_indexed_array.hpp"
 #include "gpu/buffer_view.hpp"
 #include "runtime/agc_submission.hpp"
 #include "scoped_extra_inputs.hpp"
@@ -35,6 +35,7 @@ struct CapturedResources {
     std::vector<gpu::Resource> overflow;
     std::vector<gpu::BufferRange> missing;
     const char* first_failure = "missing_indexed_dependency";
+    std::vector<IndexedArrayUse> arrays;
 };
 
 // Observation only. The original packets, including unsupported ones, remain
@@ -103,6 +104,7 @@ class Snapshotter {
     size_t fork_budget = 1u << 20; // aggregate register entries copied
     const gpu::OfflineDisplay* display;
     bool indexed_inputs = false;
+    bool borrow_arrays = false;
     bool copy_inputs = false;
     const services::ScopedVm* independent_vm{};
     const services::ScopedVm* display_vm{};
@@ -588,6 +590,15 @@ class Snapshotter {
                     const auto image=image_words();
                     if (!image) throw gpu::Error{"invalid_indexed_standard_input",draw};
                     const auto [base,bytes]=gpu::indexed_standard_input(*image,draw).plane;
+                    // Only the paused independent executor has a journal
+                    // consumer for a complete, mapped direct array. Other
+                    // captures still need a self-contained snapshot.
+                    if (borrow_arrays && &words==&state.sh && (*image)[3]==0xd0900fac) {
+                        if (!mappings.gpu_readable(engine,base,bytes))
+                            throw gpu::Error{"unreadable_indexed_array",draw,base,bytes,"resource"};
+                        result.arrays.push_back({draw,i,*image});
+                        continue;
+                    }
                     // A dynamic index can reach any layer. Never substitute
                     // slice zero or expand the submission snapshot budget.
                     if (bytes>read_limit)
@@ -1106,6 +1117,11 @@ public:
     CapturedResources copy_dependencies() {
         copy_inputs = true;
         return indexed_dependencies();
+    }
+
+    CapturedResources independent_dependencies(const services::ScopedVm& vm) {
+        borrow_arrays = true;
+        return indexed_dependencies(0,0,&vm);
     }
 
     CapturedResources display_dependencies(const services::ScopedVm& vm, size_t draw, size_t dispatch) {
