@@ -21,7 +21,6 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 
 ROW = struct.Struct("<II")
@@ -291,19 +290,15 @@ def extract(executable, tool, work, libraries):
 
 
 def discover(img, destination, extended=False):
-    """Use exactly the static generator's loader metadata and both providers."""
-    import arm_pointers
+    """Use the same loader metadata and discovery providers as the static generator."""
     import arm_prebuild
     import arm_static
-    import arm_tables
     from native_warm import StartupText
     start = time.monotonic()
     text = StartupText(str(img.base), img.image)
-    seeds, meta = arm_prebuild.read_seeds(img.seeds)
-    slots = {int(slot): reg for slot, reg in
-             (line.split() for line in img.callbacks.read_text().splitlines())}
-    readonly = tuple(arm_tables.ranges(img.tables.read_bytes()))
-    providers = (arm_pointers.pointers(slots), partial(arm_tables.targets, readonly=readonly))
+    frames = []
+    seeds, meta = arm_prebuild.read_seeds(img.seeds, frames=frames)
+    providers = arm_prebuild.static_providers(img.callbacks, img.tables, frames)
     stats = {}
     stock = arm_static.MAX_DECODE_ATTEMPTS
     # One attempt at most per RX byte. The optional second pass changes

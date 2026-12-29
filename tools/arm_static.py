@@ -20,6 +20,15 @@ _TRAPS = {X86_INS_UD0, X86_INS_UD1, X86_INS_UD2, X86_INS_XABORT}
 _BRANCH = {CS_GRP_CALL, CS_GRP_JUMP, CS_GRP_BRANCH_RELATIVE}
 
 
+class _ProviderRows(tuple):
+    """Tuple of reachable blocks with a read-only check against the current decode."""
+
+    def __new__(cls, rows, compatible):
+        view = super().__new__(cls, rows)
+        view.compatible = compatible
+        return view
+
+
 @contextmanager
 def _reader(data, base):
     """Borrow one Capstone decode record at a time without copying its detail union."""
@@ -64,7 +73,8 @@ def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=
     to inventory. A decode failure ends its path and spends one work unit.
     An optional instructions dict receives the validated decodes for inventory.
     Read-only provider views include the terminal branch (ID, immediate target
-    or None) or None for non-branches. Returned rows omit this transient hint.
+    or None) or None for non-branches. A provider can also check compatible(offset,
+    size) before proposing a group of starts. Returned rows omit these transient hints.
     """
     if (not isinstance(data, (bytes, bytearray)) or
             any(type(v) is not int for v in (base, entry, limit)) or
@@ -164,6 +174,13 @@ def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=
                 start = i
         return rows
 
+    def compatible(offset, size):
+        # A table must agree with established boundaries even if an independent
+        # linear decode of its function chose a different instruction stream.
+        if not 0 < size <= 15 or not 0 <= offset <= len(data) - size:
+            return False
+        return mark[offset] == size or not any(mark[offset:offset+size])
+
     def extend(batches, budget):
         roots = set()
         proposals = 0
@@ -201,8 +218,9 @@ def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=
                 break
             # A new root may split a row. Its terminal branch is still
             # uniquely identified by the end of the decoded instruction.
-            view = tuple(MappingProxyType(dict(r, branch=branches.get(r['pc'] + len(r['hex']) // 2)))
-                         for r in rows)
+            hints = (MappingProxyType(dict(r, branch=branches.get(r['pc'] + len(r['hex']) // 2)))
+                     for r in rows)
+            view = _ProviderRows(hints, compatible)
             extend((provider(data, base, view) for provider in providers), MAX_PROVIDER_PROPOSALS)
             updated = snapshot()
             if rows == updated:

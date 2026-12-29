@@ -104,7 +104,7 @@ def check(tool, root):
     (root / "sce_sys/param.json").write_text("{}")
     rx, metadata = root / "rx", root / "metadata"
 
-    def extract(image, error=None, *, raw=False):
+    def extract(image, error=None, *, raw=False, frames=None):
         (root / "eboot.bin").write_bytes(image)
         proc = subprocess.run([tool, root, rx, "--seeds", metadata], capture_output=True, text=True)
         if error:
@@ -117,14 +117,22 @@ def check(tool, root):
             rx.unlink()
             metadata.unlink()
             return data
-        seeds, report = read_seeds(metadata)
+        seeds, report = read_seeds(metadata, frames=frames)
         base, entry = map(int, proc.stdout.split())
         rows = discover(rx.read_bytes(), base, entry, seeds=seeds)
         rx.unlink()
         metadata.unlink()
         return seeds, report, {r["pc"] - base: r["sources"] for r in rows}
 
-    assert extract(seed_elf())[0] == []
+    # Packed source labels retain their identity in both old and new snapshots.
+    for suffix, expected in [("", []), (" 6", [(8, 14)])]:
+        metadata.write_text(f"elf unwind-index\n8 relative+unwind{suffix}\n")
+        frames = []
+        assert read_seeds(metadata, frames=frames)[0] == [(8, "relative+unwind")]
+        assert frames == expected
+        metadata.unlink()
+    frames = []
+    assert extract(seed_elf(), frames=frames)[0] == [] and not frames
     seeds, report, _ = extract(self_image())
     assert report["format"] == "self" and seeds == [(0, "relative")]
     symbols = [(0x12, 1, RX + 8, 6), (2, 1, RX + 8, 0), (0x22, 1, RX + 16, 3)]
@@ -161,8 +169,10 @@ def check(tool, root):
     struct.pack_into("<QQ", duplicate, 768 + 5*16, 11, 24)
     struct.pack_into("<QQ", duplicate, 64 + 112 + 32, 112, 112)
     assert not extract(duplicate)[0]
-    seeds, report, rows = extract(indexed_elf())
+    frames = []
+    seeds, report, rows = extract(indexed_elf(), frames=frames)
     assert seeds == [(8, "unwind")] and report["unwind"] == "unwind-index" and 8 in rows
+    assert frames == [(8, 14)]
     for offset, value in [(0, 0), (4, 0xffffffff), (8, 2), (12, 0), (16, 45),
                           (20, 0xffffffff), (32, 0), (44, 12), (48, 27), (52, 0), (56, 12)]:
         broken = indexed_elf()
@@ -171,9 +181,27 @@ def check(tool, root):
     trailing = indexed_elf()
     struct.pack_into("<QQ", trailing, 64 + 4*56 + 32, 68, 68)
     assert extract(trailing)[0] == [(8, "unwind")]
-    seeds, report, rows = extract(preceding_elf(relocations=records[:2]))
+    frames = []
+    seeds, report, rows = extract(preceding_elf(relocations=records[:2]), frames=frames)
     assert seeds == [(8, "relative"), (8, "unwind"), (16, "unwind")]
     assert report["starts"] == 2 and rows[8] == ("relative", "unwind") and 16 in rows
+    assert frames == [(8, 14), (16, 19)]
+    # Touching extents are valid. An overlap suppresses all optional bounds,
+    # including when the next index entry refers to an unsupported CIE.
+    for supported in (True, False):
+        image = preceding_elf()
+        if not supported:
+            # Replace the second FDE with a short CIE and its own FDE.
+            struct.pack_into("<5I", image, 1024 + 44, 4, 0, 8, 12, 0)
+            struct.pack_into("<i", image, 1024 + 92, 52 - 68)
+        for length in (8, 9):
+            struct.pack_into("<I", image, 1024 + 36, length)
+            frames = []
+            seeds, report, _ = extract(image, frames=frames)
+            assert report["unwind"] == "unwind-index"
+            assert seeds == [(8, "unwind")] + ([(16, "unwind")] if supported else [])
+            expected = [(8, 16)] + ([(16, 19)] if supported else [])
+            assert frames == (expected if length == 8 else [])
     # Header at 68. Reject underflow, overlap, wrong counts, unordered PCs,
     # duplicate/interior FDE pointers and late mismatches without partial output.
     for offset, value in [(72, -73), (72, -4), (76, 0), (76, 1), (76, 3), (76, 500001),
@@ -181,8 +209,9 @@ def check(tool, root):
                           (44, 24), (48, 47), (52, 0), (56, 4), (60, 1)]:
         broken = preceding_elf()
         struct.pack_into("<i", broken, 1024 + offset, value)
-        seeds, report, _ = extract(broken)
-        assert not seeds and report["unwind"] == "unwind-unsupported", offset
+        frames = []
+        seeds, report, _ = extract(broken, frames=frames)
+        assert not seeds and not frames and report["unwind"] == "unwind-unsupported", offset
     for field, value in [(64 + 3*56 + 4, 6), (64 + 4*56 + 8, 1025)]:
         broken = indexed_elf()
         struct.pack_into("<I", broken, field, value)

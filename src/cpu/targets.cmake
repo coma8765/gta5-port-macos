@@ -740,7 +740,8 @@ if(PS5_FEXCORE)
                     COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py"
                             ${owner_generate} "${owner_header}" "${owner_image}" ${dispatch_args}
                     DEPENDS tools/arm_native.py tools/arm_static.py tools/native_region.py tools/native_frame.py
-                        tools/arm_prebuild.py tools/arm_decode.py tools/arm_resume.py tools/arm_pointers.py tools/arm_tables.py
+                        tools/arm_prebuild.py tools/arm_decode.py tools/arm_resume.py tools/arm_pointers.py
+                        tools/arm_tables.py tools/arm_switches.py
                         ${arm_lowerers} tools/fex_regions_aot.py
                         tools/native_graph.py tools/native_graph_emit.py tools/graph_offsets.py tools/graph_grants.py
                         tools/graph_scalar.py tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py

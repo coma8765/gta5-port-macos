@@ -108,16 +108,27 @@ def fingerprint(build, recipe_args):
     return h.hexdigest()
 
 
-def read_seeds(path):
-    """Read the extractor's RX-relative proposals from the private stage."""
+def read_seeds(path, *, frames=None):
+    """Read RX-relative starts and optionally retain validated unwind extents."""
     with path.open(encoding='ascii') as stream:
         image_format, unwind = next(stream).split()
         seeds = []
+        ranges = []
         for line in stream:
             if line == 'overflow\n':
                 return (), dict(format=image_format, unwind=unwind, overflow=True)
-            offset, source = line.split()
-            seeds.append((int(offset), source))
+            offset, source, *extent = line.split()
+            start = int(offset)
+            seeds.append((start, source))
+            # Older snapshots supply starts only. Never infer a function's
+            # extent from its neighbors or expose offsets in the report.
+            if extent:
+                length, = extent
+                if unwind != 'unwind-index' or 'unwind' not in source.split('+'):
+                    raise ValueError('invalid unwind extent')
+                ranges.append((start, start + int(length)))
+    if frames is not None:
+        frames.extend(ranges)
     return seeds, dict(format=image_format, unwind=unwind, starts=len({p for p, _ in seeds}),
                        sources=Counter(source for _, source in seeds))
 
@@ -242,11 +253,24 @@ class ImageUnits:
             self.next += 1
 
 
-def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timings, pages=None, library=False):
+def static_providers(callbacks, tables, frames):
+    """Build one image's discovery providers for both generation and analysis."""
     from functools import partial
     import arm_tables
-    import arm_native
     from arm_pointers import pointers
+    from arm_switches import StrictSwitches
+    slots = {int(slot): reg for slot, reg in
+             (line.split() for line in callbacks.read_text().splitlines())}
+    readonly = tuple(arm_tables.ranges(tables.read_bytes()))
+    providers = (pointers(slots), partial(arm_tables.targets, readonly=readonly))
+    if frames and readonly:
+        providers += (StrictSwitches(readonly, frames),)
+    return providers
+
+
+def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timings, frames=(),
+             pages=None, library=False):
+    import arm_native
     original = sys.argv
     # The request-local instruction inventory is acyclic. Repeatedly scanning
     # the entire graph for cycles during lowering is expensive on large images.
@@ -258,10 +282,7 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timing
         if stats:
             sys.argv.append('--dispatch-stats')
         with contextlib.redirect_stdout(sys.stderr):
-            slots = {int(slot): reg for slot, reg in
-                     (line.split() for line in callbacks.read_text().splitlines())}
-            readonly = tuple(arm_tables.ranges(tables.read_bytes()))
-            providers = (pointers(slots), partial(arm_tables.targets, readonly=readonly))
+            providers = static_providers(callbacks, tables, frames)
             with contextlib.ExitStack() as files:
                 units = ImageUnits(files, pages, library)
                 arm_native.main(seeds=seeds, providers=providers, units=units, timings=timings)
@@ -274,12 +295,12 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timing
             gc.enable()
 
 
-def generate_images(header, rx, base, entry, stats, seeds, timings, libraries):
+def generate_images(header, rx, base, entry, stats, seeds, timings, libraries, *, frames=()):
     """Stream disjoint inventories one at a time. No image consumes another's decode budget."""
     stage = header.parent
     if not libraries:
         return generate(rx, base, entry, header, stats, stage / 'callbacks', stage / 'tables',
-                        seeds=seeds, timings=timings)
+                        seeds=seeds, timings=timings, frames=frames)
     pages, headers, ranges = [], [header], []
     discovery = 0
     with header.open('x') as owner:
@@ -289,11 +310,12 @@ def generate_images(header, rx, base, entry, stats, seeds, timings, libraries):
             if image:
                 rx, base, entry = image.image, image.base, image.entry
                 callbacks, tables = image.callbacks, image.tables
-                seeds, _ = read_seeds(image.seeds)
+                frames = []
+                seeds, _ = read_seeds(image.seeds, frames=frames)
             else:
                 callbacks, tables = stage / 'callbacks', stage / 'tables'
             parts = generate(rx, base, entry, directory / 'program.hpp', stats, callbacks,
-                             tables, seeds=seeds, timings=timings, pages=pages, library=bool(image))
+                             tables, seeds=seeds, timings=timings, frames=frames, pages=pages, library=bool(image))
             discovery += timings['discovery_ms']
             headers.extend(parts[1:])
             ranges.append((base, index))
@@ -407,12 +429,12 @@ def compile_headers(headers, compile_unit, result):
     return times
 
 
-def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, libraries):
+def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames, libraries):
     compile_args, link, macro = args
     header, worker = stage / 'program.hpp', stage / 'ps5_live'
     start = time.monotonic_ns()
     headers = generate_images(header, rx, base, entry, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
-                              seeds, result, libraries)
+                              seeds, result, libraries, frames=frames)
     result['emit_ms'] = elapsed(start)
     # Keep the original wall total. Generation includes setup and file closure.
     result['generation_ms'] = result['emit_ms'] - result['discovery_ms']
@@ -464,7 +486,8 @@ def prepare(build, source, result):
                      build, 'static_image_failed')
         base, entry = map(int, coords.split())
         libraries = read_libraries(stage / 'libraries', base, rx.stat().st_size)
-        seeds, result['metadata'] = read_seeds(metadata)
+        frames = []
+        seeds, result['metadata'] = read_seeds(metadata, frames=frames)
         result['extract_ms'] = elapsed(start)
         start = time.monotonic_ns()
         identity = fingerprint(build, args)
@@ -480,7 +503,8 @@ def prepare(build, source, result):
             result['cache_hit'] = valid(slot, key)
             result['verify_ms'] = elapsed(start)
             if not result['cache_hit']:
-                worker = compile_worker(build, args, rx, base, entry, stage, result, seeds=seeds, libraries=libraries)
+                worker = compile_worker(build, args, rx, base, entry, stage, result,
+                                        seeds=seeds, frames=frames, libraries=libraries)
                 if fingerprint(build, recipe(build)) != identity:
                     raise Failure('static_build_changed')
                 publish = stage / 'publish'
