@@ -21,6 +21,49 @@ Load alone continues through the ordinary dispatcher and returns its usual
 status, including 1 for a runtime failure. A run that stops before a requested
 trigger reports the real stop. A file that already exists is never replaced.
 
+## Native automatic checkpoints
+
+Use a qualified generated ARM64 owner with checked FEX in headless automatic
+mode. Pass the opt-in on both launches. The same options work with a
+selection-specific worker through the normal automatic launcher.
+
+```sh
+build/ps5_live "$IMAGE" --auto --native-checkpoint \
+  --checkpoint-save "$STATE/retired.ps5state" --checkpoint-after-submission 1
+build/ps5_live "$IMAGE" --auto --native-checkpoint \
+  --checkpoint-load "$STATE/retired.ps5state"
+```
+
+A native save publishes once and **continues**. Check stderr for
+`checkpoint_save_ms` and the absolute call and event counts. The final
+status describes the actual run, including a later failure. A requested
+boundary must be after initialization, a service count, or a synchronous
+submission retirement. The provider has returned and the dispatcher has
+yet to select the next thread. No deadline or dispatch allowance is renewed
+by saving. Loading starts the usual per-launch watchdog and retains the
+remaining dispatch allowance. Keep the same seconds setting and unscaled
+guest clock.
+
+The v5 identity binds the running Mach-O UUID, modules, bindings, automatic
+memory and service limits, and renderer configuration. Rebuilds can require
+recapture. The owner must pass fresh admission before restore. The launcher
+never selects a reference-only backend for this mode. The normal checked
+instruction recovery path remains enabled. Stderr reports owner admission
+and the per-process FEX reference path count, which includes Unicorn
+instruction recovery. Worker hosts and translation caches are rebuilt.
+
+Use private, regular files owned by the current user. Keep the source and
+shader inputs unchanged. The existing checksum protects against accidental
+damage only. The automatic 8 GiB direct allocation policy stays in effect,
+with a separate snapshot cap of 4 GiB mapped, 262144 mapping records,
+65 CPU contexts and 5 GiB on disk. Fragmented allocations, merged backing
+views, outstanding graphics or callback work without a representation,
+external input, explicit mapping/CPU overrides, capture outputs and
+pre-dispatch triggers are unsupported. Retired slot counters, register
+history, suspension and known indexed raster state survive. Missing raster
+history remains unknown. Ordinary checkpoints below retain their original
+identity, triggers and stop-on-save behavior.
+
 ## Selecting the boundary
 
 Specify exactly one trigger with `--checkpoint-save`. Counts are positive,
@@ -110,7 +153,7 @@ provide a guest save format. An in-process copy-on-write snapshot would
 retain backend resources and depend on the same executable. This version
 uses disk snapshots so a new process can reconstruct those resources.
 
-Supported boundaries require a paused scoped Unicorn dispatcher with no
+Ordinary boundaries require a paused scoped Unicorn dispatcher with no
 outstanding native GPU work. No FEX, Rosetta, native block execution,
 external controller sources, asynchronous Metal queues or mid-instruction
 snapshots. Limits include 65 CPU contexts, 2 GiB of guest mappings, 131072

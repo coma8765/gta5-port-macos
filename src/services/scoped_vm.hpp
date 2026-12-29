@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <stdexcept>
 #include <string_view>
 
 namespace ps5::services {
@@ -37,6 +38,16 @@ public:
     // Small independent CPU buffers can exhaust reservation metadata well
     // before the direct mapping byte budget. Keep staged copies bounded.
     static constexpr size_t max_ranges = 1024;
+
+    void validate_checkpoint() const {
+        uint64_t previous = base;
+        for (size_t i = 0; i < count; ++i) {
+            const auto& r = ranges[i];
+            if (r.start < previous || r.end <= r.start || r.end > end || (r.start | r.end) % page)
+                throw std::runtime_error("checkpoint_vm_range");
+            previous = r.end;
+        }
+    }
 
     bool query_range(uint64_t address, bool next, uint64_t& start, uint64_t& stop) const {
         for (size_t i = 0; i < count; ++i) {

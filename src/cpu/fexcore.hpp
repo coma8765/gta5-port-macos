@@ -77,6 +77,7 @@ public:
     void observe_reentry(uint64_t pc, uint64_t instructions);
     void select_fallback(Decline, Policy);
     void record_fallback(uint64_t instructions, uint64_t ns);
+    uint64_t reference_paths() const;
     void charge_invalid();
     void invalidate_jump_pages();
     void after_reference_resume(bool invalid_instruction);

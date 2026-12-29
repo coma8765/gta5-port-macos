@@ -291,6 +291,16 @@ public:
     void fence_gpu_pages(std::span<const GpuWriteRange> ranges);
     void release_gpu_pages();
     bool has_gpu_fences() const { return !gpu_ranges.empty(); }
+    // A single saved range must recreate the very same allocation and grants.
+    // Inspect without registering a lease or changing its generation.
+    bool checkpoint_region(uint64_t start, uint64_t end, unsigned flags) const {
+        const auto it = regions.find(end);
+        if (it == regions.end() || !gpu_ranges.empty() || !watched_reads.empty()) return false;
+        const auto& r = it->second;
+        return r.start == start && r.bytes == r.owner->base &&
+               r.owner->flags.size() * page == end - start && r.uniform &&
+               r.permissions.front() == flags;
+    }
     bool gpu_page(uint64_t address) const;
     // Independent of cached grants and TLB state. Only used by asserts.
     const uint8_t* check_direct(uint64_t address, unsigned size, bool write) const {

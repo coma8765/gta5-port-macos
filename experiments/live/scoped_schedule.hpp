@@ -77,6 +77,13 @@ public:
         session.waits.checkpoint(ar, active, [&](unsigned id) { return contexts.at(id).worker.fs; });
     }
 
+    void validate_cpu_slots(std::span<const uint64_t> fs) const {
+        if (fs.size() != contexts.size()) throw std::runtime_error("checkpoint_cpu_slots");
+        for (const auto& [id, c] : contexts)
+            if (id >= fs.size() || fs[id] != c.worker.fs)
+                throw std::runtime_error("checkpoint_cpu_thread");
+    }
+
     // The live launcher creates the main thread first and one CPU slot per
     // guarded stack. Recheck this relationship before relying on checkpoint
     // metadata to unmap any retired stack or TLS.

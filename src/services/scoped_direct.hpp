@@ -141,6 +141,7 @@ public:
     }
 
 private:
+    friend struct ReservedMemory;
     friend class ScopedMap;
     friend class ScopedPrt;
 

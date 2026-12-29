@@ -6,7 +6,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <functional>
 #include <memory>
+#include <utility>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -61,6 +64,8 @@ class Archive {
     uint64_t written{};
     // Host policy only. A file cannot opt itself into larger allocations.
     const bool extended{};
+    std::function<void()> check;
+    static constexpr size_t chunk = 1u << 20;
     uint64_t file_limit() const { return (extended ? 5ull : 3ull) << 30; }
     static void require(bool ok) {
         if (!ok) throw std::runtime_error("checkpoint_invalid");
@@ -154,7 +159,9 @@ class Archive {
     }
 public:
     Archive() = default;
-    explicit Archive(bool extended) : extended(extended) {}
+    explicit Archive(bool extended, std::function<void()> poll = {})
+        : extended(extended), check(std::move(poll)) {}
+    void poll() const { if (check) check(); }
     uint64_t mapping_limit() const { return (extended ? 4ull : 2ull) << 30; }
     uint64_t mapping_count_limit() const { return extended ? 262144ull : 131072ull; }
     Archive(const Archive&) = delete;
@@ -164,12 +171,21 @@ public:
     template<class... T> void operator()(T&... values) { (item(values), ...); }
     // Borrow from the already verified private image until the visitor returns.
     const uint8_t* take(size_t n) {
+        poll();
         require(loading() && n <= input.size() - cursor);
         cursor += n;
         return input.data() + cursor - n;
     }
     void bytes(void* data, size_t n) {
         if (!n) return;
+        if (check) {
+            while (n > chunk) {
+                bytes(data, chunk);
+                data = static_cast<uint8_t*>(data) + chunk;
+                n -= chunk;
+            }
+            poll();
+        }
         if (loading()) {
             std::memcpy(data, take(n), n);
         } else {
@@ -181,23 +197,42 @@ public:
     }
     // Verify a private, immutable copy before decoding even the first length.
     template<class Visit> void load(const char* path, Digest identity, Visit visit) {
-        std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path, "rb"), fclose);
+        poll();
+        std::unique_ptr<FILE, decltype(&fclose)> file(nullptr, fclose);
+        if (check) {
+            // A FIFO must not block a cancelled native launch in fopen.
+            const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            require(fd >= 0);
+            file.reset(fdopen(fd, "rb"));
+            if (!file) close(fd);
+        } else file.reset(fopen(path, "rb"));
         struct stat st{};
         require(file && !fstat(fileno(file.get()), &st) && S_ISREG(st.st_mode) &&
                 st.st_size >= 64 && uint64_t(st.st_size) <= file_limit());
-        input.resize(st.st_size - 32);
+        if (check) require(st.st_uid == getuid() && !(st.st_mode & 0077));
+        poll();
+        input.reserve(st.st_size - 32);
         Digest expected, actual;
-        require(fread(input.data(), 1, input.size(), file.get()) == input.size() &&
-                fread(expected.data(), 1, 32, file.get()) == 32);
-        hash.add(input.data(), input.size());
+        while (input.size() < size_t(st.st_size - 32)) {
+            poll();
+            const size_t offset = input.size();
+            const size_t n = std::min(chunk, size_t(st.st_size - 32) - offset);
+            input.resize(offset + n);
+            require(fread(input.data() + offset, 1, n, file.get()) == n);
+            hash.add(input.data() + offset, n);
+        }
+        require(fread(expected.data(), 1, 32, file.get()) == 32);
         require(hash.finish() == expected);
         item(actual);
         if (identity != actual) throw std::runtime_error("checkpoint_incompatible");
         epoch = Clock::now();
+        poll();
         visit(*this);
+        poll();
         require(cursor == input.size());
     }
     template<class Visit> void save(const char* path, Digest identity, Visit visit) {
+        poll();
         std::string temp = std::string(path) + ".XXXXXX";
         int fd = mkstemp(temp.data());
         if (fd < 0) throw std::runtime_error("checkpoint_create");
@@ -208,8 +243,10 @@ public:
             item(identity);
             visit(*this);
             auto digest = hash.finish();
-            if (fwrite(digest.data(), 1, 32, out) != 32 || fflush(out) || fsync(fd) ||
-                link(temp.c_str(), path)) throw std::runtime_error("checkpoint_publish");
+            if (fwrite(digest.data(), 1, 32, out) != 32 || fflush(out) || fsync(fd))
+                throw std::runtime_error("checkpoint_publish");
+            poll();
+            if (link(temp.c_str(), path)) throw std::runtime_error("checkpoint_publish");
         } catch (...) { unlink(temp.c_str()); throw; }
         unlink(temp.c_str());
     }

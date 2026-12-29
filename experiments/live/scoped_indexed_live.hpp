@@ -117,6 +117,13 @@ public:
           raster(tools && !resumed ? IndexedRasterQueue::initial() : IndexedRasterQueue{}),
           retained(std::move(renderer)) {}
 
+    template<class A> void checkpoint(A& ar, uint32_t sequence, uint32_t suspended) {
+        bool enabled = tools.has_value();
+        ar(enabled);
+        if (enabled != tools.has_value()) throw std::runtime_error("checkpoint_indexed_tools");
+        if (enabled) raster.checkpoint(ar, sequence, suspended);
+    }
+
     void suspend(uint32_t serial) {
         if (tools) raster = IndexedRasterQueue::after_suspend(serial);
     }

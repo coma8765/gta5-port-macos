@@ -63,7 +63,9 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto agc_init = graphics ? bind(8, "23LRUSvYu1M#E#C") : 0;
     const auto shader = graphics ? bind(9, "f3dg2CSgRKY#E#C") : 0;
     const auto submit = graphics ? bind(10, "UglJIZjGssM#F#D") : 0;
-    const auto slots = graphics ? 10u : archive || clock ? 6u : recycle ? 5u : 4u;
+    const bool continuation = graphics && iterations == 2;
+    const auto finish = continuation ? import(11, "onNY9Byn-W8", true) : 0;
+    const auto slots = continuation ? 11u : graphics ? 10u : archive || clock ? 6u : recycle ? 5u : 4u;
     const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
     const auto pread_file = archive ? import(6, "+r3rMFwItV4", true) : 0;
     elf.put(0x7800, 1u);
@@ -173,6 +175,25 @@ Elf app(uint32_t iterations, std::string_view mode) {
             emit({0x48,0x8b,0x3d}); displacement(packet);
             emit({0x89,0x47,uint8_t(20 + 4*i)}); // write relocated LO into release
         }
+        constexpr uint64_t handle = 0x4200, result = 0x4210, worker = 0x1500;
+        if (continuation) {
+            // Keep a worker runnable across the first retirement. Its three
+            // guest calls and final result expose skipped or repeated effects.
+            const auto resume = pc;
+            pc = worker;
+            emit({0x53,0x48,0x89,0xfb}); // push rbx; mov rbx,rdi
+            for (int i = 0; i < 3; ++i) {
+                emit({0x31,0xff});
+                call(on_exit);
+                emit({0x48,0xff,0xc3});
+            }
+            emit({0x48,0x89,0xd8,0x5b,0xc3});
+            pc = resume;
+            arg(handle);
+            emit({0x31,0xf6,0x48,0x8d,0x15}); displacement(worker);
+            emit({0xb9,7,0,0,0,0x45,0x31,0xc0});
+            checked_call(create);
+        }
         arg(packet);
         checked_call(submit);
         emit({0x48,0x8b,0x3d}); displacement(packet);
@@ -181,7 +202,22 @@ Elf app(uint32_t iterations, std::string_view mode) {
         pc += 8;
         emit({0x48,0x39,0x87,0,8,0,0}); // compare the published 64-bit label
         require_equal();
+        if (continuation) {
+            // Clear the label before retiring the second release.
+            emit({0x48,0xc7,0x87,0,8,0,0,0,0,0,0});
+            arg(packet);
+            checked_call(submit);
+            emit({0x48,0x8b,0x3d}); displacement(packet);
+            emit({0x48,0x83,0xbf,0,8,0,0,0,0x0f,0x84}); displacement(fail);
+            emit({0x48,0x8b,0x3d}); displacement(handle);
+            emit({0x48,0x8d,0x35}); displacement(result);
+            checked_call(finish);
+            emit({0x48,0x8b,0x05}); displacement(result);
+            emit({0x48,0x83,0xf8,10});
+            require_equal();
+        }
         call(missing); // only reached after both relocations and retirement
+        if (continuation) emit({0xc3});
         return elf;
     }
     if (clock) {
