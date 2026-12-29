@@ -12,10 +12,11 @@ root = Path.home() / 'ps5-metal-ci'
 launch = root / 'launch'
 game = Path.home() / 'awbench'
 os.umask(0o077)
+os.environ['PATH'] = str(root/'classic/bin') + ':/usr/bin:/bin:/usr/sbin:/sbin'
 
 
-def run(args, cwd, deadline):
-    with sp.Popen(args, cwd=cwd, stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+def run(args, cwd, deadline, output=sp.DEVNULL):
+    with sp.Popen(args, cwd=cwd, stdin=sp.DEVNULL, stdout=output,
                   stderr=sp.DEVNULL, start_new_session=True) as proc:
         try:
             status = proc.wait(timeout=max(0, deadline - time.monotonic()))
@@ -32,10 +33,16 @@ def capture(key, mode, deadline):
     out.mkdir(parents=True)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         work = Path(tmp)
-        run([launch/'ps5_live', game/'input.ffpfsc', '--execute-launch', '--native-arm64',
-             '--shader-library', game/'shaders', '--headless-audio', '--realtime-frames',
-             '1010' if video else '963', '--realtime-samples', 'frames',
-             '--realtime-gameplay', 'obs'], work, deadline)
+        count = 1010 if video else 963
+        with (work/'result.json').open('wb') as output:
+            run([root/'classic/ps5_live', game/'input.ffpfsc', '--execute-launch',
+                 '--shader-library', game/'shaders', '--headless-audio', '--realtime-frames',
+                 str(count), '--realtime-samples', 'frames',
+                 '--realtime-gameplay', 'obs'], work, deadline, output)
+        report = json.loads((work/'result.json').read_text())
+        if (report['reason'] != 'live_frame_limit' or report['submissions_returned'] != count
+                or not report['source_unchanged']):
+            raise RuntimeError('launch incomplete')
         frame = work/'frames/963.rgba'
         if frame.stat().st_size != 3840*2160*4 or not any(frame.read_bytes()[::4]):
             raise RuntimeError('empty frame')
@@ -54,7 +61,8 @@ def capture(key, mode, deadline):
             name = 'launch.png'
             args += ['-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', '3840x2160',
                      '-i', frame, '-frames:v', '1', '-vf', 'scale=1920:1080']
-        run(args + [out/name], work, deadline)
+        run(args + [work/name], work, deadline)
+        (work/name).replace(out/name)
         return name
 
 
@@ -72,6 +80,8 @@ def serve(key, mode):
         if mode != 'check':
             stage = 'Animal Well launch or capture'
             reply['file'] = capture(key, mode, start+265)
+            frames = 'frames 963–1010 at 24 fps' if mode == 'video' else 'frame 963'
+            reply['message'] += ' Animal Well · guarded Unicorn reference 25ff3add · ' + frames + '.'
         reply['ok'] = True
     except Exception as exc:
         reply['message'] = stage + ' failed (' + type(exc).__name__ + ').'
@@ -83,6 +93,11 @@ def serve(key, mode):
 if __name__ == '__main__':
     podman = '/opt/homebrew/bin/podman'
     sp.run([podman, 'start', 'ps5-metal'], check=True)
+    # A disconnected podman exec can leave its child polling the same slot.
+    stale = sp.run([podman, 'exec', 'ps5-metal', 'pkill', '-f',
+                    r'^/usr/bin/python3 -I -u /opt/metal/wire\.py$'])
+    if stale.returncode not in (0, 1):
+        raise SystemExit(stale.returncode)
     with sp.Popen([podman, 'exec', '-i', 'ps5-metal', '/usr/bin/python3', '-I', '-u',
                    '/opt/metal/wire.py'], stdin=sp.PIPE, stdout=sp.PIPE) as bridge:
         while True:
