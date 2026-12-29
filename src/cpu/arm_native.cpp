@@ -588,6 +588,9 @@ static constexpr Program programs[] = {{spans, entries,
 #error "Regenerate the combined ARM program with tools/arm_native.py for image ownership"
 #endif
     owner_descriptor(PS5_ARM_PROGRAM_ABI, PS5_ARM_GENERATOR_VERSION, PS5_ARM_IMAGE_RANGE, PS5_ARM_IMAGE_SHA256)
+#ifdef PS5_ARM_LIBRARY_IMAGES
+    , {}, library_images
+#endif
 #elif defined(PS5_ARM_DATA_OFFSETS)
     {.ownership=Ownership::standalone}
 #endif
@@ -860,6 +863,18 @@ bool Program::compatible() const {
 #endif
     if (!descriptor.compatible(host) || !relocations.empty() || text.empty() ||
         code.empty() || hints.size() > 4096) return false;
+    // The loader bounds the dependency graph to 127 libraries. Local
+    // module order need not be address order.
+    if (libraries.size() > 127 || (!libraries.empty() && descriptor.ownership != Ownership::owner))
+        return false;
+    for (size_t i = 0; i < libraries.size(); ++i) {
+        const auto& image = libraries[i];
+        if (!valid_text_range(image.base, image.size)) return false;
+        auto overlaps = [&](const Image& other) {
+            return image.base < other.base + other.size && other.base < image.base + image.size;
+        };
+        if (overlaps(descriptor.image) || std::ranges::any_of(libraries.first(i), overlaps)) return false;
+    }
     auto covered = [](std::span<const Span> spans, std::span<const Entry> entries) {
         uint64_t end = 0;
         for (const auto& [pc, bytes] : spans) {
@@ -881,11 +896,13 @@ bool Program::compatible() const {
 }
 
 bool Program::matches(std::span<const Span> required, FexMemory& memory) const {
-    const auto& image = descriptor.image;
     for (auto [pc, code] : required) {
         if (descriptor.ownership == Ownership::owner) {
-            const auto offset = pc - image.base;
-            if (pc < image.base || offset >= image.size || code.size() > image.size - offset) return false;
+            auto contains = [&](const Image& image) {
+                const auto offset = pc - image.base;
+                return pc >= image.base && offset < image.size && code.size() <= image.size - offset;
+            };
+            if (!contains(descriptor.image) && !std::ranges::any_of(libraries, contains)) return false;
         }
         while (!code.empty()) {
             const auto n = std::min<size_t>(4096 - pc % 4096, code.size());
@@ -924,13 +941,15 @@ bool Dispatcher::validate_generation(FexMemory& memory) {
             if (!program->matches(program->text, memory)) continue;
             const auto& descriptor = program->descriptor;
             if (descriptor.ownership == Ownership::owner) {
-                // Match even bytes in uncompiled gaps. immutable() proves
-                // this complete file-backed range is a single allocation.
-                const auto& image = descriptor.image;
-                if (!memory.immutable(image.base, image.size)) continue;
-                std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> digest{};
-                CC_SHA256(memory.text(image.base), static_cast<CC_LONG>(image.size), digest.data());
-                if (digest != image.sha256) continue;
+                // Each complete file-backed range must be a single immutable
+                // allocation, including bytes in uncompiled gaps.
+                auto verified = [&](const Image& image) {
+                    if (!memory.immutable(image.base, image.size)) return false;
+                    std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> digest{};
+                    CC_SHA256(memory.text(image.base), static_cast<CC_LONG>(image.size), digest.data());
+                    return digest == image.sha256;
+                };
+                if (!verified(descriptor.image) || !std::ranges::all_of(program->libraries, verified)) continue;
             }
             if (match) {
                 match = nullptr; // Never resolve overlapping identities by list order.

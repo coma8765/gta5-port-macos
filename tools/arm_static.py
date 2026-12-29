@@ -10,6 +10,8 @@ from fex_regions_aot import decoder, valid_text_range
 
 
 MAX_DECODE_ATTEMPTS = 5_000_000
+MAX_METADATA_PROPOSALS = 1_000_000
+MAX_PROVIDER_PROPOSALS = 500_000
 
 _STOP = {CS_GRP_RET, CS_GRP_IRET, CS_GRP_INT, CS_GRP_PRIVILEGE}
 _TRAPS = {X86_INS_UD0, X86_INS_UD1, X86_INS_UD2, X86_INS_XABORT}
@@ -108,13 +110,13 @@ def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=
                 start = i
         return rows
 
-    def extend(batches):
+    def extend(batches, budget):
         roots = set()
         proposals = 0
         for batch in batches:
             for offset, source in batch:
                 proposals += 1
-                if proposals > 500000:
+                if proposals > budget:
                     raise ValueError('too many static seeds')
                 if type(offset) is not int or not isinstance(source, str) or not source:
                     raise ValueError('invalid static seed')
@@ -136,7 +138,7 @@ def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=
     follow(entry, 'entry')
     drain(optional=False)
     if not counts['capped']:
-        extend((seeds,))
+        extend((seeds,), MAX_METADATA_PROPOSALS)
     providers = tuple(providers)
     rows = snapshot()
     if providers:
@@ -144,7 +146,7 @@ def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=
             if counts['capped']:
                 break
             view = tuple(map(MappingProxyType, rows))
-            extend(provider(data, base, view) for provider in providers)
+            extend((provider(data, base, view) for provider in providers), MAX_PROVIDER_PROPOSALS)
             updated = snapshot()
             if rows == updated:
                 break

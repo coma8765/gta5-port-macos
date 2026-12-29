@@ -46,6 +46,34 @@ void expect_error(std::string_view reason, auto action) {
     throw std::runtime_error("expected failure: " + std::string(reason));
 }
 
+void image_formats(const fs::path& root) {
+    auto check = [](const fs::path& path, std::string_view reason) {
+        expect_error(reason, [&] { open_tree(path); });
+        expect_error(reason, [&] {
+            ImageFile(path).read([](const Bytes&) { throw std::runtime_error("unexpected_digest"); });
+        });
+    };
+    auto package = [&](const char* name, const char* magic, std::string_view reason) {
+        auto path = root / name;
+        write(path, magic);
+        check(path, reason);
+        fs::resize_file(path, snapshot_limit + 1);
+        check(path, reason);
+    };
+    package("first", "\x7f" "FIH", "unsupported_fih_package");
+    package("second", "\x7f" "LIH", "unsupported_lih_package");
+    if (open_tree(root)->read("first", 0, 4) != Bytes{0x7f, 'F', 'I', 'H'})
+        throw std::runtime_error("directory_data");
+
+    auto other = root / "other.pkg";
+    for (auto magic : {"\x7f" "FIX", "\x7f" "LIX", "\x7f" "XIH"}) {
+        write(other, magic);
+        fs::resize_file(other, snapshot_limit + 1);
+        check(other, "file_too_large");
+        fs::resize_file(other, 0);
+    }
+}
+
 void modules(const fs::path& root) {
     using namespace ps5::runtime;
     constexpr size_t chunk = 64u << 20, size = chunk + 1;
@@ -105,6 +133,7 @@ int main() try {
         fs::path path;
         ~Temp() { std::error_code ec; fs::remove_all(path, ec); }
     } temp{pattern};
+    image_formats(temp.path);
     modules(temp.path);
     auto image = temp.path / "image";
     write(image, "abc");

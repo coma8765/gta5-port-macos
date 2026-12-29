@@ -74,6 +74,7 @@ inline DtInit verify_init_tables(const loader::Mapping& main, std::span<const ui
     const auto& table = data_segment(last);
     DtInit init{main.bias + *module.init, return_pc, main.bias + *module.init + indirect,
                 text_begin, text_begin + text->filesz, {}, {}};
+    constexpr size_t max_init_targets = 1u << 20;
     for (auto slot = last; ; slot -= 8) {
         const auto pc = read(slot);
         if (pc == UINT64_MAX) {
@@ -84,7 +85,7 @@ inline DtInit verify_init_tables(const loader::Mapping& main, std::span<const ui
         }
         if (!pc || pc < init.text_begin || pc >= init.text_end)
             throw std::runtime_error("invalid_init_target");
-        if (slot - table.vaddr < 8 || init.targets.size() == loader::relocation_scan_limit)
+        if (slot - table.vaddr < 8 || init.targets.size() == max_init_targets)
             throw std::runtime_error("invalid_init_sentinel");
         init.targets.push_back(pc);
     }

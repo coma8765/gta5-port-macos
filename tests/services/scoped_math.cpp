@@ -24,6 +24,17 @@ int main() try {
     reject_power(INFINITY, 2, "unsupported_powf_arguments");
     reject_power(2, NAN, "unsupported_powf_arguments");
     reject_power(2, 256, "unsupported_powf_result");
+    using services::scoped_nearbyintf;
+    constexpr uint32_t down = 1u << 13, up = 2u << 13, truncate = 3u << 13;
+    check(scoped_nearbyintf(1.5f, 0) == 2 && scoped_nearbyintf(2.5f, 0) == 2);
+    check(scoped_nearbyintf(-1.25f, down) == -2 && scoped_nearbyintf(1.25f, up) == 2);
+    check(scoped_nearbyintf(-1.75f, truncate) == -1);
+    check(scoped_nearbyintf(0x1p-149f, up) == 1);
+    check(std::bit_cast<uint32_t>(scoped_nearbyintf(-0x1p-149f, down | 0x40)) == 0x80000000u);
+    check(scoped_nearbyintf(-INFINITY, up) == -INFINITY);
+    constexpr uint32_t payload = 0xffc00042u;
+    check(std::bit_cast<uint32_t>(scoped_nearbyintf(std::bit_cast<float>(payload), down)) == payload);
+
     auto engine = cpu::unicorn();
     engine->map(0x100000, 4096, 5);
     const auto thread = engine->create({.rip = 0x100000});
@@ -79,6 +90,12 @@ int main() try {
     classify32(0xff800000u, false, false, true);
     classify32(0xff800001u, true, false, false);
     classify32(0x7fc00000u, true, false, false);
+    const auto mxcsr = engine->jump_state(thread).mxcsr;
+    engine->set_double_result(thread, std::bit_cast<double>(0x12345678bf000000ull)); // low lane -0.5f
+    check(call("c+4r-T-tEIc") == sentinel);
+    check(std::bit_cast<uint64_t>(engine->double_arg(thread)) == 0x1234567880000000ull);
+    check(engine->jump_state(thread).mxcsr == mxcsr);
+    rejects("c+4r-T-tEIc", std::bit_cast<double>(0x123456787f800001ull), "unsupported_math_argument");
     check(!engine->began_execution());
     return 0;
 } catch (const std::runtime_error& error) {

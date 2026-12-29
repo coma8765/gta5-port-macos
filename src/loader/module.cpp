@@ -130,7 +130,34 @@ size_t symbol_count(const Module& m, Bytes file, const std::map<uint64_t, uint64
     throw std::runtime_error("invalid_gnu_hash");
 }
 
-constexpr std::string_view native_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+bool valid_name(std::string_view name) {
+    return !name.empty() && name != "." && name != ".." && name.find_first_not_of(
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+.-") == name.npos;
+}
+
+std::optional<NativeExports> native_exports(Bytes dynamic, Bytes strings) {
+    NativeExports out;
+    std::set<std::string> names;
+    for (size_t i = 0; i < dynamic.size(); i += 16) {
+        const auto tag = get(dynamic, i);
+        if (!tag) break;
+        // Reject mixed legacy and current module/export descriptors.
+        if (tag == 0x6100000d || tag == 0x61000013) return {};
+        if (tag != 0x61000043 && tag != 0x61000047) continue;
+        const auto value = get(dynamic, i + 8);
+        const auto id = value >> 48;
+        NativeExports::Tag entry{string_at(strings, uint32_t(value)), uint16_t(value >> 32)};
+        if (!valid_name(entry.name)) return {};
+        if (tag == 0x61000043) {
+            if (id || !out.module.name.empty()) return {};
+            out.module = entry;
+        } else if (id >= native_alphabet.size() || !names.insert(entry.name).second ||
+                   !out.libraries.emplace(id, entry).second) return {};
+    }
+    if (out.module.name.empty() || out.libraries.empty()) return {};
+    return out;
+}
+
 struct References {
     std::bitset<symbol_limit> used, called, eager;
     bool invalid{};
@@ -138,7 +165,7 @@ struct References {
 
 NativeImports native_imports(const Module& m, Bytes dynamic, Bytes strings, const References& refs) {
     NativeImports out;
-    if (m.elf_type != 0xfe10 || refs.invalid || !m.symbol_error.empty() || m.versioned) return {};
+    if ((m.elf_type != 0xfe10 && m.elf_type != 0xfe18) || refs.invalid || !m.symbol_error.empty() || m.versioned) return {};
     out.abi = m.abi;
     std::set<std::string> dependencies;
     // Only a module must immediately follow DT_NEEDED. Library IDs are global to this image.
@@ -154,15 +181,16 @@ NativeImports native_imports(const Module& m, Bytes dynamic, Bytes strings, cons
         const auto id = value >> 48;
         if (id >= native_alphabet.size()) return {};
         NativeImports::Tag entry{string_at(strings, uint32_t(value)), {}, uint16_t(value >> 32)};
-        if (entry.name.empty() || entry.name == "." || entry.name == ".." || entry.name.find_first_not_of(
-                "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+.-") != entry.name.npos)
-            return {};
+        if (!valid_name(entry.name)) return {};
         if (tag == 0x61000045) {
             entry.dependency = m.dependencies.at(next++);
             if (!dependencies.insert(entry.dependency).second || !out.modules.emplace(id, entry).second) return {};
         } else if (!out.libraries.emplace(id, entry).second) return {};
     }
-    if (out.modules.empty() || out.libraries.empty()) return {};
+    if (out.modules.empty() || out.libraries.empty()) {
+        // A self-contained shared library need not import anything.
+        if (m.elf_type != 0xfe18 || m.import_tag_count || !m.dependencies.empty()) return {};
+    }
     for (size_t i = 1; i < refs.used.size(); ++i) {
         if (!refs.used[i]) continue;
         if (i >= m.symbols.size()) return {};
@@ -258,14 +286,20 @@ void inventory(Module& m, Bytes file, Bytes dynamic, RelocationInventory* counts
     m.bind_now = tags.contains(24) || (tags[30] & 8) || (tags[0x6ffffffb] & 1);
     m.versioned = tags.contains(0x6ffffff0) || tags.contains(0x6ffffffc) || tags.contains(0x6ffffffe);
     Bytes strings;
+    const bool exports = m.elf_type == 0xfe18 && tags.contains(0x61000043) && tags.contains(0x61000047);
     if (!needed.empty() || tags.contains(14) || tags.contains(6))
         strings = table(5, 10);
+    if (exports && !m.ambiguous_symbols) {
+        try {
+            m.native_exports = native_exports(dynamic, strings.empty() ? table(5, 10) : strings);
+        } catch (const std::runtime_error&) {
+            // Invalid optional tag offsets must not discard the candidate inventory.
+        }
+    }
     if (tags.contains(14)) m.soname = string_at(strings, tags[14]);
     for (auto offset : needed) {
         auto dep = string_at(strings, get(dynamic, offset + 8));
-        if (dep.empty() || dep == "." || dep == ".." ||
-            dep.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+.-") != dep.npos)
-            throw std::runtime_error("unsafe_dependency");
+        if (!valid_name(dep)) throw std::runtime_error("unsafe_dependency");
         m.dependencies.push_back(dep);
         // Preserve the supported single-letter DT_NEEDED / module / library
         // triples. Adjacency alone never establishes a provider.
@@ -383,12 +417,11 @@ Module parse(Bytes file, bool main_program, RelocationInventory* counts, NativeI
     Wrapper wrapper(file);
     Bytes elf = wrapper.elf;
     auto type = get<uint16_t>(elf, 16);
-    // 0xfe18 was observed on nested libraries. Inventory only. The mapping
-    // planner requires ET_DYN before binding a dependency.
-    bool inventory_only = !main_program && type == 0xfe18;
+    // A native shared library can never be the main program.
+    bool native_library = !main_program && type == 0xfe18;
     if (get<uint32_t>(elf, 0) != 0x464c457f || elf[4] != 2 || elf[5] != 1 ||
         elf[6] != 1 || get<uint16_t>(elf, 18) != 62 ||
-        (type != 2 && type != 3 && type != 0xfe10 && !inventory_only))
+        (type != 2 && type != 3 && type != 0xfe10 && !native_library))
         throw std::runtime_error("unsupported_elf");
     auto count = get<uint16_t>(elf, 56);
     if (!count || count > 256 || get<uint16_t>(elf, 54) != 56 ||
@@ -454,9 +487,9 @@ Module inspect(Bytes file, bool main_program) {
     return parse(file, main_program, nullptr);
 }
 
-Module inspect_scoped(Bytes file, NativeImports& imports) {
+Module inspect_scoped(Bytes file, NativeImports& imports, bool main_program) {
     imports = {};
-    return parse(file, true, nullptr, &imports);
+    return parse(file, main_program, nullptr, &imports);
 }
 
 RelocationInventory count_relocations(Bytes file, NativeImports& imports) {

@@ -15,6 +15,7 @@
 #include "scoped_record.hpp"
 #include "scoped_growth.hpp"
 #include "scoped_bsearch.hpp"
+#include "scoped_finalize.hpp"
 #include "scoped_qsort.hpp"
 #include "scoped_np_callbacks.hpp"
 #include "scoped_json_init.hpp"
@@ -208,17 +209,6 @@ struct Progress {
     }
 };
 
-uint64_t replacement(const services::ScopedProcess& p, std::string_view nid) {
-    if (nid == "bzQExy189ZI") return p.initialize;
-    constexpr std::array<std::string_view, 4> heap_nids{
-        services::malloc_nid, services::free_nid, services::calloc_nid, services::realloc_nid};
-    for (size_t i = 0; i < heap_nids.size(); ++i)
-        if (nid == heap_nids[i]) return p.allocator[i];
-    for (size_t i = 0; i < p.operator_nids.size(); ++i)
-        if (nid == p.operator_nids[i]) return p.operators[i];
-    return 0;
-}
-
 void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartup& startup,
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
              const services::ScopedProcess& process, const content::Tree& tree,
@@ -334,7 +324,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         allowed.push_back({pc, pc + 1});
         if (binding->deferred || binding->required.module != "libc.prx") continue;
         const auto nid = std::string_view(binding->symbol).substr(0, 11);
-        if (const auto target = replacement(process, nid)) {
+        if (const auto target = process.replacement(nid)) {
             initial.install(engine, pc, target);
             allowed.push_back({pc + 14, pc + 15});
             if (nid == "bzQExy189ZI") init_trap = pc;
@@ -368,6 +358,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     static_assert(np_stub > ScopedJsonInit::stop(json_stub) + 1 && ScopedNotification::stop(np_stub) + 1 < callbacks + page);
     ScopedNotification::install(engine, np_stub);
     allowed.push_back({ScopedNotification::stop(np_stub), ScopedNotification::stop(np_stub) + 1});
+    ScopedFinalize finalize;
+    constexpr auto finalize_stub = callbacks + 0x240;
+    static_assert(finalize_stub > ScopedNotification::stop(np_stub) + 1 &&
+                  ScopedFinalize::stop(finalize_stub) + 1 < callbacks + page);
+    ScopedFinalize::install(engine, finalize_stub);
+    allowed.push_back({ScopedFinalize::stop(finalize_stub), ScopedFinalize::stop(finalize_stub) + 1});
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
@@ -612,6 +608,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (json_init.active()) throw std::runtime_error("checkpoint_pending_json_allocator");
         if (notifications.active()) throw std::runtime_error("checkpoint_pending_np_callback");
         if (sorts.active()) throw std::runtime_error("checkpoint_pending_qsort");
+        if (finalize.active()) throw std::runtime_error("checkpoint_pending_finalize");
         if (searches.active()) throw std::runtime_error("checkpoint_pending_bsearch");
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
@@ -792,6 +789,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             complete_service();
             continue;
         }
+        if (pc == ScopedFinalize::stop(finalize_stub)) {
+            progress.nid = services::cxa_finalize_nid;
+            if (!finalize.resume(cxx, engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
+            session.waits.wake();
+            if (thread != main_thread) ++progress.worker_calls;
+            complete_service();
+            continue;
+        }
         if (pc == ScopedBsearch::stop(search_stub)) {
             progress.nid = "NesIgTmfF0Q";
             if (!searches.resume(engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
@@ -805,6 +810,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             check(!notifications.active(thread), "unfinished_np_callback");
             check(!json_init.active(thread), "unfinished_json_allocator");
             check(!sorts.active(thread), "unfinished_qsort");
+            check(!finalize.active(thread), "unfinished_finalize");
             check(!searches.active(thread), "unfinished_bsearch");
             check(!growing.contains(thread), "unfinished_agc_growth");
             check(!bridge.active(), "worker_callback_active");
@@ -816,7 +822,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             ++progress.workers_exited;
         };
         if (pc == ScopedThreadExit::stop) {
-            check(!notifications.active(thread) && !json_init.active(thread) && !sorts.active(thread) && !searches.active(thread) && !growing.contains(thread) && !bridge.active(),
+            check(!notifications.active(thread) && !json_init.active(thread) && !sorts.active(thread) && !searches.active(thread) && !finalize.active(thread) && !growing.contains(thread) && !bridge.active(),
                   "unfinished_thread_exit_callback");
             auto value = context.exits.resume(engine, thread, regs);
             if (value) {
@@ -875,7 +881,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
         const bool growth_tail = !growing.empty() && growing.contains(thread) &&
             growing.at(thread).link.accepts(regs, progress.caller);
-        check(notifications.accepts(thread, regs, progress.caller) || json_init.accepts(thread, regs, progress.caller) ||
+        check(finalize.accepts(thread, regs, progress.caller) ||
+              notifications.accepts(thread, regs, progress.caller) || json_init.accepts(thread, regs, progress.caller) ||
               sorts.accepts(thread, regs, progress.caller) || context.exits.accepts(regs, progress.caller) ||
               growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) || (bridge.accepts_nested_call(regs) &&
               std::ranges::any_of(image.module.segments, [&](const auto& s) {
@@ -907,6 +914,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                       "invalid_scoped_init_env");
         }
         if (bridge.installed(pc)) {
+            if (nid == services::memalign_nid)
+                check(std::has_single_bit(regs.rdi), "invalid_guest_memalign");
             bridge.enter(pc, regs, progress.caller);
             complete_service();
             continue;
@@ -1655,6 +1664,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (!value && (op == services::scoped_posix::cond_signal ||
                                op == services::scoped_posix::cond_broadcast))
                     session.waits.notify_sleepers([&](uint64_t fs) { return posix.condition_signalled(fs); });
+            } else if (b.required.module == "libc.prx" && nid == services::cxa_finalize_nid) {
+                if (finalize.begin(cxx, engine, thread, regs, progress.caller, context.worker.bottom,
+                                   context.worker.top, finalize_stub)) continue;
+                value = regs.rax;
+            } else if (b.required.module == "libc.prx" && nid == services::bad_cast_d1_nid) {
+                objects.destroy_bad_cast(engine.memory(), regs.rdi);
+                value = regs.rax;
             } else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_cxx_nids, nid)) {
                 value = cxx.dispatch(nid, engine.memory(), regs);
                 if (!value && (nid == services::scoped_cxx_sync_nids[0] || nid == services::scoped_cxx_sync_nids[4]))

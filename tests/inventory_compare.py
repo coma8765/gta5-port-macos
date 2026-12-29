@@ -13,6 +13,9 @@ from plan import assemble, library
 sys.path.insert(0, str(tests.parent / "tools"))
 from inventory_compare import summarize
 
+sys.path.insert(0, str(tests / "runtime"))
+from native_libraries import callback_image, library as native_library
+
 probe, llvm = sys.argv[1:]
 tool = tests.parent / "tools" / "inventory_compare.py"
 
@@ -68,9 +71,11 @@ with tempfile.TemporaryDirectory() as scratch:
     for dep in deps:
         library(root, llvm, dep, ".text\nret")
 
-    def generate(count, *, eager_object=False):
+    def generate(count, *, eager_object=False, local_tls=False):
         first = (".data\n.type FirstImportXXXX,@object\n.quad FirstImportXXXX\n.text"
                  if eager_object else "call FirstImportXXXX@PLT")
+        if local_tls:
+            first = '.section .tbss,"awT",@nobits\nlocal: .zero 8\n.text\nlea local@TLSGD(%rip), %rdi'
         assemble(root, llvm, "app/eboot.bin", f"""
             .text
             .global _start
@@ -78,8 +83,8 @@ with tempfile.TemporaryDirectory() as scratch:
                 {first}
                 call ExitHandlerXXXX@PLT
                 ret
-        """, "-pie", "-Ttext=0x2000", "-z", "lazy", "--unresolved-symbols=ignore-all",
-                 "--no-as-needed", *deps[:3 * count])
+        """, "-shared" if local_tls else "-pie", "-e", "_start", "-Ttext=0x2000", "-z", "lazy",
+                 "--unresolved-symbols=ignore-all", "--no-as-needed", *deps[:3 * count])
         data = bytearray(entry.read_bytes())
         struct.pack_into("<H", data, 7, 0x209)
         struct.pack_into("<H", data, 16, 0xfe10)
@@ -131,6 +136,17 @@ with tempfile.TemporaryDirectory() as scratch:
     libc.write_bytes(valid)
     control = startup()
     assert control["deferred_slots"] == 1 and control["startup_issues"] == 0
+    # LLD emits a symbol-free DTPMOD64 for a local general-dynamic TLS access.
+    tls_image = generate(1, local_tls=True)
+    tls = json.loads(subprocess.check_output([probe, "--compare", source]))["bare"]
+    assert summarize(tls)["counts"]["tls_module"] == 1
+    slot, = (b for b in tls["bindings"] if b["type"] == 16)
+    assert slot["value"] == 1 and not slot["deferred"]
+    assert slot["selected"] is slot["required"] is None
+    assert startup("typed_plan", "native_tls_resolver_unverified")["rejected_slots"] == 0
+    struct.pack_into("<H", tls_image, 16, 3)
+    entry.write_bytes(tls_image)
+    assert compare(source)["bare"]["counts"]["rejected"] == 1
     wrong_abi = bytearray(lazy)
     struct.pack_into("<H", wrong_abi, 7, 0x309)
     entry.write_bytes(wrong_abi)
@@ -139,6 +155,36 @@ with tempfile.TemporaryDirectory() as scratch:
     gap = startup("typed_plan", "unresolved_symbol")
     assert gap["unresolved_eager_objects"] == gap["unresolved"] == gap["deferred_slots"] == 1
     assert "ZZZZZZZZZZZ" not in str(gap) and "eboot.bin" not in str(gap)
+    libc.unlink()
+
+    # Both importers use symbol index 1, in distinct import namespaces.
+    # Missing libc blocks startup but must not hide the complete binding plan.
+    guest = source / "Media/Modules/guest.prx"
+    guest.parent.mkdir(parents=True)
+    main = callback_image("guest", "guest")
+    struct.pack_into("<QQ", main, 64 + 112 + 32, 208, 208)
+    struct.pack_into("<QQ", main, 768 + 11 * 16, 24, 0)  # DT_BIND_NOW
+    entry.write_bytes(main)
+    child = native_library(init=False)
+    struct.pack_into("<QQ", child, 768 + 13 * 16, 24, 0)
+    guest.write_bytes(child)
+    mapped = startup("native_objects", "missing_native_libc")
+    assert mapped["eager"] == mapped["eager_slots"] == mapped["functions"] == 2, mapped
+    assert mapped["unqualified_dependencies"] == mapped["startup_issues"] == mapped["unresolved"] == 0
+    # Change just the imported libc symbol, not the similarly named guest export.
+    guest.write_bytes(child.replace(b"AEJdIVZTEmo#D#C", b"hEQ2Yi4PJXA#D#C"))
+    terminal = startup("native_objects", "missing_native_libc")
+    assert terminal["terminal"] == terminal["functions"] == 1, terminal
+    guest.write_bytes(child.replace(b"AEJdIVZTEmo#D#C", b"XXXXXXXXXXX#D#C"))
+    missing = startup("native_objects", "missing_native_libc")
+    assert missing["eager"] == 2 and missing["functions"] == missing["eager_slots"] == 1
+    assert missing["unresolved"] == missing["rejected_slots"] == missing["startup_issues"] == 1
+    libc.write_bytes(valid)
+    assert startup("typed_plan", "unresolved_symbol")["unresolved"] == 1
+    guest.write_bytes(child.replace(b"libc", b"rare"))
+    dependency = startup("typed_plan", "missing_dependency")
+    assert dependency["unqualified_dependencies"] == 1, dependency
+    guest.unlink()
     libc.unlink()
 
     pair = generate(2)
@@ -350,7 +396,7 @@ with tempfile.TemporaryDirectory() as scratch:
     entry.write_bytes(image)
     # Exceed the aggregate budget with two individually backed tables.
     with entry.open("r+b") as stream:
-        limit_end = start + ((1 << 20) + 1) * 24
+        limit_end = start + ((1 << 21) + 1) * 24
         stream.truncate(limit_end)
         stream.seek(64 + 32)
         stream.write(struct.pack("<QQ", limit_end, limit_end))

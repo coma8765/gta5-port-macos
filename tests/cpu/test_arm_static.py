@@ -1,17 +1,23 @@
 """Reachability and inventory tests using synthetic x86-64 bytes only."""
 from inspect import signature
+from itertools import chain, repeat
 from io import BytesIO
 from pathlib import Path
+import hashlib
+import json
 import sys
 import unittest
+import weakref
 from unittest.mock import patch
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+import arm_native
 from arm_native import candidates, continuations, emit, inventory
 from native_warm import StartupText
 from arm_static import discover
 from audit_static_candidates import audit
+import arm_prebuild
 from fex_regions_aot import LIMIT, valid_text_range
 
 
@@ -80,6 +86,31 @@ class StaticProgram(unittest.TestCase):
             for pc in (BASE-1, BASE, BASE+len(data)):
                 with self.assertRaises(ValueError):
                     inventory([dict(pc=pc, hex='90', retired=1)], 1, image=image)
+
+    def test_bounded_details_and_repeatable_emission(self):
+        # More than two full blocks. Verify eviction across repeated emission
+        # and the same PCs with different memory operands.
+        raw = '48 8b 47 08 48 03 47 10 48 89 47 18 ' * 64 + 'c3'
+        rows = self.rows(raw)
+        references = []
+        disasm = arm_native.decoder.disasm
+
+        def track(*args):
+            for insn in disasm(*args):
+                references.append(weakref.ref(insn))
+                yield insn
+
+        with patch.object(arm_native.decoder, 'disasm', track):
+            plan = inventory(rows, len(rows))
+            self.assertTrue(references)
+            self.assertFalse(any(ref() for ref in references))
+            output = list(emit(*plan, resume_all=True))
+            self.assertLessEqual(sum(ref() is not None for ref in references), 64)
+            other = inventory(self.rows(raw.replace('47 08', '47 20')), len(rows))
+            for (blocks, _, _), displacement in ((plan, 8), (other, 32)):
+                first, *_ = blocks[BASE][0]
+                self.assertEqual(first.operands[1].mem.disp, displacement)
+            self.assertEqual(output, list(emit(*plan, resume_all=True)))
 
     def test_conflicts_and_checked_interiors(self):
         def trained(offset, raw):
@@ -154,6 +185,21 @@ class StaticProgram(unittest.TestCase):
         self.assertEqual(set(blocks), {BASE, BASE+2})
         self.assertEqual([(pc, data.hex()) for pc, data in spans], [(BASE, '90'), (BASE+2, '31c0c3')])
 
+    def test_independent_metadata_and_provider_limits(self):
+        # Repeated proposals still spend the row budget before deduplication.
+        def batch(count):
+            return chain(repeat((1, 'relative'), count - 1), [(2, 'init+symbol')])
+
+        rows = self.rows('c3 c3 c3', seeds=batch(1_000_000),
+                         providers=[lambda *_: batch(500_000)])
+        self.assertEqual([r['sources'] for r in rows],
+                         [('entry',), ('relative',), ('init+symbol',)])
+        with self.assertRaisesRegex(ValueError, 'too many static seeds'):
+            self.rows('c3 c3 c3', seeds=batch(1_000_001))
+        with self.assertRaisesRegex(ValueError, 'too many static seeds'):
+            self.rows('c3 c3 c3', providers=[lambda *_: batch(500_000),
+                                             lambda *_: [(0, 'extra')]])
+
     def test_expanded_instruction_budget(self):
         for operation in (discover, audit):
             self.assertEqual(signature(operation).parameters["limit"].default, 5_000_000)
@@ -212,6 +258,78 @@ class StaticProgram(unittest.TestCase):
         for image in ('b8 01 00 00 00 eb fa', '75 02 b8 01 c3 00 00 c3'):
             with self.assertRaisesRegex(ValueError, 'overlapping'):
                 self.rows(image)
+
+
+class LibraryInputs(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.row = dict(index=1, base=BASE + 16, entry=BASE + 17, sha256='a'*64)
+        for index in (1, 2):
+            for name in ('image', 'callbacks', 'tables', 'seeds'):
+                self.write(f'{index}.{name}', b'abc')
+
+    def write(self, name, data):
+        path = self.root / name
+        path.write_bytes(data)
+        path.chmod(0o600)
+
+    def parse(self, rows, version=1):
+        self.write('manifest.json', json.dumps(dict(version=version, libraries=rows)).encode())
+        return arm_prebuild.read_libraries(self.root, BASE, 16)
+
+    def test_mapping_order_identity_and_all_sidecars(self):
+        self.assertFalse(self.parse([]))
+        lower = dict(self.row, index=2, base=BASE-4, entry=BASE-3)
+        first, second = self.parse([self.row, lower])
+        self.assertEqual([first.base, second.base], [BASE+16, BASE-4])
+        original = first.identity()
+        for name in ('image', 'callbacks', 'tables', 'seeds'):
+            self.write('1.'+name, b'xyz')
+            self.assertNotEqual(original, first.identity())
+            self.write('1.'+name, b'abc')
+        for field in (dict(entry=BASE+16), dict(sha256='b'*64), dict(base=BASE+17)):
+            changed, = self.parse([dict(self.row, **field)])
+            self.assertNotEqual(original, changed.identity())
+
+    def test_checked_only_library_retains_identity(self):
+        # UD2 has no native lowering. Only the main image must yield a graph.
+        code = bytes.fromhex('0f 0b')
+        for name in ('callbacks', 'tables', '1.callbacks', '1.tables'):
+            self.write(name, b'')
+        self.write('1.seeds', b'elf no-unwind-header\n')
+        self.write('1.image', code)
+        self.write('image', bytes.fromhex('eb 00 c3'))
+        images = self.parse([dict(self.row, entry=self.row['base'])])
+        header = self.root / 'program.hpp'
+        arm_prebuild.generate_images(header, self.root / 'image', BASE, BASE, False, (), {}, images)
+        self.assertTrue((self.root / '0/entries.inc').read_text())
+        for name in ('entries.inc', 'spans.inc'):
+            self.assertEqual((self.root / '1' / name).read_bytes(), b'')
+        self.assertIn(f"library_{images[0].base},", header.read_text())
+        digest = ','.join(map(str, hashlib.sha256(code).digest()))
+        self.assertIn(digest, (self.root / '1/program.hpp').read_text())
+        with self.assertRaisesRegex(arm_prebuild.Failure, 'static_generation_failed'):
+            arm_prebuild.generate_images(self.root / 'bad.hpp', self.root / '1.image',
+                                         BASE, BASE, False, (), {}, [])
+
+    def test_invalid_manifest(self):
+        for changes in (dict(index=2), dict(index=True), dict(base=BASE+15),
+                        dict(base=LIMIT-1, entry=LIMIT-1), dict(entry=BASE+19),
+                        dict(entry=BASE+15), dict(sha256='not-a-digest'), dict(path='../')):
+            with self.subTest(changes=changes), self.assertRaises(arm_prebuild.Failure):
+                self.parse([dict(self.row, **changes)])
+        with self.assertRaises(arm_prebuild.Failure):
+            self.parse([self.row, dict(self.row, index=2)])
+        with self.assertRaises(arm_prebuild.Failure):
+            self.parse([], version=2)
+        self.write('manifest.json', b'{"version":1,"libraries":[],"libraries":[]}')
+        with self.assertRaises(arm_prebuild.Failure):
+            arm_prebuild.read_libraries(self.root, BASE, 16)
+        (self.root / '1.image').chmod(0o644)
+        with self.assertRaisesRegex(arm_prebuild.Failure, 'unsafe_static_cache'):
+            self.parse([self.row])
 
 
 if __name__ == '__main__':

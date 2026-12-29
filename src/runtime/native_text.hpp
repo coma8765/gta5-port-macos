@@ -1,7 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include "cpu/native_program.hpp"
-#include "ps5/loader.hpp"
+#include "loader/internal.hpp"
 #include "runtime/module_read.hpp"
 #include "runtime/selected_executable.hpp"
 
@@ -27,21 +28,9 @@ struct NativeText {
     }
 };
 
-// The picker pins the entire file. The owner validates the effective RX bytes
-// again at admission. Both digests derive from the same bounded snapshot.
-inline NativeText native_text(const content::Tree& tree, std::optional<std::string_view> selected = {},
-                              loader::NativeImports* imports = nullptr,
-                              content::Bytes* tables = nullptr) {
-    const auto entry = content::describe(tree).entry;
-    NativeText text;
-    text.snapshot = read_entry_snapshot(tree, entry);
+inline void extract_native_ranges(NativeText& text, content::Bytes* tables) {
     const auto& file = text.snapshot;
-    text.executable_sha256 = source_sha256(file);
-    if (selected && *selected != text.executable_sha256)
-        throw std::runtime_error("selected_executable_changed");
-    text.image = loader::inspect_main(entry, file, imports);
     const auto& image = text.image;
-    text.entry = image.bias + image.module.entry;
     uint64_t remaining = cpu::arm_native::max_text_bytes;
     bool found = false;
     for (const auto& segment : image.module.segments) {
@@ -80,7 +69,8 @@ inline NativeText native_text(const content::Tree& tree, std::optional<std::stri
             segment.filesz > remaining || segment.offset > file.size() ||
             segment.filesz > file.size() - segment.offset)
             throw std::runtime_error("invalid_text_range");
-        if (image.module.elf_type == 0xfe10 && begin != segment.vaddr)
+        if ((image.module.elf_type == 0xfe10 || image.module.elf_type == 0xfe18) &&
+            begin != segment.vaddr)
             throw std::runtime_error("unsupported_text_alignment");
         if (shared) throw std::runtime_error("shared_text_page");
         remaining -= segment.filesz;
@@ -91,6 +81,61 @@ inline NativeText native_text(const content::Tree& tree, std::optional<std::stri
         found |= text.entry >= base && text.entry - base < segment.filesz;
     }
     if (!found) throw std::runtime_error("invalid_entry");
+}
+
+// The picker pins the entire file. The owner validates the effective RX bytes
+// again at admission. Both digests derive from the same bounded snapshot.
+inline NativeText native_text(const content::Tree& tree, std::optional<std::string_view> selected = {},
+                              loader::NativeImports* imports = nullptr,
+                              content::Bytes* tables = nullptr) {
+    const auto entry = content::describe(tree).entry;
+    NativeText text;
+    text.snapshot = read_entry_snapshot(tree, entry);
+    const auto& file = text.snapshot;
+    text.executable_sha256 = source_sha256(file);
+    if (selected && *selected != text.executable_sha256)
+        throw std::runtime_error("selected_executable_changed");
+    text.image = loader::inspect_main(entry, file, imports);
+    text.entry = text.image.bias + text.image.module.entry;
+    extract_native_ranges(text, tables);
     return text;
+}
+
+// Hold only application snapshots alongside the main executable. The loader
+// and emitter must see identical bytes even if the source changes mid-read.
+inline void native_libraries(const content::Tree& tree, const NativeText& main, auto emit) {
+    if (main.image.module.elf_type != 0xfe10) return;
+    auto requested = [&](const std::string& dep) {
+        return dep.ends_with(".prx") && tree.stat("Media/Modules/" + dep).has_value();
+    };
+    if (std::ranges::none_of(main.image.module.dependencies, requested)) return;
+    uint64_t remaining = module_read_budget - main.snapshot.size();
+    std::map<std::string, content::Bytes, std::less<>> files;
+    auto images = loader::inspect_application_mappings(main.image.name,
+        [&](std::string_view path) -> std::optional<content::Bytes> {
+            if (path == main.image.name) return main.snapshot;
+            auto data = read_planned_module(tree, path, remaining);
+            if (data && path.starts_with("Media/Modules/")) files.emplace(path, *data);
+            return data;
+        });
+    if (files.empty()) throw std::runtime_error("application_discovery_unavailable");
+    for (const auto& image : images)
+        for (const auto& dep : image.module.dependencies)
+            if (requested(dep) && !files.contains("Media/Modules/" + dep))
+                throw std::runtime_error("unverified_application_library");
+
+    for (size_t i = 1; i < images.size(); ++i) {
+        NativeText text;
+        text.image = std::move(images[i]);
+        const auto& image = text.image;
+        text.snapshot = std::move(files.at(image.name));
+        text.executable_sha256 = source_sha256(text.snapshot);
+        if (image.module.init) text.entry = image.bias + *image.module.init;
+        else if (!image.functions.empty()) text.entry = image.exports.at(*image.functions.begin());
+        else throw std::runtime_error("invalid_entry");
+        content::Bytes tables;
+        extract_native_ranges(text, &tables);
+        emit(i, text, tables);
+    }
 }
 }

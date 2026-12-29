@@ -154,8 +154,12 @@ runtime base and the absolute entry PC. There is no profile or trace input.
   Include any additional inputs affecting generation in the worker cache
   identity when wiring providers into the launcher. Skip unproven targets.
 - Entry traversal runs first, followed by seeds and then provider rounds.
-  Each batch is bounded to 500,000 proposals, deduplicated and sorted before
-  traversal. An established instruction wins over an optional interior or
+  Metadata admits up to 1,000,000 distinct starts per image. Above 500,000
+  provenance rows, the extractor combines labels at each offset. If the
+  distinct-start limit is exceeded, it reports overflow and emits no starts.
+  Providers share a separate 500,000-proposal budget per round. Each
+  batch is deduplicated and sorted before traversal.
+  An established instruction wins over an optional interior or
   crossing start. Out-of-range optional starts are skipped. Mandatory
   overlaps still fail. One decode budget covers all paths. Stop at a fixed
   point or after eight rounds. Check `stats['capped']` for incomplete work

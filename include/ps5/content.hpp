@@ -30,9 +30,14 @@ inline constexpr uint64_t snapshot_limit = 256u << 20;
 Bytes read_snapshot(const Tree&, std::string_view path, uint64_t size,
                     const std::function<void(size_t)>& progress = {});
 
+struct PackageVersions {
+    std::string content, sdk, required_system;
+};
 // Ordinary app directories take precedence. For a split install, open
 // its parent to expose source/{eboot.bin,sce_module} alongside app0/*.
-std::shared_ptr<const Tree> open_tree(const std::filesystem::path&);
+// Optional diagnostics on unsupported FIH/LIH input only. No launch authority.
+std::shared_ptr<const Tree> open_tree(const std::filesystem::path&,
+                                     std::optional<PackageVersions>* versions = nullptr);
 // Require a directory even if the named source changes before open.
 std::shared_ptr<const Tree> open_directory(const std::filesystem::path&);
 

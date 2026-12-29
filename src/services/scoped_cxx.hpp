@@ -23,6 +23,9 @@ inline constexpr std::array<std::string_view, 18> scoped_cxx_nids{
     "kALvdgEv5ME", "9nf8joUTSaQ"
 };
 
+inline constexpr std::string_view cxa_finalize_nid = "H2e8t5ScQGc";
+inline constexpr std::string_view bad_cast_d1_nid = "47RvLSo2HN8";
+
 // Serialized startup only. No host callbacks, locks, or process exit handlers.
 // ABI references below are boykopovar/AnyPS5 7251c7a8 core/libs/prx/libc/src.
 class ScopedCxx {
@@ -88,6 +91,21 @@ public:
             return record;
         }
         return std::nullopt;
+    }
+
+    // AnyPS5 RuntimeSupport.cpp:135. A null DSO drains C++ registrations,
+    // never the separate plain atexit hook. Commit only after staging the
+    // checked frame and before the first guest callback instruction.
+    bool finalize_next(uint64_t dso, auto stage) {
+        for (auto it = exits.end(); it != exits.begin();) {
+            --it;
+            if (!it->takes_argument || (dso && it->dso != dso)) continue;
+            if (!executable(it->callback)) throw std::runtime_error("invalid_scoped_exit_callback");
+            stage(*it);
+            exits.erase(it);
+            return true;
+        }
+        return false;
     }
 
     const std::array<uint64_t, 10>& allocator_callbacks() const { return heap_api; }

@@ -1,6 +1,7 @@
 #include "ps5/loader.hpp"
 #include "../../experiments/live/offline_dependencies.hpp"
 #include "loader/native_imports.hpp"
+#include "loader/internal.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -129,6 +130,59 @@ static void rejected(const Binding& b, std::string_view reason) {
     check(b.decision == BindingDecision::rejected && !b.deferred);
     check(!b.selected && b.provider.empty() && b.value == 0);
     check(b.reason == reason);
+}
+
+static void check_tls_module() {
+    // Model an already mapped native graph. Non-TLS dependencies keep their indices.
+    Plan graph;
+    for (auto name : {"entry", "no_tls", "child"}) {
+        Mapping image;
+        image.name = name;
+        image.bias = (graph.modules.size() + 1) * 0x10000;
+        auto& m = image.module;
+        m.elf_type = graph.modules.empty() ? 0xfe10 : 0xfe18;
+        m.abi = 0x209;
+        m.segments.push_back({0, 0, 0, 64, 6});
+        if (image.name != "no_tls") {
+            m.tls = Segment{0, 32, 0, 16, 4, 8};
+            m.relocations.push_back({8, 0, 16, 0, false});
+        }
+        graph.modules.push_back(std::move(image));
+    }
+    auto linked = graph;
+    link(linked, {}, {}, {});
+    check(linked.blockers.empty() && linked.bindings.size() == 2);
+    for (size_t n : {0, 1}) {
+        const auto& b = linked.bindings[n];
+        const auto& image = graph.modules[2*n];
+        check(b.decision == BindingDecision::tls_module && b.value == 2*n + 1);
+        check(!b.selected && !b.deferred && b.provider == image.name && b.target == image.bias + 8);
+    }
+    auto reject = [&](auto change, std::string_view reason = "unsupported_relocation") {
+        auto plan = graph;
+        change(plan.modules.back().module);
+        link(plan, {}, {}, {});
+        check(!plan.blockers.empty());
+        rejected(plan.bindings.back(), reason);
+    };
+    reject([](Module& m) { m.tls.reset(); });
+    reject([](Module& m) { m.tls->memsz = 0; });
+    reject([](Module& m) { m.abi = 0; });
+    reject([](Module& m) { m.elf_type = 3; });
+    reject([](Module& m) { m.relocations[0].symbol = 1; });
+    reject([](Module& m) { m.relocations[0].plt = true; });
+    reject([](Module& m) { m.relocations[0].addend = -1; });
+    reject([](Module& m) { m.relocations[0].type = 17; });
+    reject([](Module& m) { m.relocations[0].vaddr = 57; }, "invalid_relocation_target");
+    reject([](Module& m) { m.segments[0].flags = 4; }, "invalid_relocation_target");
+    reject([](Module& m) { m.relocations.push_back({15, 0, 16, 0, false}); },
+           "overlapping_relocations");
+    reject([](Module& m) { m.compact_relative = true; m.relative.push_back({1, 0}); },
+           "overlapping_relocations");
+    LinkOptions invalid;
+    invalid.scoped_native = true;
+    link(graph, invalid, {}, {});
+    rejected(graph.bindings.back(), "invalid_import_metadata");
 }
 
 static void check_legacy(const Files& files, const fs::path& root) {
@@ -305,6 +359,115 @@ static void check_pointer(const fs::path& root) {
         check(b.selected && b.selected->identity.kind == SymbolKind::data && b.selected->address == data.address);
         check_word(memory, b.target, data.address);
     }
+}
+
+static void check_scoped_link(const fs::path& root) {
+    // Reuse the generated provider but add a nested system call. Its raw
+    // spelling is also a main-image import from a different source.
+    Plan graph;
+    graph.modules.resize(2);
+    auto& main = graph.modules.front();
+    auto& child = graph.modules.back();
+    main.name = "eboot.bin";
+    main.bias = 0x800000;
+    main.module = inspect_scoped(load(root / "scoped"), main.native_imports);
+    child.name = "Media/Modules/audio.prx";
+    child.bias = 0x50000000;
+    child.module = inspect_scoped(load(root / "guest-provider"), child.native_imports, false);
+    main.module.candidates.push_back({"audio.prx", child.name, {}, {}, 0x209, {}});
+    for (const auto& s : child.module.symbols) {
+        if (!s.section) continue;
+        child.exports.emplace(s.name, child.bias + s.value);
+        if ((s.info & 15) == 2) child.functions.insert(s.name);
+    }
+    auto& m = child.module;
+    const auto index = uint32_t(m.symbols.size());
+    m.symbols.push_back({"PrintNumber#-#-", 0, 0, 0, 0x12, 0});
+    m.dependencies.push_back("system.prx");
+    m.candidates.push_back({"system.prx", "system.prx", "missing_dependency", {}, 0, {}});
+    m.relocations = {{0x3590, 0, 7, index, true}};
+    child.native_imports.modules[63] = {"System", "system.prx", 0x101};
+    child.native_imports.libraries[63] = {"SystemLibrary", {}, 2};
+    child.native_imports.symbols.push_back({"PrintNumber", 63, 63, 2, false, index});
+
+    LinkOptions options;
+    options.scoped_native = true;
+    options.native_dependencies.push_back({"system.prx", "System", "SystemLibrary", 0x101, 2,
+        0x209, NativeStartup::stateless, {{"PrintNumber", SymbolKind::function, 0x60000000}}});
+    auto bind = [&] {
+        auto result = graph;
+        link(result, options, {}, result.modules.front().native_imports);
+        return result;
+    };
+    auto result = bind();
+    check(result.blockers.empty() && result.bindings.size() == 6);
+    check(result.stateless_dependencies == std::set<std::string>{"system.prx"});
+    for (const auto& b : result.bindings) {
+        check(b.decision == BindingDecision::bound && b.selected);
+        if (b.module == child.name) {
+            check(b.provider == "runtime" && b.value == 0x60000000);
+            check(b.required.module == "system.prx" && b.selected->source == ProviderSource::runtime);
+        } else {
+            check(b.provider == child.name && b.selected->source == ProviderSource::guest);
+            check(b.required.module == "audio.prx");
+            const auto suffix = b.symbol.ends_with("#a#-") ? "#-#A" : "#D#A";
+            check(b.value == child.exports.at(b.symbol.substr(0, 11) + suffix));
+        }
+    }
+    // Two paths to one guest library use different IDs for the same pair.
+    auto diamond = graph;
+    diamond.modules.emplace_back();
+    auto& leaf = diamond.modules.back();
+    leaf.name = "Media/Modules/time.prx";
+    leaf.bias = 0x51000000;
+    leaf.module = inspect_scoped(load(root / "guest-provider"), leaf.native_imports, false);
+    leaf.module.native_exports->module.name = "Clock";
+    leaf.module.native_exports->libraries.at(3).name = "ClockLibrary";
+    leaf.module.relocations.clear();
+    leaf.exports.emplace("PrintNumber#D#A", leaf.bias + leaf.module.entry);
+    leaf.functions.emplace("PrintNumber#D#A");
+    auto request = [&](Mapping& caller, uint8_t id) {
+        auto& image = caller.module;
+        image.dependencies.push_back("time.prx");
+        image.candidates.push_back({"time.prx", leaf.name, {}, {}, 0x209, {}});
+        const auto symbol = uint32_t(image.symbols.size());
+        const char letter = native_alphabet[id];
+        image.symbols.push_back({std::string("PrintNumber#") + letter + "#" + letter,
+                                 0, 0, 0, 0x12, 0});
+        image.segments.push_back({0, 0x8000, 0, 8, 6});
+        image.relocations.push_back({0x8000, 0, 7, symbol, true});
+        caller.native_imports.modules[id] = {"Clock", "time.prx", 0x102};
+        caller.native_imports.libraries[id] = {"ClockLibrary", {}, 7};
+        caller.native_imports.symbols.push_back({"PrintNumber", id, id, 2, false, symbol});
+    };
+    request(diamond.modules[0], 1);
+    request(diamond.modules[1], 2);
+    link(diamond, options, {}, diamond.modules.front().native_imports);
+    check(diamond.blockers.empty() && diamond.bindings.size() == 8);
+    check(diamond.bindings[5].symbol == "PrintNumber#B#B");
+    check(diamond.bindings[7].symbol == "PrintNumber#C#C");
+    for (auto i : {5, 7})
+        check(diamond.bindings[i].provider == leaf.name &&
+              diamond.bindings[i].value == leaf.exports.at("PrintNumber#D#A"));
+
+    auto& system = options.native_dependencies.front();
+    system.exports.clear();
+    auto lazy = bind();
+    check(lazy.blockers.empty() && lazy.bindings.back().deferred && !lazy.bindings.back().selected);
+    m.bind_now = true;
+    rejected(bind().bindings.back(), "unresolved_symbol");
+    m.bind_now = false;
+    system.exports.push_back({"PrintNumber", SymbolKind::function, main.bias + main.module.entry});
+    check(bind().blockers.at(0) == "invalid_provider_address");
+    system.exports.front().address = 0x60000000;
+    ++system.library_bits;
+    check(bind().blockers.at(0) == "version_mismatch");
+    --system.library_bits;
+    options.native_dependencies.push_back({"audio.prx", "AudioModule", "AudioLibrary"});
+    check(bind().blockers.at(0) == "ambiguous_dependency");
+    options.native_dependencies.pop_back();
+    child.exports.erase("PrintNumber#D#A");
+    check(bind().blockers.at(0) == "unresolved_symbol");
 }
 
 static void check_typed_calls(const fs::path& root) {
@@ -513,6 +676,84 @@ static void check_native_profile(const fs::path& root) {
     check(build(files, options).blockers.at(0) == "ambiguous_native_tags");
 }
 
+static void check_application_library(const fs::path& root) {
+    LinkOptions options;
+    options.scoped_native = true;
+    NativeImports imports;
+    inspect_scoped(load(root / "scoped"), imports);
+    Mapping guest;
+    guest.name = "Media/Modules/audio.prx";
+    guest.module = inspect_scoped(load(root / "guest-provider"), guest.native_imports, false);
+    auto match = [&] { return match_application_library(guest, imports, "audio.prx", options); };
+    check(imports.valid && guest.native_imports.valid && match().empty());
+    // An absolute marker may sit inside the executable range by value.
+    // Retain the symbol without publishing an address or callable entry.
+    auto original = guest;
+    index_exports(original);
+    const auto index = uint32_t(guest.module.symbols.size());
+    guest.module.symbols.push_back({"MarkerValue#D#A", guest.module.entry, 0, 0xfff1, 0x10, 0});
+    check(match().empty());
+    auto mapped = guest;
+    index_exports(mapped);
+    const auto& marker = mapped.module.symbols.at(index);
+    check(!mapped.exports.contains(marker.name) && !mapped.callable(marker.name));
+    check(mapped.exports == original.exports && guest_exports(mapped).size() == original.exports.size());
+    check(mapped.callable("PrintNumber#D#A").has_value());
+    auto reject = [](Mapping image) {
+        try {
+            index_exports(image);
+        } catch (const std::runtime_error& e) {
+            return std::string_view(e.what()) == "unsupported_export";
+        }
+        return false;
+    };
+    auto& extra = guest.module.symbols.back();
+    guest.module.relocations.push_back({0, 0, 1, index, false});
+    check(reject(guest));
+    guest.module.relocations.pop_back();
+    extra.section = 0xfff2;
+    check(reject(guest));
+    extra.section = 0xfff1;
+    extra.size = 1;
+    check(reject(guest));
+    extra.size = 0;
+    extra.info = 0x12;
+    check(reject(guest));
+    extra.info = 0x10;
+    guest.module.elf_type = 3;
+    check(reject(guest));
+    guest.module.elf_type = 0xfe18;
+    extra.name = guest.module.symbols.at(1).name;
+    check(match() == "duplicate_export");
+    guest.module.symbols.at(1).name = "UnusedValue#D#A";
+    check(match() == "unresolved_symbol");
+    guest.module.symbols.at(1).name = extra.name;
+    guest.module.symbols.pop_back();
+    options.scoped_native = false;
+    check(match() == "unsupported_library_type");
+    options.scoped_native = true;
+    options.native_dependencies.push_back({"audio.prx", "AudioModule", "AudioLibrary"});
+    check(match() == "ambiguous_dependency");
+    options.native_dependencies.clear();
+    auto& tags = *guest.module.native_exports;
+    ++tags.module.version;
+    check(match() == "version_mismatch");
+    --tags.module.version;
+    ++tags.libraries.at(3).version;
+    check(match() == "version_mismatch");
+    --tags.libraries.at(3).version;
+    guest.name = "sce_module/audio.prx";
+    check(match() == "unsupported_library_type");
+    guest.name = "Media/Modules/audio.prx";
+    auto& symbol = guest.module.symbols.at(1);
+    symbol.info ^= 3;
+    check(match() == "symbol_kind_mismatch");
+    symbol.name.back() = 'B';
+    check(match() == "unresolved_symbol");
+    guest.module = inspect_scoped(load(root / "provider"), guest.native_imports, false);
+    check(match() == "invalid_native_tags");
+}
+
 static void check_scoped_native(const fs::path& root) {
     Files files{{"eboot.bin", load(root / "scoped")}};
     LinkOptions options;
@@ -636,6 +877,24 @@ static void check_scoped_native(const fs::path& root) {
     check(missing.stateless_dependencies.empty() &&
           missing.blockers.at(0) == "eboot.bin:unsupported_library_type:sce_module/audio.prx");
     for (const auto& b : missing.bindings) check(!b.selected && b.deferred == (b.type == 7));
+    auto provider = [&](const char* name) {
+        auto graph = files;
+        graph.at("sce_module/audio.prx") = load(root / name);
+        auto plan = build(graph, empty);
+        check(plan.modules.size() == 1 && plan.blockers == missing.blockers);
+        const auto& candidate = plan.modules.front().module.candidates.at(0);
+        check(candidate.soname.empty() && candidate.reason == "unsupported_library_type");
+        return candidate.native_exports;
+    };
+    auto tags = provider("provider");
+    check(tags && tags->module.name == "AudioModule" && tags->module.version == 0x102);
+    check(tags->libraries.size() == 2 && tags->libraries.at(3).name == "AudioLibrary" &&
+          tags->libraries.at(3).version == 7 && tags->libraries.at(63).name == "TimeLibrary" &&
+          tags->libraries.at(63).version == 9);
+    for (auto name : {"provider-duplicate", "provider-legacy", "provider-missing", "provider-id",
+                      "provider-wide", "provider-collision", "provider-alias", "provider-offset",
+                      "provider-unsafe"})
+        check(!provider(name));
     files["sce_module/audio.prx"][8] ^= 1;
     check(build(files, full).blockers.at(0) == "abi_mismatch");
     files["sce_module/audio.prx"][8] ^= 1;
@@ -653,6 +912,54 @@ static void check_scoped_native(const fs::path& root) {
     files.erase("audio.prx");
     files.erase("fakelib/audio.sprx");
     check(build(files, empty).blockers.at(0) == "eboot.bin:missing_dependency:audio.prx");
+}
+
+static void check_scoped_services(const fs::path& root) {
+    LinkOptions options;
+    options.scoped_native = true;
+    options.native_dependencies.push_back({"libSceRtc.prx", "libSceRtc", "libSceRtc", 257, 1, 0x209,
+        NativeStartup::stateless, {{"AnotherCall", SymbolKind::function, 0x71000000}}});
+    ps5::runtime::live_profile::add_offline_dependencies(options);
+    ps5::runtime::live_profile::extend_scoped_dependencies(options);
+    auto trial = [&](const char* name) {
+        return build({{"eboot.bin", load(root / name)}}, options);
+    };
+    auto lazy = [&](const char* fixture, const char* service) {
+        const auto plan = trial(fixture);
+        check(plan.blockers.empty() && plan.bindings.size() == 2);
+        check(plan.stateless_dependencies == std::set<std::string>{
+            service, "libSceRtc.prx", "libSceAudio3d.prx", "libSceRandom.prx"});
+        for (const auto& b : plan.bindings)
+            check(b.type == 7 && b.required.module == service && b.required.version == "257/1" &&
+                  b.decision == BindingDecision::deferred && b.deferred && !b.selected && !b.value &&
+                  b.reason == "unresolved_symbol");
+    };
+    lazy("services", "libSceRemoteplay.prx");
+    lazy("rudp", "libSceRudp.prx");
+    const auto rtc = trial("services-rtc");
+    check(rtc.blockers.empty() && std::ranges::any_of(rtc.bindings, [](const auto& b) {
+        return b.required.module == "libSceRtc.prx" && b.selected && b.selected->address == 0x71000000;
+    }));
+    for (auto name : {"services-now", "services-data", "services-audio",
+                      "rudp-unused", "rudp-data", "rudp-now"})
+        check(trial(name).blockers.at(0) == "unsupported_native_startup");
+    check(trial("services-cross").blockers.at(0) == "module_mismatch");
+    for (auto name : {"libSceRemoteplay.prx", "libSceRtc.prx", "libSceAudio3d.prx", "libSceRudp.prx"}) {
+        const auto fixture = std::string_view(name) == "libSceRudp.prx" ? "rudp" : "services";
+        auto& catalog = options.native_dependencies;
+        auto dep = std::ranges::find(catalog, name, &NativeDependency::dependency);
+        check(dep != catalog.end());
+        ++dep->module_bits;
+        check(trial(fixture).blockers.at(0) == "version_mismatch");
+        --dep->module_bits;
+        auto guest = load(root / name);
+        guest[7] = 9;
+        guest[8] = 2;
+        guest[16] = 0x18;
+        guest[17] = 0xfe;
+        check(build({{"eboot.bin", load(root / fixture)}, {"sce_module/" + std::string(name), guest}},
+                    options).blockers.at(0) == "ambiguous_dependency");
+    }
 }
 
 static void check_offline(const fs::path& root) {
@@ -922,38 +1229,47 @@ static void check_compact(const fs::path& root) {
         check(small.blockers.empty() && !small.modules.at(0).module.compact_relative);
         check(small.bindings.size() == count && small.bindings.front().decision == BindingDecision::relative);
     }
+    constexpr size_t limit = 1u << 21;
     elf = load(root / "compact-limit");
     blocked(files, "relocation_scan_limit"); // One PLT record over the combined cap.
     put(elf, 256 + 72, 0);
+    corrupt(start + (limit - 1) * 24, UINT64_MAX, "invalid_relative");
     put(elf, start + 16, uint64_t(-0x800001));
     {
         auto full = build(files);
         check(full.blockers.empty() && full.bindings.empty());
         const auto& image = full.modules.at(0);
-        check(image.module.relative.size() == (1u << 20));
+        check(image.module.relative.size() == limit);
         check(image.module.relative.back().value(image.bias) == UINT64_MAX);
     }
     elf = load(root / "compact-main");
     files["child.so"] = load(root / "compact-child");
+    auto inventory = count_relocations(elf); // Combined scan one record above the old cap.
+    check(inventory.rela.at(8) == limit / 2 && inventory.plt.at(7) == 1);
     blocked(files, "child.so:relocation_scan_limit");
-    put(files.at("child.so"), 256 + 24, 524288 * 24);
+    put(files.at("child.so"), 256 + 24, limit / 2 * 24);
     auto pair = build(files);
     check(pair.blockers.empty() && pair.modules.size() == 2 && pair.bindings.size() == 2);
+    check(pair.modules[0].module.relative.size() + pair.modules[1].module.relative.size() == limit);
 }
 
 int main(int argc, char** argv) {
     check(argc == 3);
     fs::path fixtures(argv[1]), extra(argv[2]);
+    check_tls_module();
     check_compact(extra);
     check_protected(extra);
     check_defined(extra);
     check_got(extra);
     check_pointer(extra);
+    check_scoped_link(extra);
     check_typed_calls(extra);
     check_typed_data(extra);
     check_native_profile(extra);
+    check_application_library(extra);
     check_scoped_native(extra);
     check_offline(extra);
+    check_scoped_services(extra);
     check_console_lazy(extra);
     check_console_imports(extra);
     check_calls(extra/"calls");
@@ -984,6 +1300,25 @@ int main(int argc, char** argv) {
         check(at != data.end() && from.size() == to.size());
         std::copy(to.begin(), to.end(), at);
     }
+    // Application modules share the exact-name, identity and ambiguity checks.
+    Files app{{"eboot.bin", alias.at("eboot.bin")},
+              {"Media/Modules/fixture01.sprx", alias.at("libfixture.so")},
+              {"Media/Modules/extra/fixture01.prx", alias.at("libfixture.so")}};
+    blocked(app, "missing_dependency:fixture01.prx");
+    const std::string path = "Media/Modules/fixture01.prx";
+    app[path] = files.at("libfixture.so"); // Original SONAME does not match.
+    blocked(app, "identity_mismatch:" + path);
+    app[path] = alias.at("libfixture.so");
+    auto resolved = build(app);
+    check(resolved.blockers.empty() && resolved.initialization == Names{path, "eboot.bin"});
+    app["sce_module/fixture01.prx"] = app.at(path);
+    blocked(app, "ambiguous_dependency");
+    app.erase("sce_module/fixture01.prx");
+    app.at(path)[16] = 0x18;
+    app.at(path)[17] = 0xfe;
+    blocked(app, "unsupported_library_type:" + path);
+    check(build(app).modules.size() == 1);
+
     alias["fakelib/fixture01.sprx"] = alias.at("libfixture.so");
     alias.erase("libfixture.so");
     blocked(alias, "identity_mismatch:fakelib/fixture01.sprx");

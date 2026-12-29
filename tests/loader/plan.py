@@ -226,6 +226,38 @@ def make_native(root, llvm):
         variant = multi.copy()
         struct.pack_into("<" + fmt, variant, pos, value)
         (root / name).write_bytes(variant)
+    # Reuse the two library strings and module string with local export
+    # IDs independent of the caller. There is deliberately no DT_SONAME.
+    provider = multi.copy()
+    struct.pack_into("<H", provider, 16, 0xfe18)
+    struct.pack_into("<Q", provider, needed[0], 0x60000003)
+    for slot, tag, key in ((1, 0x61000043, 0), (2, 0x61000047, 63), (5, 0x61000047, 3)):
+        struct.pack_into("<Q", provider, needed[slot], tag)
+        struct.pack_into("<H", provider, needed[slot] + 14, key)
+    (root / "provider").write_bytes(provider)
+    # Supply real definitions for each requested import, in provider-local
+    # namespaces. Make the code point into the executable LOAD.
+    guest = provider.replace(b"#-#-", b"#D#A").replace(b"#a#-", b"#-#A")
+    entry, = struct.unpack_from("<Q", guest, 24)
+    first = first_symbol_info(guest)
+    for i in range(3):
+        offset = first + i * 24
+        obj = guest[offset] == 0x11
+        struct.pack_into("<BBHQ", guest, offset, 0x11 if obj else 0x12, 3, 1, 0x3560 if obj else entry)
+    (root / "guest-provider").write_bytes(guest)
+    for name, slot, offset, fmt, value in (
+            ("duplicate", 3, 0, "Q", 0x61000043),
+            ("legacy", 3, 0, "Q", 0x61000013),
+            ("missing", 1, 0, "Q", 0x60000004),
+            ("id", 1, 14, "H", 1),
+            ("wide", 2, 14, "H", 64),
+            ("collision", 2, 14, "H", 3),
+            ("alias", 2, 8, "I", struct.unpack_from("<I", provider, needed[5] + 8)[0]),
+            ("offset", 5, 8, "I", 0xffffffff)):
+        variant = provider.copy()
+        struct.pack_into("<" + fmt, variant, needed[slot] + offset, value)
+        (root / ("provider-" + name)).write_bytes(variant)
+    (root / "provider-unsafe").write_bytes(provider.replace(b"AudioModule", b"Audio/odule"))
     # The lazy call is the second PLT slot.
     pos = multi.index(struct.pack("<Q", 0x3598) + b"\x07\0\0\0")
     struct.pack_into("<q", multi, pos + 16, 1)
@@ -244,21 +276,21 @@ def make_native(root, llvm):
     (root / "native-duplicate").write_bytes(data)
 
 
-def make_offline(root, llvm):
+def offline_image(root, llvm, filename, names):
     # Two lazy functions and three declarations without relocation uses.
-    names = ["libSceSsl", "libSceIme", "libSceRandom", "libSceContentExport"]
+    assert len(names) == 4
     deps = [item for name in names for item in (name + ".prx", name, name + "Pad")]
     deps.append("policy")
     for dep in deps:
         library(root, llvm, dep, ".text\nret")
-    assemble(root, llvm, "offline", """
+    assemble(root, llvm, filename, """
         .text
         .global _start
         _start: call MissingCallXXXX@PLT
                 call AnotherCallXXXX@PLT
                 ret
     """, "-pie", "--unresolved-symbols=ignore-all", "-z", "lazy", "--no-as-needed", *deps)
-    data = bytearray((root / "offline").read_bytes()).replace(b"MissingCallXXXX", b"MissingCall#D#A")
+    data = bytearray((root / filename).read_bytes()).replace(b"MissingCallXXXX", b"MissingCall#D#A")
     data = data.replace(b"AnotherCallXXXX", b"AnotherCall#D#A")
     struct.pack_into("<H", data, 7, 0x209)
     struct.pack_into("<H", data, 16, 0xfe10)
@@ -277,6 +309,27 @@ def make_offline(root, llvm):
     policy = dynamic + len(names) * 48
     assert struct.unpack_from("<Q", data, policy)[0] == 1
     struct.pack_into("<QQ", data, policy, 0x60000001, 0)
+    return data, dynamic, policy
+
+
+def make_offline(root, llvm):
+    for fixture, service in (("services", "libSceRemoteplay"), ("rudp", "libSceRudp")):
+        names = [service, "libSceRtc", "libSceAudio3d", "libSceRandom"]
+        data, _, policy = offline_image(root, llvm, fixture, names)
+        (root / fixture).write_bytes(data)
+        if fixture == "rudp":
+            (root / "rudp-unused").write_bytes(data.replace(b"#D#A", b"#C#B"))
+        else:
+            for variant, suffix in (("rtc", b"#C#B"), ("audio", b"#B#C"), ("cross", b"#C#A")):
+                (root / ("services-" + variant)).write_bytes(data.replace(b"AnotherCall#D#A", b"AnotherCall" + suffix))
+        obj = data.copy()
+        obj[first_symbol_info(obj)] = 0x11  # STB_GLOBAL | STT_OBJECT
+        (root / (fixture + "-data")).write_bytes(obj)
+        struct.pack_into("<Q", data, policy, 24)
+        (root / (fixture + "-now")).write_bytes(data)
+
+    names = ["libSceSsl", "libSceIme", "libSceRandom", "libSceContentExport"]
+    data, dynamic, policy = offline_image(root, llvm, "offline", names)
     (root / "offline").write_bytes(data)
     ime = data.replace(b"AnotherCall#D#A", b"AnotherCall#C#B")
     (root / "offline-unused-call").write_bytes(ime)
@@ -326,9 +379,10 @@ def make_compact(root, name, count, dependency_tag=0):
 def generate(root, llvm):
     make_offline(root, llvm)
     make_compact(root, "compact", 65537)
-    make_compact(root, "compact-main", 524288, 1)  # DT_NEEDED
-    make_compact(root, "compact-child", 524289, 14)  # DT_SONAME
-    make_compact(root, "compact-limit", 1 << 20)
+    limit = 1 << 21
+    make_compact(root, "compact-main", limit // 2, 1)  # DT_NEEDED
+    make_compact(root, "compact-child", limit // 2 + 1, 14)  # DT_SONAME
+    make_compact(root, "compact-limit", limit)
     make_native(root, llvm)
     make_typed(root, llvm)
     calls = root / "calls"

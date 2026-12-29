@@ -18,6 +18,8 @@ if(APPLE)
     if(BUILD_TESTING)
         add_test(NAME runtime.native_text COMMAND "${Python3_EXECUTABLE}"
             "${PROJECT_SOURCE_DIR}/tests/runtime/native_text.py" "$<TARGET_FILE:ps5_native_text>")
+        add_test(NAME runtime.native_libraries COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/runtime/native_libraries.py" "$<TARGET_FILE:ps5_native_text>" --mapped)
     endif()
 endif()
 
@@ -166,8 +168,7 @@ if(BUILD_TESTING)
             target_compile_definitions(cold_waits_test PRIVATE PS5_TEST_COLD_THREADS)
             target_link_libraries(cold_waits_test PRIVATE ps5_runtime)
             ps5_sign_cpu(cold_waits_test)
-            add_test(NAME runtime.cold_waits COMMAND "${Python3_EXECUTABLE}" -B
-                "${PROJECT_SOURCE_DIR}/tests/runtime/cold_waits.py" "$<TARGET_FILE:cold_waits_test>" "${cold_image}")
+            ps5_cold_execution_test(runtime.cold_waits cold_waits_test tests/runtime/cold_waits.py "${cold_image}")
             set_tests_properties(runtime.cold_waits PROPERTIES TIMEOUT 30 ENVIRONMENT
                 "PS5_FEX_PRIMARY=1;PS5_FEX_CONTINUOUS=1;PS5_FEX_TIMING=1;PS5_FEX_AOT_CACHE=;PS5_EXPERIMENT_ARM_COLD=1")
         elseif(TARGET arm_fixture)
@@ -185,9 +186,13 @@ if(BUILD_TESTING)
         endif()
         if(PS5_STB_VORBIS_FILE AND PS5_FFMPEG)
             set(tone "${CMAKE_CURRENT_BINARY_DIR}/ps5-tone.ogg")
-            add_test(NAME services.vorbis.tone COMMAND "${PS5_FFMPEG}" -v error -nostdin -y
+            # Generate on the build host. The archived tests may run without FFmpeg.
+            add_custom_command(OUTPUT "${tone}" COMMAND "${PS5_FFMPEG}" -v error -nostdin -y
                 -f lavfi -i sine=frequency=440:sample_rate=48000:duration=0.256
-                -ac 2 -c:a vorbis -strict experimental "${tone}")
+                -ac 2 -c:a vorbis -strict experimental "${tone}"
+                DEPENDS "${PS5_FFMPEG}" VERBATIM)
+            target_sources(vorbis_test PRIVATE "${tone}")
+            add_test(NAME services.vorbis.tone COMMAND vorbis_test "${tone}" --inspect)
             set_tests_properties(services.vorbis.tone PROPERTIES FIXTURES_SETUP vorbis_tone TIMEOUT 10)
             add_test(NAME services.vorbis COMMAND vorbis_test "${tone}")
             set_tests_properties(services.vorbis PROPERTIES FIXTURES_REQUIRED vorbis_tone)

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native
+import arm_prebuild
 from arm_prebuild import ImageUnits
 import native_warm
 
@@ -33,6 +35,33 @@ def spans(header):
 
 
 class Startup(unittest.TestCase):
+    def test_static_launch_inspection_failure(self):
+        inspector = self.root / 'ps5run'
+        inspector.write_text('#!/bin/sh\necho private-path >&2\necho "$REPORT"\nexit "$CODE"\n')
+        inspector.chmod(0o700)
+        command = [sys.executable, '-B', arm_prebuild.__file__, '--build-dir', self.root,
+                   '--source', self.root / 'private-path', '--launch']
+        report = dict(schema_version=1, track='inspect', status='fail', executed=False,
+                      last_stage='none', reason='file_too_large')
+        expected = dict(status='fail', executed=False, reason='static_inspect_failed')
+
+        def launch(raw, code=1):
+            env = dict(os.environ, REPORT=raw, CODE=str(code))
+            env.pop('PS5_SELECTED_EXECUTABLE_SHA256', None)
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, '')
+            return json.loads(result.stderr)
+
+        self.assertEqual(launch(json.dumps(report)), dict(expected, inspect_reason=report['reason']))
+        self.assertEqual(launch(json.dumps(report), 2), expected)
+        for raw in ['bad json', '[]', json.dumps(dict(report, reason='/private/path')),
+                    json.dumps(dict(report, executed=0)), json.dumps(dict(report, track='check')),
+                    json.dumps(dict(report, status='pass')), json.dumps(dict(report, schema_version=True))]:
+            with self.subTest(raw=raw):
+                self.assertEqual(launch(raw), expected)
+        self.assertFalse((self.root / '.arm-static').exists())
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

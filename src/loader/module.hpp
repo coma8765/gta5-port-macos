@@ -15,7 +15,8 @@ struct Segment {
     uint64_t align{};
 };
 
-inline constexpr size_t relocation_scan_limit = 1u << 20;
+// Bound both the per-image RELA + PLT scan (48 MiB) and plan-wide compact targets (32 MiB).
+inline constexpr size_t relocation_scan_limit = 1u << 21;
 
 struct Relative {
     uint64_t vaddr;
@@ -45,6 +46,17 @@ struct CandidateStartup {
     bool unsupported_preinit;
 };
 
+// Observed native definition tags only. IDs belong to the defining
+// image and cannot be matched directly to another image's import IDs.
+struct NativeExports {
+    struct Tag {
+        std::string name;
+        uint16_t version{};
+    };
+    Tag module; // Defining module ID 0.
+    std::map<uint8_t, Tag> libraries;
+};
+
 struct Candidate {
     std::string dependency, path, reason, soname;
     uint16_t abi{};
@@ -52,6 +64,7 @@ struct Candidate {
     size_t exports{};
     std::optional<CandidateStartup> startup; // Observed metadata only, even on rejected images.
     uint16_t elf_type{};
+    std::optional<NativeExports> native_exports;
 };
 
 // Untrusted tag evidence. An opt-in profile must independently match both
@@ -90,6 +103,7 @@ struct Module {
     // Optional discovery evidence only. Neither flag changes runtime binding.
     bool ambiguous_symbols{};
     std::optional<Segment> eh_frame_hdr;
+    std::optional<NativeExports> native_exports;
 };
 
 // Minimal synthetic process stack. argc, argv terminator, envp terminator,

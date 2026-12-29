@@ -177,7 +177,8 @@ inline constexpr auto fallback_offers = [] {
     for (auto nid : {wcstod_nid, wcstof_nid}) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : scoped_split_nids) out[i++] = {"libc.prx", "libc", nid};
     out[i++] = {"libc.prx", "libc", scoped_setlocale_nid};
-    for (auto nid : scoped_math_nids) out[i++] = {"libc.prx", "libc", nid};
+    // Keep the original twelve math traps in place. Trap addresses depend on order.
+    for (auto nid : std::span(scoped_math_nids).first(12)) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : scoped_atomic_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : scoped_time_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : scoped_integer_nids) out[i++] = {"libc.prx", "libc", nid};
@@ -200,6 +201,7 @@ inline constexpr auto fallback_offers = [] {
     for (auto nid : scoped_interp_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
     for (auto nid : scoped_target_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
     for (auto nid : scoped_resolver_nids) out[i++] = {"libSceNet.prx", "libSceNet", nid};
+    for (auto nid : std::span(scoped_math_nids).subspan(12)) out[i++] = {"libc.prx", "libc", nid};
     return out;
 }();
 inline constexpr uint64_t submit_acb_trap = fallback_base + 2 *

@@ -24,9 +24,22 @@ bool visible(const Symbol& sym) {
            ((sym.visibility & 3) == 0 || (sym.visibility & 3) == 3) && type <= 2;
 }
 
-void exports(Mapping& image) {
+// A zero-size global SHN_ABS / STT_NOTYPE marker in a native PRX is
+// metadata. It has no mapped guest address, even if its value falls in a LOAD.
+bool native_marker(const Module& m, const Symbol& s) {
+    return m.elf_type == 0xfe18 && s.section == 0xfff1 && s.info == 0x10 &&
+           !s.visibility && !s.size;
+}
+}
+
+void index_exports(Mapping& image) {
+    const auto& m = image.module;
+    if (m.elf_type == 0xfe18)
+        for (const auto& r : m.relocations)
+            if (r.symbol < m.symbols.size() && native_marker(m, m.symbols[r.symbol]))
+                throw std::runtime_error("unsupported_export");
     for (const auto& sym : image.module.symbols) {
-        if (!visible(sym)) continue;
+        if (!visible(sym) || native_marker(m, sym)) continue;
         if (sym.section >= 0xff00 || !backed(image.module, sym))
             throw std::runtime_error("unsupported_export");
         if (!image.exports.emplace(sym.name, image.bias + sym.value).second)
@@ -37,6 +50,7 @@ void exports(Mapping& image) {
     }
 }
 
+namespace {
 void validate(const Mapping& image, const Plan& plan) {
     // Every relative target has already passed the full writable span
     // check. Bounding each biased segment also bounds all compact writes.
@@ -55,36 +69,89 @@ void validate(const Mapping& image, const Plan& plan) {
     }
 }
 
+}
+
+// The imported symbol suffix names IDs local to the caller. Match against
+// the provider's own library IDs and module ID zero, never the raw suffix.
+std::string match_application_library(const Mapping& image, const NativeImports& imports,
+                                      std::string_view dep, const LinkOptions& options) {
+    const auto& m = image.module;
+    if (!options.scoped_native || m.elf_type != 0xfe18 || !dep.ends_with(".prx") ||
+        image.name != "Media/Modules/" + std::string(dep)) return "unsupported_library_type";
+    if (!imports.valid || !image.native_imports.valid || !m.native_exports)
+        return "invalid_native_tags";
+    const auto& tags = *m.native_exports;
+    if (m.abi != 0x209 || m.abi != imports.abi) return "abi_mismatch";
+    if (!m.soname.empty() && m.soname != dep) return "identity_mismatch";
+    for (const auto& offer : options.native_dependencies)
+        if (offer.dependency == dep || offer.module == tags.module.name) return "ambiguous_dependency";
+    auto mod = std::ranges::find_if(imports.modules, [&](const auto& item) {
+        return item.second.dependency == dep;
+    });
+    if (mod == imports.modules.end() || mod->second.name != tags.module.name) return "module_mismatch";
+    if (mod->second.version != tags.module.version) return "version_mismatch";
+
+    std::map<std::string_view, const Symbol*> definitions;
+    for (const auto& s : m.symbols)
+        if (visible(s) && !definitions.emplace(s.name, &s).second) return "duplicate_export";
+    bool requested = false;
+    for (const auto& ref : imports.symbols) {
+        if (ref.module != mod->first) continue;
+        requested = true;
+        const auto& lib = imports.libraries.at(ref.library);
+        auto exported = std::ranges::find_if(tags.libraries, [&](const auto& item) {
+            return item.second.name == lib.name;
+        });
+        if (exported == tags.libraries.end()) return "module_mismatch";
+        if (exported->second.version != lib.version) return "version_mismatch";
+        auto symbol = definitions.find(ref.nid + "#" + native_alphabet.at(exported->first) + "#A");
+        if (symbol == definitions.end() || native_marker(m, *symbol->second)) return "unresolved_symbol";
+        if (!ref.type || (symbol->second->info & 15) != ref.type) return "symbol_kind_mismatch";
+    }
+    return requested ? "" : "unreferenced_dependency";
+}
+
+namespace {
 // Exact relative paths only. A .sprx with a similar stem is evidence for a
 // diagnostic, never a substitute. The reader reports absence with nullopt.
-std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader& read) {
+std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader& read,
+                                size_t parent, const LinkOptions& options) {
     std::vector<Candidate> found;
     std::optional<Mapping> selected;
-    for (std::string prefix : {"", "sce_module/", "fakelib/"}) {
+    constexpr auto modules = "Media/Modules/";
+    const bool prx = dep.ends_with(".prx");
+    for (std::string prefix : {"", "sce_module/", "fakelib/", modules}) {
+        // Application modules are requested by their exact PRX names.
+        if (prefix == modules && !prx) continue;
         for (bool alias : {false, true}) {
-            if (alias && !dep.ends_with(".prx")) continue;
+            if (alias && (!prx || prefix == modules)) continue;
             auto path = prefix + (alias ? dep.substr(0, dep.size()-4) + ".sprx" : dep);
             Candidate c{dep, path, {}, {}, 0, {}};
             try {
                 auto data = read(path);
                 if (!data) continue;
-                auto module = inspect(*data, false);
+                NativeImports imports;
+                auto module = options.scoped_native && prefix == "Media/Modules/"
+                    ? inspect_scoped(*data, imports, false) : inspect(*data, false);
                 c.soname = module.soname;
                 c.abi = module.abi;
                 c.elf_type = module.elf_type;
+                c.native_exports = module.native_exports;
                 c.dependencies = module.dependencies;
                 auto bias = 0x50000000ull + (plan.modules.size()-1) * 0x10000000ull;
-                Mapping image{path, std::move(module), bias, {}, {}};
+                Mapping image{path, std::move(module), bias, {}, {}, std::move(imports)};
                 const auto& m = image.module;
                 c.startup = CandidateStartup{m.tls, m.init, m.init_array, m.init_array_size,
                                              m.unsupported_preinit};
-                if (m.elf_type != 3) c.reason = "unsupported_library_type";
+                if (m.elf_type == 0xfe18)
+                    c.reason = match_application_library(image, plan.modules[parent].native_imports, dep, options);
+                else if (m.elf_type != 3) c.reason = "unsupported_library_type";
                 else if (!m.symbol_error.empty()) c.reason = m.symbol_error;
                 else if (m.versioned) c.reason = "unsupported_symbol_version";
                 else if (m.abi != plan.modules.front().module.abi) c.reason = "abi_mismatch";
                 else if (alias || m.soname != dep) c.reason = "identity_mismatch";
                 if (c.reason.empty()) {
-                    exports(image);
+                    index_exports(image);
                     c.exports = image.exports.size();
                     validate(image, plan);
                     selected = std::move(image);
@@ -101,9 +168,9 @@ std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader
     auto count = std::count_if(found.begin(), found.end(), [](const auto& c) {
         return c.reason.empty();
     });
-    if (count == 1) {
+    if (count == 1 && (selected->module.elf_type != 0xfe18 || found.size() == 1)) {
         plan.modules.push_back(std::move(*selected));
-    } else if (count > 1) {
+    } else if (count) {
         for (auto& c : found) if (c.reason.empty()) c.reason = "ambiguous_dependency";
     } else if (found.empty()) {
         found.push_back({dep, dep, "missing_dependency", {}, 0, {}});
@@ -195,7 +262,7 @@ std::vector<Provider> guest_exports(const Mapping& image) {
     std::vector<Provider> result;
     const auto& m = image.module;
     for (const auto& sym : m.symbols) {
-        if (!visible(sym)) continue;
+        if (!visible(sym) || native_marker(m, sym)) continue;
         auto it = image.exports.find(sym.name);
         if (it == image.exports.end()) continue;
         SymbolIdentity id;
@@ -225,7 +292,7 @@ Mapping inspect_main(std::string entry, std::span<const uint8_t> file, NativeImp
 }
 
 static Plan build_plan(std::string entry, const Reader& read, const LinkOptions& options,
-                       const LegacyServices& services) {
+                       const LegacyServices& services, bool mapping_only = false) {
     Plan result;
     NativeImports scoped;
     try {
@@ -238,11 +305,12 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
         return result;
     }
     auto& main = result.modules.front();
+    main.native_imports = std::move(scoped);
     try {
         validate(main, {});
         if (!main.module.symbol_error.empty()) throw std::runtime_error(main.module.symbol_error);
         if (main.module.versioned) throw std::runtime_error("unsupported_symbol_version");
-        exports(main);
+        index_exports(main);
     } catch (const std::runtime_error& error) {
         main.exports.clear();
         main.functions.clear();
@@ -251,6 +319,7 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
 
     // Read each dependency once in breadth-first DT_NEEDED order.
     std::map<std::string, std::vector<Candidate>> seen;
+    std::map<std::string, size_t> native_children;
     size_t edges = 0, records = 0;
     size_t compact = main.module.compact_relative ? main.module.relative.size() : 0;
     for (size_t i = 0; i < result.modules.size(); ++i) {
@@ -270,11 +339,12 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
             }
             if (!seen.contains(dep)) {
                 const auto before = result.modules.size();
-                seen.emplace(dep, discover(result, dep, read));
+                seen.emplace(dep, discover(result, dep, read, i, options));
                 // Charge at discovery, before a wide graph can accumulate
                 // large children waiting for breadth-first processing.
                 if (result.modules.size() != before) {
                     const auto& child = result.modules.back();
+                    if (child.module.elf_type == 0xfe18) native_children.emplace(dep, before);
                     if (child.module.compact_relative) compact += child.module.relative.size();
                     if (compact > relocation_scan_limit) {
                         result.blockers.push_back(child.name + ":relocation_scan_limit");
@@ -282,9 +352,20 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
                         return result;
                     }
                 }
+            } else if (auto child = native_children.find(dep); child != native_children.end()) {
+                // Shared dependencies may have different local IDs in each importer.
+                auto reason = match_application_library(result.modules[child->second],
+                                                        result.modules[i].native_imports, dep, options);
+                if (!reason.empty()) {
+                    result.blockers.push_back(result.modules[i].name + ":" + reason + ":" + dep);
+                    return result;
+                }
             }
             const auto& found = seen.at(dep);
-            for (const auto& candidate : found) records += candidate.dependencies.size();
+            for (const auto& candidate : found) {
+                records += candidate.dependencies.size();
+                if (candidate.native_exports) records += 1 + candidate.native_exports->libraries.size();
+            }
             if (records > 262144) {
                 result.blockers.push_back(result.modules[i].name + ":metadata_limit");
                 return result;
@@ -293,9 +374,35 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
             candidates.insert(candidates.end(), found.begin(), found.end());
         }
     }
-    link(result, options, services, scoped);
+    if (!mapping_only) link(result, options, services, result.modules.front().native_imports);
     initialize(result);
     return result;
+}
+
+// Discovery uses the same checked mapping order as startup. It cannot
+// issue provider bindings or confer execution authority.
+std::vector<Mapping> inspect_application_mappings(std::string entry, const Reader& read) {
+    LinkOptions options;
+    options.scoped_native = true;
+    auto plan = build_plan(std::move(entry), read, options, {}, true);
+    if (!plan.blockers.empty() || plan.modules.empty() ||
+        plan.initialization.size() != plan.modules.size())
+        throw std::runtime_error("invalid_application_mappings");
+    for (const auto& image : plan.modules) {
+        for (const auto& c : image.module.candidates) {
+            if (c.reason == "module_read_limit") throw std::runtime_error("module_read_limit");
+            if (c.reason == "ambiguous_dependency" ||
+                (!c.reason.empty() && c.path.starts_with("Media/Modules/")))
+                throw std::runtime_error("unverified_application_library");
+        }
+        if (&image != &plan.modules.front()) {
+            if (image.module.elf_type != 0xfe18 || !image.native_imports.valid ||
+                !image.module.native_exports)
+                throw std::runtime_error("unverified_application_library");
+            validate_writes(image);
+        }
+    }
+    return std::move(plan.modules);
 }
 
 Plan plan_typed(std::string entry, const Reader& read, const LinkOptions& options) {

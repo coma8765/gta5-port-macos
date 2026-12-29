@@ -13,6 +13,7 @@ if(BUILD_TESTING)
 
     if(TEST services.vorbis.tone)
         add_executable(audio_decode_test tests/macos/audio_decode.cpp)
+        add_dependencies(audio_decode_test vorbis_test)
         target_link_libraries(audio_decode_test PRIVATE ps5_audio ps5_runtime)
         add_test(NAME macos.audio_decode COMMAND audio_decode_test "${tone}")
         set_tests_properties(macos.audio_decode PROPERTIES FIXTURES_REQUIRED vorbis_tone)

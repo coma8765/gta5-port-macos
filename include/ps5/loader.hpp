@@ -1,5 +1,6 @@
 #pragma once
 #include "loader/module.hpp"
+#include "loader/relocation_inventory.hpp"
 #include <functional>
 #include <set>
 #include <string_view>
@@ -14,11 +15,12 @@ struct Mapping {
     std::map<std::string, uint64_t> exports; // absolute guest addresses
     std::set<std::string, std::less<>> functions; // validated STT_FUNC subset
 
+    NativeImports native_imports{}; // Image-local namespaces in scoped plans.
+
     std::optional<uint64_t> callable(std::string_view symbol) const;
 };
 // The main image before provider selection. Validate address ranges, permissions
 // and every relocation's write footprint without resolving or invoking imports.
-struct NativeImports;
 Mapping inspect_main(std::string entry, std::span<const uint8_t> file, NativeImports* evidence = nullptr);
 
 enum class SymbolKind { unknown, function, data };
@@ -83,7 +85,7 @@ struct LinkOptions {
     bool scoped_native{};
 };
 
-enum class BindingDecision { relative, bound, weak_zero, deferred, rejected };
+enum class BindingDecision { relative, bound, weak_zero, deferred, rejected, tls_module };
 struct Binding {
     std::string module, symbol, provider, reason;
     uint64_t target{}, value{}; // absolute 64-bit relocation write
@@ -99,6 +101,9 @@ struct Binding {
 };
 struct Plan {
     std::vector<Mapping> modules; // main first, segment offsets physical
+    // Stable guest TLS IDs follow mapping order, including holes for images
+    // without PT_TLS. ID 1 is reserved for the executable.
+    static constexpr uint64_t tls_module_id(size_t index) { return index + 1; }
     std::vector<Binding> bindings;
     std::vector<std::string> initialization, blockers;
     std::set<std::string> stateless_dependencies; // validated runtime profiles

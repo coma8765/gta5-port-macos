@@ -1,4 +1,5 @@
 #include "scoped_bsearch.hpp"
+#include "scoped_finalize.hpp"
 #include "scoped_qsort.hpp"
 #include "scoped_json_init.hpp"
 #include "scoped_providers.hpp"
@@ -27,6 +28,67 @@ void rejects(std::string_view why, auto fn) {
 
 constexpr uint64_t code = 0x400000, service = code + 64, compare = code + 96, stub = code + 128;
 constexpr uint64_t data = 0x1234560000ull, key = data + 64, array = data + 128, top = data + 4096;
+void finalize_callbacks() {
+    auto engine = cpu::unicorn();
+    auto& e = *engine;
+    e.map(code, 4096, 5);
+    e.map(data, 4096, 6);
+    e.write(code, std::array<uint8_t, 6>{0xe8, 59, 0, 0, 0, 0xcc});
+    e.write(service, std::array<uint8_t, 2>{0xcc, 0xc3});
+    // The newest callback tail calls __cxa_finalize on the same DSO.
+    e.write(compare, std::array<uint8_t, 2>{0xeb, 0xde});
+    e.write(compare + 8, std::array<uint8_t, 2>{0xcc, 0xc3});
+    loader::Plan plan;
+    plan.modules.emplace_back().module.segments.push_back({0, code, 4096, 4096, 5});
+    services::ScopedCxx cxx(plan, uint64_t{});
+    ScopedFinalize h;
+    h.install(e, stub);
+    auto add = [&](uint64_t fn, uint64_t arg, uint64_t dso) {
+        cxx.dispatch(services::cxa_atexit_nid, e.memory(), {.rdi=fn, .rsi=arg, .rdx=dso});
+    };
+    cxx.dispatch(services::atexit_nid, e.memory(), {.rdi=compare});
+    add(compare+8, 10, 2);
+    add(compare+8, 11, 7);
+    add(compare, 7, 7);
+    auto t = e.create({.rip=code, .rsp=top, .rax=42, .rdi=7});
+    auto run = [&](uint64_t pc) {
+        auto x = e.run(t, 64, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        check(x.reason == cpu::Reason::service && x.trap_pc == pc);
+        return x.state;
+    };
+    auto start = [&](auto r, uint64_t caller) {
+        return h.begin(cxx, e, t, r, caller, data, top, stub);
+    };
+    auto outer = run(service);
+    rejects("invalid_finalize_entry", [&] { start(outer, code+6); });
+    check(!h.active() && cxx.exit_count() == 4);
+    check(start(outer, code+5) && cxx.exit_count() == 3);
+    auto inner = run(service);
+    check(inner.rdi == 7 && h.accepts(t, inner, stub+15));
+    check(start(inner, stub+15) && cxx.exit_count() == 2);
+    check(run(compare+8).rdi == 11);
+    add(compare+8, 12, 7);
+    auto stop = ScopedFinalize::stop(stub);
+    auto r = run(stop);
+    auto stale = r;
+    ++stale.fs;
+    rejects("invalid_finalize_return", [&] { h.resume(cxx, e, t, stale, data, top); });
+    rejects("unsolicited_finalize_return", [&] { h.resume(cxx, e, t+1, r, data, top); });
+    check(!h.resume(cxx, e, t, r, data, top));
+    check(run(compare+8).rdi == 12);
+    check(h.resume(cxx, e, t, run(stop), data, top) && h.active(t));
+    check(h.resume(cxx, e, t, run(stop), data, top) && !h.active());
+    auto done = run(code+5);
+    check(done.rax == 42 && done.rsp == top && cxx.exit_count() == 2);
+    t = e.create({.rip=code, .rsp=top, .rdi=0});
+    check(start(run(service), code+5));
+    check(run(compare+8).rdi == 10);
+    check(h.resume(cxx, e, t, run(stop), data, top));
+    check(run(code+5).rsp == top && cxx.exit_count() == 1);
+    t = e.create({.rip=code, .rsp=top, .rdi=0});
+    check(!start(run(service), code+5) && !h.active() && !cxx.take_exit()->takes_argument);
+}
+
 void search() {
     auto engine = cpu::unicorn();
     auto& e = *engine;
@@ -564,6 +626,7 @@ void math() {
 }
 } // namespace
 int main() try {
+    finalize_callbacks();
     search();
     sort_records<48,4>();
     sort_records<4990,2>();

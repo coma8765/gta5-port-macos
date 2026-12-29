@@ -5,8 +5,9 @@
 #include "loader/relocation_inventory.hpp"
 #include "runtime/startup.hpp"
 
+#include <algorithm>
 #include <iostream>
-#include <set>
+#include <map>
 
 namespace ps5::runtime::live_profile {
 // Only literals cross the public JSON boundary. Plan blockers can contain
@@ -25,6 +26,7 @@ inline std::string_view startup_reason(std::string_view error) {
         "missing_dependency", "unsupported_native_startup", "ambiguous_provider",
         "invalid_import_metadata", "conflicting_import_kind", "unresolved_symbol",
         "incompatible_data", "incompatible_callable", "insufficient_import_evidence",
+        "native_tls_resolver_unverified",
         "unsupported_relocation", "invalid_relocation_target", "unsupported_permissions",
         "metadata_limit", "dependency_limit", "invalid_scoped_image", "incomplete_scoped_plan"
     };
@@ -80,74 +82,104 @@ inline int inspect_startup(const char* source, StartupFinding& finding) {
     auto issues = startup_blockers(plan);
     if (finding.reason.empty() && !issues.empty()) {
         std::string_view first = issues.front();
-        if (first.starts_with(entry + ":")) first.remove_prefix(entry.size() + 1);
+        for (const auto& image : plan.modules) {
+            if (!first.starts_with(image.name + ":")) continue;
+            first.remove_prefix(image.name.size() + 1);
+            break;
+        }
         finding.reason = startup_reason(first.substr(0, first.find(':')));
     }
-    if (plan.modules.size() != 1) throw std::runtime_error("invalid_scoped_image");
-    const auto& main = plan.modules.front();
-    const auto& m = main.module;
-    if (m.elf_type != 0xfe10 || m.relocations.size() != plan.bindings.size())
-        throw std::runtime_error("incomplete_scoped_plan");
-    std::set<uint32_t> eager, unresolved, data, functions, stops;
+    if (plan.modules.empty()) throw std::runtime_error("invalid_scoped_image");
     const auto* flag = std::getenv("PS5_IMPORT_REPORT");
     const bool addresses = flag && std::string_view(flag) == "providers";
     const bool report = addresses || (flag && std::string_view(flag) == "1");
-    size_t deferred = 0, rejected = 0, bound = 0;
-    for (size_t i = 0; i < m.relocations.size(); ++i) {
-        const auto& r = m.relocations[i];
-        const auto& b = plan.bindings[i];
-        if (report && r.symbol) {
-            for (const auto& ref : imports.symbols) {
-                if (ref.symbol_index != r.symbol) continue;
-                auto& mod = imports.modules.at(ref.module);
-                auto& lib = imports.libraries.at(ref.library);
-                const bool terminal = std::ranges::any_of(scoped_calls, [&](auto c) {
-                    return c.terminal && c.pc == b.value;
-                });
-                std::cerr << "IMPORT " << r.symbol << ' ' << mod.dependency << ' ' << lib.name
-                          << ' ' << ref.nid << ' ' << unsigned(ref.type) << ' '
-                          << (b.deferred ? "deferred" : terminal ? "terminal" :
-                              b.decision == BindingDecision::bound ? "bound" : "rejected")
-                          << ' ' << mod.version << ' ' << lib.version;
-                if (addresses) std::cerr << ' ' << (b.selected ? b.selected->address : 0);
-                std::cerr << '\n';
+    size_t deferred = 0, rejected = 0, bound = 0, unqualified = 0, missing_objects = 0;
+    size_t eager = 0, unresolved = 0, data = 0, functions = 0, stops = 0;
+    size_t index = 0;
+    for (const auto& mapping : plan.modules) {
+        const auto& m = mapping.module;
+        if (m.elf_type != (&mapping == &plan.modules.front() ? 0xfe10 : 0xfe18))
+            throw std::runtime_error("invalid_scoped_image");
+        const auto& tags = mapping.native_imports;
+        // The same symbol index in another image is a different import. Keep
+        // the worst result for repeated writes to one symbol in this image.
+        enum class State { data, function, terminal, unresolved };
+        std::map<uint32_t, State> symbols;
+        for (const auto& r : m.relocations) {
+            if (index == plan.bindings.size()) throw std::runtime_error("incomplete_scoped_plan");
+            const auto& b = plan.bindings[index++];
+            if (b.module != mapping.name || b.offset != r.vaddr || b.type != r.type ||
+                b.symbol_index != r.symbol)
+                throw std::runtime_error("incomplete_scoped_plan");
+            if (b.decision == BindingDecision::rejected) ++rejected;
+            if (b.deferred) ++deferred;
+            if (!r.symbol || r.symbol >= m.symbols.size() || m.symbols[r.symbol].section) continue;
+
+            const bool runtime = b.selected && b.selected->source == ProviderSource::runtime;
+            const bool terminal = runtime && b.selected->identity.kind == SymbolKind::function &&
+                (extended_terminal(b.value) || std::ranges::any_of(scoped_calls, [&](auto call) {
+                    return call.terminal && call.pc == b.value;
+                }));
+            if (report) {
+                const auto it = std::ranges::lower_bound(tags.symbols, r.symbol, {},
+                                                         &NativeImports::Reference::symbol_index);
+                if (it != tags.symbols.end() && it->symbol_index == r.symbol) {
+                    const auto& ref = *it;
+                    const auto& mod = tags.modules.at(ref.module);
+                    const auto& lib = tags.libraries.at(ref.library);
+                    std::cerr << "IMPORT " << r.symbol << ' ' << mod.dependency << ' ' << lib.name
+                              << ' ' << ref.nid << ' ' << unsigned(ref.type) << ' '
+                              << (b.deferred ? "deferred" : terminal ? "terminal" :
+                                  b.decision == BindingDecision::bound ? "bound" : "rejected")
+                              << ' ' << mod.version << ' ' << lib.version;
+                    if (addresses) std::cerr << ' ' << (b.selected ? b.selected->address : 0);
+                    std::cerr << '\n';
+                }
+            }
+            if (r.plt && r.type == 7 && !m.bind_now) continue;
+            // The linker already checked the mapped guest definition. Only
+            // runtime offers need the scoped trap or native-object check.
+            if (b.decision != BindingDecision::bound || !b.selected ||
+                (runtime && !scoped_value(b, objects))) {
+                symbols[r.symbol] = State::unresolved;
+                continue;
+            }
+            ++bound;
+            symbols.try_emplace(r.symbol, b.selected->identity.kind == SymbolKind::data ? State::data :
+                                terminal ? State::terminal : State::function);
+        }
+        eager += symbols.size();
+        for (const auto& [symbol, state] : symbols) {
+            switch (state) {
+            case State::data: ++data; break;
+            case State::function: ++functions; break;
+            case State::terminal: ++stops; break;
+            case State::unresolved:
+                ++unresolved;
+                break;
             }
         }
-        if (b.decision == BindingDecision::rejected) ++rejected;
-        if (b.deferred) ++deferred;
-        if (!r.symbol || r.symbol >= m.symbols.size() || m.symbols[r.symbol].section ||
-            (r.plt && r.type == 7 && !m.bind_now)) continue;
-        eager.insert(r.symbol);
-        if (b.decision != BindingDecision::bound || !scoped_value(b, objects)) {
-            unresolved.insert(r.symbol);
-            continue;
+        for (const auto& ref : tags.symbols) {
+            if (!ref.eager || ref.type != 1) continue;
+            const auto it = symbols.find(ref.symbol_index);
+            if (it != symbols.end() && it->second == State::unresolved) ++missing_objects;
         }
-        ++bound;
-        if (b.selected->identity.kind == SymbolKind::data) data.insert(r.symbol);
-        else if (std::ranges::any_of(scoped_calls, [&](auto call) {
-            return call.terminal && call.pc == b.value;
-        })) stops.insert(r.symbol);
-        else functions.insert(r.symbol);
+        for (const auto& dep : m.dependencies) {
+            if (!plan.stateless_dependencies.contains(dep) &&
+                std::ranges::none_of(m.candidates, [&](const auto& c) {
+                    return c.dependency == dep && c.reason.empty();
+                })) ++unqualified;
+        }
     }
-    const auto missing_objects = std::ranges::count_if(imports.symbols, [&](const auto& ref) {
-        return ref.type == 1 && ref.eager && unresolved.contains(ref.symbol_index);
-    });
-    for (auto index : unresolved) {
-        data.erase(index);
-        functions.erase(index);
-        stops.erase(index);
-    }
+    if (index != plan.bindings.size()) throw std::runtime_error("incomplete_scoped_plan");
     // Counts describe addresses only. Even a fully matched entry does not
     // establish dependency initialization, callable behavior or guest execution.
-    const auto unqualified = std::ranges::count_if(m.dependencies, [&](const auto& dep) {
-        return !plan.stateless_dependencies.contains(dep);
-    });
-    if (finding.reason.empty() && !unresolved.empty()) finding.reason = "unresolved_eager_import";
+    if (finding.reason.empty() && unresolved) finding.reason = "unresolved_eager_import";
     if (finding.reason.empty() && unqualified) finding.reason = "unqualified_dependency";
     finding.print();
-    std::cout << R"(,"eager":)" << eager.size() << R"(,"unresolved_eager_objects":)" << missing_objects
-              << R"(,"data":)" << data.size() << R"(,"functions":)" << functions.size()
-              << R"(,"terminal":)" << stops.size() << R"(,"unresolved":)" << unresolved.size()
+    std::cout << R"(,"eager":)" << eager << R"(,"unresolved_eager_objects":)" << missing_objects
+              << R"(,"data":)" << data << R"(,"functions":)" << functions
+              << R"(,"terminal":)" << stops << R"(,"unresolved":)" << unresolved
               << R"(,"eager_slots":)" << bound << R"(,"deferred_slots":)" << deferred
               << R"(,"rejected_slots":)" << rejected << R"(,"startup_issues":)" << issues.size()
               << R"(,"unqualified_dependencies":)" << unqualified << "}\n";

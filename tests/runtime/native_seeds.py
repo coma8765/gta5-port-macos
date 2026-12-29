@@ -187,12 +187,20 @@ def check(tool, root):
         broken = indexed_elf()
         struct.pack_into("<I", broken, field, value)
         assert not extract(broken)[0]
-    # Inspect the serialized boundary directly without decoding 500k proposals.
+    # The original packing threshold keeps accepted cache inputs byte-identical.
     boundary = limit_elf(500000, 0x2000000)
     data = extract(boundary, raw=True)
     assert data.startswith(b"elf no-unwind-header\n0 init+relative\n1 relative\n")
     assert data.count(b"\n") == 500001 and data.endswith(b"499999 relative\n")
     struct.pack_into("<Q", boundary, 776, 0x2000000 + 500000)
+    data = extract(boundary, raw=True)
+    assert data.count(b"\n") == 500002 and data.endswith(b"500000 init\n")
+    # Inspect the full metadata budget without decoding a million instructions.
+    boundary = limit_elf(1000000, 0x2000000)
+    data = extract(boundary, raw=True)
+    assert data.startswith(b"elf no-unwind-header\n0 init+relative\n1 relative\n")
+    assert data.count(b"\n") == 1000001 and data.endswith(b"999999 relative\n")
+    struct.pack_into("<Q", boundary, 776, 0x2000000 + 1000000)
     assert extract(boundary, raw=True) == b"elf no-unwind-header\noverflow\n"
     unwind = bytearray(seed_elf())
     struct.pack_into("<H", unwind, 56, 4)

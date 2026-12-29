@@ -6,8 +6,10 @@ import os
 import time
 from bisect import bisect_right
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import chain
 from pathlib import Path
+from sys import intern
 
 from capstone import CS_GRP_BRANCH_RELATIVE
 from capstone.x86_const import X86_OP_IMM
@@ -125,37 +127,63 @@ def candidates(rows, count, *, image=None):
     return base, result
 
 
+@dataclass(frozen=True, slots=True)
+class Instruction:
+    """Keep only immutable decode inputs and common control-flow fields."""
+    address: int
+    bytes: bytes
+    mnemonic: str
+
+    @property
+    def size(self):
+        return len(self.bytes)
+
+    # Emission revisits operands several times within a 64-instruction
+    # block. Key on the full snapshot so separate images can reuse PCs.
+    @lru_cache(maxsize=64)
+    def detail(self):
+        insn = next(decoder.disasm(self.bytes, self.address, 1), None)
+        if not insn or insn.size != self.size or insn.mnemonic != self.mnemonic:
+            raise ValueError('inconsistent instruction decode')
+        return insn
+
+    def __getattr__(self, name):
+        return getattr(self.detail(), name)
+
+
 def inventory(rows, count, *, allow_empty=False, image=None):
     base, shapes = candidates(rows, count, image=image)
     code, starts, observed = {}, set(), set()
     # Decode each publication separately so a short tail cannot borrow
     # bytes from a gap. Checked instructions reserve their boundaries too.
-    decoded = {}
+    sizes, targets = {}, set()
     for shape in shapes:
-        pc = base + shape.offset
-        observed.add(pc)
+        entry = base + shape.offset
+        observed.add(entry)
         if shape.weight is None:
-            starts.add(pc)
-        for i in decoder.disasm(shape.data, pc):
-            decoded.setdefault(i.address, i)
-    boundaries = observed | decoded.keys()
-    for pc, i in decoded.items():
-        if CS_GRP_BRANCH_RELATIVE in i.groups:
-            args = i.operands
-            if len(args) == 1 and args[0].type == X86_OP_IMM:
-                boundaries.add(args[0].imm)
-    if any(pc+j in boundaries for pc, i in decoded.items() for j in range(1, i.size)):
+            starts.add(entry)
+        for i in decoder.disasm(shape.data, entry):
+            pc = i.address
+            if pc in sizes:
+                continue
+            sizes[pc] = i.size
+            if CS_GRP_BRANCH_RELATIVE in i.groups:
+                args = i.operands
+                if len(args) == 1 and args[0].type == X86_OP_IMM:
+                    targets.add(args[0].imm)
+            try:
+                body, edges, cc = lower(i)
+            except Unsupported:
+                starts.add(pc+i.size)
+                continue
+            code[pc] = (Instruction(pc, bytes(i.bytes), intern(i.mnemonic)), body, edges, cc)
+            if edges != [pc+i.size] or i.mnemonic == 'jmp':
+                starts.update(edges)
+                starts.add(pc+i.size)
+    targets.update(observed)
+    if any(pc+j in sizes or pc+j in targets for pc, size in sizes.items() for j in range(1, size)):
         raise ValueError('overlapping instructions')
-    for pc, i in decoded.items():
-        try:
-            body, edges, cc = lower(i)
-        except Unsupported:
-            starts.add(pc+i.size)
-            continue
-        code[pc] = (i, body, edges, cc)
-        if edges != [pc+i.size] or i.mnemonic == 'jmp':
-            starts.update(edges)
-            starts.add(pc+i.size)
+    del sizes, targets, shapes
     if not code and not allow_empty:
         raise ValueError('no compilable entries')
     blocks = {}
@@ -293,6 +321,14 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats):
     yield 'return;'
 
 
+def page_plan(pages, storage):
+    yield '#if defined(PS5_ARM_FIXED_PAGES) || (defined(PS5_ARM_MEMORY_STATS) && !defined(PS5_ARM_NATIVE_REGISTRY))'
+    yield '#define PS5_ARM_FIXED_READ_PLAN 1'
+    addresses = ', '.join(map(literal, pages))
+    yield f'{storage} constexpr std::array<uint64_t, {len(pages)}> fixed_read_pages{{{addresses}}};'
+    yield '#endif'
+
+
 def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=False, dispatch_stats=False,
          stack=False, offsets=None, call_events=False,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
@@ -309,6 +345,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             raise ValueError('call audit requires a trained graph owner')
         yield '#define PS5_ARM_CALL_PLAN 1'
     linkage = "" if units else "static "
+    combined = units is not None and units.pages is not None
     # Keep the capability in the preamble, before variable-length warm data.
     if arm_runtime:
         if image is None:
@@ -319,10 +356,16 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             raise ValueError('invalid native image range')
         digest = ','.join(map(str, hashlib.sha256(raw).digest()))
         yield '#define PS5_ARM_OWNER_GRAPHS 2'
-        yield f'#define PS5_ARM_IMAGE_RANGE {literal(base)}, {size}ULL'
-        yield '#define PS5_ARM_PROGRAM_ABI 1'
-        yield '#define PS5_ARM_GENERATOR_VERSION 1'
-        yield f'#define PS5_ARM_IMAGE_SHA256 {{{digest}}}'
+        if combined and units.library:
+            # Bind the digest of the exact snapshot used for discovery and lowering.
+            units.stream = units.owner
+            yield f'static constexpr Image library_{base}{{{literal(base)}, {size}ULL, {{{digest}}}}};'
+            units.stream = units.shared
+        else:
+            yield f'#define PS5_ARM_IMAGE_RANGE {literal(base)}, {size}ULL'
+            yield '#define PS5_ARM_PROGRAM_ABI 1'
+            yield '#define PS5_ARM_GENERATOR_VERSION 1'
+            yield f'#define PS5_ARM_IMAGE_SHA256 {{{digest}}}'
     if dispatch_stats:
         yield '#define PS5_ARM_DISPATCH_PLAN 1'
     # A short quantum can stop at any lowered instruction. Static discovery
@@ -350,12 +393,18 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         yield '#define PS5_ARM_DATA_OFFSETS 1'
     if units:
         units.stream = units.owner
-    for j, (_, data) in enumerate(spans):
-        yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
-    yield 'static constexpr Span spans[] = {'
     for j, (pc, data) in enumerate(spans):
-        yield f'  {{{literal(pc)}, bytes_{j}}},'
-    yield '};'
+        yield f'static constexpr uint8_t bytes_{pc if combined else j}[] = {{' + ','.join(map(str, data)) + '};'
+    if combined:
+        units.stream = units.spans
+    else:
+        yield 'static constexpr Span spans[] = {'
+    for j, (pc, data) in enumerate(spans):
+        yield f'  {{{literal(pc)}, bytes_{pc if combined else j}}},'
+    if combined:
+        units.stream = units.owner
+    else:
+        yield '};'
     if units:
         for pc in sorted(split_blocks):
             yield f'PS5_ARM_BLOCK void r{pc}(Machine&);'
@@ -414,12 +463,14 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
     pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
     if arm_runtime:
         pages = native_graph_emit.ordinary_pages(pages, graphs, blocks, offsets or {})
-    yield '#if defined(PS5_ARM_FIXED_PAGES) || (defined(PS5_ARM_MEMORY_STATS) && !defined(PS5_ARM_NATIVE_REGISTRY))'
-    yield '#define PS5_ARM_FIXED_READ_PLAN 1'
-    addresses = ', '.join(map(literal, pages))
-    storage = 'inline' if units else 'static'
-    yield f'{storage} constexpr std::array<uint64_t, {len(pages)}> fixed_read_pages{{{addresses}}};'
-    yield '#endif'
+    if combined:
+        # Keep the main image's grant priority and share only unused capacity.
+        for page in pages:
+            if len(units.pages) < 8 and page not in units.pages:
+                units.pages.append(page)
+        yield '#include "../shared.hpp"'
+    else:
+        yield from page_plan(pages, 'inline' if units else 'static')
     # Compile bridges with the ordinary guard, precise refusal and charge.
     # Keep them out of every original table, shortcut and direct edge. Only
     # separately validated native owners may resolve a miss to a bridge.
@@ -529,10 +580,14 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             yield f'{linkage}PS5_ARM_BLOCK void r{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<true>(m); }}'
     if units:
         units.stream = units.owner
-    yield 'static constexpr Entry entries[] = {'
+    if combined:
+        units.stream = units.entries
+    else:
+        yield 'static constexpr Entry entries[] = {'
     for pc, target in entrypoints.items():
         yield f'  {{{literal(pc)}, {target}}},'
-    yield '};'
+    if not combined:
+        yield '};'
     if bridges:
         yield '#define PS5_ARM_PAGE_BRIDGES 1'
         for pc, seq in bridges:
@@ -704,10 +759,11 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
         startup = list(filter(owned, startup))
         warm = [pc for pc in warm if text.base <= pc < text.base + len(text.data)]
         print('outside image in ranked cut', len(ranked) - len(rows))
-    # A sparse gameplay cut can be entirely unsupported while valid
-    # startup code still exists. Only the preliminary pass may be empty.
+    # A library may be entirely checked. Keep its immutable descriptor even
+    # when it contributes no native spans or entries. The main stays strict.
+    library = units is not None and units.library and units.pages is not None
     image = text if args.arm_runtime else None
-    blocks, spans, observed = inventory(rows, args.blocks, allow_empty=bool(startup), image=image)
+    blocks, spans, observed = inventory(rows, args.blocks, allow_empty=library or bool(startup), image=image)
     if startup is not None:
         print('additional startup shapes', len(startup))
     if startup:
@@ -766,7 +822,7 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
         import native_graph
         if args.static:
             graphs = native_graph.select_static(blocks, spans, continuations(blocks), args.entry)
-            if not graphs:
+            if not graphs and not library:
                 cli.error('no reachable native graph in static image')
         else:
             words = native_region.trace_words(args.graph_trace)
