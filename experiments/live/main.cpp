@@ -482,8 +482,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                     std::cerr << "reason=invalid_source\n";
                     return 1;
                 }
-                // Keep the original archive layout and renderer identity for checkpoints.
-                if (!options.enabled() && !options.large_mappings) options.extended_mappings = true;
+                options.apply_automatic_defaults();
             }
             const auto plan = profile::select_cpu(options.request, caps,
                 profile::scoped_requirements(options.enabled()));

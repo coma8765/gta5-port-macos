@@ -32,6 +32,13 @@ struct Checkpoints {
     }
 
     bool enabled() const { return load || save || observe; }
+    bool automatic_direct{};
+    void apply_automatic_defaults() {
+        if (enabled() || extended_mappings || large_mappings) return;
+        extended_mappings = true; // Keep the expanded session heap.
+        automatic_direct = true;
+    }
+
     bool parse(int argc, char** argv) {
         bool timeout_set = false, divisor_set = false;
         for (int i = 3; i < argc; ++i) {

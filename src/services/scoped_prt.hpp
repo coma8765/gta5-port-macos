@@ -145,7 +145,7 @@ public:
         --it;
         const auto run_end = it->address + it->size;
         if (end > run_end) return busy;
-        if (size > staged.active_budget - staged.used) return exhausted;
+        if (staged.used > staged.active_budget || size > staged.active_budget - staged.used) return exhausted;
         if (address == it->address) it = ranges.erase(it);
         else {
             it->size = address - it->address;
