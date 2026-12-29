@@ -37,7 +37,7 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
     }
     std::optional<IndexedCompilerWindows> windows;
     const MixedIndexedBindings* mixed = nullptr;
-    if (inventory && selection.pre_wait_count) {
+    if (inventory && selection.mixed_display()) {
         windows.emplace(*inventory,target,width,height);
         mixed = &windows->bindings();
         if (&inventory->diagnostic() != &capture || selection.handle != mixed->plan.handle ||
@@ -204,10 +204,10 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         return indexed_detail::execute_captured(engine,mappings,shaders,video,registers,frame,descriptor,
             clock_ticks,owned,counter,varied,vm,completions,audit,indexed_queue,inventory,plan,borrowed);
     };
-    if (selection.handle && (selection.pre_wait_count || chain)) {
+    if (selection.mixed_display() || (selection.handle && chain)) {
         const auto inventory = IndexedLiveInventory::capture(engine,mappings,shaders,capture,descriptor,vm,
                                                              false,0,0,std::ref(owned),std::move(chain));
-        if (!selection.pre_wait_count) {
+        if (!selection.mixed_display()) {
             const auto& frame=inventory.diagnostic();
             if (frame.resources.size()!=inventory.memory().size())
                 throw gpu::Error{"indexed_dependency_overflow",0};
