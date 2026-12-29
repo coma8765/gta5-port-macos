@@ -50,7 +50,7 @@ A call validates its full aligned stack write before pushing a return
 PC. RET reads the live stack slot, validates the target and commits RSP.
 Each indirect site caches two guest PCs and their verified entries.
 Overflow uses the bounded index. A direct edge retains the destination
-entry for each successor. Only unconditional and final-ZF register-only
+record for each successor. Only unconditional and final-ZF register-only
 self-loops branch inside emitted code. Those loops poll the cancellation
 byte and honor the original charge limit. Other edges stay in the native
 owner and call an emitted leaf.
@@ -82,6 +82,38 @@ for two handoffs and recompilation. It shows no median improvement.
 The engine fixture separately verified one emitted invocation per warm
 batch and zero further checked calls. These fixtures do not measure
 gameplay dispatcher share.
+
+### Fixed successors at checked and service boundaries
+
+A direct successor can retain the same-generation record for an
+unsupported instruction or INT3. This skips the repeated lookup. The
+owner still checks fetch at an unsupported PC and returns to the usual
+checked path. Service state, budgets and stop PCs stay with the caller.
+Missing executable fetches and capacity failures never install a link.
+Indirect sites still cache generated entries only.
+
+`ARM_COLD_LINKS` separates `direct_negative_hits` and `direct_service_hits`
+from `direct_hits` for generated work. None of the boundary hits count as
+generated invocations. `cpu.cold_links` exercises both fixed successors,
+index growth, code replacement, missing fetch and unchanged indirect
+misses. `cpu.cold_first_touch` compares warm checked, service and fault
+exits with Unicorn.
+
+`cold_links_test --boundaries` times 8,192 owner calls through the
+boundary, excluding checked execution and service bodies. Each signed
+Release process ran one warm-up and 31 timed batches on a shared host.
+The same fixture was linked with the owner at `7c7ebb22` and the updated
+owner. Values are median thread CPU microseconds per batch.
+
+| Fixed target | Before / updated | Before / updated, launch order reversed |
+|---|---:|---:|
+| LAHF | 149.625 / 119.291 | 139.875 / 126.291 |
+| INT3 | 141.834 / 116.834 | 137.167 / 119.375 |
+| Native NOP control | 183.875 / 179.792 | 174.167 / 174.541 |
+
+Across all 32 batches each boundary dropped from 262,144 direct misses
+to one. The native control had one miss in both builds. These samples
+measure lookup overhead only and cannot establish a frame-time gain.
 
 ## Cold memory, services and workers (#1127)
 

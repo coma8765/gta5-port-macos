@@ -141,13 +141,112 @@ void stack_guards() {
     check(c.run(f.memory,bank,0,0,cancel) && bank.pc==first+8 && bank.left==1 &&
           regs[4]==sp,"RET advanced on missing stack");
 }
+
+void fixed_boundaries() {
+    Fixture f(0);
+    // CMP ECX,0 / JE service / LAHF / INT3. Both fixed successor slots
+    // end a native run, without retiring the boundary instruction.
+    constexpr uint8_t body[]{0x83,0xf9,0,0x74,1,0x9f,0xcc};
+    std::memcpy(f.text,body,sizeof(body));
+    std::memset(f.text+64,0xcc,2048);
+    f.text[16]=0xff; f.text[17]=0xe2; // JMP RDX
+    f.text[4094]=0xeb; f.text[4095]=0; // JMP to missing executable page
+    cold::Compiler c(true,false);
+    const auto& row=c.links();
+    auto run=[&](unsigned n, bool bridge, unsigned offset, unsigned left,
+                 unsigned budget=4, uint64_t stop=0, uint64_t service=0) {
+        uint64_t regs[16]{0x1234,n};
+        uint8_t cancel{};
+        arm_native::Bank bank{regs,nullptr,nullptr,code,budget,0,2,0,false};
+        check(c.run(f.memory,bank,stop,service,cancel)==bridge && bank.pc==code+offset &&
+              bank.left==left && bank.flags==(n?2:0x46) && regs[0]==0x1234 && regs[1]==n,
+              "fixed successor changed budget, flags or resume");
+    };
+    run(0,false,6,2);
+    run(1,true,5,2);
+    run(1,false,5,0,2);
+    run(1,false,5,2,4,code+5);
+    run(0,false,6,2,4,0,code+6);
+    check(row.direct_misses==2 && !row.direct_negative_hits && !row.direct_service_hits,
+          "crossed a stop or finite budget");
+    uint8_t cancel{};
+    uint64_t regs[16]{0,0,code+5};
+    arm_native::Bank bank{regs,nullptr,nullptr,0,1,0,2,0,false};
+    for (unsigned i=0;i<2048;++i) { // Force index growth after linking.
+        bank.pc=first+i;
+        check(!c.run(f.memory,bank,0,0,cancel) && bank.left==1,"unexpected service charge");
+    }
+    run(0,false,6,2);
+    run(1,true,5,2);
+    check(row.direct_negative_hits==1 && row.direct_service_hits==1 && !row.direct_hits &&
+          row.direct_misses==2,"boundary link lost or charged as native");
+    for (unsigned i=0;i<2;++i) {
+        bank.pc=code+16;
+        bank.left=2;
+        check(c.run(f.memory,bank,0,0,cancel) && bank.pc==code+5 && bank.left==1,
+              "indirect checked target");
+        bank.pc=code+4094;
+        bank.left=2;
+        check(!c.run(f.memory,bank,0,0,cancel) && bank.pc==code+4096 && bank.left==1,
+              "missing fetch was treated as checked");
+    }
+    check(row.indirect_misses==2 && !row.indirect_hits && row.direct_misses==4 &&
+          row.direct_negative_hits==1,"installed missing or indirect boundary");
+    f.text[5]=0x90; // The same successor now contains native NOP.
+    f.memory.bump_text_epoch();
+    run(1,false,6,1);
+    run(1,false,6,1);
+    check(row.direct_hits==1 && row.direct_service_hits==2,"stale negative after rewrite");
+    f.text[5]=0xcc;
+    f.text[6]=0x9f;
+    f.memory.bump_text_epoch();
+    run(0,true,6,2);
+    run(1,false,5,2);
+    run(0,true,6,2);
+    run(1,false,5,2);
+    check(row.direct_negative_hits==2 && row.direct_service_hits==3,"stale service after rewrite");
+}
+
+// Time the owner through handoff. No checked execution or service body
+// is included. The NOP control executes one extra native instruction.
+void boundary_cost(const char* kind, uint8_t op) {
+    Fixture f(0);
+    f.text[0]=0xeb; f.text[1]=0;
+    f.text[2]=op; f.text[3]=0xcc;
+    cold::Compiler c(true,false);
+    uint8_t cancel{};
+    uint64_t regs[16]{};
+    arm_native::Bank bank{regs,nullptr,nullptr,0,0,0,2,0,false};
+    auto batch=[&] {
+        auto start=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        for (unsigned i=0;i<rounds;++i) {
+            bank.pc=code;
+            bank.left=2;
+            check(c.run(f.memory,bank,0,0,cancel)==(op==0x9f) &&
+                  bank.pc==code+2+(op==0x90) && bank.left==(op!=0x90),"boundary result");
+        }
+        return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-start;
+    };
+    batch();
+    Samples times{};
+    for (auto& t:times) t=batch();
+    report(kind,true,times);
+    c.report(1);
+}
 }
 
 int main(int argc,char** argv) try {
+    if (argc==2 && std::string_view(argv[1])=="--boundaries") {
+        boundary_cost("negative",0x9f);
+        boundary_cost("service",0xcc);
+        boundary_cost("native",0x90);
+        return 0;
+    }
     const bool bench=argc==2 && std::string_view(argv[1])=="--benchmark";
     for (unsigned sites : {0,1,2,32}) branches(sites,bench);
     handoff(bench);
     stack_guards();
+    fixed_boundaries();
 } catch (const std::exception& e) {
     std::fprintf(stderr,"cold_links %s\n",e.what());
     return 1;

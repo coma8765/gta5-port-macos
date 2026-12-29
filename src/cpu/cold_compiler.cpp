@@ -58,8 +58,8 @@ struct Block {
     Shape shape{};
     Tier tier{};
     unsigned taken{};
-    // Direct edges use fixed taken/fallthrough slots. An indirect site
-    // uses the same space as a two-entry polymorphic cache.
+    // Direct edges retain a record per successor, including a checked
+    // boundary or service. Indirect sites cache only generated entries.
     struct Link { uint64_t pc{}; Block* block{}; };
     Link links[2]{};
     unsigned replace{};
@@ -878,13 +878,19 @@ struct Compiler::Impl {
             ++links.indirect_misses;
         } else {
             if (link.pc==pc && link.block && link.block->generation==epoch) {
-                ++links.direct_hits;
+                if (link.block->entry) ++links.direct_hits;
+                else if (link.block->edge==Edge::service) ++links.direct_service_hits;
+                else ++links.direct_negative_hits;
                 return link.block;
             }
             ++links.direct_misses;
         }
         auto* target=get(mem,pc);
-        if (target && target->entry) {
+        // A fixed successor can remember the lookup even when the next
+        // instruction needs the checked owner. run() still handles the
+        // exact PC and validates fetch before a checked attempt. Do not
+        // install a missing fetch or evict a generated indirect target.
+        if (target && (target->entry || (!dynamic && target->generation==epoch && mem.text(pc)))) {
             link={pc,target};
             if (dynamic) from->replace^=1;
         }
@@ -1101,8 +1107,10 @@ void Compiler::report(uint64_t sequence) const {
     const auto& l=s.links;
     if (trace_enabled()) s.admission.report(sequence);
     std::fprintf(stderr,"ARM_COLD_LINKS frame=%llu owner_runs=%llu invocations=%llu direct_hits=%llu "
-                 "direct_misses=%llu indirect_hits=%llu indirect_misses=%llu checked=%llu recompiled=%llu\n",
+                 "direct_misses=%llu indirect_hits=%llu indirect_misses=%llu checked=%llu recompiled=%llu "
+                 "direct_negative_hits=%llu direct_service_hits=%llu\n",
                  sequence,l.owner_runs,l.invocations,l.direct_hits,l.direct_misses,
-                 l.indirect_hits,l.indirect_misses,l.checked,l.recompiled);
+                 l.indirect_hits,l.indirect_misses,l.checked,l.recompiled,
+                 l.direct_negative_hits,l.direct_service_hits);
 }
 }
