@@ -86,6 +86,36 @@ marked `extra` appear only in the wider scan. `mnemonics.csv` also counts
 accepted forms. `indirect.csv` and `gaps.csv` show where static reachability
 can be incomplete. Gaps can include padding or data.
 
+## Static mapping conflicts
+
+Use the application root with its metadata, executable and libraries. The
+inventory probe uses the scoped loader plan without generating a worker
+or executing guest code. A build configured with `-DPS5_CPU=OFF` is enough.
+
+```sh
+cmake --build "$BUILD" --target ps5_inventory_probe
+"$BUILD/ps5_inventory_probe" --mappings "$SOURCE"
+```
+
+The JSON compares planned load segments with each other and with the
+runtime's reserved regions. It includes zero-fill bytes, page rounding,
+guard ranges and any selected graphics defaults. Read both
+`mappings.default` (16 MiB secondary heap) and `mappings.extended_mappings`
+(64 MiB secondary heap with `--extended-mappings`). Each has a
+`conflict_count` and up to 64 `conflicts`. When `truncated` is true the
+count still includes every pair. Each pair gives `overlap_bytes` and two
+sides, `left` and `right`. A side identifies a runtime reservation or
+zero-based module and load-segment indices. Module 0 is the entry image.
+Set `PS5_IMPORT_REPORT=modules` for a private index of module names on
+stderr. Keep this index local.
+
+A successful probe can report blocked admission. Default-layout overlaps
+block admission in this mode. An earlier failure such as
+`native_tls_resolver_unverified` retains its own reason alongside any
+mapping findings. If `mappings` is null the probe could not establish a
+complete layout. An empty conflict list only covers the static plan.
+Allocations made during execution are outside this check.
+
 ## Preparation timing
 
 The ARM_PREBUILD record measures preparation from request receipt in standby mode

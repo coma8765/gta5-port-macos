@@ -1,5 +1,6 @@
 """Static checks only. Generate native imports without invoking a guest."""
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -35,11 +36,14 @@ with tempfile.TemporaryDirectory() as scratch:
     source = root / "app"
     (source / "sce_sys").mkdir(parents=True)
 
-    def startup(stage=None, reason=None, code=0):
-        run = subprocess.run([probe, "--startup", source], capture_output=True, timeout=15)
+    def startup(stage=None, reason=None, code=0, *, mappings=False):
+        mode = "--mappings" if mappings else "--startup"
+        run = subprocess.run([probe, mode, source], capture_output=True, timeout=15)
         assert run.returncode == code and not run.stderr, run
-        assert len(run.stdout) < 1024 and str(source).encode() not in run.stdout
+        assert len(run.stdout) < (32768 if mappings else 1024) and str(source).encode() not in run.stdout
+        assert b"eboot.bin" not in run.stdout and b"guest.prx" not in run.stdout
         result = json.loads(run.stdout)
+        assert ("mappings" in result) == mappings
         assert result["executed"] is result["prepared"] is False and result["profile"] == "scoped"
         assert result["admission"] == ("blocked" if stage else "no_static_blocker"), result
         assert (result.get("stage"), result.get("reason")) == (stage, reason), result
@@ -51,6 +55,7 @@ with tempfile.TemporaryDirectory() as scratch:
     (source / "sce_sys/param.json").write_text("{}")
     entry = source / "eboot.bin"
     startup("entry", "missing_entry", 1)
+    assert startup("entry", "missing_entry", 1, mappings=True)["mappings"] is None
     entry.write_bytes(b"invalid")
     startup("entry", "unsupported_wrapper", 1)
     blocked = compare(source)
@@ -129,6 +134,7 @@ with tempfile.TemporaryDirectory() as scratch:
     # counts remain available to callers when preparation would be blocked.
     missing = startup("native_objects", "missing_native_libc")
     assert missing["deferred_slots"] == 1 and missing["unresolved_eager_objects"] == 0
+    assert startup("native_objects", "missing_native_libc", mappings=True)["mappings"] is None
     libc.write_bytes(b"invalid")
     startup("native_objects", "unsupported_wrapper")
     libc.write_bytes(valid.replace(b"#D#A", b"#D#B"))
@@ -136,6 +142,55 @@ with tempfile.TemporaryDirectory() as scratch:
     libc.write_bytes(valid)
     control = startup()
     assert control["deferred_slots"] == 1 and control["startup_issues"] == 0
+
+    def added_segments(*segments, agc=False):
+        # Move the program header table past the fixture so any appended
+        # zero-fill PT_LOADs leave the file-backed segments intact.
+        raw = callback_image("libSceAgc", "libSceAgc", ("2JtWUUiYBXs",)) if agc else callback_image()
+        struct.pack_into("<Q", raw, 32, len(raw))
+        raw.extend(raw[64:64 + 3 * 56])
+        struct.pack_into("<H", raw, 56, 3 + len(segments))
+        for address, size, flags in segments:
+            raw.extend(struct.pack("<IIQQQQQQ", 1, flags, 0, address - 0x800000, 0, 0, size, 1))
+        entry.write_bytes(raw)
+
+    primary, secondary, page = 0x50000000, 0x5a000000, 4096
+    # Touching the primary heap is legal. Only the expanded secondary heap
+    # overlaps the one-byte segment at the end of the default reservation.
+    added_segments((primary - page, page, 6), (primary, 0, 6),
+                   (secondary + 16 * 1024**2, 1, 6))
+    layout = startup(mappings=True)["mappings"]
+    assert layout["module_count"] == 1 and layout["segment_count"] == 4
+    assert layout["default"] == dict(secondary_heap_bytes=16 * 1024**2, conflicts=[],
+                                     conflict_count=0, truncated=False)
+    wide = layout["extended_mappings"]
+    assert wide["secondary_heap_bytes"] == 64 * 1024**2 and wide["conflict_count"] == 1
+    assert wide["conflicts"] == [dict(left={"reservation": "secondary_heap"},
+                                      right={"module": 0, "segment": 4}, overlap_bytes=page)]
+
+    # Preserve a writable tail immediately followed by a no-access segment.
+    # The containing heap intersects both but the two segments do not overlap.
+    added_segments((primary, 12, 6), (primary + 12, page - 12, 0))
+    layout = startup("mappings", "scoped_mapping_overlap", mappings=True)["mappings"]
+    hits = layout["default"]["conflicts"]
+    assert len(hits) == 2 and [h["overlap_bytes"] for h in hits] == [12, page - 12]
+    assert all({"reservation": "primary_heap"} in (h["left"], h["right"]) for h in hits)
+
+    # The TLS control page is always reserved. Graphics defaults depend
+    # on whether the corresponding runtime service was selected.
+    for agc in (False, True):
+        added_segments((0x51000000, page, 6), (0x60000000, page, 6), agc=agc)
+        layout = startup("mappings", "scoped_mapping_overlap", mappings=True)["mappings"]
+        hits = layout["default"]["conflicts"]
+        labels = {s["reservation"] for h in hits for s in (h["left"], h["right"]) if "reservation" in s}
+        assert labels == ({"main_tls", "defaults_public"} if agc else {"main_tls"}), hits
+
+    added_segments(*[(primary + i * page, page, 6) for i in range(65)])
+    layout = startup("mappings", "scoped_mapping_overlap", mappings=True)["mappings"]
+    for profile in ("default", "extended_mappings"):
+        assert layout[profile]["conflict_count"] == 65
+        assert layout[profile]["truncated"] and len(layout[profile]["conflicts"]) == 64
+
     # LLD emits a symbol-free DTPMOD64 for a local general-dynamic TLS access.
     tls_image = generate(1, local_tls=True)
     tls = json.loads(subprocess.check_output([probe, "--compare", source]))["bare"]
@@ -144,6 +199,8 @@ with tempfile.TemporaryDirectory() as scratch:
     assert slot["value"] == 1 and not slot["deferred"]
     assert slot["selected"] is slot["required"] is None
     assert startup("typed_plan", "native_tls_resolver_unverified")["rejected_slots"] == 0
+    assert startup("typed_plan", "native_tls_resolver_unverified",
+                   mappings=True)["mappings"]["module_count"] == 1
     struct.pack_into("<H", tls_image, 16, 3)
     entry.write_bytes(tls_image)
     assert compare(source)["bare"]["counts"]["rejected"] == 1
@@ -171,6 +228,22 @@ with tempfile.TemporaryDirectory() as scratch:
     mapped = startup("native_objects", "missing_native_libc")
     assert mapped["eager"] == mapped["eager_slots"] == mapped["functions"] == 2, mapped
     assert mapped["unqualified_dependencies"] == mapped["startup_issues"] == mapped["unresolved"] == 0
+    # The first selected PRX has both of its load segments inside the
+    # primary heap. Its imports still bind and legacy startup stays unchanged.
+    libc.write_bytes(valid)
+    assert startup()["rejected_slots"] == 0
+    layout = startup("mappings", "scoped_mapping_overlap", mappings=True)["mappings"]
+    assert layout["module_count"] == 2
+    names_report = subprocess.run([probe, "--mappings", source], check=True, capture_output=True,
+                                  env=dict(os.environ, PS5_IMPORT_REPORT="modules"), timeout=15)
+    assert names_report.stderr.splitlines() == [b"MODULE 0 eboot.bin", b"MODULE 1 Media/Modules/guest.prx"]
+    assert b"guest.prx" not in names_report.stdout and json.loads(names_report.stdout)["mappings"] == layout
+    for profile in ("default", "extended_mappings"):
+        assert layout[profile]["conflict_count"] == 2
+        assert layout[profile]["conflicts"] == [
+            dict(left={"reservation": "primary_heap"}, right={"module": 1, "segment": i},
+                 overlap_bytes=page) for i in (0, 1)]
+    libc.unlink()
     # Change just the imported libc symbol, not the similarly named guest export.
     guest.write_bytes(child.replace(b"AEJdIVZTEmo#D#C", b"hEQ2Yi4PJXA#D#C"))
     terminal = startup("native_objects", "missing_native_libc")
@@ -184,6 +257,7 @@ with tempfile.TemporaryDirectory() as scratch:
     guest.write_bytes(child.replace(b"libc", b"rare"))
     dependency = startup("typed_plan", "missing_dependency")
     assert dependency["unqualified_dependencies"] == 1, dependency
+    assert startup("typed_plan", "missing_dependency", mappings=True)["mappings"] is None
     guest.unlink()
     libc.unlink()
 

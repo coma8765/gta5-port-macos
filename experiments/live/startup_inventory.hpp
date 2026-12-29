@@ -1,6 +1,6 @@
 #pragma once
 
-#include "provider_catalog.hpp"
+#include "mapping_inventory.hpp"
 #include "runtime/module_read.hpp"
 #include "loader/relocation_inventory.hpp"
 #include "runtime/startup.hpp"
@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <iostream>
 #include <map>
+#include <sstream>
 
 namespace ps5::runtime::live_profile {
 // Only literals cross the public JSON boundary. Plan blockers can contain
@@ -26,7 +27,8 @@ inline std::string_view startup_reason(std::string_view error) {
         "missing_dependency", "unsupported_native_startup", "ambiguous_provider",
         "invalid_import_metadata", "conflicting_import_kind", "unresolved_symbol",
         "incompatible_data", "incompatible_callable", "insufficient_import_evidence",
-        "native_tls_resolver_unverified",
+        "native_tls_resolver_unverified", "invalid_scoped_tls", "invalid_scoped_tls_template",
+        "address_limit", "unsupported_scoped_tail", "overlapping_loads", "mapping_overlap",
         "unsupported_relocation", "invalid_relocation_target", "unsupported_permissions",
         "metadata_limit", "dependency_limit", "invalid_scoped_image", "incomplete_scoped_plan"
     };
@@ -44,7 +46,7 @@ struct StartupFinding {
     }
 };
 
-inline int inspect_startup(const char* source, StartupFinding& finding) {
+inline int inspect_startup(const char* source, StartupFinding& finding, bool mappings) {
     using namespace loader;
     auto tree = content::open_tree(source);
     const auto entry = content::describe(*tree).entry;
@@ -91,6 +93,15 @@ inline int inspect_startup(const char* source, StartupFinding& finding) {
     }
     if (plan.modules.empty()) throw std::runtime_error("invalid_scoped_image");
     const auto* flag = std::getenv("PS5_IMPORT_REPORT");
+    if (mappings && flag && std::string_view(flag) == "modules") {
+        // Opt-in local lookup only. Keep names and control characters out of JSON.
+        for (size_t i = 0; i < plan.modules.size(); ++i) {
+            std::cerr << "MODULE " << i << ' ';
+            for (unsigned char c : plan.modules[i].name)
+                std::cerr << (c >= 32 && c < 127 ? static_cast<char>(c) : '?');
+            std::cerr << '\n';
+        }
+    }
     const bool addresses = flag && std::string_view(flag) == "providers";
     const bool report = addresses || (flag && std::string_view(flag) == "1");
     size_t deferred = 0, rejected = 0, bound = 0, unqualified = 0, missing_objects = 0;
@@ -176,7 +187,20 @@ inline int inspect_startup(const char* source, StartupFinding& finding) {
     // establish dependency initialization, callable behavior or guest execution.
     if (finding.reason.empty() && unresolved) finding.reason = "unresolved_eager_import";
     if (finding.reason.empty() && unqualified) finding.reason = "unqualified_dependency";
+    std::ostringstream layout;
+    if (mappings) {
+        // A TLS resolver stop still leaves a complete placement plan to inspect.
+        // Never report a clean layout for an incomplete dependency graph.
+        if (!backing || !plan.blockers.empty() || unqualified || unresolved || rejected) {
+            layout << "null";
+        } else {
+            if (finding.reason.empty()) finding.stage = "mappings";
+            if (mapping_inventory::report(layout, plan) && finding.reason.empty())
+                finding.reason = "scoped_mapping_overlap";
+        }
+    }
     finding.print();
+    if (mappings) std::cout << R"(,"mappings":)" << layout.str();
     std::cout << R"(,"eager":)" << eager << R"(,"unresolved_eager_objects":)" << missing_objects
               << R"(,"data":)" << data << R"(,"functions":)" << functions
               << R"(,"terminal":)" << stops << R"(,"unresolved":)" << unresolved
@@ -186,13 +210,14 @@ inline int inspect_startup(const char* source, StartupFinding& finding) {
     return std::cout ? 0 : 1;
 }
 
-inline int startup_inventory(const char* source) {
+inline int startup_inventory(const char* source, bool mappings = false) {
     StartupFinding finding;
     try {
-        return inspect_startup(source, finding);
+        return inspect_startup(source, finding, mappings);
     } catch (const std::exception& error) {
         if (finding.reason.empty()) finding.reason = startup_reason(error.what());
         finding.print();
+        if (mappings) std::cout << R"(,"mappings":null)";
         std::cout << "}\n";
         return 1;
     }
