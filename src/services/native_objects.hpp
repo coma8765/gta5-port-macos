@@ -170,17 +170,27 @@ inline NativeObjects::NativeObjects(std::span<const uint8_t> file, uint64_t base
     };
     std::map<std::string_view, uint64_t> source;
     std::map<uint64_t, size_t> mapped;
-    auto install = [&](Spec spec, bool optional = false) {
-        auto [nid, size, kind] = spec;
+    auto definition = [&](const char* nid, unsigned size, bool optional) -> std::optional<uint64_t> {
         const auto name = std::string(nid) + "#D#A";
         auto it = std::ranges::find(m.symbols, name, &loader::Symbol::name);
-        if (optional && it == m.symbols.end()) return;
+        if (optional && it == m.symbols.end()) return {};
         check(it != m.symbols.end() && it->section && it->section < 0xff00 &&
               (it->info == 0x11 || it->info == 0x21) && it->visibility == 3 && it->size == size &&
               !(it->value % std::min(8u, size)) &&
               std::find_if(it + 1, m.symbols.end(), [&](auto& s) { return s.name == name; }) == m.symbols.end(),
               "invalid_native_object_export");
-        const auto addr = it->value;
+        return it->value;
+    };
+    auto publish = [&](const char* nid, unsigned size, uint64_t guest) {
+        check(sizes.emplace(guest, size).second, "native_object_alias");
+        objects.push_back({nid, loader::SymbolKind::data, guest});
+        verified.push_back(guest);
+    };
+    auto install = [&](Spec spec, bool optional = false) {
+        auto [nid, size, kind] = spec;
+        const auto address = definition(nid, size, optional);
+        if (!address) return false;
+        const auto addr = *address;
         const auto file_offset = segment(addr, size, kind == constant ? 4 : 6, kind == zero);
         claim(addr, size, 8, kind == table ? size / 8 - 1 : kind == stream ? 7 : 0);
         const auto dest = allocate(size, kind == zero || kind == stream);
@@ -189,9 +199,8 @@ inline NativeObjects::NativeObjects(std::span<const uint8_t> file, uint64_t base
         if (kind == table) check(!get(file_offset), "unsupported_native_vtable_offset");
         source.emplace(nid, addr);
         mapped.emplace(addr, dest);
-        objects.push_back({nid, loader::SymbolKind::data, base + dest});
-        verified.push_back(base + dest);
-        sizes.emplace(base + dest, size);
+        publish(nid, size, base + dest);
+        return true;
     };
     for (auto spec : specs) install(spec);
 
@@ -235,7 +244,8 @@ inline NativeObjects::NativeObjects(std::span<const uint8_t> file, uint64_t base
     segment(first, 3 * 256, 6, true);
     claim(first, 3 * 256);
     unsigned stream_index = 0;
-    for (auto [nid, size, kind] : specs) {
+    auto relocate = [&](Spec spec) {
+        auto [nid, size, kind] = spec;
         const auto addr = source.at(nid);
         const auto dest = mapped.at(addr);
         if (kind == stream) {
@@ -260,10 +270,27 @@ inline NativeObjects::NativeObjects(std::span<const uint8_t> file, uint64_t base
                 put(dest + i, it->second);
             }
         }
-    }
-    // Some libc revisions also export this 8-byte writable BSS object.
-    // Append it after the stream buffers so existing guest addresses stay
-    // stable. Absence supplies no provider. Malformed definitions still fail.
+    };
+    for (auto spec : specs) relocate(spec);
+
+    // Append optional definitions after all required backing so existing
+    // guest addresses stay stable. Malformed definitions still fail.
     install({"VmqsS6auJzo", 8, zero}, true);
+    install({"HIhqigNaOns", 16, constant}, true); // _Inf
+    static constexpr Spec tables[] = {
+        {"aeHxLWwq0gQ", 56, table}, {"CSEjkTYt5dw", 56, table}, // pointer, function type_info
+        {"Bq8m04PN1zw", 48, table}, {"tVHE+C8vGXk", 48, table}  // system_error, bad_cast
+    };
+    for (auto spec : tables)
+        if (install(spec, true)) relocate(spec);
+
+    // ios_base::failure, runtime_error, bad_cast and ios_base all use
+    // __si_class_type_info. A table may already have visited the same object.
+    for (auto nid : {"sBCTjFk7Gi4", "bLPn1gfqSW8", "qOD-ksTkE08", "BJCgW9-OxLA"}) {
+        if (auto addr = definition(nid, 24, true)) {
+            check(pointer(*addr) == single + 16, "invalid_native_rtti");
+            publish(nid, 24, typeinfo(typeinfo, *addr, 0));
+        }
+    }
 }
 }

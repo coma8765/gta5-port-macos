@@ -16,6 +16,7 @@ void require(bool ok, const char* reason) {
 // artificial. Only the public symbol identities and ABI shapes are required.
 struct Fixture {
     std::vector<uint8_t> file = std::vector<uint8_t>(0xb000);
+    size_t extended_rela{}, extended_symbol{};
     size_t name = 1, symbols = 1, rela = 0x9000, dynamic = 0x8000;
 
     template<class T>
@@ -49,7 +50,7 @@ struct Fixture {
         put(dynamic + 8, value);
         dynamic += 16;
     }
-    explicit Fixture(bool extra = false) {
+    explicit Fixture(bool extra = false, bool rtti = false) {
         put(0, 0x464c457fu);
         file[4] = 2;
         file[5] = file[6] = 1;
@@ -94,9 +95,9 @@ struct Fixture {
         symbol("E14mW8pVpoE", 0x5a00, 8);
 
         uint64_t table = 0x4000;
-        auto vtable = [&](const char* nid, int size) {
+        auto vtable = [&](const char* nid, int size, uint64_t info = 0x3800) {
             symbol(nid, table, size);
-            ptr(table + 8, 0x3800);
+            ptr(table + 8, info);
             for (int i = 16; i < size; i += 8) ptr(table + i, 0x1000 + i);
             table += 128;
         };
@@ -113,6 +114,29 @@ struct Fixture {
         file[0x2050] = 'Y';
 
         if (extra) symbol("VmqsS6auJzo", 0x5b00, 8);
+        if (rtti) {
+            extended_rela = rela;
+            extended_symbol = 0x7400 + symbols * 24;
+            symbol("HIhqigNaOns", 0x2080, 16);
+            put(0x2080, uint64_t{0x7ff0000000000000});
+            put(0x2088, uint64_t{0x1234});
+            vtable("aeHxLWwq0gQ", 56);
+            vtable("CSEjkTYt5dw", 56);
+            vtable("Bq8m04PN1zw", 48);
+            vtable("tVHE+C8vGXk", 48, 0x3a40);
+            // Shared with the first, required table and with the new tables.
+            symbol("sBCTjFk7Gi4", 0x3800, 24);
+            uint64_t addr = 0x3a00, label = 0x2100;
+            for (auto nid : {"bLPn1gfqSW8", "qOD-ksTkE08", "BJCgW9-OxLA"}) {
+                symbol(nid, addr, 24);
+                ptr(addr, 0x4090);
+                ptr(addr + 8, label);
+                ptr(addr + 16, 0x3900);
+                file[label] = 'Z';
+                label += 2;
+                addr += 0x40;
+            }
+        }
         const auto libc = text("libc");
         tag(0x61000043, (257ull << 32) + libc);
         tag(0x61000047, (0x30001ull << 32) + libc);
@@ -146,9 +170,12 @@ void reject(auto mutate, std::string_view expected, uint64_t address = base) {
 
 void verify(uint64_t address) {
     NativeObjects original(Fixture{}.file, address);
-    NativeObjects objects(Fixture{true}.file, address);
-    require(original.exports().size() == 20 && objects.exports().size() == 21 &&
-            objects.addresses().size() == 21 && std::ranges::equal(original.addresses(),
+    NativeObjects previous(Fixture{true}.file, address);
+    NativeObjects objects(Fixture{true, true}.file, address);
+    require(original.exports().size() == 20 && previous.exports().size() == 21 &&
+            objects.exports().size() == 30 && objects.addresses().size() == 30 &&
+            std::ranges::equal(previous.addresses(), std::span(objects.addresses()).first(21)) &&
+            std::ranges::equal(original.addresses(),
                 std::span(objects.addresses()).first(20)), "incomplete libc objects");
     auto find = [&](std::string_view nid) {
         for (const auto& e : objects.exports())
@@ -183,6 +210,21 @@ void verify(uint64_t address) {
             "wrong callback stop identity");
     const std::array<uint8_t, 1> byte{42};
     auto& memory = engine->memory();
+    auto inf = find("HIhqigNaOns");
+    require(word(inf) == 0x7ff0000000000000 && word(inf + 8) == 0x1234 &&
+            memory.write(inf, byte) == cpu::CopyResult::protected_access, "infinity backing");
+    require(find("sBCTjFk7Gi4") == info && word(find("tVHE+C8vGXk") + 8) == find("qOD-ksTkE08"),
+            "duplicate guest typeinfo");
+    for (auto nid : {"bLPn1gfqSW8", "qOD-ksTkE08", "BJCgW9-OxLA"}) {
+        const auto addr = find(nid);
+        require(word(addr) == si + 16 && word(addr + 16) == word(info + 16) &&
+                objects.contains(addr, 23) && !objects.contains(addr, 24), "typeinfo backing");
+    }
+    for (auto nid : {"aeHxLWwq0gQ", "CSEjkTYt5dw", "Bq8m04PN1zw", "tVHE+C8vGXk"}) {
+        const auto addr = find(nid);
+        require(objects.contains(addr, 16) && !word(addr) && word(addr + 16) == pc &&
+                memory.write(addr, byte) == cpu::CopyResult::protected_access, "vtable backing");
+    }
     auto bss = find("VmqsS6auJzo");
     require(!word(bss) && objects.contains(bss, 7) && !objects.contains(bss, 8) &&
             memory.write(bss, byte) == cpu::CopyResult::ok && word(bss) == 42, "optional BSS object");
@@ -213,6 +255,18 @@ int main() try {
     reject([](auto& f) { f.put(0x9000 + 24 + 16, uint64_t{0x5200}); }, "invalid_native_stream_buffer");
     reject([](auto& f) { f.put(0x9000 + 22 * 24 + 16, uint64_t{0x2000}); }, "invalid_native_object_segment");
     reject([](auto& f) { f.put(f.rela - 3 * 24 + 16, uint64_t{0x3800}); }, "native_object_alias");
+    reject([](auto& f) {
+        f = Fixture{true, true};
+        f.put(f.extended_symbol + 16, uint64_t{8});
+    }, "invalid_native_object_export");
+    reject([](auto& f) {
+        f = Fixture{true, true};
+        f.put(f.extended_rela + 24 + 16, uint64_t{0x2000});
+    }, "invalid_native_object_segment");
+    reject([](auto& f) {
+        f = Fixture{true, true};
+        f.put(f.extended_symbol + 6 * 24 + 8, uint64_t{0x3900});
+    }, "invalid_native_rtti");
     verify(base);
     verify(base + 0x800000);
 } catch (const std::runtime_error& e) {
