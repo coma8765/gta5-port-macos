@@ -11,6 +11,20 @@ constexpr int regs[] = {
     UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15
 };
 inline void check(uc_err e) { if (e) throw std::runtime_error(uc_strerror(e)); }
+// A failed native grant must retry at the same guest instruction.
+// Run that retry separately, after comparing the unmodified native state.
+inline void legacy_fault(uc_engine* u, uint64_t pc, uint64_t rdi, uint64_t page, bool store, bool denied) {
+    check(uc_reg_write(u,UC_X86_REG_RDI,&rdi));
+    if (denied) check(uc_mem_protect(u,page,4096,store ? UC_PROT_READ : UC_PROT_NONE));
+    const auto result = uc_emu_start(u,pc,0,0,1);
+    if (denied) check(uc_mem_protect(u,page,4096,UC_PROT_READ | UC_PROT_WRITE));
+    const auto expected = store ? (denied ? UC_ERR_WRITE_PROT : UC_ERR_WRITE_UNMAPPED)
+                                : (denied ? UC_ERR_READ_PROT : UC_ERR_READ_UNMAPPED);
+    uint64_t rip{};
+    check(uc_reg_read(u,UC_X86_REG_RIP,&rip));
+    if (result != expected || rip != pc) throw std::runtime_error("legacy memory retry");
+}
+
 struct Memory {
     uc_engine* u;
     uint64_t base, size;

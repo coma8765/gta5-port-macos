@@ -14,7 +14,7 @@ struct Entry {
     std::string_view op;
     uint64_t pc;
     unsigned width, length;
-    bool relative, store;
+    bool relative, store, legacy;
     uint8_t bytes[16];
 };
 constexpr Entry entries[] = {
@@ -47,6 +47,11 @@ void reference(Memory& mem, const Entry& e, State& s, std::optional<uint64_t> fa
                               reason == (e.store ? "write_unmapped" : "read_unmapped");
         if (step.next || step.fault != fault || !reported)
             throw std::runtime_error("incorrect checked vector fault");
+        check(uc_reg_read(u,UC_X86_REG_RIP,&s.pc));
+    } else if (e.legacy) {
+        // Use Unicorn directly for legal SSE operands. It can also accept
+        // misaligned packed inputs, so check those only as native refusals.
+        check(uc_emu_start(u,e.pc,0,0,1));
         check(uc_reg_read(u,UC_X86_REG_RIP,&s.pc));
     } else if (!mem.execute(e.pc,e.length,s.pc)) throw std::runtime_error("reference refused");
     for (unsigned i=0; i<16; ++i) {
@@ -141,7 +146,8 @@ int main() try {
             const bool atomic = e.op.starts_with("lock ") || e.op == "xchg";
             const bool streaming = e.op.starts_with("vmovnt");
             const bool masked = e.op == "vmaskmovps" || e.op == "vpmaskmovd" || e.op == "vpmaskmovq";
-            const bool aligned = streaming || e.op == "vmovdqa" || e.op == "vmovaps" || e.op == "vmovapd";
+            const bool needs_alignment = atomic || streaming || e.op == "vmovdqa" || e.op == "vmovaps" ||
+                                         e.op == "vmovapd" || (e.legacy && e.width == 16 && e.op != "movdqu");
             if (e.op.starts_with("lock cmpxchg") && k%2 == 0 && k != 30) {
                 // Unicorn clears high RAX even on success. Cover the high
                 // bits independently in test_native_integer.
@@ -154,11 +160,13 @@ int main() try {
                 const uint64_t values[]{0,1,15,16,sign-1,sign,UINT64_MAX};
                 std::memcpy(s.page.data()+4096-e.width,&values[(k/2)%7],e.width);
             }
-            // For YMM, 16-byte alignment alone is insufficient.
-            const bool misaligned = k == 27 && e.width > 1 && (atomic || aligned);
-            if (misaligned) s.r[7] -= e.width == 32 ? 16 : 1;
+            // Test unaligned addresses entirely inside RAM, independently
+            // of page crossings. MOVDQU and narrow SSE operands must retire.
+            const bool unaligned = k == 27 && e.width > 1 && (needs_alignment || e.legacy);
+            if (unaligned) s.r[7] -= e.width == 32 ? 16 : 1;
             uint8_t cancel = k == 31;
-            bool decline = cancel || misaligned || (e.width && !e.relative && (k == 28 || k == 29));
+            bool decline = cancel || (unaligned && needs_alignment) ||
+                           (e.width && !e.relative && (k == 28 || k == 29));
             std::optional<uint64_t> fault;
             if (masked) fault = mask_boundary(s,e,k);
             if (streaming && decline && !cancel) fault = s.r[7];
@@ -225,11 +233,13 @@ int main() try {
             uint16_t dirty{};
             auto n = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,dirty,s.flags,s.pc,1,0,0,cancel);
             std::memcpy(s.page.data(),page,4096);
-            const bool wrong_dirty = (masked || streaming) && dirty != (!decline && !e.store ? 1u << 2 : 0);
+            const bool wrong_dirty = (masked || streaming || e.legacy) && dirty != (!decline && !e.store ? 1u << 2 : 0);
             if (n != unsigned(!decline) || s != expected || (decline && dirty) || wrong_dirty) {
                 std::fprintf(stderr,"%s case %u retired %llu flags %x/%x\n",e.op.data(),k,n,s.flags,expected.flags);
                 return 1;
             }
+            if (e.legacy && ((k==28 && !needs_alignment) || k==29 || k==30))
+                legacy_fault(u,e.pc,s.r[7],data,e.store,k==30);
             ++(decline ? refused : accepted);
         }
     }

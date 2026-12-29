@@ -667,6 +667,25 @@ class GraphTest(unittest.TestCase):
             graph, = choose(blocks, spans, [0, 14, None]*3)
             self.assertEqual(graph_scalar.plan(graph, blocks, {}).reg, expected)
 
+    def test_legacy_xmm_barrier(self):
+        # A pending VMOVSS must reach XMM8 before destructive PXOR. A store
+        # after PXOR cannot forward the value loaded before it.
+        for transfer in (False, True):
+            blocks, spans = inventory([(0, 'c57a1006 66450fefc0 c5791307 eb00 ffe0')])
+            graph, = choose(blocks, spans, [0, 15, None]*3)
+            self.assertIsNone(graph_scalar.plan(graph, blocks, {}, transfer=transfer).reg)
+            read, _ = graph_state.effects(*blocks[BASE][1])
+            self.assertTrue(read & graph_scalar.lanes(8))
+
+            # An earlier store selects XMM8 for forwarding. Check the
+            # generated publication order even when that optimization runs.
+            blocks, spans = inventory([(0, 'c57a1006 c5791307 66450fefc0 c5791307 eb00 ffe0')])
+            graph, = choose(blocks, spans, [0, 19, None]*3)
+            lines = list(native_graph_emit.emit(graph, blocks, arm.bind, arm.lower, arm.fuse,
+                                                offsets={}, state_transfer=transfer))
+            start = next(j for j, line in enumerate(lines) if 'fp::LegacyXmm' in line)
+            self.assertEqual(lines[start-1].strip(), 'm.publish_scalar(8, scalar);')
+
     def test_shared_return(self):
         images = [(128, 'c3')]
         path = []

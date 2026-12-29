@@ -10,6 +10,7 @@
 
 namespace ps5::cpu::arm_native {
 struct Machine;
+struct X87Bank;
 struct ScalarRun;
 // Internal register convention for generated blocks only. Every direct
 // edge, resume wrapper and indirect function pointer must agree.
@@ -66,7 +67,7 @@ class Dispatcher {
     uint64_t execute_resolved(Block, FexMemory&, uint64_t* regs, void* xmm, void* high,
                               uint32_t& mxcsr, uint16_t& modified, uint32_t& flags,
                               uint64_t& pc, uint64_t limit, uint64_t stop, uint64_t service,
-                              uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun*);
+                              uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun*, X87Bank*);
     uint64_t generation{};
     const Program* selected{};
     const Program* admitted{};
@@ -140,7 +141,7 @@ public:
     // retire one instruction or return the precise recovery boundary.
     using Step = bool (*)(void*, Bank&);
     Exit run(Bank&, FexMemory&, uint64_t stop, uint64_t service, uint8_t& cancel,
-             bool gpu_pending, bool scoped_ss, void* opaque, Step, ScalarRun* scalar = nullptr);
+             bool gpu_pending, bool scoped_ss, void* opaque, Step, ScalarRun* scalar = nullptr, X87Bank* x87 = nullptr);
     ~Dispatcher();
     void fallback(uint64_t pc, uint64_t retired);
     void report_fallbacks(uint64_t frame);
@@ -149,6 +150,6 @@ public:
                      uint32_t& mxcsr, uint16_t& modified,
                      uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
                      uint64_t service, uint8_t& cancel, bool scoped_ss = false, bool owned = false,
-                     ScalarRun* scalar = nullptr);
+                     ScalarRun* scalar = nullptr, X87Bank* x87 = nullptr);
 };
 }

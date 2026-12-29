@@ -290,7 +290,9 @@ if(PS5_FEXCORE)
         set(PS5_ARM_NATIVE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/native_registry.hpp")
         ps5_native_registry("${PS5_ARM_NATIVE_HEADER}" ${PS5_ARM_NATIVE_HEADERS})
     endif()
-    set(arm_lowerers tools/native_vex.py tools/native_moves.py tools/native_masked.py tools/native_packed.py
+    set(arm_lowerers tools/native_legacy.py tools/native_mmx.py tools/native_sse_moves.py
+                     tools/native_sse_packed.py tools/native_sse_scalar.py
+                     tools/native_vex.py tools/native_moves.py tools/native_masked.py tools/native_packed.py
                      tools/native_integer.py tools/native_atomic.py tools/native_strings.py tools/native_fp.py)
     option(PS5_ARM_NATIVE_FIXTURE "Generate the synthetic ARM64 execution test" OFF)
     if(PS5_ARM_NATIVE_FIXTURE)
@@ -685,7 +687,7 @@ if(PS5_FEXCORE)
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_grants.py")
             add_test(NAME cpu.native_graph_offsets COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_graph_offsets.py")
-            foreach(fixture grouped extended strings)
+            foreach(fixture grouped extended strings mmx)
                 set(fixture_header "${CMAKE_CURRENT_BINARY_DIR}/native_${fixture}.hpp")
                 set(fixture_image "${CMAKE_CURRENT_BINARY_DIR}/native_${fixture}_image.hpp")
                 add_custom_command(OUTPUT "${fixture_header}" "${fixture_image}"
@@ -710,6 +712,8 @@ if(PS5_FEXCORE)
                         tests/cpu/native_packed_cases.py tests/cpu/native_scalar_cases.py
                         tests/cpu/native_permute_cases.py tests/cpu/native_transfer_cases.py
                         tests/cpu/native_atomic_cases.py tests/cpu/native_endian_cases.py
+                        tests/cpu/native_sse_moves_cases.py tests/cpu/native_sse_packed_cases.py
+                        tests/cpu/native_sse_scalar_cases.py
                         tests/cpu/native_arithmetic_cases.py tests/cpu/native_shift_cases.py
                         tests/cpu/native_widen_cases.py tests/cpu/native_masked_cases.py VERBATIM)
             add_executable(native_differential_test tests/cpu/native_differential.cpp "${diff_header}")

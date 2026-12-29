@@ -14,7 +14,10 @@
 #include "arm_fp.hpp"
 #include "arm_moves.hpp"
 #include "arm_masked.hpp"
-#include "arm_packed.hpp"
+#include "arm_sse_moves.hpp"
+#include "arm_sse_packed.hpp"
+#include "arm_sse_scalar.hpp"
+#include "arm_mmx.hpp"
 #include <algorithm>
 #include <mach/mach_time.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -54,6 +57,7 @@ struct Machine {
 
     bool refused{};
     ScalarRun* scalar{};
+    X87Bank* x87{};
     bool owned{};
     uint64_t replenished{};
     Dispatcher::Links* links{};
@@ -974,7 +978,7 @@ Block Dispatcher::owned_lookup(uint64_t pc) const {
 
 Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t service,
                      uint8_t& cancel, bool gpu_pending, bool scoped_ss, void* opaque, Step step,
-                     ScalarRun* scalar) {
+                     ScalarRun* scalar, X87Bank* x87) {
     bool checked = false;
     for (;;) {
         if (owner_generation != memory.text_epoch()) return Exit::invalidated;
@@ -1009,7 +1013,7 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
             const auto completed = scalar ? scalar->calls.completed : 0;
             // owned_lookup above resolved this exact PC in the live epoch.
             retired = execute_resolved(b, memory, bank.gpr, bank.lo, bank.hi, status, modified,
-                                       bank.flags, bank.pc, bank.left, stop, service, cancel, scoped_ss, true, scalar);
+                                       bank.flags, bank.pc, bank.left, stop, service, cancel, scoped_ss, true, scalar, x87);
             if (bank.fp_enabled) bank.mxcsr = status;
             bank.dirty |= modified;
             if (scalar) {
@@ -1062,7 +1066,7 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
 uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* xmm, void* high,
                              uint32_t& mxcsr, uint16_t& modified,
                              uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
-                             uint64_t service, uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun* scalar) {
+                             uint64_t service, uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun* scalar, X87Bank* x87) {
 #ifdef PS5_ARM_DISPATCH_STATS
     if (trace_links) exit = b ? "generation" : "unknown";
 #endif
@@ -1073,13 +1077,13 @@ uint64_t Dispatcher::execute(Block b, FexMemory& memory, uint64_t* regs, void* x
     // An externally resolved entry may belong to another program.
     if ((pin || std::size(programs) > 1) && b != (owned ? owned_lookup(pc) : lookup(pc))) return 0;
     return execute_resolved(b, memory, regs, xmm, high, mxcsr, modified, flags, pc,
-                            limit, stop, service, cancel, scoped_ss, owned, scalar);
+                            limit, stop, service, cancel, scoped_ss, owned, scalar, x87);
 }
 
 uint64_t Dispatcher::execute_resolved(Block b, FexMemory& memory, uint64_t* regs, void* xmm, void* high,
                                       uint32_t& mxcsr, uint16_t& modified, uint32_t& flags, uint64_t& pc,
                                       uint64_t limit, uint64_t stop, uint64_t service,
-                                      uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun* scalar) {
+                                      uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun* scalar, X87Bank* x87) {
     const auto ownership = selected->descriptor.ownership;
     const bool use_offsets = data_offsets && (ownership == Ownership::standalone ||
                                               (owned && ownership == Ownership::owner));
@@ -1098,6 +1102,7 @@ uint64_t Dispatcher::execute_resolved(Block b, FexMemory& memory, uint64_t* regs
     Machine m{memory, windows, regs, static_cast<uint8_t*>(xmm), static_cast<uint8_t*>(high),
               mxcsr, pc, limit, stop, service, flags, cancel, scoped_ss};
     m.scalar = scalar;
+    m.x87 = x87;
     m.owned = owned;
     m.data_offsets = use_offsets;
     m.direct_memory = direct_memory && use_offsets && owned && ownership == Ownership::owner;
@@ -1156,6 +1161,7 @@ uint64_t Dispatcher::execute_resolved(Block b, FexMemory& memory, uint64_t* regs
     if (audit) std::fprintf(stderr, "ARM_AUDIT N %llu %llu %llu %s\n", pc, m.pc, retired,
                             m.refused ? "refused" : !b ? "dynamic" : "boundary");
 #endif
+    if (x87 && !x87->publish()) throw std::runtime_error("arm_native_x87_write");
     pc = m.pc;
     flags = m.flags;
     modified = m.modified;

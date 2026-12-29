@@ -383,7 +383,7 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
             if data_offsets and j not in operands:
                 yield from inventory_marker(i, ordinal)
             access = None
-            if scalar and scalar.reg is not None and i.mnemonic.startswith('v'):
+            if scalar and scalar.reg is not None and graph_scalar.vector_instruction(i):
                 access = graph_scalar.move(i, body)
                 if access is None and pending and graph_scalar.barrier(i, body, state_transfer) & (1 << scalar.reg):
                     yield '    ' + publish()
