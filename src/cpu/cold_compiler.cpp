@@ -749,9 +749,9 @@ struct Builder {
         while (b.count<max_insns) {
             const auto bytes=fetch.at(mem,b.end);
             if (bytes.empty() || (bytes[0]&0xfe)!=0xc4) break;
-            // Two Q loads and two Q stores at most. Stage the encoding
-            // before reserving the poll, normal RET and all cut exits.
-            uint32_t temp[4];
+            // VINSERTPS can need two inputs, three lane edits and two
+            // stores. Reserve the poll, normal RET and all cut exits too.
+            uint32_t temp[7];
             unsigned words{};
             VectorLeaf next;
             FexOperand ignored;
