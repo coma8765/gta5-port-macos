@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -1056,14 +1057,22 @@ struct Compiler::Impl {
                 samples=std::make_unique<Recurrence>();
         }
         auto begin=now();
-        if (pthread_jit_write_protect_supported_np()) {
+        bool supported=pthread_jit_write_protect_supported_np()!=0;
+#ifdef PS5_TEST_COLD_NO_JIT
+        // The signed recovery fixture can veto support, never grant it.
+        supported=false;
+#endif
+        int map_error{};
+        if (supported) {
             auto* p=mmap(nullptr,capacity,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_ANON|MAP_PRIVATE|MAP_JIT,-1,0);
             if (p!=MAP_FAILED) slab=static_cast<uint8_t*>(p);
+            else map_error=errno;
         }
         auto end=now();
         setup_ns=end-begin;
         trace_interval("lookup",begin,end);
-        if (!slab) std::fprintf(stderr,"ARM_COLD_UNAVAILABLE jit_allocation\n");
+        if (!supported) std::fprintf(stderr,"ARM_COLD_UNAVAILABLE jit_write_protection_unsupported\n");
+        else if (!slab) std::fprintf(stderr,"ARM_COLD_UNAVAILABLE jit_allocation errno=%d\n",map_error);
     }
     ~Impl() {
         optimizer.reset();
