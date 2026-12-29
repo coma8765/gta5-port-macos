@@ -68,6 +68,26 @@ error is context, not proof of causation. Busy locks and timeouts can be normal.
   `read_tsc` or successive `process_counter` returns with `sleep_us` using
   the corresponding counter frequency. Missing samples and unavailable
   return PCs are null. Zero is a valid sample or fault address.
+* `sleep_progress` joins sleeping workers to `worker_lifecycle` by generation.
+  Each live generation keeps its first 128 sleep attempts (64 ordinary
+  park/resume pairs) and latest 16 beyond that prefix. Compare matching
+  ordinals across outcomes. `omitted` counts missing middle attempts.
+  The first eight and last eight retired sleeping generations survive slot
+  reuse. With 65 live slots the total is at most 11,664 samples.
+  `retired_dropped` counts discarded generations. A pass starts empty,
+  including on restore (`restored`). Event, global service and synchronous
+  APR submission totals can start at checkpoint values. APR completions
+  include submissions with command errors, independent of individual reads.
+* Dispatches, budget exits, worker completions and non-busy semaphore
+  transitions count from pass start. Dispatch counters include the current
+  exit and survive flip resets. Service counts precede completion.
+  `completed` records whether this attempt reached service completion.
+  `next_fresh` captures the next fresh service or fault exit after completion
+  before classifying its import, or null if absent. A saved retry supplies
+  no new register relationships. Native charges and checked retirements
+  are null because the engine does not expose these totals.
+  Unchanged counters show no observed progress in those operations.
+  Neither unchanged nor advancing totals identify a producer or prove a cause.
 * In the generated timeout example, two TSC samples bracket a sleep. The
   guest checks for one millisecond of elapsed ticks before reading address
   zero. The fault PC identifies that read in the known fixture. In general,

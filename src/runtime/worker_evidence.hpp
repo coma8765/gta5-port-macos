@@ -18,8 +18,17 @@ class WorkerEvidence {
     std::map<unsigned, Record> active; // bounded by ScopedSchedule
     uint64_t event{}, generations{}, finished{};
 
+    uint64_t dispatches{}, budgets{};
     Record& row(unsigned id) { return active.at(id); }
 public:
+    // Pass-local totals include dispatches of workers that have since retired.
+    struct Progress {
+        uint64_t generation, dispatches, budgets, worker_dispatches, worker_budgets;
+    };
+    Progress progress(unsigned id) const {
+        const auto& r = active.at(id);
+        return {r.generation, dispatches, budgets, r.dispatches, r.budgets};
+    }
     void boundary(uint64_t at) { event = at; }
     void start(unsigned id, bool restored = false, bool parked = false) {
         auto& r = active[id];
@@ -36,6 +45,7 @@ public:
     }
     void dispatch(unsigned id, unsigned tick, bool budget) {
         auto& r = row(id);
+        ++dispatches;
         if (!r.dispatches++) {
             r.first_dispatch = event;
             r.first_tick = tick;
@@ -43,6 +53,7 @@ public:
         r.last_dispatch = event;
         r.last_tick = tick;
         if (budget) {
+            ++budgets;
             ++r.budgets;
             r.last_budget = event;
         }

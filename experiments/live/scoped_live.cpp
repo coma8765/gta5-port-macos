@@ -624,7 +624,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("checkpoint_trigger_passed");
     }
     auto comparisons = ScopedCompareProgress::open();
-    if (validation) schedule.observe(validation->lifecycle, bool(options.load));
+    if (validation) {
+        validation->restored = bool(options.load);
+        schedule.observe(validation->lifecycle, validation->restored);
+    }
     bool varied_flip = false, save_pending = options.save != nullptr;
     if (options.gpu_directory) {
         // A save continues with the same writer. A restore never imports a journal.
@@ -1480,7 +1483,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (fallback) checked_fallback_offer(pc, b);
                 const auto result = kernel_wait(session.waits, queues, engine.memory(), *operation, event, progress.caller);
                 if (validation && *operation == KernelWait::sleep)
-                    validation->sleep(uint32_t(regs.rdi), !result);
+                    validation->sleep(uint32_t(regs.rdi), !result, ScopedValidation::apr_completions(apr),
+                                      progress.semaphores ? progress.semaphores->transitions.total : 0);
                 if (!result) continue;
                 value = *result;
                 if (fallback) {
