@@ -1,185 +1,181 @@
 #pragma once
 
-#include <chrono>
-#include <cstdlib>
-#include <filesystem>
+#include "window_export_process.hpp"
+#include <charconv>
 #include <fstream>
-#include <spawn.h>
-#include <fcntl.h>
-#include <csignal>
-#include <cerrno>
-#include <stop_token>
-#include <sys/wait.h>
-#include <cstdio>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
-extern char** environ;
+#include <future>
+#include <memory>
+#include <mutex>
+#include <sys/stat.h>
 
 namespace ps5::runtime::live_profile {
-// A miss is the only time an interactive session needs an external exporter.
-// Keep handoff files private to the request directory. Only verified compiler
-// artifacts can be shared via the configured private shader store. The caller
-// still imports and validates the returned pack through the normal GPU API.
+
+struct WindowExportOptions {
+    std::filesystem::path worker = LIVE_SHADER_WORKER;
+    std::chrono::milliseconds startup_timeout = std::chrono::minutes(1);
+    std::chrono::milliseconds reply_timeout = std::chrono::minutes(9);
+};
+
+// Only a miss joins preparation. Cache hits never need the socket, mutex or
+// future. The renderer still imports and validates every successful reply.
 class WindowExport {
-    std::filesystem::path source, work, store;
-    bool preparing;
+    using Path = std::filesystem::path;
+    using Clock = std::chrono::steady_clock;
+    static long long micros(Clock::duration d) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+    }
 
-    void prepare(const std::filesystem::path& requests) {
-        namespace fs = std::filesystem;
-        auto root = fs::canonical(requests);
-        auto dir = root / "exporter";
-        fs::path tools, cache = dir / "artifact-cache";
-        std::string seed;
-        if (preparing) {
-            // The historical exporter ships an older absolute-vertex lowering.
-            // Use the same current generator and checker on hits and cold fallback.
-            tools = fs::canonical(LIVE_PROJECTION_SCRIPT).parent_path();
-            if (!store.empty()) cache = fs::canonical(store) / "artifacts-v1";
-        } else {
-            std::ifstream config(source / "metal-cache.conf");
-            std::string legacy;
-            if (!std::getline(config, legacy) || !std::getline(config, seed) ||
-                !fs::path(legacy).is_absolute() || !fs::path(seed).is_absolute())
-                throw std::runtime_error("invalid_window_shader_config");
-            tools = legacy;
-            auto relative = root.lexically_relative(fs::canonical(seed));
-            if (relative.empty() || *relative.begin() != "..")
-                throw std::runtime_error("invalid_window_shader_workspace");
+    struct Worker {
+        Path workspace;
+        WindowExportProcess process;
+
+        ~Worker() {
+            process.shutdown();
+            // Published exports live alongside this scratch directory and
+            // can still be referenced by the store after the session ends.
+            std::error_code ignored;
+            if (!workspace.empty()) std::filesystem::remove_all(workspace, ignored);
         }
-        for (const auto& path : {tools, cache, root})
-            if (path.string().find_first_of("\r\n") != std::string::npos)
-                throw std::runtime_error("invalid_window_shader_config");
-        if (!fs::create_directory(dir))
+    };
+
+    const Path source, store;
+    const bool preparing;
+    const WindowExportOptions options;
+    std::mutex serial;
+    std::stop_source closed, preparing_stop;
+    std::future<std::unique_ptr<Worker>> pending;
+    std::unique_ptr<Worker> worker;
+
+    static Path private_directory(const Path& directory) {
+        struct stat info{};
+        if (::lstat(directory.c_str(), &info) || !S_ISDIR(info.st_mode) ||
+            info.st_uid != ::geteuid() || (info.st_mode & 0077))
             throw std::runtime_error("invalid_window_shader_workspace");
-        fs::create_directory(dir / "runs");
-        for (auto name : {"inspect_continuation_export.py", "prepare_live_shader_handoff.py",
-                          "regenerate_frame_pack.sh"})
-            fs::copy_file(source / name, dir / name);
-        for (auto name : {"compiler-x86-build", "metal-build", "spirv-tools-build", "runs/genuine-restored"})
-            fs::create_directory_symlink(fs::canonical(source / name), dir / name);
-        if (const char* metal = std::getenv("METAL_BIN_DIR"); !metal || !*metal)
-            fs::create_directory_symlink(fs::canonical(source / "apple-toolchain"), dir / "apple-toolchain");
-        if (preparing) {
-            fs::create_directories(dir / "replay/tools");
-            fs::create_directory_symlink(tools, dir / "replay/tools/anyps5");
-        } else {
-            fs::create_directory_symlink(fs::canonical(source / "replay"), dir / "replay");
-            fs::copy(seed, cache, fs::copy_options::recursive | fs::copy_options::copy_symlinks);
-        }
-        std::ofstream local(dir / "metal-cache.conf");
-        local << tools.string() << '\n' << cache.string() << '\n' << root.string() << '\n';
-        local.close();
-        if (!local) throw std::runtime_error("window_shader_config_write_failed");
-        work = std::move(dir);
-    }
-    // One serialized request at a time. Only the worker's stdin inherits the
-    // child socket; the helper moves it to a non-inheritable descriptor.
-    pid_t pid{-1};
-    int channel{-1};
-
-    void shutdown_worker() noexcept {
-        if (channel != -1) ::close(channel);
-        channel = -1;
-        if (pid > 0) {
-            ::kill(-pid, SIGKILL);
-            while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
-        }
-        pid = -1;
+        return std::filesystem::canonical(directory);
     }
 
-    void start() {
-        std::string python = LIVE_PYTHON, flag = "-B";
-        auto script = (std::filesystem::path(LIVE_PROJECTION_SCRIPT).parent_path() /
-                       "live_export_worker.py").string();
-        auto workspace = work.string();
-        char* args[]{python.data(), flag.data(), script.data(), workspace.data(), nullptr};
-        posix_spawnattr_t attr;
-        if (posix_spawnattr_init(&attr)) throw std::runtime_error("export_spawn_attributes");
-        posix_spawn_file_actions_t io;
-        if (posix_spawn_file_actions_init(&io)) {
-            posix_spawnattr_destroy(&attr);
-            throw std::runtime_error("export_spawn_actions");
-        }
-        int pair[2]{-1, -1};
-        int on = 1;
-        pid_t child{};
-        bool ok = !socketpair(AF_UNIX, SOCK_STREAM, 0, pair) &&
-                  !setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) &&
-                  !fcntl(pair[0], F_SETFD, FD_CLOEXEC) &&
-                  !posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT) &&
-                  !posix_spawnattr_setpgroup(&attr, 0) &&
-                  !posix_spawn_file_actions_adddup2(&io, pair[1], STDIN_FILENO) &&
-                  !posix_spawn_file_actions_addopen(&io, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) &&
-                  !posix_spawn_file_actions_adddup2(&io, STDOUT_FILENO, STDERR_FILENO) &&
-                  !posix_spawn(&child, python.c_str(), &io, &attr, args, environ);
-        posix_spawn_file_actions_destroy(&io);
-        posix_spawnattr_destroy(&attr);
-        if (pair[1] >= 0) ::close(pair[1]);
-        if (!ok) {
-            if (pair[0] >= 0) ::close(pair[0]);
-            throw std::runtime_error("export_spawn_failed");
-        }
-        channel = pair[0];
-        pid = child;
+    // The worker stages one bundle next to its eventual publication. A
+    // killed process cannot run TemporaryDirectory's cleanup. Reject stale
+    // staging before sending so we never claim a previous owner's files.
+    static Path staging(const Path& frame, std::error_code& ec) {
+        namespace fs = std::filesystem;
+        for (fs::directory_iterator it(frame, ec), end; !ec && it != end; it.increment(ec))
+            if (it->path().filename().native().starts_with(".compile-")) return it->path();
+        return {};
     }
 
-    bool request(const std::string& message, std::stop_token stop) {
-        using namespace std::chrono_literals;
-        const auto deadline = std::chrono::steady_clock::now() + 9min;
-        if (::send(channel, message.data(), message.size(), MSG_DONTWAIT) !=
-            static_cast<ssize_t>(message.size())) throw std::runtime_error("export_send_failed");
-        pollfd io{channel, POLLIN, 0};
-        for (;;) {
-            if (stop.stop_requested()) throw std::runtime_error("cancelled");
-            if (std::chrono::steady_clock::now() >= deadline)
-                throw std::runtime_error("realtime_export_timeout");
-            const auto ready = ::poll(&io, 1, 20);
-            if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
-            char status{};
-            if (ready < 0 || ::recv(channel, &status, 1, MSG_DONTWAIT) != 1 ||
-                (status != 'Y' && status != 'N'))
-                throw std::runtime_error("realtime_export_failed");
-            return status == 'Y';
+    std::unique_ptr<Worker> start(const Path& requests, std::stop_token stop) const {
+        namespace fs = std::filesystem;
+        if (stop.stop_requested()) throw std::runtime_error("cancelled");
+        const auto begin = Clock::now();
+        const auto tools = window_shader_tools(source, std::getenv("METAL_BIN_DIR"), options.worker);
+        if (!tools.error.empty()) throw std::runtime_error(tools.error);
+        const auto root = private_directory(requests);
+        const auto cache = store.empty() ? Path{} : private_directory(store) / "artifacts-v1";
+        auto directory = root / "exporter";
+        auto next = std::make_unique<Worker>();
+        if (::mkdir(directory.c_str(), 0700)) throw std::runtime_error("invalid_window_shader_workspace");
+        next->workspace = std::move(directory);
+        for (auto name : {"compiler-x86-build", "metal-build", "spirv-tools-build"})
+            fs::create_directory_symlink(fs::canonical(tools.root / name), next->workspace / name);
+        if (!cache.empty()) {
+            for (const auto& path : {root, cache, tools.worker})
+                if (path.native().find_first_of("\r\n") != std::string::npos)
+                    throw std::runtime_error("invalid_window_shader_config");
+            std::ofstream config(next->workspace / "metal-cache.conf");
+            config << tools.worker.parent_path().string() << '\n' << cache.string() << '\n' << root.string() << '\n';
+            config.close();
+            if (!config) throw std::runtime_error("window_shader_config_write_failed");
         }
+
+        if (stop.stop_requested()) throw std::runtime_error("cancelled");
+        const auto spawn = Clock::now();
+        next->process.start(tools, next->workspace);
+        const auto spawned = Clock::now();
+        next->process.await_setup(stop, begin + options.startup_timeout);
+        std::fprintf(stderr, "RT_EXPORT_STARTUP setup_us=%lld spawn_us=%lld\n",
+                     micros(Clock::now() - begin), micros(spawned - spawn));
+        return next;
     }
+
 public:
-    explicit WindowExport(std::filesystem::path path, bool prepare_shaders = false,
-                          std::filesystem::path shader_store = {})
-        : source(std::move(path)), store(std::move(shader_store)), preparing(prepare_shaders) {}
+    explicit WindowExport(Path path, bool prepare_shaders = false, Path shader_store = {},
+                          WindowExportOptions settings = {})
+        : source(std::move(path)), store(std::move(shader_store)), preparing(prepare_shaders),
+          options(std::move(settings)) {}
     WindowExport(const WindowExport&) = delete;
     WindowExport& operator=(const WindowExport&) = delete;
-    ~WindowExport() { shutdown_worker(); }
+    ~WindowExport() { shutdown(); }
     explicit operator bool() const { return !source.empty(); }
 
-    void run(const std::filesystem::path& frame, std::stop_token stop, bool projected = false) {
-        using namespace std::chrono;
-        if (stop.stop_requested()) throw std::runtime_error("cancelled");
-        if (work.empty()) prepare(projected ? frame.parent_path().parent_path() : frame.parent_path());
-        auto seq = frame.filename().string();
-        auto root = work.parent_path();
-        if (projected) root /= "projected";
-        if (seq.empty() || seq.size() > 20 || seq.find_first_not_of("0123456789") != seq.npos ||
-            std::filesystem::canonical(frame) != root / seq)
+    void prewarm(const Path& requests, std::stop_token stop = {}) {
+        if (!preparing || !*this) return;
+        std::lock_guard lock(serial);
+        if (closed.stop_requested() || pending.valid() || worker) return;
+        preparing_stop = std::stop_source{};
+        pending = std::async(std::launch::async, [this, requests, stop] {
+            auto cancel = [this] { preparing_stop.request_stop(); };
+            std::stop_callback on_close(closed.get_token(), cancel);
+            std::stop_callback on_stop(stop, cancel);
+            return start(requests, preparing_stop.get_token());
+        });
+    }
+
+    void shutdown() noexcept {
+        closed.request_stop();
+        std::lock_guard lock(serial);
+        // Releasing the last async future joins setup and destroys any
+        // unused worker without surfacing a failure on cache hits.
+        pending = {};
+        worker.reset();
+    }
+
+    void run(const Path& frame, std::stop_token stop, bool projected = false) {
+        namespace fs = std::filesystem;
+        std::lock_guard lock(serial);
+        std::stop_source active;
+        auto cancel = [&] { active.request_stop(); };
+        std::stop_callback on_close(closed.get_token(), cancel);
+        std::stop_callback on_stop(stop, cancel);
+        const auto begin = Clock::now();
+        const bool reused = bool(worker);
+        if (pending.valid()) {
+            std::stop_callback abort_setup(active.get_token(), [this] { preparing_stop.request_stop(); });
+            worker = pending.get();
+        }
+        if (active.stop_requested()) {
+            worker.reset();
+            throw std::runtime_error("cancelled");
+        }
+        const auto seq = frame.filename().string();
+        uint32_t number{};
+        const auto [end, error] = std::from_chars(seq.data(), seq.data() + seq.size(), number);
+        const auto requests = projected ? frame.parent_path().parent_path() : frame.parent_path();
+        const auto root = worker ? worker->workspace.parent_path() : private_directory(requests);
+        const auto expected = (projected ? root / "projected" : root) / seq;
+        std::error_code ec;
+        if (error != std::errc{} || end != seq.data() + seq.size() || !number || seq.front() == '0' ||
+            fs::canonical(frame, ec) != expected || !staging(expected, ec).empty() || ec)
             throw std::runtime_error("invalid_window_shader_frame");
-        const auto begin = steady_clock::now();
-        const bool reused = pid > 0;
-        if (!reused) start();
-        const auto submitted = steady_clock::now();
-        bool ok{};
+
+        if (!worker) worker = start(root, active.get_token());
+        const auto submitted = Clock::now();
+        char status;
         try {
-            ok = request((projected ? "P" : "F") + seq + "\n", stop);
+            if (active.stop_requested()) throw std::runtime_error("cancelled");
+            worker->process.send_request((projected ? "P" : "F") + seq + "\n");
+            status = worker->process.receive(active.get_token(), submitted + options.reply_timeout);
+            if (status != 'Y' && status != 'N') throw std::runtime_error("realtime_export_protocol");
         } catch (...) {
-            shutdown_worker();
+            worker.reset();
+            if (const auto path = staging(expected, ec); !path.empty()) fs::remove_all(path, ec);
             throw;
         }
-        const auto done = steady_clock::now();
-        std::fprintf(stderr, "RT_EXPORT_WORKER sequence=%s projected=%d reused=%d spawn_us=%lld request_us=%lld ok=%d\n",
-                     seq.c_str(), projected, reused,
-                     static_cast<long long>(duration_cast<microseconds>(submitted - begin).count()),
-                     static_cast<long long>(duration_cast<microseconds>(done - submitted).count()), ok);
-        if (!ok) throw std::runtime_error("realtime_export_failed");
+        std::fprintf(stderr, "RT_EXPORT_WORKER sequence=%s projected=%d reused=%d setup_wait_us=%lld request_us=%lld ok=%d\n",
+                     seq.c_str(), projected, reused, micros(submitted - begin), micros(Clock::now() - submitted),
+                     status == 'Y');
+        // A refusal leaves the channel synchronized for full-frame fallback.
+        if (status == 'N') throw std::runtime_error("realtime_export_refused");
     }
 };
 }

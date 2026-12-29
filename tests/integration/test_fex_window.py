@@ -67,7 +67,8 @@ printf "%s\\n" "$@"
         image = self.root / "game image"
         image.touch()
         (self.root / "index.json").touch()
-        (self.root / "prepare_live_shader_handoff.py").touch()
+        (self.root / "compiler-x86-build").mkdir()
+        self.executable("compiler-x86-build/first_draw", "exit 0")
         state = self.root / "state"
         cmd = [TOOLS / "run_fex_window.sh", self.root, image, self.root, self.root, state]
         metal = self.root / "Metal bin"

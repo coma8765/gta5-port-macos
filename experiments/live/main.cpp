@@ -129,7 +129,7 @@ ps5::runtime::live_profile::RealtimeOptions realtime_options(
             options.shader_store = argv[++index];
         } else if (option == "--shader-exporter" && options.shader_exporter.empty() &&
                    index + 1 < argc && *argv[index+1] && !std::string_view(argv[index+1]).starts_with("--")) {
-            options.shader_exporter = argv[++index];
+            options.shader_exporter = ps5::runtime::live_profile::explicit_window_exporter(argv[++index], argv[1]);
         } else if (option == "--shader-requests" && options.shader_requests.empty() &&
                    index + 1 < argc && *argv[index + 1] &&
                    !std::string_view(argv[index + 1]).starts_with("--")) {
@@ -522,11 +522,12 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                     : std::filesystem::path(LIVE_BUILD).parent_path() / "optimized";
                 shaders.shader_exporter = profile::automatic_window_exporter(
                     automatic, window != nullptr, options.enabled(), options.shader_library != nullptr,
-                    std::getenv("PS5_WINDOW_SHADER_EXPORTER"), std::getenv("METAL_BIN_DIR"));
+                    std::getenv("PS5_WINDOW_SHADER_EXPORTER"), std::getenv("METAL_BIN_DIR"), argv[1]);
                 if (!shaders.shader_exporter.empty())
                     shaders.shader_store = std::filesystem::path(LIVE_BUILD) / ".window-shader-store";
                 if (options.shader_requests) shaders.shader_requests = options.shader_requests;
-                if (options.shader_exporter) shaders.shader_exporter = options.shader_exporter;
+                if (options.shader_exporter)
+                    shaders.shader_exporter = profile::explicit_window_exporter(options.shader_exporter, argv[1]);
                 if (options.shader_store) shaders.shader_store = options.shader_store;
                 shaders.prepare_shaders = !shaders.shader_exporter.empty();
                 shaders.async_gpu = false;

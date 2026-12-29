@@ -14,9 +14,9 @@ JOBS=6 tools/build_live_window.sh
 build-live-window/ps5_live --window "$IMAGE" --execute-launch --shader-library "$SHADERS"
 ```
 
-For shader misses, optionally supply a **trusted local exporter**. This
-executes the exporter's Python and shell tools with your permissions. Use a
-fresh private requests directory under an existing parent for each run.
+For shader misses, optionally supply a [trusted compiler installation](#shared-shader-tools).
+The worker and compiler binaries run with your permissions. Use a fresh
+private requests directory under an existing parent for each run.
 
 ```sh
 RUN=$(mktemp -d)
@@ -47,26 +47,58 @@ queue or occlusion can skip a preview while guest execution continues. There
 are no frame files or per-frame child processes on the normal path. Indexed
 shader packs load and validate on demand unless the index is prepared.
 
+## Shared shader tools
+
+The window build pins `Python3_EXECUTABLE` and `PS5_WINDOW_SHADER_WORKER`.
+The latter defaults to the checkout's `tools/anyps5/live_export_worker.py`.
+Set the CMake path `PS5_WINDOW_SHADER_TOOLS` to a trusted binary installation.
+It defaults to `shader-tools` inside the build directory. Provide these
+executables under that root, using the [AnyPS5 compiler](../../tools/anyps5/README.md)
+and [stage translator](../../tools/anyps5/metal/compile-modules.md) for this revision.
+
+```text
+compiler-x86-build/first_draw
+metal-build/translate_stage
+spirv-tools-build/tools/{spirv-val,spirv-as,spirv-dis}
+apple-toolchain/mounted/Metal.xctoolchain/usr/metal/current/bin/{metal,metallib,metal-nm,air-validate}
+```
+
+The Metal lookup falls back to `32023/bin` when `current/bin` is absent.
+An absolute `METAL_BIN_DIR` selects an external installation of the four
+Metal tools. Keep the compiler resources with the binaries. No helper
+scripts, reference capture, previous export or seed cache are required.
+Keep this installation outside game directories. The launcher checks
+the selected paths and symlink targets and reports the missing component
+in `RT_SHADER_COMPILER`, for example `reason=missing_shader_tool_first_draw`.
+
+For a worker independent of the source checkout, use an existing configured
+window build and an absolute, host-controlled `PREFIX`. The install component
+copies the worker and its Python modules. Supply the native binaries separately
+under `$PREFIX/shader-tools`.
+
+```sh
+cmake --install "$BUILD" --component window-shader-worker --prefix "$PREFIX"
+cmake -S . -B "$BUILD" -DPS5_WINDOW_SHADER_TOOLS="$PREFIX/shader-tools" \
+  -DPS5_WINDOW_SHADER_WORKER="$PREFIX/shader-tools/anyps5/live_export_worker.py"
+cmake --build "$BUILD" --target ps5_live
+```
+
 ## Automatic picker
 
 The macOS picker and `ps5_live --window "$IMAGE" --auto` use the same
 shader configuration. The signed static worker inherits it too. By default
 the renderer reads `optimized/index.json` beside the build directory.
-To translate missing variants, start the picker with an absolute path
-to a **trusted local exporter**. Its scripts run with your permissions.
-Never point this setting at a selected package or game directory.
+Automatic uses the build's shared shader tools for misses. To override the
+binary root for a diagnostic run, start the picker with an absolute path.
 
 ```sh
 PS5_WINDOW_SHADER_EXPORTER="$EXPORTER" \
   build-live-window/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui
 ```
 
-The exporter needs its handoff scripts, reference capture, first-draw
-compiler, stage translator, SPIR-V tools and Metal tools. Set
-`METAL_BIN_DIR` to an absolute directory containing `metal`, `metallib`,
-`metal-nm` and `air-validate` to use an external Metal toolchain.
-The bundled lookup prefers `current/bin` and falls back to `32023/bin`.
-If the exporter is absent or incomplete, Automatic keeps the prepared
+The explicit `--shader-exporter DIR` option uses the same layout. Both
+overrides keep the build's worker and interpreter fixed. If the default
+installation is absent or incomplete, Automatic keeps the prepared
 library path. A missing translation then stops the run with
 `realtime_shader_compiler_unavailable`. Explicit shader arguments,
 headless sessions and checkpoint loads keep their existing behavior.
@@ -139,8 +171,9 @@ original files, so keep the source directories. Metal still creates pipeline
 states on demand. Regenerate the index if its pinned packs change.
 
 Use a trusted exporter, a fresh private request directory per run and a persistent
-private directory owned by the current user. Keep both the saved requests and
-their exporter workspaces. The store indexes their files by reference.
+private directory owned by the current user. The store references published
+files in the request directories. Retain those files, including any older
+workspaces targeted by symlinks.
 
 ```sh
 umask 077
@@ -208,10 +241,22 @@ and an exporter enabled, the first submission retires before the second
 guest slice starts. This keeps cold startup outside that slice’s deadline.
 Subsequent submissions use the configured frame lag.
 
-One Python handoff worker serves both projected and full requests over a
-private socket. It starts on the first miss and exits with the session.
-Each actual regeneration can still launch downstream compiler tools.
-Each request directory contains its own `shader-export.log`.
+One Python worker serves a session. `WindowExport::prewarm(requests, stop)`
+can start it and prepare standard headers asynchronously once the private
+request directory and optional store exist. Only a miss calls `run` and
+joins that setup. Without prewarming, the first miss starts the worker.
+Setup has a one-minute deadline. The worker signals `RT_EXPORT_SETUP` on
+stderr when ready. Its stdin socket accepts one `P` (projected) or `F`
+(full) followed by the decimal sequence and a newline. Each request has
+a nine-minute reply deadline and its own `shader-export.log`. A one-byte
+`N` leaves the worker ready for a full retry. A `Y` still requires the
+usual capture, pack and draw validation.
+
+Pass the session stop token to preparation and requests. `shutdown()`
+cancels blocked work, reaps the worker and removes the session's private
+`exporter/` scratch directory. Published files stay under `SEQUENCE/` or
+`projected/SEQUENCE/`. Start the next session with a new `WindowExport`
+and request directory. Keep the store for reuse.
 
 Use `--no-shader-prep` without `--shader-store` for the original path.
 Disabling worker optimizations also disables automatic preparation.
@@ -242,8 +287,9 @@ Read the following timings from stderr. Measure FPS from completion timestamps.
 - `RT_SHADER_PREP` includes queue delay separately from worker duration.
   Staging, export (including retries), import and publication are phases of that duration. The total can
   overlap replay. `RT_PROJECT_FALLBACK` records a full-export retry.
-- `RT_EXPORT_WORKER` reports process reuse, spawn and request times.
-  Request time includes worker initialization on the first request.
+- `RT_EXPORT_STARTUP` reports total `setup_us` through header readiness,
+  including `spawn_us`. `RT_EXPORT_WORKER` reports process reuse, the
+  remaining `setup_wait_us` on demand and the separate `request_us` round trip.
 - `RT_SHADER_STATS` summarizes cache hits (including range hits), store
   restores, queued unique keys, joined requests, failures, peak pending
   keys, lookup time, restore time and replay waits.

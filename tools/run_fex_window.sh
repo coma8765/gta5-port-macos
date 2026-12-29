@@ -14,7 +14,7 @@ binary="$1/ps5_live"
 [[ -x $binary ]] || fail 'build the window with tools/build_live_window.sh --fex first'
 [[ -f $2 && -r $2 ]] || fail 'cannot read game image'
 [[ -r $3/index.json ]] || fail 'missing shader index'
-[[ -r $4/prepare_live_shader_handoff.py ]] || fail 'missing trusted shader exporter'
+[[ -x $4/compiler-x86-build/first_draw ]] || fail 'missing trusted first_draw compiler'
 [[ -n $5 ]] || fail 'empty state directory'
 # Resolve the exporter toolchain before a cold shader request interrupts play.
 metal_root="$4/apple-toolchain/mounted/Metal.xctoolchain/usr/metal"

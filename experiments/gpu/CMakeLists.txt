@@ -432,15 +432,12 @@ if(APPLE)
                 TARGET_DIRECTORY ps5_live PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
             target_link_libraries(ps5_live PRIVATE ps5_audio "-framework AppKit" "-framework QuartzCore")
             target_link_libraries(ps5_live PRIVATE gpu_realtime_shaders)
-            target_compile_definitions(ps5_live PRIVATE
-                LIVE_PROJECTION_SCRIPT="${PROJECT_SOURCE_DIR}/tools/anyps5/export_shader_projection.py")
         endif()
         if(BUILD_TESTING)
             add_executable(window_export_test ../../tests/live/window_export.cpp)
-            target_compile_definitions(window_export_test PRIVATE
-                LIVE_PYTHON="${Python3_EXECUTABLE}"
-                LIVE_PROJECTION_SCRIPT="${PROJECT_SOURCE_DIR}/tools/anyps5/export_shader_projection.py")
+            target_link_libraries(window_export_test PRIVATE window_shader_tools ps5_gpu)
             add_test(NAME live.window.export COMMAND window_export_test)
+            set_tests_properties(live.window.export PROPERTIES TIMEOUT 30)
             add_executable(aw_projection_probe ../../tests/gpu/aw_projection_probe.mm)
             target_compile_options(aw_projection_probe PRIVATE -fobjc-arc)
             target_link_libraries(aw_projection_probe PRIVATE gpu_realtime_shaders "-framework Metal" "-framework Foundation")
