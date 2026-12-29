@@ -39,6 +39,51 @@ private Machine and calling convention. Warm metadata requires prebuilt
 bindings. S4 must prove loading in a signed worker. PS5_FEX_STATIC_HEADER
 selects a different backend.
 
+## Shared candidate API
+
+For #1266–1268 use the keyword arguments on
+`arm_static.discover(data, base, entry, limit=500000, *, stats=None, seeds=(), providers=())`.
+The static path of `arm_native.main(*, seeds=(), providers=())` forwards both
+collections. The default needs only the verified relocated RX bytes, their
+runtime base and the absolute entry PC. There is no profile or trace input.
+
+- Supply proven starts as `seeds=[(offset, source), ...]`. Offset is an
+  integer byte displacement from the start of this RX snapshot, not a file
+  offset or runtime PC. Source is a nonempty stable category string such as
+  `symbol`, `callback` or `jump-table`. Do not encode addresses in labels.
+- For reachability-dependent work, supply independent functions in
+  `providers=(pointers, tables)`. Each `provider(data, base, rows)` returns
+  an iterable of the same pairs. All see the same immutable bytes and tuple
+  of read-only rows per round. Rows contain absolute `pc`, contiguous `hex`
+  and a sorted `sources` tuple. Decode each row separately. Rows split at
+  leaders including call returns and conditional fallthroughs, and after
+  64 instructions. Row order does not imply fallthrough.
+- Only RX bytes are available here. Bind additional loader-verified facts
+  from the same selection in provider closures. No implicit immutable data
+  words, relocation records or resolved import signatures are available.
+  Include any additional inputs affecting generation in the worker cache
+  identity when wiring providers into the launcher. Skip unproven targets.
+- Entry traversal runs first, followed by seeds and then provider rounds.
+  Each batch is bounded to 500,000 proposals, deduplicated and sorted before
+  traversal. An established instruction wins over an optional interior or
+  crossing start. Out-of-range optional starts are skipped. Mandatory
+  overlaps still fail. One decode budget covers all paths. Stop at a fixed
+  point or after eight rounds. Check `stats['capped']` for incomplete work
+  and `stats['skipped']` for rejected optional proposals or paths.
+  New starts never authorize a runtime indirect edge.
+
+`arm_native.candidates(rows, count, image=text)` returns the base and
+normalized candidates with RX-relative offset, bytes, sources and optional
+weight. Supply the same `native_warm.StartupText` as the owner. Legacy
+standalone fixtures without an image use the lowest selected PC as origin.
+Trained rows keep the stable top-count cut before duplicate shapes merge
+at their highest measured weight. Empty publications reserve observed
+starts only. Static rows carry no weight and bypass the cut.
+`inventory` checks byte agreement and decoded boundaries including checked
+instructions, then uses the shared lowerer and returns blocks, spans and
+observed starts. Both routes derive return shortcuts with `continuations`.
+Static graph selection still uses legal adjacency alone.
+
 ## Signed control
 
 Use clean arm64 Release, patched FEX and Unicorn, generator Python
