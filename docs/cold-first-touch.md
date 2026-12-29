@@ -390,9 +390,64 @@ Neither queued a job. The arithmetic control queued its first job on the
 64th taken edge. Both trace modes matched Unicorn state. Promotion behavior
 is unchanged. Gameplay attribution requires a new instrumented replay.
 
+### Choose a cycle diagnostic (#1169)
+
+Leave `PS5_ARM_COLD_CYCLES` unset for ordinary C8 timing. This keeps the
+compiler, checked-form, admission and grant ledgers. Only the exact values
+`sampled` and `full` select extra work, read once when constructing the
+owner. Both require the existing C8 observer. Compare diagnostic runs
+separately from performance runs.
+
+With `PS5_ARM_COLD_CYCLES=sampled`, the owner updates one of 512 fixed
+slots at each backward or self transition and samples every 61st such
+transition. The key includes the exact source, destination and kind.
+Only bucket counts are reported. A continuous-call exit, executable
+change or checked dispatch with hidden interior steps separates histories.
+
+* `ARM_COLD_RECURRENCE` gives total backward transitions and samples.
+  `ARM_COLD_DISTANCE` groups the samples by `direct`, `call`, `ret`,
+  `indirect`, `checked` or `service`. Subtract counts by kind between
+  returns. An absent kind starts at zero.
+* `self` and the `bytes*` buckets describe the backward span between
+  entry PCs. A numbered bucket includes its upper endpoint and excludes
+  the preceding endpoint. `farther` covers spans above 4,096 bytes.
+* `unseen` means the slot has no entry in this continuous interval.
+  `collision` means it contains a different edge. Otherwise the `gap*`
+  buckets count dynamic steps since this edge last ran. For example,
+  `gap16` covers 9–16 steps. `longer` covers more than 1,024 steps.
+  One native leaf visit, checked retirement or inlined service transition
+  counts as one step. A zero-work retry contributes none.
+* `mixed` and `helper` count known gaps containing checked work or a service
+  transition respectively. `stable` requires two consecutive equal gaps.
+  `stable_native_long` also requires a current gap over eight steps with
+  neither checked nor service work. These are leads for a deeper trace.
+  Intervening paths may differ. Fixed-stride sampling can miss periodic
+  edges and the bounded table can evict a prior observation.
+
+For a signed Release build, run `cold_admission_test --trace --benchmark`
+with `PS5_EXPERIMENT_ARM_COLD=1 PS5_FEX_PRIMARY=1 PS5_FEX_CONTINUOUS=1
+PS5_FEX_PREFIX_POLLS=1 PS5_FEX_AOT_CACHE= PS5_FEX_MULTIBLOCK=1
+PS5_FEX_LINK_REGIONS=1 PS5_FEX_FAST_GUARDS=1 PS5_FEX_BUDGETREG=1`.
+Each scan visits nine distinct load leaves and one arithmetic branch
+4,096 times. Calling-thread CPU time around Engine::run excludes one
+warmup before 31 samples. Counts include warmup.
+
+| Cycle mode in serial run order | Median µs | p95 µs |
+|---|---:|---:|
+| Off | 515.917 | 524.542 |
+| Sampled | 533.125 | 538.333 |
+| Full | 623.875 | 674.833 |
+| Full | 617.375 | 639.458 |
+| Sampled | 532.292 | 562.125 |
+| Off | 508.292 | 562.625 |
+
+Every run retired 1,572,864 instructions across 1,310,720 native visits.
+The full trace marked all 131,040 backward transitions open. The sampler
+placed all 2,148 samples in `gap16`. These costs are fixture-specific.
+
 ### Measure repeated paths (#1169)
 
-The same diagnostic observer keeps the last 16 retired steps per owner.
+With `PS5_ARM_COLD_CYCLES=full` the observer keeps the last 16 retired steps per owner.
 One step is a complete native leaf, one checked instruction or an inlined
 service transition (CALL and PLT jump). Emitted self-loops contribute their
 actual iteration count without replaying them. The observer clears history
