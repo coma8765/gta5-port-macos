@@ -38,7 +38,7 @@ struct Result { uint64_t value, rhs; };
 // as scratch. Integer leaves may freely clobber these caller-saved registers.
 using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*, void*, void*);
 enum class Flags { none, add, sub, logic, dec };
-enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, service };
+enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, push, pop, service };
 enum class Tier { baseline, queued, optimized, declined };
 enum class Shape : uint8_t {
     eligible, no_flags, condition, two_memory, two_vector, two_lea, two_other,
@@ -226,12 +226,29 @@ struct Builder {
         for (unsigned i=1; (value>>=16)!=0; ++i)
             word(0xf2800000 | (i<<21) | ((value & 0xffff)<<5) | dst); // MOVK
     }
-    void push_return(uint64_t pc) {
-        literal(8,pc);
+    void push_x8() {
         word(0xc89ffc28); // STLR X8,[X1]
         load(4,8,true);
         word(0xd1002108); // SUB X8,X8,#8
         store(4,8);
+    }
+    void push_return(uint64_t pc) {
+        literal(8,pc);
+        push_x8();
+    }
+    void stack_register(Block& b, unsigned reg, bool push) {
+        b.edge=push ? Edge::push : Edge::pop;
+        if (push) {
+            load(reg,8,true); // PUSH RSP stores its value before the decrement.
+            push_x8();
+        } else {
+            word(0xc8dffc28); // LDAR X8,[X1]
+            store(reg,8);
+            if (reg==4) return; // POP RSP overwrites the implicit increment.
+            load(4,8,true);
+            word(0x91002108); // ADD X8,X8,#8
+            store(4,8);
+        }
     }
 
     unsigned instruction(Block& b, std::span<const uint8_t> s) {
@@ -262,6 +279,16 @@ struct Builder {
             if (s.size()-i < bits/8) return 0;
             literal(8,immediate(bits/8));
             store((op&7) | ((rex&1)<<3),8);
+            return i;
+        }
+        // Long-mode register PUSH/POP default to 64 bits, including with
+        // REX.B alone. Isolate the access like CALL/RET for precise retry.
+        const bool group_push=op==0xff && i<s.size() && (s[i]&0xf8)==0xf0;
+        const bool group_pop=op==0x8f && i<s.size() && (s[i]&0xf8)==0xc0;
+        if ((op&0xf0)==0x50 || group_push || group_pop) {
+            if (b.count) return 0;
+            const auto field=group_push || group_pop ? s[i++] : op;
+            stack_register(b,(field&7) | ((rex&1)<<3),group_push || (op&0xf8)==0x50);
             return i;
         }
         if (!rex && op==0xe8) {
@@ -810,8 +837,8 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             }
         }
         uint64_t operand{};
-        const bool push=b->edge==Edge::call || b->edge==Edge::call_reg;
-        if (push || b->edge==Edge::ret) {
+        const bool push=b->edge==Edge::call || b->edge==Edge::call_reg || b->edge==Edge::push;
+        if (push || b->edge==Edge::ret || b->edge==Edge::pop) {
             const auto addr=bank.gpr[4]-(push?8:0);
             if (addr<limit && !(addr&7))
                 operand=reinterpret_cast<uintptr_t>(access.resolve(addr, 8, push));
