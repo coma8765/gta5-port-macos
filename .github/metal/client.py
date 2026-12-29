@@ -1,5 +1,6 @@
 """Download only matching CI artifacts. No checkout or host credentials."""
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,8 @@ pr = event['pull_request']
 sha = pr['head']['sha']
 label = event['label']['name'] if event['action'] == 'labeled' else ''
 mode = {'metal-photo': 'photo', 'metal-video': 'video'}.get(label, 'check')
+if len(sys.argv) == 2 and sys.argv[1] in ('frames', 'baseline') and not label:
+    mode = sys.argv[1]
 run = '/actions/runs/' + env['GITHUB_RUN_ID']
 issue = '/issues/' + str(pr['number'])
 start = time.monotonic()
@@ -43,18 +46,32 @@ def identify():
                 if any(p['number'] == pr['number'] for p in build['pull_requests']))
 
 
-def request():
+def request(lines):
     build = identify()
     path = '/actions/runs/' + str(build['id'])
     lines.append(f"[CI build {build['id']}](https://github.com/{repo}{path})")
-    items = api(path + '/artifacts')['artifacts']
-    files = select(build, items, pr['number'], sha, mode != 'check')
+    files = []
+    if mode != 'baseline':
+        items = api(path + '/artifacts')['artifacts']
+        files = select(build, items, pr['number'], sha, mode != 'check')
     key = secrets.token_hex(16)
     result = Path('/tmp/' + key)
     directory = Path('/tmp/' + key + '.artifacts')
     try:
         directory.mkdir(mode=0o700)
         for item in files:
+            # Reuse only the exact published bytes. The host independently
+            # verifies the artifact digest and code signature as usual.
+            if mode == 'frames' and item['name'].endswith('.zip'):
+                cached = Path(f"/tmp/ps5-checks/{build['id']}-{sha}.zip")
+                if cached.is_file() and cached.stat().st_size == item['size_in_bytes']:
+                    target = directory / str(item['id'])
+                    shutil.copyfile(cached, target)
+                    if 'sha256:' + hashlib.sha256(target.read_bytes()).hexdigest() == item['digest']:
+                        print('Validated local copy of published CLI')
+                        cached.unlink()
+                        continue
+                    target.unlink()
             url = f"https://api.github.com/repos/{repo}/actions/artifacts/{item['id']}/zip"
             subprocess.run(['curl', '--fail', '--silent', '--location', '--proto', '=https',
                             '--max-time', '115' if item['name'].endswith('.zip') else '20', '--max-filesize', str(item['size_in_bytes']),
@@ -77,11 +94,24 @@ def wait_for_host(key, result):
     return key, info
 
 
+if mode in ('frames', 'baseline'):
+    key, info = request([])
+    print(info['message'])
+    expected = pr['base']['sha'] if mode == 'baseline' else sha
+    if not info['ok'] or info.get('revision') != expected:
+        sys.exit('Missing measurement or revision mismatch')
+    rows = json.dumps(info['frames'], separators=(',', ':'))
+    print('Frame, engine, guest plus services, Metal GPU (microseconds)', rows)
+    with open(env['GITHUB_OUTPUT'], 'a') as out:
+        print('frames=' + rows, file=out)
+    sys.exit(0)
+
+
 marker = '<!-- ps5-m1-' + mode + ' -->'
 lines = [marker, f'### Metal {mode} · Apple M1 Pro · [`{sha[:10]}`](https://github.com/{repo}{run})']
 ok = False
 try:
-    key, info = request()
+    key, info = request(lines)
     # The Linux VM and macOS host clocks can differ by tens of milliseconds.
     overhead = time.monotonic() - start - info['seconds']
     lines.append(f"CI download and bridge overhead {overhead:.2f} s. Host work {info['seconds']:.2f} s.")
