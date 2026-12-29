@@ -567,6 +567,7 @@ struct Machine {
 #if defined(PS5_ARM_DISPATCH_STATS) && defined(PS5_FEXCORE) && !defined(PS5_ARM_DISPATCH_PLAN)
 #error "Regenerate the private ARM header with tools/arm_native.py --dispatch-stats"
 #endif
+#ifndef PS5_ARM_IMAGE_UNIT
 #ifndef PS5_ARM_NATIVE_REGISTRY
 static constexpr Program programs[] = {{spans, entries,
 #ifdef PS5_ARM_WARM_SITES
@@ -601,6 +602,7 @@ static_assert([] {
     return true;
 }());
 #endif
+#endif // PS5_ARM_IMAGE_UNIT
 
 #if defined(PS5_ARM_FIXED_PAGES) && !defined(PS5_ARM_FIXED_READ_PLAN)
 #error "Regenerate the private ARM header with tools/arm_native.py --graph-offsets before using fixed pages"
@@ -647,6 +649,7 @@ const uint8_t* Machine::ram(PageRead<Address, Ordinary>, unsigned size) const {
 }
 #endif
 
+#ifndef PS5_ARM_IMAGE_UNIT
 static size_t hash_pc(uint64_t pc) { return (pc * 0x9e3779b97f4a7c15ULL) >> 20; }
 
 std::span<const Program> Dispatcher::linked_programs() { return programs; }
@@ -1135,4 +1138,5 @@ uint64_t Dispatcher::execute_resolved(Block b, FexMemory& memory, uint64_t* regs
     entries += retired != 0;
     return retired;
 }
+#endif // PS5_ARM_IMAGE_UNIT
 }

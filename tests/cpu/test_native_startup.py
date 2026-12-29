@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native
+from arm_prebuild import ImageUnits
 import native_warm
 
 
@@ -50,7 +51,7 @@ class Startup(unittest.TestCase):
         (self.root / 'blocks.jsonl').write_text(''.join(json.dumps(row)+'\n' for row in rows))
         return rows
 
-    def cli(self, *args, error=False):
+    def cli(self, *args, error=False, units=None):
         self.serial += 1
         out = self.root / f'program{self.serial}.hpp'
         argv = [arm_native.__file__, *map(str, args), '--output', str(out)]
@@ -65,11 +66,34 @@ class Startup(unittest.TestCase):
                         self.assertEqual(failure.exception.code, 2)
                     self.assertFalse(out.exists())
                     return
-                arm_native.main()
+                arm_native.main(units=units)
             finally:
                 os.umask(saved)
         self.assertEqual(out.stat().st_mode & 0o077, 0)
         return out.read_text()
+
+    def test_parallel_owner_matches_single_unit(self):
+        rx = self.root / 'rx'
+        rx.write_bytes(bytes.fromhex('85c0 7404 01d0 eb02 29d0 c3 90 c3'))
+        args = ['--static', rx, '--base', 4096, '--entry', 4096, '--dispatch-stats']
+        single = self.cli(*args)
+        with contextlib.ExitStack() as files:
+            units = ImageUnits(files)
+            owner = self.cli(*args, units=units)
+        shared = Path(units.shared.name).read_text()
+        self.assertEqual(entries(owner), entries(single))
+        self.assertEqual(spans(owner), spans(single))
+        self.assertIn('PS5_ARM_DISPATCH_PLAN', shared)
+        self.assertIn('inline constexpr std::array', shared)
+        self.assertNotIn('Machine& m)', owner + shared)
+        parts = [Path(part.name).read_text() for part in units.parts]
+        self.assertGreater(len(parts), 1)
+        for part in parts:
+            self.assertIn('Machine& m)', part)
+            self.assertNotIn('Entry entries', part)
+        def definitions(text):
+            return re.findall(r'PS5_ARM_BLOCK void (\w+)\(Machine& m\)', text)
+        self.assertCountEqual(definitions(single), [fn for part in parts for fn in definitions(part)])
 
     def test_static_owner_from_bytes_only(self):
         # Conditional branch, fallthrough, join and return. Skip trailing data.
