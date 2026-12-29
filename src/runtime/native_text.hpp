@@ -118,6 +118,7 @@ inline void native_libraries(const content::Tree& tree, const NativeText& main, 
             if (data && path.starts_with("Media/Modules/")) files.emplace(path, *data);
             return data;
         });
+    if (files.empty()) throw std::runtime_error("application_discovery_unavailable");
     for (const auto& image : images)
         for (const auto& dep : image.module.dependencies)
             if (requested(dep) && !files.contains("Media/Modules/" + dep))
