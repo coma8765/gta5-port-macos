@@ -1,10 +1,11 @@
 """Prepare a signed worker using the existing Release build and owner ABI."""
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import contextlib
 from dataclasses import dataclass
 import fcntl
+import gc
 import hashlib
 import json
 import os
@@ -177,6 +178,29 @@ def read_libraries(directory, base, size):
     return images
 
 
+def compact_heads(blocks, graphs):
+    """Share the compiled resume path for acyclic prefixes outside graph plans."""
+    # Repeatedly strip sources. This leaves every cycle, graph node and
+    # their direct successors (including CALL targets and continuations)
+    # specialized. The choice affects code layout only, never admission.
+    incoming = dict.fromkeys(blocks, 0)
+    for seq in blocks.values():
+        for pc in seq[-1][2]:
+            if pc in incoming:
+                incoming[pc] += 1
+    for graph in graphs:
+        for node in graph.nodes:
+            incoming[node.pc] += 1
+    pending = [pc for pc, count in incoming.items() if not count]
+    for pc in pending:
+        for target in blocks[pc][-1][2]:
+            if target in incoming:
+                incoming[target] -= 1
+                if not incoming[target]:
+                    pending.append(target)
+    return set(pending)
+
+
 class ImageUnits:
     """Route complete graph and block definitions to private C++ units."""
 
@@ -185,28 +209,37 @@ class ImageUnits:
         self.pages = pages
         self.library = library
 
-    def start(self, owner, blocks):
+    def start(self, owner, blocks, graphs):
         self.owner = owner
         stage = Path(owner.name).parent
         self.shared = self.stream = self.files.enter_context((stage / 'shared.hpp').open('x'))
         if self.pages is not None:
             self.spans = self.files.enter_context((stage / 'spans.inc').open('x'))
             self.entries = self.files.enter_context((stage / 'entries.inc').open('x'))
-        self.parts = []
         # Bound simultaneous Clang memory and avoid launching idle compilers
         # for small fixtures. Keep graph wrappers together with their graph.
-        count = min(8, max(2, (blocks + 9999) // 10000))
-        for index in range(count):
-            part = self.files.enter_context((stage / f'image{index}.hpp').open('x'))
-            print('#define PS5_ARM_IMAGE_UNIT 1', file=part)
-            self.parts.append(part)
-        for out in [owner, *self.parts]:
-            print('#include "shared.hpp"', file=out)
-        self.next = 0
+        self.compact = compact_heads(blocks, graphs)
+        ordinary = len(blocks) - len(self.compact)
+        count = min(24, max(2, (ordinary + 2999) // 3000))
+        self.width = max(1, (ordinary + count - 1) // count)
+        print('#include "shared.hpp"', file=owner)
+        self.parts = [self.image(f'image{index}.hpp') for index in range(count)]
+        self.next = self.graph = 0
 
-    def function(self):
-        self.stream = self.parts[self.next]
-        self.next = (self.next + 1) % len(self.parts)
+    def image(self, name):
+        path = Path(self.owner.name).with_name(name)
+        part = self.files.enter_context(path.open('x'))
+        print('#define PS5_ARM_IMAGE_UNIT 1\n#include "shared.hpp"', file=part)
+        return part
+
+    def function(self, *, graph=False):
+        # Keep adjacent blocks together. Distribute larger graphs separately.
+        if graph:
+            self.stream = self.parts[self.graph % len(self.parts)]
+            self.graph += 1
+        else:
+            self.stream = self.parts[self.next // self.width]
+            self.next += 1
 
 
 def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timings, pages=None, library=False):
@@ -215,6 +248,10 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timing
     import arm_native
     from arm_pointers import pointers
     original = sys.argv
+    # The request-local instruction inventory is acyclic. Repeatedly scanning
+    # the entire graph for cycles during lowering is expensive on large images.
+    collect = gc.isenabled()
+    gc.disable()
     try:
         sys.argv = ['arm_native.py', '--static', str(rx), '--base', str(base),
                     '--entry', str(entry), '--output', str(header)]
@@ -233,6 +270,8 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timing
         raise Failure('static_generation_failed') from exc
     finally:
         sys.argv = original
+        if collect:
+            gc.enable()
 
 
 def generate_images(header, rx, base, entry, stats, seeds, timings, libraries):
@@ -318,25 +357,23 @@ def available_memory():
     return 0
 
 
-def compile_batches(sizes, cpus, available):
-    # Reserve half the snapshot for the host. These are admission weights,
-    # not RSS predictions. Allow 512 MiB for Clang and common headers,
-    # then 32x generated text for AST, IR and optimizer working space.
-    # A unit over budget must still run on its own.
-    batches = []
-    used = 0
-    for index, size in enumerate(sizes):
-        weight = (512 << 20) + 32 * size
-        if not batches or len(batches[-1]) >= cpus or used + weight > available // 2:
-            batches.append([])
-            used = 0
-        batches[-1].append(index)
-        used += weight
-    return batches
+def next_batch(sizes, cpus, available, start, active):
+    # Reserve half the snapshot for the host. Charge 512 MiB per compiler
+    # plus 32x generated text. A unit over budget must still run on its own.
+    def weight(i):
+        return (512 << 20) + 32 * sizes[i]
+
+    free = available // 2 - sum(weight(i) for i in active)
+    stop = start
+    while stop < len(sizes) and stop - start < cpus - len(active):
+        free -= weight(stop)
+        if free < 0 and (active or stop != start):
+            break
+        stop += 1
+    return range(start, stop)
 
 
 def compile_headers(headers, compile_unit, result):
-    # ImageUnits includes shared.hpp in the owner and every image.
     shared = headers[0].with_name('shared.hpp').stat().st_size
     sizes = [path.stat().st_size + shared for path in headers]
     # The combined owner includes each image's bytes, declarations and tables.
@@ -349,14 +386,24 @@ def compile_headers(headers, compile_unit, result):
             sizes[i] += path.with_name('shared.hpp').stat().st_size
     cpus = os.cpu_count() or 1
     available = available_memory()
-    batches = compile_batches(sizes, cpus, available)
-    widths = list(map(len, batches))
+    groups, active = [], {}
+    peak = start = 0
+    times = [None] * len(headers)
+    with ThreadPoolExecutor(max_workers=cpus) as pool:
+        # Refill individual slots as soon as the compiler releases its memory.
+        while start < len(headers) or active:
+            batch = next_batch(sizes, cpus, available, start, active.values())
+            if batch:
+                groups.append(len(batch))
+                start = batch.stop
+                for i in batch:
+                    active[pool.submit(compile_unit, headers[i])] = i
+                peak = max(peak, len(active))
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in done:
+                times[active.pop(future)] = future.result()
     result.update(compile_cpu_limit=cpus, compile_budget_mib=(available // 2) >> 20,
-                  compile_batches=widths, compile_workers=max(widths))
-    times = []
-    with ThreadPoolExecutor(max_workers=max(widths)) as pool:
-        for batch in batches:
-            times.extend(pool.map(compile_unit, [headers[i] for i in batch]))
+                  compile_batches=groups, compile_workers=peak)
     return times
 
 
@@ -378,8 +425,11 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, librar
         run(command, build, 'static_compile_failed')
         return elapsed(begin)
 
-    owner, *images = compile_headers(headers, compile_unit, result)
-    result.update(owner_ms=owner, image_units=len(images), slowest_image_ms=max(images))
+    owner, *times = compile_headers(headers, compile_unit, result)
+    images = [t for t, path in zip(times, headers[1:]) if path.name != 'resumes.hpp']
+    resumes = [t for t, path in zip(times, headers[1:]) if path.name == 'resumes.hpp']
+    result.update(owner_ms=owner, slowest_resume_ms=max(resumes, default=0),
+                  image_units=len(images), slowest_image_ms=max(images))
     result['compile_ms'] = elapsed(start)
     start = time.monotonic_ns()
     link = link.copy()

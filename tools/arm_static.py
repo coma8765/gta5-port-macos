@@ -1,9 +1,11 @@
 """Discover bounded x86-64 control flow in one loader-verified RX image."""
 from collections import deque
+from contextlib import contextmanager
+import ctypes as c
 from types import MappingProxyType
 
-from capstone import (CS_GRP_BRANCH_RELATIVE, CS_GRP_CALL, CS_GRP_INT, CS_GRP_IRET,
-                      CS_GRP_JUMP, CS_GRP_PRIVILEGE, CS_GRP_RET)
+from capstone import (CS_API_MAJOR, CS_GRP_BRANCH_RELATIVE, CS_GRP_CALL, CS_GRP_INT, CS_GRP_IRET,
+                      CS_GRP_JUMP, CS_GRP_PRIVILEGE, CS_GRP_RET, CsError, _cs, _cs_insn)
 from capstone.x86_const import (X86_INS_JMP, X86_INS_LJMP, X86_INS_UD0, X86_INS_UD1,
                                 X86_INS_UD2, X86_INS_XABORT, X86_OP_IMM)
 from fex_regions_aot import decoder, valid_text_range
@@ -18,11 +20,51 @@ _TRAPS = {X86_INS_UD0, X86_INS_UD1, X86_INS_UD2, X86_INS_XABORT}
 _BRANCH = {CS_GRP_CALL, CS_GRP_JUMP, CS_GRP_BRANCH_RELATIVE}
 
 
-def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=(), providers=()):
+@contextmanager
+def _reader(data, base):
+    """Borrow one Capstone decode record at a time without copying its detail union."""
+    # The Capstone 5 Python wrapper lacks iterator bindings. Use the same
+    # library, handle and ABI types as its cs_disasm binding.
+    if CS_API_MAJOR != 5 or not decoder.detail:
+        raise ValueError('static discovery requires Capstone 5 with instruction details')
+    handle = c.c_size_t
+    record = c.POINTER(_cs_insn)
+    alloc = c.CFUNCTYPE(record, handle)(('cs_malloc', _cs))
+    step = c.CFUNCTYPE(c.c_bool, handle, c.POINTER(c.c_void_p), c.POINTER(c.c_size_t),
+                       c.POINTER(c.c_uint64), record)(('cs_disasm_iter', _cs))
+    buffer = alloc(decoder.csh)
+    if not buffer:
+        raise MemoryError
+    try:
+        raw = buffer.contents
+        start = c.cast(data, c.c_void_p).value
+        cursor, remaining, address = c.c_void_p(), c.c_size_t(), c.c_uint64()
+
+        def read(pc):
+            if address.value != pc:
+                offset = pc - base
+                cursor.value = start + offset
+                remaining.value = len(data) - offset
+                address.value = pc
+            if step(decoder.csh, cursor, remaining, address, buffer):
+                return raw
+            if status := _cs.cs_errno(decoder.csh):
+                raise CsError(status)
+
+        yield read
+    finally:
+        _cs.cs_free(buffer, 1)
+
+
+def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=(), providers=(),
+             instructions=None):
     """Return unweighted rows for arm_native.inventory, from entry and proven seeds.
 
     A decoded instruction may still require checked execution. Leave lowering
     to inventory. A decode failure ends its path and spends one work unit.
+    An optional instructions dict receives the validated decodes for inventory.
+    Read-only provider views include the terminal branch (ID, immediate target
+    or None) or None for non-branches. Returned rows omit this transient hint.
     """
     if (not isinstance(data, (bytes, bytearray)) or
             any(type(v) is not int for v in (base, entry, limit)) or
@@ -38,6 +80,10 @@ def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=
     pending = deque()
     leaders = {}
     decoded = []
+    branches = {}
+    if instructions is not None:
+        from arm_decode import Snapshot
+        retain = Snapshot()
     counts = dict(direct=0, indirect=0, continuations=0, external=0, invalid=0, skipped=0, capped=0)
 
     def follow(pc, source):
@@ -61,16 +107,20 @@ def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=
                     break
                 limit -= 1
                 pos = pc - base
-                insn = next(decoder.disasm(data[pos:pos+15], pc, 1), None)
-                if not insn or not insn.id:
+                raw = read(pc)
+                if not raw or not raw.id:
                     mark[pos] = invalid
                     counts['invalid'] += 1
                     break
-                size = insn.size
-                groups = insn.groups
+                size = raw.size
+                detail = raw.detail.contents
+                groups = detail.groups[:detail.groups_count]
                 branch = not _BRANCH.isdisjoint(groups)
-                args = insn.operands if branch else ()
-                target = args[0].imm if len(args) == 1 and args[0].type == X86_OP_IMM else None
+                target = None
+                if branch:
+                    x86 = detail.arch.x86
+                    if x86.op_count == 1 and x86.operands[0].type == X86_OP_IMM:
+                        target = x86.operands[0].imm
                 if (any(mark[pos+1:pos+size]) or
                         (target is not None and base <= target < end and
                          (mark[target-base] == interior or pc < target < pc+size))):
@@ -82,17 +132,21 @@ def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=
                 mark[pos] = size
                 mark[pos+1:pos+size] = bytes([interior]) * (size-1)
                 decoded.append(pc)
+                if instructions is not None:
+                    instructions[pc] = retain(raw, groups, branch)
                 pc += size
-                if insn.id in _TRAPS or not _STOP.isdisjoint(groups):
+                if raw.id in _TRAPS or not _STOP.isdisjoint(groups):
                     break
                 if branch:
+                    if providers:
+                        branches[pc] = (raw.id, target)
                     if target is not None:
                         counts['direct'] += 1
                         follow(target, 'direct')
                     else:
                         counts['indirect'] += 1
                     # A call's return PC is known even if its target is not.
-                    if insn.id not in (X86_INS_JMP, X86_INS_LJMP):
+                    if raw.id not in (X86_INS_JMP, X86_INS_LJMP):
                         counts['continuations'] += 1
                         follow(pc, 'continuation')
                     break
@@ -135,17 +189,20 @@ def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=
             if counts['capped']:
                 break
 
-    follow(entry, 'entry')
-    drain(optional=False)
-    if not counts['capped']:
-        extend((seeds,), MAX_METADATA_PROPOSALS)
     providers = tuple(providers)
-    rows = snapshot()
-    if providers:
+    with _reader(data, base) as read:
+        follow(entry, 'entry')
+        drain(optional=False)
+        if not counts['capped']:
+            extend((seeds,), MAX_METADATA_PROPOSALS)
+        rows = snapshot()
         for _ in range(8):
-            if counts['capped']:
+            if not providers or counts['capped']:
                 break
-            view = tuple(map(MappingProxyType, rows))
+            # A new root may split a row. Its terminal branch is still
+            # uniquely identified by the end of the decoded instruction.
+            view = tuple(MappingProxyType(dict(r, branch=branches.get(r['pc'] + len(r['hex']) // 2)))
+                         for r in rows)
             extend((provider(data, base, view) for provider in providers), MAX_PROVIDER_PROPOSALS)
             updated = snapshot()
             if rows == updated:

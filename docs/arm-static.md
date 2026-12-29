@@ -14,10 +14,20 @@ For the picker set PS5_EXPERIMENT_ARM_STATIC=1 before launching the UI.
 The helper prepares one selected image and replaces itself with a signed
 worker. Omitting --launch prepares and prints the worker path. The private
 .arm-static directory under the build holds signed workers and metadata.
-The helper compiles the owner tables and dispatcher alongside two to eight
-image units. Each graph stays with its entry wrappers, and each ordinary
-block stays with its resume code. All units use the same Machine, calling
-convention, fixed-page plan and CMake flags. The single-header generator
+The helper compiles the owner tables and dispatcher alongside two to 24
+ordinary units per image. Adjacent blocks stay together and each graph
+keeps its entry wrappers. A separate unit per image shares compiled
+instruction bodies for short budgets, interior entries and acyclic prefixes
+outside the graph plans. The generator keeps specialized blocks for graph
+nodes, cycles and their direct successors. This uses only static edges.
+
+The shared path resolves an exact instruction start with two bit masks
+and a final PC comparison. Each immutable record names a compiled body,
+its literal arguments and the remaining guarded byte span. The usual stop,
+service, cancellation and access checks still apply. Direct edges and
+verified return hints use linked block pointers. No compilation happens
+on a short slice. All units use the same Machine, calling convention,
+fixed-page plan and CMake flags. The single-header generator
 remains available for offline comparisons and trained builds. The remaining
 objects and link command come from the local build. Treat that build, its cache and
 the compiler as trusted. A warm hit still extracts and checks the image,
@@ -81,8 +91,12 @@ filesystem or compiler module caches.
 - `emit_ms` includes `discovery_ms` inside the static discover call and
   `generation_ms` for the remaining generator work, including setup and
   closing the split headers. All three are zero on a cache hit.
-- `compile_ms` is wall time. On misses, `owner_ms` and `slowest_image_ms`
-  overlap and should not be added. `image_units` excludes the owner.
+- `compile_ms` is wall time. On misses, `owner_ms`, `slowest_image_ms`
+  and `slowest_resume_ms` can overlap. `image_units` counts ordinary
+  units only. `compile_workers` reports peak concurrent compilers and
+  `compile_batches` reports how many started at each admission. Each
+  completion frees a slot subject to the CPU and memory limits. Unknown
+  memory capacity forces serial compilation.
 - `total_ms` also includes setup, lock waits, publication, cleanup and the
   build identity recheck on a miss. Compare this total with 70 ms. A cache
   hit still requires runtime admission before execution.
@@ -175,7 +189,7 @@ selects a different backend.
 ## Shared candidate API
 
 For #1266–1268 use the keyword arguments on
-`arm_static.discover(data, base, entry, limit=5_000_000, *, stats=None, seeds=(), providers=())`.
+`arm_static.discover(data, base, entry, limit=5_000_000, *, stats=None, seeds=(), providers=(), instructions=None)`.
 The static path of `arm_native.main(*, seeds=(), providers=(), units=None)` forwards both
 collections. The default needs only the verified relocated RX bytes, their
 runtime base and the absolute entry PC. There is no profile or trace input.
@@ -188,7 +202,11 @@ runtime base and the absolute entry PC. There is no profile or trace input.
   `providers=(pointers, tables)`. Each `provider(data, base, rows)` returns
   an iterable of the same pairs. All see the same immutable bytes and tuple
   of read-only rows per round. Rows contain absolute `pc`, contiguous `hex`
-  and a sorted `sources` tuple. Decode each row separately. Rows split at
+  and a sorted `sources` tuple. Provider views also include `branch`, either
+  a terminal instruction ID and optional immediate target or `None`.
+  An optional per-image `instructions` dictionary retains the value fields
+  needed for lowering. Inventory verifies their bytes against each row.
+  Decode each row separately. Rows split at
   leaders including call returns and conditional fallthroughs, and after
   64 instructions. Row order does not imply fallthrough.
 - Only RX bytes are available here. Bind additional loader-verified facts
@@ -359,8 +377,10 @@ are supplied to memory and register optimizations. N0 publication-based
 page bridges and warm hints are absent. Unresolved targets retain the
 ordinary native lookup and checked fallback.
 
-Build native_static_test alongside native_owner_test. Run the signed
-cpu.native_static and cpu.native_owner controls and the cpu.native_static_discovery,
+Build native_static_test and native_static_units_test alongside native_owner_test.
+Run the signed cpu.native_static, cpu.native_static_units and cpu.native_owner
+controls and the cpu.native_static_discovery, cpu.native_static_decode,
+cpu.native_static_resume, cpu.native_static_schedule,
 cpu.native_graph_plan and cpu.native_startup tests. The static loop requires
 positive ARM_REGIONS charges in addition to native retirement. The wrong-image
 control must execute zero generated instructions.

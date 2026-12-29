@@ -18,6 +18,7 @@ from native_warm import StartupText
 from arm_static import discover
 from audit_static_candidates import audit
 import arm_prebuild
+from capstone.x86_const import X86_INS_CALL
 from fex_regions_aot import LIMIT, valid_text_range
 
 
@@ -63,6 +64,19 @@ class StaticProgram(unittest.TestCase):
         self.assertEqual([r['pc']-BASE for r in rows], [0, 1, 4, 7])
         self.assertTrue(all(c.weight is None for c in candidates(rows, 1)[1]))
         self.assertEqual(set(inventory(rows, 1)[0]), {r['pc'] for r in rows})
+
+    def test_terminal_branch_follows_late_split(self):
+        rounds = []
+
+        def provider(data, base, rows):
+            rounds.append({r['pc']-base: r['branch'] for r in rows})
+            return [(1, 'late')]
+
+        rows = self.rows('90 e8 00 00 00 00 ff d0 c3', providers=(provider,))
+        direct, indirect = (X86_INS_CALL, BASE+6), (X86_INS_CALL, None)
+        self.assertEqual(rounds, [{0: direct, 6: indirect, 8: None},
+                                  {0: None, 1: direct, 6: indirect, 8: None}])
+        self.assertTrue(all('branch' not in r for r in rows))
 
     def test_optional_starts_preserve_existing_boundaries(self):
         stats = {}
@@ -303,6 +317,22 @@ class LibraryInputs(unittest.TestCase):
         for field in (dict(entry=BASE+16), dict(sha256='b'*64), dict(base=BASE+17)):
             changed, = self.parse([dict(self.row, **field)])
             self.assertNotEqual(original, changed.identity())
+
+    def test_continuations_are_local_to_each_image(self):
+        for name in ('callbacks', 'tables', '1.callbacks', '1.tables'):
+            self.write(name, b'')
+        self.write('1.seeds', b'elf no-unwind-header\n')
+        self.write('image', bytes.fromhex('90 eb 00 c3'))
+        self.write('1.image', bytes.fromhex('90 c3'))
+        images = self.parse([dict(self.row, entry=self.row['base'])])
+        parts = arm_prebuild.generate_images(self.root / 'program.hpp', self.root / 'image',
+                                             BASE, BASE, False, (), {}, images)
+        for index, base in enumerate((BASE, images[0].base)):
+            directory = self.root / str(index)
+            self.assertIn(directory / 'resumes.hpp', parts)
+            self.assertIn(f'void r{base}(Machine&);', (directory / 'shared.hpp').read_text())
+            self.assertIn(f', r{base}}}', (directory / 'entries.inc').read_text())
+            self.assertIn(f'void r{base}(Machine& m)', (directory / 'resumes.hpp').read_text())
 
     def test_checked_only_library_retains_identity(self):
         # UD2 has no native lowering. Only the main image must yield a graph.

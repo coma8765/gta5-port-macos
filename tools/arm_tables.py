@@ -231,12 +231,11 @@ def targets(data, base, rows, *, readonly=()):
     ends = {r['pc'] + len(r['hex']) // 2: r for r in rows}
     remaining = MAX_SLOTS
     for row in rows:
-        raw = bytes.fromhex(row['hex'])
-        # Every supported indirect CALL/JMP has opcode FF in its last instruction.
-        if 0xff not in raw[-15:]:
+        # Virtual receivers and switches both require an indirect branch.
+        if 'branch' in row and (not row['branch'] or row['branch'][1] is not None):
             continue
-        code = list(decoder.disasm(raw, row['pc']))
-        if code[-1].mnemonic not in ('call', 'jmp'):
+        code = list(decoder.disasm(bytes.fromhex(row['hex']), row['pc']))
+        if not code or code[-1].mnemonic not in ('call', 'jmp'):
             continue
         if not remaining:
             return

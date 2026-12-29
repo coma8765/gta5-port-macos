@@ -22,11 +22,7 @@ def write_image(include, image, *, loop_only):
                        'constexpr uint8_t image[] = {' + ','.join(map(str, image)) + '};\n')
 
 
-def generate_static(header, include, flags=()):
-    from unittest.mock import patch
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-    import arm_native
-
+def static_image():
     # A separate static seed reaches INC R11, CPUID, INC R11, UD2.
     # The third increment must never be discovered or executed.
     image = LOOP.ljust(16, b'\xcc') + bytes.fromhex('49ffc3 0fa2 49ffc3 0f0b 49ffc3 cc')
@@ -35,6 +31,15 @@ def generate_static(header, include, flags=()):
     image = image.ljust(32, b'\xcc') + bytes.fromhex(
         'c4e27d5907 c5fd72f01f c5fdfe07 c5fd7f06 83e901 75e9 cc')
     image = image.ljust(64, b'\xcc') + bytes.fromhex('f348a5 cc')
+    return image
+
+
+def generate_static(header, include, flags=()):
+    from unittest.mock import patch
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+    import arm_native
+
+    image = static_image()
     with tempfile.TemporaryDirectory() as folder:
         rx, generated = Path(folder) / 'rx', Path(folder) / 'static.hpp'
         rx.write_bytes(image)
@@ -43,6 +48,28 @@ def generate_static(header, include, flags=()):
         with patch.object(sys, 'argv', argv):
             arm_native.main(seeds=[(offset, 'symbol') for offset in (16, 32, 64)])
         header.write_bytes(generated.read_bytes())
+    write_image(include, image, loop_only=True)
+
+
+def generate_units(header, include, flags=()):
+    # Exercise the launcher's shared resume path with the same cuts and
+    # retirement checks as the offline static owner.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+    import arm_prebuild
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        rx, empty = root / 'rx', root / 'empty'
+        image = static_image()
+        rx.write_bytes(image)
+        empty.touch()
+        parts = arm_prebuild.generate(rx, BASE, BASE, root / 'program.hpp', '--dispatch-stats' in flags,
+                                     empty, empty, seeds=[(offset, 'symbol') for offset in (16, 32, 64)], timings={})
+        # Combine the tiny units for one fixture translation unit.
+        source = (root / 'shared.hpp').read_text()
+        for part in parts:
+            body = part.read_text().removeprefix('#define PS5_ARM_IMAGE_UNIT 1\n')
+            source += body.removeprefix('#include "shared.hpp"\n')
+        header.write_text(source)
     write_image(include, image, loop_only=True)
 
 
@@ -259,11 +286,11 @@ def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts
 
 
 if __name__ == '__main__':
-    if sys.argv[1] in ('--generate', '--generate-static'):
+    generators = {'--generate': generate, '--generate-static': generate_static, '--generate-units': generate_units}
+    if sys.argv[1] in generators:
         if sys.argv[4:] not in ([], ['--dispatch-stats']):
             raise SystemExit('unexpected fixture generator flags')
-        generator = generate_static if sys.argv[1] == '--generate-static' else generate
-        generator(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4:])
+        generators[sys.argv[1]](Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4:])
     elif sys.argv[2:] == ['--static']:
         run(sys.argv[1], static=True)
         run(sys.argv[1], static=True, cuts=True)
