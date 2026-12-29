@@ -25,6 +25,8 @@ inline std::string_view startup_reason(std::string_view error) {
         "missing_native_object_tags", "invalid_native_object_export", "invalid_native_object_segment",
         "missing_native_object_pointer", "invalid_native_object_pointer",
         "module_mismatch", "version_mismatch", "abi_mismatch", "ambiguous_dependency",
+        "identity_mismatch", "symbol_kind_mismatch", "runtime_object_conflict", "dependency_cycle",
+        "invalid_initializer", "invalid_initializer_array", "duplicate_initializer", "initializer_limit",
         "missing_dependency", "unsupported_native_startup", "ambiguous_provider",
         "invalid_import_metadata", "conflicting_import_kind", "unresolved_symbol",
         "incompatible_data", "incompatible_callable", "insufficient_import_evidence",
@@ -35,6 +37,16 @@ inline std::string_view startup_reason(std::string_view error) {
     };
     for (auto code : known) if (error == code) return code;
     return "startup_inventory_unavailable";
+}
+
+// A rejected support image no longer appears in the published module list.
+inline std::string_view blocker_code(const loader::Plan& plan, std::string_view message) {
+    auto prefix = message.substr(0, message.find(':'));
+    if (prefix.size() < message.size() &&
+        (std::ranges::find(plan.modules, prefix, &loader::Mapping::name) != plan.modules.end() ||
+         std::ranges::find(plan.bundled, prefix, &loader::BundledProvider::path) != plan.bundled.end()))
+        message.remove_prefix(prefix.size() + 1);
+    return message.substr(0, message.find(':'));
 }
 
 struct StartupFinding {
@@ -86,15 +98,8 @@ inline int inspect_startup(const char* source, StartupFinding& finding, Inventor
         return read_planned_module(*tree, name, remaining);
     }, options);
     auto issues = startup_blockers(plan, scoped_tls_trap);
-    if (finding.reason.empty() && !issues.empty()) {
-        std::string_view first = issues.front();
-        for (const auto& image : plan.modules) {
-            if (!first.starts_with(image.name + ":")) continue;
-            first.remove_prefix(image.name.size() + 1);
-            break;
-        }
-        finding.reason = startup_reason(first.substr(0, first.find(':')));
-    }
+    if (finding.reason.empty() && !issues.empty())
+        finding.reason = startup_reason(blocker_code(plan, issues.front()));
     if (plan.modules.empty()) throw std::runtime_error("invalid_scoped_image");
     const auto* flag = std::getenv("PS5_IMPORT_REPORT");
     if (mappings && flag && std::string_view(flag) == "modules") {

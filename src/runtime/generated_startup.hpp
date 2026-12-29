@@ -3,16 +3,13 @@
 #include "runtime/graphics.hpp"
 #include "services/scoped_equeue.hpp"
 #include <functional>
-#include "ps5/loader.hpp"
+#include "loader/initializers.hpp"
 #include <set>
 
 namespace ps5::content { struct Tree; }
 
 namespace ps5::runtime {
-struct Constructor {
-    uint64_t address;
-    std::string_view owner;
-};
+using loader::Constructor;
 
 // Resolve loader-owned calls against relocated, file-backed guest code.
 // Finalization visits the array in reverse, then DT_FINI.

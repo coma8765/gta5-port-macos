@@ -10,6 +10,8 @@ Module inspect_scoped(std::span<const uint8_t>, NativeImports&, bool main_progra
 Module inspect_plugin(std::span<const uint8_t>, NativeImports&);
 std::string match_application_library(const Mapping&, const NativeImports&, std::string_view,
                                       const LinkOptions&);
+std::string match_bundled_library(const Mapping&, const NativeImports&, std::string_view,
+                                  const LinkOptions&, bool& needed);
 void index_exports(Mapping&);
 std::vector<Mapping> inspect_application_mappings(std::string, const Reader&);
 void validate_writes(const Mapping&);
@@ -22,6 +24,13 @@ struct ScopedOffers {
 };
 // A supplied span (even empty) selects standalone PRX qualification.
 using PluginResidents = std::optional<std::span<const Mapping>>;
+// Each dynamic group reserves a slot including its private lazy trap page.
+inline constexpr uint64_t plugin_first = 1ull << 32, plugin_end = 2ull << 32, plugin_stride = 64ull << 20;
+uint64_t plugin_slot(const Plan&, const std::function<bool(uint64_t)>& occupied = {});
+using BundledFiles = std::map<std::string, std::optional<std::vector<uint8_t>>>;
+void validate_mapping(const Mapping&, std::span<const Mapping>);
+void initialize(Plan&, std::span<const Mapping> resident = {});
+void link_bundled(Plan&, const LinkOptions&, const Reader&, BundledFiles&, PluginResidents = {});
 std::string qualify_scoped(const Plan&, const Mapping&, const NativeImports&,
                            const LinkOptions&, ScopedOffers&,
                            std::map<uint64_t, const NativeExport*>&, PluginResidents = {});

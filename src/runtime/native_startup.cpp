@@ -44,7 +44,8 @@ void verify_layout(const loader::Plan& plan, crt::Capabilities capabilities,
         const auto found = dependencies->find(image.name);
         require(found != dependencies->end() && image.native_imports.valid &&
                 image.native_imports.abi == prx.abi && prx.native_exports &&
-                (prx.soname.empty() || image.name == "Media/Modules/" + prx.soname),
+                (prx.soname.empty() || image.name == "Media/Modules/" + prx.soname ||
+                 image.name == "sce_module/" + prx.soname),
                 "native_dependency_startup_unverified");
         verify_header(prx, found->second, 0xfe18);
         require(!prx.tls || capabilities.tls_resolver, "native_tls_template_unverified");

@@ -64,14 +64,17 @@ static void guest_exports_for_report(const Mapping& image, const std::string& pa
     }
 }
 
-// Inspect unselected images independently. A matching export on disk is
-// evidence for the report only. Never offer it to the startup linker.
-static void describe_candidate(const content::Tree& tree, const std::string& path, uint64_t& budget) {
-    auto file = read_planned_module(tree, path, budget);
-    if (!file) throw std::runtime_error("missing_dependency");
+static void bundled_providers(std::string_view root, const Plan& plan) {
+    for (const auto& p : plan.bundled)
+        row({"bundled", root, p.importer, p.path, p.selected ? "selected" : "declined", p.reason,
+             std::to_string(p.imports), std::to_string(p.eager)});
+}
+
+// Static export matches remain independent of provider selection.
+static void describe_candidate(const std::string& path, const content::Bytes& file) {
     Mapping image;
     auto& tags = image.native_imports;
-    image.module = inspect_scoped(*file, tags, false);
+    image.module = inspect_scoped(file, tags, false);
     auto& m = image.module;
     if (!tags.valid) throw std::runtime_error("invalid_native_tags");
     index_exports(image);
@@ -100,7 +103,23 @@ static void candidates(const content::Tree& tree, const Plan& plan, const LinkOp
                  std::to_string(dep.module_bits), std::to_string(dep.library_bits)});
         }
     }
+    // Cache the exact support snapshots across independent trials. Charge a
+    // file once to the scan and separately to each plugin's own read limit.
+    const auto bias = plugin_slot(plan);
     uint64_t remaining = module_read_budget;
+    std::map<std::string, content::Bytes, std::less<>> support;
+    auto read = [&](std::string_view path, uint64_t limit) -> std::optional<content::Bytes> {
+        if (auto it = support.find(path); it != support.end()) {
+            if (it->second.size() > limit) throw std::runtime_error("module_read_limit");
+            return it->second;
+        }
+        auto budget = std::min(remaining, limit);
+        auto data = read_planned_module(tree, path, budget);
+        if (!data) return std::nullopt;
+        remaining -= data->size();
+        if (path.starts_with("sce_module/")) return support.emplace(path, std::move(*data)).first->second;
+        return data;
+    };
     for (const std::string dir : {"", "Media/Plugins", "Media/Modules", "sce_module"}) {
         std::vector<content::Entry> entries;
         try {
@@ -114,9 +133,30 @@ static void candidates(const content::Tree& tree, const Plan& plan, const LinkOp
             if (item.directory || !(item.name.ends_with(".prx") || item.name.ends_with(".sprx"))) continue;
             const auto path = dir.empty() ? item.name : dir + "/" + item.name;
             if (std::ranges::any_of(plan.modules, [&](const auto& m) { return m.name == path; })) continue;
+            bool pending_plugin = dir == "Media/Plugins" && item.name.ends_with(".prx");
             try {
-                describe_candidate(tree, path, remaining);
+                const auto file = read(path, module_read_budget);
+                if (!file) throw std::runtime_error("missing_dependency");
+                if (pending_plugin) {
+                    Plan trial;
+                    if (!bias) trial.blockers.emplace_back("no_plugin_slot");
+                    else if (file->size() > plugin_stride) trial.blockers.emplace_back("module_read_limit");
+                    else {
+                        auto budget = plugin_stride - file->size();
+                        trial = plan_plugin(path, *file, bias, options, plan.modules, [&](std::string_view name) {
+                            auto data = read(name, budget);
+                            if (data) budget -= data->size();
+                            return data;
+                        });
+                    }
+                    bundled_providers(path, trial);
+                    row({"plugin", path, trial.blockers.empty() ? "planned" : "blocked",
+                         std::to_string(trial.blockers.size()), trial.blockers.empty() ? "" : trial.blockers.front()});
+                    pending_plugin = false;
+                }
+                describe_candidate(path, *file);
             } catch (const std::runtime_error& e) {
+                if (pending_plugin) row({"plugin", path, "blocked", "1", startup_reason(e.what())});
                 row({"warning", path, startup_reason(e.what())});
             }
         }
@@ -151,16 +191,10 @@ int main(int argc, char** argv) {
                 return read_planned_module(*tree, name, remaining);
             },
             options);
+        bundled_providers("startup", plan);
         std::set<std::string> stops;
-        for (const auto& msg : startup_blockers(plan, scoped_tls_trap)) {
-            auto token = std::string_view(msg);
-            for (const auto& img : plan.modules)
-                if (token.starts_with(img.name + ":")) {
-                    token.remove_prefix(img.name.size() + 1);
-                    break;
-                }
-            stops.emplace(token.substr(0, token.find(':')));
-        }
+        for (const auto& msg : startup_blockers(plan, scoped_tls_trap))
+            stops.emplace(blocker_code(plan, msg));
         for (const auto& stop : stops) row({"blocker", stop});
         if (plan.modules.empty()) throw std::runtime_error("no_mapped_entry");
         size_t pos = 0;

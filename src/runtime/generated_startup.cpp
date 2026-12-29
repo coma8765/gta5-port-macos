@@ -122,86 +122,11 @@ uint64_t arguments(cpu::Engine& engine, std::span<const std::string> argv, uint6
 
 std::vector<Constructor> startup_constructors(cpu::Engine& engine, const loader::Plan& plan,
                                               std::span<const loader::ModuleStartup> steps, bool finalize) {
-    std::map<std::string_view, const loader::Mapping*> images;
-    std::map<uint64_t, const loader::Binding*> writes;
-    for (const auto& image : plan.modules) images.emplace(image.name, &image);
-    for (const auto& b : plan.bindings) writes.emplace(b.target, &b);
-
-    std::vector<Constructor> calls;
-    std::set<uint64_t> scheduled;
-    auto append = [&](const loader::Mapping& owner, uint64_t address) {
-        require(calls.size() < 128, "initializer_limit");
-        require(std::ranges::any_of(owner.module.segments, [&](auto s) {
-            const auto base = owner.bias + s.vaddr;
-            return (s.flags & 1) && address >= base && address - base < s.filesz;
-        }), "invalid_initializer");
-        // Direct and relative targets can lack a dynamic symbol. Reject
-        // known object storage unless a validated function starts here too.
-        const auto offset = address - owner.bias;
-        const bool data = std::ranges::any_of(owner.module.symbols, [&](const auto& sym) {
-            return sym.section && sym.section < 0xff00 && (sym.info & 15) == 1 &&
-                   (offset == sym.value || (offset > sym.value && offset - sym.value < sym.size));
-        });
-        if (data) {
-            require(std::ranges::any_of(owner.functions, [&](const auto& name) {
-                return owner.callable(name) == address;
-            }), "invalid_initializer");
-        }
-        // Resolve aliases after relocation, including cross-module references.
-        require(scheduled.insert(address).second, "duplicate_initializer");
-        calls.push_back({address, owner.name});
-    };
-    for (const auto& step : steps) {
-        if (step.owner == loader::InitializerOwner::none) continue;
-        require(step.owner == loader::InitializerOwner::loader, "unexpected_initializer_owner");
-        const auto& image = plan.modules.at(step.index);
-        const auto& m = image.module;
-        const auto direct = finalize ? m.fini : m.init;
-        const auto array = finalize ? m.fini_array : m.init_array;
-        const auto size = finalize ? m.fini_array_size : m.init_array_size;
-        if (direct) append(image, image.bias + *direct);
-        if (!array) continue;
-        for (uint64_t offset = 0; offset < size; offset += 8) {
-            const auto slot = image.bias + *array + offset;
-            Word bytes{};
-            require(engine.memory().read(slot, bytes) == cpu::CopyResult::ok,
-                    "initializer_read_denied");
-            const auto address = std::bit_cast<uint64_t>(bytes);
-            if (m.compact_relative) {
-                // Preflight excluded partial overlaps and competing bindings.
-                const auto it = std::ranges::lower_bound(m.relative, slot - image.bias, {},
-                                                         &loader::Relative::vaddr);
-                if (it != m.relative.end() && it->vaddr == slot - image.bias) {
-                    require(address == it->value(image.bias), "invalid_initializer");
-                    append(image, address);
-                    continue;
-                }
-            }
-            // Partial writes must not turn a symbol relocation into an
-            // apparently unrelocated pointer. Each binding writes 8 bytes.
-            auto it = writes.lower_bound(slot >= 7 ? slot - 7 : 0);
-            if (it == writes.end() || it->first >= slot + 8) {
-                append(image, address);
-                continue;
-            }
-            const auto& b = *it->second;
-            require(b.target == slot && b.value == address, "invalid_initializer");
-            if (b.decision == loader::BindingDecision::relative) {
-                append(image, address);
-                continue;
-            }
-            require(b.decision == loader::BindingDecision::bound && b.selected &&
-                    b.selected->source == loader::ProviderSource::guest &&
-                    b.selected->identity.kind == loader::SymbolKind::function &&
-                    b.selected->address == address, "invalid_initializer");
-            require(images.contains(b.provider), "invalid_initializer");
-            const auto& owner = *images.at(b.provider);
-            require(owner.callable(b.symbol) == address, "invalid_initializer");
-            append(owner, address);
-        }
-    }
-    if (finalize) std::ranges::reverse(calls);
-    return calls;
+    return loader::resolve_initializers(plan, steps, finalize, [&](uint64_t slot) {
+        Word bytes{};
+        require(engine.memory().read(slot, bytes) == cpu::CopyResult::ok, "initializer_read_denied");
+        return std::bit_cast<uint64_t>(bytes);
+    });
 }
 
 void relocate(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& startup,

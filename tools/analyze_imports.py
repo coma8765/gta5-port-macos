@@ -23,6 +23,8 @@ from pathlib import Path
 FIELDS = "importer dependency module library nid kind abi module_version library_version symbol_index timing status reason provider".split()
 IDENTITY = FIELDS[1:9]
 DEPS = "importer dependency resolution selected_image candidate_on_disk candidate_note".split()
+BUNDLED = "root importer path decision reason imports eager".split()
+PLUGINS = "plugin decision blocker_count first_blocker".split()
 GAPS = {"deferred", "rejected", "unresolved"}
 
 
@@ -119,12 +121,21 @@ def analyze(control, rows, repo, stubs, reuse, include_all=False, trace_root=Non
         if reason == "missing_native_libc":
             report["missing_required_file"] = "sce_module/libc.prx"
         return report
-    dep = report["dependencies"]
-    data = report["imports"]
-    for tag, keys, dest in [("dep", DEPS, dep), ("import", FIELDS, data)]:
+    def records(tag, keys, *numeric):
+        result = []
         for fields in tags[tag]:
             check(len(fields) == len(keys), "Unexpected native probe format")
-            dest.append(dict(zip(keys, fields)))
+            record = dict(zip(keys, fields))
+            for key in numeric:
+                record[key] = int(record[key])
+            result.append(record)
+        return result
+
+    dep = report["dependencies"] = records("dep", DEPS)
+    data = report["imports"] = records("import", FIELDS)
+    report["bundled_providers"] = records("bundled", BUNDLED, "imports", "eager")
+    if include_all:
+        report["plugin_plans"] = records("plugin", PLUGINS, "blocker_count")
     names = names_for(repo, stubs, reuse, {r["library"] for r in data})
     bad = Counter(x[0] for x in tags["rejected"])
     tls = Counter(x[0] for x in tags["tls"])
@@ -342,6 +353,11 @@ def extra_summary(report):
             f"{count['new_bundled']} | {count['new_ambiguous']} |"
         )
     lines += ["", "Inspected " + str(len(report["additional_images"])) + " additional images."]
+    if report["plugin_plans"]:
+        blocked = [r for r in report["plugin_plans"] if r["blocker_count"]]
+        lines += ["", f"Of {len(report['plugin_plans'])} independent plugin plans, {len(blocked)} were blocked."]
+        for r in blocked:
+            lines.append(f"- `{md(r['plugin'])}` stopped at `{md(r['first_blocker'])}`.")
     for r in report["additional_dependencies"]:
         if not r["candidate"]:
             lines.append(
@@ -491,6 +507,18 @@ def summary(report):
         for r in unknown:
             lines.append(f"| {md(r['library'])} | `{md(r['nid'])}` | {md(r['importers'])} |")
     lines += [""] + extra_summary(report)
+    if report["bundled_providers"]:
+        lines += [
+            "## Bundled provider decisions",
+            "",
+            "Each row belongs to one plan. Costs count the candidate’s imported symbol indices before deduplication.",
+            "",
+            "| Plan | Importer | Candidate | Decision | Reason | Imports | Eager |",
+            "|---|---|---|---|---|---:|---:|",
+        ]
+        for r in report["bundled_providers"]:
+            lines.append("| " + " | ".join(md(r[k]) for k in BUNDLED) + " |")
+        lines.append("")
     lines += [
         "## Reading the exports",
         "",
@@ -529,6 +557,8 @@ def export(report, target):
             ["status", "function", *IDENTITY, "slots", "eager_slots", "importers", "reason"],
         ),
         ("imports", "imports", [*FIELDS, "function"]),
+        ("bundled_providers", "bundled_providers", BUNDLED),
+        ("plugin_plans", "plugin_plans", PLUGINS),
         ("additional_imports", "additional_imports", OPTIONAL),
         ("additional_dependencies", "additional_dependencies", ["importer", "dependency", "candidate"]),
         ("references", "references", REFERENCES),

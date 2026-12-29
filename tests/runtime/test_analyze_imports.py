@@ -82,6 +82,30 @@ def run(build, fixture, root):
     assert tls["blockers"] == [] and tls["startup_probe"]["startup_issues"] == 0
     assert [r["nid"] for r in tls["unresolved"]] == ["BBBBBBBBBBB"]
 
+    app = root / "bundled"
+    subprocess.run([fixture, app, "1", "plugin-bundled"], check=True)
+    startup = report("bundled-startup")
+    expanded = report("bundled-all", "--all")
+    assert expanded["totals"] == startup["totals"] and "plugin_plans" not in startup
+    assert [p for p in expanded["bundled_providers"] if p["root"] == "startup"] == startup["bundled_providers"]
+    plugin, provider = "Media/Plugins/guest.prx", "sce_module/inner.prx"
+    plan = next(p for p in expanded["plugin_plans"] if p["plugin"] == plugin)
+    assert plan["decision"] == "planned" and plan["blocker_count"] == 0, plan
+    with (root / "bundled-all/bundled_providers.csv").open() as file:
+        choices = [r for r in csv.DictReader(file) if r["root"] == plugin]
+    assert len(choices) == 1 and choices[0]["importer"] == plugin and choices[0]["path"] == provider
+    assert (choices[0]["decision"], choices[0]["imports"], choices[0]["eager"]) == ("selected", "1", "0")
+
+    # A valid PRX with a different module identity cannot satisfy this edge.
+    (app / provider).write_bytes((app / "Media/Plugins/other.prx").read_bytes())
+    denied = report("bundled-denied", "--all")
+    assert denied["totals"] == startup["totals"] and denied["blockers"] == startup["blockers"]
+    decision = next(p for p in denied["bundled_providers"] if p["root"] == plugin)
+    assert decision["decision"] == "declined" and decision["reason"] == "module_mismatch", decision
+    with (root / "bundled-denied/plugin_plans.csv").open() as file:
+        blocked = next(r for r in csv.DictReader(file) if r["plugin"] == plugin)
+    assert blocked["decision"] == "blocked" and provider in blocked["first_blocker"], blocked
+
 
 def grouping():
     # An exact file offer, a runtime match, a wrong version, a repeated

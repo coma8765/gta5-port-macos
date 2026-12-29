@@ -51,8 +51,7 @@ void index_exports(Mapping& image) {
     }
 }
 
-namespace {
-void validate(const Mapping& image, std::span<const Mapping> resident) {
+void validate_mapping(const Mapping& image, std::span<const Mapping> resident) {
     // Every relative target has already passed the full writable span
     // check. Bounding each biased segment also bounds all compact writes.
     if (image.bias >= limit) throw std::runtime_error("address_limit");
@@ -68,8 +67,6 @@ void validate(const Mapping& image, std::span<const Mapping> resident) {
                     other.bias + t.vaddr < image.bias + s.vaddr + s.memsz)
                     throw std::runtime_error("mapping_overlap");
     }
-}
-
 }
 
 // The imported symbol suffix names IDs local to the caller. Match against
@@ -116,7 +113,7 @@ namespace {
 // Exact relative paths only. A .sprx with a similar stem is evidence for a
 // diagnostic, never a substitute. The reader reports absence with nullopt.
 std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader& read,
-                                size_t parent, const LinkOptions& options) {
+                                size_t parent, const LinkOptions& options, BundledFiles* files) {
     std::vector<Candidate> found;
     std::optional<Mapping> selected;
     constexpr auto modules = "Media/Modules/";
@@ -128,6 +125,7 @@ std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader
             if (alias && (!prx || prefix == modules)) continue;
             auto path = prefix + (alias ? dep.substr(0, dep.size()-4) + ".sprx" : dep);
             Candidate c{dep, path, {}, {}, 0, {}};
+            auto* snapshot = files && prx && !alias && prefix == "sce_module/" ? &(*files)[path] : nullptr;
             try {
                 auto data = read(path);
                 if (!data) continue;
@@ -154,11 +152,13 @@ std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader
                 if (c.reason.empty()) {
                     index_exports(image);
                     c.exports = image.exports.size();
-                    validate(image, plan.modules);
+                    validate_mapping(image, plan.modules);
                     selected = std::move(image);
                 } else {
                     // Count visible definitions for inventory without proposing addresses.
                     c.exports = std::count_if(m.symbols.begin(), m.symbols.end(), visible);
+                    if (snapshot && m.elf_type == 0xfe18 && m.native_exports)
+                        *snapshot = std::move(data);
                 }
             } catch (const std::runtime_error& error) {
                 c.reason = error.what();
@@ -179,7 +179,9 @@ std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader
     return found;
 }
 
-void initialize(Plan& plan) {
+}
+
+void initialize(Plan& plan, std::span<const Mapping> resident) {
     std::map<std::string, size_t> indices;
     for (size_t i = 0; i < plan.modules.size(); ++i) indices.emplace(plan.modules[i].name, i);
     std::set<size_t> done, active;
@@ -190,14 +192,17 @@ void initialize(Plan& plan) {
             plan.blockers.push_back(image.name + ":dependency_cycle");
             return;
         }
-        for (auto& c : image.module.candidates)
-            if (c.reason.empty()) self(self, indices.at(c.path));
+        for (const auto& c : image.module.candidates) {
+            if (!c.reason.empty()) continue;
+            if (auto child = indices.find(c.path); child != indices.end()) self(self, child->second);
+            else if (std::ranges::find(resident, c.path, &Mapping::name) == resident.end())
+                plan.blockers.push_back(image.name + ":missing_dependency:" + c.path);
+        }
         active.erase(i);
         done.insert(i);
         plan.initialization.push_back(image.name);
     };
     visit(visit, 0);
-}
 }
 
 std::vector<ModuleStartup> initializer_plan(const Plan& plan, std::optional<uint64_t> entry_call,
@@ -227,7 +232,7 @@ std::vector<ModuleStartup> initializer_plan(const Plan& plan, std::optional<uint
             if (!ready.contains(c.path)) throw std::runtime_error("invalid_initialization_order");
             if (scoped) {
                 if (!needed.erase(c.dependency) || !c.dependency.ends_with(".prx") ||
-                    c.path != "Media/Modules/" + c.dependency)
+                    (c.path != "Media/Modules/" + c.dependency && c.path != "sce_module/" + c.dependency))
                     throw std::runtime_error("native_dependency_startup_unverified");
                 selected.insert(c.path);
             }
@@ -310,7 +315,7 @@ Mapping inspect_main(std::string entry, std::span<const uint8_t> file, NativeImp
     // Scoped inspection also rejects duplicate relocation tags and table aliasing.
     NativeImports imports;
     auto image = main_mapping(std::move(entry), inspect_scoped(file, imports));
-    validate(image, {});
+    validate_mapping(image, {});
     validate_writes(image);
     if (evidence) *evidence = std::move(imports);
     return image;
@@ -332,7 +337,7 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
     auto& main = result.modules.front();
     main.native_imports = std::move(scoped);
     try {
-        validate(main, {});
+        validate_mapping(main, {});
         if (!main.module.symbol_error.empty()) throw std::runtime_error(main.module.symbol_error);
         if (main.module.versioned) throw std::runtime_error("unsupported_symbol_version");
         index_exports(main);
@@ -344,6 +349,8 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
 
     // Read each dependency once in breadth-first DT_NEEDED order.
     std::map<std::string, std::vector<Candidate>> seen;
+    BundledFiles files;
+    const bool bundled = options.scoped_native && !mapping_only;
     std::map<std::string, size_t> native_children;
     size_t edges = 0, records = 0;
     size_t compact = main.module.compact_relative ? main.module.relative.size() : 0;
@@ -364,7 +371,7 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
             }
             if (!seen.contains(dep)) {
                 const auto before = result.modules.size();
-                seen.emplace(dep, discover(result, dep, read, i, options));
+                seen.emplace(dep, discover(result, dep, read, i, options, bundled ? &files : nullptr));
                 // Charge at discovery, before a wide graph can accumulate
                 // large children waiting for breadth-first processing.
                 if (result.modules.size() != before) {
@@ -398,6 +405,10 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
             auto& candidates = result.modules[i].module.candidates;
             candidates.insert(candidates.end(), found.begin(), found.end());
         }
+    }
+    if (bundled && result.blockers.empty()) {
+        link_bundled(result, options, read, files);
+        return result;
     }
     if (!mapping_only) link(result, options, services, result.modules.front().native_imports);
     initialize(result);
@@ -435,7 +446,7 @@ Plan plan_typed(std::string entry, const Reader& read, const LinkOptions& option
 }
 
 Plan plan_plugin(std::string path, std::span<const uint8_t> file, uint64_t bias,
-                 const LinkOptions& options, std::span<const Mapping> resident) {
+                 const LinkOptions& options, std::span<const Mapping> resident, const Reader& read) {
     Plan result;
     try {
         if (!options.scoped_native || !valid_plugin_path(path))
@@ -449,20 +460,11 @@ Plan plan_plugin(std::string path, std::span<const uint8_t> file, uint64_t bias,
         if (!m.soname.empty() && image.name != "Media/Plugins/" + m.soname)
             throw std::runtime_error("identity_mismatch");
         if (m.tls) throw std::runtime_error("unsupported_plugin_tls");
-        validate(image, resident);
+        validate_mapping(image, resident);
         index_exports(image);
-
-        // No recursive file discovery here. Only the startup graph and
-        // exact catalog offers may satisfy the plugin's DT_NEEDED edges.
-        for (const auto& dep : m.dependencies) {
-            const auto name = "Media/Modules/" + dep;
-            const auto count = std::ranges::count(resident, name, &Mapping::name);
-            if (count > 1) throw std::runtime_error("ambiguous_dependency");
-            m.candidates.push_back({dep, name, count ? "" : "missing_dependency"});
-        }
-        result.initialization.push_back(image.name);
         result.modules.push_back(std::move(image));
-        link(result, options, {}, result.modules.front().native_imports, resident);
+        BundledFiles files;
+        link_bundled(result, options, read, files, resident);
     } catch (const std::runtime_error& error) {
         result.blockers.emplace_back(error.what());
     }

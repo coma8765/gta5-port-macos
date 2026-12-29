@@ -1914,7 +1914,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             module(name, data);
             // Keep the exact input used for native qualification. Mapping
             // must not reopen the source after the loader has selected it.
-            if (data && name.starts_with("Media/Modules/"))
+            if (data && (name.starts_with("Media/Modules/") || name.starts_with("sce_module/")))
                 return dependencies.emplace(name, std::move(*data)).first->second;
             return data;
         }, provider_catalog(session_providers(&objects)));
