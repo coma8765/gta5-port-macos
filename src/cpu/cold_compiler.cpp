@@ -41,7 +41,7 @@ struct Result { uint64_t value, rhs; };
 // Only isolated vector leaves borrow X5/X6 for the split banks and Q0/Q1
 // as scratch. Integer leaves may freely clobber these caller-saved registers.
 using Entry = uint64_t (*)(uint64_t*, uint64_t, Result*, uint64_t, const uint8_t*, void*, void*);
-enum class Flags { none, add, sub, logic, dec, imul };
+enum class Flags { none, add, sub, dec, logic, imul, shift_left, shift_right };
 enum class Edge { fallthrough, branch, indirect, call, call_reg, ret, push, pop, service };
 enum class Tier { baseline, queued, optimized, declined };
 enum class Shape : uint8_t {
@@ -247,6 +247,37 @@ struct Builder {
         word(0xd2800000 | ((value & 0xffff)<<5) | dst); // MOVZ
         for (unsigned i=1; (value>>=16)!=0; ++i)
             word(0xf2800000 | (i<<21) | ((value & 0xffff)<<5) | dst); // MOVK
+    }
+    // D1 /4,/5,/7 and C1 /4,/5,/7. Preserve X10:X9 across a masked
+    // zero count so an earlier flag producer still owns the loop exit.
+    unsigned shift(Block& b, std::span<const uint8_t> s, unsigned i, unsigned op, unsigned rex) {
+        if (i+(op==0xc1)>=s.size()) return 0;
+        const unsigned modrm=s[i++];
+        const unsigned group=(modrm>>3)&7;
+        if (modrm<0xc0 || (group!=4 && group!=5 && group!=7)) return 0;
+        const unsigned reg=(modrm&7) | ((rex&1)<<3);
+        const bool wide=rex&8;
+        const unsigned bits=wide?64:32;
+        const unsigned n=op==0xd1 ? 1 : s[i++]&(bits-1);
+        if (!n) {
+            if (!wide) {
+                load(reg,8,false);
+                store(reg,8); // A 32-bit write still clears the high half.
+            }
+            return i;
+        }
+        load(reg,8,wide);
+        // ORR Wd,WZR,W8,{LSL,LSR,ASR} #k or the X-register equivalent.
+        // The penultimate result supplies the outgoing bit and prior sign.
+        const unsigned kind=group==4?0:group==5?1:2;
+        const auto mov=(wide?0xaa0803e0u:0x2a0803e0u) | (kind<<22);
+        word(mov | (n<<10) | 10);
+        word(mov | ((n-1)<<10) | 9);
+        store(reg,10);
+        if (!resident) word(0xa900244a); // STP X10,X9,[X2]
+        b.flags=group==4 ? Flags::shift_left : Flags::shift_right;
+        b.bits=bits;
+        return i;
     }
     // REX.W, ModRM register only. Read both inputs before either write,
     // including F7 /5 where the source may itself be RAX or RDX.
@@ -547,6 +578,7 @@ struct Builder {
             return v;
         };
         if (op==0x90 && !rex) { word(0xd503201f); return i; }
+        if (op==0xc1 || op==0xd1) return shift(b,s,i,op,rex);
         if (wide && (op==0x69 || op==0x6b || op==0xf7 ||
                      (op==0x0f && i<s.size() && s[i]==0xaf)))
             return imul(b,s,i+(op==0x0f),op,rex);
@@ -1304,12 +1336,19 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             if (!result.value || result.value>=limit) return checked(CheckedProfile::target);
             bank.gpr[4]+=8;
         }
-        if (b->flags==Flags::logic || b->flags==Flags::imul) {
+        if (b->flags==Flags::logic || b->flags==Flags::imul ||
+            b->flags==Flags::shift_left || b->flags==Flags::shift_right) {
             // Checked FEX and Unicorn derive SF/ZF/PF from the low half
             // and clear AF. IMUL sets CF and OF if the high half differs
             // from the sign extension of the low half.
             integer::logic(bank.flags,result.value,b->bits);
-            if (b->flags==Flags::imul && result.rhs!=uint64_t(0)-(result.value>>63))
+            if (b->flags==Flags::shift_left || b->flags==Flags::shift_right) {
+                // The pinned engines compare the last two signs for OF,
+                // including for counts greater than one.
+                const auto sign=b->bits-1;
+                const auto carry=b->flags==Flags::shift_left ? result.rhs>>sign : result.rhs&1;
+                bank.flags|=carry | (((result.rhs^result.value)>>sign)<<11);
+            } else if (b->flags==Flags::imul && result.rhs!=uint64_t(0)-(result.value>>63))
                 bank.flags|=0x801;
         } else if (b->flags!=Flags::none) {
             const bool sub=b->flags==Flags::sub || b->flags==Flags::dec;
