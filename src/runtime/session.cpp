@@ -256,6 +256,15 @@ bool ThreadWaits::delay(const Event& event, uint64_t caller, uint32_t micros) {
     timers.emplace(services::GuestClock::steady_now() + std::chrono::microseconds(micros), Pending{event, caller});
     return true;
 }
+Event ThreadWaits::resume_timer() {
+    const auto first = timers.begin();
+    auto pending = std::move(first->second);
+    timers.erase(first);
+    session.enqueue(pending.event.thread);
+    saved_caller = pending.caller;
+    return std::move(pending.event);
+}
+
 Event ThreadWaits::next(std::span<const Trap> traps) {
     for (;;) {
         if (session.cancelled()) throw std::runtime_error("cancelled");
@@ -263,13 +272,7 @@ Event ThreadWaits::next(std::span<const Trap> traps) {
         const auto now = Clock::now();
         if (now >= session.current_deadline()) throw std::runtime_error("deadline");
         const auto first = timers.begin();
-        if (first->first <= services::GuestClock::steady_at(now)) {
-            auto pending = std::move(first->second);
-            timers.erase(first);
-            session.enqueue(pending.event.thread);
-            saved_caller = pending.caller;
-            return std::move(pending.event);
-        }
+        if (first->first <= services::GuestClock::steady_at(now)) return resume_timer();
         if (retries || session.has_runnable()) break;
         // Timers use guest time. Cancellation polling and execution limits
         // stay on the host clock, including when every worker is asleep.
@@ -280,7 +283,7 @@ Event ThreadWaits::next(std::span<const Trap> traps) {
     saved_caller.reset();
     if (!retries) {
         if (!session.has_runnable()) throw std::runtime_error("scoped_workers_blocked");
-        return session.dispatch(traps);
+        return session.dispatch_impl(traps, 0, nullptr, nullptr, nullptr, timers.empty() ? nullptr : this);
     }
     --retries;
     auto pending = resume_front();
@@ -306,7 +309,12 @@ void ThreadWaits::sleep_on_queue(const Event& e, uint64_t caller) {
 }
 
 Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Event* checked_return,
-                        ServiceIndex* index, [[maybe_unused]] NativeScalarCalls* scalar) {
+                        ServiceIndex* index, NativeScalarCalls* scalar) {
+    return dispatch_impl(allowed, stop, checked_return, index, scalar, nullptr);
+}
+
+Event Session::dispatch_impl(std::span<const Trap> allowed, uint64_t stop, const Event* checked_return,
+                             ServiceIndex* index, [[maybe_unused]] NativeScalarCalls* scalar, ThreadWaits* timed) {
 #ifdef PS5_ARM_OUTER_CLOCK
     OuterClock::Scope dispatch_scope(OuterClock::dispatch, checked_return
         ? OuterClock::Kind::checked : OuterClock::Kind::regular);
@@ -329,6 +337,10 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
             return {previous.value_or(thread), {Reason::cancelled, last_state,
                     stopped ? "cancelled" : elapsed == max_ticks ? "dispatch_limit" : "deadline"}};
         }
+        // Only cooperative dispatch can deliver a pending import. Recheck
+        // after budget exits before charging or rotating another quantum.
+        if (timed && timed->timers.begin()->first <= services::GuestClock::steady_now())
+            return timed->resume_timer();
         ++elapsed;
         if (previous && *previous != thread) ++changes;
         previous = thread;

@@ -38,6 +38,7 @@ class ThreadWaits {
         return handoff_child && !waiting.empty() && waiting.front().event.thread == thread;
     }
     Pending resume_front();
+    Event resume_timer();
     std::span<const unsigned> runnable_threads() const;
 public:
     ThreadWaits(const ThreadWaits&) = delete;
