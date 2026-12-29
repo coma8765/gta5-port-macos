@@ -33,13 +33,17 @@ def package_inspection(path):
     base, table, param = 300 << 20, 0x2100, 0x2200
 
     def probe(*, payload=data, flags=0, extra=0, offset=param, other=bytes(32),
-              count=2, start=table, location=base, body_size=0x1000, expected=None):
+              count=2, start=table, location=base, body_size=0x1000, expected=None,
+              lih=False, total=base + 0x4000, length=0x3000, tail=base + 0x3000, end=0x1000):
         with path.open("wb") as f:
-            f.write(b"\x7fFIH")
-            f.seek(16)
-            f.write(struct.pack("<QQ", 65536, base - 65536))
-            f.seek(0x58)
-            f.write(struct.pack("<Q", location))
+            if lih:
+                f.write(struct.pack("<4s20xQ16x4Q", b"\x7fLIH", total, location, length, tail, end))
+            else:
+                f.write(b"\x7fFIH")
+                f.seek(16)
+                f.write(struct.pack("<QQ", 65536, base - 65536))
+                f.seek(0x58)
+                f.write(struct.pack("<Q", location))
             f.seek(base)
             f.write(struct.pack(">4s12xI4xI4xQQ", b"\x7fCNT", count, start, 0x2000, body_size))
             f.seek(base + table)
@@ -47,15 +51,24 @@ def package_inspection(path):
             f.write(entry + other)
             f.seek(base + param)
             f.write(payload)
-            f.truncate(base + 0x3000)
+            f.truncate(base + 0x4000)
         doc = report("inspect", path, 1)
+        reason = "unsupported_lih_package" if lih else "unsupported_fih_package"
         require(doc["status"] == "fail" and doc["last_stage"] == "none"
-                and doc["reason"] == "unsupported_fih_package", "package refusal changed")
+                and doc["reason"] == reason, "package refusal changed")
         require(doc.get("package_versions") == expected and "private" not in str(doc)
                 and "executable_sha256" not in doc, "unsafe package diagnostics")
 
     probe(expected=versions)
     require("package_versions" not in report("check", path, 1), "check read metadata")
+    probe(lih=True, expected=versions)
+    probe(lih=True, total=base + 0x4001)
+    probe(lih=True, length=2**64 - 1)
+    probe(lih=True, tail=base + 0x3001)
+    probe(lih=True, end=0)
+    probe(lih=True, length=0x20, tail=base + 0x20, end=0x3fe0)
+    probe(lih=True, body_size=0x1001)  # Within the file, outside the CNT.
+    probe(lih=True, flags=0x80000000)
     probe(flags=0x80000000)
     probe(extra=1)
     probe(other=struct.pack(">6I8x", 0x2000, 0, 0, 0, param, len(data)))

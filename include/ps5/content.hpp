@@ -35,7 +35,7 @@ struct PackageVersions {
 };
 // Ordinary app directories take precedence. For a split install, open
 // its parent to expose source/{eboot.bin,sce_module} alongside app0/*.
-// Optional diagnostics on unsupported FIH input only. No launch authority.
+// Optional diagnostics on unsupported FIH/LIH input only. No launch authority.
 std::shared_ptr<const Tree> open_tree(const std::filesystem::path&,
                                      std::optional<PackageVersions>* versions = nullptr);
 // Require a directory even if the named source changes before open.
