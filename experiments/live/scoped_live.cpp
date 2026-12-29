@@ -597,6 +597,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         services::ScopedPrt::checkpoint(ar, engine, mappings, direct, mapper.amm_base, mapper.window);
         services::ScopedFusionStorage::validate(engine, vm, direct, mappings, shaders);
     };
+    auto check_session = [&] {
+        if (cancelled || interrupted || (host && host->closed)) throw std::runtime_error("cancelled");
+        if (std::chrono::steady_clock::now() >= session.current_deadline()) throw std::runtime_error("deadline");
+    };
     auto transfer = [&](bool load) {
         // The archive has no representation for live explicit NGS2 workspaces.
         if (!load && thread_pad.active()) throw std::runtime_error("checkpoint_active_thread_pad");
@@ -611,11 +615,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
         std::function<void()> poll;
-        if (options.native_checkpoint) poll = [&] {
-            if (cancelled || interrupted) throw std::runtime_error("cancelled");
-            if (std::chrono::steady_clock::now() >= session.current_deadline())
-                throw std::runtime_error("deadline");
-        };
+        if (options.native_checkpoint) poll = check_session;
         checkpoint::Archive archive(options.extended_mappings, std::move(poll));
         if (load) archive.load(options.load, layout.identity, state);
         else archive.save(options.save, layout.identity, state);
@@ -632,8 +632,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                           cpu::prepare_arm_session(engine, session.current_deadline());
     const bool require_native = options.native_checkpoint || static_worker || options.request == CpuRequest::native_arm64;
     if (require_native) {
-        if (cancelled || interrupted || (host && host->closed)) throw std::runtime_error("cancelled");
-        if (std::chrono::steady_clock::now() >= session.current_deadline()) throw std::runtime_error("deadline");
+        check_session();
         require_static_owner(engine, prepared);
     }
     if (options.load) {
@@ -1797,9 +1796,10 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             throw std::runtime_error("invalid_guest_clock_checkpoint");
         if (const auto* plan = std::getenv("PS5_FEX_CHECKED_PLAN"); options.native_checkpoint && plan && *plan)
             throw std::runtime_error("native_checkpoint_external_plan");
-        if (options.native_checkpoint && (host || backend != Backend::fex || !options.render ||
-            !options.automatic_allocations || !options.automatic_direct || !options.extended_mappings ||
-            !cpu::arm_runtime_available()))
+        if (options.native_checkpoint &&
+            (!options.native_launch_allowed(options.automatic_direct, host != nullptr) ||
+             backend != Backend::fex || !options.render || !options.automatic_allocations ||
+             !options.extended_mappings || !cpu::arm_runtime_available()))
             throw std::runtime_error("native_checkpoint_requires_arm_owner");
         const services::GuestClock guest_clock(options.guest_clock_divisor);
         if (options.validate_runtime) progress.validation = std::make_unique<ScopedValidation>();
