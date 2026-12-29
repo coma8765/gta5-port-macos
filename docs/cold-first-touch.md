@@ -460,6 +460,48 @@ Every run retired 1,572,864 instructions across 1,310,720 native visits.
 The full trace marked all 131,040 backward transitions open. The sampler
 placed all 2,148 samples in `gap16`. These costs are fixture-specific.
 
+### Count completed direct edges (#1169)
+
+With the observer and `PS5_ARM_COLD_CYCLES=full`, subtract the cumulative
+`ARM_COLD_EDGES` and `ARM_COLD_EDGE_REJECT` rows at the two return boundaries.
+The counters do not publish code, request promotions or change C9 policy.
+
+* `pairs` counts a completed direct JMP or Jcc leaf A immediately followed
+  by its actual completed native successor B in the same compiler run.
+  The two bodies need not be contiguous. A bare branch or owner RAM copy
+  still retires a leaf. A compressed self-loop contributes only its final
+  exit. A checked attempt (including a retry), service, incomplete leaf,
+  cancellation, owner return, PC discontinuity or text change breaks the
+  sequence. A completed single-instruction retry is classified as `split`.
+* `pairs = eligible + sum(reject counters)` excluding frame numbers.
+  The first applicable rejection wins in printed order. Exclude single
+  steps, self-loops, intersecting bodies, over 16 instructions combined,
+  calls and indirect transfers, stack operations, vectors, LEA, elided
+  branches, incoming flags (including DEC and CMOV), conditions beyond
+  JE/JNE, other final flag writers (outside 32/64-bit ADD, SUB and logic)
+  and RAM. The `ram_a`, `ram_b` and `ram_both` buckets therefore measure
+  pairs passing every other structural check. They convey no permission
+  to reuse a grant. Eligible edges partition into unconditional `jump`,
+  conditional `taken` and `fallthrough`, using the committed flags.
+* Each full observer keeps 4,096 direct-mapped slots. Only eligible pairs
+  train. Keys compare the exact source PC, successor PC and text epoch.
+  A same-epoch `collisions` replacement restarts training, which can miss
+  hot visits and count a later threshold crossing again. A new epoch
+  starts fresh even at identical addresses. Only aggregate counts leave
+  the observer. No pointers, addresses or code bytes appear in the rows.
+* `eligible = warmup + hot`. Visits 1–63 train, visit 64 increments both
+  `reached` and `hot`. Later hot visits count one possible call saved
+  (`removable`) unless A was just credited as B (`overlap`). Thus
+  `hot = reached + removable + overlap`. The three `remove_*` fields
+  partition `removable` by exit. This greedy count assumes immediate
+  publication after training. It omits worker delay, capacity, side exits
+  and the costs of checking cancellation and preserving state.
+
+The signed `cpu.cold_admission` fixture checks a noncontiguous two-block
+loop and its conditional exit against Unicorn. It also exercises owner
+cuts, cancellation, a short budget, checked retries, colliding keys and
+text replacement at the same addresses.
+
 ### Measure repeated paths (#1169)
 
 With `PS5_ARM_COLD_CYCLES=full` the observer keeps the last 16 retired steps per owner.

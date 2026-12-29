@@ -115,6 +115,12 @@ struct Admission {
         if (b.backedge && b.flags!=Flags::none) b.traits|=C::eligible;
         if (step) b.traits|=C::split;
     }
+    static DirectExtent extent(const Block& b, uint32_t flags) {
+        const bool other=b.flags!=Flags::none && (b.bits<32 ||
+            (b.flags!=Flags::add && b.flags!=Flags::sub && b.flags!=Flags::logic));
+        // The target can equal the fallthrough PC. Use the committed flags.
+        return {b.end,b.target,other,b.condition!=16,b.condition!=16 && integer::cond(flags,b.condition)};
+    }
 
     void decode(Block& b, uint64_t pc, bool step) {
         if (step) { ++single; b.sampled=UINT8_MAX; }
@@ -1319,7 +1325,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
     auto* grants=diagnose?s.grants.get():nullptr;
     Access access(mem, s.windows, s.access, grants);
     auto* cycles=diagnose?s.cycles.get():nullptr;
-    if (cycles) cycles->owner_start();
+    if (cycles) cycles->owner_start(s.epoch);
     while (bank.left && bank.pc && bank.pc<limit && bank.pc!=stop && bank.pc!=service &&
            !std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
         const auto pc=bank.pc;
@@ -1421,7 +1427,8 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                     --bank.left;
                     ++s.charges;
                     ++s.entries;
-                    if (cycles) cycles->native(pc,bank.pc,b->traits|CycleProfile::unaligned,1,0,false);
+                    if (cycles) cycles->native(pc,bank.pc,b->traits|CycleProfile::unaligned,1,0,false,
+                                               Admission::extent(*b,bank.flags));
                     previous = b;
                     continue;
                 }
@@ -1530,7 +1537,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             if (cycles) {
                 const bool misaligned=data_operand && !m.lea && (addr & (m.width-1));
                 cycles->native(pc,bank.pc,b->traits|(misaligned?CycleProfile::unaligned:0),
-                               b->count,repeated,!(s.linking && b->empty_branch));
+                               b->count,repeated,!(s.linking && b->empty_branch),Admission::extent(*b,bank.flags));
             } else if (s.samples && (repeated || bank.pc<=pc)) {
                 const auto kind=b->edge==Edge::ret ? Recurrence::ret :
                     b->edge==Edge::indirect ? Recurrence::indirect :

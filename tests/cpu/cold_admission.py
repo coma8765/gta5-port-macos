@@ -9,6 +9,47 @@ def check(ok, why):
         raise RuntimeError(why)
 
 
+def check_edges(rows, exact):
+    edges, rejects = rows('ARM_COLD_EDGES'), rows('ARM_COLD_EDGE_REJECT')
+    check(len(edges) == len(rejects) == 14*exact, 'direct edge routing')
+    for e, r in zip(edges, rejects):
+        check(e['pairs'] == e['eligible'] + sum(r.values()), 'direct edge partition')
+        check(e['eligible'] == e['jump']+e['taken']+e['fallthrough'] == e['warmup']+e['hot'],
+              'direct edge warmth')
+        check(e['hot'] == e['reached']+e['overlap']+e['removable'] and
+              e['removable'] == e['remove_jump']+e['remove_taken']+e['remove_fallthrough'],
+              'overlapping direct call credit')
+    if exact:
+        check(rejects[0]['ram_b'] == 256 and rejects[2]['vector'] >= 256 and
+              rejects[10]['elided'] > 0 and rejects[4]['self'] > 0,
+              'missing direct edge obstacles')
+
+
+def direct_cases(cmd, env):
+    log = subprocess.run(cmd+['--edges'], capture_output=True, text=True, env=env, timeout=10,
+                         check=True).stderr
+    def table(prefix):
+        return [{k: int(v) for k, v in (s.split('=') for s in line.split()[1:])}
+                for line in log.splitlines() if line.startswith(prefix+' ')]
+    edges = table('ARM_COLD_EDGES')
+    rejects = table('ARM_COLD_EDGE_REJECT')
+    check([r['frame'] for r in edges] == [r['frame'] for r in rejects] == list(range(1, 7)),
+          'missing edge snapshots')
+    first, again, replaced, split, cut, collision = edges
+    check(first['pairs'] == first['eligible'] == 138 and
+          (first['jump'], first['taken'], first['fallthrough']) == (69, 68, 1),
+          'lost direct exit')
+    check(first['reached'] == 2 and first['hot'] == 11 and first['overlap'] == 4 and
+          first['removable'] == first['remove_jump'] == 5 and not first['collisions'],
+          'credited threshold or overlapping pair')
+    check(again['hot'] == replaced['hot'] == 16 and again['removable'] == replaced['removable'] == 8
+          and replaced['warmup']-again['warmup'] == 6, 'history crossed executable epoch')
+    check(split['pairs'] == rejects[3]['split'] == 1 and not split['eligible'] and not cut['pairs'],
+          'candidate crossed cancel, checked or partial entry')
+    check(collision['warmup'] == 3 and collision['collisions'] == 2 and not collision['hot'],
+          'aliased edge inherited training')
+
+
 def run(trace, mode='', grants=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_PREFIX_POLLS='1',
@@ -69,6 +110,9 @@ def run(trace, mode='', grants=False):
     forms = [line.split() for line in job.stderr.splitlines() if line.startswith('ARM_CHECKED_CYCLE_FORM ')]
     exact = trace and mode == 'full'
     sampled = trace and mode == 'sampled'
+    check_edges(rows, exact)
+    if exact and not grants:
+        direct_cases(cmd, env)
     check(len(cycles) == 14*exact and bool(detail) == bool(forms) == exact, 'cycle routing')
     for kind in ('plain', 'linear', 'terminal'):
         histogram = rows('ARM_COLD_LINEAR', kind)

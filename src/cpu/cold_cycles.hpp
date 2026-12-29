@@ -5,6 +5,12 @@
 
 namespace ps5::cpu::cold {
 
+// Normal decode bounds only. No entry, grant or byte buffer outlives a call.
+struct DirectExtent {
+    uint64_t end{}, target{};
+    bool other_flags{}, conditional{}, taken{};
+};
+
 // Trace only. Two adjacent identical paths ending at the same head prove a
 // repetition. The ring owns no executable pointers, grants or guest bytes.
 class CycleProfile {
@@ -68,7 +74,112 @@ private:
         }
     } plain, linear, terminal;
 
-    void cut_run() { plain.length=linear.length=terminal.length=0; }
+    // Observe the actual successor, independently of loop detection. An
+    // edge that reaches the threshold could only save calls on later visits.
+    struct DirectEdges {
+        struct Leaf {
+            Step step{};
+            DirectExtent code{};
+            bool repeated{}, invoked{};
+        } source{};
+        struct Slot {
+            uint64_t from{}, to{}, epoch{};
+            unsigned visits{};
+        } table[4096]{};
+        uint64_t epoch{}, expected{}, pairs{}, admitted{}, warmup{}, reached{}, hot{},
+                 collisions{}, overlap{}, removable{};
+        bool used{};
+        enum Exit { jump, taken, fallthrough, exits };
+        uint64_t eligible_by[exits]{}, removable_by[exits]{};
+        enum Reject { single, empty, self, intersect, wide, indirect, stack_op, simd,
+                      address, live_flags, cc, special, ram_a, ram_b, ram_both, reasons };
+        uint64_t reject[reasons]{};
+
+        void cut() { expected=0; used=false; }
+        static bool loops(const Leaf& b) {
+            return b.repeated || ((b.step.traits&branch) && b.code.target==b.step.pc);
+        }
+        static Reject classify(const Leaf& a, const Leaf& b, unsigned limit) {
+            const auto traits=a.step.traits|b.step.traits;
+            if (traits&split) return single;
+            if (loops(a) || loops(b)) return self;
+            if (a.step.pc<b.code.end && b.step.pc<a.code.end) return intersect;
+            if (a.step.charges+b.step.charges>limit) return wide;
+            if (traits&transfer) return indirect;
+            if (traits&stack) return stack_op;
+            if (traits&vector) return simd;
+            if (traits&lea) return address;
+            // An elided branch has no native call to remove. Unaligned
+            // owner copies, also uninvoked, are counted with RAM below.
+            if ((!a.invoked && (a.step.traits&branch)) ||
+                (!b.invoked && (b.step.traits&branch))) return empty;
+            if (traits&live) return live_flags;
+            if (traits&other_cc) return cc;
+            if (a.code.other_flags || b.code.other_flags) return special;
+            const bool first=a.step.traits&(read|write), second=b.step.traits&(read|write);
+            if (first || second) return first ? (second ? ram_both : ram_a) : ram_b;
+            return reasons;
+        }
+
+        bool pair(const Leaf& b, unsigned threshold, unsigned limit) {
+            ++pairs;
+            auto reason=classify(source,b,limit);
+            if (reason!=reasons) { ++reject[reason]; return false; }
+            ++admitted;
+            const auto from=source.step.pc, to=b.step.pc;
+            const auto exit=!source.code.conditional ? jump : source.code.taken ? taken : fallthrough;
+            ++eligible_by[exit];
+            // A collision restarts training. Never combine counts for two
+            // distinct edges or across a change of executable generation.
+            const auto key=from^(from>>12)^(to<<1)^(to>>11);
+            auto& slot=table[key&(std::size(table)-1)];
+            if (slot.epoch!=epoch || slot.from!=from || slot.to!=to) {
+                collisions+=slot.epoch==epoch && slot.visits;
+                slot={from,to,epoch,0};
+            }
+            if (slot.visits<threshold) {
+                if (++slot.visits<threshold) { ++warmup; return false; }
+                ++reached;
+                ++hot;
+                return false;
+            }
+            ++hot;
+            if (used) { ++overlap; return false; }
+            ++removable;
+            ++removable_by[exit];
+            return true;
+        }
+
+        void native(Step step, uint64_t next, DirectExtent code, bool repeated,
+                    bool invoked, unsigned threshold, unsigned limit) {
+            if (!code.end) { cut(); return; }
+            if (!expected && !(step.traits&branch)) return;
+            const Leaf leaf{step,code,repeated,invoked};
+            used=expected && expected==step.pc && pair(leaf,threshold,limit);
+            if (step.traits&branch) { source=leaf; expected=next; }
+            else cut();
+        }
+
+        void report(uint64_t frame) const {
+            std::fprintf(stderr,"ARM_COLD_EDGES frame=%llu pairs=%llu eligible=%llu "
+                "jump=%llu taken=%llu fallthrough=%llu warmup=%llu reached=%llu hot=%llu "
+                "collisions=%llu overlap=%llu removable=%llu remove_jump=%llu "
+                "remove_taken=%llu remove_fallthrough=%llu\n",
+                frame,pairs,admitted,eligible_by[jump],eligible_by[taken],eligible_by[fallthrough],
+                warmup,reached,hot,collisions,overlap,removable,
+                removable_by[jump],removable_by[taken],removable_by[fallthrough]);
+            std::fprintf(stderr,"ARM_COLD_EDGE_REJECT frame=%llu split=%llu "
+                "self=%llu intersect=%llu wide=%llu control=%llu stack=%llu vector=%llu "
+                "lea=%llu elided=%llu live_flags=%llu condition=%llu other_flags=%llu "
+                "ram_a=%llu ram_b=%llu ram_both=%llu\n",
+                frame,reject[single],reject[self],reject[intersect],reject[wide],
+                reject[indirect],reject[stack_op],reject[simd],reject[address],reject[empty],reject[live_flags],
+                reject[cc],reject[special],reject[ram_a],reject[ram_b],reject[ram_both]);
+        }
+    } edges;
+
+    void cut_linear() { plain.length=linear.length=terminal.length=0; }
+    void cut_run() { cut_linear(); edges.cut(); }
 
     void reset() {
         cut_run();
@@ -172,7 +283,7 @@ private:
     }
 
 public:
-    void owner_start() { cut_run(); }
+    void owner_start(uint64_t epoch=0) { cut_run(); edges.epoch=epoch; }
 
     // A cut or rejected RET entered native code but did not retire the
     // complete leaf. Include the invocation without inventing an edge.
@@ -189,16 +300,17 @@ public:
     }
 
     void native(uint64_t pc, uint64_t next, unsigned traits, unsigned charges, uint64_t repeated=0,
-                bool invoked=true) {
+                bool invoked=true, DirectExtent code={}) {
         if (valid && pc!=expected) { ++discontinuities; reset(); }
-        if (!invoked) cut_run();
+        edges.native({pc,traits,charges},next,code,repeated!=0,invoked,warmup+1,max_insns);
+        if (!invoked) cut_linear();
         else {
             const bool basic=!repeated && !(traits&(stack|transfer|split));
             const bool straight=basic && !(traits&branch);
             plain.add(straight && !(traits&(live|flags|unaligned)),traits,charges);
             linear.add(straight,traits,charges);
             terminal.add(basic,traits,charges);
-            if (traits&branch) cut_run();
+            if (traits&branch) cut_linear();
         }
         native_steps+=repeated+1;
         Step edge{pc,traits,charges};
@@ -235,6 +347,7 @@ public:
     }
 
     void report(uint64_t frame, CheckedProfile::Scale ns, bool timed) const {
+        edges.report(frame);
         plain.report(frame,"plain");
         linear.report(frame,"linear");
         terminal.report(frame,"terminal");
