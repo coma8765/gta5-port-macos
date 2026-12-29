@@ -237,7 +237,23 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
     // This stream has no prefix UC update to restore BASE_VERTEX.
     write(uc+12,0u);
     Fixture display;
-    display.emit({0xc0064900,0x528,0x42000000,label+24,0,61,0,0});
+    // Restore all three persistent banks after the marker. The child
+    // carries the last flush event, its own scratch and the only interrupt.
+    Words tail{0xc0027600,0x240,71,72,0xc0017600,0xc,73,0xc0017600,0x8c,74,0xc0004600,0x2c};
+    const auto scratch=child+Word(4*(tail.size()+1));
+    if (segmented) {
+        tail.insert(tail.end(),{0xc0081000,0,0,0,0,0,0,0,0,0,
+            0xc0055000,0x40000000,0,0,scratch,0,4,
+            0xc0064900,0x514,0x20000000,scratch,0,1,0,0,
+            0xc0027904,0x342,0xc8010000,scratch,
+            0xc0053c00,0x13,scratch,0,1,UINT32_MAX,0x19,
+            0xc0017904,0x342,0xc8000000,
+            0xc0065800,0x7fc0,0xfffffffe,0xff,1,0,0x19,0x103e0,
+            0xc0064900,0x528,0x42000000,label+24,0,61,0,0});
+        engine.write(child,{reinterpret_cast<const uint8_t*>(tail.data()),tail.size()*4});
+        display.emit({0xc0004600,0x407,0xc0004600,0x410,0xc0004600,0x2e,
+                      0xc00c3f00,1,0,0,0,0,0,0,child,0,Word(tail.size()),0,0,0});
+    } else display.emit({0xc0064900,0x528,0x42000000,label+24,0,61,0,0});
     auto& single = display.capture;
     single.origin = gpu::Origin::live;
     single.resources.clear();
@@ -248,8 +264,34 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
     write(descriptor,std::array<Word,4>{Word(single.commands.address),0,Word(single.commands.words.size()),0});
     IndexedLiveQueue ordinary(std::nullopt,false,{});
     QueueCompletion slots(gpu::video_slot_count);
+    if (segmented) {
+        const auto before=registers;
+        auto fail=[&](bool stale) {
+            try {
+                execute_scoped_indexed(engine,mappings,registry,ordinary_video,registers,single,descriptor,
+                    [] { return 1ull; },owned,[&] {
+                        if (stale) write(child+8,Word(99));
+                        return 2ull;
+                    },nullptr,vm,slots,&audit,ordinary);
+                check(false);
+            } catch (const gpu::Error& e) {
+                if (std::string_view(e.reason)!=(stale ? "stale_indexed_segment" :
+                        "unsupported_scoped_indexed_submission")) throw;
+            }
+            check(!load(label+24) && !load(scratch) && ordinary_video.fresh_graphics() &&
+                  audit.shared_flips==1 && before.words==registers.words && before.vertex==registers.vertex &&
+                  before.pixel==registers.pixel);
+        };
+        write(child+4,Word(0x24f)); // two words cross the bank
+        fail(false);
+        write(child+4,Word(0x240));
+        fail(true);
+        write(child+8,Word(71));
+    }
     const auto done = execute_scoped_indexed(engine,mappings,registry,ordinary_video,registers,single,descriptor,
         [] { return 1ull; },owned,[] { return 2ull; },nullptr,vm,slots,&audit,ordinary);
+    if (segmented) check(load(scratch)==1 && registers.words[0]==71 && registers.words[1]==72 &&
+                         registers.pixel[0]==73 && registers.vertex[0]==74);
     check(done.handle == port && ordinary_video.last_flip_ticks() == 2 && load(label+24) == 61 &&
           audit.shared_flips == 2 && !audit.specialized_attempts && callbacks == (segmented ? 7u : 5u));
 }

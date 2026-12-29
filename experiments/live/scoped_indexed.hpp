@@ -37,7 +37,7 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
     }
     std::optional<IndexedCompilerWindows> windows;
     const MixedIndexedBindings* mixed = nullptr;
-    if (inventory) {
+    if (inventory && selection.pre_wait_count) {
         windows.emplace(*inventory,target,width,height);
         mixed = &windows->bindings();
         if (&inventory->diagnostic() != &capture || selection.handle != mixed->plan.handle ||
@@ -58,7 +58,7 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
     pass.dispatch = plan.offscreen_dispatch;
     std::vector<IndexedPassBindings> passes;
     const bool independent = !plan.handle && !plan.draws.empty();
-    auto next_raster = inventory ? indexed_queue.pending(*inventory) : indexed_queue.pending(capture,independent);
+    auto next_raster = mixed ? indexed_queue.pending(*inventory) : indexed_queue.pending(capture,independent);
     std::vector<ScopedIndexedDraw> ordinary;
     if (!mixed) ordinary = scoped_indexed_draws(capture, plan.handle, plan.index, target, width, height,
         &final_sh, plan.dispatches, plan.offscreen_draw ? &pass : nullptr,
@@ -151,7 +151,7 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
         throw std::runtime_error("incomplete_indexed_work");
     const auto ticks = plan.handle ? counter() : 0;
     video.complete_graphics(completions, plan, ticks, [&] {
-        if (mixed) indexed_queue.require_active();
+        if (inventory) indexed_queue.require_active();
         journal.commit();
         registers = pending;
         indexed_queue.publish(std::move(next_raster));
@@ -177,17 +177,24 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         joined.commands=chain->commands();
         return scoped_detail::scan_indexed(joined,true,nullptr,&*chain);
     }();
-    // Only the mixed inventory carries segment provenance through the
-    // compiler, raster reducer and final journal. Never publish a prefix.
-    if (chain && (!selection.handle || !selection.pre_wait_count))
+    // Segmented display submissions use the physical inventory for all
+    // command and scratch ownership, even without a retained prefix.
+    if (chain && (!selection.handle || selection.offscreen_draw))
         throw gpu::Error{"unsupported_indexed_segment_route",chain->root().words.size()-14};
     auto execute = [&](const auto& frame, const IndexedLiveInventory* inventory, const auto& plan) {
         return indexed_detail::execute_captured(engine,mappings,shaders,video,registers,frame,descriptor,
             clock_ticks,owned,counter,varied,vm,completions,audit,indexed_queue,inventory,plan);
     };
-    if (selection.handle && selection.pre_wait_count) {
+    if (selection.handle && (selection.pre_wait_count || chain)) {
         const auto inventory = IndexedLiveInventory::capture(engine,mappings,shaders,capture,descriptor,vm,
                                                              false,0,0,std::ref(owned),std::move(chain));
+        if (!selection.pre_wait_count) {
+            const auto& frame=inventory.diagnostic();
+            if (frame.resources.size()!=inventory.memory().size())
+                throw gpu::Error{"indexed_dependency_overflow",0};
+            const auto plan=plan_scoped_indexed(inventory);
+            return execute(frame,&inventory,plan);
+        }
         return execute(inventory.diagnostic(),&inventory,selection);
     }
     const bool independent_inputs = !selection.handle && !selection.draws.empty();
