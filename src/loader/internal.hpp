@@ -10,6 +10,7 @@ Module inspect_scoped(std::span<const uint8_t>, NativeImports&, bool main_progra
 std::string match_application_library(const Mapping&, const NativeImports&, std::string_view,
                                       const LinkOptions&);
 void index_exports(Mapping&);
+std::vector<Mapping> inspect_application_mappings(std::string, const Reader&);
 void validate_writes(const Mapping&);
 std::string qualify_scoped(const Plan&, const NativeImports&, const std::vector<NativeDependency>&,
                            LinkOptions&, std::set<std::string>&);
