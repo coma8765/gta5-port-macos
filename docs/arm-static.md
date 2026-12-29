@@ -38,6 +38,33 @@ never substitutes host features. UD2 ends discovery and faults at its own
 RIP after the preceding instructions retire. Both stay outside generated
 spans. Only the remaining unhandled instructions count as `unsupported`.
 
+### Audit one executable offline
+
+With Python 3.10 or newer, Capstone 5 and a matching `ps5_native_text`
+build, run this command from the checkout on a readable ELF or SELF.
+
+```sh
+python3 -B tools/analyze_eboot.py /path/to/eboot.bin \
+  --extractor "$BUILD/ps5_native_text" --out reports/eboot
+```
+
+Use a new output directory and keep the reports private. The tool uses
+the static compiler's discovery and inventory without building a worker or
+executing guest code. Add `--libraries` for application PRXs selected by
+the loader. Add `--extended` to retry capped images with a larger decode
+budget. The extra pass can use several GB of RAM on large images.
+
+Compare `default_totals` and `totals` in `summary.json`. For the same
+discovered sites, `accepted` matches `lowered` and `rejected` includes
+`unsupported`, `cpuid` and `ud2`. The `non_trap_rejections` count still
+includes CPUID. Decode failures are counted separately.
+
+Start with `forms.csv` for operand classes and compiler rejection locations,
+then use `sites.csv` for offsets relative to each executable region. Rows
+marked `extra` appear only in the wider scan. `mnemonics.csv` also counts
+accepted forms. `indirect.csv` and `gaps.csv` show where static reachability
+can be incomplete. Gaps can include padding or data.
+
 ## Preparation timing
 
 The ARM_PREBUILD record measures preparation from request receipt in standby mode

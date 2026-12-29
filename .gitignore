@@ -5,6 +5,8 @@
 *.ps5s
 *.ps5g
 /reports/
+eboot-report/
+.eboot-audit-*/
 /assets/
 *.ffpfsc
 *.pfs

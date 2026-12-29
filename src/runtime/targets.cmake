@@ -20,6 +20,11 @@ if(APPLE)
             "${PROJECT_SOURCE_DIR}/tests/runtime/native_text.py" "$<TARGET_FILE:ps5_native_text>")
         add_test(NAME runtime.native_libraries COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/native_libraries.py" "$<TARGET_FILE:ps5_native_text>" --mapped)
+        if(Python3_VERSION VERSION_GREATER_EQUAL 3.10)
+            add_test(NAME runtime.analyze_eboot COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/runtime/test_analyze_eboot.py" "$<TARGET_FILE:ps5_native_text>")
+            set_tests_properties(runtime.analyze_eboot PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        endif()
     endif()
 endif()
 
