@@ -15,9 +15,16 @@ struct IndexedFetchLayout {
     std::bitset<32> direct_buffers, direct_images, direct_samplers;
 };
 
-// AnyPS5 7251c7a8 SceShaders.hpp and DecodeVertexStageInfo. Only direct
-// bindings here. Validate every relocated section before following offsets.
-inline std::optional<IndexedFetchLayout> indexed_fetch_layout(
+// AnyPS5 7251c7a8 ShaderUserData and ShaderConstants::PtrExtendedUserData.
+// A sharp starting at dword 32 is the first descriptor in the extended
+// table. Keep its masks independent from the actual user register bank.
+// Observation of these inputs alone never grants a compiler binding.
+struct IndexedCaptureLayout {
+    IndexedFetchLayout direct, extended;
+    Word pointer_slot{}, extended_words{};
+};
+
+inline std::optional<IndexedCaptureLayout> indexed_capture_layout(
         const Resource& header, Word reg, Word lo, Word hi) {
     using namespace program_detail;
     const bool vertex = reg == 0xc8;
@@ -29,16 +36,24 @@ inline std::optional<IndexedFetchLayout> indexed_fetch_layout(
     auto read = [&](size_t at, unsigned n) { return read_field(header,at,n); };
     if (!read(8,8)) return {};
     const auto user = read(8,8) - header.address;
-    if (read(user+40,4) || read(user+44,2) != 11) return {};
+    const Word extra = read(user+40,2);
+    if (extra > 32 || extra % 4 || (vertex && extra) || read(user+42,2) || read(user+44,2) != 11)
+        return {};
     const auto direct = read(user,8) - header.address;
-    IndexedFetchLayout layout;
-    std::bitset<32> occupied;
+    IndexedCaptureLayout result;
+    auto& layout = result.direct;
+    result.extended_words = extra;
+    std::bitset<64> occupied;
     for (Word i = 0; i < 11; ++i) {
         const Word slot = read(direct+2*i,2);
         if (vertex && (i == 8 || i == 10)) {
             if (slot >= 31 || slot % 2 || occupied[slot]) return {};
             occupied.set(slot).set(slot+1);
             (i == 8 ? layout.buffers : layout.attributes) = slot;
+        } else if (extra && i == 5) {
+            if (slot >= 31 || slot % 2) return {};
+            occupied.set(slot).set(slot+1);
+            result.pointer_slot = slot;
         } else if (slot != 0xffff) return {};
     }
     for (unsigned kind = 0; kind < 4; ++kind) {
@@ -50,13 +65,15 @@ inline std::optional<IndexedFetchLayout> indexed_fetch_layout(
             const Word sharp = read(table+2*i,2), slot = sharp & 0x7fff;
             const bool buffer = sharp & 0x8000;
             const Word width = buffer || kind == 2 ? 4 : 8;
-            if (slot % 4 || slot + width > 32 || (kind == 3 && !buffer)) return {};
+            if (slot % 4 || slot + width > 32 + extra || (slot < 32 && slot + width > 32) ||
+                (kind == 3 && !buffer)) return {};
             for (Word j = slot; j < slot+width; ++j) {
                 if (occupied[j]) return {};
                 occupied.set(j);
             }
-            if (kind == 2) layout.direct_samplers.set(slot);
-            else (buffer ? layout.direct_buffers : layout.direct_images).set(slot);
+            auto& bank = slot < 32 ? layout : result.extended;
+            if (kind == 2) bank.direct_samplers.set(slot % 32);
+            else (buffer ? bank.direct_buffers : bank.direct_images).set(slot % 32);
         }
     }
     if (vertex) {
@@ -68,7 +85,18 @@ inline std::optional<IndexedFetchLayout> indexed_fetch_layout(
         }
         std::ranges::sort(layout.semantics);
     }
-    return layout;
+    // No authority to read padding or undeclared pointer data.
+    if ((occupied >> 32).count() != extra) return {};
+    return result;
+}
+
+// Existing execution, projection and compiler paths accept only direct
+// layouts until all indirect descriptors can be authenticated there too.
+inline std::optional<IndexedFetchLayout> indexed_fetch_layout(
+        const Resource& header, Word reg, Word lo, Word hi) {
+    auto result = indexed_capture_layout(header,reg,lo,hi);
+    if (!result || result->extended_words) return {};
+    return std::move(result->direct);
 }
 
 // Observe records selected by effective vertex or instance indices. Copy
