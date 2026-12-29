@@ -629,6 +629,8 @@ if(PS5_FEXCORE)
             ps5_sign_cpu(native_graph_test)
             add_test(NAME cpu.native_graph COMMAND native_graph_test)
             set_tests_properties(cpu.native_graph PROPERTIES TIMEOUT 30)
+            add_test(NAME cpu.native_static_discovery COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_static.py")
             add_test(NAME cpu.native_graph_plan COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_graph.py")
             add_test(NAME cpu.native_graph_prefix COMMAND "${Python3_EXECUTABLE}" -B
@@ -665,23 +667,35 @@ if(PS5_FEXCORE)
             add_test(NAME cpu.native_differential COMMAND native_differential_test)
             # Substitute only the fixture's compiled program. Exercise the
             # real checked adapter and engine from the production CPU archive.
-            set(owner_header "${CMAKE_CURRENT_BINARY_DIR}/native_owner.hpp")
-            set(owner_image "${CMAKE_CURRENT_BINARY_DIR}/native_owner.inc")
-            add_custom_command(OUTPUT "${owner_header}" "${owner_image}"
-                COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py"
-                        --generate "${owner_header}" "${owner_image}"
-                DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py tools/native_packed.py
-                    tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py tools/native_graph.py
-                    tools/native_warm.py tests/cpu/native_owner.py VERBATIM)
-            add_executable(native_owner_test tests/cpu/native_owner.cpp src/cpu/arm_native.cpp
-                "${owner_header}" "${owner_image}")
-            target_compile_definitions(native_owner_test PRIVATE PS5_ARM_NATIVE_HEADER="${owner_header}")
-            target_include_directories(native_owner_test PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
-            target_link_libraries(native_owner_test PRIVATE ps5_cpu)
-            ps5_sign_cpu(native_owner_test)
-            add_test(NAME cpu.native_owner COMMAND "${Python3_EXECUTABLE}" -B
-                "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py" "$<TARGET_FILE:native_owner_test>")
-            set_tests_properties(cpu.native_owner PROPERTIES TIMEOUT 30)
+            foreach(program IN ITEMS owner static)
+                set(owner_target native_${program}_test)
+                set(owner_header "${CMAKE_CURRENT_BINARY_DIR}/native_${program}.hpp")
+                set(owner_image "${CMAKE_CURRENT_BINARY_DIR}/native_${program}.inc")
+                set(owner_generate --generate)
+                set(owner_mode "")
+                if(program STREQUAL "static")
+                    set(owner_generate --generate-static)
+                    set(owner_mode --static)
+                endif()
+                add_custom_command(OUTPUT "${owner_header}" "${owner_image}"
+                    COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py"
+                            ${owner_generate} "${owner_header}" "${owner_image}" ${dispatch_args}
+                    DEPENDS tools/arm_native.py tools/arm_static.py tools/native_region.py tools/native_frame.py
+                        tools/native_packed.py tools/native_integer.py tools/native_fp.py tools/fex_regions_aot.py
+                        tools/native_graph.py tools/native_graph_emit.py tools/graph_offsets.py tools/graph_grants.py
+                        tools/graph_scalar.py tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
+                        tools/native_warm.py tests/cpu/native_owner.py VERBATIM)
+                add_executable(${owner_target} tests/cpu/native_owner.cpp src/cpu/arm_native.cpp
+                    "${owner_header}" "${owner_image}")
+                target_compile_definitions(${owner_target} PRIVATE PS5_ARM_NATIVE_HEADER="${owner_header}"
+                    PS5_TEST_OWNER_IMAGE="${owner_image}")
+                target_include_directories(${owner_target} PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
+                target_link_libraries(${owner_target} PRIVATE ps5_cpu)
+                ps5_sign_cpu(${owner_target})
+                add_test(NAME cpu.native_${program} COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py" "$<TARGET_FILE:${owner_target}>" ${owner_mode})
+                set_tests_properties(cpu.native_${program} PROPERTIES TIMEOUT 30)
+            endforeach()
             add_executable(arm_warm_test tests/cpu/arm_warm.cpp)
             target_link_libraries(arm_warm_test PRIVATE ps5_cpu)
             ps5_sign_cpu(arm_warm_test)
