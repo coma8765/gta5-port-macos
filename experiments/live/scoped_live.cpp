@@ -463,6 +463,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             journal.commit();
             queue_registers = pending_registers;
         });
+        if (progress.stream) progress.stream->committed();
         if (flip.handle) {
             ++progress.chain_flips;
             if (timing) timing->chain_flip();
@@ -814,8 +815,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 progress.command_words = 0;
                 const auto sequence = progress.guest_queue < compute_end
                     ? progress.serials[progress.guest_queue] + 1 : 0;
-                auto capture = scoped_submit_packet(engine, mappings, agc, nid, b, pc, progress.caller,
-                                                    regs, sequence);
+                auto capture = observe_submission(progress.stream, "snapshot", nullptr, [&] {
+                    return scoped_submit_packet(engine, mappings, agc, nid, b, pc, progress.caller,
+                                                regs, sequence);
+                });
                 auto& serial = progress.serials.at(progress.guest_queue);
                 const auto descriptor = compute ? regs.rsi : regs.rdi;
                 auto owned = [&](uint64_t at, uint64_t bytes, bool code) {
@@ -856,7 +859,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
                 const auto& words = capture.commands.words;
                 using Work = ScopedQueueWork;
-                const auto work = scoped_queue_work(capture, video.fresh_graphics());
+                const auto work = observe_submission(progress.stream, "classify", &capture, [&] {
+                    return scoped_queue_work(capture, video.fresh_graphics());
+                });
                 // A chain may replace the root command span during execution.
                 // Stage the root digest now, commit it only on acceptance.
                 std::optional<checkpoint::Hash> observed;
@@ -874,10 +879,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 auto complete_offscreen = [&](auto&& work_item) {
                     auto ticket = completions.reserve();
                     completions.publish(ticket, work_item);
+                    if (progress.stream) progress.stream->committed();
                 };
                 if (options.skip_draw_flips && (work == Work::chain || work == Work::indexed ||
                                                 work == Work::initial))
                     throw std::runtime_error("unsupported_skip_draw_submission");
+                auto dispatch = [&] {
                 switch (work) {
                 case Work::releases:
                     complete_offscreen([&] {
@@ -921,6 +928,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     const auto completed = execute_scoped_automatic(engine, mappings, shaders, video,
                         capture, descriptor, owned, flip_ticks, completions, suspended_serial, options.render,
                         options.varied ? &varied_flip : nullptr, options.skip_draw_flips != 0);
+                    if (progress.stream) progress.stream->committed();
                     result = completed.sync;
                     if (options.skip_draw_flips) {
                         batch_flip(completed.argument, video.last_flip_ticks());
@@ -941,6 +949,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         capture, descriptor, clock_ticks, owned, flip_ticks,
                         options.varied ? &varied_flip : nullptr, vm, completions,
                         menu.enabled() ? &progress.indexed_audit : nullptr, indexed_queue);
+                    if (progress.stream) progress.stream->committed();
                     result = completed.sync;
                     if (completed.handle) {
                         ++progress.indexed_flips;
@@ -962,11 +971,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         journal.commit();
                         indexed_queue.publish(std::move(next_raster));
                     });
+                    if (progress.stream) progress.stream->committed();
                     surface_flip(pending_flip, ticks);
                     result = pending_flip.sync;
                     break;
                 }
                 }
+                };
+                observe_submission(progress.stream, "execute", nullptr, dispatch);
                 // A chain can replace the parent capture. Automatic replay
                 // reduces its own stream and does not prove terminal CX.
                 if (!compute && work != Work::indexed && work != Work::initial)

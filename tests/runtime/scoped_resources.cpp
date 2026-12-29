@@ -1,4 +1,5 @@
 #include "scoped_stream.hpp"
+#include "queue_completion.hpp"
 #include <fstream>
 #include <iostream>
 
@@ -81,6 +82,40 @@ int main() try {
         const std::string index{std::istreambuf_iterator<char>(file), {}};
         check(index.find("clock 123\nretire 1\nend 1 ") != std::string::npos &&
               !fs::exists(path / "2"));
+        check(!fs::exists(path / gpu::stream::rejection_name));
+        // Same GPU error before publication and during post-commit readback.
+        write(base, raw.commands.words.front());
+        for (bool committed : {false, true}) {
+            const auto root = fs::path(dir) / (committed ? "readback" : "rejected");
+            std::optional<ScopedCapture> attempt(std::in_place, root.c_str());
+            attempt->stage(*engine, slot, mappings, shaders, raw, nullptr);
+            try {
+                observe_submission(attempt, "execute", nullptr, [&] {
+                    QueueCompletion queue(1);
+                    auto ticket = queue.reserve(0);
+                    auto fail = [] { throw gpu::Error{"unsupported_operation", 0, 0, 0, "packet"}; };
+                    queue.publish(ticket, [&] { if (!committed) fail(); });
+                    attempt->committed();
+                    fail(); // readback after a successful publication
+                });
+                check(false);
+            } catch (const gpu::Error& e) {
+                check(std::string_view(e.reason) == "unsupported_operation");
+            }
+            attempt->finish();
+            check(fs::exists(root / gpu::stream::rejection_name) == !committed);
+            check(!fs::exists(root / "1"));
+        }
+        const auto timeout = fs::path(dir) / "timeout";
+        std::optional<ScopedCapture> timed(std::in_place, timeout.c_str());
+        try {
+            observe_submission(timed, "snapshot", nullptr, [] { throw std::runtime_error("deadline"); });
+            check(false);
+        } catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()) == "deadline");
+        }
+        timed->finish();
+        check(!fs::exists(timeout / gpu::stream::rejection_name));
         fs::remove_all(dir);
     }
     check(!shaders.create(engine->memory(), slot+8, header, code, [](auto...) { return true; }));

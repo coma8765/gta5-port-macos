@@ -16,8 +16,14 @@ class ScopedCapture {
         std::optional<gpu::OfflineDisplay> display;
         bool fresh;
         std::vector<uint64_t> clocks;
+        bool committed{};
     };
     std::optional<Pending> pending;
+    struct Rejection {
+        std::string stage, reason;
+        std::optional<gpu::SubmissionCapture> root;
+    };
+    std::optional<Rejection> rejection;
 public:
     explicit ScopedCapture(const char* path) : writer(path) {}
     void stage(cpu::Engine& engine, uint64_t descriptor, const services::ScopedMap& mappings,
@@ -56,6 +62,55 @@ public:
         else writer.clock(tick); // resumed REWIND
     }
     void retire() { writer.retire(); }
-    void finish() { writer.finish(); }
+    // A resumed REWIND already has a published submission.
+    void committed() noexcept { if (pending) pending->committed = true; }
+    // Called only at a proven pre-commit rejection boundary. A failed readback,
+    // publication, deadline or CPU exit can also leave pending populated.
+    void reject(std::string_view stage, std::string_view reason,
+                const gpu::SubmissionCapture* root = nullptr) noexcept {
+        if (rejection || (pending && pending->committed)) return;
+        try {
+            using gpu::stream::diagnostic_token;
+            rejection.emplace(Rejection{std::string(diagnostic_token(stage) ? stage : "unknown"),
+                                        std::string(diagnostic_token(reason) ? reason : "unknown"), {}});
+            if (!pending && root) rejection->root = *root;
+        } catch (...) {} // Diagnostics must preserve the original exception.
+    }
+    void finish() {
+        writer.finish();
+        if (!rejection) return;
+        const auto& r = *rejection;
+        try {
+            if (pending) {
+                const auto& p = *pending;
+                writer.rejected(r.stage, r.reason, &p.capture, true, p.ranges.overflow,
+                                p.ranges.missing, p.display ? &*p.display : nullptr, p.fresh, p.clocks);
+            } else writer.rejected(r.stage, r.reason, r.root ? &*r.root : nullptr);
+        } catch (...) {
+            // Invalid or over-budget snapshots cannot certify replay.
+            if (pending) {
+                try { writer.rejected(r.stage, r.reason, &pending->capture); return; }
+                catch (...) {}
+            }
+            try { writer.rejected(r.stage, r.reason); } catch (...) {}
+        }
+    }
 };
+
+// Scope observation to the AGC call, never the outer CPU/session exception handler.
+inline decltype(auto) observe_submission(std::optional<ScopedCapture>& stream, std::string_view phase,
+                                         const gpu::SubmissionCapture* root, auto&& operation) {
+    if (!stream) return operation();
+    try {
+        return operation();
+    } catch (const gpu::Error& e) {
+        stream->reject(e.stage ? e.stage : "capture", e.reason, root);
+        throw;
+    } catch (const std::runtime_error& e) {
+        const std::string_view reason = e.what();
+        if (reason != "deadline" && reason != "cancelled" && !reason.ends_with("_rollback_failed"))
+            stream->reject(phase, reason, root);
+        throw;
+    }
+}
 }

@@ -35,7 +35,14 @@ struct Entry {
     std::vector<uint64_t> ticks;
 };
 
-std::vector<Entry> journal(const fs::path& directory) {
+struct Prefix {
+    size_t length{};
+    uint32_t crc{};
+    Order order;
+    bool seen_graphics{};
+};
+
+std::vector<Entry> journal(const fs::path& directory, Prefix& prefix) {
     auto bytes = read_file(directory / index_name, max_journal);
     std::string_view data(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     require(data.starts_with("PS5GPU 1\n"), "invalid_capture_version");
@@ -115,6 +122,7 @@ std::vector<Entry> journal(const fs::path& directory) {
         } else if (kind == "end") {
             require(number() == entries.size() && number() == checksum(std::span(bytes).first(start)) &&
                     line.empty() && data.empty(), "capture_index_mismatch");
+            prefix = {bytes.size(), checksum(bytes), std::move(order), seen_graphics};
             return entries;
         } else throw Error{"unknown_capture_record", start};
         require(line.empty(), "trailing_capture_field");
@@ -122,13 +130,14 @@ std::vector<Entry> journal(const fs::path& directory) {
     throw Error{"unfinished_capture", bytes.size()};
 }
 
-std::vector<Entry> inventory(const fs::path& path) {
+std::vector<Entry> inventory(const fs::path& path, Prefix& prefix) {
     if (!fs::is_directory(path)) {
         require(!fs::exists(path.parent_path() / "ranges.bin"), "stream_directory_required");
         return {{path}};
     }
     require(!fs::exists(path / "ranges.bin"), "stream_directory_required");
-    if (fs::exists(path / index_name)) return journal(path);
+    if (fs::exists(path / index_name)) return journal(path, prefix);
+    require(!fs::exists(path / rejection_name), "missing_stream_index");
     if (fs::exists(path / "frame.ps5s")) return {{path / "frame.ps5s"}};
     // Legacy progression directories use decimal sequence numbers. Never
     // infer cross-queue order from file timestamps or lexical sorting.
@@ -151,10 +160,7 @@ std::vector<Entry> inventory(const fs::path& path) {
     return result;
 }
 
-std::vector<BufferRange> extend(const Entry& item, SubmissionCapture& capture) {
-    auto bytes = read_file(item.file.parent_path() / "ranges.bin", max_payload + 16 + 32 * max_ranges);
-    require(checksum(bytes) == item.ranges, "capture_resource_checksum");
-    std::span<const uint8_t> data(bytes);
+std::vector<BufferRange> extend(std::span<const uint8_t> data, SubmissionCapture& capture) {
     auto next = [&] {
         require(data.size() >= 8, "truncated_capture_range");
         uint64_t n{};
@@ -192,6 +198,97 @@ std::vector<BufferRange> extend(const Entry& item, SubmissionCapture& capture) {
     return unresolved;
 }
 
+// Validate the entire envelope before passing any bytes to the renderer.
+bool diagnostic(const fs::path& path, Prefix& prefix, size_t count, OfflineRenderer* renderer) {
+    auto bytes = read_file(path, rejection_limit);
+    std::span<const uint8_t> data(bytes);
+    auto take = [&](size_t n) {
+        require(n <= data.size(), "truncated_rejection");
+        auto result = data.first(n);
+        data = data.subspan(n);
+        return result;
+    };
+    auto number = [&] {
+        auto b = take(8);
+        uint64_t value{};
+        for (unsigned i = 0; i < 8; ++i) value |= uint64_t(b[i]) << (8*i);
+        return value;
+    };
+    auto word = [&] {
+        auto value = number();
+        require(value <= UINT32_MAX, "invalid_rejection_field");
+        return Word(value);
+    };
+    auto token = [&] {
+        auto field = take(number());
+        std::string_view text(reinterpret_cast<const char*>(field.data()), field.size());
+        require(diagnostic_token(text), "invalid_rejection_token");
+        return text;
+    };
+    require(bytes.size() >= 13, "truncated_rejection");
+    data = data.last(8);
+    require(number() == checksum(std::span(bytes).first(bytes.size()-8)), "rejection_checksum");
+    data = std::span(bytes).first(bytes.size()-8);
+    auto magic = take(5);
+    require(std::string_view(reinterpret_cast<const char*>(magic.data()), 5) == "PS5R\1",
+            "invalid_rejection_version");
+    require(number() == count && number() == prefix.length && number() == prefix.crc,
+            "rejection_prefix_mismatch");
+    const auto stage = token(), reason = token();
+    const auto complete = word(), fresh = word(), slots = word();
+    require(complete <= 1 && fresh <= 1 && slots <= video_slot_count, "invalid_rejection_flags");
+    std::optional<OfflineDisplay> display;
+    if (slots) {
+        auto& d = display.emplace();
+        d.handle = word(); d.width = word(); d.height = word();
+        d.mode = word(); d.pitch = word(); d.format = word(); d.start = word();
+        for (Word i = 0; i < slots; ++i) d.addresses.push_back(number());
+        d.validate();
+    }
+    auto samples = number();
+    require(samples <= max_submission_words, "invalid_capture_clock");
+    std::vector<uint64_t> ticks;
+    for (size_t i = 0; i < samples; ++i) ticks.push_back(number());
+    const auto size = number();
+    require(size <= max_submission_bytes && (size || (!complete && !fresh && !slots && !samples && data.empty())),
+            "invalid_rejection_snapshot");
+    std::ostringstream row;
+    row << R"({"type":"rejected_attempt","after":)" << count
+        << R"(,"stage":")" << stage << R"(","reason":")" << reason << '"'
+        << R"(,"commands_complete":)" << std::boolalpha << bool(size)
+        << R"(,"resources_complete":)" << bool(complete);
+    std::optional<SubmissionCapture> capture;
+    if (size) {
+        capture = decode_submission(take(size));
+        prefix.order.observe(capture->queue_id, capture->sequence);
+        require(!fresh || (!prefix.seen_graphics && capture->queue_id == 1 && capture->sequence != 1),
+                "unexpected_fresh_graphics");
+        const auto missing = extend(data, *capture);
+        require(!complete || missing.empty(), "invalid_rejection_completeness");
+        row << R"(,"queue_id":)" << capture->queue_id << R"(,"sequence":)" << capture->sequence
+            << R"(,"missing_ranges":)" << missing.size();
+    }
+    std::string_view outcome = !complete ? "missing_evidence" : "not_requested";
+    if (renderer && complete) {
+        outcome = "mismatch";
+        try {
+            std::move(*renderer).replay_rejected(*capture, ticks, display ? &*display : nullptr, fresh);
+            row << R"(,"unexpected_success":true)";
+        } catch (const Error& e) {
+            const std::string_view actual = e.stage ? e.stage : "capture";
+            const std::string_view observed = e.reason;
+            if (observed == "missing_release_timestamp" || observed == "missing_range" ||
+                observed == "missing_write_backing" || observed == "missing_ordered_frame_artifacts") outcome = "missing_evidence";
+            else if (stage == actual && reason == observed) outcome = "reproduced";
+            row << R"(,"observed":{"failed":true)";
+            diagnostic_fields(row, e);
+            row << '}';
+        }
+    }
+    std::cout << row.str() << R"(,"replay":")" << outcome << "\"}\n";
+    return !renderer || outcome == "reproduced";
+}
+
 void error_record(size_t index, const Error& error) {
     std::cout << R"({"type":"error","index":)" << index;
     diagnostic_fields(std::cout, error);
@@ -202,8 +299,12 @@ void error_record(size_t index, const Error& error) {
 int offline_stream(const char* input, const char* output, const char* probe_index, const char* probe_offset) {
     size_t index{}, failures{};
     try {
-        auto entries = inventory(input);
-        require(!entries.empty(), "no_submissions");
+        Prefix prefix;
+        auto entries = inventory(input, prefix);
+        const auto sidecar = fs::path(input) / rejection_name;
+        const bool rejected = prefix.length && !probe_index && fs::exists(sidecar);
+        require(!entries.empty() || rejected, "no_submissions");
+        require(!rejected || entries.empty() || entries.back().retired, "rejection_after_pending");
         auto decimal = [](std::string_view field) {
             size_t value{};
             const auto end = field.data() + field.size();
@@ -234,7 +335,9 @@ int offline_stream(const char* input, const char* output, const char* probe_inde
                 if (entry.queue) {
                     require(snapshot.queue_id == entry.queue && snapshot.sequence == entry.serial,
                             "capture_position_mismatch");
-                    missing = extend(entry, snapshot);
+                    auto ranges = read_file(entry.file.parent_path() / "ranges.bin", range_limit);
+                    require(checksum(ranges) == entry.ranges, "capture_resource_checksum");
+                    missing = extend(ranges, snapshot);
                 } else legacy.observe(snapshot.queue_id, snapshot.sequence);
                 std::ostringstream row;
                 row << R"({"type":"submission","index":)" << index
@@ -344,11 +447,14 @@ int offline_stream(const char* input, const char* output, const char* probe_inde
                 error_record(index, e);
             }
         }
+        const auto frames = renderer ? renderer->frames() : 0;
+        const auto blanks = renderer ? renderer->blank_flips() : 0;
+        const bool matched = !rejected || diagnostic(sidecar, prefix, index, renderer ? &*renderer : nullptr);
         std::cout << R"({"type":"summary","mode":")" << (output ? "render" : "analyze_all")
                   << R"(","submissions":)" << index << R"(,"failed_inputs":)" << failures
-                  << R"(,"blank_flips":)" << (renderer ? renderer->blank_flips() : 0)
-                  << R"(,"frames":)" << (renderer ? renderer->frames() : 0) << "}\n";
-        return failures || !std::cout ? 1 : 0;
+                  << R"(,"blank_flips":)" << blanks
+                  << R"(,"frames":)" << frames << "}\n";
+        return !matched || failures || !std::cout ? 1 : 0;
     } catch (const Error& e) {
         error_record(index, e);
     } catch (const std::exception&) {
