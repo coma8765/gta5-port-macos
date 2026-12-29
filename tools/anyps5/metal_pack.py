@@ -177,7 +177,14 @@ def check_reflection(stage, abi, reflection, lowering=None):
         require(kind == METAL_KIND[resource["type"]][1] and count == resource["count"],
                 "descriptor_layout_disagrees_with_producer")
         if resource["type"] == "sampled_image":
-            require(binding.get("image_shape") == 1, "descriptor_image_shape_disagrees_with_producer")
+            # A layered texture occupies one Metal slot per descriptor.
+            # SPIR-V descriptor count and image dimensionality are independent.
+            shape = binding.get("image_shape")
+            require(type(shape) is int and (
+                (shape == 1 and resource.get("shape") == "2d") or
+                (shape == 2 and stage == "fragment" and resource.get("shape") == "2d_array"
+                 and resource.get("sample_scalar") == "float")),
+                "descriptor_image_shape_disagrees_with_producer")
     require(not expected, "producer_descriptor_is_not_in_metal_abi")
     push = abi["push_constant"]
     size = len(reflection["push_constants"])

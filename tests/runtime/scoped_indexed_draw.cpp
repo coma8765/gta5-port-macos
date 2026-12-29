@@ -15,6 +15,7 @@
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
 
+void check_array_texture();
 void check_mixed_retained(const MixedIndexedRun&,const std::function<void(IndexedCompilerTools)>&);
 
 namespace {
@@ -455,7 +456,7 @@ void test_mask_draw(Mask kind) {
 
 #include "scoped_mixed_live_test.hpp"
 
-void mixed_bindings(bool compiler = false, bool retained = false) {
+void mixed_bindings(bool compiler = false, bool retained = false, bool segmented = false) {
     Fixture f;
     install_programs(f);
     auto backend = cpu::unicorn();
@@ -855,7 +856,7 @@ void mixed_bindings(bool compiler = false, bool retained = false) {
     engine.write(cx+4,std::bit_cast<std::array<uint8_t,4>>((target>>8)+1));
     reject_binding();
     engine.write(cx+4,std::bit_cast<std::array<uint8_t,4>>(target>>8));
-    mixed_live(engine,mappings,vm,registry,root,output,nop,wait,label);
+    mixed_live(engine,mappings,vm,registry,root,output,nop,wait,label,segmented);
     // Bound the aggregate number of register nodes across all batches.
     Words bank;
     for (Word reg = 0; reg < 0x400; ++reg) bank.insert(bank.end(),{reg,0});
@@ -1071,8 +1072,10 @@ int main(int argc, char** argv) try {
         mixed_bindings(true,true);
         return 0;
     }
+    check_array_texture();
     mixed_bindings(true);
     mixed_bindings();
+    mixed_bindings(false,false,true);
     split_matrix(true);
     split_matrix(false);
     indexed_intervals();

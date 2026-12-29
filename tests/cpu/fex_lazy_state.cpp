@@ -23,16 +23,22 @@ void check(bool ok, const char* what) {
 }
 }
 
-int main() {
+int main(int argc, char**) {
+    const bool observe = argc == 1;
     auto ref = unicorn(), trial = fexcore();
     enable_native_instruction_guard(*trial);
 #if __has_include(<unicorn/x86-resident-dispatch.h>) && __has_include(<unicorn/x86-checked-guard.h>)
     std::fprintf(stderr, "RESIDENT_AVAILABLE\n");
 #endif
+    if (observe) check(!trial->observe_preserved_gprs(0), "missing worker");
     constexpr uint8_t start[]{
         0x0f,0xae,0x57,0x64,       // ldmxcsr [rdi+100]
         0xc5,0xfe,0x6f,0x1f,       // vmovdqu ymm3,[rdi]
         0x48,0x83,0xc0,1,          // add rax,1
+        0x48,0x89,0xfb,            // mov rbx,rdi
+        0x49,0x89,0xe4,            // mov r12,rsp
+        0x49,0x89,0xd5,            // mov r13,rdx
+        0x49,0x89,0xce,            // mov r14,rcx
         0x49,0x89,0xc7,            // mov r15,rax
         0xcc,
         0x49,0x89,0xc0,            // mov r8,rax (host result)
@@ -64,7 +70,8 @@ int main() {
     };
     for (unsigned i = 0; i < threads.size(); ++i) {
         const auto addr = data + i * 256;
-        Registers input{.rip=code, .rsp=addr + 128, .rax=UINT64_MAX - i, .rdi=addr};
+        Registers input{.rip=code, .rsp=addr + 128, .rax=UINT64_MAX - i, .rdi=addr,
+                        .rdx=0x1234 + i, .rcx=0x5678 + i};
         std::array<uint8_t, 136> seed{};
         for (unsigned j = 0; j < 32; ++j) seed[j] = uint8_t(13 * i + 7 * j);
         seed[100] = uint8_t(0x80 + i); // masked, distinct sticky flags
@@ -73,11 +80,21 @@ int main() {
         for (auto* cpu : {ref.get(), trial.get()}) cpu->write(addr, seed);
         threads[i] = {ref->create(input), trial->create(input)};
     }
+    auto verify = [&](Pair ids) {
+        if (!observe) return;
+        const auto saved = ref->jump_state(ids.a);
+        const PreservedGprs expected{saved.rbx, saved.r12, saved.r13, saved.r14, saved.r15};
+        check(ref->observe_preserved_gprs(ids.a) == expected, "saved GPRs");
+        check(trial->observe_preserved_gprs(ids.b) == expected, "preserved GPRs");
+    };
     // Keep one context live through a budget cut and two service exits,
     // then switch away with a pending vector before running the fallback.
     for (auto ids : threads) {
         compare(ids, Reason::budget, 2);
         compare(ids, Reason::service);
+        verify(ids);
+        if (ids.b != threads.front().b) verify(threads.front());
+        verify(ids);
         ref->set_rax(ids.a, 0x1234 + ids.a);
         trial->set_rax(ids.b, 0x1234 + ids.a);
         auto trap = compare(ids, Reason::service);
@@ -88,7 +105,8 @@ int main() {
         auto a = ref->run(ids.a, 64, deadline(), target);
         auto committed = trial->try_checked_service_ret(ids.b, 64, deadline(), target, trap);
 #if __has_include(<unicorn/x86-checked-ret.h>)
-        check(committed.has_value(), "declined checked service return");
+        const bool worker = arm_native_active(*trial) && ids.b != threads.front().b;
+        check(committed.has_value() == !worker, "checked service return ownership");
 #endif
         auto b = committed ? *committed : trial->run(ids.b, 64, deadline(), target);
         check(a.reason == Reason::stopped && state(a) == state(b), "checked return state");
@@ -101,6 +119,7 @@ int main() {
         ref->read(exit.state.rdi, a);
         trial->read(exit.state.rdi, b);
         check(a == b, "YMM or MXCSR mismatch");
+        verify(ids);
         auto x = ref->jump_state(ids.a), y = trial->jump_state(ids.b);
         check(x.r15 == y.r15 && x.mxcsr == y.mxcsr, "jump state mismatch");
     }

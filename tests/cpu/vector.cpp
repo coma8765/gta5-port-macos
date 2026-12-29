@@ -732,6 +732,20 @@ void low_double_store() {
         exit = run(*cpu,t,1);
         check(exit.reason==Reason::budget && exit.state.rip==code+9 &&
               read(*cpu,data+32)==expected, "VMOVLPD store extent");
+
+        for (bool indexed : {false, true}) {
+            auto split = indexed
+                ? program({0xc4,0x61,0x78,0x13,0x34,0x97,0xcc}) // VMOVLPS [rdi+rdx*4],xmm14
+                : program({0xc5,0xf9,0x13,0x07,0xcc});         // VMOVLPD [rdi],xmm0
+            if (guarded) enable_native_instruction_guard(*split);
+            constexpr auto edge = data + page;
+            split->write(edge-input.size(),input);
+            auto id = split->create({.rip=code,.rdi=edge-7-(indexed?4:0),.rdx=1});
+            auto fault = run(*split,id);
+            check(fault.reason==Reason::fault && fault.state.rip==code &&
+                  fault.detail=="write_unmapped" && fault.fault_address==edge &&
+                  read(*split,edge-input.size())==input, "split low-lane store");
+        }
     }
 }
 

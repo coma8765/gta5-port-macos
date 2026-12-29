@@ -91,7 +91,8 @@ inline void stage_scoped_compute(const gpu::SubmissionCapture& capture, const Sc
     if (rgba && (p[1] > 1 || p[2] > 1)) {
         const auto raw = scoped_input_words<4>(capture, input->address);
         const auto [address, data] = encode_dense_image(user.first(8), raw, p[1], p[2], p[3]);
-        writes.stage_compute_image(address, data);
+        const auto rg16_width = user[3]==0xd000022c ? 1+(user[1]>>30)+((user[2]&4095)<<2) : 0;
+        writes.stage_compute_image(address, data, rg16_width);
         return;
     }
     if (!volume) {

@@ -1,6 +1,7 @@
 #pragma once
 #include "scoped_validation_class.hpp"
 #include "gpu/commands.hpp"
+#include "runtime/worker_evidence.hpp"
 #include "ps5/cpu.hpp"
 #include <algorithm>
 #include <array>
@@ -189,6 +190,7 @@ class ScopedValidation {
         active = false;
     }
 public:
+    WorkerEvidence lifecycle;
     // A park, guest callback or thread exit may leave without a direct
     // return. Keep the attempt, without inventing an RAX value.
     void boundary() {
@@ -210,21 +212,19 @@ public:
         session.checkpoint_dispatch(inspect);
         return ran;
     }
-    // jump_state reads the saved context or its resident owner. On a lazy
-    // service it would spill the pending FEX bank. Only a checked memory
-    // fault proves fallback already materialized it, unlike a rejected trap.
-    static std::optional<Preserved> sample_preserved(auto& engine, unsigned id, const cpu::Exit& exit,
-                                                     bool dispatched, bool eager) {
+    // Only the paused owner knows whether a complete bank is available.
+    // A saved import can refer to a different dispatch, so never sample it.
+    static std::optional<Preserved> sample_preserved(const auto& engine, unsigned id,
+                                                     const cpu::Exit& exit, bool dispatched) {
         if (!dispatched || (exit.reason != cpu::Reason::service && exit.reason != cpu::Reason::fault))
             return {};
-        if (!eager && !(exit.reason == cpu::Reason::fault && exit.fault_address)) return {};
         try {
-            const auto r = engine.jump_state(id);
-            return Preserved{r.rbx, r.r12, r.r13, r.r14, r.r15};
+            if (const auto r = engine.observe_preserved_gprs(id))
+                return Preserved{r->rbx, r->r12, r->r13, r->r14, r->r15};
         } catch (const std::exception&) {
             // A diagnostic read failure must not replace the guest outcome.
-            return {};
         }
+        return {};
     }
     void select(unsigned id, const cpu::Exit& exit, uint64_t event, uint64_t services, bool dispatched,
                 std::optional<Preserved> preserved = {}) {
@@ -319,6 +319,7 @@ public:
         quote(out, reason);
         out << R"(,"category":")" << validation_category(reason)
             << R"(","event":)" << event << R"(,"service_count":)" << services;
+        lifecycle.report(out);
         if (thread) out << R"(,"thread":)" << *thread << R"(,"guest_pc":)" << rip << R"(,"trap_pc":)" << trap;
         if (fault) out << R"(,"fault_address":)" << *fault;
         if (selected) write_worker(out);

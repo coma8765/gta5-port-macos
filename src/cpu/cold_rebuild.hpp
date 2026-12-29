@@ -1,12 +1,15 @@
 #pragma once
 
 #include "cold_mutations.hpp"
+#include "cold_profile.hpp"
 #include <array>
 #include <cstdio>
+#include <map>
 #include <memory>
 #include <unordered_map>
 #include <vector>
 
+namespace ps5::cpu { class FexMemory; }
 namespace ps5::cpu::cold {
 
 struct CompileCost {
@@ -76,48 +79,102 @@ public:
     }
 };
 
+Form compiled_form(FexMemory&, uint64_t pc);
+
 class CheckedRebuilds {
-    struct Sample { uint64_t pc, ns; };
+    struct Sample { uint64_t pc, ns, bytes; };
+    enum class Start { first, after_clear, same, unresolved };
+    enum class Relation { entry, successor, unknown };
+    struct Key {
+        Form form;
+        Start start;
+        CheckedProfile::Visit visit;
+        Relation relation;
+        auto operator<=>(const Key&) const = default;
+    };
+    struct Cost : CompileCost { uint64_t bytes{}; };
+    FexMemory& memory;
+    const CheckedProfile* profile;
+    std::map<Key,Cost> forms;
+    std::array<uint64_t,CheckedProfile::visits_count> misses{};
     // Never allocate while FEX calls PreCompile. The dispatcher drains the
     // buffer at owner boundaries, including the final compile of each run.
     std::array<Sample, 4096> pending;
     size_t used{};
     uint64_t compiled{}, elapsed{}, bytes{}, clears{}, known{}, discarded{};
     std::unordered_map<uint64_t, uint64_t> generations;
-    CompileCost first, after_clear, same, unresolved;
+    CompileCost first, after_clear, same;
+    Cost unresolved;
+
+    void report_forms(uint64_t frame) const {
+        if (frame!=1 && frame!=1821 && frame!=1940) return;
+        constexpr const char* triggers[]{"first","later","retry","unknown"};
+        constexpr const char* kinds[]{"first","after_clear","same","unresolved"};
+        constexpr const char* links[]{"entry","successor","unknown"};
+        static_assert(std::size(triggers)==CheckedProfile::visits_count);
+        const auto calls=profile?profile->visits():decltype(misses){};
+        for (unsigned i=0;i<calls.size();++i)
+            std::fprintf(stderr,"ARM_CHECKED_VISIT %llu %s %llu %llu\n",frame,triggers[i],calls[i],misses[i]);
+        auto emit=[&](const Key& k, const Cost& cost) {
+            std::fprintf(stderr,"ARM_CHECKED_COMPILE %llu %s %u %s %s %s %s %llu %llu %llu\n",
+                         frame,k.form.family.data(),k.form.bits,k.form.address.data(),
+                         kinds[unsigned(k.start)],triggers[k.visit],links[unsigned(k.relation)],
+                         cost.count,cost.ns,cost.bytes);
+        };
+        for (const auto& [key,cost]:forms) emit(key,cost);
+        if (unresolved.count || unresolved.ns || unresolved.bytes)
+            emit({{},Start::unresolved,CheckedProfile::unassigned,Relation::unknown},unresolved);
+    }
 public:
+    CheckedRebuilds(FexMemory& mem, const CheckedProfile* source) : memory(mem), profile(source) {}
+
     void sample(uint64_t count, uint64_t ns, uint64_t emitted, uint64_t last_pc) noexcept {
         if (compiled == count && elapsed == ns && bytes == emitted) return;
         // GenerateIR may count work without publishing a new entry. Never
         // charge stale DebugLastCompiledGuestRip or a batch to one PC.
         if (count == compiled+1 && emitted > bytes && last_pc && used < pending.size())
-            pending[used++] = {last_pc, ns-elapsed};
+            pending[used++] = {last_pc, ns-elapsed, emitted-bytes};
         else {
             unresolved.count += count-compiled;
             unresolved.ns += ns-elapsed;
+            unresolved.bytes += emitted-bytes;
         }
         compiled = count;
         elapsed = ns;
         bytes = emitted;
     }
 
-    void drain() {
+    void drain(uint64_t requested=0) {
+        // A single ExecuteThread miss may compile several different PCs.
+        // Classify only emitted starts, after leaving the FEX callback.
+        const auto visit=requested && profile?profile->visit(requested):CheckedProfile::unassigned;
+        if (requested) ++misses[visit];
         for (size_t i = 0; i < used; ++i) {
-            const auto [pc, ns] = pending[i];
+            const auto [pc, ns, size] = pending[i];
+            auto start=Start::same;
             auto found = generations.find(pc);
             if (found == generations.end()) {
                 if (generations.size() >= 262144) {
                     unresolved.add(ns);
+                    unresolved.bytes+=size;
                     continue;
                 }
                 generations.emplace(pc, clears);
+                start=Start::first;
                 first.add(ns);
                 ++known;
             } else if (found->second != clears) {
                 found->second = clears;
+                start=Start::after_clear;
                 after_clear.add(ns);
                 ++known;
             } else same.add(ns);
+            const auto relation=!requested?Relation::unknown:requested==pc?Relation::entry:Relation::successor;
+            auto form=compiled_form(memory,pc);
+            form.prefix=false; // Use the same normalized key as the checked profile.
+            auto& cost=forms[{form,start,visit,relation}];
+            cost.add(ns);
+            cost.bytes+=size;
         }
         used = 0;
     }
@@ -136,6 +193,7 @@ public:
                      "same=%llu same_ns=%llu unresolved=%llu unresolved_ns=%llu\n",
                      frame, clears, discarded, first.count, first.ns, after_clear.count, after_clear.ns,
                      same.count, same.ns, unresolved.count, unresolved.ns);
+        report_forms(frame);
     }
 };
 }

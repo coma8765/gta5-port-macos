@@ -98,14 +98,18 @@ inline ScopedTexel encode_scoped_texel(std::span<const uint32_t> d,
 // AnyPS5 TextureTiling.cpp, thin R64KBX for 32-bit texels. A full
 // 128x128 block has no padding. A uniform value is invariant under the
 // in-block address permutation, so only whole blocks can be filled this way.
-// For SW_LINEAR BGRA, the same width restriction makes the 256-byte
+// For linear BGRA8, RG16_FLOAT and R32_FLOAT, the same width restriction makes the 256-byte
 // aligned pitch equal to the active row size. No padding is overwritten.
 inline std::pair<uint64_t, std::vector<uint8_t>> encode_dense_image(
         std::span<const uint32_t> d, const std::array<uint32_t,4>& raw,
         uint32_t groups_x, uint32_t groups_y, uint32_t groups_z) {
-    if (d.size() != 8 || (d[1] & ~0xc00000ffu) != (56u << 20) ||
-        (d[2] & ~0x0fffcfffu) ||
-        (d[3] != 0xd1b00f2e && d[3] != 0xd1b00fac && d[3] != 0xd0000f2e) ||
+    if (d.size() != 8) throw std::runtime_error("unsupported_scoped_dense_image");
+    const auto format = d[1] & ~0xc00000ffu;
+    const bool rg16 = format == (29u<<20) && d[3] == 0xd000022c;
+    const bool r32 = format == (22u<<20) && d[3] == 0xd0000204;
+    const bool color = format == (56u<<20) &&
+        (d[3] == 0xd1b00f2e || d[3] == 0xd1b00fac || d[3] == 0xd0000f2e);
+    if ((!color && !rg16 && !r32) || (d[2] & ~0x0fffcfffu) ||
         d[4] || (d[5] & ~0x00700000u) || d[6] || d[7])
         throw std::runtime_error("unsupported_scoped_dense_image");
     const auto width = 1 + (d[1] >> 30) + ((d[2] & 4095) << 2);
@@ -117,9 +121,17 @@ inline std::pair<uint64_t, std::vector<uint8_t>> encode_dense_image(
         groups_z != 1 || bytes > (4u << 20))
         throw std::runtime_error("invalid_scoped_dense_extent");
     std::vector<uint8_t> data(bytes);
-    for (unsigned channel = 0; channel < 4; ++channel) {
-        const auto lane = ((d[3] >> (3 * channel)) & 7) - 4;
-        data[lane] = scoped_detail::texel_unorm8(raw[channel]);
+    if (color) {
+        for (unsigned channel = 0; channel < 4; ++channel) {
+            const auto lane = ((d[3] >> (3 * channel)) & 7) - 4;
+            data[lane] = scoped_detail::texel_unorm8(raw[channel]);
+        }
+    } else {
+        // StoreTexel truncates the two half lanes independently. R32
+        // stores the original X bits, including signed zero and NaN payload.
+        const uint32_t pixel = r32 ? raw[0] : scoped_detail::texel_half_rtz(raw[0]) |
+                                               (uint32_t(scoped_detail::texel_half_rtz(raw[1])) << 16);
+        for (unsigned i=0; i<4; ++i) data[i] = uint8_t(pixel >> (8*i));
     }
     for (size_t at = 4; at < bytes; at += 4)
         std::memcpy(data.data() + at, data.data(), 4);

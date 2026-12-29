@@ -2,11 +2,14 @@
 #include "scoped_vertex_matrix.hpp"
 #include "scoped_empty_fetch.hpp"
 #include "scoped_graphics_sync.hpp"
+#include "scoped_block_move.hpp"
+#include "scoped_indexed_segments.hpp"
 #include <functional>
 #include "../gpu/scoped_mip.hpp"
 #include "scoped_feedback_layout.hpp"
 #include "../gpu/offline_display.hpp"
 #include "gpu/submission.hpp"
+#include "scoped_indexed_array.hpp"
 #include "gpu/buffer_view.hpp"
 #include "runtime/agc_submission.hpp"
 #include "scoped_extra_inputs.hpp"
@@ -32,6 +35,7 @@ struct CapturedResources {
     std::vector<gpu::Resource> overflow;
     std::vector<gpu::BufferRange> missing;
     const char* first_failure = "missing_indexed_dependency";
+    std::vector<IndexedArrayUse> arrays;
 };
 
 // Observation only. The original packets, including unsupported ones, remain
@@ -77,6 +81,7 @@ struct IndexedProvenance {
     Address descriptor;
     uint64_t generation;
     std::set<IndexedOperand> operands;
+    const IndexedCommandChain* chain{};
 
     void record(IndexedOperand operand) {
         // Bound metadata independently of retained bytes. A large backing
@@ -99,6 +104,7 @@ class Snapshotter {
     size_t fork_budget = 1u << 20; // aggregate register entries copied
     const gpu::OfflineDisplay* display;
     bool indexed_inputs = false;
+    bool borrow_arrays = false;
     bool copy_inputs = false;
     const services::ScopedVm* independent_vm{};
     const services::ScopedVm* display_vm{};
@@ -114,9 +120,10 @@ class Snapshotter {
     ShaderOwner shader_owner;
     std::map<Pair,std::array<Word,2>> empty_fetches;
     std::set<Pair> programs, legacy_primitives;
-    std::map<Pair, gpu::IndexedFetchLayout> layouts;
+    std::map<Pair, gpu::IndexedCaptureLayout> layouts;
     size_t index_budget = gpu::generic_vertex_budget;
-    size_t read_budget = 128ull << 20;
+    static constexpr size_t read_limit = 128ull << 20;
+    size_t read_budget = read_limit;
     size_t table_budget = 1ull << 20;
 
     void missing(Address base, size_t n) {
@@ -151,6 +158,8 @@ class Snapshotter {
             return {};
         }
         if (live) exclude_agc_descriptor(live->descriptor, base, n);
+        if (live && live->chain && live->chain->overlaps(base,n))
+            throw gpu::Error{"indexed_segment_input_alias",0,base,n,"resource"};
         auto first = data.upper_bound(base);
         if (first != data.begin()) {
             auto prev = std::prev(first);
@@ -253,7 +262,7 @@ class Snapshotter {
         return p ? Pair{slot,(*p)[0],slot+1,(*p)[1]} : Pair{};
     }
 
-    const gpu::IndexedFetchLayout* layout(const Registers& state, Word slot) const {
+    const gpu::IndexedCaptureLayout* layout(const Registers& state, Word slot) const {
         const auto it = layouts.find(program_pair(state,slot));
         return it == layouts.end() ? nullptr : &it->second;
     }
@@ -294,7 +303,8 @@ class Snapshotter {
                     });
                 if (!verified) return;
                 gpu::Resource h{r.header,{image.begin(),image.end()}};
-                if (auto l = gpu::indexed_fetch_layout(h,slot,key[1],key[3]))
+                if (auto l = gpu::indexed_capture_layout(h,slot,key[1],key[3]);
+                    l && (!l->extended_words || independent_vm))
                     layouts.emplace(key,std::move(*l));
                 else if (slot == 0xc8 && shader_owner && shader_owner(r.header,image.size(),false) &&
                          shader_owner(r.code,n,true) && gpu::program_detail::read_field(h,8,8)) {
@@ -485,7 +495,8 @@ class Snapshotter {
 
     // Restrict pointer chasing to the same descriptor encodings consumed by
     // the generic GPU views. A random scalar pair is not a guest allocation.
-    void bindings(const Registers& state, bool compute, Word count = 0, bool indexed = false) {
+    void bindings(const Registers& state, bool compute, Word count = 0, bool indexed = false,
+                  size_t draw = 0) {
         for (Word slot : services::Shader::program_registers)
             if (slot && (slot == 0x20c) == compute) program(state, slot);
         const auto resource = at<1>(state.sh, 0x213);
@@ -533,25 +544,21 @@ class Snapshotter {
         const auto empty = empty_fetches.find(program_pair(state,0xc8));
         const bool inactive = !compute && !indexed && empty != empty_fetches.end() &&
                               at<2>(state.sh,0x8a) == empty->second;
-        const auto vertex = indexed ? layout(state,0xc8) : nullptr;
+        const auto primitive = indexed ? layout(state,0xc8) : nullptr;
+        const auto vertex = primitive ? &primitive->direct : nullptr;
         const auto pixel = indexed ? layout(state,8) : nullptr;
-        for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
-            if ((bank == 0x240) != compute || (bank == 0x8c && inactive)) continue;
-            // COMPUTE_PGM_RSRC2 limits live user SGPRs. A short launch
-            // must not complete a descriptor with an inherited tail.
-            const auto declared = bank == 0x8c ? vertex : bank == 0xc ? pixel : nullptr;
-            const Word bound = declared ? user_count(state,bank-1) :
-                               compute && resource ? (resource->front() >> 1) & 31 : 32;
+        auto scan_bank = [&](Word bank, const Registers::Bank& words,
+                             const gpu::IndexedFetchLayout* declared, Word bound) {
             for (Word i = 0; i + 4 <= bound; i += 4) {
                 if (declared && !declared->direct_buffers[i] && !declared->direct_images[i]) continue;
-                const auto desc = at<4>(state.sh, bank + i);
+                const auto desc = at<4>(words, bank + i);
                 if (!desc) continue;
                 auto& d = *desc;
                 const auto stride = d[1] >> 16;
                 const auto address = pointer(d) & 0xffffffffffffull;
                 auto image_words = [&] {
                     return i + 8 <= bound && (!declared || declared->direct_images[i])
-                        ? at<8>(state.sh, bank + i) : std::nullopt;
+                        ? at<8>(words, bank + i) : std::nullopt;
                 };
                 // Display draws consume exactly one four-column matrix at
                 // the head of the eight-word vertex user bank. A matching
@@ -574,6 +581,30 @@ class Snapshotter {
                         else missing(address,bytes);
                         continue;
                     }
+                }
+                // Capture only declared pixel inputs. Unknown controls
+                // continue through the ordinary descriptor checks below.
+                if (indexed_inputs && indexed && bank==0xc && declared && declared->direct_images[i] &&
+                    ((d[3]==0xd0900fac && (d[1]&~0xc00000ffu)==(50u<<20)) ||
+                     (d[3]==0x90500204 && (d[1]&~0xc00000ffu)==(1u<<20)))) {
+                    const auto image=image_words();
+                    if (!image) throw gpu::Error{"invalid_indexed_standard_input",draw};
+                    const auto [base,bytes]=gpu::indexed_standard_input(*image,draw).plane;
+                    // Only the paused independent executor has a journal
+                    // consumer for a complete, mapped direct array. Other
+                    // captures still need a self-contained snapshot.
+                    if (borrow_arrays && &words==&state.sh && (*image)[3]==0xd0900fac) {
+                        if (!mappings.gpu_readable(engine,base,bytes))
+                            throw gpu::Error{"unreadable_indexed_array",draw,base,bytes,"resource"};
+                        result.arrays.push_back({draw,i,*image});
+                        continue;
+                    }
+                    // A dynamic index can reach any layer. Never substitute
+                    // slice zero or expand the submission snapshot budget.
+                    if (bytes>read_limit)
+                        throw gpu::Error{"indexed_sample_array_budget",draw,base,bytes,"resource"};
+                    fetch(base,bytes);
+                    continue;
                 }
                 if (declared && declared->direct_images[i] && d[3] == 0x90900f2e) {
                     if (auto image = image_words()) {
@@ -626,14 +657,49 @@ class Snapshotter {
                     fetch(address, size_t(stride) * d[2]);
                 } else if (auto image = image_words();
                            image && (d[3] == 0x91b00fac || d[3] == 0x91b0022c)) {
-                    if (independent_vm && bank == 0xc && pixel && pixel->direct_images[i] &&
-                        (*image)[6] && ordered_dcc_sample(state,*pixel,bound,*image)) continue;
+                    if (independent_vm && bank == 0xc && pixel && !pixel->extended_words &&
+                        declared->direct_images[i] && (*image)[6] &&
+                        ordered_dcc_sample(state,*declared,bound,*image)) continue;
                     try {
                         auto t = gpu::tiled_image_geometry(*image, gpu::TiledFormatPolicy::compiled);
                         fetch(t.address, t.size);
                     } catch (const gpu::Error&) { missing((address << 8) & 0xffffffffffffull, 4); }
                 }
             }
+        };
+        for (Word bank : {0x0cu, 0x4cu, 0x8cu, 0x10cu, 0x240u}) {
+            if ((bank == 0x240) != compute || (bank == 0x8c && inactive)) continue;
+            // COMPUTE_PGM_RSRC2 limits live user SGPRs. A short launch
+            // must not complete a descriptor with an inherited tail.
+            const auto declared = bank == 0x8c ? vertex : bank == 0xc && pixel ? &pixel->direct : nullptr;
+            const Word bound = declared ? user_count(state,bank-1) :
+                               compute && resource ? (resource->front() >> 1) & 31 : 32;
+            if (bank != 0xc || !pixel || !pixel->extended_words) {
+                scan_bank(bank,state.sh,declared,bound);
+                continue;
+            }
+            const auto slot = pixel->pointer_slot;
+            const auto ptr = at<2>(state.sh,bank+slot);
+            const size_t bytes = 4 * pixel->extended_words;
+            if (!ptr || slot+2 > bound || !pointer(*ptr) || pointer(*ptr)%4 ||
+                pointer(*ptr) > (Address{1}<<48)-bytes)
+                throw gpu::Error{"invalid_indexed_extended_pointer",draw};
+            for (Word i=0; i<32; i+=4) {
+                if (declared->direct_images[i] && (i+8 > bound || !at<8>(state.sh,bank+i)))
+                    throw gpu::Error{"invalid_indexed_extended_bank",draw};
+                if ((declared->direct_buffers[i] || declared->direct_samplers[i]) &&
+                    (i+4 > bound || !at<4>(state.sh,bank+i)))
+                    throw gpu::Error{"invalid_indexed_extended_bank",draw};
+            }
+            scan_bank(bank,state.sh,declared,bound);
+            const auto table = fetch(pointer(*ptr),bytes);
+            if (table.empty()) continue; // fetch recorded the missing range
+            // Materialize before walking any descriptors. A subsequent
+            // fetch may replace the span containing the table itself.
+            Registers::Bank extended;
+            for (Word i=0; i<pixel->extended_words; ++i)
+                std::memcpy(&extended[bank+i],table.data()+4*i,4);
+            scan_bank(bank,extended,&pixel->extended,pixel->extended_words);
         }
         if (compute) return;
         // Legacy observation without a primitive program uses the old
@@ -722,7 +788,8 @@ class Snapshotter {
         auto offset = at<1>(state.uc, 0x24a);
         auto user = at<8>(state.sh, 0x8c);
         if (!primitive || !resource || !topology || topology->front() != 4 || !offset) return;
-        const auto declared = layout(state,0xc8);
+        const auto primitive_layout = layout(state,0xc8);
+        const auto declared = primitive_layout ? &primitive_layout->direct : nullptr;
         const auto bound = user_count(state,0x8b);
         if (declared) {
             if (declared->buffers+2 > bound || declared->attributes+2 > bound) return;
@@ -768,6 +835,7 @@ class Snapshotter {
         const auto op = (p[0] >> 8) & 255;
         const size_t n = p.size();
         auto addr = [&](size_t at) { return pointer(p.subspan(at)); };
+        const auto packet_offset = active_buffers.empty() ? size_t(p.data()-submission.commands.words.data()) : 0;
         auto write = [&](Word slot, Word value) {
             if (slot >= 0x400) return;
             if (op == 0x69 || op == 0x9f) state.cx[slot] = value;
@@ -856,11 +924,11 @@ class Snapshotter {
             break;
         case 0x27:
             if (n == 6) indices(state, addr(2), 0, p[4], true);
-            bindings(state, false, 0, true);
+            bindings(state, false, 0, true, packet_offset);
             break;
         case 0x35:
             if (n == 5) indices(state, state.index_base, p[2], p[3], true);
-            bindings(state, false, 0, true);
+            bindings(state, false, 0, true, packet_offset);
             break;
         case 0x2d: bindings(state, false, p[1]); break;
         case 0x24: case 0x25: case 0x2c: case 0x38: {
@@ -885,6 +953,14 @@ class Snapshotter {
             // Missing controls in a partial snapshot are checked at bind time.
             if (indexed_inputs && !copy_inputs && active_buffers.empty()) {
                 const auto control = at<1>(state.sh, 0x213);
+                // A complete direct buffer bank may describe a block move.
+                // Snapshot only program evidence here. Resolve all buffer
+                // ranges after authenticating the actual compute shader.
+                if (op == 0x15 && control && control->front() == block_move_resource2 &&
+                    at<2>(state.sh,0x20c) && at<16>(state.sh,0x240)) {
+                    program(state,0x20c);
+                    break;
+                }
                 if (control && control->front() != copy_resource2 && control->front() != 0x90 &&
                     control->front() != 0xb98) {
                     const auto offset = size_t(p.data() - submission.commands.words.data());
@@ -980,7 +1056,8 @@ class Snapshotter {
         const auto& root = submission.commands;
         const auto offset = size_t(words.data() - root.words.data());
         try {
-            const auto steps = decode_scoped_graphics_sync(words.first(count),root.address + offset*4);
+            const auto base = live->chain ? live->chain->address(offset,count) : root.address + offset*4;
+            const auto steps = decode_scoped_graphics_sync(words.first(count),base);
             uint64_t released = 0;
             for (const auto& step : steps) {
                 if (step.kind == SyncStep::release) released = step.value;
@@ -1042,6 +1119,11 @@ public:
         return indexed_dependencies();
     }
 
+    CapturedResources independent_dependencies(const services::ScopedVm& vm) {
+        borrow_arrays = true;
+        return indexed_dependencies(0,0,&vm);
+    }
+
     CapturedResources display_dependencies(const services::ScopedVm& vm, size_t draw, size_t dispatch) {
         display_vm = &vm;
         return indexed_dependencies(draw,dispatch);
@@ -1086,6 +1168,7 @@ public:
 // PS5S remains a bounded diagnostic projection. Neither the projection nor
 // the complete inventory establishes executable state or write authority.
 class IndexedLiveInventory {
+    std::optional<IndexedCommandChain> segments;
     gpu::SubmissionCapture frame;
     resource_detail::IndexedProvenance proof;
     std::vector<gpu::Resource> overflow;
@@ -1094,8 +1177,16 @@ class IndexedLiveInventory {
     IndexedLiveInventory(cpu::Engine& engine, const services::ScopedMap& mappings,
             const services::ScopedShader& shaders, const gpu::SubmissionCapture& root,
             uint64_t descriptor, const services::ScopedVm& vm, bool independent,
-            size_t draw, size_t dispatch, resource_detail::ShaderOwner owner)
-        : frame(root), proof{descriptor,mappings.generation(),{}} {
+            size_t draw, size_t dispatch, resource_detail::ShaderOwner owner,
+            std::optional<IndexedCommandChain> chain)
+        : segments(std::move(chain)), frame(root), proof{descriptor,mappings.generation(),{}} {
+        if (segments) {
+            if (segments->root()!=root.commands || independent || draw || dispatch)
+                throw gpu::Error{"invalid_indexed_segment_root",0};
+            segments->verify(engine,mappings,descriptor);
+            proof.chain=&*segments;
+            frame.commands=segments->commands();
+        }
         ScopedResourceState fresh;
         resource_detail::Snapshotter scan(engine,mappings,frame,shaders,fresh,nullptr,&proof,std::move(owner));
         auto extra = independent ? scan.indexed_dependencies(0,0,&vm)
@@ -1121,7 +1212,8 @@ public:
     static IndexedLiveInventory capture(cpu::Engine& engine, const services::ScopedMap& mappings,
             const services::ScopedShader& shaders, const gpu::SubmissionCapture& root,
             uint64_t descriptor, const services::ScopedVm& vm, bool independent,
-            size_t draw = 0, size_t dispatch = 0, resource_detail::ShaderOwner owner = {}) {
+            size_t draw = 0, size_t dispatch = 0, resource_detail::ShaderOwner owner = {},
+            std::optional<IndexedCommandChain> chain = {}) {
         if (root.origin != gpu::Origin::live || root.queue_id != 1 || !root.commands.address ||
             !root.resources.empty() || !root.vertex.words.empty() || !root.fragment.words.empty() ||
             (independent && (draw || dispatch)))
@@ -1129,12 +1221,13 @@ public:
         // Validate size and freshness before copying or following any pointers.
         validate_agc_submission(engine,root,descriptor);
         return IndexedLiveInventory(engine,mappings,shaders,root,descriptor,vm,independent,draw,dispatch,
-                                    std::move(owner));
+                                    std::move(owner),std::move(chain));
     }
 
     const gpu::SubmissionCapture& diagnostic() const & { return frame; }
     std::span<const gpu::Snapshot> memory() const & { return views; }
 
+    const IndexedCommandChain* chain() const { return proof.chain; }
     uint64_t descriptor() const { return proof.descriptor; }
     uint64_t mapping_generation() const { return proof.generation; }
     const std::set<IndexedOperand>& operands() const & { return proof.operands; }
@@ -1146,6 +1239,7 @@ public:
             const services::ScopedVm& vm, const resource_detail::ShaderOwner& owned) const {
         using Source = IndexedOperand::Source;
         if (mappings.generation() != proof.generation) throw gpu::Error{"stale_scoped_mapping",0};
+        if (segments) segments->verify(engine,mappings,proof.descriptor);
         for (const auto& [address,bytes,source] : proof.operands) {
             bool ok = false;
             switch (source) {
@@ -1191,7 +1285,8 @@ public:
     // Recheck the same submission while paused, before consuming its inputs.
     // This does not replace shader verification or journal commit checks.
     void validate(cpu::Engine& engine) const {
-        validate_agc_submission(engine,frame,proof.descriptor);
+        if (segments) segments->verify_bytes(engine);
+        else validate_agc_submission(engine,frame,proof.descriptor);
         std::array<uint8_t,4096> scratch;
         for (const auto& [address,data] : views) {
             for (size_t at = 0; at < data.size();) {

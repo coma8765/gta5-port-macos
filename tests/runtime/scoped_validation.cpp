@@ -151,24 +151,25 @@ int main() {
     sample(8, 1118, 3);
     check(!has(R"("previous_event":1116,)") && !has(R"("previous_event":1117,)"));
     struct Reader {
-        unsigned reads{};
-        cpu::JumpState jump_state(unsigned id) {
+        mutable unsigned reads{};
+        std::optional<cpu::PreservedGprs> observe_preserved_gprs(unsigned id) const {
             ++reads;
+            if (id == 9) return std::nullopt;
             if (id != 8) throw std::runtime_error("unavailable");
-            return {1, 2, 3, 4, 5};
+            return cpu::PreservedGprs{1, 2, 3, 4, 5};
         }
     } reader;
-    auto observe = [&](const cpu::Exit& e, bool fresh, bool eager, unsigned id = 8) {
-        return ScopedValidation::sample_preserved(reader, id, e, fresh, eager);
+    auto observe = [&](const cpu::Exit& e, bool fresh, unsigned id = 8) {
+        return ScopedValidation::sample_preserved(reader, id, e, fresh);
     };
-    check(!observe(service, true, false) && !observe(service, false, true));
-    check(!observe(cancelled, true, true));
-    cpu::Exit rejected{cpu::Reason::fault, {}, "unknown_service"};
-    check(!observe(rejected, true, false) && reader.reads == 0);
-    const auto bank = observe(service, true, true);
+    check(!observe(service, false) && !observe(exit, false));
+    check(!observe(cancelled, true) && reader.reads == 0);
+    const auto bank = observe(service, true);
     check(bank && *bank == std::array<uint64_t, 5>{1, 2, 3, 4, 5});
-    check(observe(exit, true, false) == bank && !observe(service, true, true, 9));
-    check(reader.reads == 3);
+    cpu::Exit rejected{cpu::Reason::fault, {}, "unknown_service"};
+    check(observe(exit, true) == bank && observe(rejected, true) == bank);
+    const auto missing = observe(service, true, 9);
+    check(!missing && !observe(exit, true, 10) && reader.reads == 5);
     v.boundary();
     v.select(8, service, 1119, 0, true, bank);
     v.boundary();
@@ -178,7 +179,7 @@ int main() {
     text = report("unresolved_call");
     check(has(R"("preserved":{"previous_event":1119,"u64":{"zero":0,"changed":21,"decrement":20},"u32":{"zero":1,"changed":21,"decrement":21})"));
     v.boundary();
-    v.select(8, service, 1122, 0, true); // missing sample breaks only the extra bank
+    v.select(8, service, 1122, 0, true, missing); // missing sample breaks only the extra bank
     v.boundary();
     v.select(8, service, 1123, 0, true, bank);
     text = report("unresolved_call");

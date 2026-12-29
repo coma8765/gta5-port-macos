@@ -56,6 +56,8 @@ int main(int argc, char** argv) try {
     constexpr uint8_t load[]{
         0xc5,0xfe,0x6f,0x07,      // vmovdqu ymm0,[rdi]
         0xc5,0xfe,0x6f,0x4f,32,   // vmovdqu ymm1,[rdi+32]
+        0x48,0x89,0xfb,           // mov rbx,rdi
+        0x49,0x89,0xc7,           // mov r15,rax
         0x48,0x83,0xc0,1, 0xcc,0xc3
     };
     constexpr uint8_t resume[]{
@@ -98,6 +100,10 @@ int main(int argc, char** argv) try {
         check(a.reason == reason && state(a) == state(b),"dispatch state");
         return b;
     };
+    auto preserved = [&](unsigned i) {
+        const PreservedGprs expected{data + 256*i, 0, 0, 0, 0x20+i};
+        check(trial->observe_preserved_gprs(ids[i]) == expected, "worker preserved GPRs");
+    };
     auto args = [&](unsigned id) {
         check(std::bit_cast<uint64_t>(ref->scalar_args(id)) == std::bit_cast<uint64_t>(trial->scalar_args(id)),
               "scalar arguments");
@@ -108,6 +114,7 @@ int main(int argc, char** argv) try {
     for (unsigned i=0; i<ids.size(); ++i) {
         auto id = ids[i];
         auto trap = compare(id,Reason::service);
+        preserved(i);
         args(id);
         const float result = i ? -2.75f : -0.0f;
         std::memcpy(expected[i].data(),&result,4);
@@ -128,6 +135,8 @@ int main(int argc, char** argv) try {
         // Resume at the linked ADD/RET, preserving dirty vector state.
         compare(id,Reason::budget,3);
         check(compare(id,Reason::service).trap_pc == after+1,"continuation");
+        preserved(0);
+        preserved(i);
         args(id);
     }
     // First update a saved context while the worker's bank is still live.
@@ -140,6 +149,7 @@ int main(int argc, char** argv) try {
     for (unsigned i : {1u,0u}) {
         auto id = ids[i];
         check(compare(id,Reason::service).trap_pc == after+sizeof(resume)-1,"fallback");
+        preserved(i);
         std::array<uint8_t,68> a{},b{};
         ref->read(data+256*i+64,a);
         trial->read(data+256*i+64,b);

@@ -76,11 +76,14 @@ void shared_reads() {
     const cpu::GpuWriteRange fence{ticket,8,12};
     check(engine->defer_gpu_writes({&fence,1},[&] {
         ++joins;
+        check(!engine->observe_preserved_gprs(thread), "observation during retirement");
         check(get(ticket) == 11,"provisional value inside callback");
         put(ticket,13);
     }),"virtual fence");
     const auto poll = engine->run(thread,64,std::chrono::steady_clock::now()+std::chrono::seconds(3));
     check(poll.reason == cpu::Reason::service && poll.state.rax == 12 && !joins,"guest ticket poll");
+    check(engine->observe_preserved_gprs(thread).has_value() && !joins, "observation retired GPU work");
+    check(!engine->Engine::observe_preserved_gprs(thread), "unsupported observation");
     (void)get(ticket+8);
     check(!joins && get(ticket) == 13 && joins == 1,"host ticket publication");
     engine->finish_gpu_writes();

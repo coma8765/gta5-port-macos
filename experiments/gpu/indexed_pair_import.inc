@@ -38,8 +38,9 @@ void check_indexed_abi(const CompiledModule& module, NSDictionary* abi) {
             sizes |= size;
             reserve(b->kind,index,b->count,31);
         } else if (!vertex && !size && b->kind == Kind::sampled_image && b->role == Role::guest_images &&
-                   [@"sampled_image" isEqual:r[@"type"]] && b->image_shape == 1 &&
-                   [@"2d" isEqual:r[@"shape"]] && [@"float" isEqual:r[@"sample_scalar"]]) {
+                   [@"sampled_image" isEqual:r[@"type"]] && [@"float" isEqual:r[@"sample_scalar"]] &&
+                   ((b->image_shape == 1 && [@"2d" isEqual:r[@"shape"]]) ||
+                    (b->image_shape == 2 && [@"2d_array" isEqual:r[@"shape"]]))) {
             reserve(b->kind,index,b->count,128);
         } else if (!vertex && !size && b->kind == Kind::sampler && b->role == Role::guest_samplers &&
                    [@"sampler" isEqual:r[@"type"]]) {
@@ -51,6 +52,8 @@ void check_indexed_abi(const CompiledModule& module, NSDictionary* abi) {
         if (b->guest_descriptor.size() != stride*b->count) fail("indexed_pair_descriptor_size");
         for (size_t i = 0; i < b->guest_descriptor.size(); i += stride) {
             const auto d = std::span(b->guest_descriptor).subspan(i,stride);
+            if (b->kind == Kind::sampled_image && b->image_shape == 2 && (d[3]>>28)!=13)
+                fail("indexed_pair_binding_mismatch");
             if (std::ranges::all_of(d,[](Word v){return !v;}) ||
                 (b->kind == Kind::storage_buffer && !d[0] && !(d[1]&65535)))
                 fail("indexed_pair_empty_descriptor");

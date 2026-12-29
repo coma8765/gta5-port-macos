@@ -15,6 +15,11 @@ namespace ps5::cpu {
 struct Registers {
     uint64_t rip{}, rsp{}, fs{}, rax{}, rdi{}, r11{}, rsi{}, rdx{}, rcx{}, r8{}, r9{}, rbp{};
 };
+// Preserved GPRs outside the ordinary exit (which includes RBP and RSP).
+struct PreservedGprs {
+    uint64_t rbx{}, r12{}, r13{}, r14{}, r15{};
+    bool operator==(const PreservedGprs&) const = default;
+};
 // Additional SysV state for a paused guest's setjmp service. RBP and
 // the stack pointer are already part of the ordinary service exit.
 struct JumpState {
@@ -152,6 +157,11 @@ struct Engine {
             unmap_data(address, size);
             throw;
         }
+    }
+    // Paused owner only. Never spill or access guest memory. Decline if
+    // the complete current bank cannot be observed for this worker.
+    [[nodiscard]] virtual std::optional<PreservedGprs> observe_preserved_gprs(unsigned) const {
+        return std::nullopt;
     }
 };
 // Initializers and exit handlers use fresh registers on the session owner.
