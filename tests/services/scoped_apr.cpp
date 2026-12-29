@@ -204,6 +204,11 @@ services::AprReadBudget automatic_apr_reads() {
     check(options.apr_read_budget() == AprReadBudget::ordinary);
     options.apply_automatic_defaults();
     check(options.apr_read_budget() == AprReadBudget::automatic && !options.large_mappings);
+    for (auto native : {Checkpoints{.load="previous", .native_checkpoint=true},
+                        Checkpoints{.save="next", .native_checkpoint=true, .initialized=true}}) {
+        native.apply_automatic_defaults();
+        check(native.apr_read_budget() == options.apr_read_budget());
+    }
     Checkpoints extended{.extended_mappings=true};
     extended.apply_automatic_defaults();
     check(extended.apr_read_budget() == AprReadBudget::ordinary);
@@ -214,6 +219,54 @@ services::AprReadBudget automatic_apr_reads() {
         check(checkpoint.apr_read_budget() == AprReadBudget::ordinary);
     }
     return options.apr_read_budget();
+}
+
+// Four maximum reads total exactly 16 GiB. Missing IDs stop before staging.
+void automatic_boundary(services::AprReadBudget budget) {
+    using namespace services;
+    Memory memory;
+    struct Source final : Tree {
+        mutable unsigned attempts{};
+        content::Bytes read(std::string_view, uint64_t, size_t) const override {
+            ++attempts;
+            return {42};
+        }
+    } source;
+    GuestFiles files(source);
+    ScopedApr apr(files,nullptr,nullptr,budget);
+    constexpr uint64_t object=64, commands=96, ticket=224, paths=240, id=248;
+    using Packet = std::array<uint32_t,5>;
+    std::array<Packet,5> reads;
+    reads.fill(Packet{0x428,UINT32_MAX,99,512,0});
+    reads.front() = Packet{0x428,0,0,512,0};
+    static_assert(commands + sizeof(reads) <= ticket);
+    std::memcpy(memory.data.data()+commands,reads.data(),sizeof(reads));
+    memory.put(object,uint64_t(sizeof(reads))<<32);
+    memory.put(object+8,uint64_t(sizeof(reads))<<32);
+    memory.put(object+16,commands);
+    memory.put(paths,256);
+    memory.text(256,"/app0/dir/a");
+    check(!apr.dispatch("WT-5NKy42fw",memory,{.rdi=paths,.rsi=1,.rdx=id}) && !memory.get(id));
+    const auto& [submit,with_id,with_result,wait]=scoped_apr_submit_nids;
+    auto issue = [&] { return apr.dispatch(with_id,memory,{.rdi=object,.rdx=ticket}); };
+    const auto before = memory.data;
+    try {
+        issue();
+        throw std::logic_error("APR accepted 16 GiB plus one byte");
+    } catch (const AprReadBudgetError& error) {
+        check(memory.data == before && !source.attempts);
+        runtime::live_profile::ScopedValidation validation;
+        validation.apr_read_budget = error;
+        std::ostringstream report;
+        validation.report(report,error.what(),1,0);
+        check(report.str().find(R"("apr_read_budget":{"ordinal":5,"requested_bytes":4294967296,"remaining_bytes":4294967295,"limit_bytes":17179869184})") != std::string::npos);
+    }
+    // Skip the leading one-byte read, keeping all four maximum packets.
+    memory.put(object,uint64_t(sizeof(reads)-sizeof(Packet))<<32);
+    memory.put(object+8,uint64_t(sizeof(reads)-sizeof(Packet))<<32);
+    memory.put(object+16,commands+sizeof(Packet));
+    check(!issue() && memory.get(ticket)==1);
+    check(apr.dispatch(wait,memory,{.rdi=memory.get(ticket)})==0x80020002);
 }
 
 void large_reads(services::AprReadBudget budget) {
@@ -305,12 +358,10 @@ void large_reads(services::AprReadBudget budget) {
     check(!issue(ordinary) && memory.get(ticket)==1);
     install(128*mib,128*mib,1);
     check(!issue(expanded) && memory.get(ticket)==1 && status(expanded)==0x80020002);
-    constexpr uint64_t cap = 1ULL << 32;
-    install(cap/2,cap/2+1);
-    refused(automatic, R"("apr_read_budget":{"ordinal":2,"requested_bytes":2147483649,"remaining_bytes":2147483648,"limit_bytes":4294967296})");
-    install(cap,0,1);
+    constexpr uint64_t max_read = 1ULL << 32;
+    install(max_read,0,1);
     check(!issue(automatic) && memory.get(ticket)==1 && status(automatic)==0x80020002);
-    install(cap/2,cap/2,1);
+    install(max_read/2,max_read/2,1);
     check(!issue(automatic) && status(automatic)==0x80020002);
     install(257*mib);
     check(!issue(automatic) && status(automatic)==0x8002000e && !source.consumed && !memory.writes);
@@ -598,5 +649,6 @@ int main() {
     m.writable = false;
     rejects([&] { call(submit, object, 0); }, "apr_write_address_denied");
     check(m.get<uint64_t>(last) == value);
+    automatic_boundary(automatic);
     consecutive_reads();
 }
