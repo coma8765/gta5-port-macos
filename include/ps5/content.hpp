@@ -33,8 +33,9 @@ Bytes read_snapshot(const Tree&, std::string_view path, uint64_t size,
 struct PackageVersions {
     std::string content, sdk, required_system;
 };
-// Ordinary app directories take precedence. For a split install, open
-// its parent to expose source/{eboot.bin,sce_module} alongside app0/*.
+// Open the parent of an app0 and patch0-union pair for a read-only overlay.
+// Otherwise ordinary app directories take precedence over split installs,
+// which expose source/{eboot.bin,sce_module} alongside app0/*.
 // Optional diagnostics on unsupported FIH/LIH input only. No launch authority.
 std::shared_ptr<const Tree> open_tree(const std::filesystem::path&,
                                      std::optional<PackageVersions>* versions = nullptr);

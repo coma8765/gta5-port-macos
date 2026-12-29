@@ -253,13 +253,25 @@ void validate_playgo_scenario(std::span<const uint8_t> bytes, uint16_t expected_
     throw std::runtime_error("invalid_playgo_metadata");
 }
 
-Application describe(const Tree& tree) {
+static Bytes metadata_bytes(const Tree& tree) {
     constexpr std::string_view path = "sce_sys/param.json";
-    auto info = tree.stat(path);
-    if (!info) throw std::runtime_error("missing_metadata");
+    const auto info = tree.stat(path);
+    if (!info) return {};
     if (info->directory || !info->size || info->size > (1 << 20)) invalid();
-    auto raw = tree.read(path, 0, info->size);
-    auto data = Parser({reinterpret_cast<const char*>(raw.data()), raw.size()}).parse();
+    return tree.read(path, 0, info->size);
+}
+
+// A patch can contain just a few assets, without an entry or metadata.
+std::string detail::directory_title(const Tree& tree) {
+    const auto raw = metadata_bytes(tree);
+    if (raw.empty()) return {};
+    return Parser(View{raw}.text(0, raw.size())).parse().field("titleId");
+}
+
+Application describe(const Tree& tree) {
+    const auto raw = metadata_bytes(tree);
+    if (raw.empty()) throw std::runtime_error("missing_metadata");
+    auto data = Parser(detail::View{raw}.text(0, raw.size())).parse();
     Application app;
     app.entry = data.field("entry", "eboot.bin");
     app.title_id = data.field("titleId");

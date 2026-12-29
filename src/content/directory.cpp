@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>
+#include <map>
 #include <set>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -96,9 +97,30 @@ bool same_file(const struct stat& initial, const struct stat& current) {
 #endif
 }
 
+// Both lookups and directory enumeration use the same exact-name union.
+// Identical names select the patch. Case-only aliases remain ambiguous.
+struct Location {
+    int selected, lower = -1;
+};
+
+std::map<std::string, Location> merged_names(int patch, int app) {
+    std::map<std::string, Location> index;
+    std::set<std::string> folded;
+    for (const auto& name : names(patch)) {
+        index.emplace(name, Location{patch});
+        folded.insert(detail::fold(name));
+    }
+    for (const auto& name : names(app)) {
+        auto [it, inserted] = index.emplace(name, Location{app});
+        if (!inserted) it->second.lower = app;
+        else if (folded.contains(detail::fold(name))) throw std::runtime_error("duplicate_name");
+    }
+    return index;
+}
+
 class Directory final : public Tree {
     Handle root;
-    std::optional<Handle> modules;
+    std::optional<Handle> modules, lower;
 
     // A split install exports exactly two names from source. Never fall
     // back to the other directory if a lookup fails.
@@ -110,19 +132,38 @@ class Directory final : public Tree {
         return modules && from_source(path) ? modules->fd : root.fd;
     }
 
-    std::optional<Entry> resolve(Handle& file, std::string_view path) const {
+    std::optional<Entry> resolve(Handle& file, std::string_view path,
+                                 std::optional<Handle>* inherited = nullptr) const {
         detail::validate(path);
+        std::optional<Handle> app;
+        if (lower) app.emplace(dup(lower->fd));
         std::string name;
         while (!path.empty()) {
             auto slash = path.find('/');
             name = path.substr(0, slash);
-            // macOS may silently case-fold a direct openat lookup.
-            auto entries = names(file.fd);
-            if (!std::binary_search(entries.begin(), entries.end(), name)) return {};
-            file.descend(child(file.fd, name));
+            if (app) {
+                auto entries = merged_names(file.fd, app->fd);
+                auto it = entries.find(name);
+                if (it == entries.end()) return {};
+                const auto location = it->second;
+                file.descend(child(location.selected, name));
+                // Only two directories merge. A patch file hides the entire
+                // lower subtree, even when the caller requests a deeper path.
+                if (location.lower != -1 && attributes(file.fd, name).directory) {
+                    app->descend(child(location.lower, name));
+                    if (!attributes(app->fd, name).directory) app.reset();
+                } else app.reset();
+            } else {
+                // macOS may silently case-fold a direct openat lookup.
+                auto entries = names(file.fd);
+                if (!std::binary_search(entries.begin(), entries.end(), name)) return {};
+                file.descend(child(file.fd, name));
+            }
             if (slash == path.npos) break;
+            if (lower && !attributes(file.fd, name).directory) return {};
             path.remove_prefix(slash + 1);
         }
+        if (inherited && app) inherited->emplace(dup(app->fd));
         return attributes(file.fd, name);
     }
 
@@ -174,8 +215,13 @@ public:
     };
 
     explicit Directory(int fd) : root(dup(fd)) {}
-    Directory(int app, int source) : Directory(app) {
-        modules.emplace(dup(source));
+    enum class Layout { split, overlay };
+    Directory(int app, int other, Layout layout) : Directory(layout == Layout::overlay ? other : app) {
+        if (layout == Layout::overlay) {
+            lower.emplace(dup(app));
+            return;
+        }
+        modules.emplace(dup(other));
         for (const auto& name : names(root.fd))
             if (from_source(detail::fold(name))) throw std::runtime_error("duplicate_name");
         auto entry = stat("eboot.bin"), libs = stat("sce_module");
@@ -188,8 +234,16 @@ public:
     }
     std::vector<Entry> list(std::string_view path) const override {
         Handle dir(dup(base(path)));
-        if (!resolve(dir, path)) throw std::runtime_error("missing_path");
+        std::optional<Handle> app;
+        if (!resolve(dir, path, &app)) throw std::runtime_error("missing_path");
         std::vector<Entry> entries;
+        if (app) {
+            for (const auto& [name, location] : merged_names(dir.fd, app->fd)) {
+                Handle file(child(location.selected, name));
+                entries.push_back(attributes(file.fd, name));
+            }
+            return entries;
+        }
         for (const auto& name : names(dir.fd)) {
             if (modules && path.empty() && from_source(detail::fold(name)))
                 throw std::runtime_error("duplicate_name");
@@ -309,10 +363,37 @@ Bytes ImageFile::read(const std::function<void(const Bytes&)>& digest) const {
 
 static std::shared_ptr<const Tree> directory_tree(const Handle& file) {
     const auto entries = names(file.fd);
-    auto has = [&](const char* name) { return std::binary_search(entries.begin(), entries.end(), name); };
+    auto has = [&](const std::string& name) { return std::binary_search(entries.begin(), entries.end(), name); };
+    // A dump can also have loose, older files at its root. A unique pair
+    // takes priority. Never discover siblings outside the selected directory.
+    std::string base, patch;
+    for (const auto& name : entries) {
+        if (name != "app0" && !(name.size() > 5 && name.ends_with("-app0"))) continue;
+        auto pair = [&](const std::string& update) {
+            if (!has(update)) return;
+            if (!patch.empty()) throw std::runtime_error("ambiguous_patch_source");
+            base = name;
+            patch = update;
+        };
+        pair(name + "-patch0-union");
+        if (name == "app0") pair("patch0-union");
+    }
+    if (!patch.empty()) {
+        Handle app(child(file.fd, base)), update(child(file.fd, patch));
+        if (!attributes(app.fd, base).directory || !attributes(update.fd, patch).directory)
+            throw std::runtime_error("invalid_patch_source");
+        const auto title = base == "app0" ? std::string{} : base.substr(0, base.size() - 5);
+        const auto original = detail::directory_title(Directory(app.fd));
+        const auto replacement = detail::directory_title(Directory(update.fd));
+        if ((!original.empty() && !replacement.empty() && original != replacement) ||
+            (!title.empty() && ((!original.empty() && original != title) ||
+                                (!replacement.empty() && replacement != title))))
+            throw std::runtime_error("patch_title_mismatch");
+        return std::make_shared<Directory>(app.fd, update.fd, Directory::Layout::overlay);
+    }
     if (!has("eboot.bin") && !has("sce_sys") && has("app0") && has("source")) {
         Handle app(child(file.fd, "app0")), source(child(file.fd, "source"));
-        return std::make_shared<Directory>(app.fd, source.fd);
+        return std::make_shared<Directory>(app.fd, source.fd, Directory::Layout::split);
     }
     return std::make_shared<Directory>(file.fd);
 }

@@ -135,6 +135,15 @@ a supported package.
 The worker checks CPU qualification on each attempt. A verified diagnostic
 boundary does not mean a frame has been displayed.
 
+For an extracted update, open the parent folder containing `<titleId>-app0/`
+and `<titleId>-app0-patch0-union/`. The loader also recognizes `app0/` paired
+with `patch0-union/` or `app0-patch0-union/`. It merges directories recursively
+and reads each file from the patch when present, falling back to the base for
+missing files such as `sce_sys/param.json`. Both folders stay unchanged.
+A matching pair takes priority over loose files in the parent. Multiple pairs
+or conflicting title IDs cause an error. Open the base folder directly to
+use the original files.
+
 For an earlier diagnostic stop, select **5C · First import**. Choose the first 5D
 mode to return from `_init_env`, or **Register atexit** for the extended
 preparation checks and the stop before `DT_INIT`. Choose **Execute DT_INIT** to run through
