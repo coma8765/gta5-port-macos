@@ -130,18 +130,34 @@ void sparse_maps(cpu::Engine& engine, bool automatic) {
     install(first);
     install(second);
     check(maps.mapped_bytes() == 4106223616ull);
-    // The direct-only allowance must not wrap the remaining PRT budget.
+    // One pooled page is available above the extended profile threshold.
     const auto pool = ScopedMap::large_budget;
     check(!direct.allocate_range(memory, {.rdi=pool, .rsi=pool + page, .rdx=page,
                                           .rcx=page, .r9=slot + 8}, true));
+    const auto base = ScopedVm::base + pool + page;
+    constexpr auto attrs = 12 | (0xf2ull << 32);
     ScopedPrt prt(maps, direct);
-    const auto base = ScopedVm::base + pool;
-    check(!prt.stage({25, base, page}, base, page));
-    check(prt.stage({26, base, page, 12 | (0xf2ull << 32), 1019}, base, page) ==
-          (automatic ? exhausted : 0));
+    check(!prt.stage({25, base, 2*page}, base, 2*page));
+    check(!prt.stage({26, base, page, attrs, 1019}, base, 2*page));
+    prt.commit(engine, maps);
+    check(maps.mapped_bytes() == first + second + page && engine.gpu_writable(base, page));
+    check(maps.query_mappings().back().physical == pool);
+    const auto before = maps.generation();
+    ScopedPrt empty(maps, direct);
+    check(empty.stage({26, base+page, page, attrs, 1019}, base, 2*page) == exhausted);
+    check(maps.generation() == before && maps.mapped_bytes() == first + second + page);
+    check(!engine.gpu_writable(base+page, page) && maps.sparse_ranges().size() == 1);
+    ScopedPrt release(maps, direct);
+    check(!release.stage({28, base, page}, base, 2*page));
+    release.commit(engine, maps);
+    check(maps.mapped_bytes() == first + second && !engine.gpu_writable(base, page));
+    check(maps.sparse_ranges().size() == 1 && maps.sparse_ranges().front().size == 2*page);
     install(ScopedMap::large_budget - first - second);
     check(maps.mapped_bytes() == ScopedMap::large_budget);
     const auto generation = maps.generation();
+    ScopedPrt full(maps, direct);
+    check(full.stage({26, base, page, attrs, 1019}, base, 2*page) == exhausted);
+    check(!engine.gpu_writable(base, page) && maps.sparse_ranges().front().size == 2*page);
     auto unexpected = [](auto, auto) -> bool { throw std::logic_error("budget not checked"); };
     check(maps.map(engine, {.rdi=slot, .rsi=page, .rdx=3, .rcx=0x10}, unexpected, unexpected) == exhausted);
     check(maps.generation() == generation && maps.mapped_bytes() == ScopedMap::large_budget);

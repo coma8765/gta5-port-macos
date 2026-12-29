@@ -179,9 +179,10 @@ In a checked Release build, run `build/ps5_live "$SOURCE"` with a package
 or extracted directory. Both inputs use the common session. Add `--auto OPTIONS`
 to supply session options, or use `--prepare-session` to check startup without
 executing the guest. Automatic launch keeps the expanded heap and allows up to
-8 GiB of cumulative virtual backing for direct mappings on demand. Other
-service limits stay unchanged. Use `--extended-mappings` to retain the 3 GiB
-cap or `--large-mappings` for the full large profile. It looks for prepared shaders in
+8 GiB of shared backing for direct mappings, committed PRT pages and shader
+storage. Sparse views consume no backing. PRT undo stays capped at 256 MiB.
+Use `--extended-mappings` to retain the 3 GiB cap or `--large-mappings` for the full
+large profile. It looks for prepared shaders in
 `optimized/` beside the build directory unless given `--shader-library DIR`.
 Checkpoint runs retain their explicit mapping and shader settings.
 
