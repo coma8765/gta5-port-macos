@@ -107,6 +107,32 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(spilled('0f b6 c1'), {FIRST, SECOND})
         self.assertFalse(spilled('0f b6 d1'))
         self.assertFalse(spilled('66 0f b6 c1'))
+        self.assertEqual(spilled('8b 01'), {FIRST, SECOND})  # MOV EAX, [RCX]
+        self.assertFalse(spilled('48 8b 01'))  # MOV RAX, [RCX]
+        self.assertFalse(spilled('8b 11'))     # MOV EDX, [RCX]
+        self.assertFalse(spilled('89 01'))     # MOV [RCX], EAX
+        self.assertFalse(spilled('8b 01 66 89 c8'))  # partial alias
+
+    def test_normalized_index_survives_independent_setup(self):
+        # LEA EDI, [RCX-4] zero-extends the index for the 64-bit table load.
+        def normalized(prefix):
+            return switch(prefix=prefix, guard='83 ff 03 77')
+
+        code = normalized('8d 79 fc 48 c7 c6 ff ff ff ff 45 31 c9')
+        self.assertEqual(self.starts(code), {FIRST, SECOND})
+        self.assertEqual(self.starts(normalized('31 cf')), {FIRST, SECOND})  # XOR EDI, ECX
+        rows = discover(code, BASE, BASE, providers=(targets,))
+        blocks, _, _ = inventory(rows, len(rows))
+        self.assertIn(BASE + FIRST, blocks)
+        self.assertIn(BASE + SECOND, blocks)
+        self.assertNotIn(BASE + EXTRA, blocks)
+        jump = blocks[BASE][-1][2][1]  # guard fallthrough
+        self.assertEqual(blocks[jump][-1][0].mnemonic, 'jmp')
+        self.assertEqual(blocks[jump][-1][2], [])  # still dynamic
+        for prefix in ('48 8d 79 fc', '8d 79 fc 48 89 f7', '8d 79 fc 66 89 f7',
+                       '8d 79 fc 48 0f 45 fe', '8d 79 fc 48 31 f7', '8d 71 fc 45 31 c9'):
+            with self.subTest(prefix=prefix):
+                self.assertFalse(self.starts(normalized(prefix)))
 
     def test_scheduled_switch_preserves_all_address_inputs(self):
         def scheduled(extra='', prefix='89 cf 0f 45 fe'):
