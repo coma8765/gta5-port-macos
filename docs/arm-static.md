@@ -1,0 +1,71 @@
+# Static compilation after selection
+
+Acceptance contract for #1241. Reserve PS5_EXPERIMENT_ARM_STATIC=1 as
+the single opt-in for S6. The signed precompiled control runs today.
+Keep first-touch compilation and automatic PGO off in both arms.
+
+## Shared pipeline
+
+| Stage | Existing implementation | Required control |
+| --- | --- | --- |
+| Selection | apps/macos/main.mm selectSource and run, SourceSession.mm, StartupModes.hpp, Runner.mm | Extend cold-only identity handling to bind selection generation and source digest. The relocated RX digest is separate. Test stale selection. |
+| Automatic | experiments/live/main.cpp launch_live, run_live_session, prepare_scoped_entry | Require arm_session_active after prepare_arm_session. The scoped caller can continue after refusal today. Fail required static admission before guest execution. |
+| Discovery | tools/arm_native.py inventory, lower, continuations | Supply verified rows from bytes without changing trained input. Reuse the loop below. |
+| Graphs | native_graph.py select and native_graph_emit.py emit | Share graph construction. Trace selection drops edges with fewer than two hits. Never invent visits. Require real roots and positive region charges on a linked fixture in S3. |
+| Generation | arm_native.py emit and src/cpu/native_programs.cmake | Reuse compiled services, page bridges, graph offsets, frame and data offsets and state transfer where proven. Record exclusions. Keep Clang settings and Program descriptor shared. |
+| Admission | native_program.hpp and arm_native.cpp Program::compatible, Dispatcher::validate_generation and admit | Pin ABI 1, generator 1, owner graph format 2 and checked scalar v1. Match the complete immutable image digest including gaps, spans and bridges. Use a fresh dispatcher per selection. Test wrong images and remapping. |
+| Execution | fexcore.cpp run_native, arm_native.cpp Dispatcher::run and execute_resolved | Reuse Bank, direct tail calls, owned_lookup for dynamic targets, checked step and re-entry. No new mode branch inside dispatch. Verify retirement against the reference engine. |
+| Memory and services | arm_host_spans.hpp, Machine::try_service and CheckedEngine::invoke_scalar | Reuse native memory and service fixtures. Preserve grants, GPU fences and precise faults. Never replay INT3 for a pending RET. Join workers before releasing code. |
+
+The single-image descriptor admits at most 64 MiB below 2^47. Reject
+unsupported layouts explicitly. Generated blocks depend on the host's
+private Machine and calling convention. Warm metadata requires prebuilt
+bindings. S4 must prove loading in a signed worker. PS5_FEX_STATIC_HEADER
+selects a different backend.
+
+## Signed control
+
+Use clean arm64 Release, patched FEX and Unicorn, generator Python
+dependencies, BUILD_TESTING, PS5_CPU, PS5_FEXCORE, PS5_FEX_CHECKED_IR and
+PS5_ARM_NATIVE_FIXTURE enabled, and PS5_CPU_AUTO_PGO disabled. Unicorn
+requires access to the host cache line size.
+
+```sh
+cmake --build "$BUILD" --target native_owner_test native_differential_test
+codesign --verify --strict "$BUILD/native_owner_test"
+ctest --test-dir "$BUILD" -R '^cpu.native_(owner|differential)$' --no-tests=error --output-on-failure
+```
+
+Use LOOP from tests/cpu/native_owner.py at 0x1900000. Start EAX at
+0xffffffff, EDX at 1 and ECX at 31. Require 124 generated instructions
+in one productive entry, zero checked calls and a service trap at +10.
+Reject the identical checked-only result as native evidence. Test changed
+bytes and split mappings independently. Only the trained control may read
+the synthetic profile. This proves retirement, not graph coverage.
+
+## Frozen comparison protocol
+
+1. Pin revision, image digest, inputs, dependencies, options and cache paths
+   privately. Use signed arm64 Release workers on the same host on AC power.
+   Keep the trained program as control. Give static preparation an empty
+   cache without traces, profiles, warm hints or prior artifacts.
+2. Timestamp selection, compilation, usable program, admission, retirement
+   and first flip. Include discovery, generation, Clang, linking, signing
+   and loading in cold preparation. ARM_WARM includes its compile time
+   and excludes external builds. Test warm reopen and A to B to A.
+3. Verify Automatic via `--window SOURCE --auto`. Its scoped renderer disables
+   async GPU. Separately use tools/fex_bench.py with `--async-gameplay`
+   and identical realtime arguments for both arms. Confirm lag one and
+   Animal Well output through return 1940. Report first return separately
+   from gameplay returns 1822 through 1940 inclusive (119 frames as in #1099).
+4. Use PS5_ARM_OUTER_CLOCK and tools/arm_outer_clock.py with detailed timing
+   off. CPU upper includes runtime and prefix. Add handlers, capture,
+   publication and residual host wait once. Exclude calibrated GPU execution
+   inside waits. Never add nested engine timers. Publish mean, median, p95,
+   maximum and violation counts against #1250.
+5. Separately enable PS5_ARM_DISPATCH_STATS, generated dispatch metadata and
+   PS5_FEX_TIMING=1. Require admission, ARM_OWNER runs and positive ARM_NATIVE
+   entries, charges and blocks. Inspect validation, rejections, ARM_LINKS,
+   ARM_REGIONS and ARM_DISPATCH. Use tools/arm_runtime_criteria.py for checked
+   attempts divided by productive ARM entries plus checked attempts including
+   zero-progress retries. Publish only aggregate evidence.
