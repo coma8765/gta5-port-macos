@@ -79,6 +79,9 @@ class Dispatcher {
 public:
     uint64_t probes{}, entries{}, charges{}, blocks{}, validations{}, rejected{}, ticks{};
     // Cumulative owner diagnostics. No per-site state or frame resets.
+#ifdef PS5_ARM_CHECKED_AUDIT
+    bool audit{};
+#endif
     struct Progress {
         uint64_t missing{}, zero{}, steps{}, reentries{}, dynamic_misses{}, refusals{};
     } progress;

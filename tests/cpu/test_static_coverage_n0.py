@@ -68,8 +68,27 @@ class N0Test(unittest.TestCase):
         self.assertEqual(sites['discovered'], [BASE + i for i in (0, 2, 5, 8, 10)])
         self.assertEqual(sites['lowered'], sites['discovered'][:-1])
         self.assertEqual(sites['emitted'], sites['lowered'])
+        self.assertEqual(sites['public_entries'], [pc for pc, _ in sites['block_lengths']])
+        self.assertIn(BASE, sites['public_entries'])
         with self.assertRaises(ValueError):
             static_inventory(header, bytes(len(LOOP)), BASE)
+
+    def test_ordinary_and_resumed_guards(self):
+        from arm_native import emit, inventory
+        from native_owner import BASE, LOOP
+        blocks, spans, _ = inventory([dict(pc=BASE, hex=LOOP.hex(), retired=1)], 1)
+        header = self.run_dir / 'guards.hpp'
+        for observed in (set(), {BASE + 2}):
+            lines = emit(blocks, spans, observed, offsets={}, data_offsets=True,
+                         arm_runtime=True, image=(BASE, LOOP))
+            header.write_text('\n'.join(lines) + '\n')
+            result = static_inventory(header, LOOP, BASE)
+            expected = {pc: 1 for pc in result['emitted']} if observed else {BASE: 4}
+            self.assertEqual(dict(result['block_lengths']), expected)
+        # An interior must name its own containing block.
+        header.write_text(header.read_text().replace(f', r{BASE}}},', f', r{BASE+2}}},'))
+        with self.assertRaises(ValueError):
+            static_inventory(header, LOOP, BASE)
 
     def test_bad_input(self):
         with self.assertRaises(ValueError):
