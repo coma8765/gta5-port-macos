@@ -1,5 +1,6 @@
 """Reachability and inventory tests using synthetic x86-64 bytes only."""
 from inspect import signature
+from itertools import chain, repeat
 from io import BytesIO
 from pathlib import Path
 import sys
@@ -180,6 +181,21 @@ class StaticProgram(unittest.TestCase):
         blocks, spans, _ = inventory(rows, len(rows))
         self.assertEqual(set(blocks), {BASE, BASE+2})
         self.assertEqual([(pc, data.hex()) for pc, data in spans], [(BASE, '90'), (BASE+2, '31c0c3')])
+
+    def test_independent_metadata_and_provider_limits(self):
+        # Repeated proposals still spend the row budget before deduplication.
+        def batch(count):
+            return chain(repeat((1, 'relative'), count - 1), [(2, 'init+symbol')])
+
+        rows = self.rows('c3 c3 c3', seeds=batch(1_000_000),
+                         providers=[lambda *_: batch(500_000)])
+        self.assertEqual([r['sources'] for r in rows],
+                         [('entry',), ('relative',), ('init+symbol',)])
+        with self.assertRaisesRegex(ValueError, 'too many static seeds'):
+            self.rows('c3 c3 c3', seeds=batch(1_000_001))
+        with self.assertRaisesRegex(ValueError, 'too many static seeds'):
+            self.rows('c3 c3 c3', providers=[lambda *_: batch(500_000),
+                                             lambda *_: [(0, 'extra')]])
 
     def test_expanded_instruction_budget(self):
         for operation in (discover, audit):
