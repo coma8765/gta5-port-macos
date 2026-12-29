@@ -128,6 +128,13 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
         // Split between a user-bank update and a later draw. Keep the
         // descriptor on the parent and all scratch references in the child.
         const auto first=scoped_detail::scan_indexed(root,true).draws.at(101);
+        // A terminal continuation restores compute users while an indexed
+        // draw is pending. It must neither launch a grid nor change its input.
+        words.insert(words.begin()+first,14,0);
+        words[first]=0xc00c7600;
+        words[first+1]=0x240;
+        words[first+2]=73;
+        nop+=14;
         const auto count=words.size()-first;
         check(count<=tile/4 && first < nop+launch.size());
         map(child,tile);
@@ -219,7 +226,7 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
           completion.reserve(slot).slot_ticket == 2 && audit.shared_flips == 1 && !audit.specialized_attempts);
     check(registers.vertex_present[0] && registers.vertex[0] == matrix &&
           registers.pixel_present[0] && registers.pixel[0] == texture>>8 &&
-          registers.present[0] && registers.words[0] == image>>8);
+          registers.present[0] && registers.words[0] == (segmented ? 73u : image>>8));
     check(load(image)==0x4747474747474747ull && load(marker) == 7 && load(label) == 23 && load(label+16) == 42 &&
           load(mask) == UINT64_MAX);
 
