@@ -33,6 +33,7 @@
 namespace ps5::runtime::live_profile {
 struct CapturedResources {
     std::vector<gpu::Resource> overflow;
+    size_t logical_collisions{};
     std::vector<gpu::BufferRange> missing;
     const char* first_failure = "missing_indexed_dependency";
     std::vector<IndexedArrayUse> arrays;
@@ -153,6 +154,12 @@ class Snapshotter {
         result.missing.push_back({base, n});
     }
 
+    // Joining a display chain does not extend the physical root. PS5S
+    // still requires disjoint serialized buffers, so retain any colliding
+    // backing only in the live inventory. Independent compiler inputs must
+    // remain self-contained and never use this projection.
+    bool display_chain() const { return live && live->chain && display_vm; }
+
     // Requests can be repeated, nested or partially overlapping. Never
     // merge adjacent allocations. Never authorize a read from an address
     // alone, including references embedded in descriptor or index tables.
@@ -213,6 +220,12 @@ class Snapshotter {
         for (const auto* buf : {&submission.commands, &submission.vertex, &submission.fragment}) {
             if (!live && lo >= buf->address && hi - buf->address <= buf->words.size() * 4)
                 return {reinterpret_cast<const uint8_t*>(buf->words.data()) + (base - buf->address), n};
+            if (buf == &submission.commands && display_chain()) {
+                // Check the entire union as well as each individual read.
+                if (live->chain->overlaps(lo,length))
+                    throw gpu::Error{"indexed_segment_input_alias",root_offset,lo,length,"resource"};
+                continue;
+            }
             if (aliases(buf->address, buf->words.size() * 4)) {
                 missing(base, n);
                 return {};
@@ -1212,9 +1225,14 @@ public:
             }
             // A PS5S v1 resource descriptor is an address plus a byte count.
             auto size = bytes.size() + 12;
-            if (size <= available && submission.resources.size() < gpu::max_submission_resources) {
-                submission.resources.push_back({address, std::move(bytes)});
+            if (size <= available && submission.resources.size()+result.logical_collisions < gpu::max_submission_resources) {
                 available -= size;
+                const auto& cmd = submission.commands;
+                if (display_chain() && address < cmd.address+cmd.words.size()*4 &&
+                    cmd.address < address+bytes.size()) {
+                    ++result.logical_collisions;
+                    result.overflow.push_back({address,std::move(bytes)});
+                } else submission.resources.push_back({address, std::move(bytes)});
             } else {
                 if (project && !result.graphics_overflow)
                     result.graphics_overflow = gpu::BufferRange{address,bytes.size()};
@@ -1297,6 +1315,7 @@ public:
     std::span<const gpu::Snapshot> memory() const & { return views; }
 
     const IndexedCommandChain* chain() const { return proof.chain; }
+    bool exceeds_projection_budget() const { return extra.overflow.size() > extra.logical_collisions; }
     uint64_t descriptor() const { return proof.descriptor; }
     uint64_t mapping_generation() const { return proof.generation; }
     const std::set<IndexedOperand>& operands() const & { return proof.operands; }

@@ -59,9 +59,18 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
     std::vector<IndexedPassBindings> passes;
     const bool independent = !plan.handle && !plan.draws.empty();
     auto next_raster = mixed || (independent && inventory && inventory->chain())
-        ? indexed_queue.pending(*inventory) : indexed_queue.pending(capture,independent);
+        ? indexed_queue.pending(*inventory) : indexed_queue.pending(capture,independent,inventory);
     std::vector<ScopedIndexedDraw> ordinary;
-    if (!mixed) ordinary = scoped_indexed_draws(capture, plan.handle, plan.index, target, width, height,
+    // Keep the shader owners alive through encoding. A segmented display
+    // can have inputs in the logical continuation but outside every packet.
+    std::optional<MixedIndexedBindings> display;
+    if (inventory && !mixed && plan.handle && inventory->chain()) {
+        display.emplace(inventory_draws(*inventory,target,width,height));
+        if (!display->prefix.empty() || display->plan.draws != plan.draws)
+            throw std::runtime_error("mismatched_indexed_inventory");
+        final_sh = std::move(display->final_sh);
+        ordinary = std::move(display->display);
+    } else if (!mixed) ordinary = scoped_indexed_draws(capture, plan.handle, plan.index, target, width, height,
         &final_sh, plan.dispatches, plan.offscreen_draw ? &pass : nullptr,
         independent ? &passes : nullptr);
     const auto& draws = mixed ? mixed->display : ordinary;
@@ -217,7 +226,7 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
                                                              false,0,0,std::ref(owned),std::move(chain));
         if (!selection.mixed_display()) {
             const auto& frame=inventory.diagnostic();
-            if (frame.resources.size()!=inventory.memory().size())
+            if (inventory.exceeds_projection_budget())
                 throw gpu::Error{"indexed_dependency_overflow",0};
             const auto plan=plan_scoped_indexed(inventory);
             return execute(frame,&inventory,plan);

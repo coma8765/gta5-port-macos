@@ -123,10 +123,11 @@ public:
 
     // Ordinary work must continue when the optional context observer
     // cannot prove the successor. Independent and mixed draws require it.
-    IndexedRasterQueue pending(const gpu::SubmissionCapture& capture, bool independent) const {
+    IndexedRasterQueue pending(const gpu::SubmissionCapture& capture, bool independent,
+                               const IndexedLiveInventory* inventory = nullptr) const {
         if (!tools) return {};
         try {
-            return raster.pending(capture);
+            return inventory ? raster.pending(*inventory) : raster.pending(capture);
         } catch (const gpu::Error&) {
             if (independent) throw;
             return {};
