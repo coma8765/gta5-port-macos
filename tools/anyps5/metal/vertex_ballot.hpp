@@ -52,7 +52,7 @@ inline void lower_vertex_ballots(std::vector<uint32_t>& words) {
     });
     if (!ballot) return;
 
-    Id u{}, entry{};
+    Id u{}, boolean{}, entry{};
     std::unordered_map<Id, Id> constants;
     std::unordered_map<Id, unsigned> references;
     std::vector<Inst> code;
@@ -62,6 +62,7 @@ inline void lower_vertex_ballots(std::vector<uint32_t>& words) {
             entry = a[2];
         }
         if (op == OpMemoryModel) require(a.size() == 3 && a[1] == AddressingModelLogical);
+        if (op == OpTypeBool && a.size() == 2) boolean = a[1];
         if (op == OpTypeInt && a.size() == 4 && a[2] == 32 && !a[3]) u = a[1];
         if (op == OpConstant && a.size() == 4 && a[1] == u) constants[a[2]] = a[3];
         if (op == OpDecorate || op == OpMemberDecorate) {
@@ -84,6 +85,15 @@ inline void lower_vertex_ballots(std::vector<uint32_t>& words) {
     auto match = [&](size_t i, Op op, unsigned n) {
         return i < code.size() && code[i][0] == ((n << 16) | op);
     };
+    std::unordered_set<Id> helpers;
+    for (size_t i = 0; i < code.size(); ++i) {
+        if (!match(i, OpFunction, 5) || code[i][2] == entry) continue;
+        const auto id = code[i][2];
+        const size_t begin = ++i;
+        while (i < code.size() && !match(i, OpFunctionEnd, 1)) ++i;
+        if (i < code.size() && vertex_read_helper(std::span(code).subspan(begin, i-begin), literal))
+            helpers.insert(id);
+    }
     // Consume a whole pattern only if none of its intermediates escape.
     // Preserve the final boolean's ID and every downstream use.
     const size_t start = code.front().data() - module.data();
@@ -94,6 +104,25 @@ inline void lower_vertex_ballots(std::vector<uint32_t>& words) {
     };
     struct Mask { Id high, predicate; };
     std::unordered_map<Id, Mask> masks;
+    // Account for the definition and every consumer of each removed word.
+    // A pair may feed multiple own-bit reads and further pair intersections.
+    std::unordered_map<Id, unsigned> accounted;
+    auto remember = [&](Id low, Id high, Id pred) {
+        masks.emplace(low, Mask{high, pred});
+        accounted[low] = accounted[high] = 1;
+    };
+    auto consume = [&](Id low, Id high) {
+        require(masks.contains(low) && masks.at(low).high == high);
+        ++accounted[low];
+        ++accounted[high];
+        return masks.at(low).predicate;
+    };
+    auto intersect = [&](Inst low, Inst high, Id left, Id right) {
+        require(boolean && low[1] == u && high[1] == u);
+        // The low word's original ID is free once its uses are proved.
+        out.insert(out.end(), {(5u << 16) | OpLogicalAnd, boolean, low[2], left, right});
+        remember(low[2], high[2], low[2]);
+    };
     Id block{};
     for (size_t i = 0; i < code.size();) {
         const auto* a = code.data()+i;
@@ -101,11 +130,23 @@ inline void lower_vertex_ballots(std::vector<uint32_t>& words) {
         if (Op(a[0][0] & 65535) == OpGroupNonUniformBallot) {
             require(match(i, OpGroupNonUniformBallot, 5) && literal(a[0][3], ScopeSubgroup) &&
                     references[a[0][2]] == 3);
-            for (Id k : {0u, 1u}) {
-                require(match(i+1+k, OpCompositeExtract, 5) && a[1+k][1] == u &&
-                        a[1+k][3] == a[0][2] && a[1+k][4] == k && references[a[1+k][2]] == 2);
+            auto extract = [&](size_t n, Id k) {
+                require(match(i+n, OpCompositeExtract, 5) && a[n][1] == u &&
+                        a[n][3] == a[0][2] && a[n][4] == k);
+            };
+            extract(1, 0);
+            if (match(i+2, OpBitwiseAnd, 5)) {
+                // The compiler may intersect each word immediately after extraction.
+                extract(3, 1);
+                require(match(i+4, OpBitwiseAnd, 5) && a[2][4] == a[1][2] && a[4][4] == a[3][2] &&
+                        references[a[1][2]] == 2 && references[a[3][2]] == 2);
+                intersect(a[2], a[4], consume(a[2][3], a[4][3]), a[0][4]);
+                i += 5;
+                continue;
             }
+            extract(2, 1);
             if (match(i+3, OpBitwiseOr, 5) && a[3][3] == a[1][2] && a[3][4] == a[2][2]) {
+                require(references[a[1][2]] == 2 && references[a[2][2]] == 2);
                 // !any(!!P) may skip a pure region whose results for !P
                 // are precisely the bypass values. No other vote use is safe.
                 require(i >= 2 && match(i-2, OpLogicalNot, 4) && match(i-1, OpLogicalNot, 4) &&
@@ -115,13 +156,19 @@ inline void lower_vertex_ballots(std::vector<uint32_t>& words) {
                         references[a[3][2]] == 2 && references[a[4][2]] == 2 && references[a[5][2]] == 2 &&
                         match(i+6, OpSelectionMerge, 3) &&
                         masked_vertex_selection(module.subspan(a[6].data()-module.data()), block,
-                                                a[-2][3], a[5][2]));
+                                                a[-2][3], a[5][2], helpers));
                 copy(a[4], a[0][4]);
                 i += 5;
             } else {
-                masks.emplace(a[1][2], Mask{a[2][2], a[0][4]});
+                remember(a[1][2], a[2][2], a[0][4]);
                 i += 3;
             }
+        } else if (match(i, OpBitwiseAnd, 5) && masks.contains(a[0][3])) {
+            require(match(i+1, OpBitwiseAnd, 5));
+            const Id left = consume(a[0][3], a[1][3]);
+            const Id right = consume(a[0][4], a[1][4]);
+            intersect(a[0], a[1], left, right);
+            i += 2;
         } else if (match(i, OpLoad, 4) && a[0][3] == lane) {
             // ((lane < 32 ? low : high) >> (lane & 31)) & 1
             require(a[0][1] == u && match(i+1, OpULessThan, 5) && a[1][3] == a[0][2] &&
@@ -132,15 +179,14 @@ inline void lower_vertex_ballots(std::vector<uint32_t>& words) {
                     match(i+5, OpBitwiseAnd, 5) && a[5][3] == a[4][2] && literal(a[5][4], 1) &&
                     match(i+6, OpINotEqual, 5) && a[6][3] == a[5][2] && literal(a[6][4], 0));
             for (unsigned k = 0; k < 6; ++k) require(references[a[k][2]] == (k ? 2 : 3));
-            copy(a[6], masks.at(a[2][4]).predicate);
-            masks.erase(a[2][4]);
+            copy(a[6], consume(a[2][4], a[2][5]));
             i += 7;
         } else {
             out.insert(out.end(), a[0].begin(), a[0].end());
             ++i;
         }
     }
-    require(masks.empty());
+    for (auto [id, count] : accounted) require(count > 1 && references[id] == count);
     words.swap(out);
 }
 }
