@@ -3,6 +3,11 @@
 #include "runtime/native_unwind.hpp"
 
 namespace ps5::runtime {
+// Match arm_static.MAX_METADATA_PROPOSALS. Keep the previous packing
+// threshold so already supported inputs produce identical cache bytes.
+inline constexpr size_t native_seed_limit = 1'000'000;
+inline constexpr size_t separate_source_limit = 500'000;
+
 // Private, deterministic input to arm_static.discover. Only inspect_main's
 // checked snapshot is used. A proposal never resolves a runtime binding.
 inline std::string native_seeds(const NativeText& text) {
@@ -52,7 +57,7 @@ inline std::string native_seeds(const NativeText& text) {
         bool first = true;
         for (size_t i = 0; i < std::size(names); ++i) {
             if (!(mask & (1u << i))) continue;
-            if (!first) out += proposals > native_seed_limit ? "+" : "\n" + prefix;
+            if (!first) out += proposals > separate_source_limit ? "+" : "\n" + prefix;
             out += names[i];
             first = false;
         }

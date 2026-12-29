@@ -6,7 +6,7 @@
 #include <map>
 
 namespace ps5::runtime {
-inline constexpr size_t native_seed_limit = 500000;
+inline constexpr size_t native_unwind_limit = 500000;
 
 // Accept only the x86-64 v1 zR layout. Check the binary search table against
 // independently walked record boundaries and PC-relative FDE ranges. Never
@@ -38,7 +38,7 @@ inline std::string_view unwind_starts(const NativeText& text, auto add) {
     // pcrel/sdata4, udata4 count, datarel/sdata4 pairs. The segment can
     // include bytes beyond the counted table, including the records themselves.
     const auto count = word(header + 8);
-    if (word(header) != 0x3b031b01 || !count || count > native_seed_limit ||
+    if (word(header) != 0x3b031b01 || !count || count > native_unwind_limit ||
         count > (h.filesz - 12) / 8) return unsupported;
     uint64_t pos;
     if (!relative(header + 4, header + 4, pos) || pos >= data.size() ||
