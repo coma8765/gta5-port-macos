@@ -3,6 +3,7 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,52 @@ def report(command, source, code=0):
     doc = json.loads(result.stdout.decode("utf-8"))
     require(doc["schema_version"] == 1 and doc["executed"] is False, "static schema")
     return doc
+
+
+def package_inspection(path):
+    versions = dict(contentVersion="02.003.004", sdkVersion="0x0123456789abcDEF",
+                    requiredSystemSoftwareVersion="0x1200000000000000")
+    data = json.dumps(dict(versions, titleId="private")).encode()
+    base, table, param = 300 << 20, 0x2100, 0x2200
+
+    def probe(*, payload=data, flags=0, extra=0, offset=param, other=bytes(32),
+              count=2, start=table, location=base, body_size=0x1000, expected=None):
+        with path.open("wb") as f:
+            f.write(b"\x7fFIH")
+            f.seek(16)
+            f.write(struct.pack("<QQ", 65536, base - 65536))
+            f.seek(0x58)
+            f.write(struct.pack("<Q", location))
+            f.seek(base)
+            f.write(struct.pack(">4s12xI4xI4xQQ", b"\x7fCNT", count, start, 0x2000, body_size))
+            f.seek(base + table)
+            entry = struct.pack(">6I8x", 0x2000, 0, flags, extra, offset, len(payload))
+            f.write(entry + other)
+            f.seek(base + param)
+            f.write(payload)
+            f.truncate(base + 0x3000)
+        doc = report("inspect", path, 1)
+        require(doc["status"] == "fail" and doc["last_stage"] == "none"
+                and doc["reason"] == "unsupported_fih_package", "package refusal changed")
+        require(doc.get("package_versions") == expected and "private" not in str(doc)
+                and "executable_sha256" not in doc, "unsafe package diagnostics")
+
+    probe(expected=versions)
+    require("package_versions" not in report("check", path, 1), "check read metadata")
+    probe(flags=0x80000000)
+    probe(extra=1)
+    probe(other=struct.pack(">6I8x", 0x2000, 0, 0, 0, param, len(data)))
+    probe(other=struct.pack(">6I8x", 1, 0, 0x80000000, 0, param - 1, 2))
+    probe(count=0xffffffff)
+    probe(start=0xfffffffe)
+    probe(offset=table)
+    probe(offset=0x2fff)
+    probe(location=2**64 - 1)
+    probe(body_size=2**64 - 1)
+    probe(payload=data[:-1])
+    probe(payload=data[:-1] + b',"sdkVersion":"0x0000000000000000"}')
+    probe(payload=data.replace(b"02.003", b"02.0/3"))
+    probe(payload=data.replace(b"0x12", b"0xyz"))
 
 
 def check(source):
@@ -170,6 +217,8 @@ def appendix(source):
 
 
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        package_inspection(Path(tmp) / "package")
     root = Path(sys.argv[2])
     expected = json.loads((Path(__file__).resolve().parents[2] / "tools/fixtures/expected.json").read_text())
     for name in ("A", "B"):

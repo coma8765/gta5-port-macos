@@ -433,8 +433,9 @@ void check(Json& j, const content::Tree& tree, const std::string& entry,
 
 Report preflight(const std::filesystem::path& source, Request request, const loader::LinkOptions& options) {
     string_view stage = "none";
+    std::optional<content::PackageVersions> versions;
     try {
-        auto tree = content::open_tree(source);
+        auto tree = content::open_tree(source, request == Request::inspect ? &versions : nullptr);
         stage = "source_opened";
         auto app = content::describe(*tree);
         stage = "identified";
@@ -463,6 +464,12 @@ Report preflight(const std::filesystem::path& source, Request request, const loa
         j << R"(,"last_stage":)";
         j.quote(stage);
         j << R"(,"reason":)"; j.quote(error_code(e));
+        if (versions) {
+            j << R"(,"package_versions":{"contentVersion":)"; j.quote(versions->content);
+            j << R"(,"sdkVersion":)"; j.quote(versions->sdk);
+            j << R"(,"requiredSystemSoftwareVersion":)"; j.quote(versions->required_system);
+            j << "}";
+        }
         j << "}";
         return {std::move(j.data), false};
     }
