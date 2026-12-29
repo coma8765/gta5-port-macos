@@ -4,6 +4,10 @@ if(BUILD_TESTING)
     target_link_libraries(content_split_test PRIVATE ps5_content)
     add_test(NAME content.split COMMAND content_split_test)
 
+    add_executable(content_overlay_test tests/content/overlay.cpp)
+    target_link_libraries(content_overlay_test PRIVATE ps5_content)
+    add_test(NAME content.overlay COMMAND content_overlay_test)
+
     add_executable(snapshot_test tests/content/snapshot.cpp)
     target_link_libraries(snapshot_test PRIVATE ps5_content)
     add_test(NAME content.snapshot COMMAND snapshot_test)

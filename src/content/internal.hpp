@@ -79,4 +79,5 @@ struct Volume {
 PackageVersions package_versions(const Volume& volume, std::string_view magic);
 std::shared_ptr<const Tree> exfat(Volume volume);
 Source whole_files(std::shared_ptr<const Tree> tree);
+std::string directory_title(const Tree& tree);
 }

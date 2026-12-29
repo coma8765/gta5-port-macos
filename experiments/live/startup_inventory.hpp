@@ -16,6 +16,7 @@ namespace ps5::runtime::live_profile {
 inline std::string_view startup_reason(std::string_view error) {
     static constexpr std::string_view known[]{
         "missing_metadata", "invalid_metadata", "missing_entry", "invalid_entry",
+        "ambiguous_patch_source", "invalid_patch_source", "patch_title_mismatch",
         "module_read_limit", "short_module_read", "not_regular_file", "module_truncated", "self_header",
         "unsupported_wrapper", "unsupported_elf", "invalid_phdr", "invalid_segment",
         "invalid_rela", "invalid_relative", "overlapping_relocations", "relocation_scan_limit",

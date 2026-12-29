@@ -153,6 +153,18 @@ def run(tool, root):
     for source in (folder, package):
         invoke(source, pin)
         invoke(source, "", "selected_executable_changed")
+
+    # Extraction must honor the patch pin while inheriting base metadata.
+    paired = root / "paired"
+    (paired / "app0/sce_sys").mkdir(parents=True)
+    (paired / "app0/sce_sys/param.json").write_text("{}")
+    base_image = self_image()
+    (paired / "app0/eboot.bin").write_bytes(base_image)
+    (paired / "patch0-union").mkdir()
+    (paired / "patch0-union/eboot.bin").write_bytes(wrapped)
+    invoke(paired, pin)
+    invoke(paired, hashlib.sha256(base_image).hexdigest(), "selected_executable_changed")
+
     # Same-size replacement outside RX must invalidate the whole-file pin.
     entry.write_bytes(wrapped[:-1] + b"\xff")
     package.write_bytes(pack(folder))
