@@ -14,6 +14,7 @@ class ColdReport final : public cpu::cold::Trace {
     std::mutex lock;
     std::vector<Span> spans;
     std::map<std::pair<uint64_t, std::string>, Gap> gaps;
+    std::map<uint64_t,uint64_t> ordinals;
     uint64_t selected{}, dropped{};
     static bool equals(const char* key, std::string_view value) {
         const auto* p = std::getenv(key);
@@ -38,6 +39,12 @@ public:
         ++gap.count;
         gap.ns += ns;
     }
+    uint64_t site_id(uint64_t pc) override {
+        if (!pc) return 0;
+        std::lock_guard guard(lock);
+        if (ordinals.size()>=131072 && !ordinals.contains(pc)) return 0;
+        return ordinals.try_emplace(pc,ordinals.size()+1).first->second;
+    }
     ~ColdReport() override {
         if (!selected) return;
         const auto drained = cpu::cold::trace_now();
@@ -48,7 +55,7 @@ public:
             std::fprintf(stderr, "ARM_COLD_SPAN %s %llu %llu\n", s.stage, s.start, s.end);
         for (const auto& [key, gap] : gaps)
             std::fprintf(stderr, "ARM_COLD_GAP %llu %s %llu %llu\n",
-                         key.first, key.second.c_str(), gap.count, gap.ns);
+                         site_id(key.first), key.second.c_str(), gap.count, gap.ns);
     }
 };
 }
