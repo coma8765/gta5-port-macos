@@ -144,6 +144,10 @@ int main() try {
             }
             // Last legal operand, then crossing and inaccessible addresses.
             s.r[7] = end-e.width + (k == 28 ? 1 : k == 29 ? e.width : 0);
+            const bool fma = e.op.starts_with("vfm") || e.op.starts_with("vfnm");
+            // [rdi + r8*2 - 4] reaches the same boundary as [rdi]. Vary
+            // the index for the unaligned read so ignoring the SIB is visible.
+            if (fma) s.r[8] = k == 27 ? 1 : 2;
             const bool atomic = e.op.starts_with("lock ") || e.op == "xchg";
             const bool streaming = e.op.starts_with("vmovnt");
             const bool masked = e.op == "vmaskmovps" || e.op == "vpmaskmovd" || e.op == "vpmaskmovq";
@@ -163,8 +167,8 @@ int main() try {
             }
             // Test unaligned addresses entirely inside RAM, independently
             // of page crossings. MOVDQU and narrow SSE operands must retire.
-            const bool unaligned = k == 27 && e.width > 1 && (needs_alignment || e.legacy);
-            if (unaligned) s.r[7] -= e.width == 32 ? 16 : 1;
+            const bool unaligned = k == 27 && e.width > 1 && (needs_alignment || e.legacy || fma);
+            if (unaligned) s.r[7] -= needs_alignment && e.width == 32 ? 16 : 1;
             uint8_t cancel = k == 31;
             bool decline = cancel || (unaligned && needs_alignment) ||
                            (e.width && !e.relative && (k == 28 || k == 29));
@@ -177,7 +181,7 @@ int main() try {
             else if (e.width && !e.relative && (k == 28 || k == 29)) {
                 // A zero DPPS product mask still requires the entire memory operand.
                 if (e.op == "vdpps" || e.op == "vmulpd" || e.op == "vdivpd" || e.op == "vaddsubps" ||
-                    e.op == "vhaddps" || e.op.starts_with("vfm") || e.op == "vcvtdq2ps" ||
+                    e.op == "vhaddps" || fma || e.op == "vcvtdq2ps" ||
                     e.op == "vcvtdq2pd" || e.op == "vcvtps2ph" || e.op == "vcvtph2ps" ||
                     e.op.starts_with("vtest") || e.op == "vcomiss" ||
                     e.op.starts_with("vaes") || e.op == "vpmullw" || e.op == "vpabsd" ||
@@ -190,7 +194,7 @@ int main() try {
             }
             decline |= fault.has_value();
             bool mode_exit = false;
-            if (e.scoped() && k == 25) {
+            if ((e.scoped() || fma) && k == 25) {
                 s.mxcsr &= ~0x80u; // unmasked invalid must leave the entire instruction pending
                 mode_exit = decline = true;
             }
@@ -240,7 +244,8 @@ int main() try {
             uint16_t dirty{};
             auto n = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,dirty,s.flags,s.pc,1,0,0,cancel,e.scoped());
             std::memcpy(s.page.data(),page,4096);
-            const bool wrong_dirty = (masked || streaming || e.legacy) && dirty != (!decline && !e.store ? 1u << 2 : 0);
+            const bool wrong_dirty = (fma && dirty != (decline ? 0 : 1)) ||
+                ((masked || streaming || e.legacy) && dirty != (!decline && !e.store ? 1u << 2 : 0));
             if (n != unsigned(!decline) || s != expected || (decline && dirty) || wrong_dirty) {
                 std::fprintf(stderr,"%s case %u retired %llu flags %x/%x\n",e.op.data(),k,n,s.flags,expected.flags);
                 return 1;

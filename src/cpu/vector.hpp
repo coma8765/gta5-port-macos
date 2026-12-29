@@ -251,6 +251,13 @@ namespace ps5::cpu {
 // VEX3 + opcode + ModRM + SIB + disp32 + imm8.
 inline constexpr unsigned checked_vex_max_size = 11;
 
+// In the 0F38 map, bits 2:1 select the signs and bit 0 selects a scalar.
+// The hook also needs to catch candidates with an invalid prefix or length.
+inline constexpr bool is_fma3_opcode(uint8_t opcode) {
+    const auto group = opcode & 0xf8;
+    return group == 0x98 || group == 0xa8 || group == 0xb8;
+}
+
 template<class Word>
 inline bool multiply_scalar(Word& dst, Word rhs, uint32_t& mxcsr, bool accelerated) {
     // Fusing a zero of the product's sign gives one rounded multiply,
@@ -270,37 +277,29 @@ inline bool multiply_scalar(Word& dst, Word rhs, uint32_t& mxcsr, bool accelerat
 #include "vector_double.hpp"
 #include "vector_sqrt.hpp"
 
+// Order the factors and addend once, before changing signs or selecting a
+// NaN. The first factor has priority for NaN payloads in fma213_nonfinite.
+template<class Word>
+inline auto fma_operands(unsigned opcode, const Word* dst, const Word* a, const Word* b) {
+    using Inputs = std::array<const Word*, 3>;
+    switch (opcode >> 4) {
+    case 9:  return Inputs{dst, b, a}; // 132
+    case 10: return Inputs{a, dst, b}; // 213
+    default: return Inputs{a, b, dst}; // 231
+    }
+}
+
 // Both dispatchers stage the complete vector and MXCSR before publishing.
 // For scalar FMA the remaining XMM lanes come from the old destination.
-template<bool Native = false, class Word>
+template<class Word>
 inline bool fused_lanes(unsigned opcode, Word* dst, const Word* a, const Word* b,
                         unsigned count, uint32_t& mxcsr, bool accelerated, bool modes) {
     constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
     const Word product_sign_flip = opcode & 4 ? sign : 0;
     const Word addend_sign_flip = opcode & 2 ? sign : 0;
+    const auto [first, second, addend] = fma_operands(opcode, dst, a, b);
     for (unsigned i = 0; i < count; ++i) {
-        // Arrange the 132/213/231 operands before selecting a NaN or changing signs.
-        Word x = dst[i], y = a[i], z = b[i];
-        if ((opcode >> 4) == 9) { y = dst[i]; x = b[i]; z = a[i]; }
-        if ((opcode >> 4) == 11) { x = b[i]; z = dst[i]; }
-        if constexpr (Native) {
-            // The native dispatcher owns FPCR/FPSR. These grids bound the
-            // product spacing below by 2^-126 or 2^-984 and exclude overflow.
-            // Only precision can change and it must already be sticky.
-            using Float = std::conditional_t<sizeof(Word) == 8, double, float>;
-            auto fits = [](Word v) {
-                constexpr Word lo = std::bit_cast<Word>(Float(sizeof(Word) == 8 ? 0x1p-440 : 0x1p-40));
-                constexpr Word hi = std::bit_cast<Word>(Float(sizeof(Word) == 8 ? 0x1p500 : 0x1p63));
-                const auto magnitude = v & ~sign;
-                return !magnitude || magnitude - lo < hi - lo;
-            };
-            if ((mxcsr & 32) && fits(x) && fits(y) && fits(z)) {
-                dst[i] = std::bit_cast<Word>(std::fma(std::bit_cast<Float>(x ^ product_sign_flip),
-                                                    std::bit_cast<Float>(y),
-                                                    std::bit_cast<Float>(z ^ addend_sign_flip)));
-                continue;
-            }
-        }
+        Word x = second[i], y = first[i], z = addend[i];
         const auto prior = mxcsr;
         prepare_scoped_fp(modes, mxcsr, x, y, z);
         if (!fma213_nonfinite(x, y, z, mxcsr, product_sign_flip, addend_sign_flip)) {
@@ -448,10 +447,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool scalar_divide = scoped_vdivss && map == 1 && pp == 2 && !wide && opcode == 0x5e;
     const bool scalar_binary = map == 1 && pp == 2 && !wide &&
         (opcode == 0x5c || scalar_divide || ((vex3 || !direct) && (opcode == 0x58 || opcode == 0x59)));
-    const bool packed_fma = map == 2 && pp == 1 && ((opcode & 0xf9) == 0x98 ||
-        (opcode & 0xf9) == 0xa8 || (opcode & 0xf9) == 0xb8);
-    const bool scalar_fma = map == 2 && pp == 1 && !wide && ((opcode & 0xf9) == 0x99 ||
-        (opcode & 0xf9) == 0xa9 || (opcode & 0xf9) == 0xb9);
+    const bool fma = map == 2 && pp == 1 && is_fma3_opcode(opcode) && (!wide || !(opcode & 1));
     const bool round_packed = map == 3 && (wide || scoped_vdivss) && (opcode == 0x08 || opcode == 0x09);
     if (round_packed && (pp != 1 || lhs)) return {};
     const bool to_half = map == 3 && opcode == 0x1d;
@@ -612,7 +608,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if ((reciprocal && !pp && lhs) || (mask_move && direct) || (mask_float && w)) return {};
     if ((sib || extended_index) && !crypto && !round_packed && !to_half && !from_half && !reciprocal && !mask_move &&
         !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !integer_sd && !scoped_convert &&
-        !comiss && !select_fp && !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
+        !comiss && !select_fp && !scalar_binary && !scalar_double && !fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_integer && !extract && !multiply_even &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_immediate && !broadcast_half &&
         !absolute && !min_position && !average && !saturating &&
@@ -711,9 +707,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (scalar_binary || scalar_double || select_fp) {
         kind = Kind::float_lanes;
         if (pp >= 2) length = pp == 3 ? 8 : 4;
-    } else if (scalar_fma || packed_fma) {
-        kind = Kind::scalar_fma;
-        if (scalar_fma) length = w ? 8 : 4;
+    } else if (fma) {
+        kind = Kind::float_lanes;
+        if (opcode & 1) length = w ? 8 : 4;
     } else if (double_convert || double_binary) {
         if (double_convert && lhs) return {};
         if ((opcode == 0xe6 && !truncate_pd) || widen_ps) length /= 2;
@@ -984,7 +980,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             uint64_t source{};
             if (!read(bases[rm], source)) return {};
             std::memcpy(rhs.data(), &source, length);
-        } else if (!scalar_fma && !packed_fma &&
+        } else if (!fma &&
                    !read((checked_move && !wide ? UC_X86_REG_XMM0 : UC_X86_REG_YMM0) + rm, rhs)) return {};
     } else {
         uint64_t address = next;
@@ -1055,7 +1051,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             // Report the first inaccessible page for split operands. VPINSRD
             // retains the original m32 address, like VMOVD.
             if (comiss || crypto || absolute || min_position || average || saturating || (word_product && opcode == 0xd5) ||
-                dot || addsub_ps || double_binary || scalar_fma || packed_fma || float_convert || double_convert ||
+                dot || addsub_ps || double_binary || fma || float_convert || double_convert ||
                 extract || align_right || (insert_integer && length != 4) || (duplicate_float && wide) ||
                 mix_pd || merge_memory || half_store || scalar_divide || (blend_variable && opcode == 0x4c) ||
                 unpack_q || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move ||
@@ -1291,7 +1287,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     }
     // Snapshot all three sources before writing any lane. A checked memory
     // operand supplies exactly the scalar or packed width selected above.
-    if (kind == Kind::scalar_fma) {
+    if (fma) {
         auto apply = [&](auto word) -> const char* {
             using Word = decltype(word);
             alignas(uint64_t) std::array<Word, 32 / sizeof(Word)> dst{};
@@ -1301,7 +1297,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             const int inputs[]{bank + reg, bank + lhs,
                                UC_X86_REG_MXCSR, bank + rm};
             void* sources[]{dst.data(), a.data(), &mxcsr, b.data()};
-            if ((packed_fma || !try_read_scalar_regs(accelerated, uc, mxcsr, reg, dst.data(), lhs, a.data(),
+            // Direct reads supply an entire XMM register, including packed lanes.
+            if ((wide || !try_read_scalar_regs(accelerated, uc, mxcsr, reg, dst.data(), lhs, a.data(),
                                       rm, direct ? b.data() : nullptr)) &&
                 uc_reg_read_batch(uc, inputs, sources, direct ? 4 : 3) != UC_ERR_OK)
                 return "fma_state_unreadable";
@@ -1311,7 +1308,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             // classification, then restore prior sticky flags per lane.
             const bool modes = scoped_vdivss && (mxcsr & 0x8040u);
             if ((mxcsr & ~(modes ? 0x807fu : 63u)) != 0x1f80)
-                return modes && scalar_fma && !w ? "unsupported_scoped_ss_mxcsr" : "unsupported_fma_mxcsr";
+                return modes && length == 4 ? "unsupported_scoped_ss_mxcsr" : "unsupported_fma_mxcsr";
             if (!fused_lanes(opcode, dst.data(), a.data(), b.data(), length / sizeof(Word), mxcsr, accelerated, modes))
                 return "fma_host_environment_failed";
             if (!commit_scalar(dst.data(), mxcsr, original))

@@ -1070,9 +1070,12 @@ Every external entry starts without a pending value. A block can inherit one onl
 ### AVX arithmetic and conversion
 
 Regenerate native headers with the current `tools/arm_native.py` when updating
-the backend. Scalar and packed FMA3 now use the same helper. It snapshots
-the old destination before applying the 132, 213 or 231 operand order.
-Scalar results preserve the other XMM lanes of that destination.
+the backend. Scalar and packed FMA3 snapshot all three inputs and share the
+132, 213 and 231 operand ordering. Scalar results preserve the other XMM
+lanes of the old destination. VEX.128 results clear the high YMM bank.
+When the MXCSR precision flag is already set and all active inputs pass
+the exponent checks, the compiler can emit packed ARM64 fused instructions.
+Otherwise the shared lane helper computes the result and exception flags.
 
 `VDPPS` reads the whole memory operand even when the product mask is zero.
 It rounds each enabled product and each pairwise sum separately. The low
