@@ -19,6 +19,13 @@ def forms():
                 yield f'c5{ctrl | 128:02x}{op}{src}'
             yield f'c4a1{ctrl:02x}{op}444701'
     yield from ('c5f16dc2', 'c5f56dd2', 'c5fa12c0', 'c5fe1207')
+    # VMOVSLDUP with distinct and aliased YMM registers. VUNPCKHPS
+    # overwrites its left input while interleaving an unaligned m256.
+    yield from ('c4417e12d3', 'c5fe12c0', 'c5f4150f')
+    # VPSHUFLW at [rdi + 4*r8 + 1]. Broadcast, reverse or swap word
+    # pairs in the low qword of each 128-bit half.
+    for selector in ('00', '1b', '4e', 'ff'):
+        yield f'c4a17f70448701{selector}'
     for prefix in ('fa', 'fb', 'fe', 'ff'):
         for src in ('c2', 'c0', '07'):
             yield f'c5{prefix}70{src}1b'

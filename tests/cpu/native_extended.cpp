@@ -15,13 +15,19 @@ struct Entry {
     std::string_view op;
     uint64_t pc;
     unsigned width, length;
-    bool relative, store, legacy, indexed;
+    bool relative, store, legacy, transfer;
+    unsigned scale;
+    int mask;
     uint8_t bytes[16];
+    bool masked_dwords() const { return mask >= 0 && !store && width == 32 && op != "vpmaskmovq"; }
     bool scoped() const { return op.starts_with("vcmp") || op == "vmaxsd" || op == "vcomiss"; }
 };
 constexpr Entry entries[] = {
 #include "native_extended_image.hpp"
 };
+constexpr auto code_size = (std::size(entries) * sizeof(Entry::bytes) + 4095) / 4096 * 4096;
+static_assert(code + code_size <= data);
+
 struct State {
     uint64_t r[16]{}, lo[16][2]{}, hi[16][2]{}, pc{}, fs{};
     uint32_t flags{}, mxcsr{0x1f80};
@@ -69,19 +75,49 @@ void reference(Memory& mem, const Entry& e, State& s, std::optional<uint64_t> fa
     check(uc_mem_read(u,data,s.page.data(),s.page.size()));
 }
 
-// All masked fixtures use register 1 as the mask and register 2 as data.
-// Check both unmapped edges, including a late fault after a legal lane.
+// Independently check the last legal memory operand, including every byte
+// preceding a store. The immediate follows the three-byte BSWAP prefix.
+void check_transfer(const Entry& e, const State& before, const State& after) {
+    if (e.op == "vbroadcastf128") {
+        const auto* src = before.page.data() + before.page.size() - 16;
+        if (std::memcmp(after.lo[2],src,16) || std::memcmp(after.hi[2],src,16))
+            throw std::runtime_error("VBROADCASTF128 banks");
+    } else if (e.store) {
+        auto bytes = before.page;
+        if (e.op == "vmovhpd") {
+            std::memcpy(bytes.data()+bytes.size()-8,&before.lo[2][1],8);
+        } else {
+            const bool high = e.bytes[3+e.length-1] & 1;
+            std::memcpy(bytes.data()+bytes.size()-16,high ? before.hi[2] : before.lo[2],16);
+        }
+        if (after.page != bytes) throw std::runtime_error("wrong store width or lane");
+    }
+}
+
+// Two readable pages, separated from the usual unmapped edge by a hole.
+// Each dword has a distinct label, including in the high 128-bit half.
+constexpr uint64_t split = end + 2*4096 - 16;
+constexpr uint32_t labels[]{1,2,3,4,5,6,7,8};
+constexpr unsigned masks[]{0,0xa5,0xff};
+
+// The mask may alias YMM2. Include a late fault after a legal lane.
 std::optional<uint64_t> mask_boundary(State& s, const Entry& e, unsigned k) {
     const unsigned stride = e.op == "vpmaskmovq" ? 8 : 4;
     auto enable = [&](unsigned offset) {
-        auto* bank = offset < 16 ? s.lo[1] : s.hi[1];
+        auto* bank = offset < 16 ? s.lo[e.mask] : s.hi[e.mask];
         reinterpret_cast<uint8_t*>(bank)[offset % 16 + stride - 1] |= 0x80;
     };
-    if (k < 23) return {};
+    if (k < (e.masked_dwords() ? 19u : 23u)) return {};
     // Set every bit except the sign bit in each inactive lane.
     const uint64_t inactive = stride == 8 ? INT64_MAX : 0x7fffffff7fffffffULL;
-    for (auto* bank : {s.lo[1], s.hi[1]}) bank[0] = bank[1] = inactive;
-    if (k == 23) {
+    for (auto* bank : {s.lo[e.mask], s.hi[e.mask]}) bank[0] = bank[1] = inactive;
+    if (k < 22) {
+        s.r[7] = split;
+        for (unsigned i=0; i<8; ++i)
+            if (masks[k-19] & (1u << i)) enable(i*4);
+    } else if (k == 22) {
+        s.r[7] = end - 16; // all off across an unmapped page
+    } else if (k == 23) {
         s.r[7] = end; // no active lanes, even the base is unmapped
     } else if (k == 24) {
         s.r[7] = end - stride;
@@ -108,14 +144,18 @@ std::optional<uint64_t> mask_boundary(State& s, const Entry& e, unsigned k) {
 int main() try {
     uc_engine* u{};
     check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
-    check(uc_mem_map(u,code,4096,5));
+    check(uc_mem_map(u,code,code_size,5));
     check(uc_mem_map(u,data,4096,3));
     Memory mem{u,data,4096};
     FexMemory memory;
-    auto* text = memory.map(code,4096,5);
+    auto* text = memory.map(code,code_size,5);
     auto* page = memory.map(data,4096,6);
+    auto* pair = memory.map(end+4096,8192,4);
+    std::memcpy(pair+4096-16,labels,sizeof(labels));
+    check(uc_mem_map(u,end+4096,8192,UC_PROT_READ));
+    check(uc_mem_write(u,split,labels,sizeof(labels)));
     for (auto& e : entries) std::memcpy(text+(e.pc-code-3),e.bytes,sizeof(e.bytes));
-    check(uc_mem_write(u,code,text,4096));
+    check(uc_mem_write(u,code,text,code_size));
     arm_native::Dispatcher dispatch;
     std::mt19937_64 rng(1116);
     unsigned accepted=0, refused=0;
@@ -152,11 +192,11 @@ int main() try {
             s.fs = address - 32; // FS:[32] follows the same boundary cases as [RDI].
             const bool compare = e.width && (e.op.starts_with("vcmp") || e.op.starts_with("vpcmp") ||
                                              e.op.starts_with("vpmin") || e.op.starts_with("vpmax"));
-            if (e.indexed) {
-                // [rdi + r8*2 - 4] reaches the boundary from four bytes
-                // earlier. Ignoring the index makes case 28 legal.
+            if (e.scale) {
+                // Reach the same boundary at every SIB scale. Omitting the
+                // index would turn a crossing access into a legal one.
                 s.r[8] = 4;
-                s.r[7] -= 4;
+                s.r[7] -= 2*e.scale;
             }
             if (compare && e.width >= 16 && k < 2) {
                 // Include equal lanes in both halves, +/-0, NaNs and signed
@@ -170,7 +210,7 @@ int main() try {
             }
             const bool atomic = e.op.starts_with("lock ") || e.op == "xchg";
             const bool streaming = e.op.starts_with("vmovnt");
-            const bool masked = e.op == "vmaskmovps" || e.op == "vpmaskmovd" || e.op == "vpmaskmovq";
+            const bool masked = e.mask >= 0;
             const bool needs_alignment = atomic || streaming || e.op == "vmovdqa" || e.op == "vmovaps" ||
                                          e.op == "vmovapd" || (e.legacy && e.width == 16 && e.op != "movdqu");
             if (e.op.starts_with("lock cmpxchg") && k%2 == 0 && k != 30) {
@@ -187,7 +227,7 @@ int main() try {
             }
             // Test unaligned addresses entirely inside RAM, independently
             // of page crossings. MOVDQU and narrow SSE operands must retire.
-            const bool unaligned = k == 27 && e.width > 1 && (needs_alignment || e.legacy || fma || compare);
+            const bool unaligned = k == 27 && e.width > 1 && (needs_alignment || e.legacy || fma || compare || e.transfer);
             if (unaligned) s.r[7] -= needs_alignment && e.width == 32 ? 16 : 1;
             uint8_t cancel = k == 31;
             bool decline = cancel || (unaligned && needs_alignment) ||
@@ -201,13 +241,13 @@ int main() try {
             else if (e.width && !e.relative && (k == 28 || k == 29)) {
                 // A zero DPPS product mask still requires the entire memory operand.
                 if (e.op == "vdpps" || e.op == "vmulpd" || e.op == "vdivpd" || e.op == "vaddsubps" ||
-                    e.op == "vhaddps" || fma || e.op == "vcvtdq2ps" ||
+                    e.op == "vhaddps" || fma || e.op == "vmovhpd" || e.op == "vunpckhps" || e.op == "vcvtdq2ps" ||
                     e.op == "vcvtdq2pd" || e.op == "vcvtps2ph" || e.op == "vcvtph2ps" ||
                     e.op.starts_with("vtest") || e.op == "vcomiss" ||
                     e.op.starts_with("vaes") || e.op == "vpmullw" || e.op == "vpabsd" ||
                     e.op == "vpsubusw" || e.op == "vpaddusb" || e.op == "vpavgw" || e.op == "vphminposuw")
                     fault = end;
-                else if (e.scoped() || compare || e.op == "vptest" ||
+                else if (e.scoped() || compare || e.transfer || e.op == "vptest" ||
                          e.op.starts_with("vpmov") || e.op == "vpaddq" || e.op == "vpmulld" ||
                          e.op == "vpsrlvq" || e.op == "vpsravd" || e.op == "vpsrlq")
                     fault = address;
@@ -260,6 +300,7 @@ int main() try {
             }
             State expected = s;
             if (!decline || fault || mode_exit) reference(mem,e,expected,fault,mode_exit);
+            if (e.transfer && !k) check_transfer(e,s,expected);
             if (decline && expected != s) throw std::runtime_error("checked exit published a partial result");
             uint16_t dirty{};
             auto n = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,dirty,s.flags,s.pc,1,0,0,cancel,
@@ -267,13 +308,22 @@ int main() try {
             if (!decline && e.op == "div") expected.flags ^= (expected.flags ^ s.flags) & 0x8d5;
             std::memcpy(s.page.data(),page,4096);
             const bool wrong_dirty = ((fma || compare) && dirty != (decline ? 0 : 1)) ||
-                ((masked || streaming || e.legacy) && dirty != (!decline && !e.store ? 1u << 2 : 0));
+                ((masked || streaming || e.legacy || e.transfer) && dirty != (!decline && !e.store ? 1u << 2 : 0));
             if (n != unsigned(!decline) || s != expected || (decline && dirty) || wrong_dirty) {
                 std::fprintf(stderr,"%s case %u retired %llu flags %x/%x\n",e.op.data(),k,n,s.flags,expected.flags);
                 return 1;
             }
             if (e.legacy && ((k==28 && !needs_alignment) || k==29 || k==30))
                 legacy_fault(u,e.pc,s.r[7],data,e.store,k==30);
+            if (e.masked_dwords() && k >= 19 && k <= 23) {
+                const unsigned enabled = k < 22 ? masks[k-19] : 0;
+                uint32_t lanes[8];
+                std::memcpy(lanes,s.lo[2],16);
+                std::memcpy(lanes+4,s.hi[2],16);
+                for (unsigned i=0; i<8; ++i)
+                    if (lanes[i] != ((enabled >> i & 1) ? labels[i] : 0))
+                        throw std::runtime_error("masked load lane or inactive zero");
+            }
             ++(decline ? refused : accepted);
         }
     }

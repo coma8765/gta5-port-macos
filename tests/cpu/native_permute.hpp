@@ -66,6 +66,20 @@ void check_permutations() {
             return 1 + (i & 16) + 4*((control + i/4) % 4) + i%4;
         });
         if constexpr (Wide) {
+            // These two operations have no immediate. Check both destination
+            // aliases once, with a different byte label in every dword.
+            if (control == 0) {
+                check_bytes("VMOVSLDUP", [&](Model& m) {
+                    fp::shuffle<true, false, true, 0xa0>(m, dst, 0, 2);
+                }, [](unsigned i) { return 33 + (i & ~4u); });
+                check_bytes("VUNPCKHPS m256", [&](Model& m) {
+                    for (unsigned i = 0; i < 32; ++i) m.bytes[1+i] = 65 + i;
+                    fp::neon_binary<true, detail::VectorKind::unpack_high>(m, dst, 1, m.bytes.data()+1);
+                }, [](unsigned i) {
+                    const unsigned word = 2 + (i%16)/8;
+                    return (i & 4 ? 65 : 1) + (i & 16) + 4*word + i%4;
+                });
+            }
             check_bytes("cross-lane index", [&](Model& m) {
                 indices(m, 1);
                 fp::vpermd(m, dst, 1, 2);
