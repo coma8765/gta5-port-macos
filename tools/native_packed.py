@@ -2,22 +2,43 @@
 from fex_regions_aot import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, require
 from native_vex import Vex
 
+# VPMOVSX and VPMOVZX share the same six element-size pairs in opcode order.
+BITS = {'b': 8, 'w': 16, 'd': 32, 'q': 64}
+WIDEN = {f'vpmov{kind}{pair}': (2, 1, opcode)
+         for kind, base in (('sx', 0x20), ('zx', 0x30))
+         for opcode, pair in enumerate(('bw', 'bd', 'bq', 'wd', 'wq', 'dq'), base)}
+
+CRYPTO = {
+    'vaesimc': (2, 1, 0xdb), 'vaesenc': (2, 1, 0xdc), 'vaesenclast': (2, 1, 0xdd),
+    'vaesdec': (2, 1, 0xde), 'vaesdeclast': (2, 1, 0xdf),
+    'vaeskeygenassist': (3, 1, 0xdf), 'vpclmulqdq': (3, 1, 0x44),
+}
+
 # Opcode map, mandatory prefix, opcode. Shared shift opcodes are replaced
 # below for their immediate group encodings (which use VEX.vvvv as dst).
 OPS = {
     'vpsllw': (1, 1, 0xf1), 'vpslld': (1, 1, 0xf2), 'vpslldq': (1, 1, 0x73),
     'vpsrlw': (1, 1, 0xd1), 'vpsrld': (1, 1, 0xd2), 'vpsrldq': (1, 1, 0x73),
+    'vpsllq': (1, 1, 0xf3), 'vpsrlq': (1, 1, 0xd3),
     'vpsraw': (1, 1, 0xe1), 'vpsrad': (1, 1, 0xe2),
-    'vpsllvd': (2, 1, 0x47), 'vpsrlvd': (2, 1, 0x45), 'vpsllvq': (2, 1, 0x47),
+    'vpsllvd': (2, 1, 0x47), 'vpsrlvd': (2, 1, 0x45), 'vpsravd': (2, 1, 0x46),
+    'vpsllvq': (2, 1, 0x47), 'vpsrlvq': (2, 1, 0x45),
     'vpmaxuw': (2, 1, 0x3e), 'vpmaxud': (2, 1, 0x3f), 'vpminsd': (2, 1, 0x39),
     'vpcmpeqb': (1, 1, 0x74), 'vpcmpeqw': (1, 1, 0x75), 'vpcmpeqd': (1, 1, 0x76),
     'vpcmpeqq': (2, 1, 0x29), 'vpcmpgtb': (1, 1, 0x64),
     'vpaddb': (1, 1, 0xfc), 'vpaddw': (1, 1, 0xfd), 'vpaddd': (1, 1, 0xfe),
     'vpaddq': (1, 1, 0xd4), 'vpsubw': (1, 1, 0xf9), 'vpsubd': (1, 1, 0xfa),
+    'vpsubb': (1, 1, 0xf8), 'vpsubq': (1, 1, 0xfb),
+    'vpaddusb': (1, 1, 0xdc), 'vpsubusw': (1, 1, 0xd9),
+    'vpavgb': (1, 1, 0xe0), 'vpavgw': (1, 1, 0xe3),
+    'vpmullw': (1, 1, 0xd5), 'vpmulld': (2, 1, 0x40),
+    'vpmuldq': (2, 1, 0x28), 'vpmuludq': (1, 1, 0xf4),
+    'vphaddd': (2, 1, 0x02), 'vpsadbw': (1, 1, 0xf6), 'vphminposuw': (2, 1, 0x41),
+    'vpabsb': (2, 1, 0x1c), 'vpabsw': (2, 1, 0x1d), 'vpabsd': (2, 1, 0x1e),
     'vpmaddwd': (1, 1, 0xf5), 'vpmulhw': (1, 1, 0xe5),
     'vpermq': (3, 1, 0x00), 'vpermpd': (3, 1, 0x01), 'vpminud': (2, 1, 0x3b),
     'vpermps': (2, 1, 0x16), 'vpermd': (2, 1, 0x36),
-    'vpmovsxbd': (2, 1, 0x21), 'vpmovsxbw': (2, 1, 0x20),
+    **WIDEN,
     'vpackssdw': (1, 1, 0x6b), 'vpacksswb': (1, 1, 0x63),
     'vpackuswb': (1, 1, 0x67), 'vpackusdw': (2, 1, 0x2b),
     'vpunpcklbw': (1, 1, 0x60), 'vpunpckhbw': (1, 1, 0x68),
@@ -41,30 +62,56 @@ OPS = {
     'vorps': (1, 0, 0x56), 'vorpd': (1, 1, 0x56),
     'vmovmskps': (1, 0, 0x50), 'vmovmskpd': (1, 1, 0x50),
     'vpmovmskb': (1, 1, 0xd7), 'vptest': (2, 1, 0x17),
-    'vaesdec': (2, 1, 0xde), 'vaesdeclast': (2, 1, 0xdf),
+    **CRYPTO,
 }
 
 # Existing non-saturating kernels shared with the checked backend.
 NEON = {
     'vpaddb': 'add_bytes', 'vpaddw': 'add_words', 'vpaddd': 'add', 'vpaddq': 'add_qwords',
+    'vpsubb': 'subtract_bytes', 'vpsubq': 'subtract_qwords', 'vpsadbw': 'sad_bytes',
+    'vpmulld': 'multiply_low', 'vphaddd': 'horizontal_add',
     'vpsubw': 'subtract_words', 'vpsubd': 'subtract', 'vpminud': 'minimum', 'vpmaxud': 'maximum',
     'vpcmpeqb': 'equal_bytes', 'vpcmpeqw': 'equal_words', 'vpcmpeqd': 'equal', 'vpcmpeqq': 'equal_qwords',
     'vpunpcklbw': 'unpack_low_bytes', 'vpunpckhbw': 'unpack_high_bytes',
     'vpunpcklwd': 'unpack_low_words', 'vpunpckhwd': 'unpack_high_words',
     'vpunpckldq': 'unpack_low', 'vpunpckhdq': 'unpack_high',
     'vunpcklps': 'unpack_low', 'vunpckhps': 'unpack_high',
-    'vpsllvd': 'shift_left', 'vpsrlvd': 'shift_right',
+    'vpsllvd': 'shift_left', 'vpsrlvd': 'shift_right', 'vpsravd': 'arithmetic_dword_shift',
     'vpand': 'bit_and', 'vandps': 'bit_and', 'vandpd': 'bit_and',
     'vpor': 'bit_or', 'vorps': 'bit_or', 'vorpd': 'bit_or',
     'vpxor': 'xor_bits', 'vxorps': 'xor_bits', 'vxorpd': 'xor_bits',
     'vpandn': 'and_not', 'vandnps': 'and_not', 'vandnpd': 'and_not',
 }
 SHIFTS = {'vpsllw': (16, 'left', 6), 'vpsrlw': (16, 'right', 2), 'vpsraw': (16, 'arithmetic', 4),
-          'vpslld': (32, 'left', 6), 'vpsrld': (32, 'right', 2), 'vpsrad': (32, 'arithmetic', 4)}
+          'vpslld': (32, 'left', 6), 'vpsrld': (32, 'right', 2), 'vpsrad': (32, 'arithmetic', 4),
+          'vpsllq': (64, 'left', 6), 'vpsrlq': (64, 'right', 2)}
+ABS = {'vpabsb': 8, 'vpabsw': 16, 'vpabsd': 32}
 MASKS = {'vblendvps': 32, 'vblendvpd': 64, 'vpblendvb': 8}
 BLENDS = {'vpblendw': 16, 'vpblendd': 32, 'vblendps': 32, 'vblendpd': 64}
 DUPLICATES = {'vmovshdup': 0xf5, 'vmovsldup': 0xa0}
 PERMUTES = ('vpshufd', 'vpermilps', 'vpermilpd')
+
+
+def crypto(vex, op, args):
+    unary = op in ('vaesimc', 'vaeskeygenassist')
+    immediate = vex.table == 3
+    inputs = 1 if unary else 2
+    require(not vex.wide and len(args) == 1 + inputs + immediate)
+    if unary:
+        vex.reserved()
+    dst = vex.vector(args[0])
+    lhs = 0 if unary else vex.vector(args[1])
+    src = args[inputs]
+    if immediate:
+        require(src.type == X86_OP_REG)
+    elif not unary and src.type == X86_OP_REG:
+        # Legacy checked register rounds read the old destination.
+        require(op in ('vaesdec', 'vaesdeclast') and dst == lhs)
+    kind = f'vex128::Op::{op[1:]}'
+    vex.body.append(f'if (!vex128::available || !vex128::guest.supports({kind})) return;')
+    rhs = vex.source(src)
+    imm = vex.immediate() if immediate else 0
+    return vex.finish(f'if (!fp::crypto<{kind}>(m, {dst}, {lhs}, {rhs}, {imm})) return;')
 
 
 def lower(i, operand=None):
@@ -81,11 +128,14 @@ def lower(i, operand=None):
         encoding = (2, 1, 0x0c)
     if op in SHIFTS and len(args) == 3 and args[2].type == X86_OP_IMM:
         bits, _, group = SHIFTS[op]
-        encoding = (1, 1, 0x71 if bits == 16 else 0x72)
-        require((i.modrm >> 3) & 7 == group and not (wide and op == 'vpsraw'))
+        encoding = (1, 1, {16: 0x71, 32: 0x72, 64: 0x73}[bits])
+        require((i.modrm >> 3) & 7 == group)
     require((vex.table, vex.ctrl & 3, vex.opcode) == encoding)
-    require(vex.w == (op in ('vpermq', 'vpermpd', 'vpsllvq')))
-    if op in DUPLICATES or op in ('vpmovmskb', 'vmovmskps', 'vmovmskpd', 'vptest', 'vpmovsxbd', 'vpmovsxbw'):
+    require(op in WIDEN or vex.w == (op in ('vpermq', 'vpermpd', 'vpsllvq', 'vpsrlvq')))
+    if op in CRYPTO:
+        return crypto(vex, op, args)
+    if op in WIDEN or op in ABS or op in DUPLICATES or op in (
+            'vphminposuw', 'vpmovmskb', 'vmovmskps', 'vmovmskpd', 'vptest'):
         require(len(args) == 2)
         vex.reserved()
     elif op in MASKS or op in BLENDS or op in ('vshufps', 'vshufpd', 'vperm2i128', 'vperm2f128', 'vpalignr'):
@@ -109,16 +159,17 @@ def lower(i, operand=None):
     if op == 'vptest':
         require(not wide)
         line = f'm.flags = fp::vptest(m, {dst}, {vector(args[1])}, m.flags);'
-    elif op in ('vpmovsxbd', 'vpmovsxbw'):
-        require(wide)
-        src = args[1]
-        size = 8 if op == 'vpmovsxbd' else 16
-        if src.type == X86_OP_MEM:
-            p = source(src, size)
-        else:
-            require(size == 8)
-            p = f'm.xmm + 16 * {vector(src, 16)}'
-        line = f'fp::{op}(m, {dst}, {p});'
+    elif op in ABS:
+        line = f'fp::absolute<{wide}, {ABS[op]}>(m, {dst}, {source(args[1])});'
+    elif op == 'vphminposuw':
+        require(not wide)
+        line = f'fp::vphminposuw(m, {dst}, {source(args[1])});'
+    elif op in WIDEN:
+        # W is ignored. Even a YMM result uses at most an XMM source.
+        small, large = BITS[op[-2]], BITS[op[-1]]
+        rhs = source(args[1], vex.width * small // large)
+        sign = 'u' if op.startswith('vpmovzx') else ''
+        line = f'fp::extend<{sign}int{small}_t, {sign}int{large}_t, {wide}>(m, {dst}, {rhs});'
     elif op in SHIFTS:
         bits, direction, _ = SHIFTS[op]
         src, shift = vector(args[1]), args[2]
@@ -151,11 +202,7 @@ def lower(i, operand=None):
         lhs = vector(args[1])
         rhs = source(args[2])
         values = f'm, {dst}, {lhs}, {rhs}'
-        if op in ('vaesdec', 'vaesdeclast'):
-            # Checked AES reads old dst as the first source.
-            require(not wide and i.size == 5 and i.bytes[4] >= 0xc0 and dst == lhs)
-            line = f'if (!fp::vaesdec<{int(op == "vaesdeclast")}>(m, {dst}, {rhs})) return;'
-        elif op in ('vperm2i128', 'vperm2f128'):
+        if op in ('vperm2i128', 'vperm2f128'):
             require(wide)
             line = f'fp::vperm2i128({values}, {vex.immediate()});'
         elif op in ('vpermps', 'vpermd'):
@@ -170,18 +217,18 @@ def lower(i, operand=None):
         elif op in BLENDS:
             line = f'fp::blend_imm<{wide}, {BLENDS[op]}>({values}, {vex.immediate()});'
         else:
-            if op in ('vpaddb', 'vpminud'):
+            if op == 'vpminud':
                 require(wide and args[2].type == X86_OP_REG)
             if op in ('vpackssdw', 'vpacksswb', 'vpackuswb', 'vpmaxuw', 'vpcmpeqw'):
-                require(args[2].type == X86_OP_REG and (not wide or op != 'vpackuswb'))
-            if op == 'vpaddq':
-                require(not wide and args[2].type == X86_OP_MEM)
+                require(args[2].type == X86_OP_REG)
             if op in ('vpcmpgtb', 'vmovlhps'):
                 require(not wide)
             if op in NEON:
                 line = f'fp::neon_binary<{wide}, detail::VectorKind::{NEON[op]}>({values});'
             else:
                 fn = {'vmovlhps': 'vpunpcklqdq', 'vunpcklpd': 'vpunpcklqdq', 'vunpckhpd': 'vpunpckhqdq',
+                      'vpsllvq': 'qword_shift<true>', 'vpsrlvq': 'qword_shift<false>',
+                      'vpmuldq': 'multiply_even<true>', 'vpmuludq': 'multiply_even<false>',
                       'vpmaddwd': 'word_product<true>', 'vpmulhw': 'word_product<false>'}.get(op, op)
                 line = f'fp::packed_binary<{wide}>({values}, fp::{fn});'
     return vex.finish(line)

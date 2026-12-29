@@ -909,6 +909,8 @@ private:
             case 0x6a: case 0xf6: return (op[prefix - 1] & 3) == 1; // VPUNPCKHDQ / VPSADBW
             case 0x52: case 0x53: return (op[prefix - 1] & 3) == 0; // VRSQRTPS/VRCPPS
             case 0xda: case 0xde: case 0xea: case 0xee: return (op[prefix - 1] & 3) == 1; // VPMIN/MAXUB/SW
+            case 0xd5: case 0xd9: case 0xdc: // VPMULLW, VPSUBUSW, VPADDUSB
+            case 0xe0: case 0xe3: // VPAVGB/W
             case 0xf8: case 0xf9: case 0xfb: return (op[prefix - 1] & 3) == 1; // VPSUBB/W/Q
             case 0xe7: return (op[prefix - 1] & 3) == 1; // VMOVNTDQ
             case 0x2b: // VMOVNTPS/PD
@@ -916,7 +918,7 @@ private:
                 return (op[prefix - 1] & 3) <= 1; // VAND, VANDN and VOR PS/PD
             case 0xe6: return (op[prefix - 1] & 3) == 1 || (op[prefix - 1] & 3) == 2;
             case 0xc4: case 0xe5: case 0xf5: // VPINSRW, VPMULHW, VPMADDWD
-            case 0xd1: case 0xe1: case 0xe2: case 0xf1: // Shared word/dword shifts
+            case 0xd1: case 0xd3: case 0xe1: case 0xe2: case 0xf1: case 0xf3: // Shared shifts
                 return (op[prefix - 1] & 3) == 1;
             case 0x5a: return (op[prefix - 1] & 3) <= 1; // VCVTPS2PD / VCVTPD2PS
             case 0x5c:
@@ -949,7 +951,8 @@ private:
             switch (opcode) {
             case 0xf3: return !(op[2] & 0x83) && (op[4] & 0xf8) == 0xd8; // BLSI r32
             case 0xf5: return !(op[2] & 3); // BZHI
-            case 0xdb: return (op[2] & 3) == 1; // VAESIMC
+            case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf: return (op[2] & 3) == 1; // VAES
+            case 0x1c: case 0x1d: case 0x1e: case 0x41: // VPABSB/W/D, VPHMINPOSUW
             case 0x28: return (op[2] & 3) == 1; // VPMULDQ
             case 0x2c: case 0x2d: case 0x2e: case 0x2f: // VMASKMOVPS/PD
             case 0x8c: case 0x8e: return (op[2] & 3) == 1; // VPMASKMOVD/Q
@@ -970,6 +973,7 @@ private:
                 return false;
             }
         case 3:
+            if (opcode == 0x44 || opcode == 0xdf) return (op[2] & 3) == 1; // VPCLMULQDQ / VAESKEYGENASSIST
             if (opcode == 0x08 || opcode == 0x09) return true; // VROUNDPS/PD
             return opcode == 0x06 || opcode == 0x46 || // VPERM2F128 / VPERM2I128
                    opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||

@@ -17,7 +17,7 @@ using integer::mask;
 using integer::sext;
 namespace {
 constexpr uint64_t code = 0x100000, data = 0x200000;
-constexpr uint64_t code_size = 64 * 1024;
+constexpr uint64_t code_size = 128 * 1024;
 using namespace native_reference;
 struct State {
     uint64_t lo[16][2]{}, hi[16][2]{}, r[16]{};
@@ -61,11 +61,49 @@ struct Model : State {
 struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned length; bool indirect, fp_modes; };
 #include "native_differential.hpp"
 static_assert(std::size(ops)*32 <= code_size);
+// Compare the shared VEX operation against Unicorn's independent legacy
+// XMM instructions. Do not call the frontend VEX corrections here.
+void check_crypto(uc_engine* u) {
+    using namespace vex128;
+    using Op = vex128::Op;
+    static_assert(!Features{false, aes | pclmul}.supports(Op::aesenc));
+    static_assert(!Features{true, pclmul}.supports(Op::aesimc));
+    static_assert(!Features{true, aes}.supports(Op::pclmulqdq));
+
+    uint64_t pc = code + code_size + 5*4096 + 512;
+    const uint8_t cpuid[]{0x0f,0xa2};
+    uint64_t leaf = 1, ecx = 0;
+    check(uc_mem_write(u,pc,cpuid,sizeof(cpuid)));
+    check(uc_reg_write(u,UC_X86_REG_RAX,&leaf));
+    check(uc_reg_write(u,UC_X86_REG_RCX,&ecx));
+    check(uc_emu_start(u,pc,0,0,1));
+    check(uc_reg_read(u,UC_X86_REG_RCX,&ecx));
+    if ((ecx & (aes | pclmul)) != guest.leaf1_ecx)
+        throw std::runtime_error("checked CPU instruction features changed");
+
 #if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
-constexpr bool has_aes = true;
-#else
-constexpr bool has_aes = false;
+    const uint64_t a[]{0x9182736455463728,0x0102030405060708};
+    const uint64_t b[]{0x0f1e2d3c4b5a6978,0x89abcdef01234567};
+    for (auto op : {Op::aesimc, Op::aesenc, Op::aesenclast, Op::aesdec, Op::aesdeclast,
+                    Op::aeskeygenassist, Op::pclmulqdq}) {
+        const bool immediate = unsigned(op) >> 8 == 3;
+        for (uint8_t imm : {0,1,16,17,238,255}) {
+            pc += 32;
+            const uint8_t bytes[]{0x66,0x0f,uint8_t(immediate ? 0x3a : 0x38),uint8_t(op),0xc1,imm};
+            check(uc_mem_write(u,pc,bytes,5+immediate));
+            check(uc_reg_write(u,UC_X86_REG_XMM0,a));
+            check(uc_reg_write(u,UC_X86_REG_XMM1,b));
+            check(uc_emu_start(u,pc,0,0,1));
+            uint64_t expected[2];
+            check(uc_reg_read(u,UC_X86_REG_XMM0,expected));
+            const auto actual = apply(op,vreinterpretq_u8_u64(vld1q_u64(a)),
+                                      vreinterpretq_u8_u64(vld1q_u64(b)),imm);
+            if (std::memcmp(expected,&actual,16)) throw std::runtime_error("legacy XMM mismatch");
+            if (!immediate) break;
+        }
+    }
 #endif
+}
 
 void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirect,
           bool bit_ops = false, bool truncate64 = false) {
@@ -157,6 +195,7 @@ int main() try {
     auto address = [](unsigned i) { return i < 3 ? code+code_size+i*8192+4095 : code+i*32; };
     for (unsigned i = 0; i < std::size(ops); ++i)
         check(uc_mem_write(u,address(i),ops[i].bytes,ops[i].length));
+    check_crypto(u);
     unsigned accepted = 0, declined = 0;
     // Cross product, including opposite NaN signs, unequal quiet/signaling
     // payloads, 0/0, Inf/Inf, gradual underflow and overflow. Every valid
@@ -219,8 +258,9 @@ int main() try {
                                  std::strncmp(op.name,"bt ",3) == 0;
             const bool truncate64 = std::strncmp(op.name,"vcvttss2si ",11) == 0 &&
                                     op.bytes[0] == 0xc4 && (op.bytes[2] & 0x80);
-            const bool vaes = std::strncmp(op.name,"vaesdec",7) == 0;
-            const bool imc = std::strncmp(op.name,"vaesimc ",8) == 0;
+            const bool crypto = std::strncmp(op.name,"vaes",4) == 0 || std::strncmp(op.name,"vpclmul",7) == 0;
+            const bool vaes = op.bytes[4] >= 0xc0 && std::strncmp(op.name,"vaesdec",7) == 0;
+            const bool imc = op.bytes[4] >= 0xc0 && std::strncmp(op.name,"vaesimc ",8) == 0;
             const bool shift = std::strncmp(op.name,"vps",3) == 0;
             const unsigned dst = ((op.bytes[4] >> 3) & 7) | ((~op.bytes[1] & 128) >> 4);
             const bool update = op.bytes[0] == 0x48 && op.bytes[1] == 0xff &&
@@ -238,9 +278,12 @@ int main() try {
                 if (shift && k < std::size(counts)) {
                     m.lo[2][0] = counts[k];
                     m.lo[2][1] = k + ((k+1ULL)<<32);
-                    check(uc_reg_write(u,UC_X86_REG_XMM2,m.lo[2]));
-                    std::memcpy(m.bytes.data()+36,m.lo[2],16);
-                    check(uc_mem_write(u,data+36,m.lo[2],16));
+                    m.hi[2][0] = 1;
+                    m.hi[2][1] = 63;
+                    const uint64_t shifts[]{m.lo[2][0],m.lo[2][1],m.hi[2][0],m.hi[2][1]};
+                    check(uc_reg_write(u,UC_X86_REG_YMM2,shifts));
+                    std::memcpy(m.bytes.data()+36,shifts,sizeof(shifts));
+                    check(uc_mem_write(u,data+36,shifts,sizeof(shifts)));
                 }
                 if (!k && std::strncmp(op.name,"vpmaddwd ",9) == 0) {
                     m.lo[1][0] = m.lo[2][0] = 0x8000800080008000ULL;
@@ -305,11 +348,11 @@ int main() try {
                 op.run(m);
                 if (fused_case && (!m.ok || uint32_t(m.lo[0][0]) != 0xa8800000u))
                     throw std::runtime_error("non-fused scalar result");
-                if (imc && (m.ok != has_aes || (m.ok && !k && uint32_t(m.lo[dst][0]) != 0x0b0d090eu)))
+                if (imc && (m.ok != vex128::available || (m.ok && !k && uint32_t(m.lo[dst][0]) != 0x0b0d090eu)))
                     throw std::runtime_error("incorrect VAESIMC column");
                 if (update && m.ok != (k < 60 || k > 62))
                     throw std::runtime_error("incorrect memory update guard");
-                if (vaes && (m.ok != (has_aes && k >= 16) ||
+                if (vaes && (m.ok != (vex128::available && k >= 16) ||
                              (m.ok && (m.modified != (1u << dst) || m.hi[dst][0] || m.hi[dst][1] ||
                                        m.flags != before.flags || m.mxcsr != before.mxcsr))))
                     throw std::runtime_error("incorrect VEX register result or refusal");
@@ -336,7 +379,7 @@ int main() try {
                     ++accepted;
                 }
             }
-            if (start == accepted && !((vaes || imc) && !has_aes)) throw std::runtime_error(op.name);
+            if (start == accepted && !(crypto && !vex128::available)) throw std::runtime_error(op.name);
         }
     }
     check(uc_close(u));

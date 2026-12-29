@@ -22,7 +22,7 @@ EXTRACT = {'vpextrb': (0x14, 1), 'vpextrw': (0x15, 2), 'vpextrd': (0x16, 4),
 INSERT = {'vpinsrb': (0x20, 1), 'vpinsrw': (0xc4, 2), 'vpinsrd': (0x22, 4), 'vpinsrq': (0x22, 8)}
 HALF = {'vextractf128': 0x19, 'vextracti128': 0x39, 'vinsertf128': 0x18, 'vinserti128': 0x38}
 OPS = (MOVES.keys() | SCALAR.keys() | BROADCAST.keys() | EXTRACT.keys() | INSERT.keys() |
-       HALF.keys() | {'vmovd', 'vmovq', 'vmovddup', 'vzeroupper', 'vaesimc'})
+       HALF.keys() | {'vmovd', 'vmovq', 'vmovddup', 'vzeroupper'})
 
 
 def lower(i, operand=None):
@@ -127,9 +127,6 @@ def lower(i, operand=None):
             line = f'fp::broadcast_half(m, {vector(dst)}, {vex.source(src, 16)});'
         else:
             line = f'fp::broadcast<{size}, {wide}>(m, {vector(dst)}, {scalar(src, size, True)});'
-    elif op == 'vaesimc':
-        require(table == 2 and opcode == 0xdb and not wide and len(args) == 2)
-        line = f'if (!fp::vaesimc(m, {vector(args[0])}, {vector(args[1])})) return;'
     else:
         imm = vex.immediate()
         if op in EXTRACT:

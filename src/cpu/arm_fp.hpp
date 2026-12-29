@@ -71,16 +71,6 @@ inline unsigned vpmovmskb(const auto& m, unsigned s) {
     return vaddv_u8(vmul_u8(vget_low_u8(signs), weights)) |
            (vaddv_u8(vmul_u8(vget_high_u8(signs), weights)) << 8);
 }
-inline void vpmovsxbd(auto& m, unsigned d, const uint8_t* p) {
-    auto words = vmovl_s8(vreinterpret_s8_u8(vld1_u8(p)));
-    put_ymm(m, d, vreinterpretq_u8_s32(vmovl_s16(vget_low_s16(words))),
-            vreinterpretq_u8_s32(vmovl_high_s16(words)));
-}
-inline void vpmovsxbw(auto& m, unsigned d, const uint8_t* p) {
-    auto bytes = vreinterpretq_s8_u8(vld1q_u8(p));
-    put_ymm(m, d, vreinterpretq_u8_s16(vmovl_s8(vget_low_s8(bytes))),
-            vreinterpretq_u8_s16(vmovl_high_s8(bytes)));
-}
 template<unsigned High>
 inline void vextracti128(auto& m, unsigned d, unsigned s) {
     put_xmm(m, d, vld1q_u8((High ? m.high : m.xmm) + 16*s));
@@ -226,10 +216,15 @@ inline bool round_vector(auto& m, unsigned d, auto rhs) {
 template<class From, class To, bool Wide>
 inline void extend(auto& m, unsigned d, auto rhs) {
     constexpr auto count = (Wide ? 32 : 16) / sizeof(To);
-    const auto input = lanes<count * sizeof(From), From>(m, rhs);
-    std::array<To, count> result;
-    for (unsigned i = 0; i < count; ++i) result[i] = input[i];
-    load<Wide>(m, d, reinterpret_cast<const uint8_t*>(result.data()));
+    // A vector conversion keeps the two output halves in NEON registers.
+    // Snapshot only the active input bytes before writing an aliased bank.
+    using Input = From __attribute__((vector_size(count * sizeof(From))));
+    using Output = To __attribute__((vector_size(count * sizeof(To))));
+    const auto input = lanes<sizeof(Input), From>(m, rhs);
+    Input values;
+    std::memcpy(&values, input.data(), sizeof(values));
+    const auto result = __builtin_convertvector(values, Output);
+    load<Wide>(m, d, reinterpret_cast<const uint8_t*>(&result));
 }
 
 // Stage both lanes and sticky exceptions until the entire operation succeeds.
@@ -244,27 +239,6 @@ inline bool horizontal_pd(auto& m, unsigned d, unsigned l, unsigned r) {
     return publish<false>(m, d, a, status);
 }
 
-template<bool Last>
-inline bool vaesdec(auto& m, unsigned d, unsigned s) {
-#if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
-    // Checked SSE preserves YMMH, while VEX clears it. Refuse before
-    // publishing anything unless both produce exactly the same result.
-    if (vmaxvq_u8(vld1q_u8(m.high + 16*d))) return false;
-    // Snapshot both XMM operands before publishing an aliasing result.
-    // ARM AESD applies XOR first. The checked x86 helper applies it last.
-    const auto rhs = vld1q_u8(m.xmm + 16*s);
-    auto value = vaesdq_u8(vld1q_u8(m.xmm + 16*d), vdupq_n_u8(0));
-    if constexpr (!Last) value = vaesimcq_u8(value);
-    value = veorq_u8(value, rhs);
-    load<false>(m, d, reinterpret_cast<const uint8_t*>(&value));
-    return true;
-#else
-    (void)m;
-    (void)d;
-    (void)s;
-    return false;
-#endif
-}
 template<bool Wide>
 inline void copy(auto& m, unsigned d, unsigned s) {
     if (d != s) std::memcpy(m.xmm + 16*d, m.xmm + 16*s, 16);

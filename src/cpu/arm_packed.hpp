@@ -1,6 +1,7 @@
 #pragma once
 #include "arm_fp.hpp"
 #include "vector_neon.hpp"
+#include "vector_crypto.hpp"
 #include <algorithm>
 
 #if defined(__aarch64__)
@@ -18,6 +19,22 @@ inline uint8x16_t bank_operand(const uint8_t* bank, unsigned, unsigned reg) {
 }
 inline uint8x16_t bank_operand(const uint8_t*, unsigned high, const uint8_t* p) {
     return vld1q_u8(p + 16*high);
+}
+
+template<vex128::Op Op>
+inline bool crypto(auto& m, unsigned d, unsigned l, auto r, unsigned imm) {
+#if defined(__ARM_FEATURE_AES)
+    // Register VAESDEC still delegates to a checked two-operand helper
+    // preserving YMMH. Only publish if both semantics agree.
+    if constexpr (!std::is_pointer_v<decltype(r)> &&
+                  (Op == vex128::Op::aesdec || Op == vex128::Op::aesdeclast))
+        if (vmaxvq_u8(vld1q_u8(m.high + 16*d))) return false;
+    const auto value = vex128::apply(Op, vld1q_u8(m.xmm + 16*l), bank_operand(m.xmm, 0, r), imm);
+    put_xmm(m, d, value);
+    return true;
+#else
+    return false;
+#endif
 }
 
 template<bool Wide>
@@ -47,7 +64,10 @@ inline void packed_shift(auto& m, unsigned d, unsigned s, uint64_t count) {
     const int n = int(std::min<uint64_t>(Bits, count)) * (Direction == Shift::left ? 1 : -1);
     map_halves<Wide>(m, d, [&](const uint8_t* bank, unsigned) {
         const auto a = vld1q_u8(bank + 16*s);
-        if constexpr (Bits == 32) {
+        if constexpr (Bits == 64) {
+            static_assert(Direction != Shift::arithmetic);
+            return vreinterpretq_u8_u64(vshlq_u64(vreinterpretq_u64_u8(a), vdupq_n_s64(n)));
+        } else if constexpr (Bits == 32) {
             if constexpr (Direction == Shift::arithmetic)
                 return vreinterpretq_u8_s32(vshlq_s32(vreinterpretq_s32_u8(a), vdupq_n_s32(n)));
             else return vreinterpretq_u8_u32(vshlq_u32(vreinterpretq_u32_u8(a), vdupq_n_s32(n)));
@@ -72,11 +92,54 @@ inline void byte_shift(auto& m, unsigned d, unsigned s) {
     });
 }
 
-inline uint8x16_t vpsllvq(uint8x16_t a, uint8x16_t b) {
+template<bool Left>
+inline uint8x16_t qword_shift(uint8x16_t a, uint8x16_t b) {
     const auto counts = vreinterpretq_u64_u8(b);
     const auto limit = vdupq_n_u64(64);
-    const auto n = vbslq_u64(vcltq_u64(counts, limit), counts, limit);
-    return vreinterpretq_u8_u64(vshlq_u64(vreinterpretq_u64_u8(a), vreinterpretq_s64_u64(n)));
+    const auto n = vreinterpretq_s64_u64(vbslq_u64(vcltq_u64(counts, limit), counts, limit));
+    return vreinterpretq_u8_u64(vshlq_u64(vreinterpretq_u64_u8(a), Left ? n : vnegq_s64(n)));
+}
+
+// Narrow each qword to its low dword before the signed or unsigned
+// widening multiply. Odd source dwords never contribute to the result.
+template<bool Signed>
+inline uint8x16_t multiply_even(uint8x16_t a, uint8x16_t b) {
+    const auto x = vmovn_u64(vreinterpretq_u64_u8(a)), y = vmovn_u64(vreinterpretq_u64_u8(b));
+    if constexpr (Signed)
+        return vreinterpretq_u8_s64(vmull_s32(vreinterpret_s32_u32(x), vreinterpret_s32_u32(y)));
+    else return vreinterpretq_u8_u64(vmull_u32(x, y));
+}
+
+inline uint8x16_t vpmullw(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_u16(vmulq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
+}
+inline uint8x16_t vpavgb(uint8x16_t a, uint8x16_t b) { return vrhaddq_u8(a, b); }
+inline uint8x16_t vpavgw(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_u16(vrhaddq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
+}
+inline uint8x16_t vpaddusb(uint8x16_t a, uint8x16_t b) { return vqaddq_u8(a, b); }
+inline uint8x16_t vpsubusw(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_u16(vqsubq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
+}
+
+template<bool Wide, unsigned Bits>
+inline void absolute(auto& m, unsigned d, auto s) {
+    map_halves<Wide>(m, d, [&](const uint8_t* bank, unsigned high) {
+        const auto v = bank_operand(bank, high, s);
+        if constexpr (Bits == 8) return vreinterpretq_u8_s8(vabsq_s8(vreinterpretq_s8_u8(v)));
+        else if constexpr (Bits == 16) return vreinterpretq_u8_s16(vabsq_s16(vreinterpretq_s16_u8(v)));
+        else return vreinterpretq_u8_s32(vabsq_s32(vreinterpretq_s32_u8(v)));
+    });
+}
+
+inline void vphminposuw(auto& m, unsigned d, auto s) {
+    const auto words = vreinterpretq_u16_u8(bank_operand(m.xmm, 0, s));
+    const auto minimum = vminvq_u16(words);
+    // Set every non-match to 0xffff so a tie selects the first index.
+    constexpr uint16x8_t indices{0,1,2,3,4,5,6,7};
+    const auto match = vceqq_u16(words, vdupq_n_u16(minimum));
+    const auto first = vminvq_u16(vornq_u16(indices, match));
+    put_xmm(m, d, vreinterpretq_u8_u16(uint16x8_t{minimum, first}));
 }
 
 template<bool Add>

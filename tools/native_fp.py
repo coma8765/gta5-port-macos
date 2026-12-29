@@ -10,9 +10,8 @@ SELECT = {'vminsd': (0x5d, 0), 'vminps': (0x5d, 0), 'vminpd': (0x5d, 0), 'vmaxps
           'vcmpltsd': (0xc2, 1), 'vcmpltps': (0xc2, 1), 'vcmpeqpd': (0xc2, 0),
           'vcmpnltps': (0xc2, 5), 'vcmpnltpd': (0xc2, 5)}
 CONVERT = {'vcvtps2pd', 'vcvtpd2ps', 'vcvtdq2ps', 'vcvttps2dq', 'vcvttpd2dq'}
-EXTEND = {'vpmovzxbq': (8, 64), 'vpmovzxbd': (8, 32), 'vpmovzxdq': (32, 64), 'vpmovsxdq': (32, 64)}
 WIDE = ({op for op in PACKED_MATH | FUSED | SELECT if op.endswith(('ps', 'pd'))} |
-        CONVERT | EXTEND.keys() | {'vroundps', 'vroundpd'})
+        CONVERT | {'vroundps', 'vroundpd'})
 
 
 def lower(i, operand=None):
@@ -22,7 +21,7 @@ def lower(i, operand=None):
     xmm, gpr, mem, source = vex.vector, vex.gpr, vex.mem, vex.source
     require(not wide or op in WIDE)
     require(not w or op in FUSED or op in ('vfmadd213sd', 'vcvtsi2ss', 'vcvtsi2sd', 'vcvttsd2si', 'vcvttss2si'))
-    if op in FUSED or op in EXTEND or op in ('vfmadd213ss', 'vfnmadd213ss', 'vfmadd213sd'):
+    if op in FUSED or op in ('vfmadd213ss', 'vfnmadd213ss', 'vfmadd213sd'):
         map_id = 2
     elif op in ('vinsertps', 'vroundss', 'vroundsd', 'vroundps', 'vroundpd'):
         map_id = 3
@@ -91,13 +90,6 @@ def lower(i, operand=None):
         word_type = 'uint64_t' if op.endswith('d') else 'uint32_t'
         dst, rhs = xmm(args[0]), source(args[1])
         statement = f'if (!fp::round_vector<{word_type}, {wide}, {vex.immediate() & 15}>(m, {dst}, {rhs})) return;'
-    elif op in EXTEND:
-        vex.reserved()
-        require(len(args) == 2)
-        small, large = EXTEND[op]
-        dst, rhs = xmm(args[0]), source(args[1], width * small // large)
-        sign = '' if op == 'vpmovsxdq' else 'u'
-        statement = f'fp::extend<{sign}int{small}_t, {sign}int{large}_t, {wide}>(m, {dst}, {rhs});'
     elif op in ('vcvtps2dq', 'vcvtdq2ps'):
         vex.reserved()
         require(len(args) == 2)
