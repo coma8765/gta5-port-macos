@@ -1,13 +1,15 @@
 # Byte and word MOV in the cold owner
 
-The existing cold opt-in lowers memory forms of 88 and 8A, and 66-prefixed
-89 and 8B with a 16-bit operand. Register-only forms, address and segment
+The existing cold opt-in lowers memory and register forms of 88 and 8A,
+and 66-prefixed 89 and 8B with a 16-bit operand. Address and segment
 overrides, repeated prefixes and 66 followed by REX.W stay checked.
 Any REX on a byte operation selects the low byte. Without REX, fields
 4 through 7 refer to AH, CH, DH and BH.
 
-Each transfer ends its leaf. Decode the address using the original
-registers and require a full-width RAM grant before invoking it. The
+## Memory transfers
+
+Decode the address using the original registers and require a full-width
+RAM grant before performing the transfer. The
 emitted acquire load and release store use exactly one or two bytes.
 A matching byte or halfword bank operation touches only that register
 lane, even when the base or index is the destination. The unaligned
@@ -41,3 +43,41 @@ each width. These are diagnostic thread CPU microseconds per copy.
 The 8,192 ordinary accesses per native copy used two byte-loop proofs
 or four word-loop proofs. The remaining accesses reused those grants.
 The test does not establish application frame time or mapping CPU share.
+
+## Partial-register moves and byte logic
+
+Register-only MOV reads the selected source into W8 before updating
+the destination. A byte or word bank store preserves all other bits.
+Promoted loops use UBFX and BFI or BFXIL to perform the same operation
+on resident registers. MOV preserves the prior arithmetic result in
+X10 and its second operand in X9.
+
+Byte AND and TEST accept an immediate via AL (24 and A8) or a register
+(80 /4 and F6 /0). Both compute the exact zero-extended byte result in
+X10. AND commits just that byte. TEST leaves the register unchanged.
+The existing logical flag helper updates SF, ZF and PF, clears CF and
+OF, and clears the architecturally undefined AF. Memory destinations,
+truncated operands and unsupported group selectors stay checked.
+
+Run `cpu.cold_byte_logic` to check all register fields, REX combinations
+and byte values with six masks. A Unicorn comparison covers all 16
+branch conditions and every instruction cut. `cpu.cold_optimizer` also
+checks a promoted loop with a high-byte write and a TEST-controlled exit.
+
+Use `cold_byte_logic_test --bench` with the environment in
+`tests/cpu/cold_byte_logic.py`. The same signed Release fixture ran with
+the owner at `3cf0f24d` and the updated owner, then in reverse order.
+Each process warmed up once and measured 31 batches per case. These
+shared-host numbers are median thread CPU microseconds per 4,096 trips.
+
+| Loop | Before / updated | Before / updated, order reversed |
+|---|---:|---:|
+| Seven register instructions including JNZ | 1,195.708 / 8.666 | 1,087.542 / 8.708 |
+| Same loop with indexed byte input | 1,858.750 / 88.375 | 1,850.459 / 84.375 |
+
+Both cases removed 16,384 checked attempts per batch. The register
+loop promoted for all 31 timed batches. The indexed loop remained in
+two leaves, with one grant proof and 4,095 reuses per batch. The prior
+owner needed 4,096 proofs. Memory statistics clock every proof and
+amplify the measured difference. These fixtures provide no estimate of
+gameplay timing.

@@ -370,13 +370,75 @@ struct Builder {
         return m.length;
     }
 
+    // A high byte is selected only in the absence of every REX prefix.
+    // Use the same lane for little-endian bank accesses and resident GPRs.
+    struct Lane {
+        unsigned reg;
+        bool high, half;
+        unsigned offset() const { return ((8*reg+high)/(half?2:1))<<10; }
+    };
+    static Lane lane(unsigned reg, unsigned rex, bool half=false) {
+        const bool high=!half && !rex && reg>=4;
+        return {high?reg-4:reg,high,half};
+    }
+    void read_lane(Lane src) {
+        if (!resident) {
+            word((src.half?0x79400008:0x39400008)|src.offset()); // LDRH/B W8,[X0,#offset]
+            return;
+        }
+        const unsigned shift=src.high?8:0;
+        word(0x53000008 | (shift<<16) | ((shift+(src.half?15:7))<<10) |
+             (resident->map(src.reg)<<5)); // UBFX W8,Wsrc
+    }
+    void write_lane(Lane dst, unsigned src) {
+        if (!resident) {
+            word((dst.half?0x79000000:0x39000000)|dst.offset()|src); // STRH/B
+            return;
+        }
+        // BFI Xdst,Xsrc,#8,#8 for AH..BH, otherwise BFXIL at bit zero.
+        word(0xb3400000 | (dst.high?56u<<16:0) | ((dst.half?15:7)<<10) |
+             (src<<5) | resident->map(dst.reg));
+        resident->dirty |= 1u<<dst.reg;
+    }
+
+    unsigned byte_logic(Block& b, std::span<const uint8_t> s, unsigned rex, unsigned i) {
+        const auto op=s[i-1];
+        unsigned reg=0; // 24 and A8 always select AL.
+        if (op==0x80 || op==0xf6) {
+            // Only /4 AND and /0 TEST with a register destination.
+            if (i>=s.size() || (s[i]&0xf8)!=(op==0x80?0xe0:0xc0)) return 0;
+            reg=(s[i++]&7) | ((rex&1)<<3);
+        }
+        if (i>=s.size()) return 0;
+        const auto src=lane(reg,rex);
+        read_lane(src);
+        literal(9,s[i++]);
+        word(0x0a09010a); // AND W10,W8,W9. X10 holds the exact zero-extended byte for JZ/JNZ.
+        if (op==0x80 || op==0x24) write_lane(src,10);
+        if (!resident) word(0xa900244a);
+        b.flags=Flags::logic;
+        b.bits=8;
+        return i;
+    }
+
     unsigned narrow_move(Block& b, std::span<const uint8_t> s, unsigned rex) {
         const bool half=s[0]==0x66;
+        unsigned i=half?1:!!rex;
         if (half) {
-            unsigned i=1;
             if (i<s.size() && (s[i]&0xf0)==0x40) rex=s[i++];
-            if (!(rex&8) && i+1<s.size() && s[i]==0x0f && (s[i+1]==0xb6 || s[i+1]==0xbe))
+            if ((rex&8) || i+1>=s.size()) return 0;
+            if (s[i]==0x0f && (s[i+1]==0xb6 || s[i+1]==0xbe))
                 return widen(b,s,rex,i+2,true);
+            if (s[i]!=0x89 && s[i]!=0x8b) return 0;
+        }
+        if (i+1<s.size() && s[i+1]>=0xc0) {
+            const auto modrm=s[i+1];
+            const auto rm=lane((modrm&7) | ((rex&1)<<3),rex,half);
+            const auto reg=lane(((modrm>>3)&7) | ((rex&4)<<1),rex,half);
+            const bool reverse=s[i]&2;
+            read_lane(reverse?rm:reg); // Preserve aliases, e.g. MOV AH,AL.
+            write_lane(reverse?reg:rm,8);
+            return i+2;
         }
         if (b.count || resident) return 0;
         FexOperand m;
@@ -431,6 +493,7 @@ struct Builder {
             if (auto length=compare_memory(b,s)) return length;
         }
         if (s[0]==0x66 || op==0x88 || op==0x8a) return narrow_move(b,s,rex);
+        if (op==0x24 || op==0xa8 || op==0x80 || op==0xf6) return byte_logic(b,s,rex,i);
         const bool wide = rex&8;
         const auto bits = wide ? 64u : 32u;
         auto immediate = [&](unsigned n) {
