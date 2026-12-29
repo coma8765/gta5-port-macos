@@ -5,9 +5,12 @@
 #include <map>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ps5::loader {
+inline constexpr std::string_view native_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+
 // Descriptive entry-module evidence only. Never supplies records to the linker.
 struct RelocationInventory {
     std::map<uint32_t, size_t> rela, plt;

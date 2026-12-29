@@ -235,6 +235,16 @@ def make_native(root, llvm):
         struct.pack_into("<Q", provider, needed[slot], tag)
         struct.pack_into("<H", provider, needed[slot] + 14, key)
     (root / "provider").write_bytes(provider)
+    # Supply real definitions for each requested import, in provider-local
+    # namespaces. Make the code point into the executable LOAD.
+    guest = provider.replace(b"#-#-", b"#D#A").replace(b"#a#-", b"#-#A")
+    entry, = struct.unpack_from("<Q", guest, 24)
+    first = first_symbol_info(guest)
+    for i in range(3):
+        offset = first + i * 24
+        obj = guest[offset] == 0x11
+        struct.pack_into("<BBHQ", guest, offset, 0x11 if obj else 0x12, 3, 1, 0x3560 if obj else entry)
+    (root / "guest-provider").write_bytes(guest)
     for name, slot, offset, fmt, value in (
             ("duplicate", 3, 0, "Q", 0x61000043),
             ("legacy", 3, 0, "Q", 0x61000013),

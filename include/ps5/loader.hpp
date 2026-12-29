@@ -1,5 +1,6 @@
 #pragma once
 #include "loader/module.hpp"
+#include "loader/relocation_inventory.hpp"
 #include <functional>
 #include <set>
 #include <string_view>
@@ -14,11 +15,12 @@ struct Mapping {
     std::map<std::string, uint64_t> exports; // absolute guest addresses
     std::set<std::string, std::less<>> functions; // validated STT_FUNC subset
 
+    NativeImports native_imports{}; // Image-local namespaces in scoped plans.
+
     std::optional<uint64_t> callable(std::string_view symbol) const;
 };
 // The main image before provider selection. Validate address ranges, permissions
 // and every relocation's write footprint without resolving or invoking imports.
-struct NativeImports;
 Mapping inspect_main(std::string entry, std::span<const uint8_t> file, NativeImports* evidence = nullptr);
 
 enum class SymbolKind { unknown, function, data };

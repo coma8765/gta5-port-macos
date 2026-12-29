@@ -1,6 +1,7 @@
 #include "ps5/loader.hpp"
 #include "../../experiments/live/offline_dependencies.hpp"
 #include "loader/native_imports.hpp"
+#include "loader/internal.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -513,6 +514,41 @@ static void check_native_profile(const fs::path& root) {
     check(build(files, options).blockers.at(0) == "ambiguous_native_tags");
 }
 
+static void check_application_library(const fs::path& root) {
+    LinkOptions options;
+    options.scoped_native = true;
+    NativeImports imports;
+    inspect_scoped(load(root / "scoped"), imports);
+    Mapping guest;
+    guest.name = "Media/Modules/audio.prx";
+    guest.module = inspect_scoped(load(root / "guest-provider"), guest.native_imports, false);
+    auto match = [&] { return match_application_library(guest, imports, "audio.prx", options); };
+    check(imports.valid && guest.native_imports.valid && match().empty());
+    options.scoped_native = false;
+    check(match() == "unsupported_library_type");
+    options.scoped_native = true;
+    options.native_dependencies.push_back({"audio.prx", "AudioModule", "AudioLibrary"});
+    check(match() == "ambiguous_dependency");
+    options.native_dependencies.clear();
+    auto& tags = *guest.module.native_exports;
+    ++tags.module.version;
+    check(match() == "version_mismatch");
+    --tags.module.version;
+    ++tags.libraries.at(3).version;
+    check(match() == "version_mismatch");
+    --tags.libraries.at(3).version;
+    guest.name = "sce_module/audio.prx";
+    check(match() == "unsupported_library_type");
+    guest.name = "Media/Modules/audio.prx";
+    auto& symbol = guest.module.symbols.at(1);
+    symbol.info ^= 3;
+    check(match() == "symbol_kind_mismatch");
+    symbol.name.back() = 'B';
+    check(match() == "unresolved_symbol");
+    guest.module = inspect_scoped(load(root / "provider"), guest.native_imports, false);
+    check(match() == "invalid_native_tags");
+}
+
 static void check_scoped_native(const fs::path& root) {
     Files files{{"eboot.bin", load(root / "scoped")}};
     LinkOptions options;
@@ -970,6 +1006,7 @@ int main(int argc, char** argv) {
     check_typed_calls(extra);
     check_typed_data(extra);
     check_native_profile(extra);
+    check_application_library(extra);
     check_scoped_native(extra);
     check_offline(extra);
     check_console_lazy(extra);
