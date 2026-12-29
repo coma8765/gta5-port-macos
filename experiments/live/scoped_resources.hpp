@@ -1246,7 +1246,8 @@ class IndexedLiveInventory {
             std::optional<IndexedCommandChain> chain)
         : segments(std::move(chain)), frame(root), proof{descriptor,mappings.generation(),{}} {
         if (segments) {
-            if (segments->root()!=root.commands || independent || draw || dispatch)
+            if (independent) (void)segments->independent_link();
+            if (segments->root()!=root.commands || draw || dispatch)
                 throw gpu::Error{"invalid_indexed_segment_root",0};
             segments->verify(engine,mappings,descriptor);
             proof.chain=&*segments;

@@ -852,6 +852,48 @@ int main() try {
               ordered.draws == std::vector<size_t>{first,second} &&
               ordered.dispatches == std::vector<size_t>{grid} &&
               ordered.sync.waits == 3 && ordered.sync.acquires == 4 && ordered.sync.releases == 4);
+        {
+            // Move only the final scratch unit and releases into a physical
+            // child. User restores must survive reduction but not alter draws.
+            auto joined=input;
+            auto& words=joined.commands.words;
+            constexpr uint32_t child=0x37000000;
+            const auto at=second+5+8;
+            std::vector<uint32_t> restore{0xc00c7600,0x240};
+            restore.resize(14,29);
+            restore.insert(restore.end(),{0xc0017600,12,31,0xc0017600,0x8c,37});
+            words.insert(words.begin()+at,restore.begin(),restore.end());
+            for (auto j : {14,20,28,31})
+                words[at+restore.size()+j]=child+4*(restore.size()+1);
+            words.insert(words.end()-8,{0xc0064900,0x528,0x60000000,label+8,0,0,0,0});
+            std::vector<uint32_t> link{0xc00c3f00,1,0,0,0,0,0,0,child,0,uint32_t(words.size()-at),0,0,0};
+            auto scan=[&]() {
+                const auto chain=IndexedCommandChain::compiler_tail(joined.commands,link);
+                return scoped_detail::scan_indexed(joined,false,nullptr,&chain);
+            };
+            const auto restored=scan();
+            check(restored.draws==ordered.draws && restored.dispatches==ordered.dispatches &&
+                  !restored.handle && restored.sync.waits==3 && restored.sync.releases==5);
+            indexed_detail::Bank final;
+            std::vector<IndexedPassBindings> passes;
+            scoped_indexed_draws(joined,0,0,0,0,0,&final,restored.dispatches,nullptr,&passes);
+            check(passes.size()==2 && passes.back().sh.at(12)==23 && final.at(12)==31 &&
+                  final.at(0x8c)==37 && final.at(0x240)==29);
+            auto bad=[&](uint32_t& field,uint32_t value) {
+                auto old=field;
+                field=value;
+                bool caught=false;
+                try { (void)scan(); } catch (const gpu::Error&) { caught=true; }
+                field=old;
+                check(caught);
+            };
+            bad(link[8],child+256);
+            bad(link[10],link[10]-1);
+            bad(link[11],1);
+            bad(words[at+1],0x213);
+            bad(words[at+15],8);
+            bad(words[at+restore.size()+31],child);
+        }
         for (auto at : {first+9, first+11, grid+1, second+6}) {
             auto invalid = input;
             invalid.commands.words[at] = 0;

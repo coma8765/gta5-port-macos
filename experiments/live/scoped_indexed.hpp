@@ -58,7 +58,8 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
     pass.dispatch = plan.offscreen_dispatch;
     std::vector<IndexedPassBindings> passes;
     const bool independent = !plan.handle && !plan.draws.empty();
-    auto next_raster = mixed ? indexed_queue.pending(*inventory) : indexed_queue.pending(capture,independent);
+    auto next_raster = mixed || (independent && inventory && inventory->chain())
+        ? indexed_queue.pending(*inventory) : indexed_queue.pending(capture,independent);
     std::vector<ScopedIndexedDraw> ordinary;
     if (!mixed) ordinary = scoped_indexed_draws(capture, plan.handle, plan.index, target, width, height,
         &final_sh, plan.dispatches, plan.offscreen_draw ? &pass : nullptr,
@@ -159,7 +160,8 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
         linear = stage_ordered_color(plan,journal,surface,clock_ticks,execute,prefix,prepare,audit);
     } else if (independent) {
         // No implicit compiler, cache lookup or fallback when unbound.
-        indexed_queue.stage(engine, mappings, capture, descriptor, plan, journal, clock_ticks, work, passes);
+        indexed_queue.stage(engine, mappings, capture, descriptor, plan, journal, clock_ticks, work, passes,
+                            inventory ? inventory->chain() : nullptr);
     } else {
         linear = stage_ordered_color(plan, journal, surface, clock_ticks, execute, [&](auto original) {
             return prepare_indexed_display(journal, surface, original, mask, mask_size, inputs);
@@ -197,13 +199,19 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     }();
     // Segmented display submissions use the physical inventory for all
     // command and scratch ownership, even without a retained prefix.
-    if (chain && (!selection.handle || selection.offscreen_draw))
+    if (chain && (selection.offscreen_draw || (!selection.handle && selection.draws.empty())))
         throw gpu::Error{"unsupported_indexed_segment_route",chain->root().words.size()-14};
     auto execute = [&](const auto& frame, const IndexedLiveInventory* inventory, const auto& plan,
                        const CapturedResources* borrowed = nullptr) {
         return indexed_detail::execute_captured(engine,mappings,shaders,video,registers,frame,descriptor,
             clock_ticks,owned,counter,varied,vm,completions,audit,indexed_queue,inventory,plan,borrowed);
     };
+    if (chain && !selection.handle) {
+        const auto inventory = IndexedLiveInventory::capture(engine,mappings,shaders,capture,descriptor,vm,
+                                                             true,0,0,std::ref(owned),std::move(chain));
+        const auto& graphics=inventory.independent_graphics();
+        return execute(inventory.diagnostic(),&inventory,plan_scoped_indexed(inventory),&graphics);
+    }
     if (selection.mixed_display() || (selection.handle && chain)) {
         const auto inventory = IndexedLiveInventory::capture(engine,mappings,shaders,capture,descriptor,vm,
                                                              false,0,0,std::ref(owned),std::move(chain));

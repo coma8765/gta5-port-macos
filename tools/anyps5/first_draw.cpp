@@ -673,7 +673,7 @@ auto compile_indexed(const RecompileRequest& request) {
     return result;
 }
 
-int run_indexed(const char* path, std::string_view selector, const std::filesystem::path& directory, const char* context) {
+int run_indexed(const char* path, std::string_view selector, const std::filesystem::path& directory, const char* context, const char* terminal) {
     using namespace ps5::runtime::live_profile;
     size_t ordinal = 0;
     const auto end = selector.data() + selector.size();
@@ -684,7 +684,16 @@ int run_indexed(const char* path, std::string_view selector, const std::filesyst
     const auto capture = ps5::gpu::decode_submission(bytes);
     const auto pass = [&]() -> IndexedPassBindings {
         if (context) return decode_indexed_context(capture,ordinal,read_file(context));
-        const auto plan = plan_scoped_indexed(capture);
+        std::optional<IndexedCommandChain> chain;
+        if (terminal) {
+            const auto data = read_file(terminal);
+            std::array<uint32_t,14> link{};
+            if (data.size()!=sizeof(link)) throw std::runtime_error("invalid_indexed_compiler_tail");
+            std::memcpy(link.data(),data.data(),sizeof(link));
+            chain.emplace(IndexedCommandChain::compiler_tail(capture.commands,link));
+        }
+        const auto plan = chain ? scoped_detail::scan_indexed(capture,false,nullptr,&*chain)
+                                : plan_scoped_indexed(capture);
         if (plan.handle || plan.offscreen_draw || ordinal >= plan.draws.size())
             throw std::runtime_error("unsupported_indexed_selection");
         std::vector<IndexedPassBindings> passes;
@@ -784,7 +793,8 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
 
 int main(int argc, char** argv) {
     const bool window = argc == 6 && std::string_view(argv[1]) == "--indexed-window";
-    const bool indexed = argc == 5 && std::string_view(argv[1]) == "--indexed-pair";
+    const bool tail = argc == 6 && std::string_view(argv[1]) == "--indexed-tail";
+    const bool indexed = tail || (argc == 5 && std::string_view(argv[1]) == "--indexed-pair");
     const bool frame_mode = argc == 4 && std::string_view(argv[1]) == "--frame";
     const bool pair_mode = argc == 4 && std::string_view(argv[1]) == "--pair";
     const bool compile_mode = pair_mode || (argc >= 3 && argc <= 5) && std::string_view(argv[1]) == "--compile";
@@ -794,7 +804,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        if (window || indexed) return run_indexed(path, argv[3], argv[4], window ? argv[5] : nullptr);
+        if (window || indexed) return run_indexed(path, argv[3], argv[4], window ? argv[5] : nullptr, tail ? argv[5] : nullptr);
         if (frame_mode) return run_frame(path, argv[3]);
         return run_control(path, compile_mode, compile_mode && !pair_mode && argc >= 4 ? argv[3] : nullptr,
                            compile_mode && argc == 5 ? argv[4] : nullptr, pair_mode ? argv[3] : nullptr);

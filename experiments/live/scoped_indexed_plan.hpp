@@ -89,7 +89,10 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             require(rest.size() >= j + 2 && rest[j] == 0xc0004600 && rest[j + 1] == event, relative + j);
             j += 2;
         }
-        require(rest.size() >= 55 && rest[j] == 0xc0081000, relative + j);
+        // Terminal user restores can separate the four events from
+        // scratch. Do not consume them here: both reducers apply the writes.
+        if (chain) j += chain->restore_words(at + relative + j);
+        require(rest.size() >= j + 47 && rest[j] == 0xc0081000, relative + j);
     };
     size_t rebind = SIZE_MAX;
     bool awaiting_flush = false, awaiting_draw = false;

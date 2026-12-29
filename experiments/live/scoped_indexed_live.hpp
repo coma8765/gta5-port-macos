@@ -195,7 +195,7 @@ public:
     void stage(cpu::Engine& engine, const services::ScopedMap& mappings,
             const gpu::SubmissionCapture& capture, uint64_t descriptor, const ScopedIndexedPlan& plan,
             ScopedWriteSet& journal, auto&& ticks, ScopedIndexedWork& work,
-            std::span<const IndexedPassBindings> passes) const {
+            std::span<const IndexedPassBindings> passes, const IndexedCommandChain* chain = nullptr) const {
         if (passes.empty() || plan.handle || plan.offscreen_draw || plan.offscreen_dispatch ||
             !std::ranges::equal(plan.draws,passes,{},std::identity{},&IndexedPassBindings::draw))
             throw std::runtime_error("incomplete_indexed_passes");
@@ -205,7 +205,8 @@ public:
         // check. Keep descriptor padding out of the compiler input too.
         for (const auto& r : capture.resources)
             exclude_agc_descriptor(descriptor,r.address,r.bytes.size());
-        IndexedCompilerJob job(*tools,capture,plan.draws,stop);
+        IndexedCompilerJob job(*tools,capture,plan.draws,stop,
+                               chain ? chain->independent_link() : std::span<const uint32_t>{});
         const auto provider = live_indexed_provider(job,raster);
         if (!provider.draw()) throw std::runtime_error("indexed_metal_unavailable");
         stage_ordered_indexed(engine,mappings,capture,descriptor,plan,journal,ticks,work,passes,provider.draw());
