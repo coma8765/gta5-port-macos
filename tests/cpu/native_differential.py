@@ -7,8 +7,11 @@ from arm_native import REG, decoder, lower
 from fex_regions_aot import Unsupported
 from native_region import FLAGS, modified
 import native_fp_cases
+import native_masked_cases
 import native_packed_cases
+import native_permute_cases
 import native_scalar_cases
+import native_transfer_cases
 
 
 def vaes_forms():
@@ -270,6 +273,9 @@ def forms():
     yield from native_packed_cases.forms()
     yield from native_scalar_cases.forms()
     yield from native_fp_cases.forms()
+    yield from native_permute_cases.forms()
+    yield from native_transfer_cases.forms()
+    yield from native_masked_cases.forms()
 
 
 def check_rex_nop_exclusions():
@@ -293,6 +299,8 @@ def generate(encodings=None):
     check_rex_nop_exclusions()
     check_vaes_exclusions()
     for encoded in (*native_packed_cases.excluded(), *native_fp_cases.excluded(),
+                    *native_permute_cases.excluded(), *native_transfer_cases.excluded(),
+                    *native_masked_cases.excluded(),
                     'c4e2f9dbc0', 'c4a279dbc1', 'c4e279db07', '67c4e27d5907', '64c4e3791717ff'):
         i = next(decoder.disasm(bytes.fromhex(encoded), 0x100000))
         try:

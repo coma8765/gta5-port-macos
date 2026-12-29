@@ -290,7 +290,7 @@ if(PS5_FEXCORE)
         set(PS5_ARM_NATIVE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/native_registry.hpp")
         ps5_native_registry("${PS5_ARM_NATIVE_HEADER}" ${PS5_ARM_NATIVE_HEADERS})
     endif()
-    set(arm_lowerers tools/native_vex.py tools/native_moves.py tools/native_packed.py
+    set(arm_lowerers tools/native_vex.py tools/native_moves.py tools/native_masked.py tools/native_packed.py
                      tools/native_integer.py tools/native_fp.py)
     option(PS5_ARM_NATIVE_FIXTURE "Generate the synthetic ARM64 execution test" OFF)
     if(PS5_ARM_NATIVE_FIXTURE)
@@ -706,7 +706,9 @@ if(PS5_FEXCORE)
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_differential.py" "${diff_header}"
                 DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py ${arm_lowerers} tools/fex_regions_aot.py
                         tests/cpu/native_differential.py tests/cpu/native_fp_cases.py
-                        tests/cpu/native_packed_cases.py tests/cpu/native_scalar_cases.py VERBATIM)
+                        tests/cpu/native_packed_cases.py tests/cpu/native_scalar_cases.py
+                        tests/cpu/native_permute_cases.py tests/cpu/native_transfer_cases.py
+                        tests/cpu/native_masked_cases.py VERBATIM)
             add_executable(native_differential_test tests/cpu/native_differential.cpp "${diff_header}")
             target_include_directories(native_differential_test PRIVATE src/cpu "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
             target_link_libraries(native_differential_test PRIVATE ps5_cpu)

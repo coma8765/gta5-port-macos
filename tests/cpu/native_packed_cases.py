@@ -42,4 +42,4 @@ def excluded():
     # Address/segment overrides, W=1 on a dword shift, W=1 on mask/test,
     # noncanonical register X bit, a permute with a variable control, SSE.
     yield from '''67c5f5f207 64c5f5d207 c4e1f572f101 c4e1f950c2 c4e2f917ca
-        c4a27547c2 c4e2710cc2 660f72f101'''.split()
+        c4a27547c2 c4e2710dc2 660f72f101'''.split()

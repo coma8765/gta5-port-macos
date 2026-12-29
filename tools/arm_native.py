@@ -19,6 +19,7 @@ from fex_regions_aot import (decoder, REG, LIMIT, valid_text_range, literal, Uns
                              X86_OP_MEM, X86_OP_REG)
 from native_integer import lower as integer
 from native_fp import lower as floating
+import native_masked
 import native_moves
 import native_packed
 import native_frame
@@ -30,6 +31,8 @@ def lower(i, operand=None):
         return integer(i, operand)
     if i.mnemonic in native_moves.OPS:
         return native_moves.lower(i, operand)
+    if i.mnemonic in native_masked.OPS:
+        return native_masked.lower(i, operand)
     if i.mnemonic in native_packed.OPS:
         return native_packed.lower(i, operand)
     return floating(i, operand)
@@ -235,7 +238,7 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
         if stack and not mem:
             write = op in ('push', 'call')
             base, disp, width = 4, -8 if write else 0, 8
-        elif not stack and op not in ('lea', 'nop') and len(mem) == 1:
+        elif not stack and native_region.fixed_access(op) and len(mem) == 1:
             k, a = mem[0]
             x = a.mem
             if x.base and not x.index and not x.segment and i.addr_size == 8:

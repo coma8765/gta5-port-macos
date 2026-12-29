@@ -419,19 +419,20 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         ((pp == 1 && opcode == 0xdf) || (pp <= 1 && opcode == 0x55));
     const bool float_xor = map == 1 && pp <= 1 && opcode == 0x57;
     const bool packed_xor = map == 1 && pp == 1 && opcode == 0xef;
-    // VMOVNTPS/PD and VMOVNTDQ are aligned, memory-only stores.
-    // The cache hint has no guest-visible data effect on this serialized
-    // backend. Publish through the same checked write as VMOVAPS.
+    // Streaming operations use the same aligned, checked transfers as
+    // VMOVAPS on serialized RAM. The cache hint has no visible data effect.
     const bool streaming_store = map == 1 &&
         ((opcode == 0x2b && pp <= 1) || (opcode == 0xe7 && pp == 1));
-    if (streaming_store && direct) return {};
+    const bool streaming_load = map == 2 && pp == 1 && opcode == 0x2a; // VMOVNTDQA
+    if ((streaming_store || streaming_load) && direct) return {};
     const bool aligned_integer_move = map == 1 && pp == 1 && (opcode == 0x6f || opcode == 0x7f);
-    const bool aligned_move = streaming_store || aligned_integer_move ||
+    const bool aligned_move = streaming_store || streaming_load || aligned_integer_move ||
         (map == 1 && pp <= 1 && (opcode == 0x28 || opcode == 0x29));
     const bool scalar_memory_move = map == 1 && !direct && !wide && pp >= 2 &&
         (opcode == 0x10 || opcode == 0x11);
     // Preflight the whole eight-byte store, including SIB addressing.
-    const bool low_store = map == 1 && !direct && opcode == 0x13 && (pp == 0 || (pp == 1 && !w));
+    const bool half_store = map == 1 && pp <= 1 && (opcode == 0x13 || opcode == 0x17);
+    if (half_store && (direct || lhs || wide)) return {};
     const bool checked_move = aligned_move || scalar_memory_move || (map == 1 &&
         ((pp <= 1 && (opcode == 0x10 || opcode == 0x11)) ||
          (pp == 2 && (opcode == 0x6f || opcode == 0x7f))));
@@ -442,7 +443,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool packed_and = map == 1 &&
         ((pp == 1 && opcode == 0xdb) || (pp <= 1 && opcode == 0x54));
     const bool load_dword = map == 1 && pp == 1 && !w && !wide && opcode == 0x6e;
-    const bool insert_dword = map == 3 && pp == 1 && !w && !wide && opcode == 0x22;
     const bool pack_unsigned_words = map == 2 && pp == 1 && opcode == 0x2b;
     const bool wrapping = map == 1 && pp == 1 &&
         ((opcode >= 0xf8 && opcode <= 0xfe) || opcode == 0xd4);
@@ -503,20 +503,23 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool shuffle_ps = map == 3 && pp == 1 && !w && !lhs && opcode == 0x04;
     const bool mix_pd = map == 1 && pp == 1 && opcode == 0xc6;
     const bool shuffle_pd = mix_pd || (map == 3 && pp == 1 && !w && !lhs && opcode == 0x05);
+    // VPINSRB/W/D/Q share the same insertion. Only D/Q use VEX.W.
     const bool insert_word = map == 1 && pp == 1 && !wide && opcode == 0xc4;
+    const bool insert_integer = insert_word || (map == 3 && pp == 1 && !wide &&
+                                (opcode == 0x22 || (!w && opcode == 0x20)));
     const bool extract = map == 3 && pp == 1 && !wide && !lhs &&
                          (opcode == 0x16 || (opcode == 0x17 && !w));
-    const bool insert_byte = map == 3 && pp == 1 && !w && !wide && opcode == 0x20;
     // Do not delegate malformed insert/extract instructions to the host
     // decoder, which can execute a reserved encoding as a legacy form.
     if (pp == 1 && ((map == 1 && opcode == 0xc4 && !insert_word) ||
                     (map == 1 && opcode == 0xc5 && !extract_small) ||
                     (map == 3 && opcode == 0x15 && !extract_small) ||
                     (map == 3 && (opcode == 0x16 || opcode == 0x17) && !extract) ||
-                    (map == 3 && opcode == 0x20 && !insert_byte))) return {};
+                    (map == 3 && (opcode == 0x20 || opcode == 0x22) && !insert_integer))) return {};
     const bool insert_ps = map == 3 && pp == 1 && !w && !wide && opcode == 0x21;
     // VINSERTF128 and VINSERTI128 copy the same 128 bits without conversion.
     const bool insert_half = map == 3 && pp == 1 && !w && wide && (opcode == 0x18 || opcode == 0x38);
+    const bool align_right = map == 3 && pp == 1 && opcode == 0x0f;
     const bool mix_ps = map == 1 && pp == 0 && opcode == 0xc6;
     // VMOVLPS/LPD and VMOVHPS/HPD memory loads take their other half
     // from VEX.vvvv. The register encodings have distinct semantics.
@@ -547,11 +550,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     if ((sib || extended_index) && !round_packed && !to_half && !from_half && !reciprocal && !mask_move &&
         !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !truncate_sd && !scoped_convert &&
         !select_fp && !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
-        !packed_xor && !move_qword && !load_dword && !insert_dword && !insert_byte && !insert_word && !extract && !multiply_even &&
+        !packed_xor && !move_qword && !load_dword && !insert_integer && !extract && !multiply_even &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_immediate && !broadcast_half &&
         !minmax && !multiply_low && !word_product && !horizontal_add && !unpack_small && !unpack_low_ps && !unpack_high && !sad_bytes && !variable_shift && !shared_shift &&
-        !packed_shuffle && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
-        !merge_memory && !low_store && !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !logic &&
+        !packed_shuffle && !align_right && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
+        !merge_memory && !half_store && !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !logic &&
         !shuffle_bytes && !equal_bytes && !equal_dwords && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
@@ -612,7 +615,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = 4;
     } else if (or_ps) {
         kind = Kind::bit_or;
-    } else if (round_packed || reciprocal || mask_move || sign_bytes || test_bits || horizontal || lane_permute || permute_halves) {
+    } else if (align_right || round_packed || reciprocal || mask_move || sign_bytes || test_bits || horizontal || lane_permute || permute_halves) {
         kind = Kind::load;
     } else if (scalar_binary || scalar_double || select_fp) {
         kind = Kind::float_lanes;
@@ -641,9 +644,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = unpack_high ? Kind::unpack_high : Kind::unpack_low;
     } else if (sad_bytes) {
         kind = Kind::sad_bytes;
-    } else if (low_store) {
-        if (lhs || wide) return {};
-        kind = Kind::store; // VMOVLPS/LPD m64, xmm
+    } else if (half_store) {
+        kind = Kind::store; // VMOVLPS/LPD or VMOVHPS/HPD m64, xmm
         length = 8;
     } else if (map == 1 && pp == 1 && w && direct && (opcode == 0x6e || opcode == 0x7e)) {
         if (lhs || wide) return {};
@@ -723,9 +725,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = opcode == 0x78 ? 1 : opcode == 0x79 ? 2 : 4;
     } else if (blend_variable) {
         kind = Kind::blend;
-    } else if (insert_dword || insert_byte || insert_word) {
+    } else if (insert_integer) {
         kind = Kind::insert;
-        length = insert_byte ? 1 : insert_word ? 2 : 4;
+        length = insert_word ? 2 : opcode == 0x20 ? 1 : w ? 8 : 4;
     } else if (extract) {
         // VEXTRACTPS transfers the selected raw dword like VPEXTRD.
         kind = Kind::extract;
@@ -784,7 +786,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const auto operand = op[prefix + 2];
     const bool no_base = sib && mod == 0 && (operand & 7) == 5;
     const unsigned displacement = relative || no_base || mod == 2 ? 4 : mod == 1 ? 1 : 0;
-    const bool immediate = round_packed || to_half || ((float_binary || select_fp) && opcode == 0xc2) || extract_small || (kind == Kind::insert && !scoped_convert) || kind == Kind::extract || kind == Kind::extract_lane128 ||
+    const bool immediate = align_right || round_packed || to_half || ((float_binary || select_fp) && opcode == 0xc2) || extract_small || insert_integer || kind == Kind::extract || kind == Kind::extract_lane128 ||
                            kind == Kind::shuffle || kind == Kind::blend || kind == Kind::blend_immediate ||
                            kind == Kind::permute_qwords || kind == Kind::shift_words ||
                            shuffle_pd || insert_ps || insert_half || permute_halves || mix_ps;
@@ -887,7 +889,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (kind == Kind::insert) {
             uint64_t source{};
             if (!read(bases[rm], source)) return {};
-            rhs[0] = static_cast<uint32_t>(source);
+            std::memcpy(rhs.data(), &source, length);
         } else if (!scalar_fma && !packed_fma &&
                    !read((checked_move && !wide ? UC_X86_REG_XMM0 : UC_X86_REG_YMM0) + rm, rhs)) return {};
     } else {
@@ -912,6 +914,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             if (streaming_store)
                 return {0, address, opcode == 0xe7 ? "unaligned_vmovntdq" :
                                     pp ? "unaligned_vmovntpd" : "unaligned_vmovntps"};
+            if (streaming_load) return {0, address, "unaligned_vmovntdqa"};
             return {0, address, aligned_integer_move ? "unaligned_vmovdqa" : "unaligned_vmovaps"};
         }
         if (mask_move) {
@@ -948,14 +951,19 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             } else if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
             return {next};
         }
-        auto data = std::span(reinterpret_cast<uint8_t*>(rhs.data()), length);
+        const unsigned start = half_store && opcode == 0x17 ? 8 : 0;
+        auto data = std::span(reinterpret_cast<uint8_t*>(rhs.data()) + start, length);
         const bool store = to_half || kind == Kind::store || kind == Kind::extract_lane128 || extract_small || extract;
         if (kind == Kind::store && !read(UC_X86_REG_YMM0 + reg, rhs)) return {};
         const auto status = store ? memory.write(address, data) : memory.read(address, data);
         if (status != CopyResult::ok) {
             const bool denied = status == CopyResult::protected_access;
-            // Report the first inaccessible page for split operands.
-            if (extract || insert_byte || insert_word || (duplicate_float && wide) || mix_pd || merge_memory || low_store || scalar_divide || (blend_variable && opcode == 0x4c) || unpack_q || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move || widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
+            // Report the first inaccessible page for split operands. VPINSRD
+            // retains the original m32 address, like VMOVD.
+            if (extract || align_right || (insert_integer && length != 4) || (duplicate_float && wide) ||
+                mix_pd || merge_memory || half_store || scalar_divide || (blend_variable && opcode == 0x4c) ||
+                unpack_q || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move ||
+                widen_ps || test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
                     (store ? memory.probe_write(address, first) : memory.read(address, data.first(first))) == CopyResult::ok)
@@ -1386,6 +1394,19 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         std::array<uint64_t, 4> out;
         for (unsigned i = 0; i < 4; ++i) out[i] = src[(selector >> (2 * i)) & 3];
         value = std::bit_cast<Vector>(out);
+    } else if (align_right) {
+        // Concatenate r/m below VEX.vvvv independently per 128-bit lane.
+        // Even an overshift requires the full memory operand.
+        if (selector < 32) {
+            Vector left{};
+            if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
+            for (unsigned lane = 0; lane < length / 4; lane += 4) {
+                uint8_t pair[48]{};
+                std::memcpy(pair, rhs.data() + lane, 16);
+                std::memcpy(pair + 16, left.data() + lane, 16);
+                std::memcpy(value.data() + lane, pair + selector, 16);
+            }
+        }
     } else if (byte_shift) {
         using Bytes = std::array<uint8_t, 32>;
         const auto input = std::bit_cast<Bytes>(rhs);
@@ -1554,11 +1575,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         std::copy_n(rhs.begin(), 4, value.begin() + 4 * (selector & 1));
     } else if (kind == Kind::insert) {
         if (!read(UC_X86_REG_XMM0 + lhs, value)) return {};
-        if (insert_byte)
-            reinterpret_cast<uint8_t*>(value.data())[selector & 15] = static_cast<uint8_t>(rhs[0]);
-        else if (insert_word)
-            std::memcpy(reinterpret_cast<uint8_t*>(value.data()) + 2 * (selector & 7), rhs.data(), 2);
-        else value[selector & 3] = rhs[0];
+        const auto offset = length * (selector & (16 / length - 1));
+        std::memcpy(reinterpret_cast<uint8_t*>(value.data()) + offset, rhs.data(), length);
     } else if (kind == Kind::insert_word) {
         if (!read(UC_X86_REG_XMM0 + lhs, value)) return {};
         value[(selector >> 4) & 3] = rhs[direct ? selector >> 6 : 0];

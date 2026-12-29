@@ -13,6 +13,7 @@
 #include "guest_integer.hpp"
 #include "arm_fp.hpp"
 #include "arm_moves.hpp"
+#include "arm_masked.hpp"
 #include "arm_packed.hpp"
 #include <algorithm>
 #include <mach/mach_time.h>

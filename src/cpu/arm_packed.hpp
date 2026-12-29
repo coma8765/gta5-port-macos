@@ -100,18 +100,69 @@ inline uint8x16_t vpcmpgtb(uint8x16_t a, uint8x16_t b) {
 inline uint8x16_t vpunpcklqdq(uint8x16_t a, uint8x16_t b) {
     return vcombine_u8(vget_low_u8(a), vget_low_u8(b));
 }
+inline uint8x16_t vpunpckhqdq(uint8x16_t a, uint8x16_t b) {
+    return vcombine_u8(vget_high_u8(a), vget_high_u8(b));
+}
 inline uint8x16_t vpshufb(uint8x16_t a, uint8x16_t b) {
     // TBL supplies zero for any index outside 0..15.
     return vqtbl1q_u8(a, vandq_u8(b, vdupq_n_u8(0x8f)));
 }
 
-template<unsigned Control>
-inline void vperm2i128(auto& m, unsigned d, unsigned l, unsigned r) {
+template<unsigned Count>
+inline uint8x16_t vpalignr(uint8x16_t a, uint8x16_t b) {
+    // Each 128-bit lane contains a slice of the byte stream [b, a, zero].
+    if constexpr (Count < 16) return vextq_u8(b, a, Count);
+    else if constexpr (Count < 32) return vextq_u8(a, vdupq_n_u8(0), Count - 16);
+    else return vdupq_n_u8(0);
+}
+
+// Older generated headers supply selectors as template arguments. New
+// headers pass constants directly to share one instantiation per operand type.
+template<unsigned Imm = 0>
+inline void vperm2i128(auto& m, unsigned d, unsigned l, auto r, uint8_t control = Imm) {
     auto pick = [&](unsigned n) {
         if (n & 8) return vdupq_n_u8(0);
-        return vld1q_u8((n & 1 ? m.high : m.xmm) + 16*(n & 2 ? r : l));
+        const auto* bank = n & 1 ? m.high : m.xmm;
+        return n & 2 ? bank_operand(bank, n & 1, r) : vld1q_u8(bank + 16*l);
     };
-    put_ymm(m, d, pick(Control), pick(Control >> 4));
+    put_ymm(m, d, pick(control), pick(control >> 4));
+}
+
+// The same four two-bit selectors address either all qwords of a YMM
+// register or a group of four words inside one 128-bit lane.
+template<class Four>
+inline Four permute_four(Four x, uint8_t control) {
+    return Four{x[control & 3], x[(control >> 2) & 3], x[(control >> 4) & 3], x[control >> 6]};
+}
+template<unsigned Imm = 0>
+inline void vpermq(auto& m, unsigned d, auto s, uint8_t control = Imm) {
+    const auto result = permute_four(lanes<32, uint64_t>(m, s), control);
+    load<true>(m, d, reinterpret_cast<const uint8_t*>(result.data()));
+}
+template<bool Wide, bool High>
+inline void shuffle_words(auto& m, unsigned d, auto s, uint8_t control) {
+    map_halves<Wide>(m, d, [&](const uint8_t* bank, unsigned high) {
+        const auto words = vreinterpretq_u16_u8(bank_operand(bank, high, s));
+        auto lo = vget_low_u16(words), hi = vget_high_u16(words);
+        if constexpr (High) hi = permute_four(hi, control);
+        else lo = permute_four(lo, control);
+        return vreinterpretq_u8_u16(vcombine_u16(lo, hi));
+    });
+}
+
+// TBL indexes bytes. Expand each dword index n to [4n, 4n+1, 4n+2, 4n+3].
+inline uint8x16_t dword_indices(uint8x16_t indices, unsigned mask) {
+    const auto n = vandq_u32(vreinterpretq_u32_u8(indices), vdupq_n_u32(mask));
+    return vreinterpretq_u8_u32(vaddq_u32(vmulq_n_u32(n, 0x04040404), vdupq_n_u32(0x03020100)));
+}
+inline uint8x16_t vpermilps(uint8x16_t data, uint8x16_t indices) {
+    return vqtbl1q_u8(data, dword_indices(indices, 3));
+}
+inline void vpermd(auto& m, unsigned d, unsigned indices, auto data) {
+    const uint8x16x2_t table{{bank_operand(m.xmm, 0, data), bank_operand(m.high, 1, data)}};
+    map_halves<true>(m, d, [&](const uint8_t* bank, unsigned) {
+        return vqtbl2q_u8(table, dword_indices(vld1q_u8(bank + 16*indices), 7));
+    });
 }
 
 // A unary permutation takes both halves of the result from the same input.
@@ -132,14 +183,16 @@ inline void shuffle(auto& m, unsigned d, unsigned l, auto r) {
     });
 }
 
-template<bool Wide, unsigned Bits, unsigned Imm>
-inline void blend_imm(auto& m, unsigned d, unsigned l, auto r) {
+template<bool Wide, unsigned Bits, unsigned Imm = 0>
+inline void blend_imm(auto& m, unsigned d, unsigned l, auto r, uint8_t control = Imm) {
+    static_assert(Bits == 16 || Bits == 32 || Bits == 64);
     map_halves<Wide>(m, d, [&](const uint8_t* bank, unsigned high) {
         const auto a = vld1q_u8(bank + 16*l), b = bank_operand(bank, high, r);
         uint16x8_t mask{};
         for (unsigned j = 0; j < 8; ++j) {
-            const unsigned bit = Bits == 16 ? j : 4*high + j/2;
-            mask[j] = Imm & (1 << bit) ? 0xffff : 0;
+            // Only VPBLENDW repeats its selectors in the high bank.
+            const unsigned bit = Bits == 16 ? j : (8*high + j)/(Bits/16);
+            mask[j] = control & (1 << bit) ? 0xffff : 0;
         }
         return vbslq_u8(vreinterpretq_u8_u16(mask), b, a);
     });

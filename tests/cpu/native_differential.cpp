@@ -2,12 +2,14 @@
 // Unicorn frontend, including its VEX corrections and SSE delegation.
 #include "arm_fp.hpp"
 #include "arm_moves.hpp"
+#include "arm_masked.hpp"
 #include "arm_packed.hpp"
 #include "guest_integer.hpp"
 #include "native_reference.hpp"
 #include <cstdio>
 #include <random>
 #include <stdexcept>
+#include <utility>
 
 using namespace ps5::cpu;
 using namespace ps5::cpu::arm_native;
@@ -55,6 +57,7 @@ struct Model : State {
     }
     bool cond(unsigned cc) const { return integer::cond(flags,cc); }
 };
+#include "native_permute.hpp"
 struct Op { const char* name; void(*run)(Model&); uint8_t bytes[15]; unsigned length; bool indirect, fp_modes; };
 #include "native_differential.hpp"
 static_assert(std::size(ops)*32 <= code_size);
@@ -143,6 +146,7 @@ bool verify(const Model& m, const State& before, Memory& mem, uint64_t pc, unsig
 }
 
 int main() try {
+    check_permutations();
     uc_engine* u{};
     check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
     check(uc_mem_map(u,code,code_size+6*4096,5));
