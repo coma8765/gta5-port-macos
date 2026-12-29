@@ -1,4 +1,4 @@
-#include "ps5/content.hpp"
+#include "runtime/module_read.hpp"
 
 #include <chrono>
 #include <unistd.h>
@@ -36,6 +36,68 @@ void expect_change(const fs::path& path, auto mutate) {
     throw std::runtime_error("source_change_missed");
 }
 
+void expect_error(std::string_view reason, auto action) {
+    try {
+        action();
+    } catch (const std::runtime_error& e) {
+        if (e.what() == reason) return;
+        throw;
+    }
+    throw std::runtime_error("expected failure: " + std::string(reason));
+}
+
+void modules(const fs::path& root) {
+    using namespace ps5::runtime;
+    constexpr size_t chunk = 64u << 20, size = chunk + 1;
+    static_assert(module_read_budget == 256u << 20);
+    auto path = root / "mod";
+    write(path, "A");
+    fs::resize_file(path, chunk);
+    write(path, "B");
+    auto tree = open_directory(root);
+    uint64_t remaining = size;
+    {
+        auto bytes = read_planned_module(*tree, "mod", remaining);
+        if (!bytes || bytes->size() != size || bytes->front() != 'A' || bytes->back() != 'B' || remaining)
+            throw std::runtime_error("stable_module");
+    }
+    expect_error("module_read_limit", [&] { read_planned_module(*tree, "mod", remaining); });
+    expect_error("module_read_limit", [&] { read_module(*tree, "mod", module_read_budget + 1); });
+    expect_error("file_too_large", [&] { tree->read("mod", 0, size); });
+
+    auto next = root / "next";
+    write(next, "X");
+    fs::resize_file(next, chunk);
+    write(next, "Y");
+    std::vector<size_t> offsets;
+    expect_error("source_changed", [&] {
+        read_snapshot(*tree, "mod", size, [&](size_t done) {
+            offsets.push_back(done);
+            if (done == chunk) fs::rename(next, path);
+        });
+    });
+    if (offsets != std::vector<size_t>{chunk, size}) throw std::runtime_error("chunk_boundaries");
+
+    struct Generated final : Tree {
+        bool shorten{};
+        std::vector<Entry> list(std::string_view) const override { return {}; }
+        std::optional<Entry> stat(std::string_view) const override { return {}; }
+        Bytes read(std::string_view, uint64_t offset, size_t count) const override {
+            if (count > chunk) throw std::runtime_error("oversized_read");
+            if (shorten && count == 1) return {};
+            return Bytes(count, offset == chunk ? 'B' : 'A');
+        }
+    } generated;
+    {
+        auto bytes = read_module(generated, "mod", size);
+        if (bytes.size() != size || bytes.front() != 'A' || bytes.back() != 'B')
+            throw std::runtime_error("adapter_module");
+    }
+    generated.shorten = true;
+    for (size_t length : {size_t{1}, size})
+        expect_error("short_module_read", [&] { read_module(generated, "mod", length); });
+}
+
 int main() try {
     auto pattern = (fs::temp_directory_path() / "snapshot-XXXXXX").string();
     if (!mkdtemp(pattern.data())) throw std::runtime_error("mkdtemp");
@@ -43,6 +105,7 @@ int main() try {
         fs::path path;
         ~Temp() { std::error_code ec; fs::remove_all(path, ec); }
     } temp{pattern};
+    modules(temp.path);
     auto image = temp.path / "image";
     write(image, "abc");
     expect_change(image, [&] { write(image, "d"); });

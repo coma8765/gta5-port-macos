@@ -1,0 +1,279 @@
+# Static compilation after selection
+
+Build a macOS arm64 Release tree with Unix Makefiles, patched FEX,
+Unicorn, Python with Capstone, BUILD_TESTING, PS5_CPU, PS5_FEXCORE,
+PS5_FEX_CHECKED_IR and PS5_ARM_STATIC_LAUNCH enabled. Disable PS5_CPU_AUTO_PGO.
+Keep the build tree and compiler installed. This is a developer build.
+
+```sh
+cmake --build "$BUILD" --target ps5_ui ps5_live ps5_native_text
+python3 -B tools/arm_prebuild.py --build-dir "$BUILD" --source "$GAME" --launch --auto
+```
+
+For the picker set PS5_EXPERIMENT_ARM_STATIC=1 before launching the UI.
+The helper prepares one selected image and replaces itself with a signed
+worker. Omitting --launch prepares and prints the worker path. The private
+.arm-static directory under the build holds signed workers and metadata.
+Only the owner translation unit is compiled per image. The remaining objects
+and link command come from the local build. Treat that build, its cache and
+the compiler as trusted. A warm hit still extracts and checks the image,
+verifies the signature and requires runtime admission. Indirect targets
+outside the discovered graph may incur checked fallback.
+
+## Startup diagnostics
+
+With detailed FEX timing enabled, the owner emits ARM_CHECKED_PROGRESS
+before checked request 2^20 and each subsequent power of two. On teardown
+ARM_CHECKED_SUMMARY includes the final partial interval, even if no frame
+was reported. All fields are cumulative for one engine.
+
+- `entries` and `native_charges` include generated work invoked by the
+  adapter. The request breakdown and re-entry counters are owner-only.
+- `requests = missing + zero`. A missing entry failed the owner lookup
+  including bridges. A zero entry ran generated code without retiring.
+- `steps` counts successful owner steps that spent budget. The current
+  request is still pending in a progress line. `checked_retired` also
+  includes checked adapter work and excludes host-completed jumps.
+- `reentries` counts the first productive generated entry after a run
+  of checked steps within the same owner call.
+- `dynamic_misses` counts failed lookups inside generated dispatch after
+  productive work. `refusals` counts explicit runtime refusals, including
+  those after a productive prefix. These can overlap later requests.
+- Compare `services` with SCOPED_CPU service and dispatch progress and
+  the session's retired waits. Scalar service totals update on owner
+  return. A quiet log alone cannot establish a wait.
+
+A lookup miss alone identifies neither an indirect transfer nor rejected
+lowering. For private offline analysis compare observed sites with the
+same image's discovered instruction starts and lowering results. Separate
+undiscovered starts, unsupported instructions and lowered interiors.
+Keep observations out of static generation. Use complete flip records
+for performance comparisons.
+
+## Shared pipeline
+
+| Stage | Existing implementation | Required control |
+| --- | --- | --- |
+| Selection | apps/macos/main.mm selectSource and run, SourceSession.mm, StartupModes.hpp, Runner.mm | Extend cold-only identity handling to bind selection generation and source digest. The relocated RX digest is separate. Test stale selection. |
+| Automatic | experiments/live/main.cpp launch_live, run_live_session, prepare_scoped_entry | Require arm_session_active after prepare_arm_session. The scoped caller can continue after refusal today. Fail required static admission before guest execution. |
+| Discovery | tools/arm_native.py inventory, lower, continuations | Supply verified rows from bytes without changing trained input. Reuse the loop below. |
+| Graphs | native_graph.py select and native_graph_emit.py emit | Share graph construction. Trace selection drops edges with fewer than two hits. Never invent visits. Require real roots and positive region charges on a linked fixture in S3. |
+| Generation | arm_native.py emit and src/cpu/native_programs.cmake | Reuse compiled services, page bridges, graph offsets, frame and data offsets and state transfer where proven. Record exclusions. Keep Clang settings and Program descriptor shared. |
+| Admission | native_program.hpp and arm_native.cpp Program::compatible, Dispatcher::validate_generation and admit | Pin ABI 1, generator 1, owner graph format 2 and checked scalar v1. Match the complete immutable image digest including gaps, spans and bridges. Use a fresh dispatcher per selection. Test wrong images and remapping. |
+| Execution | fexcore.cpp run_native, arm_native.cpp Dispatcher::run and execute_resolved | Reuse Bank, direct tail calls, owned_lookup for dynamic targets, checked step and re-entry. No new mode branch inside dispatch. Verify retirement against the reference engine. |
+| Memory and services | arm_host_spans.hpp, Machine::try_service and CheckedEngine::invoke_scalar | Reuse native memory and service fixtures. Preserve grants, GPU fences and precise faults. Never replay INT3 for a pending RET. Join workers before releasing code. |
+
+The single-image descriptor admits at most 64 MiB below 2^47. Reject
+unsupported layouts explicitly. Generated blocks depend on the host's
+private Machine and calling convention. Warm metadata requires prebuilt
+bindings. S4 must prove loading in a signed worker. PS5_FEX_STATIC_HEADER
+selects a different backend.
+
+## Shared candidate API
+
+For #1266–1268 use the keyword arguments on
+`arm_static.discover(data, base, entry, limit=500000, *, stats=None, seeds=(), providers=())`.
+The static path of `arm_native.main(*, seeds=(), providers=())` forwards both
+collections. The default needs only the verified relocated RX bytes, their
+runtime base and the absolute entry PC. There is no profile or trace input.
+
+- Supply proven starts as `seeds=[(offset, source), ...]`. Offset is an
+  integer byte displacement from the start of this RX snapshot, not a file
+  offset or runtime PC. Source is a nonempty stable category string such as
+  `symbol`, `callback` or `jump-table`. Do not encode addresses in labels.
+- For reachability-dependent work, supply independent functions in
+  `providers=(pointers, tables)`. Each `provider(data, base, rows)` returns
+  an iterable of the same pairs. All see the same immutable bytes and tuple
+  of read-only rows per round. Rows contain absolute `pc`, contiguous `hex`
+  and a sorted `sources` tuple. Decode each row separately. Rows split at
+  leaders including call returns and conditional fallthroughs, and after
+  64 instructions. Row order does not imply fallthrough.
+- Only RX bytes are available here. Bind additional loader-verified facts
+  from the same selection in provider closures. No implicit immutable data
+  words, relocation records or resolved import signatures are available.
+  Include any additional inputs affecting generation in the worker cache
+  identity when wiring providers into the launcher. Skip unproven targets.
+- Entry traversal runs first, followed by seeds and then provider rounds.
+  Each batch is bounded to 500,000 proposals, deduplicated and sorted before
+  traversal. An established instruction wins over an optional interior or
+  crossing start. Out-of-range optional starts are skipped. Mandatory
+  overlaps still fail. One decode budget covers all paths. Stop at a fixed
+  point or after eight rounds. Check `stats['capped']` for incomplete work
+  and `stats['skipped']` for rejected optional proposals or paths.
+  New starts never authorize a runtime indirect edge.
+
+`arm_native.candidates(rows, count, image=text)` returns the base and
+normalized candidates with RX-relative offset, bytes, sources and optional
+weight. Supply the same `native_warm.StartupText` as the owner. Legacy
+standalone fixtures without an image use the lowest selected PC as origin.
+Trained rows keep the stable top-count cut before duplicate shapes merge
+at their highest measured weight. Empty publications reserve observed
+starts only. Static rows carry no weight and bypass the cut.
+`inventory` checks byte agreement and decoded boundaries including checked
+instructions, then uses the shared lowerer and returns blocks, spans and
+observed starts. Both routes derive return shortcuts with `continuations`.
+Static graph selection still uses legal adjacency alone.
+
+## Signed control
+
+Use clean arm64 Release, patched FEX and Unicorn, generator Python
+dependencies, BUILD_TESTING, PS5_CPU, PS5_FEXCORE, PS5_FEX_CHECKED_IR and
+PS5_ARM_NATIVE_FIXTURE enabled, and PS5_CPU_AUTO_PGO disabled. Unicorn
+requires access to the host cache line size.
+
+```sh
+cmake --build "$BUILD" --target native_owner_test native_differential_test
+codesign --verify --strict "$BUILD/native_owner_test"
+ctest --test-dir "$BUILD" -R '^cpu.native_(owner|differential)$' --no-tests=error --output-on-failure
+```
+
+Use LOOP from tests/cpu/native_owner.py at 0x1900000. Start EAX at
+0xffffffff, EDX at 1 and ECX at 31. Require 124 generated instructions
+in one productive entry, zero checked calls and a service trap at +10.
+Reject the identical checked-only result as native evidence. Test changed
+bytes and split mappings independently. Only the trained control may read
+the synthetic profile. This proves retirement, not graph coverage.
+
+## Frozen comparison protocol
+
+1. Pin revision, image digest, inputs, dependencies, options and cache paths
+   privately. Use signed arm64 Release workers on the same host on AC power.
+   Keep the trained program as control. Give static preparation an empty
+   cache without traces, profiles, warm hints or prior artifacts.
+2. Timestamp selection, compilation, usable program, admission, retirement
+   and first flip. Include discovery, generation, Clang, linking, signing
+   and loading in cold preparation. ARM_WARM includes its compile time
+   and excludes external builds. Test warm reopen and A to B to A.
+3. Verify Automatic via `--window SOURCE --auto`. Its scoped renderer disables
+   async GPU. Separately use tools/fex_bench.py with `--async-gameplay`
+   and identical realtime arguments for both arms. Confirm lag one and
+   Animal Well output through return 1940. Report first return separately
+   from gameplay returns 1822 through 1940 inclusive (119 frames as in #1099).
+4. Use PS5_ARM_OUTER_CLOCK and tools/arm_outer_clock.py with detailed timing
+   off. CPU upper includes runtime and prefix. Add handlers, capture,
+   publication and residual host wait once. Exclude calibrated GPU execution
+   inside waits. Never add nested engine timers. Publish mean, median, p95,
+   maximum and violation counts against #1250.
+5. Separately enable PS5_ARM_DISPATCH_STATS, generated dispatch metadata and
+   PS5_FEX_TIMING=1. Require admission, ARM_OWNER runs and positive ARM_NATIVE
+   entries, charges and blocks. Inspect validation, rejections, ARM_LINKS,
+   ARM_REGIONS and ARM_DISPATCH. Use tools/arm_runtime_criteria.py for checked
+   attempts divided by productive ARM entries plus checked attempts including
+   zero-progress retries. Publish only aggregate evidence.
+
+## Build an owner program from one RX image
+
+The compiler CLI accepts loader-confirmed file-backed bytes at their runtime
+base and an entry address within that range. It does not take a package
+path. Selection, signing and loading after launch are separate stages.
+
+```sh
+umask 077
+python3 -B tools/arm_native.py --static "$RX_TEXT" --base "$RX_BASE" \
+  --entry "$ENTRY" --output "$PRIVATE/combined.hpp"
+```
+
+Use this header in the [same generated build](arm-native.md#default-combined-runtime)
+as trained input. Do not supply N0 rows, warm sites, traces or fallback logs.
+The compiler checks the complete image even though only a subset of bytes
+enters the instruction inventory.
+
+The worklist starts at the entry, follows direct targets, both conditional
+successors and known call continuations. It stops at returns, traps, indirect
+jumps and invalid decodes. It never scans unreachable bytes for apparent
+functions. ARM_STATIC reports aggregate discovery counts. A cap of 500,000
+decode attempts bounds exploration. A cap hit leaves partial coverage.
+Overlapping encodings and an empty native graph fail generation.
+
+The signed worker launcher also passes `arm_pointers.pointers(slots)` as a
+discovery provider. It tracks RIP-relative addresses, complete RX words and
+64-bit register copies only within a single row. A call must consume the
+pointer as its target or in the declared argument of a known callback or
+thread creation import. Stores and unknown effects clear the proof. The
+provider never changes runtime call resolution.
+
+For an offline comparison, request `--callbacks PATH` from `ps5_native_text`
+alongside the RX output. This private file pairs each absolute decimal PLT
+slot with its argument register. The launcher hashes it into the worker
+cache key. Use the same slot map and provider for generation and coverage.
+The standalone command above uses entry traversal alone.
+
+Both inputs share instruction lowering, graph bounds, legality checks,
+graph emission, offsets, state transfer, service code and the owner ABI.
+Without a trace each legal adjacency contributes one unit of connectivity.
+Entry and external destinations take priority as roots. No measured weights
+are supplied to memory and register optimizations. N0 publication-based
+page bridges and warm hints are absent. Unresolved targets retain the
+ordinary native lookup and checked fallback.
+
+Build native_static_test alongside native_owner_test. Run the signed
+cpu.native_static and cpu.native_owner controls and the cpu.native_static_discovery,
+cpu.native_graph_plan and cpu.native_startup tests. The static loop requires
+positive ARM_REGIONS charges in addition to native retirement. The wrong-image
+control must execute zero generated instructions.
+
+## Require native execution in scoped benchmarks
+
+Use the signed worker printed by the preparation command above (omit
+`--launch`). Pass the same game source to the worker and benchmark.
+
+```sh
+python3 -B tools/first_submission.py "$WORKER" "$GAME" --native-arm64
+python3 -B tools/skip_draw.py "$WORKER" "$GAME" --native-arm64 --flips 181
+```
+
+The scoped selector requires a compatible generated program and successful
+admission before execution. Checked fallback remains available for uncovered
+instructions. The generic packaged startup test keeps its existing defaults.
+The first command measures through the first graphics packet. The second
+validates counters for every flip and reports the share of precompiled
+guest charges between flips 1 and 181. Neither result measures rendered
+gameplay or the percentage of dispatcher calls. The trained coverage gate
+remains separate.
+
+For offline investigation, run
+`python3 -B tools/audit_static_candidates.py RX_FILE BASE ENTRY` on the
+loader-extracted image. It counts direct call targets and short conditional
+backedges outside entry-rooted discovery. Embedded data can resemble code.
+These counts are speculative and never change the production inventory.
+
+## Bounded switches and virtual calls
+
+The static worker passes `arm_tables.targets` to discovery. The optional
+`ps5_native_text SOURCE NEW_FILE --tables PATH` output contains only isolated,
+file-backed read-only segments from the selected snapshot. Each record has
+two little-endian uint64 fields (runtime base and length) followed by the
+bytes. The export is capped at 64 MiB. The worker key includes its digest.
+Keep this file private alongside RX and delete both after generation.
+
+For offline comparisons pass the same provider to `static_inventory` using
+`partial(arm_tables.targets, readonly=tuple(arm_tables.ranges(snapshot)))`.
+The provider checks unsigned fallthrough guards and RIP-relative bases,
+then reads signed table-relative dwords or absolute runtime pointers.
+A virtual slot requires an immutable receiver and a constant slot in its
+immutable table. The provider examines up to 256 cases per switch and
+16,384 slots per round. Shared discovery handles boundaries and recursion.
+New starts do not specialize the branch. A changed or unrecognized target
+still goes through the existing dynamic lookup and checked fallback.
+
+## Loader metadata seeds
+
+The launch helper requests a private `--seeds PATH` from `ps5_native_text`
+alongside RX. Both outputs use the same pinned snapshot. The worker key
+includes both digests. To reproduce this provider offline, pass the first
+result of `arm_prebuild.read_seeds(path)` as `seeds` to generation and
+[coverage comparison](static-coverage.md). Keep the file private.
+
+| Input | ELF and mapped SELF | Synthetic test wrapper |
+| --- | --- | --- |
+| Functions | Defined, unversioned dynamic STT_FUNC with complete file-backed executable extent, plus DT_INIT | Same |
+| Unwind | Read-only PT_GNU_EH_FRAME v1 index with signed 32-bit relative entries and matching x86-64 zR frame records in the same load | Unavailable |
+| Relocations | Ordinary R_X86_64_RELATIVE including compact tables, with loader-checked writes and relocated values inside RX | Same |
+
+Section-only symbols, unsupported encodings, unresolved symbolic bindings
+and PLT records supply no starts. A stripped image may have no proposals.
+The aggregate metadata report identifies the format, unwind status, distinct
+proposals and per-source counts. An omitted category contributes zero.
+Aliases retain source labels. Discovery decides which proposals survive
+instruction conflicts and the shared budget. An oversized batch falls back
+to entry traversal. No metadata is a visit count or runtime admission proof.

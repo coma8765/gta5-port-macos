@@ -25,6 +25,15 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#if defined(PS5_FEX_CHECKED_IR) && defined(FEXCORE_CHECKED_VEX_V1) && defined(FEXCORE_CHECKED_FRONTEND_V1) && \
+    !defined(PS5_ARM_NATIVE_HEADER) && !defined(PS5_FEX_STATIC_HEADER)
+#define PS5_HAS_COLD_COMPILER
+#include "cold_compiler.hpp"
+#include "cold_trace.hpp"
+#include "cold_rebuild.hpp"
+#include "cold_recipe_session.hpp"
+#include "native_service_text.hpp"
+#endif
 #ifdef FEXCORE_N0_TRACE
 #include "fex_n0.hpp"
 #endif
@@ -124,6 +133,19 @@ struct Hooks final : HLE::SyscallHandler {
     Core::CpuStateFrame* frame{};
     void PreCompile() override {
         if (collecting) collecting->observe_cold(run.CompiledBlocks, frame->DebugLastCompiledGuestRip);
+    }
+#elif defined(PS5_HAS_COLD_COMPILER) && defined(FEXCORE_CHECKED_METRICS_V1)
+    std::unique_ptr<cold::CheckedRebuilds> rebuilds;
+    Core::CpuStateFrame* measured_frame{};
+    void PreCompile() override {
+        if (rebuilds) rebuilds->sample(run.CompiledBlocks, run.CompileNS, run.EmittedBytes,
+                                      measured_frame->DebugLastCompiledGuestRip);
+    }
+    void finish_compiles(uint64_t requested = 0) {
+        if (rebuilds) {
+            PreCompile();
+            rebuilds->drain(requested);
+        }
     }
 #endif
     HLE::CheckedRun* GetCheckedRun() override { return guest ? &run : nullptr; }
@@ -723,6 +745,11 @@ struct FexExecutor::Impl {
     }();
     bool dirty_gprs{};
     std::unique_ptr<invert::Bridge> inversion;
+#ifdef PS5_HAS_COLD_COMPILER
+    std::unique_ptr<cold::Compiler> cold_owner;
+    uint64_t cold_retired{};
+    cold::cache::Session recipes;
+#endif
 #ifdef PS5_FEX_STATIC_HEADER
     std::unique_ptr<ps5::cpu::aot::Bridge> regions;
 #endif
@@ -732,14 +759,28 @@ struct FexExecutor::Impl {
     std::unique_ptr<arm_native::Dispatcher> arm;
     uint64_t owner_runs{}, adapter_runs{}, fallback_requests{};
     uint64_t fex_retired{};
-    uint64_t frame_deadline_reads{}, frame_deadline_bypasses{};
+    void report_progress(const char* kind) const {
+        const auto& p = arm->progress;
+        std::fprintf(stderr, "ARM_CHECKED_%s requests=%llu entries=%llu native_charges=%llu "
+                     "checked_retired=%llu owners=%llu missing=%llu zero=%llu steps=%llu "
+                     "reentries=%llu dynamic_misses=%llu refusals=%llu services=%llu\n",
+                     kind, fallback_requests, arm->entries, arm->charges, fex_retired, owner_runs,
+                     p.missing, p.zero, p.steps, p.reentries, p.dynamic_misses, p.refusals, services);
+    }
     unsigned long long xmm_reads{}, xmm_writes{}, xmm_misses{};
+#endif
+#if defined(PS5_ARM_NATIVE_HEADER) || defined(PS5_HAS_COLD_COMPILER)
+    uint64_t frame_deadline_reads{}, frame_deadline_bypasses{};
 #endif
     // Only the active native dispatcher accepts a clock-free request.
     // Keep the 500x summary restricted to real wide-cadence clock reads.
     bool deadline_expired(std::chrono::steady_clock::time_point limit, bool wide_poll = false) {
-#ifdef PS5_ARM_NATIVE_HEADER
+#ifdef PS5_HAS_COLD_COMPILER
+        if (cold_owner) {
+#elif defined(PS5_ARM_NATIVE_HEADER)
         if (primary_execution) {
+#endif
+#if defined(PS5_ARM_NATIVE_HEADER) || defined(PS5_HAS_COLD_COMPILER)
             if (limit == std::chrono::steady_clock::time_point::max()) {
                 frame_deadline_bypasses += detailed_timing;
                 return false;
@@ -1210,6 +1251,9 @@ struct FexExecutor::Impl {
         auto& train = attempt.train;
         const auto start = detailed_timing ? now() : 0;
         bool imported = false;
+#ifdef PS5_HAS_COLD_COMPILER
+        auto* cold_scalar = r.scalar;
+#endif
         // Valid only after import and only until this continuous call exits.
         uint64_t entry_gprs[16];
 #ifdef FEXCORE_CHECKED_VEX_V1
@@ -1231,9 +1275,16 @@ struct FexExecutor::Impl {
 #endif
         fenv_t env;
         auto leave = [&](Boundary boundary) {
+#ifdef PS5_HAS_COLD_COMPILER
+            if (cold_owner && cold::trace_enabled()) cold_owner->trace_boundary(boundary==Boundary::service);
+#endif
             if (imported) {
                 fesetenv(&env);
-                if (r.remaining != initial) {
+                if (r.remaining != initial
+#ifdef PS5_HAS_COLD_COMPILER
+                    || (r.scalar && r.scalar->closed)
+#endif
+                ) {
                     FexExit out{r.pc, flags, nullptr};
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_VEX_V1)
                     out.compact = compact;
@@ -1320,6 +1371,9 @@ struct FexExecutor::Impl {
             // publication. Absent that proof, retain the global handoff.
             if (r.gpu_pending && !memory.has_gpu_fences()) return decline(Decline::memory_gpu);
             if (*code == 0xcc) {
+#ifdef PS5_HAS_COLD_COMPILER
+                if (cold_owner) cold_owner->first_guest();
+#endif
 #if defined(PS5_ARM_SERVICE_PROBE) && defined(FEXCORE_CHECKED_VEX_V1)
                 // Compact flags are abandoned before any mixed execution.
                 native_service = imported && resume_native && compact && fp_enabled;
@@ -1381,6 +1435,75 @@ struct FexExecutor::Impl {
                 imported = true;
             }
             uint64_t limit = until_slice ? until_slice : std::min(dispatch_limit, r.remaining);
+#ifdef PS5_HAS_COLD_COMPILER
+            if (cold_owner && cold_owner->active() && !(flags & 0x40100)) {
+                const auto available = r.deadline == std::chrono::steady_clock::time_point::max()
+                    ? r.remaining : limit;
+                arm_native::Bank bank{cpu.gregs, cpu.xmm.sse.data, cpu.avx_high, r.pc, available, 0,
+                    ctx->ReconstructCompactedEFLAGS(thread, false, nullptr, 0), 0, false};
+                // Import the caller's live vectors once. This cold tier does
+                // not change FP controls. A checked step ends scalar admission.
+                auto* scalar = cold_scalar;
+                if (scalar) {
+                    const auto missing = static_cast<uint16_t>(~(run.VectorLive | run.VectorDirty));
+                    if (missing && !transfer(uc, *ctx, thread, {.vread = missing}, nullptr))
+                        throw std::runtime_error("arm_native_vector_import");
+                    run.VectorLive |= missing;
+                    bank.tls = scalar->fs;
+                    uint64_t fpcr{};
+                    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+                    bank.fp_enabled = !fpcr && !(flags & 0x30000) &&
+                        uc_reg_read(uc, UC_X86_REG_MXCSR, &bank.mxcsr) == UC_ERR_OK &&
+                        (bank.mxcsr & ~63u) == 0x1f80;
+                }
+                const auto closed = scalar ? scalar->closed : 0;
+                const auto calls = scalar ? scalar->calls.completed : 0;
+                if (!recipes.inspected()) recipes.prepare(*cold_owner, memory, bank.pc);
+                cold::VectorInputs vectors{static_cast<uint16_t>(run.VectorLive | run.VectorDirty)};
+                const bool bridge = cold_owner->run(memory, bank, r.stop, r.service, r.cancelled, scalar, &vectors);
+                const auto consumed = available + (scalar ? scalar->closed - closed : 0) - bank.left;
+                if (consumed) {
+                    ctx->SetFlagsFromCompactedEFLAGS(thread, bank.flags);
+                    run.VectorDirty |= bank.dirty;
+                    run.VectorLive |= bank.dirty;
+                    r.pc = bank.pc;
+                    r.remaining = r.remaining - available + bank.left;
+                    const auto helpers = scalar ? scalar->calls.completed - calls : 0;
+                    native += consumed - helpers;
+                    services += helpers;
+                    if (scalar && scalar->calls.pending_ret) return leave(Boundary::stop);
+                }
+                if (vectors.request) {
+                    if (!transfer(uc, *ctx, thread, {.vread = vectors.request}, nullptr))
+                        throw std::runtime_error("cold_vector_import");
+                    run.VectorLive |= vectors.request;
+                    continue;
+                }
+                // A mapped PC outside the emitter's address domain also
+                // makes no progress. Preserve C5's checked handoff there.
+                if (!bridge && consumed) continue;
+                // A checked instruction may change TLS, FP state or mappings.
+                // Keep charged quanta visible to leave() even after admission ends.
+                cold_scalar = nullptr;
+                // Lend exactly one instruction. A successful refill is
+                // permission to retry that same PC, never a retirement.
+                const auto remaining = r.remaining;
+                do {
+                    const auto live = run.VectorLive;
+                    const auto prior = retries;
+                    if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed))
+                        return leave(Boundary::cancelled);
+                    if (auto why = checked_attempt(uc, r, attempt, 1, false)) return decline(*why);
+                    if (r.remaining != remaining) break;
+                    if (live == run.VectorLive && prior == retries) {
+                        if (std::atomic_ref(r.cancelled).load(std::memory_order_relaxed))
+                            return leave(Boundary::cancelled);
+                        return decline(Decline::unsupported);
+                    }
+                } while (true);
+                continue;
+            }
+#endif
 #if defined(PS5_ARM_NATIVE_HEADER) && defined(FEXCORE_CHECKED_VEX_V1)
             // Try linked host code before the JIT. Dynamic returns remain in
             // native dispatch. Leave the original clock and budget contract
@@ -1573,9 +1696,15 @@ struct FexExecutor::Impl {
         const bool retry = attempt.refill_budget == r.remaining;
         if (primary_execution && detailed_timing) arm->dispatch.retries += retry;
 #endif
+#ifdef PS5_HAS_COLD_COMPILER
+        if (cold_owner) cold_owner->checked_attempt();
+#endif
         ctx->ExecuteThread(thread);
         const auto ticks = detailed_timing ? mach_absolute_time() - t : 0;
         fex_ticks += ticks;
+#if defined(PS5_HAS_COLD_COMPILER) && defined(FEXCORE_CHECKED_METRICS_V1)
+        if (compiled != run.CompiledBlocks) hooks.finish_compiles(r.pc);
+#endif
         ++calls;
         if (compiled == run.CompiledBlocks) ++hits;
         else cold_ticks += ticks;
@@ -1584,6 +1713,12 @@ struct FexExecutor::Impl {
         if (run.Entered) chained += run.Entered - 1;
         if (run.Remaining > limit) throw std::runtime_error("fex_guest_budget");
         const auto retired = limit - run.Remaining;
+#ifdef PS5_HAS_COLD_COMPILER
+        if (cold_owner && cold::trace_enabled()) {
+            cold_retired += retired;
+            cold_owner->checked_cost(r.pc,cpu.rip,retired,ticks);
+        }
+#endif
 #ifdef PS5_ARM_DISPATCH_STATS
         if (primary_execution && detailed_timing)
             arm->dispatch.record(retry ? (retired ? 'R' : 'E') : (retired ? 'F' : 'Z'));
@@ -1906,6 +2041,11 @@ struct FexExecutor::Impl {
 #endif
                 inversion = std::make_unique<invert::Bridge>(mode);
             }
+#ifdef PS5_HAS_COLD_COMPILER
+            if (const auto* option = std::getenv("PS5_EXPERIMENT_ARM_COLD");
+                primary_execution && option && std::string_view(option) == "1" && !inversion)
+                cold_owner = std::make_unique<cold::Compiler>();
+#endif
 #ifdef PS5_FEX_STATIC_HEADER
             if (regions && (!primary_execution || inversion ||
                 (training && std::string_view(training) == "1")))
@@ -2038,6 +2178,15 @@ struct FexExecutor::Impl {
         thread = ctx->CreateThread(0, 0);
         if (!thread) throw std::runtime_error("fex_thread");
         auto& frame = *thread->CurrentFrame;
+#ifdef PS5_HAS_COLD_COMPILER
+        if (cold_owner && cold::trace_enabled()) {
+            memory.trace_mutations();
+#ifdef FEXCORE_CHECKED_METRICS_V1
+            hooks.rebuilds = std::make_unique<cold::CheckedRebuilds>(memory,cold_owner->checked_profile());
+            hooks.measured_frame = &frame;
+#endif
+        }
+#endif
         auto& s = frame.State;
         s.cs_idx = 0x33;
         s.segment_arrays[0] = s.private_gdt;
@@ -2047,6 +2196,13 @@ struct FexExecutor::Impl {
         frame.Pointers.GuestSignal_SIGSEGV = frame.Pointers.ThreadStopHandlerSpillSRA;
     }
     ~Impl() {
+#ifdef PS5_ARM_NATIVE_HEADER
+        if (detailed_timing && owner_runs) report_progress("SUMMARY");
+#endif
+#ifdef PS5_HAS_COLD_COMPILER
+        if (cold_owner) cold_owner->checked_sites(ticks_to_ns);
+        recipes.finish(cold_owner, memory);
+#endif
 #ifdef PS5_ARM_SERVICE_RESUME
         if (resume_services)
             std::fprintf(stderr, "ARM_RESUME_CONTROLS offered=%llu resumed=%llu verified=%llu mxcsr=%llu\n",
@@ -2165,6 +2321,13 @@ struct FexExecutor::Impl {
 
 FexExecutor::FexExecutor(FexMemory& mem, bool aot) : impl(std::make_unique<Impl>(mem, aot)) {}
 FexExecutor::~FexExecutor() = default;
+bool FexExecutor::cold_active() const {
+#ifdef PS5_HAS_COLD_COMPILER
+    return impl->cold_owner && impl->cold_owner->active();
+#else
+    return false;
+#endif
+}
 void FexExecutor::after_reference_resume(bool invalid_instruction) {
 #ifdef FEXCORE_CHECKED_JUMP_PAGES_V1
     if (!impl->hooks.run.EnableJumpPages) return;
@@ -2184,7 +2347,10 @@ void FexExecutor::invalidate_jump_pages() {
 #endif
 }
 
-void FexExecutor::invalidate() {
+void FexExecutor::invalidate([[maybe_unused]] uint64_t address, [[maybe_unused]] uint64_t size) {
+#ifdef PS5_HAS_COLD_COMPILER
+    if (impl->cold_owner) impl->memory.bump_text_epoch(cold::Mutation::write, address, size);
+#endif
 #ifdef PS5_ARM_NATIVE_HEADER
     if (impl->primary_execution) impl->memory.bump_text_epoch();
 #endif
@@ -2198,7 +2364,12 @@ void FexExecutor::invalidate() {
     if (impl->vector_hints) impl->vector_hints->fill(0);
     impl->checked_plan.recording = false; // Text no longer matches the training digest.
 #ifdef FEXCORE_CHECKED_FRONTEND_V1
-    if (impl->hooks.guest && impl->used) impl->ctx->ClearCodeCache(impl->thread);
+    if (impl->hooks.guest && impl->used) {
+#if defined(PS5_HAS_COLD_COMPILER) && defined(FEXCORE_CHECKED_METRICS_V1)
+        if (impl->hooks.rebuilds) impl->hooks.rebuilds->clear();
+#endif
+        impl->ctx->ClearCodeCache(impl->thread);
+    }
 #endif
 }
 
@@ -2291,6 +2462,13 @@ void FexExecutor::materialize(uc_engine* uc) {
     x.dirty_vectors = x.live_vectors = 0;
 }
 
+bool FexExecutor::pending_preserved_gprs(PreservedGprs& out) const {
+    if (!impl->pending) return false;
+    const auto& g = impl->thread->CurrentFrame->State.gregs;
+    out = {g[3], g[12], g[13], g[14], g[15]};
+    return true;
+}
+
 void FexExecutor::overlay(Registers& regs, bool committed_ret) {
     if (!impl->pending) return;
     auto& g = impl->thread->CurrentFrame->State.gregs;
@@ -2375,7 +2553,12 @@ bool FexExecutor::enable_coverage(uint64_t sequence) {
     if (!precise || std::string_view(precise) != "0") {
         // Reservations are baked into the generated code. At delayed
         // activation discard every old link before compiling precise guards.
-        if (impl->used) impl->ctx->ClearCodeCache(impl->thread);
+        if (impl->used) {
+#if defined(PS5_HAS_COLD_COMPILER) && defined(FEXCORE_CHECKED_METRICS_V1)
+            if (impl->hooks.rebuilds) impl->hooks.rebuilds->clear();
+#endif
+            impl->ctx->ClearCodeCache(impl->thread);
+        }
         impl->hooks.run.PrecisePolls = true;
     }
 #endif
@@ -2384,6 +2567,26 @@ bool FexExecutor::enable_coverage(uint64_t sequence) {
 }
 
 void FexExecutor::frame(uint64_t sequence) {
+#ifdef PS5_HAS_COLD_COMPILER
+    if (impl->cold_owner) {
+#ifdef FEXCORE_CHECKED_METRICS_V1
+        if (impl->hooks.rebuilds) {
+            impl->hooks.finish_compiles();
+            impl->hooks.rebuilds->report(sequence);
+        }
+#endif
+        impl->cold_owner->report(sequence);
+        if (cold::trace_enabled()) {
+            std::fprintf(stderr, "ARM_CHECKED_CHARGES %llu %llu\n", sequence, impl->cold_retired);
+            impl->cold_owner->checked_snapshot(sequence,ticks_to_ns,impl->detailed_timing);
+        }
+        if (impl->detailed_timing) {
+            std::fprintf(stderr, "ARM_DUE %llu %llu %llu\n",
+                         sequence, impl->frame_deadline_reads, impl->frame_deadline_bypasses);
+            impl->frame_deadline_reads = impl->frame_deadline_bypasses = 0;
+        }
+    }
+#endif
 #ifdef PS5_FEX_BUILD_BLOCK_PROFILE
     static const bool profile_blocks = [] {
         const auto* path = std::getenv("PS5_FEX_BLOCK_MAP");
@@ -2848,7 +3051,14 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
     auto step = [](void* opaque, arm_native::Bank& b) {
         auto& [x, uc, r, entry_mxcsr, used] = *static_cast<Bridge*>(opaque);
         used = true;
-        if (x.detailed_timing) ++x.fallback_requests;
+        if (x.detailed_timing) {
+            // Early startup may spend a long time in checked code before a
+            // frame report. Log cumulative work at powers of two, without
+            // sampling guest addresses or adding another timer.
+            const auto requests = ++x.fallback_requests;
+            if (requests >= (1ULL << 20) && !(requests & (requests - 1)))
+                x.report_progress("PROGRESS");
+        }
         auto& run = x.hooks.run;
         run.VectorLive = 0xffff;
         run.VectorDirty = b.dirty;

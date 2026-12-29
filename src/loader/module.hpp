@@ -87,6 +87,9 @@ struct Module {
     // Large ordinary RELA tables keep type 8 only in relative (sorted by
     // unbiased target). All other records still have one Binding apiece.
     bool compact_relative{};
+    // Optional discovery evidence only. Neither flag changes runtime binding.
+    bool ambiguous_symbols{};
+    std::optional<Segment> eh_frame_hdr;
 };
 
 // Minimal synthetic process stack. argc, argv terminator, envp terminator,

@@ -1,10 +1,15 @@
 """Emit private ARM64 compilation input from a reduced N0 profile or raw executable range."""
 import argparse
+import hashlib
 import json
 import os
 from bisect import bisect_right
+from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
+
+from capstone import CS_GRP_BRANCH_RELATIVE
+from capstone.x86_const import X86_OP_IMM
 
 from fex_regions_aot import (decoder, REG, LIMIT, literal, Unsupported, require,
                              X86_OP_MEM, X86_OP_REG)
@@ -73,30 +78,83 @@ def lower(i, operand=None):
         return floating(i, operand)
 
 
-def inventory(rows, count, *, allow_empty=False):
-    # Use the union of the hottest observed shapes. A missing instruction
-    # creates an exact side exit. Do not infer bytes across profile gaps.
-    code, starts, stream, observed = {}, set(), {}, set()
-    for row in sorted(rows, key=lambda r: -r['retired'])[:count]:
+@dataclass(frozen=True)
+class Candidate:
+    offset: int
+    data: bytes
+    sources: tuple[str, ...]
+    weight: int | None
+
+
+def ranked_rows(rows, count):
+    if any(type(r.get('retired')) is not int or r['retired'] < 0 for r in rows):
+        raise ValueError('invalid measured weight')
+    return sorted(rows, key=lambda r: -r['retired'])[:count]
+
+
+def candidates(rows, count, *, image=None):
+    """Normalize selected shapes relative to RX (or the first legacy span)."""
+    # Keep the stable trained cut before coalescing duplicate publications.
+    # Static discovery always contributes its entire worklist.
+    if any('retired' in r for r in rows):
+        rows = ranked_rows(rows, count)
+    elif any(not r.get('sources') for r in rows):
+        raise ValueError('missing candidate provenance')
+    base = image.base if image else min((r['pc'] for r in rows), default=0)
+    unique = {}
+    for row in rows:
         pc, data = row['pc'], bytes.fromhex(row['hex'])
-        if not 0 < pc < LIMIT or pc+len(data) > LIMIT or row['retired'] < 0:
+        if (type(pc) is not int or not 0 < pc < LIMIT or pc+len(data) > LIMIT
+                or (image and not image.match(pc, data))):
             raise ValueError('invalid executable range')
-        for off, b in enumerate(data):
-            if stream.setdefault(pc+off, b) != b:
-                raise ValueError('conflicting instruction bytes')
+        key = pc-base, data
+        sources, _ = unique.setdefault(key, (set(), row.get('retired')))
+        sources.update(row.get('sources', ('profile',)))
+    # Compare each overlap with the furthest reaching prior span.
+    anchor, prior = 0, b''
+    result = []
+    for (offset, data), (sources, weight) in sorted(unique.items()):
+        pos = offset-anchor
+        overlap = min(len(data), len(prior)-pos)
+        if overlap > 0 and prior[pos:pos+overlap] != data[:overlap]:
+            raise ValueError('conflicting instruction bytes')
+        if pos+len(data) > len(prior):
+            anchor, prior = offset, data
+        result.append(Candidate(offset, data, tuple(sorted(sources)), weight))
+    return base, result
+
+
+def inventory(rows, count, *, allow_empty=False, image=None):
+    base, shapes = candidates(rows, count, image=image)
+    code, starts, observed = {}, set(), set()
+    # Decode each publication separately so a short tail cannot borrow
+    # bytes from a gap. Checked instructions reserve their boundaries too.
+    decoded = {}
+    for shape in shapes:
+        pc = base + shape.offset
         observed.add(pc)
-        for i in decoder.disasm(data, pc):
-            if i.address in code:
-                continue
-            try:
-                body, edges, cc = lower(i)
-            except Unsupported:
-                starts.add(i.address+i.size)
-                continue
-            code[i.address] = (i, body, edges, cc)
-            if edges != [i.address+i.size] or i.mnemonic == 'jmp':
-                starts.update(edges)
-                starts.add(i.address+i.size)
+        if shape.weight is None:
+            starts.add(pc)
+        for i in decoder.disasm(shape.data, pc):
+            decoded.setdefault(i.address, i)
+    boundaries = observed | decoded.keys()
+    for pc, i in decoded.items():
+        if CS_GRP_BRANCH_RELATIVE in i.groups:
+            args = i.operands
+            if len(args) == 1 and args[0].type == X86_OP_IMM:
+                boundaries.add(args[0].imm)
+    if any(pc+j in boundaries for pc, i in decoded.items() for j in range(1, i.size)):
+        raise ValueError('overlapping instructions')
+    for pc, i in decoded.items():
+        try:
+            body, edges, cc = lower(i)
+        except Unsupported:
+            starts.add(pc+i.size)
+            continue
+        code[pc] = (i, body, edges, cc)
+        if edges != [pc+i.size] or i.mnemonic == 'jmp':
+            starts.update(edges)
+            starts.add(pc+i.size)
     if not code and not allow_empty:
         raise ValueError('no compilable entries')
     blocks = {}
@@ -104,8 +162,6 @@ def inventory(rows, count, *, allow_empty=False):
     end = 0
     for pc in sorted(code):
         i = code[pc][0]
-        if pc < end:
-            raise ValueError('overlapping instructions')
         if pc != end:
             spans.append((pc, bytearray()))
         if pc != end or pc in starts or len(block) == 64:
@@ -240,7 +296,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
          stack=False, offsets=None,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
          flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, bridges=(),
-         arm_runtime=False, image_range=None):
+         arm_runtime=False, image=None):
     if state_transfer and (offsets is None or regions):
         raise ValueError('state transfer requires graph offsets without regions')
     if data_offsets and offsets is None:
@@ -249,13 +305,18 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         raise ValueError('frame offsets require graph offsets')
     # Keep the capability in the preamble, before variable-length warm data.
     if arm_runtime:
-        if image_range is None:
-            raise ValueError('missing native image range')
-        base, size = image_range
-        if not 0 < base < LIMIT or not 0 < size <= LIMIT - base:
+        if image is None:
+            raise ValueError('missing native image')
+        base, raw = image
+        size = len(raw)
+        if not 0 < base < LIMIT or not 0 < size <= min(64 << 20, LIMIT - base):
             raise ValueError('invalid native image range')
+        digest = ','.join(map(str, hashlib.sha256(raw).digest()))
         yield '#define PS5_ARM_OWNER_GRAPHS 2'
         yield f'#define PS5_ARM_IMAGE_RANGE {literal(base)}, {size}ULL'
+        yield '#define PS5_ARM_PROGRAM_ABI 1'
+        yield '#define PS5_ARM_GENERATOR_VERSION 1'
+        yield f'#define PS5_ARM_IMAGE_SHA256 {{{digest}}}'
     if dispatch_stats:
         yield '#define PS5_ARM_DISPATCH_PLAN 1'
     # Plan the exact public entries once. A single observed interior PC
@@ -463,13 +524,16 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         yield '};'
 
 
-def main():
+def main(*, seeds=(), providers=()):
     cli = argparse.ArgumentParser(description=__doc__)
     source = cli.add_mutually_exclusive_group(required=True)
     source.add_argument('--profile', type=Path)
     source.add_argument('--raw', type=Path)
+    source.add_argument('--static', type=Path, metavar='RX',
+                        help='build an owner from a file-backed RX image without a profile')
+    cli.add_argument('--entry', type=lambda x: int(x, 0), help='static guest entry address')
     cli.add_argument('--base', type=lambda x: int(x, 0))
-    cli.add_argument('--blocks', type=int, default=1000)
+    cli.add_argument('--blocks', type=int, help='profile or raw row limit (default 1000)')
     cli.add_argument('--arm-runtime', action='store_true',
                      help='build native-owner graphs with frame/data proofs, state transfer, '
                           'compiled services and verified page bridges (default with graph trace and startup text)')
@@ -516,14 +580,27 @@ def main():
     trace.add_argument('--region-trace', type=Path, help='private little-endian block-entry trace')
     cli.add_argument('--regions', type=int, default=64, help='maximum experimental regions (default 64)')
     args = cli.parse_args()
+    if args.static:
+        if args.base is None or args.entry is None:
+            cli.error('--static requires --base and --entry')
+        if (args.graph_trace or args.region_trace or args.warm_sites or args.startup_text
+                or args.fallback_log or args.graph_prefix_study is not None or args.graph_prefix_replay
+                or args.include_startup or args.page_bridges or args.blocks is not None):
+            cli.error('--static cannot consume profile, trace, startup or ranked block inputs')
+        args.arm_runtime = True
+    elif args.entry is not None:
+        cli.error('--entry requires --static')
+    if args.blocks is None:
+        args.blocks = 1000
     if args.graph_trace and args.startup_text and not args.graph_stack_ranges:
         args.arm_runtime = True
     if args.arm_runtime:
-        if not args.graph_trace or not args.startup_text:
+        if not args.static and (not args.graph_trace or not args.startup_text):
             cli.error('--arm-runtime requires --graph-trace and --startup-text')
         if args.graph_stack_ranges:
             cli.error('--arm-runtime uses graph offsets, not --graph-stack-ranges')
-        args.graph_offsets = args.compiled_services = args.page_bridges = True
+        args.graph_offsets = args.compiled_services = True
+        args.page_bridges = not args.static
         args.graph_frame_offsets = args.graph_data_offsets = args.graph_state_transfer = True
     if args.fallback_log and not args.arm_runtime:
         cli.error('--fallback-log requires combined generation')
@@ -535,11 +612,12 @@ def main():
         cli.error('--startup-text requires --include-startup')
     if args.page_bridges and not args.startup_text:
         cli.error('--page-bridges requires --startup-text')
-    if args.graph_lazy_flags and not args.graph_trace:
+    has_graph = args.graph_trace or args.static
+    if args.graph_lazy_flags and not has_graph:
         cli.error('--graph-lazy-flags requires --graph-trace')
-    if args.graph_flag_flow and not args.graph_trace:
+    if args.graph_flag_flow and not has_graph:
         cli.error('--graph-flag-flow requires --graph-trace')
-    if args.graph_edge_accounting and not args.graph_trace:
+    if args.graph_edge_accounting and not has_graph:
         cli.error('--graph-edge-accounting requires --graph-trace')
     if args.graph_state_transfer and not args.graph_offsets:
         cli.error('--graph-state-transfer requires --graph-offsets')
@@ -547,7 +625,7 @@ def main():
         cli.error('--graph-data-offsets requires --graph-offsets')
     if args.graph_frame_offsets and not args.graph_offsets:
         cli.error('--graph-frame-offsets requires --graph-offsets')
-    if args.graph_offsets and not args.graph_trace:
+    if args.graph_offsets and not has_graph:
         cli.error('--graph-offsets requires --graph-trace')
     if args.graph_stack_ranges and not args.graph_trace:
         cli.error('--graph-stack-ranges requires --graph-trace')
@@ -556,15 +634,23 @@ def main():
             cli.error('--graph-prefix-study requires --graph-offsets and a limit from 1 to 512')
     elif args.graph_prefix_replay:
         cli.error('--graph-prefix-replay requires --graph-prefix-study')
-    if args.blocks < 1 or bool(args.raw) != (args.base is not None):
-        cli.error('positive block count required, --base is for raw input only')
-    if args.raw:
+    if args.blocks < 1 or bool(args.raw or args.static) != (args.base is not None):
+        cli.error('positive block count required, --base is for raw or static input only')
+    text = None
+    if args.static:
+        import arm_static
+        import native_warm
+        text = native_warm.StartupText(str(args.base), args.static)
+        stats = {}
+        rows = arm_static.discover(text.data, text.base, args.entry, stats=stats,
+                                   seeds=seeds, providers=providers)
+        print('ARM_STATIC', json.dumps(stats, sort_keys=True))
+    elif args.raw:
         rows = [dict(pc=args.base, hex=args.raw.read_bytes().hex(), retired=1)]
     else:
         with (args.profile/'blocks.jsonl').open() as f:
             rows = [json.loads(line) for line in f]
     warm = None
-    text = None
     startup = [] if args.include_startup else None
     if args.warm_sites:
         if not args.profile:
@@ -573,21 +659,22 @@ def main():
         if args.startup_text:
             text = native_warm.StartupText(*args.startup_text)
         warm = native_warm.hints(args.warm_sites, rows, startup=startup, text=text)
-    if args.arm_runtime:
+    if args.arm_runtime and not args.static:
         # Validate the entire N0 inventory above, including unselected rows.
         # Session-generated services can differ between launchers. They are
         # checked exits, never part of this file-backed image or its hints.
         def owned(row):
             return text.match(row['pc'], bytes.fromhex(row['hex']))
 
-        ranked = sorted(rows, key=lambda r: -r['retired'])[:args.blocks]
+        ranked = ranked_rows(rows, args.blocks)
         rows = list(filter(owned, ranked))
         startup = list(filter(owned, startup))
         warm = [pc for pc in warm if text.base <= pc < text.base + len(text.data)]
         print('outside image in ranked cut', len(ranked) - len(rows))
     # A sparse gameplay cut can be entirely unsupported while valid
     # startup code still exists. Only the preliminary pass may be empty.
-    blocks, spans, observed = inventory(rows, args.blocks, allow_empty=bool(startup))
+    image = text if args.arm_runtime else None
+    blocks, spans, observed = inventory(rows, args.blocks, allow_empty=bool(startup), image=image)
     if startup is not None:
         print('additional startup shapes', len(startup))
     if startup:
@@ -598,27 +685,28 @@ def main():
             if any(i.address in observed for i, *_ in seq[1:]):
                 retained.update(i.address for i, *_ in seq[1:])
         del blocks, spans
-        selected = sorted(rows, key=lambda r: -r['retired'])[:args.blocks] + startup
-        blocks, spans, observed = inventory(selected, len(selected))
+        selected = ranked_rows(rows, args.blocks) + startup
+        blocks, spans, observed = inventory(selected, len(selected), image=image)
         observed.update(retained)
     bridges, bridge_spans = (), []
     if args.page_bridges:
         gaps = text.page_bridges(blocks, lower)
         if not gaps and not args.arm_runtime:
             cli.error('no verified page bridges')
-        extra, bridge_spans, _ = inventory(gaps, len(gaps), allow_empty=args.arm_runtime)
+        extra, bridge_spans, _ = inventory(gaps, len(gaps), allow_empty=args.arm_runtime, image=text)
         if len(extra) != len(gaps) or any(len(extra.get(r['pc'], ())) != r['insns'] for r in gaps):
             raise ValueError('invalid page bridges')
         bridges = sorted(extra.items())
         print('page bridges', len(bridges))
-    added = text.fallthroughs(blocks, lower) if text else []
+    # Profile-specific gaps have no publication evidence in a static input.
+    added = text.fallthroughs(blocks, lower) if text and not args.static else []
     if text and not added and not bridges and not args.arm_runtime:
         cli.error('no verified startup fallthroughs')
     if added:
         print('static fallthrough instructions', len(added))
         # New isolated spans cannot move any existing block cut. Give every
         # instruction its own observed entry for cold resumes and short budgets.
-        extra, ranges, starts = inventory(added, len(added))
+        extra, ranges, starts = inventory(added, len(added), image=text)
         if blocks.keys() & starts:
             raise ValueError('overlapping startup entry')
         blocks.update(extra)
@@ -627,7 +715,7 @@ def main():
     if args.fallback_log:
         paths, resumes = native_warm.fallback_paths(
             args.fallback_log, text, blocks, spans + list(bridge_spans), lower)
-        extra, ranges, starts = inventory(paths, len(paths), allow_empty=True)
+        extra, ranges, starts = inventory(paths, len(paths), allow_empty=True, image=text)
         blocks.update(extra)
         spans = sorted(spans + ranges)
         observed.update(starts | resumes)
@@ -641,10 +729,15 @@ def main():
     regions = {}
     graphs = []
     weights = {} if args.graph_offsets else None
-    if args.graph_trace:
+    if has_graph:
         import native_graph
-        words = native_region.trace_words(args.graph_trace)
-        graphs = native_graph.select(blocks, spans, words, continuations(blocks), weights=weights)
+        if args.static:
+            graphs = native_graph.select_static(blocks, spans, continuations(blocks), args.entry)
+            if not graphs:
+                cli.error('no reachable native graph in static image')
+        else:
+            words = native_region.trace_words(args.graph_trace)
+            graphs = native_graph.select(blocks, spans, words, continuations(blocks), weights=weights)
         print('experimental graphs', len(graphs), 'blocks', sum(len(g.nodes) for g in graphs))
         if args.arm_runtime:
             import graph_offsets
@@ -657,7 +750,8 @@ def main():
             # Additional traces may score the frozen plan but cannot select edges.
             study['replays'] = [graph_prefix.replay(graphs, native_region.trace_words(p), paths)
                                 for p in args.graph_prefix_replay]
-        del words
+        if args.graph_trace:
+            del words
     if args.region_trace:
         if not 1 <= args.regions <= 512:
             cli.error('--regions must be between 1 and 512')
@@ -675,7 +769,7 @@ def main():
                          flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets,
                          data_offsets=args.graph_data_offsets, state_transfer=args.graph_state_transfer,
                          bridges=bridges, arm_runtime=args.arm_runtime,
-                         image_range=(text.base, len(text.data)) if text else None):
+                         image=(text.base, text.data) if text else None):
             print(line, file=f)
     print('native entries', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))

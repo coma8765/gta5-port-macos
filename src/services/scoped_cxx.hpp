@@ -17,7 +17,7 @@ namespace ps5::services {
 // claimore22/ps5rs 6122a08e data/stubs/by_library/libc.txt. Reuse existing
 // libc trap assignments where present. The owner qualifies the binding first.
 inline constexpr std::array<std::string_view, 18> scoped_cxx_nids{
-    "bzQExy189ZI", "8G2LB+A3rzg", cxa_atexit_nid, guard_acquire_nid, guard_release_nid,
+    "bzQExy189ZI", atexit_nid, cxa_atexit_nid, guard_acquire_nid, guard_release_nid,
     guard_abort_nid, mutex_init_nid, mutex_lock_nid, mutex_unlock_nid, mutex_destroy_nid,
     "0uuqgRz9qfo", "7yMFgcS8EPA", "SreZybSRWpU", "VsP3daJgmVA", "tgioGpKtmbE", "vEaqE-7IZYc",
     "kALvdgEv5ME", "9nf8joUTSaQ"
@@ -112,7 +112,7 @@ public:
             if (begin_initializer(memory)) throw std::runtime_error("scoped_heap_initializer_required");
             return r.rax;
         }
-        if (nid == "8G2LB+A3rzg" || nid == cxa_atexit_nid) {
+        if (nid == atexit_nid || nid == cxa_atexit_nid) {
             const bool cxa = nid == cxa_atexit_nid;
             if (!cxa && !r.rdi) return 0; // atexit(nullptr), Process.cpp:312
             if (!executable(r.rdi) && (cxa || !hook || r.rdi != hook))

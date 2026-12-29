@@ -1,5 +1,6 @@
 #pragma once
 
+#include "services/apr_read_budget.hpp"
 #include "services/archive_probe.hpp"
 
 #include "content/internal.hpp"
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <optional>
 #include <variant>
 #include <algorithm>
@@ -33,8 +35,7 @@ class ScopedApr {
     GuestFiles& guest;
     ScopedEqueue* queues;
     AmprCounters* counters;
-    static constexpr uint64_t normal_budget = 64u << 20;
-    static constexpr uint64_t large_budget = 256u << 20;
+    static constexpr auto normal_budget = uint64_t(AprReadBudget::ordinary);
     uint64_t read_budget;
     const bool trace_reads = [] {
         const char* value = std::getenv("PS5_TRACE_APR_READS");
@@ -172,7 +173,12 @@ class ScopedApr {
             constexpr uint64_t limit = 0xf00000000000ull;
             if (destination > limit || size > limit - destination)
                 throw std::runtime_error("invalid_apr_read_range");
-            if (size > budget) throw std::runtime_error("apr_read_budget");
+            if (size > budget) {
+                const auto prior = std::count_if(ops.begin(), ops.end(), [](const Operation& op) {
+                    return std::holds_alternative<Read>(op);
+                });
+                throw AprReadBudgetError(prior + 1, size, budget, read_budget);
+            }
             budget -= size;
             const uint64_t offset = (uint64_t(high) << 32) | (packed & 0xfffc0000u) | (first >> 12);
             ops.emplace_back(Read{file, destination, size, offset});
@@ -268,6 +274,16 @@ class ScopedApr {
                 // Stream bounded source reads into one staging buffer. A late
                 // I/O fault must leave even the first guest page unchanged.
                 constexpr uint64_t chunk = 4u << 20;
+                // Reject holes before allocating a multi-GiB buffer. The final
+                // checked write still validates permissions over the full range.
+                if (read.size > uint64_t(AprReadBudget::large)) {
+                    uint8_t byte;
+                    const auto end = read.destination + read.size;
+                    for (auto at = read.destination; at < end; at = (at | 4095ULL) + 1) {
+                        guest.check_cancel();
+                        if (memory.read(at, {&byte, 1}) != cpu::CopyResult::ok) return 14;
+                    }
+                }
                 data.reserve(read.size);
                 while (data.size() < count) {
                     const auto n = std::min(chunk, count - data.size());
@@ -315,7 +331,7 @@ class ScopedApr {
     };
 
     uint32_t publish(cpu::GuestMemory& memory, ScopedEqueue* events, const std::vector<Operation>& ops,
-                     uint64_t id_out, uint64_t result_out) {
+                     uint64_t id_out, uint64_t result_out, bool transactional) {
         const auto id = issued + 1;
         if ((id_out && !store(memory, id_out, 0, id)) ||
             (result_out && !store(memory, result_out, 0, uint32_t{}))) return fail(14);
@@ -335,8 +351,14 @@ class ScopedApr {
                 std::vector<StagedRead> staged;
                 if (batch && ops.size() - i >= 3) staged = stage_run(std::span(ops).subspan(i), batch);
                 const auto publish_read = [&](const Operation& command, StagedRead* source) {
-                    const auto code = execute(memory, std::get<Read>(command), source);
-                    if (code && !status) status = 0x80020000u | code;
+                    try {
+                        const auto code = execute(memory, std::get<Read>(command), source);
+                        if (code && !status) status = 0x80020000u | code;
+                    } catch (const std::bad_alloc&) {
+                        if (transactional) throw; // Roll back the entire counter submission.
+                        // A plain submission already published its ticket.
+                        if (!status) status = 0x8002000c; // ENOMEM
+                    }
                 };
                 if (staged.empty()) publish_read(op, nullptr);
                 else {
@@ -355,7 +377,7 @@ class ScopedApr {
 
     // _submitGuest / _submit. Serialized synchronous completion, so priority
     // needs no queue and Wait only looks up the first recorded command error.
-    uint32_t submit(cpu::GuestMemory& memory, uint64_t object, uint64_t id_out, uint64_t result_out) {
+    uint32_t submit(cpu::GuestMemory& memory, uint64_t object, uint64_t id_out, uint64_t result_out) try {
         if (!object) return fail(22);
         std::array<uint8_t, 24> descriptor{};
         if (object > UINT64_MAX - 23 || memory.read(object, descriptor) != cpu::CopyResult::ok)
@@ -371,7 +393,7 @@ class ScopedApr {
         std::optional<AmprCounters> next;
         const auto ops = decode(commands, next);
         if (issued == UINT32_MAX) throw std::runtime_error("apr_id_limit");
-        if (!next) return publish(memory, queues, ops, id_out, result_out);
+        if (!next) return publish(memory, queues, ops, id_out, result_out, false);
 
         std::optional<ScopedEqueue> events;
         if (std::any_of(ops.begin(), ops.end(), [](const auto& op) { return std::holds_alternative<Event>(op); }))
@@ -379,7 +401,7 @@ class ScopedApr {
         Journal journal(memory);
         uint32_t result;
         try {
-            result = publish(journal, events ? &*events : nullptr, ops, id_out, result_out);
+            result = publish(journal, events ? &*events : nullptr, ops, id_out, result_out, true);
         } catch (...) {
             journal.rollback();
             throw;
@@ -391,6 +413,8 @@ class ScopedApr {
         if (events) *queues = std::move(*events);
         *counters = *next;
         return 0;
+    } catch (const std::bad_alloc&) {
+        return fail(12); // ENOMEM, after any counter journal has rolled back.
     }
 
 public:
@@ -413,8 +437,10 @@ public:
 
     explicit ScopedApr(GuestFiles& session, ScopedEqueue* events = nullptr,
                        AmprCounters* bank = nullptr, bool large_mappings = false)
-        : guest(session), queues(events), counters(bank),
-          read_budget(large_mappings ? large_budget : normal_budget) {}
+        : ScopedApr(session, events, bank, large_mappings ? AprReadBudget::large : AprReadBudget::ordinary) {}
+
+    ScopedApr(GuestFiles& session, ScopedEqueue* events, AmprCounters* bank, AprReadBudget budget)
+        : guest(session), queues(events), counters(bank), read_budget(uint64_t(budget)) {}
 
     // On EAX == -1 the dispatcher must copy this positive errno to guest
     // thread state. Successful calls leave errno unchanged.

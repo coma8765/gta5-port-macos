@@ -150,5 +150,5 @@ inline void checkpoints(LiveReport& report, std::span<const LiveMode> stages,
         budget -= report.result.dispatches;
     }
 }
-LiveReport live(const std::filesystem::path&, LiveMode, Limits);
+LiveReport live(const std::filesystem::path&, LiveMode, Limits, std::string_view selected = {});
 }
