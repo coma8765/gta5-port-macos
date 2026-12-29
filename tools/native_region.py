@@ -13,15 +13,20 @@ import native_x87
 from fex_regions_aot import LIMIT, REG, literal, X86_OP_MEM, X86_OP_REG, X86_OP_IMM
 
 
+def address_only(op):
+    # An encoded address alone does not imply that guest RAM is touched.
+    return op in ('lea', 'nop') or op.startswith('prefetch')
+
+
 def fixed_access(op):
     # Hints never require RAM. Masked and repeated operands can be
     # inactive, so their helpers must decide whether to access memory.
-    return (op not in ('lea', 'nop') and not op.startswith('prefetch')
+    return (not address_only(op)
             and op not in native_x87.OPS and op not in native_masked.MASKED and op not in native_strings.REPEATED)
 
 
 def inventory_marker(i, graph=0, resume_only=False):
-    if i.mnemonic in ('lea', 'nop') or i.mnemonic.startswith('prefetch'):
+    if address_only(i.mnemonic):
         return
     src = next((a for a in i.operands if a.type == X86_OP_MEM), None)
     stack = i.mnemonic in ('call', 'push', 'pop', 'ret')

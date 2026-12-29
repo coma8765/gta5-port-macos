@@ -1055,6 +1055,19 @@ the fixed row. Successful accesses also contribute to direct hits.
 Include its validations in the translation denominator alongside
 ordinary4 and ordinary8. The checked retry appears in arbitrary.
 
+### Locked updates and cache hints
+
+`LOCK INC` and `LOCK DEC` request writable memory for exactly the operand
+width, including a single byte at the end of a page. They preserve carry
+and compute the other arithmetic flags from the value returned by the
+atomic update. `LOCK OR` uses the same ordered fetch operation and leaves
+the auxiliary carry flag undefined. If the writable range is unavailable
+or a wider atomic operand is misaligned, the instruction stays pending
+for checked execution with its guest state unchanged.
+
+`PREFETCHNTA` consumes one instruction of guest credit and falls through.
+It requests no memory access, even when its indexed target is unmapped.
+
 ### Loading vector operands
 
 The native VEX.128 moves clear the upper half of the destination YMM register, even for a register self-copy. A checked memory load reads exactly the operand width for both plain and indexed addresses. Scalar `VMOVSS` and `VMOVSD` loads zero the rest of XMM. `VMOVDDUP` duplicates one eight-byte input across XMM. A failed load leaves both halves untouched. Stores leave their source registers intact.

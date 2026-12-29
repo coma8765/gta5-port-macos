@@ -54,13 +54,13 @@ def lower(i, address, reg):
         else:
             emit(f'{target} = observed;')
 
+    require(bits in (8, 16, 32, 64))
     unary = op in ('inc', 'dec')
     if unary:
-        require(bits in (16, 32, 64))
         rhs = '1'
     else:
         src = args[1]
-        require(src.size == width and bits in (8, 16, 32, 64))
+        require(src.size == width)
         arithmetic = op in ('add', 'sub', 'and', 'or')
         if arithmetic:
             require(bits in (32, 64))

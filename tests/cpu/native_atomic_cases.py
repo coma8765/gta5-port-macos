@@ -2,6 +2,8 @@
 
 
 def forms():
+    # Byte INC/DEC and dword OR with ECX, both direct and indexed.
+    yield from ('f0fe07', 'f0fe0f', 'f0090f', 'f042fe04c7', 'f042fe0cc7', 'f042090cc7')
     # Dword and qword INC, DEC, XADD and ADD, with and without a SIB.
     for rex, indexed in (('', '42'), ('48', '4a')):
         for opcode, modrm in (('ff', '07'), ('ff', '0f'), ('0fc1', '0f'), ('01', '0f')):

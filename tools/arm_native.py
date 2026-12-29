@@ -233,7 +233,8 @@ def continuations(blocks):
 
 def writes_memory(op, index):
     # Capstone's access tags omit writes for some read-modify-write forms.
-    return index == 0 and op not in ('cmp', 'test', 'bt', 'idiv', 'div', 'mul', 'imul', 'jmp')
+    return (index == 0 and not native_region.address_only(op) and
+            op not in ('cmp', 'test', 'bt', 'idiv', 'div', 'mul', 'imul', 'jmp'))
 
 
 def fuse(seq, stack_singles=False, *, data_singles=False):

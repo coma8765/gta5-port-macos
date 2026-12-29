@@ -41,6 +41,7 @@ FORMS = """
     ff07 66ff07 ff0f 66ff0f f0480fb10f f0480fb107 f00fb10f 870f
     f0480fc70f f00fb00f f0660fb10f f00fc00f f0660fc10f f00fc10f f0480fc10f
     f0ff07 f0ff0f f066ff07 f048ff0f 48870f 860f 66870f f048830780 f0830fff f0832780 f0812f00000080
+    f0fe07 f0fe0f f0090f 420f184447fc
     660f38f007 0f38f007 480f38f007 660f38f107 0f38f107 480f38f107
     81d801000080 4819c8 4819c0 48f7f1 48f737
     c4e2e8f5c1 c4e2e8f5d1 f3480fbcc1 f3480fbcc9 480fc8 480fabd0 480fabd2
@@ -113,6 +114,8 @@ def generate(header, image):
             raise ValueError(f'incorrect {i.mnemonic} memory width')
         store = any(a.type == X86_OP_MEM and writes_memory(i.mnemonic, k)
                     for k, a in enumerate(i.operands))
+        if i.mnemonic == 'prefetchnta' and store:
+            raise ValueError('prefetch must not request a write')
         relative = any(a.type == X86_OP_MEM and i.reg_name(a.mem.base) == 'rip' for a in i.operands)
         indexed = next((a.mem for a in i.operands if a.type == X86_OP_MEM and a.mem.index), None)
         scale = indexed.scale if indexed else 0

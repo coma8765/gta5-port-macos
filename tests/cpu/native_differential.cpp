@@ -39,10 +39,11 @@ struct Model : State {
     struct {
         bool text(uint64_t pc) const { return pc-code < code_size; }
     } memory;
-    bool ok{}, scoped_ss{}, readonly{};
+    bool ok{}, scoped_ss{}, readonly{}, accessed{};
     uint64_t fs{};
     uint32_t undefined_flags{};
     template<bool Write> uint8_t* ram(uint64_t a, unsigned n) {
+        accessed = true;
         if (Write && readonly) return nullptr;
         return n <= bytes.size() && a-data <= bytes.size()-n ? bytes.data() + (a-data) : nullptr;
     }
@@ -183,6 +184,30 @@ void seed(Model& m, uc_engine* u, std::mt19937_64& rng, unsigned k, bool indirec
         for (auto off : {4,36,96,104}) std::memcpy(m.bytes.data()+off,&m.r[0],8);
     check(uc_mem_write(u,data,m.bytes.data(),m.bytes.size()));
     check(uc_reg_write(u,UC_X86_REG_MXCSR,&m.mxcsr));
+    check(uc_reg_write(u,UC_X86_REG_EFLAGS,&m.flags));
+}
+
+void seed_locked(Model& m, uc_engine* u, unsigned k, unsigned width, bool indexed) {
+    // Both carry inputs at byte wrap, AF and OF transitions. The dword OR
+    // pairs also cover zero, sign and both parities, with dirty RCX high bits.
+    constexpr uint32_t pairs[][2] = {
+        {0,0}, {1,2}, {15,0xf0}, {16,0}, {0x7f,0}, {0x80,1},
+        {0xfffffffe,1}, {0x7fffffff,0x80000000}, {0x80000000,0}
+    };
+    const auto index = indexed ? 8*m.r[8] : 0;
+    m.readonly = k == 60;
+    if (k == 61) m.r[7] = data + m.bytes.size() - width - index; // Last legal operand.
+    if (k/2 >= std::size(pairs)) return;
+    const auto [value, bits] = pairs[k/2];
+    const auto address = m.r[7] + index;
+    std::memcpy(m.bytes.data() + (address - data), &value, width);
+    check(uc_mem_write(u,address,&value,width));
+    if (width == 4) {
+        m.r[1] = 0xdeadbeef00000000ULL | bits;
+        check(uc_reg_write(u,UC_X86_REG_RCX,&m.r[1]));
+    }
+    // OR clears CF and OF. INC/DEC replace OF while preserving CF.
+    m.flags = (m.flags & ~0x801u) | ((k & 1) ? 0x801u : 0);
     check(uc_reg_write(u,UC_X86_REG_EFLAGS,&m.flags));
 }
 
@@ -442,7 +467,11 @@ int main() try {
             const unsigned dst = ((op.bytes[4] >> 3) & 7) | ((~op.bytes[1] & 128) >> 4);
             const bool update = op.bytes[0] == 0x48 && op.bytes[1] == 0xff &&
                                 (op.bytes[2] == 7 || op.bytes[2] == 15);
-            const bool atomic = std::strncmp(op.name,"lock ",5) == 0 || std::strncmp(op.name,"xchg ",5) == 0;
+            const std::string_view name = op.name;
+            const bool atomic = name.starts_with("lock ") || name.starts_with("xchg ");
+            const bool byte_update = name.starts_with("lock inc byte") || name.starts_with("lock dec byte");
+            const bool locked_or = name.starts_with("lock or ");
+            const unsigned locked_width = byte_update ? 1 : (locked_or && name.ends_with("ecx") ? 4 : 0);
             for (unsigned k = 0; k < 64; ++k) {
                 Model m;
                 seed(m,u,rng,k,op.indirect,bit_ops,truncate64);
@@ -451,6 +480,8 @@ int main() try {
                 if (atomic && k != 62) {
                     // Align both RDI and RDI+R8*8 for the widest update.
                     m.r[7] = data + 32;
+                    if (locked_width) seed_locked(m,u,k,locked_width,name.find("r8") != name.npos);
+                    if (locked_or) m.undefined_flags = 0x10; // Only AF is undefined.
                     check(uc_reg_write(u,UC_X86_REG_RDI,&m.r[7]));
                 }
                 if (op.fp_modes) {
@@ -532,6 +563,12 @@ int main() try {
                     throw std::runtime_error("incorrect VAESIMC column");
                 if (update && m.ok != (k < 60 || k > 62))
                     throw std::runtime_error("incorrect memory update guard");
+                if (locked_width && m.ok != (k != 60 && k != 62))
+                    throw std::runtime_error("incorrect locked update guard");
+                if (byte_update && ((m.flags ^ before.flags) & 1))
+                    throw std::runtime_error("locked INC/DEC changed carry");
+                if (name.starts_with("prefetch") && (!m.ok || m.accessed || !(before == m)))
+                    throw std::runtime_error("cache hint accessed memory or changed guest state");
                 if (vaes && (m.ok != (vex128::available && k >= 16) ||
                              (m.ok && (m.modified != (1u << dst) || m.hi[dst][0] || m.hi[dst][1] ||
                                        m.flags != before.flags || m.mxcsr != before.mxcsr))))
