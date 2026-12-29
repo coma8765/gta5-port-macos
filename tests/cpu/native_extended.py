@@ -54,6 +54,14 @@ LEGACY = {
         '660fd517 660fdb17 660f6017 660f5617',         # PMULLW, PAND, PUNPCKLBW, ORPD
 }
 
+# FMA reads from [rdi] or [rdi + r8*2 - 4] into XMM0/YMM0.
+FMA = {
+    4: 'c4a2719b4447fc',                  # VFMSUB132SS
+    8: 'c4e2f1bf07',                      # VFNMSUB231SD
+    16: 'c4e271ae07 c4a271ba4447fc',      # VFNMSUB213PS, VFMSUB231PS
+    32: 'c4e2f5b807 c4a2f5b84447fc',      # VFMADD231PD
+}
+
 
 def generate(header, image):
     rows = [dict(pc=0x100000 + 16*j, hex=form+'0f0b', retired=1)
@@ -63,9 +71,13 @@ def generate(header, image):
         pc = 0x100000 + 16*len(rows)
         disp = 0x200ff0 - (pc + 3 + len(opcode + imm)//2 + 4)
         rows.append(dict(pc=pc, hex=opcode + disp.to_bytes(4, 'little').hex() + imm + '0f0b', retired=1))
-    for width, forms in LEGACY.items():
-        for raw in forms.split():
-            rows.append(dict(pc=0x100000 + 16*len(rows), hex=raw+'0f0b', retired=1, legacy_width=width))
+    for legacy, table in ((True, LEGACY), (False, FMA)):
+        for width, forms in table.items():
+            for raw in forms.split():
+                rows.append(dict(pc=0x100000 + 16*len(rows), hex=raw+'0f0b', retired=1,
+                                 legacy=legacy, width=width))
+    if 16*len(rows) > 4096:
+        raise ValueError('native_extended entries exceed the mapped code page')
     # BSWAP RBX makes duplicate retirement on a memory retry observable.
     chunks = [dict(pc=r['pc'], hex='480fcb'+r['hex'], retired=1) for r in rows]
     blocks, spans, observed = inventory(chunks, len(chunks))
@@ -79,8 +91,8 @@ def generate(header, image):
         if bytes(i.bytes) != raw[:-2] or edges != [pc+i.size] or pc+i.size in blocks:
             raise ValueError('incorrect instruction or trap boundary')
         width = next((a.size for a in i.operands if a.type == X86_OP_MEM), 0)
-        legacy = 'legacy_width' in row
-        if legacy and width != row['legacy_width']:
+        legacy = row.get('legacy', False)
+        if 'width' in row and width != row['width']:
             raise ValueError(f'incorrect {i.mnemonic} memory width')
         store = any(a.type == X86_OP_MEM and writes_memory(i.mnemonic, k)
                     for k, a in enumerate(i.operands))
