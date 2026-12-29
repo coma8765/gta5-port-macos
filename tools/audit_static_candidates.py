@@ -5,13 +5,15 @@ from pathlib import Path
 
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
-from arm_static import MAX_DECODE_ATTEMPTS, discover
+from arm_static import discover
 from native_warm import StartupText
 
 
-def audit(data, base, entry, limit=MAX_DECODE_ATTEMPTS):
+def audit(data, base, entry, limit=None):
     stats = {}
     rows = discover(data, base, entry, limit, stats=stats)
+    if limit is None:
+        limit = len(data)
     decoder = Cs(CS_ARCH_X86, CS_MODE_64)
     known = {pc for row in rows for pc, *_ in
              decoder.disasm_lite(bytes.fromhex(row['hex']), row['pc'])}

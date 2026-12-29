@@ -71,8 +71,9 @@ python3 -B tools/analyze_eboot.py /path/to/eboot.bin \
 Use a new output directory and keep the reports private. The tool uses
 the static compiler's discovery and inventory without building a worker or
 executing guest code. Add `--libraries` for application PRXs selected by
-the loader. Add `--extended` to retry capped images with a larger decode
-budget. The extra pass can use several GB of RAM on large images.
+the loader. Current discovery already covers the reachable worklist.
+`--extended` can retry a fixed decode cutoff in an older compiler checkout.
+Large inputs can use several GB of RAM.
 
 Compare `default_totals` and `totals` in `summary.json`. For the same
 discovered sites, `accepted` matches `lowered`. Add `unsupported_sites` and
@@ -279,8 +280,7 @@ for performance comparisons.
 
 Extraction and the single-image descriptor allow up to 256 MiB of file-backed
 executable text below 2^47. The entire entry snapshot, including headers and
-other segments, must still fit in 256 MiB. Decode and compilation budgets
-remain independent of image size. Reject
+other segments, must still fit in 256 MiB. Reject
 unsupported layouts explicitly. Generated blocks depend on the host's
 private Machine and calling convention. Warm metadata requires prebuilt
 bindings. S4 must prove loading in a signed worker. PS5_FEX_STATIC_HEADER
@@ -289,7 +289,7 @@ selects a different backend.
 ## Shared candidate API
 
 For #1266–1268 use the keyword arguments on
-`arm_static.discover(data, base, entry, limit=5_000_000, *, stats=None, seeds=(), providers=(), instructions=None)`.
+`arm_static.discover(data, base, entry, limit=None, *, stats=None, seeds=(), providers=(), instructions=None)`.
 The static path of `arm_native.main(*, seeds=(), providers=(), units=None)` forwards both
 collections. The default needs only the verified relocated RX bytes, their
 runtime base and the absolute entry PC. There is no profile or trace input.
@@ -322,7 +322,8 @@ runtime base and the absolute entry PC. There is no profile or trace input.
   batch is deduplicated and sorted before traversal.
   An established instruction wins over an optional interior or
   crossing start. Out-of-range optional starts are skipped. Mandatory
-  overlaps still fail. One decode budget covers all paths. Stop at a fixed
+  overlaps still fail. An optional positive decode limit applies across
+  all paths, including invalid attempts. Stop at a fixed
   point or after eight rounds. Check `stats['capped']` for incomplete work
   and `stats['skipped']` for rejected optional proposals or paths.
   New starts never authorize a runtime indirect edge.
@@ -452,8 +453,8 @@ enters the instruction inventory.
 The worklist starts at the entry, follows direct targets, both conditional
 successors and known call continuations. It stops at returns, traps, indirect
 jumps and invalid decodes. It never scans unreachable bytes for apparent
-functions. ARM_STATIC reports aggregate discovery counts. A cap of 5,000,000
-decode attempts bounds exploration. A cap hit leaves partial coverage.
+functions. ARM_STATIC reports aggregate discovery counts. Each attempted
+start permanently marks a byte, so at most one attempt per RX byte is possible.
 Overlapping encodings and an empty native graph fail generation.
 
 The signed worker launcher also passes `arm_pointers.pointers(slots)` as a

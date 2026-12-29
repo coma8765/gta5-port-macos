@@ -104,8 +104,11 @@ local inputs. Keep generated workers out of source control.
    the entry, follows direct branch targets and keeps known continuations,
    including the return PC of an indirect call. It then considers metadata
    seeds and [callback and jump-table targets][providers]. Mandatory paths
-   take priority over optional proposals. The work has a limit of five
-   million decode attempts per image. Unvisited bytes can remain gaps.
+   take priority over optional proposals. Discovery attempts each start
+   offset at most once, including failed decodes. The verified executable
+   range therefore bounds the work without a fixed instruction cutoff.
+   Unreachable bytes can remain gaps. Explicit diagnostic limits and the
+   independent seed, provider and round limits can still stop discovery.
 
    The worker and offline analyzer share a [strict relative switch
    recognizer][switches]. An unsigned guard, a low-bit mask or a zero-extended
@@ -266,7 +269,7 @@ An Automatic session may never reach a profiling report. Setting
 [fingerprint]: ../../tools/arm_prebuild.py#L75-L108
 [library-id]: ../../tools/arm_prebuild.py#L136-L148
 [valid]: ../../tools/arm_prebuild.py#L395-L407
-[discover]: ../../tools/arm_static.py#L68-L233
+[discover]: ../../tools/arm_static.py#L67-L238
 [providers]: ../../tools/arm_prebuild.py#L306-L318
 [switches]: ../../tools/arm_switches.py
 [inventory]: ../../tools/arm_native.py#L144-L209
