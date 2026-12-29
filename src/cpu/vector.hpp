@@ -251,6 +251,13 @@ namespace ps5::cpu {
 // VEX3 + opcode + ModRM + SIB + disp32 + imm8.
 inline constexpr unsigned checked_vex_max_size = 11;
 
+// In the 0F38 map, bits 2:1 select the signs and bit 0 selects a scalar.
+// The hook also needs to catch candidates with an invalid prefix or length.
+inline constexpr bool is_fma3_opcode(uint8_t opcode) {
+    const auto group = opcode & 0xf8;
+    return group == 0x98 || group == 0xa8 || group == 0xb8;
+}
+
 template<class Word>
 inline bool multiply_scalar(Word& dst, Word rhs, uint32_t& mxcsr, bool accelerated) {
     // Fusing a zero of the product's sign gives one rounded multiply,
@@ -270,37 +277,29 @@ inline bool multiply_scalar(Word& dst, Word rhs, uint32_t& mxcsr, bool accelerat
 #include "vector_double.hpp"
 #include "vector_sqrt.hpp"
 
+// Order the factors and addend once, before changing signs or selecting a
+// NaN. The first factor has priority for NaN payloads in fma213_nonfinite.
+template<class Word>
+inline auto fma_operands(unsigned opcode, const Word* dst, const Word* a, const Word* b) {
+    using Inputs = std::array<const Word*, 3>;
+    switch (opcode >> 4) {
+    case 9:  return Inputs{dst, b, a}; // 132
+    case 10: return Inputs{a, dst, b}; // 213
+    default: return Inputs{a, b, dst}; // 231
+    }
+}
+
 // Both dispatchers stage the complete vector and MXCSR before publishing.
 // For scalar FMA the remaining XMM lanes come from the old destination.
-template<bool Native = false, class Word>
+template<class Word>
 inline bool fused_lanes(unsigned opcode, Word* dst, const Word* a, const Word* b,
                         unsigned count, uint32_t& mxcsr, bool accelerated, bool modes) {
     constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
     const Word product_sign_flip = opcode & 4 ? sign : 0;
     const Word addend_sign_flip = opcode & 2 ? sign : 0;
+    const auto [first, second, addend] = fma_operands(opcode, dst, a, b);
     for (unsigned i = 0; i < count; ++i) {
-        // Arrange the 132/213/231 operands before selecting a NaN or changing signs.
-        Word x = dst[i], y = a[i], z = b[i];
-        if ((opcode >> 4) == 9) { y = dst[i]; x = b[i]; z = a[i]; }
-        if ((opcode >> 4) == 11) { x = b[i]; z = dst[i]; }
-        if constexpr (Native) {
-            // The native dispatcher owns FPCR/FPSR. These grids bound the
-            // product spacing below by 2^-126 or 2^-984 and exclude overflow.
-            // Only precision can change and it must already be sticky.
-            using Float = std::conditional_t<sizeof(Word) == 8, double, float>;
-            auto fits = [](Word v) {
-                constexpr Word lo = std::bit_cast<Word>(Float(sizeof(Word) == 8 ? 0x1p-440 : 0x1p-40));
-                constexpr Word hi = std::bit_cast<Word>(Float(sizeof(Word) == 8 ? 0x1p500 : 0x1p63));
-                const auto magnitude = v & ~sign;
-                return !magnitude || magnitude - lo < hi - lo;
-            };
-            if ((mxcsr & 32) && fits(x) && fits(y) && fits(z)) {
-                dst[i] = std::bit_cast<Word>(std::fma(std::bit_cast<Float>(x ^ product_sign_flip),
-                                                    std::bit_cast<Float>(y),
-                                                    std::bit_cast<Float>(z ^ addend_sign_flip)));
-                continue;
-            }
-        }
+        Word x = second[i], y = first[i], z = addend[i];
         const auto prior = mxcsr;
         prepare_scoped_fp(modes, mxcsr, x, y, z);
         if (!fma213_nonfinite(x, y, z, mxcsr, product_sign_flip, addend_sign_flip)) {
@@ -448,10 +447,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool scalar_divide = scoped_vdivss && map == 1 && pp == 2 && !wide && opcode == 0x5e;
     const bool scalar_binary = map == 1 && pp == 2 && !wide &&
         (opcode == 0x5c || scalar_divide || ((vex3 || !direct) && (opcode == 0x58 || opcode == 0x59)));
-    const bool packed_fma = map == 2 && pp == 1 && ((opcode & 0xf9) == 0x98 ||
-        (opcode & 0xf9) == 0xa8 || (opcode & 0xf9) == 0xb8);
-    const bool scalar_fma = map == 2 && pp == 1 && !wide && ((opcode & 0xf9) == 0x99 ||
-        (opcode & 0xf9) == 0xa9 || (opcode & 0xf9) == 0xb9);
+    const bool fma = map == 2 && pp == 1 && is_fma3_opcode(opcode) && (!wide || !(opcode & 1));
     const bool round_packed = map == 3 && (wide || scoped_vdivss) && (opcode == 0x08 || opcode == 0x09);
     if (round_packed && (pp != 1 || lhs)) return {};
     const bool to_half = map == 3 && opcode == 0x1d;
@@ -510,7 +506,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool average = map == 1 && pp == 1 && (opcode == 0xe0 || opcode == 0xe3);
     const bool saturating = map == 1 && pp == 1 && (opcode == 0xdc || opcode == 0xd9);
     const bool sad_bytes = map == 1 && pp == 1 && opcode == 0xf6;
-    const bool or_ps = map == 1 && pp <= 1 && opcode == 0x56;
+    const bool packed_or = map == 1 && ((pp <= 1 && opcode == 0x56) || (pp == 1 && opcode == 0xeb));
     const bool sign_bytes = map == 2 && pp == 1 && opcode == 0x08;
     const bool test_signs = map == 2 && (opcode == 0x0e || opcode == 0x0f);
     if (test_signs && (pp != 1 || w)) return {};
@@ -543,14 +539,14 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // AnyPS5 7251c7a8 Avx2TwinLowering.cpp: VEX.256.66.0F3A.W0 39.
     // VEXTRACTF128 and VEXTRACTI128 copy the same 128 bits without conversion.
     const bool extract_lane = map == 3 && pp == 1 && wide && !w && (opcode == 0x19 || opcode == 0x39);
-    const bool equal_bytes = map == 1 && pp == 1 && opcode == 0x74;
-    const bool equal_dwords = map == 1 && pp == 1 && opcode == 0x76;
-    const bool compare_words = map == 1 && pp == 1 && (opcode == 0x75 || opcode == 0x65);
+    const bool integer_equal = pp == 1 && ((map == 1 && opcode >= 0x74 && opcode <= 0x76) ||
+                                           (map == 2 && opcode == 0x29));
+    const bool integer_greater = pp == 1 && ((map == 1 && opcode >= 0x64 && opcode <= 0x66) ||
+                                             (map == 2 && opcode == 0x37));
     const bool minmax = pp == 1 && ((map == 2 && opcode >= 0x38 && opcode <= 0x3f) ||
         (map == 1 && (opcode == 0xda || opcode == 0xde || opcode == 0xea || opcode == 0xee)));
     const bool multiply_low = map == 2 && pp == 1 && opcode == 0x40;
     const bool horizontal_add = map == 2 && pp == 1 && opcode == 0x02;
-    const bool compare_qwords = map == 2 && pp == 1 && (opcode == 0x29 || opcode == 0x37);
     // VPEXTRW 0F C5 reverses the ModRM operands and only accepts registers.
     const bool extract_small = pp == 1 && !wide && !lhs &&
         ((map == 3 && !w && (opcode == 0x14 || opcode == 0x15)) ||
@@ -561,7 +557,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool unpack_q = map == 1 && pp == 1 &&
         (opcode == 0x14 || opcode == 0x15 || opcode == 0x6c || opcode == 0x6d);
     const bool shuffle_bytes = map == 2 && pp == 1 && opcode == 0x00;
-    const bool logic = map == 1 && pp == 1 && (opcode == 0xeb || opcode == 0x64 || opcode == 0x66);
     const bool shuffle_ps = map == 3 && pp == 1 && !w && !lhs && opcode == 0x04;
     const bool mix_pd = map == 1 && pp == 1 && opcode == 0xc6;
     const bool shuffle_pd = mix_pd || (map == 3 && pp == 1 && !w && !lhs && opcode == 0x05);
@@ -611,15 +606,15 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool mask_move = mask_float || (map == 2 && pp == 1 && (opcode == 0x8c || opcode == 0x8e));
     if ((reciprocal && !pp && lhs) || (mask_move && direct) || (mask_float && w)) return {};
     if ((sib || extended_index) && !crypto && !round_packed && !to_half && !from_half && !reciprocal && !mask_move &&
-        !or_ps && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !integer_sd && !scoped_convert &&
-        !comiss && !select_fp && !scalar_binary && !scalar_double && !scalar_fma && !packed_fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
+        !packed_or && !sign_bytes && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !integer_sd && !scoped_convert &&
+        !comiss && !select_fp && !scalar_binary && !scalar_double && !fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_integer && !extract && !multiply_even &&
         !pack_signed && !pack_unsigned && !pack_unsigned_words && !wrapping && !extract_lane && !shuffle_ps && !blend_immediate && !broadcast_half &&
         !absolute && !min_position && !average && !saturating &&
         !minmax && !multiply_low && !word_product && !horizontal_add && !unpack_small && !unpack_low_ps && !unpack_high && !sad_bytes && !variable_shift && !shared_shift &&
         !packed_shuffle && !align_right && !shuffle_pd && !insert_ps && !insert_half && !mix_ps &&
-        !merge_memory && !half_store && !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q && !logic &&
-        !shuffle_bytes && !equal_bytes && !equal_dwords && !compare_words && !compare_qwords && !extract_small && !blend_variable) return delegate;
+        !merge_memory && !half_store && !duplicate_float && !broadcast_q && !broadcast_scalar && !unpack_q &&
+        !shuffle_bytes && !integer_equal && !integer_greater && !extract_small && !blend_variable) return delegate;
     // Rewriting MXCSR also refreshes Unicorn's rounding and flush controls.
     // Only sticky flags can change in these scalar corrections.
     auto commit_scalar = [&](void* lanes, uint32_t mxcsr, uint32_t original) {
@@ -700,7 +695,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (scoped_convert) {
         kind = Kind::insert;
         length = 4;
-    } else if (or_ps) {
+    } else if (packed_or) {
         kind = Kind::bit_or;
     } else if (crypto || absolute || min_position || average || saturating || align_right || round_packed ||
                reciprocal || mask_move || sign_bytes || test_bits || horizontal || lane_permute || permute_halves) {
@@ -711,9 +706,9 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     } else if (scalar_binary || scalar_double || select_fp) {
         kind = Kind::float_lanes;
         if (pp >= 2) length = pp == 3 ? 8 : 4;
-    } else if (scalar_fma || packed_fma) {
-        kind = Kind::scalar_fma;
-        if (scalar_fma) length = w ? 8 : 4;
+    } else if (fma) {
+        kind = Kind::float_lanes;
+        if (opcode & 1) length = w ? 8 : 4;
     } else if (double_convert || double_binary) {
         if (double_convert && lhs) return {};
         if ((opcode == 0xe6 && !truncate_pd) || widen_ps) length /= 2;
@@ -760,12 +755,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (lhs || wide) return {};
         kind = direct ? Kind::from_gpr : Kind::load;
         length = 4;
-    } else if (equal_bytes) {
-        kind = Kind::equal_bytes;
-    } else if (compare_qwords) {
-        kind = opcode == 0x29 ? Kind::equal_qwords : Kind::greater_signed;
-    } else if (compare_words) {
-        kind = opcode == 0x65 ? Kind::greater_signed : Kind::equal_words;
+    } else if (integer_equal) {
+        kind = opcode == 0x74 ? Kind::equal_bytes : opcode == 0x75 ? Kind::equal_words :
+               opcode == 0x76 ? Kind::equal : Kind::equal_qwords;
+    } else if (integer_greater) {
+        kind = Kind::greater_signed;
     } else if (extract_small) {
         kind = Kind::extract_small;
         length = opcode == 0x14 ? 1 : 2;
@@ -827,8 +821,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::mask_to_gpr; // VMOVMSKPS / VMOVMSKPD / VPMOVMSKB
     } else if (shuffle_bytes || permute32) {
         kind = Kind::shuffle_bytes;
-    } else if (logic) {
-        kind = opcode == 0xeb ? Kind::bit_or : Kind::greater_signed;
     } else if (broadcast_q) {
         kind = Kind::broadcast_qword;
         length = 8;
@@ -859,8 +851,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         kind = Kind::to_gpr;
     } else if (packed_xor || float_xor) {
         kind = Kind::xor_bits; // VXORPS/VXORPD register or VPXOR xmm/ymm, xmm/ymm, xmm/ymm/mem
-    } else if (equal_dwords) {
-        kind = Kind::equal;
     } else if (packed_and_not) {
         kind = Kind::and_not;
     } else if (shared_shift) {
@@ -984,7 +974,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             uint64_t source{};
             if (!read(bases[rm], source)) return {};
             std::memcpy(rhs.data(), &source, length);
-        } else if (!scalar_fma && !packed_fma &&
+        } else if (!fma &&
                    !read((checked_move && !wide ? UC_X86_REG_XMM0 : UC_X86_REG_YMM0) + rm, rhs)) return {};
     } else {
         uint64_t address = next;
@@ -1055,7 +1045,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             // Report the first inaccessible page for split operands. VPINSRD
             // retains the original m32 address, like VMOVD.
             if (comiss || crypto || absolute || min_position || average || saturating || (word_product && opcode == 0xd5) ||
-                dot || addsub_ps || double_binary || scalar_fma || packed_fma || float_convert || double_convert ||
+                dot || addsub_ps || double_binary || fma || float_convert || double_convert ||
                 extract || align_right || (insert_integer && length != 4) || (duplicate_float && wide) ||
                 mix_pd || merge_memory || half_store || scalar_divide || (blend_variable && opcode == 0x4c) ||
                 unpack_q || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move ||
@@ -1291,7 +1281,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     }
     // Snapshot all three sources before writing any lane. A checked memory
     // operand supplies exactly the scalar or packed width selected above.
-    if (kind == Kind::scalar_fma) {
+    if (fma) {
         auto apply = [&](auto word) -> const char* {
             using Word = decltype(word);
             alignas(uint64_t) std::array<Word, 32 / sizeof(Word)> dst{};
@@ -1301,7 +1291,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             const int inputs[]{bank + reg, bank + lhs,
                                UC_X86_REG_MXCSR, bank + rm};
             void* sources[]{dst.data(), a.data(), &mxcsr, b.data()};
-            if ((packed_fma || !try_read_scalar_regs(accelerated, uc, mxcsr, reg, dst.data(), lhs, a.data(),
+            // Direct reads supply an entire XMM register, including packed lanes.
+            if ((wide || !try_read_scalar_regs(accelerated, uc, mxcsr, reg, dst.data(), lhs, a.data(),
                                       rm, direct ? b.data() : nullptr)) &&
                 uc_reg_read_batch(uc, inputs, sources, direct ? 4 : 3) != UC_ERR_OK)
                 return "fma_state_unreadable";
@@ -1311,7 +1302,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             // classification, then restore prior sticky flags per lane.
             const bool modes = scoped_vdivss && (mxcsr & 0x8040u);
             if ((mxcsr & ~(modes ? 0x807fu : 63u)) != 0x1f80)
-                return modes && scalar_fma && !w ? "unsupported_scoped_ss_mxcsr" : "unsupported_fma_mxcsr";
+                return modes && length == 4 ? "unsupported_scoped_ss_mxcsr" : "unsupported_fma_mxcsr";
             if (!fused_lanes(opcode, dst.data(), a.data(), b.data(), length / sizeof(Word), mxcsr, accelerated, modes))
                 return "fma_host_environment_failed";
             if (!commit_scalar(dst.data(), mxcsr, original))
@@ -1593,38 +1584,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         }
         value = std::bit_cast<Vector>(words);
         if (!wide) std::fill(value.begin() + 4, value.end(), 0);
-    } else if (compare_qwords) {
-        // Both VPCMPEQQ and VPCMPGTQ produce a single mask per 64-bit
-        // element. Unused result lanes stay clear for VEX.128.
-        using Qwords = std::array<int64_t, 4>;
-        Qwords left{};
-        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
-        const auto right = std::bit_cast<Qwords>(rhs);
-        std::array<uint64_t, 4> result{};
-        for (unsigned i = 0; i < length / 8; ++i)
-            result[i] = (kind == Kind::equal_qwords ? left[i] == right[i] : left[i] > right[i]) ? UINT64_MAX : 0;
-        value = std::bit_cast<Vector>(result);
-    } else if (compare_words) {
-        Vector left{};
-        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
-        using Words = std::array<uint16_t, 16>;
-        const auto a = std::bit_cast<Words>(left);
-        const auto b = std::bit_cast<Words>(rhs);
-        Words result{};
-        for (unsigned i = 0; i < length / 2; ++i) {
-            if (kind == Kind::greater_signed)
-                result[i] = std::bit_cast<int16_t>(a[i]) > std::bit_cast<int16_t>(b[i]) ? UINT16_MAX : 0;
-            else result[i] = a[i] == b[i] ? UINT16_MAX : 0;
-        }
-        value = std::bit_cast<Vector>(result);
-    } else if (kind == Kind::greater_signed && opcode == 0x64) {
-        Vector left{};
-        if (!read(UC_X86_REG_YMM0 + lhs, left)) return {};
-        const auto a = std::bit_cast<std::array<int8_t, 32>>(left);
-        const auto b = std::bit_cast<std::array<int8_t, 32>>(rhs);
-        std::array<uint8_t, 32> result{};
-        for (unsigned i = 0; i < length; ++i) result[i] = a[i] > b[i] ? 255 : 0;
-        value = std::bit_cast<Vector>(result);
     } else if (kind == Kind::pack_dwords || kind == Kind::pack_words ||
                kind == Kind::pack_unsigned_bytes || kind == Kind::pack_unsigned_words) {
         Vector x{};
@@ -1772,6 +1731,25 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             return {next};
         }
 #endif
+        if (integer_equal || integer_greater) {
+            // One all-bits mask per signed lane. Inactive VEX.128 lanes stay clear.
+            auto compare = [&]<class T>() {
+                using Lanes = std::array<T, 32 / sizeof(T)>;
+                const auto a = std::bit_cast<Lanes>(x), b = std::bit_cast<Lanes>(rhs);
+                Lanes result{};
+                for (unsigned i = 0; i < length / sizeof(T); ++i)
+                    result[i] = (integer_equal ? a[i] == b[i] : a[i] > b[i]) ? -1 : 0;
+                return std::bit_cast<Vector>(result);
+            };
+            switch (opcode) {
+            case 0x64: case 0x74: value = compare.template operator()<int8_t>(); break;
+            case 0x65: case 0x75: value = compare.template operator()<int16_t>(); break;
+            case 0x66: case 0x76: value = compare.template operator()<int32_t>(); break;
+            default: value = compare.template operator()<int64_t>(); break;
+            }
+            if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
+            return {next};
+        }
         for (unsigned i = 0; i < length / 4; ++i) {
             switch (kind) {
             case Kind::unpack_low_bytes:
@@ -1799,13 +1777,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                 }
                 break;
             case Kind::xor_bits: value[i] = x[i] ^ rhs[i]; break;
-            case Kind::equal: value[i] = x[i] == rhs[i] ? UINT32_MAX : 0; break;
-            case Kind::equal_bytes: {
-                const auto different = x[i] ^ rhs[i];
-                for (unsigned shift = 0; shift < 32; shift += 8)
-                    if (!(different & (0xffu << shift))) value[i] |= 0xffu << shift;
-                break;
-            }
             case Kind::add: value[i] = x[i] + rhs[i]; break;
             case Kind::minimum: value[i] = std::min(x[i], rhs[i]); break;
             case Kind::maximum: value[i] = std::max(x[i], rhs[i]); break;
@@ -1813,9 +1784,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
             case Kind::shift_left: value[i] = rhs[i] >= 32 ? 0 : x[i] << rhs[i]; break;
             case Kind::subtract: value[i] = x[i] - rhs[i]; break;
             case Kind::bit_or: value[i] = x[i] | rhs[i]; break;
-            case Kind::greater_signed:
-                value[i] = std::bit_cast<int32_t>(x[i]) > std::bit_cast<int32_t>(rhs[i]) ? UINT32_MAX : 0;
-                break;
             case Kind::bit_and: value[i] = x[i] & rhs[i]; break;
             case Kind::and_not: value[i] = ~x[i] & rhs[i]; break;
             default: return {};

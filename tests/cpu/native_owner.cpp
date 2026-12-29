@@ -152,6 +152,20 @@ void checked_exits(Engine& cpu, Engine& ref) {
     guest_control(cpu, ref);
     constexpr auto start = code + 16, cpuid = start + 3, trap = cpuid + 5;
     arm_native::Dispatcher table;
+    check(table.lookup(code+176), "missing FS entry");
+    for (auto base : {data+4096, data+8192}) {
+        auto initial = seed(code+176,0);
+        initial.fs = base;
+        const uint64_t marker = base << 32;
+        for (auto* engine : {&ref, &cpu}) {
+            engine->reset_thread(0,initial);
+            engine->write(base+32,std::bit_cast<std::array<uint8_t,8>>(marker));
+        }
+        const auto a = ref.run(0,3,unlimited);
+        const auto b = cpu.run(0,3,unlimited);
+        check(observe(a) == observe(b) && b.reason == Reason::service &&
+              b.state.rax == (marker | 0x12345678), "stale guest FS base or incorrect store width");
+    }
     check(table.lookup(start) && !table.lookup(cpuid) && table.lookup(cpuid+2) &&
           !table.lookup(trap) && !table.lookup(trap+2), "wrong checked exit coverage");
     // Query the virtual vendor, feature words, extended and unknown leaves.

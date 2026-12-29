@@ -187,12 +187,41 @@ inline bool fused(auto& m, unsigned d, unsigned l, auto rhs) {
     if (!arithmetic_mode(m)) return false;
     constexpr unsigned bytes = Wide ? 32 : 16;
     constexpr unsigned active = (Op & 1) ? sizeof(Word) : bytes;
+    constexpr unsigned count = active / sizeof(Word);
     auto result = lanes<bytes, Word>(m, d);
     const auto left = lanes<active, Word>(m, l);
     const auto right = lanes<active, Word>(m, rhs);
     auto status = m.mxcsr;
-    if (!fused_lanes<true>(Op, result.data(), left.data(), right.data(), active / sizeof(Word),
-                          status, true, m.scoped_ss && (status & 0x8040u))) return false;
+    if (status & 32) {
+        // These grids bound product spacing below by 2^-126 or 2^-984
+        // and exclude overflow. Only precision can change and it is sticky.
+        using Float = std::conditional_t<sizeof(Word) == 8, double, float>;
+        constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
+        auto fits = [](Word v) {
+            constexpr Word lo = std::bit_cast<Word>(Float(sizeof(Word) == 8 ? 0x1p-440 : 0x1p-40));
+            constexpr Word hi = std::bit_cast<Word>(Float(sizeof(Word) == 8 ? 0x1p500 : 0x1p63));
+            const auto magnitude = v & ~sign;
+            return !magnitude || magnitude - lo < hi - lo;
+        };
+        // Check the whole operand first so the loop below can use packed FMLA.
+        bool safe = true;
+        for (unsigned i = 0; i < count; ++i) {
+            safe &= fits(result[i]);
+            safe &= fits(left[i]);
+            safe &= fits(right[i]);
+        }
+        if (safe) {
+            const auto [x, y, z] = fma_operands(Op, result.data(), left.data(), right.data());
+            for (unsigned i = 0; i < count; ++i) {
+                const auto factor = std::bit_cast<Float>(y[i] ^ (Op & 4 ? sign : 0));
+                const auto addend = std::bit_cast<Float>(z[i] ^ (Op & 2 ? sign : 0));
+                result[i] = std::bit_cast<Word>(std::fma(std::bit_cast<Float>(x[i]), factor, addend));
+            }
+            return publish<Wide>(m, d, result, status);
+        }
+    }
+    if (!fused_lanes(Op, result.data(), left.data(), right.data(), count,
+                     status, true, m.scoped_ss && (status & 0x8040u))) return false;
     return publish<Wide>(m, d, result, status);
 }
 
@@ -207,7 +236,35 @@ inline bool select_vector(auto& m, unsigned d, unsigned l, auto rhs) {
     auto result = lanes<Wide ? 32 : 16, Word>(m, l);
     const auto right = lanes<Bytes, Word>(m, rhs);
     auto status = m.mxcsr;
-    select_lanes(Op, Predicate, result.data(), right.data(), Bytes / sizeof(Word), status);
+    constexpr unsigned count = Bytes / sizeof(Word);
+    if constexpr (Bytes >= 16 && (Op != 0xc2 || Predicate <= 2)) {
+        // Ordered inputs other than subnormals cannot raise a guest exception.
+        // Keep NaN payloads, signaling, DAZ and denormal flags in select_lanes.
+        auto ordinary = [](Word bits) {
+            constexpr Word sign = Word{1} << (sizeof(Word) * 8 - 1);
+            constexpr Word normal = Word{1} << (sizeof(Word) == 4 ? 23 : 52);
+            constexpr Word infinity = sign - normal;
+            const auto magnitude = bits & ~sign;
+            return !magnitude || magnitude - normal <= infinity - normal;
+        };
+        bool safe = true;
+        for (unsigned i = 0; i < count; ++i) {
+            safe &= ordinary(result[i]);
+            safe &= ordinary(right[i]);
+        }
+        if (safe) {
+            using Float = std::conditional_t<sizeof(Word) == 4, float, double>;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto a = std::bit_cast<Float>(result[i]), b = std::bit_cast<Float>(right[i]);
+                // Select the original second operand on a tie, including +/-0.
+                if constexpr (Op == 0x5d) result[i] = a < b ? result[i] : right[i];
+                else if constexpr (Op == 0x5f) result[i] = a > b ? result[i] : right[i];
+                else result[i] = (Predicate == 0 ? a == b : Predicate == 1 ? a < b : a <= b) ? ~Word{0} : 0;
+            }
+            return publish<Wide>(m, d, result, status);
+        }
+    }
+    select_lanes(Op, Predicate, result.data(), right.data(), count, status);
     return publish<Wide>(m, d, result, status);
 }
 

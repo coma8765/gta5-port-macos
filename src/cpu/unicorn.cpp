@@ -953,7 +953,7 @@ private:
             }
         case 2:
             switch (opcode) {
-            case 0xf3: return !(op[2] & 0x83) && (op[4] & 0xf8) == 0xd8; // BLSI r32
+            case 0xf3: return !(op[2] & 3) && (op[4] & 0xf8) == 0xd8; // BLSI register
             case 0xf5: return !(op[2] & 3); // BZHI
             case 0xdb: case 0xdc: case 0xdd: case 0xde: case 0xdf: return (op[2] & 3) == 1; // VAES
             case 0x1c: case 0x1d: case 0x1e: case 0x41: // VPABSB/W/D, VPHMINPOSUW
@@ -966,15 +966,9 @@ private:
             case 0x02: case 0x40: // VPHADDD / VPMULLD
             case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d: case 0x3e: case 0x3f:
             case 0x36: case 0x37: case 0x45: case 0x46: case 0x47: case 0x58: case 0x59: case 0x5a: case 0x78: case 0x79:
-            case 0x98: case 0x9a: case 0x9c: case 0x9e:
-            case 0xa8: case 0xaa: case 0xac: case 0xae:
-            case 0xb8: case 0xba: case 0xbc: case 0xbe:
-            case 0x99: case 0x9b: case 0x9d: case 0x9f:
-            case 0xa9: case 0xab: case 0xad: case 0xaf:
-            case 0xb9: case 0xbb: case 0xbd: case 0xbf:
                 return true;
             default:
-                return false;
+                return is_fma3_opcode(opcode);
             }
         case 3:
             if (opcode == 0x44 || opcode == 0xdf) return (op[2] & 3) == 1; // VPCLMULQDQ / VAESKEYGENASSIST
@@ -1001,6 +995,7 @@ private:
     }
 
     static bool native_guard_eligible(const uint8_t* op, size_t size) {
+        if (x87::candidate(op, size)) return false;
         if (size >= 5 && size <= store_max_size && possible_store(op,size) &&
             decode_store_imm({op,size}).length == size) return false;
         if (size < 3 || size > checked_vex_max_size) return true;
@@ -1034,7 +1029,8 @@ private:
 
     static Correction correction(const CheckedEngine& self, uint64_t pc, uint32_t size, const uint8_t* op) {
         const auto offset = pc % 4096;
-        if (!op || (op[0] & 0xfe) == 0xc4 || possible_insertq(op, size, 4096 - offset))
+        if (!op || (op[0] & 0xfe) == 0xc4 || possible_insertq(op, size, 4096 - offset) ||
+            x87::candidate(op, std::min<uint64_t>(size, 4096 - offset)))
             return Correction::vex;
         if (self.service_stop) return Correction::none;
         if (size == 3) {
@@ -1136,9 +1132,12 @@ private:
 
     static void execute_instruction(uc_engine* uc, CheckedEngine& self, uint64_t pc, uint32_t size) {
         self.mark_started();
-        if (size == 2 && self.blocks && pc % 4096 <= 4094) {
-            const auto* code = self.checked.immutable_text(uc,pc);
-            if (!code) return;
+        if (size == 1 || size == 2) {
+            const auto* code = self.checked.cached_text(pc);
+            if (!code) code = self.checked.immutable_text(uc, pc);
+            if (!code || x87::candidate(code, std::min<uint64_t>(size, 4096 - pc % 4096)))
+                return apply_correction(uc, self, pc, size, code, Correction::vex);
+            if (size != 2 || !self.blocks || pc % 4096 > 4094) return;
             if (code[0] == 0x75) {
                 if (!self.blocks->loop(uc,code,pc,self.remaining,self.checkpoint,self.service_stop))
                     self.halt(Reason::fault, "native_block_commit_failed");
@@ -1347,6 +1346,9 @@ public:
             check(uc_hook_add(raw, &hook, UC_HOOK_INSN, reinterpret_cast<void*>(syscall), this, 1, 0, op));
         uint32_t mxcsr = 0x1f80; // x86 reset value, masked exceptions and nearest-even.
         check(uc_reg_write(raw, UC_X86_REG_MXCSR, &mxcsr));
+        uint16_t cw = 0x037f, empty = 0xffff;
+        check(uc_reg_write(raw, UC_X86_REG_FPCW, &cw));
+        check(uc_reg_write(raw, UC_X86_REG_FPTAG, &empty));
         initial = snapshot();
     }
 
@@ -2603,7 +2605,9 @@ public:
                 break;
             }
             Emulation guest(checked);
-            auto step = vector_step(engine.get(), checked, pc, 0, resident_dispatch, scoped_vdivss);
+            auto step = x87::checked_step(engine.get(), checked, pc, 0);
+            if (!step.next && !step.detail)
+                step = vector_step(engine.get(), checked, pc, 0, resident_dispatch, scoped_vdivss);
             if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
             if (!step.next && !step.detail) step = clzero_step(pc);
             if (!step.next) {

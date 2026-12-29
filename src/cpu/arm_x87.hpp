@@ -1,49 +1,72 @@
 #pragma once
-#include <cstdint>
+#include "x87.hpp"
 
 namespace ps5::cpu::arm_native {
-// One native dispatch borrows the checked thread's physical x87 registers.
-// A checked instruction (including EMMS) can change any part of this bank.
-struct X87Bank {
-    struct Register {
-        uint64_t significand;
-        uint16_t sign_exponent;
-        bool operator==(const Register&) const = default;
-    };
+// A dispatch borrows the checked thread's physical registers lazily.
+// Publish at each exit and invalidate before any checked instruction can
+// change them. Ordinary integer and vector blocks pay no register transfers.
+struct X87Bank : x87::State {
+    using Register = x87::Value;
     void* context;
     bool (*transfer)(X87Bank&, bool);
-    Register regs[8];
-    uint16_t status, tags;
-    bool active = false;
-    uint8_t dirty = 0;
+    bool active{}, dirty{};
 
     X87Bank(void* c, bool (*f)(X87Bank&, bool)) : context(c), transfer(f) {}
-
+    bool acquire() {
+        if (!active) active = transfer(*this, false);
+        return active;
+    }
     bool enter(bool require_active = false) {
-        if (active) return true;
-        if (!transfer(*this, false) || (status & 0x80)) return false;
+        if (!acquire() || (sw & 0x80)) return false;
         // The checked SSSE3 helper does not enter MMX mode itself.
-        // Share its result only if TOP and the non-empty tags already agree.
-        if (require_active && ((status & 0x3800) || (tags & (tags >> 1) & 0x5555))) return false;
-        status &= ~0x3800u;
+        if (require_active && (top() || (tags & (tags >> 1) & 0x5555))) return false;
+        sw &= ~0x3800u;
         tags = 0;
-        active = true;
+        dirty = true;
         return true;
     }
-
     void put(unsigned index, uint64_t bits) {
-        // The checked engine aliases the low 64 bits of FPn and retains
-        // the other two bytes. TOP never rotates the MMX register number.
+        // The checked MMX engine retains the upper two bytes of physical FPn.
         regs[index].significand = bits;
-        dirty |= 1u << index;
+        dirty = true;
     }
-
     bool publish() {
-        if (!active) return true;
-        if (!transfer(*this, true)) return false;
-        active = false;
-        dirty = 0;
+        if (dirty && !transfer(*this, true)) return false;
+        dirty = active = false;
         return true;
     }
 };
+}
+
+namespace ps5::cpu::x87 {
+template<uint8_t Op, uint8_t ModRM>
+inline bool native(auto& m, uint64_t pc, uint64_t address, uint64_t& rax, uint32_t& flags) {
+    constexpr auto form = describe(Op, ModRM);
+    static_assert(form.kind != Kind::other);
+    // A zero MXCSR is also the dispatcher's "FP unavailable" sentinel.
+    if constexpr (form.uses_mxcsr()) if (!m.mxcsr) return false;
+    if constexpr (form.kind != Kind::mxcsr) {
+        if (!m.x87 || !m.x87->acquire()) return false;
+        if (form.waiting && m.x87->pending()) return false;
+    }
+    if constexpr (form.fx()) if (address & 15) return false;
+    uint8_t* mem = nullptr;
+    if constexpr (form.bytes) {
+        mem = m.template ram<form.write>(address, form.bytes);
+        if (!mem) return false;
+    }
+    // Store helpers write only after all exception and range checks.
+    bool store{};
+    if constexpr (form.kind == Kind::mxcsr) {
+        State unused;
+        return environment(unused, Op, ModRM, mem, m.mxcsr, m.xmm, rax, store);
+    } else {
+        auto& bank = *m.x87;
+        if (!apply(form, Op, ModRM, bank, mem, pc, address, m.mxcsr, m.xmm, rax, flags, store))
+            return false;
+        if constexpr (form.restore()) m.modified = 0xffff;
+        if constexpr (form.changes_state(Op, ModRM)) bank.dirty = true;
+        return true;
+    }
+}
 }

@@ -67,7 +67,7 @@ class Dispatcher {
     uint64_t execute_resolved(Block, FexMemory&, uint64_t* regs, void* xmm, void* high,
                               uint32_t& mxcsr, uint16_t& modified, uint32_t& flags,
                               uint64_t& pc, uint64_t limit, uint64_t stop, uint64_t service,
-                              uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun*, X87Bank*);
+                              uint8_t& cancel, bool scoped_ss, bool owned, ScalarRun*, X87Bank*, uint64_t fs);
     uint64_t generation{};
     const Program* selected{};
     const Program* admitted{};
@@ -150,6 +150,6 @@ public:
                      uint32_t& mxcsr, uint16_t& modified,
                      uint32_t& flags, uint64_t& pc, uint64_t limit, uint64_t stop,
                      uint64_t service, uint8_t& cancel, bool scoped_ss = false, bool owned = false,
-                     ScalarRun* scalar = nullptr, X87Bank* x87 = nullptr);
+                     ScalarRun* scalar = nullptr, X87Bank* x87 = nullptr, uint64_t fs = 0);
 };
 }

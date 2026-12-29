@@ -1270,6 +1270,7 @@ struct FexExecutor::Impl {
         auto& fp = attempt.fp;
 #ifdef PS5_ARM_NATIVE_HEADER
         auto& resume_native = attempt.resume_native;
+        uint64_t guest_fs{};
         bool fp_checked = false;
         bool fp_enabled = false;
         // Before the first JIT handoff only generated ARM code needs the
@@ -1546,6 +1547,10 @@ struct FexExecutor::Impl {
 #endif
                         if (!fp.mxcsr && uc_reg_read(uc, UC_X86_REG_MXCSR, &fp.mxcsr) != UC_ERR_OK)
                             throw std::runtime_error("arm_native_mxcsr");
+                        // FS belongs to the paused guest and is read-only for
+                        // this continuous call. A thread handoff reimports it.
+                        if (uc_reg_read(uc, UC_X86_REG_FS_BASE, &guest_fs) != UC_ERR_OK)
+                            throw std::runtime_error("arm_native_fs");
                         fp_checked = true;
                         fp_enabled = !fpcr && (fp.mxcsr & ~63u) == 0x1f80;
                     }
@@ -1553,7 +1558,8 @@ struct FexExecutor::Impl {
                     arm_native::X87Bank x87(uc, arm_native::transfer_x87);
                     n = arm->execute(b, memory, cpu.gregs, cpu.xmm.sse.data, cpu.avx_high,
                                      status, modified, current,
-                                     r.pc, available, r.stop, r.service, r.cancelled, scoped_ss, false, nullptr, &x87);
+                                     r.pc, available, r.stop, r.service, r.cancelled, scoped_ss, false, nullptr, &x87,
+                                     guest_fs);
                     if (n) {
                         if (compact) compact_flags = current;
                         else ctx->SetFlagsFromCompactedEFLAGS(thread, current);

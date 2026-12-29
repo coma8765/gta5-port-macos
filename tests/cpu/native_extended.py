@@ -42,6 +42,8 @@ FORMS = """
     660f38f007 0f38f007 480f38f007 660f38f107 0f38f107 480f38f107
     81d801000080 4819c8 4819c0 48f7f1 48f737
     c4e2e8f5c1 c4e2e8f5d1 f3480fbcc1 f3480fbcc9 480fc8 480fabd0 480fabd2
+    5c 64488b042520000000 8827 3837 f5 fe07 fe0f f617 f71f 48f71f
+    481307 488317ff 831f01 66f737 c4e2f3f607 f30fb807
 """.split()
 
 # Legacy XMM2 transfers and packed inputs at [rdi]. Keep the guest widths
@@ -54,6 +56,22 @@ LEGACY = {
         '660fd517 660fdb17 660f6017 660f5617',         # PMULLW, PAND, PUNPCKLBW, ORPD
 }
 
+# FMA reads from [rdi] or [rdi + r8*2 - 4] into XMM0/YMM0.
+FMA = {
+    4: 'c4a2719b4447fc',                  # VFMSUB132SS
+    8: 'c4e2f1bf07',                      # VFNMSUB231SD
+    16: 'c4e271ae07 c4a271ba4447fc',      # VFNMSUB213PS, VFMSUB231PS
+    32: 'c4e2f5b807 c4a2f5b84447fc',      # VFMADD231PD
+}
+
+# The plain VPMAXUW load is already in FORMS. Indexed cases use the
+# same [rdi + r8*2 - 4] address as FMA and target XMM0/YMM0.
+COMPARISONS = {
+    16: 'c5f16507 c4a170c24447fc00',  # VPCMPGTW, VCMPEQPS
+    32: 'c4a2753c4447fc c4a175664447fc c4a175ea4447fc '  # VPMAXSB, VPCMPGTD, VPMINSW
+        'c4a174c24447fc00 c5f4c20702',  # VCMPEQPS, VCMPLEPS
+}
+
 
 def generate(header, image):
     rows = [dict(pc=0x100000 + 16*j, hex=form+'0f0b', retired=1)
@@ -63,9 +81,13 @@ def generate(header, image):
         pc = 0x100000 + 16*len(rows)
         disp = 0x200ff0 - (pc + 3 + len(opcode + imm)//2 + 4)
         rows.append(dict(pc=pc, hex=opcode + disp.to_bytes(4, 'little').hex() + imm + '0f0b', retired=1))
-    for width, forms in LEGACY.items():
-        for raw in forms.split():
-            rows.append(dict(pc=0x100000 + 16*len(rows), hex=raw+'0f0b', retired=1, legacy_width=width))
+    for legacy, table in ((True, LEGACY), (False, FMA), (False, COMPARISONS)):
+        for width, forms in table.items():
+            for raw in forms.split():
+                rows.append(dict(pc=0x100000 + 16*len(rows), hex=raw+'0f0b', retired=1,
+                                 legacy=legacy, width=width))
+    if 16*len(rows) > 4096:
+        raise ValueError('native_extended entries exceed the mapped code page')
     # BSWAP RBX makes duplicate retirement on a memory retry observable.
     chunks = [dict(pc=r['pc'], hex='480fcb'+r['hex'], retired=1) for r in rows]
     blocks, spans, observed = inventory(chunks, len(chunks))
@@ -78,16 +100,17 @@ def generate(header, image):
         raw = bytes.fromhex(row['hex'])
         if bytes(i.bytes) != raw[:-2] or edges != [pc+i.size] or pc+i.size in blocks:
             raise ValueError('incorrect instruction or trap boundary')
-        width = next((a.size for a in i.operands if a.type == X86_OP_MEM), 0)
-        legacy = 'legacy_width' in row
-        if legacy and width != row['legacy_width']:
+        width = next((a.size for a in i.operands if a.type == X86_OP_MEM), 8 if i.mnemonic == 'pop' else 0)
+        legacy = row.get('legacy', False)
+        if 'width' in row and width != row['width']:
             raise ValueError(f'incorrect {i.mnemonic} memory width')
         store = any(a.type == X86_OP_MEM and writes_memory(i.mnemonic, k)
                     for k, a in enumerate(i.operands))
         relative = any(a.type == X86_OP_MEM and i.reg_name(a.mem.base) == 'rip' for a in i.operands)
+        indexed = any(a.type == X86_OP_MEM and a.mem.index for a in i.operands)
         raw = bytes(prefix[0].bytes) + raw
         entries.append(f'{{"{i.mnemonic}", {pc}, {width}, {i.size}, {int(relative)}, {int(store)}, '
-                       f'{int(legacy)}, {{{",".join(map(str, raw))}}}}},')
+                       f'{int(legacy)}, {int(indexed)}, {{{",".join(map(str, raw))}}}}},')
     header.write_text('\n'.join(emit(blocks, spans, observed)) + '\n')
     image.write_text('\n'.join(entries) + '\n')
 

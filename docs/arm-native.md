@@ -1070,9 +1070,18 @@ Every external entry starts without a pending value. A block can inherit one onl
 ### AVX arithmetic and conversion
 
 Regenerate native headers with the current `tools/arm_native.py` when updating
-the backend. Scalar and packed FMA3 now use the same helper. It snapshots
-the old destination before applying the 132, 213 or 231 operand order.
-Scalar results preserve the other XMM lanes of that destination.
+the backend. Scalar and packed FMA3 snapshot all three inputs and share the
+132, 213 and 231 operand ordering. Scalar results preserve the other XMM
+lanes of the old destination. VEX.128 results clear the high YMM bank.
+When the MXCSR precision flag is already set and all active inputs pass
+the exponent checks, the compiler can emit packed ARM64 fused instructions.
+Otherwise the shared lane helper computes the result and exception flags.
+
+Packed floating-point equality, less-than, less-than-or-equal and extrema
+use vector comparisons when every active input is zero, normal or infinite.
+MIN and MAX select the second input on ties, preserving its sign of zero.
+Any NaN or subnormal routes the operation through the shared lane helper
+for NaN payloads, denormal handling and MXCSR flags.
 
 `VDPPS` reads the whole memory operand even when the product mask is zero.
 It rounds each enabled product and each pairwise sum separately. The low
@@ -1107,6 +1116,14 @@ The immediate INSERTQ correction reads the two explicitly encoded registers. It 
 MMX borrows the physical x87 registers through a dispatch-local X87Bank. Its first use imports the checked thread's ten-byte FP registers, status and tags after any memory grant. The register index is independent of TOP. The adapter matches the checked engine's low-64-bit writes and retains the two remaining bytes. MMX entry resets TOP and marks all slots nonempty. The checked PMADDUBSW helper leaves TOP and tags alone, so that form requires an already active MMX state for native execution.
 
 Every native exit publishes the modified physical slots and stack metadata before a checked instruction, service or thread switch. The next entry imports again on demand, including after EMMS or an x87 operation. The existing session bank and checkpoint layout are unchanged. Missing state and pending unmasked x87 exceptions stay checked. The synthetic cpu.native_mmx fixture compares both engines over register aliases, page boundaries, partial retirement and checked EMMS / FLD1 transitions.
+
+### x87 and floating-point state
+
+The checked frontend and generated ARM64 blocks share the MMX register bank. Each x87 slot stores an explicit 64-bit significand and a 16-bit sign and exponent field. TOP maps logical stack positions to physical slots. Integer arithmetic keeps the full extended precision until the guest precision and rounding controls apply. A waiting instruction with an unmasked exception returns to the checked engine at its original PC. FNCLEX can clear the exception and EMMS empties the tags while preserving the register bits.
+
+FLDENV and FNSTENV use a 28-byte environment. FXSAVE and FXRSTOR require a 16-byte aligned, accessible 512-byte area even when the decoder labels the operand as eight bytes. The compiler keeps these checks separate from combined memory grants and publishes pending XMM values before either operation. FXSAVE preserves bytes 416 through 511. FXRSTOR validates MXCSR before changing state and preserves the upper YMM halves.
+
+Run `cpu.native_x87_state` for the synthetic encodings, rounding and exception cases, split-page faults and transfers between checked and generated code. The fixture also checks ordinary operands against Unicorn and verifies the save layout independently.
 
 ### Per-frame runtime checks
 

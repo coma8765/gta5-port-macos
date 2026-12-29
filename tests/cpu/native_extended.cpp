@@ -5,6 +5,7 @@
 #include <optional>
 #include <random>
 #include <string_view>
+#include <utility>
 
 using namespace ps5::cpu;
 using namespace native_reference;
@@ -14,7 +15,7 @@ struct Entry {
     std::string_view op;
     uint64_t pc;
     unsigned width, length;
-    bool relative, store, legacy;
+    bool relative, store, legacy, indexed;
     uint8_t bytes[16];
     bool scoped() const { return op.starts_with("vcmp") || op == "vmaxsd" || op == "vcomiss"; }
 };
@@ -22,7 +23,7 @@ constexpr Entry entries[] = {
 #include "native_extended_image.hpp"
 };
 struct State {
-    uint64_t r[16]{}, lo[16][2]{}, hi[16][2]{}, pc{};
+    uint64_t r[16]{}, lo[16][2]{}, hi[16][2]{}, pc{}, fs{};
     uint32_t flags{}, mxcsr{0x1f80};
     std::array<uint8_t,4096> page{};
     bool operator==(const State&) const = default;
@@ -32,6 +33,7 @@ void reference(Memory& mem, const Entry& e, State& s, std::optional<uint64_t> fa
     auto* u = mem.u;
     check(uc_mem_write(u,data,s.page.data(),s.page.size()));
     check(uc_reg_write(u,UC_X86_REG_EFLAGS,&s.flags));
+    check(uc_reg_write(u,UC_X86_REG_FS_BASE,&s.fs));
     check(uc_reg_write(u,UC_X86_REG_MXCSR,&s.mxcsr));
     for (unsigned i=0; i<16; ++i) {
         uint64_t v[]{s.lo[i][0],s.lo[i][1],s.hi[i][0],s.hi[i][1]};
@@ -143,7 +145,29 @@ int main() try {
                 s.hi[2][1] = s.hi[1][1];
             }
             // Last legal operand, then crossing and inaccessible addresses.
-            s.r[7] = end-e.width + (k == 28 ? 1 : k == 29 ? e.width : 0);
+            const auto address = end-e.width + (k == 28 ? 1 : k == 29 ? e.width : 0);
+            s.r[7] = address;
+            const bool fma = e.op.starts_with("vfm") || e.op.starts_with("vfnm");
+            if (e.op == "pop") s.r[4] = address;
+            s.fs = address - 32; // FS:[32] follows the same boundary cases as [RDI].
+            const bool compare = e.width && (e.op.starts_with("vcmp") || e.op.starts_with("vpcmp") ||
+                                             e.op.starts_with("vpmin") || e.op.starts_with("vpmax"));
+            if (e.indexed) {
+                // [rdi + r8*2 - 4] reaches the boundary from four bytes
+                // earlier. Ignoring the index makes case 28 legal.
+                s.r[8] = 4;
+                s.r[7] -= 4;
+            }
+            if (compare && e.width >= 16 && k < 2) {
+                // Include equal lanes in both halves, +/-0, NaNs and signed
+                // byte, word and dword boundaries in both operand orders.
+                uint32_t a[]{0,0x7fc00001,0x80007fff,0x7fff8000,0x7fffffff,0x80000000,0xbf800000,0x3f800000};
+                uint32_t b[]{0x80000000,0x7fc00001,0x7fff8000,0x80007fff,0x80000000,0x7fffffff,0x3f800000,0x3f800000};
+                if (k) std::swap(a,b);
+                std::memcpy(s.lo[1],a,16);
+                std::memcpy(s.hi[1],a+4,16);
+                std::memcpy(s.page.data()+4096-e.width,b,e.width);
+            }
             const bool atomic = e.op.starts_with("lock ") || e.op == "xchg";
             const bool streaming = e.op.starts_with("vmovnt");
             const bool masked = e.op == "vmaskmovps" || e.op == "vpmaskmovd" || e.op == "vpmaskmovq";
@@ -163,8 +187,8 @@ int main() try {
             }
             // Test unaligned addresses entirely inside RAM, independently
             // of page crossings. MOVDQU and narrow SSE operands must retire.
-            const bool unaligned = k == 27 && e.width > 1 && (needs_alignment || e.legacy);
-            if (unaligned) s.r[7] -= e.width == 32 ? 16 : 1;
+            const bool unaligned = k == 27 && e.width > 1 && (needs_alignment || e.legacy || fma || compare);
+            if (unaligned) s.r[7] -= needs_alignment && e.width == 32 ? 16 : 1;
             uint8_t cancel = k == 31;
             bool decline = cancel || (unaligned && needs_alignment) ||
                            (e.width && !e.relative && (k == 28 || k == 29));
@@ -177,20 +201,20 @@ int main() try {
             else if (e.width && !e.relative && (k == 28 || k == 29)) {
                 // A zero DPPS product mask still requires the entire memory operand.
                 if (e.op == "vdpps" || e.op == "vmulpd" || e.op == "vdivpd" || e.op == "vaddsubps" ||
-                    e.op == "vhaddps" || e.op.starts_with("vfm") || e.op == "vcvtdq2ps" ||
+                    e.op == "vhaddps" || fma || e.op == "vcvtdq2ps" ||
                     e.op == "vcvtdq2pd" || e.op == "vcvtps2ph" || e.op == "vcvtph2ps" ||
                     e.op.starts_with("vtest") || e.op == "vcomiss" ||
                     e.op.starts_with("vaes") || e.op == "vpmullw" || e.op == "vpabsd" ||
                     e.op == "vpsubusw" || e.op == "vpaddusb" || e.op == "vpavgw" || e.op == "vphminposuw")
                     fault = end;
-                else if (e.scoped() || e.op == "vptest" || e.op.starts_with("vpcmp") ||
-                         e.op.starts_with("vpmax") || e.op.starts_with("vpmov") || e.op == "vpaddq" || e.op == "vpmulld" ||
+                else if (e.scoped() || compare || e.op == "vptest" ||
+                         e.op.starts_with("vpmov") || e.op == "vpaddq" || e.op == "vpmulld" ||
                          e.op == "vpsrlvq" || e.op == "vpsravd" || e.op == "vpsrlq")
-                    fault = s.r[7];
+                    fault = address;
             }
             decline |= fault.has_value();
             bool mode_exit = false;
-            if (e.scoped() && k == 25) {
+            if ((e.scoped() || fma) && k == 25) {
                 s.mxcsr &= ~0x80u; // unmasked invalid must leave the entire instruction pending
                 mode_exit = decline = true;
             }
@@ -212,9 +236,9 @@ int main() try {
                 }
             }
             if (e.op == "div") {
-                const uint64_t divisor = k == 0 ? 0 : rng() | 1;
+                const uint64_t divisor = k == 0 ? 0 : (rng() | 1) & (e.width == 2 ? UINT16_MAX : UINT64_MAX);
                 s.r[1] = divisor;
-                if (e.width) std::memcpy(s.page.data()+4088,&divisor,8);
+                if (e.width) std::memcpy(s.page.data()+4096-e.width,&divisor,e.width);
                 s.r[2] = k == 1 ? divisor : divisor/2;
                 decline |= s.r[2] >= divisor;
             }
@@ -228,7 +252,7 @@ int main() try {
                 s.pc -= 3;
                 uint16_t dirty{};
                 auto n = dispatch.execute(dispatch.lookup(s.pc),memory,s.r,s.lo,s.hi,
-                                          s.mxcsr,dirty,s.flags,s.pc,2,0,0,cancel,e.scoped());
+                                          s.mxcsr,dirty,s.flags,s.pc,2,0,0,cancel,e.scoped(),false,nullptr,nullptr,s.fs);
                 memory.protect(data,4096,6);
                 std::memcpy(s.page.data(),page,4096);
                 if (n != 1 || s != prefix || dirty) throw std::runtime_error("imprecise restart");
@@ -238,9 +262,12 @@ int main() try {
             if (!decline || fault || mode_exit) reference(mem,e,expected,fault,mode_exit);
             if (decline && expected != s) throw std::runtime_error("checked exit published a partial result");
             uint16_t dirty{};
-            auto n = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,dirty,s.flags,s.pc,1,0,0,cancel,e.scoped());
+            auto n = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,dirty,s.flags,s.pc,1,0,0,cancel,
+                                      e.scoped(),false,nullptr,nullptr,s.fs);
+            if (!decline && e.op == "div") expected.flags ^= (expected.flags ^ s.flags) & 0x8d5;
             std::memcpy(s.page.data(),page,4096);
-            const bool wrong_dirty = (masked || streaming || e.legacy) && dirty != (!decline && !e.store ? 1u << 2 : 0);
+            const bool wrong_dirty = ((fma || compare) && dirty != (decline ? 0 : 1)) ||
+                ((masked || streaming || e.legacy) && dirty != (!decline && !e.store ? 1u << 2 : 0));
             if (n != unsigned(!decline) || s != expected || (decline && dirty) || wrong_dirty) {
                 std::fprintf(stderr,"%s case %u retired %llu flags %x/%x\n",e.op.data(),k,n,s.flags,expected.flags);
                 return 1;

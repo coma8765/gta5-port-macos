@@ -18,7 +18,7 @@ CONTROLS = ('cd03', 'cd80', 'cc', 'f4', '0f01d0', '0f01fa', '0f01fb')
 
 def static_seeds():
     # Independently seed each continuation, including after terminal traps.
-    seeds = [16, 32, 64, 80]
+    seeds = [16, 32, 64, 80, 176]
     for k, raw in enumerate(CONTROLS):
         pc = 112 + 8*k
         seeds.extend((pc, pc + len(raw)//2))
@@ -47,6 +47,9 @@ def static_image():
     image = image.ljust(96, b'\xcc') + bytes.fromhex('49ffc3 c3')
     for k, raw in enumerate(CONTROLS):
         image = image.ljust(112 + 8*k, b'\xcc') + bytes.fromhex(raw + ' 49ffc3 cc')
+    # Store a dword and reload the whole qword using a padded FS load.
+    image = image.ljust(176, b'\xcc') + bytes.fromhex(
+        '64c704252000000078563412 66666664488b042520000000 cc')
     return image
 
 

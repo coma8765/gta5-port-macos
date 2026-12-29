@@ -9,6 +9,7 @@ import re
 import sys
 import native_masked
 import native_strings
+import native_x87
 from fex_regions_aot import LIMIT, REG, literal, X86_OP_MEM, X86_OP_REG, X86_OP_IMM
 
 
@@ -16,7 +17,7 @@ def fixed_access(op):
     # Hints never require RAM. Masked and repeated operands can be
     # inactive, so their helpers must decide whether to access memory.
     return (op not in ('lea', 'nop') and not op.startswith('prefetch')
-            and op not in native_masked.MASKED and op not in native_strings.REPEATED)
+            and op not in native_x87.OPS and op not in native_masked.MASKED and op not in native_strings.REPEATED)
 
 
 def inventory_marker(i, graph=0, resume_only=False):
@@ -118,11 +119,25 @@ def modified(insn, body):
     bits = 0
     for j in WRITE.findall(text):
         bits |= 1 << int(j)
+    if insn.mnemonic in ('fucomi', 'fucompi'):
+        bits |= FLAGS
+    if insn.mnemonic == 'fnstsw' and insn.operands[0].type == X86_OP_REG:
+        bits |= 1  # AX
     if 'fp::truncate' in text:
         bits |= 1 << REG[insn.reg_name(insn.operands[0].reg)]
     if any(x in text for x in ('m.add(', 'm.logic(', 'm.flags =', 'm.flags |=', 'fp::compare(')):
         bits |= FLAGS
     return bits
+
+
+def stack_delta(i):
+    """Known implicit adjustment for lowered 64-bit stack instructions."""
+    if i.mnemonic in ('push', 'call'):
+        return -8
+    if i.mnemonic == 'ret' or (i.mnemonic == 'pop' and i.reg_name(i.operands[0].reg) != 'rsp'):
+        return 8
+    # POP RSP replaces the stack base with an arbitrary value.
+    return None
 
 
 def grants(path, blocks):
@@ -137,9 +152,8 @@ def grants(path, blocks):
             op, args = i.mnemonic, i.operands
             mem = [a for a in args if a.type == X86_OP_MEM]
             base = None
-            delta = None
-            if op in ('push', 'pop', 'call', 'ret'):
-                delta = -8 if op in ('push', 'call') else 8
+            delta = stack_delta(i)
+            if delta is not None:
                 if not mem:
                     base, disp, size = 4, min(0, delta), 8
             elif op in ('add', 'sub') and args[0].type == X86_OP_REG and (
