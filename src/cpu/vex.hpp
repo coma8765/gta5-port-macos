@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bmi.hpp"
+#include "x87_step.hpp"
 
 #include <array>
 #include <bit>
@@ -147,6 +148,10 @@ inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t
         result[0] = (result[0] & ~mask) | ((input[0] << start) & mask);
         if (uc_reg_write(uc, dst, result) != UC_ERR_OK) return {};
         return {pc + size};
+    }
+    if (x87::candidate(op.data(), std::min<size_t>(size, op.size()))) {
+        auto step = x87::checked_step(uc, memory, pc, size);
+        if (step.next || step.detail) return step;
     }
     if (op[0] != 0xc5 && op[0] != 0xc4) return delegate;
     if (size == 4 && op[0] == 0xc5 && (op[1] & 7) == 2 && op[3] >= 0xc0 &&

@@ -1001,6 +1001,7 @@ private:
     }
 
     static bool native_guard_eligible(const uint8_t* op, size_t size) {
+        if (x87::candidate(op, size)) return false;
         if (size >= 5 && size <= store_max_size && possible_store(op,size) &&
             decode_store_imm({op,size}).length == size) return false;
         if (size < 3 || size > checked_vex_max_size) return true;
@@ -1034,7 +1035,8 @@ private:
 
     static Correction correction(const CheckedEngine& self, uint64_t pc, uint32_t size, const uint8_t* op) {
         const auto offset = pc % 4096;
-        if (!op || (op[0] & 0xfe) == 0xc4 || possible_insertq(op, size, 4096 - offset))
+        if (!op || (op[0] & 0xfe) == 0xc4 || possible_insertq(op, size, 4096 - offset) ||
+            x87::candidate(op, std::min<uint64_t>(size, 4096 - offset)))
             return Correction::vex;
         if (self.service_stop) return Correction::none;
         if (size == 3) {
@@ -1136,9 +1138,12 @@ private:
 
     static void execute_instruction(uc_engine* uc, CheckedEngine& self, uint64_t pc, uint32_t size) {
         self.mark_started();
-        if (size == 2 && self.blocks && pc % 4096 <= 4094) {
-            const auto* code = self.checked.immutable_text(uc,pc);
-            if (!code) return;
+        if (size == 1 || size == 2) {
+            const auto* code = self.checked.cached_text(pc);
+            if (!code) code = self.checked.immutable_text(uc, pc);
+            if (!code || x87::candidate(code, std::min<uint64_t>(size, 4096 - pc % 4096)))
+                return apply_correction(uc, self, pc, size, code, Correction::vex);
+            if (size != 2 || !self.blocks || pc % 4096 > 4094) return;
             if (code[0] == 0x75) {
                 if (!self.blocks->loop(uc,code,pc,self.remaining,self.checkpoint,self.service_stop))
                     self.halt(Reason::fault, "native_block_commit_failed");
@@ -1347,6 +1352,9 @@ public:
             check(uc_hook_add(raw, &hook, UC_HOOK_INSN, reinterpret_cast<void*>(syscall), this, 1, 0, op));
         uint32_t mxcsr = 0x1f80; // x86 reset value, masked exceptions and nearest-even.
         check(uc_reg_write(raw, UC_X86_REG_MXCSR, &mxcsr));
+        uint16_t cw = 0x037f, empty = 0xffff;
+        check(uc_reg_write(raw, UC_X86_REG_FPCW, &cw));
+        check(uc_reg_write(raw, UC_X86_REG_FPTAG, &empty));
         initial = snapshot();
     }
 
@@ -2603,7 +2611,9 @@ public:
                 break;
             }
             Emulation guest(checked);
-            auto step = vector_step(engine.get(), checked, pc, 0, resident_dispatch, scoped_vdivss);
+            auto step = x87::checked_step(engine.get(), checked, pc, 0);
+            if (!step.next && !step.detail)
+                step = vector_step(engine.get(), checked, pc, 0, resident_dispatch, scoped_vdivss);
             if (!step.next && !step.detail) step = bmi_step(engine.get(), checked, pc);
             if (!step.next && !step.detail) step = clzero_step(pc);
             if (!step.next) {
