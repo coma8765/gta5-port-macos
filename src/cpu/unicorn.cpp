@@ -602,6 +602,7 @@ private:
     // threads own their saved context, and the allocation survives switches.
     uc_context* resident{};
     bool resident_dispatch{};
+    bool executing{};
     bool scoped_vdivss{};
 #ifdef PS5_NATIVE_CHECKED_RET
     const bool ret_diagnostics = [] {
@@ -1953,6 +1954,25 @@ public:
         write_register(context, UC_X86_REG_RAX, &value);
     }
 
+    std::optional<PreservedGprs> observe_preserved_gprs(unsigned thread) const override {
+        if (executing || retirement_depth || gpu_failure || thread >= threads.size()) return std::nullopt;
+        auto* context = threads[thread].saved.get();
+        if (!context) return std::nullopt;
+        PreservedGprs out;
+        // Only the resident can own pending writes. read_register would
+        // materialize them and change the next dispatch.
+#ifdef PS5_FEXCORE
+        if (context == resident && lazy && lazy->pending_preserved_gprs(out)) return out;
+#endif
+        constexpr int ids[]{UC_X86_REG_RBX, UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
+        void* values[]{&out.rbx, &out.r12, &out.r13, &out.r14, &out.r15};
+        const auto status = context == resident
+            ? uc_reg_read_batch(engine.get(), ids, values, std::size(ids))
+            : uc_context_reg_read_batch(context, ids, values, std::size(ids));
+        if (status != UC_ERR_OK) return std::nullopt;
+        return out;
+    }
+
     JumpState jump_state(unsigned thread) override {
         auto* context = threads.at(thread).saved.get();
         JumpState state{};
@@ -2279,6 +2299,7 @@ public:
             if (deadline_expired(limit)) return {Reason::cancelled, state(), "deadline"};
         }
 #endif
+        executing = true;
         deadline = limit;
         checkpoint = stop;
         service_stop = t.service_stop;
@@ -2459,6 +2480,7 @@ public:
                             result == UC_ERR_WRITE_PROT))
             write(tail_end - saved_tail(), std::span(saved).first(saved_tail()));
         if (resident != context) check(uc_context_save(engine.get(), context));
+        executing = false;
         const auto regs = state();
 #ifdef PS5_TEST_DEADLINE_POLLS
         check(uc_reg_read(engine.get(), UC_X86_REG_EFLAGS, &observed_flags));

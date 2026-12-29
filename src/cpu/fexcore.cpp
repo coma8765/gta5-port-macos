@@ -2448,6 +2448,13 @@ void FexExecutor::materialize(uc_engine* uc) {
     x.dirty_vectors = x.live_vectors = 0;
 }
 
+bool FexExecutor::pending_preserved_gprs(PreservedGprs& out) const {
+    if (!impl->pending) return false;
+    const auto& g = impl->thread->CurrentFrame->State.gregs;
+    out = {g[3], g[12], g[13], g[14], g[15]};
+    return true;
+}
+
 void FexExecutor::overlay(Registers& regs, bool committed_ret) {
     if (!impl->pending) return;
     auto& g = impl->thread->CurrentFrame->State.gregs;
