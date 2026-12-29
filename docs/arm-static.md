@@ -216,6 +216,13 @@ dispatch and instruction shares. The worst interval and number of misses
 remain visible even if the pooled share is below 1%. A successful command
 means the evidence was comparable. Inspect the individual thresholds.
 
+The trace buffer holds 4,194,304 events per return. The comparison lists
+saturated pre-window returns in `dispatch.counter_only_frames`. It still
+checks the counters against cumulative deltas and requires the timing and
+diagnostic runs for each owner to agree on every return. Any saturation
+inside gameplay, missing record or malformed overflow fails comparison.
+The standalone runtime criteria continue to require complete traces.
+
 Keep separate receipts for the Release configuration, cold and warm
 preparation, admission and first flip. Checked compilation excludes external
 generation and linking (#1258). Worker counts alone cannot prove thread

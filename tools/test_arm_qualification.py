@@ -8,6 +8,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tests/runtime'), str(ROOT / 'tests/cpu')]
 from arm_qualification import budget, compare
+import arm_runtime_criteria as criteria
 from ssh_bench import save
 from test_arm_runtime_criteria import log as counters
 from test_outer_clock import log, sample, upper_log
@@ -71,6 +72,7 @@ class Qualification(unittest.TestCase):
         result = compare(*self.runs)
         self.assertEqual(result['trained']['window']['fex_calls'], 1)
         report = result['static']
+        self.assertEqual(report['fast_service_returns'], 2)
         window = report['window']
         self.assertEqual(window['fex_pct'], .4)
         self.assertEqual(window['frames_at_or_above_1pct'], 1)
@@ -129,6 +131,18 @@ class Qualification(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(*self.runs)
 
+    def test_timing_route_must_match_diagnostic(self):
+        path = self.runs[1] / 'stderr.log'
+        lines = path.read_text().splitlines()
+        for i, line in enumerate(lines):
+            if line.startswith('FEX_FRAME 3 '):
+                fields = line.split()
+                fields[4] = str(int(fields[4]) + 1)
+                lines[i] = ' '.join(fields)
+        path.write_text('\n'.join(lines))
+        with self.assertRaisesRegex(ValueError, 'instrumentation changed'):
+            compare(*self.runs)
+
     def test_worker_and_service_parity(self):
         path = self.runs[3] / 'stderr.log'
         original = path.read_text()
@@ -143,6 +157,22 @@ class Qualification(unittest.TestCase):
             path.write_text(text)
             with self.assertRaisesRegex(ValueError, 'guest work'):
                 compare(*self.runs)
+
+    def test_overflow_only_before_gameplay(self):
+        path = self.runs[3] / 'stderr.log'
+        lines = path.read_text().splitlines()
+        for seq in (1, 2):
+            prefix = f'ARM_DISPATCH_TRACE {seq} '
+            data = [prefix + '?' + 'A' * ((1 << 22) - 1) if s.startswith(prefix) else s for s in lines]
+            path.write_text('\n'.join(data))
+            with self.assertRaises(criteria.Invalid):
+                criteria.parse(data, 3, require_dispatch=True)
+            if seq == 1:
+                report = compare(*self.runs)
+                self.assertEqual(report['static']['dispatch']['counter_only_frames'], [1])
+            else:
+                with self.assertRaises(ValueError):
+                    compare(*self.runs)
 
     def test_missing_evidence(self):
         for run, prefix in [(self.runs[0], 'ARM_NATIVE_THREADS '),

@@ -80,7 +80,7 @@ def trace_counts(seq, events, *, ownership=False):
     return (*counts, o, requests)
 
 
-def parse(lines, last, require_dispatch=False):
+def parse(lines, last, require_dispatch=False, *, allow_overflow_before=1):
     rows = {key: [] for key in WIDTHS}
     markers = {}
     for line in lines:
@@ -91,7 +91,16 @@ def parse(lines, last, require_dispatch=False):
         if tag in WIDTHS:
             series = rows[tag]
             require(len(fields) in WIDTHS[tag], 'invalid ' + tag + ' width')
-            row = trace_counts(*fields, ownership=True) if tag == 'ARM_DISPATCH_TRACE' else tuple(map(uint, fields))
+            if tag != 'ARM_DISPATCH_TRACE':
+                row = tuple(map(uint, fields))
+            elif fields[1].startswith('?') and uint(fields[0]) < allow_overflow_before:
+                # DispatchTrace::record marks a saturated buffer. Never infer event
+                # counts from the prefix. The regular criteria require full traces.
+                require(len(fields[1]) == 1 << 22 and not set(fields[1][1:]) - set('DOAFZREU'),
+                        'invalid dispatch overflow')
+                row = (uint(fields[0]),) + (None,) * 8
+            else:
+                row = trace_counts(*fields, ownership=True)
             require(not series or len(row) == len(series[0]), 'changing ' + tag + ' width')
             # Partial deadline telemetry can report observed reads, never a pass.
             previous = series[-1][0] if series else 0
@@ -166,15 +175,21 @@ def reconcile(rows, frames):
     for frame, fex, stats, trace in zip(frames, rows['FEX_FRAME'], rows['ARM_DISPATCH'],
                                        rows['ARM_DISPATCH_TRACE'], strict=True):
         seq, entries, calls, _, retired, _ = frame
-        require(stats[5:] == trace[1:7], f'dispatch trace mismatch at frame {seq}')
-        _, arm, checked, _, empty, fallback = trace[1:7]
+        if trace[1] is not None:
+            require(stats[5:] == trace[1:7], f'dispatch trace mismatch at frame {seq}')
+        _, arm, checked, retries, empty, fallback = stats[5:]
         require((arm, checked, fallback) == (entries, calls, fex[19] - reference) and
-                checked - empty <= retired and bool(checked - empty) == bool(retired),
+                max(retries, empty) <= checked and checked - empty <= retired and
+                bool(checked - empty) == bool(retired),
                 f'dispatch counter mismatch at frame {seq}')
         reference = fex[19]
         for key, value in zip(DISPATCH, stats[1:], strict=True):
             totals[key] += value
-    return dict(frames=len(frames), **totals)
+    result = dict(frames=len(frames), **totals)
+    overflow = [t[0] for t in rows['ARM_DISPATCH_TRACE'] if t[1] is None]
+    if overflow:
+        result['counter_only_frames'] = overflow
+    return result
 
 
 def ownership(rows, frames):
@@ -186,7 +201,7 @@ def ownership(rows, frames):
                 0 <= requests <= calls and (runs or not requests) and
                 (adapter or (bool(requests) == bool(calls) and retired <= requests)),
                 f'inconsistent ARM_OWNER counters at frame {seq}')
-        if rows['ARM_DISPATCH_TRACE']:
+        if rows['ARM_DISPATCH_TRACE'] and rows['ARM_DISPATCH_TRACE'][seq-1][1] is not None:
             trace = rows['ARM_DISPATCH_TRACE'][seq-1]
             require((runs, adapter, requests) == (trace[7], trace[1], trace[8]),
                     f'owner trace mismatch at frame {seq}')
