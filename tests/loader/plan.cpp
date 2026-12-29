@@ -526,6 +526,8 @@ static void check_application_library(const fs::path& root) {
     check(imports.valid && guest.native_imports.valid && match().empty());
     // An absolute marker may sit inside the executable range by value.
     // Retain the symbol without publishing an address or callable entry.
+    auto original = guest;
+    index_exports(original);
     const auto index = uint32_t(guest.module.symbols.size());
     guest.module.symbols.push_back({"MarkerValue#D#A", guest.module.entry, 0, 0xfff1, 0x10, 0});
     check(match().empty());
@@ -533,7 +535,7 @@ static void check_application_library(const fs::path& root) {
     index_exports(mapped);
     const auto& marker = mapped.module.symbols.at(index);
     check(!mapped.exports.contains(marker.name) && !mapped.callable(marker.name));
-    check(mapped.exports.size() == 3 && guest_exports(mapped).size() == 3);
+    check(mapped.exports == original.exports && guest_exports(mapped).size() == original.exports.size());
     check(mapped.callable("PrintNumber#D#A").has_value());
     auto reject = [](Mapping image) {
         try {
