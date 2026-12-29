@@ -6,6 +6,7 @@ from pathlib import Path
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
 from arm_static import MAX_DECODE_ATTEMPTS, discover
+from native_warm import StartupText
 
 
 def audit(data, base, entry, limit=MAX_DECODE_ATTEMPTS):
@@ -48,5 +49,5 @@ if __name__ == '__main__':
     parser.add_argument('base', type=lambda s: int(s, 0))
     parser.add_argument('entry', type=lambda s: int(s, 0))
     args = parser.parse_args()
-    with args.text.open('rb') as stream:
-        print(json.dumps(audit(stream.read((64 << 20) + 1), args.base, args.entry)))
+    text = StartupText(str(args.base), args.text)
+    print(json.dumps(audit(text.data, text.base, args.entry)))

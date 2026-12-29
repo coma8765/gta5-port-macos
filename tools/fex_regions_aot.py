@@ -14,6 +14,13 @@ from capstone.x86_const import X86_OP_REG, X86_OP_MEM, X86_OP_IMM
 decoder = Cs(CS_ARCH_X86, CS_MODE_64)
 decoder.detail = True
 LIMIT = 1 << 47
+MAX_TEXT_BYTES = 256 << 20
+
+
+def valid_text_range(base, size):
+    return 0 < size <= MAX_TEXT_BYTES and 0 < base <= LIMIT - size
+
+
 REG = {}
 for n, low in enumerate('ax cx dx bx sp bp si di'.split()):
     for name in ('r' + low, 'e' + low, low, (low[0] if n < 4 else low) + 'l'):

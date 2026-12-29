@@ -16,7 +16,7 @@ using Clock = std::chrono::steady_clock;
 void Session::select(Compiler& compiler, FexMemory& memory, uint64_t pc) {
     input.status = Status::image;
     memory.executable_regions([&](uint64_t base, std::span<const uint8_t> rx) {
-        if (pc < base || pc - base >= rx.size() || rx.size() > (64u << 20) ||
+        if (pc < base || pc - base >= rx.size() || !arm_native::valid_text_range(base, rx.size()) ||
             !memory.immutable(base, rx.size())) return;
         std::array<uint8_t, 32> digest{};
         CC_SHA256(rx.data(), static_cast<CC_LONG>(rx.size()), digest.data());

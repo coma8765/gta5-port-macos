@@ -123,7 +123,7 @@ owner-graph format marker for graph compatibility.
 
 | Part | Contract |
 |---|---|
-| Image | Loaded base, exact byte length up to 64 MiB, and SHA-256 of that range. The digest identifies the image. Only trusted host code supplies executable bindings. |
+| Image | Loaded base, exact byte length up to 256 MiB, and SHA-256 of that range. The digest identifies the image. Only trusted host code supplies executable bindings. |
 | Text and entries | Each table ordinal identifies a guest PC and its immutable byte span or linked block. Every PC must be covered. Duplicates fail admission. The bridge table is sorted, independently checked and owner-only. |
 | Ownership | Built-in fixtures can use checked or standalone partial programs. A supplied program requires a complete owner image. Multiple matching programs disable dispatch. |
 | State | One session lends a `Bank` with 16 GPRs in x86 order, both halves of 16 YMMs, compact EFLAGS, MXCSR and read-only TLS. Publish next PC, remaining charges and the dirty YMM mask on exit. |
@@ -345,7 +345,7 @@ The extension rejects inventories above 262,144 distinct shapes, 16 MiB of disti
 
 ### Check conditional fallthroughs and direct call continuations against a separate image
 
-Add `--startup-text "$RUNTIME_BASE" "$PRIVATE/text.bin"` to the preceding command to supply one raw file-backed executable segment from the same authorized build. Use its loaded guest address and file bytes, up to 64 MiB. The input and generated header must remain private. The normal `--include-startup` path and its instruction count checks remain unchanged.
+Add `--startup-text "$RUNTIME_BASE" "$PRIVATE/text.bin"` to the preceding command to supply one raw file-backed executable segment from the same authorized build. Use its loaded guest address and file bytes, up to 256 MiB. The input and generated header must remain private. The normal `--include-startup` path and its instruction count checks remain unchanged.
 
 The compiler checks every intersecting N0 publication against the segment. A partial overlap or a byte mismatch rejects the input. A complete, count-matched publication ending in a compiled conditional branch or direct call can lead to a gap. For a direct call the compiler considers only the return address immediately after the call. Indirect calls cannot seed a gap. The runtime still validates the actual return target from the guest stack.
 

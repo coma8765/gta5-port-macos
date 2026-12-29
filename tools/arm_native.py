@@ -11,7 +11,7 @@ from pathlib import Path
 from capstone import CS_GRP_BRANCH_RELATIVE
 from capstone.x86_const import X86_OP_IMM
 
-from fex_regions_aot import (decoder, REG, LIMIT, literal, Unsupported, require,
+from fex_regions_aot import (decoder, REG, LIMIT, valid_text_range, literal, Unsupported, require,
                              X86_OP_MEM, X86_OP_REG)
 from native_integer import lower as integer
 from native_fp import lower as floating
@@ -310,7 +310,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             raise ValueError('missing native image')
         base, raw = image
         size = len(raw)
-        if not 0 < base < LIMIT or not 0 < size <= min(64 << 20, LIMIT - base):
+        if not valid_text_range(base, size):
             raise ValueError('invalid native image range')
         digest = ','.join(map(str, hashlib.sha256(raw).digest()))
         yield '#define PS5_ARM_OWNER_GRAPHS 2'
