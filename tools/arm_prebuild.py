@@ -189,27 +189,72 @@ def read_libraries(directory, base, size):
     return images
 
 
+# Layout heuristics only. Every lowered site retains a native entry.
+MAX_LOOP_COPIES = 4
+SUCCESSOR_DEPTH = 16
+INSTRUCTIONS_PER_UNIT = 18432
+BLOCKS_PER_STRIPE = 128
+
+
 def compact_heads(blocks, graphs):
-    """Share the compiled resume path for acyclic prefixes outside graph plans."""
-    # Repeatedly strip sources. This leaves every cycle, graph node and
-    # their direct successors (including CALL targets and continuations)
-    # specialized. The choice affects code layout only, never admission.
-    incoming = dict.fromkeys(blocks, 0)
-    for seq in blocks.values():
-        for pc in seq[-1][2]:
-            if pc in incoming:
-                incoming[pc] += 1
-    for graph in graphs:
-        for node in graph.nodes:
-            incoming[node.pc] += 1
-    pending = [pc for pc, count in incoming.items() if not count]
-    for pc in pending:
-        for target in blocks[pc][-1][2]:
-            if target in incoming:
-                incoming[target] -= 1
-                if not incoming[target]:
-                    pending.append(target)
-    return set(pending)
+    """Return the heads that use existing compiled resume bodies."""
+    # A loop can reach many unrelated blocks. Identify cycles with two
+    # iterative DFS passes so even a deep guest graph needs no recursion.
+    edges = {pc: [v for v in seq[-1][2] if v in blocks] for pc, seq in blocks.items()}
+    parents = {pc: [] for pc in blocks}
+    for pc, targets in edges.items():
+        for dst in targets:
+            parents[dst].append(pc)
+    seen, order = set(), []
+    for pc in blocks:
+        if pc in seen:
+            continue
+        work = [(pc, False)]
+        while work:
+            node, done = work.pop()
+            if done:
+                order.append(node)
+            elif node not in seen:
+                seen.add(node)
+                work.append((node, True))
+                work.extend((dst, False) for dst in edges[node] if dst not in seen)
+
+    # Traverse the reversed graph in decreasing finish order. A singleton
+    # component is cyclic only when it has an edge to itself.
+    cycles = []
+    for pc in reversed(order):
+        if pc not in seen:
+            continue
+        component = [pc]
+        seen.remove(pc)
+        for target in component:
+            for parent in parents[target]:
+                if parent in seen:
+                    seen.remove(parent)
+                    component.append(parent)
+        if len(component) > 1 or pc in edges[pc]:
+            shape = tuple(sorted(len(blocks[node]) for node in component))
+            cycles.append((shape, component))
+
+    # Preserve distinct loops even when they are large. Bound duplication
+    # for recurring block lengths. This is a cost estimate, never evidence
+    # of equivalent code. Each site keeps its own PC, span and operands.
+    copies = Counter(shape for shape, _ in cycles)
+    keep = {node.pc for graph in graphs for node in graph.nodes}
+    for shape, component in cycles:
+        if copies[shape] <= MAX_LOOP_COPIES:
+            keep.update(component)
+    # A callee can execute on every iteration even if it never branches
+    # back into its caller. Follow direct calls, continuations and local
+    # edges in breadth-first order so the bound is the shortest distance
+    # from any selected node. Each retained head enters the frontier once.
+    frontier = keep
+    for _ in range(SUCCESSOR_DEPTH):
+        frontier = {dst for pc in frontier for dst in edges[pc]} - keep
+        if not frontier:
+            break
+        keep.update(frontier)
+    return blocks.keys() - keep
 
 
 class ImageUnits:
@@ -231,8 +276,13 @@ class ImageUnits:
         # for small fixtures. Keep graph wrappers together with their graph.
         self.compact = compact_heads(blocks, graphs)
         ordinary = len(blocks) - len(self.compact)
-        count = min(24, max(2, (ordinary + 2999) // 3000))
-        self.width = max(1, (ordinary + count - 1) // count)
+        work = sum(len(seq) for pc, seq in blocks.items() if pc not in self.compact)
+        # Size units by the instructions Clang must specialize. Interleave
+        # adjacent groups to spread long runs of expensive blocks.
+        count = (work + INSTRUCTIONS_PER_UNIT - 1) // INSTRUCTIONS_PER_UNIT
+        count = min(24, max(2, count))
+        width = max(1, (ordinary + count - 1) // count)
+        self.width = min(BLOCKS_PER_STRIPE, width)
         print('#include "shared.hpp"', file=owner)
         self.parts = [self.image(f'image{index}.hpp') for index in range(count)]
         self.next = self.graph = 0
@@ -249,7 +299,7 @@ class ImageUnits:
             self.stream = self.parts[self.graph % len(self.parts)]
             self.graph += 1
         else:
-            self.stream = self.parts[self.next // self.width]
+            self.stream = self.parts[(self.next // self.width) % len(self.parts)]
             self.next += 1
 
 

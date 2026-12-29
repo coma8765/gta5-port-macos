@@ -125,10 +125,22 @@ local inputs. Keep generated workers out of source control.
    edges without a training trace. The [main image needs a graph][required].
    A library can remain [entirely checked][library-rule]. Graphs optimize a
    subset of blocks. Other lowered blocks keep [ordinary or shared entry
-   points][entries]. The [emitter][units] distributes graphs and blocks
-   across 2 to 24 ordinary compilation units per image. When needed, an
-   [extra unit][resume-unit] contains [shared resume code][resume] for short
-   budgets and entry inside a block at an exact instruction start.
+   points][entries]. The [block planner][compact] keeps dedicated functions
+   for planned graph nodes and for cycles whose sorted block lengths occur
+   at most 4 times in the image. A cycle here is a strongly connected
+   component with multiple nodes or a self-loop. The planner then follows up to 16
+   control-flow edges from any of those nodes, including direct callees and
+   return continuations. A helper called in a loop can run on every iteration
+   even when it is outside the cycle. Breadth-first traversal keeps the
+   shortest distance to shared helpers independent of traversal order.
+   The length comparison estimates the cost of duplication. It never
+   establishes instruction equivalence. Other heads use [compiled bodies][resume]
+   in the [resume unit][resume-unit] with their own operands and exact
+   instruction boundaries. These bodies also handle short budgets and
+   interior entries.
+   The [emitter][units] targets 18,432 dedicated instructions per ordinary
+   compilation unit, with 2 to 24 units per image. It rotates groups of up
+   to 128 adjacent blocks across units and keeps graph wrappers together.
    The [owner unit][combined] combines the images' address tables and
    descriptors into a single program.
 4. **Build the worker.** [`compile_worker`][compile] reuses the CMake
@@ -238,14 +250,14 @@ An Automatic session may never reach a profiling report. Setting
 [ci]: ../../.github/static-build.sh#L7-L20
 [local]: ../../apps/macos/CMakeLists.txt#L23-L34
 [unbound]: ../../src/cpu/static_unbound.hpp#L1-L8
-[main]: ../../tools/arm_prebuild.py#L522-L606
+[main]: ../../tools/arm_prebuild.py#L572-L656
 [inspect]: ../../apps/macos/SourceSession.mm#L47-L64
 [standby]: ../../apps/macos/Runner.mm#L74-L99
 [request]: ../../apps/macos/Runner.mm#L150-L172
 [pin]: ../../src/runtime/selected_executable.hpp#L35-L50
 [extract-error]: ../../tools/arm_prebuild.py#L46-L55
 [verify]: ../../experiments/live/scoped_live.cpp#L1828-L1836
-[prepare]: ../../tools/arm_prebuild.py#L473-L519
+[prepare]: ../../tools/arm_prebuild.py#L523-L569
 [extract]: ../../src/cli/native_text.cpp#L88-L107
 [ranges]: ../../src/runtime/native_text.hpp#L23-L102
 [seeds]: ../../src/runtime/native_seeds.hpp#L12-L69
@@ -253,21 +265,22 @@ An Automatic session may never reach a profiling report. Setting
 [manifest]: ../../tools/arm_prebuild.py#L151-L189
 [fingerprint]: ../../tools/arm_prebuild.py#L75-L108
 [library-id]: ../../tools/arm_prebuild.py#L136-L148
-[valid]: ../../tools/arm_prebuild.py#L345-L357
+[valid]: ../../tools/arm_prebuild.py#L395-L407
 [discover]: ../../tools/arm_static.py#L68-L233
-[providers]: ../../tools/arm_prebuild.py#L256-L268
+[providers]: ../../tools/arm_prebuild.py#L306-L318
 [switches]: ../../tools/arm_switches.py
 [inventory]: ../../tools/arm_native.py#L144-L209
 [lower]: ../../tools/arm_native.py#L32-L54
 [graphs]: ../../tools/native_graph.py#L166-L176
 [required]: ../../tools/arm_native.py#L855-L865
 [library-rule]: ../../tools/arm_native.py#L794-L803
-[units]: ../../tools/arm_prebuild.py#L215-L253
+[compact]: ../../tools/arm_prebuild.py#L193-L257
+[units]: ../../tools/arm_prebuild.py#L260-L303
 [entries]: ../../tools/arm_native.py#L388-L399
 [resume-unit]: ../../tools/arm_native.py#L611-L622
 [resume]: ../../tools/arm_resume.py#L125-L207
-[combined]: ../../tools/arm_prebuild.py#L298-L342
-[compile]: ../../tools/arm_prebuild.py#L432-L469
+[combined]: ../../tools/arm_prebuild.py#L348-L392
+[compile]: ../../tools/arm_prebuild.py#L482-L519
 [launch]: ../../experiments/live/main.cpp#L442-L477
 [admission]: ../../experiments/live/scoped_live.cpp#L627-L639
 [validation]: ../../src/cpu/arm_native.cpp#L888-L958
