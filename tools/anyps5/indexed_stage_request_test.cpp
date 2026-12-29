@@ -216,6 +216,7 @@ int main(int argc, char** argv) try {
         }
         words.insert(words.end(),{0xc0021018,1,0,0});
         words.insert(words.end(),draw.begin(),draw.end());
+        words.insert(words.end(),{0xc004105c,1,0,1,0,0});
         auto save=[](const char* path,const auto& data) {
             std::ofstream out(path,std::ios::binary);
             out.write(reinterpret_cast<const char*>(data.data()),data.size());

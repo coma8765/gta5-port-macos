@@ -37,8 +37,8 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
     }
     std::optional<IndexedCompilerWindows> windows;
     const MixedIndexedBindings* mixed = nullptr;
-    if (inventory && selection.pre_wait_count) {
-        windows.emplace(*inventory,target,width,height);
+    if (inventory && selection.handle && (selection.pre_wait_count || indexed_queue.has_compiler())) {
+        windows.emplace(*inventory,target,width,height,indexed_queue.has_compiler());
         mixed = &windows->bindings();
         if (&inventory->diagnostic() != &capture || selection.handle != mixed->plan.handle ||
             selection.index != mixed->plan.index || selection.render_wait != mixed->plan.render_wait ||
@@ -58,7 +58,9 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
     pass.dispatch = plan.offscreen_dispatch;
     std::vector<IndexedPassBindings> passes;
     const bool independent = !plan.handle && !plan.draws.empty();
-    auto next_raster = mixed ? indexed_queue.pending(*inventory) : indexed_queue.pending(capture,independent);
+    const bool translated = mixed && !mixed->suffix.empty();
+    auto next_raster = mixed && (translated || plan.pre_wait_count)
+        ? indexed_queue.pending(*inventory) : indexed_queue.pending(capture,independent);
     std::vector<ScopedIndexedDraw> ordinary;
     if (!mixed) ordinary = scoped_indexed_draws(capture, plan.handle, plan.index, target, width, height,
         &final_sh, plan.dispatches, plan.offscreen_draw ? &pass : nullptr,
@@ -71,10 +73,12 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
     const auto mask = draws.empty() ? 0 : draws.front().mask_address;
     const auto mask_size = draws.empty() ? 0 : draws.front().mask_bytes;
     std::vector<gpu::ScopedIndexedDraw> inputs;
-    for (const auto& draw : draws) {
-        if (draw.offset != plan.draws[first_display + inputs.size()] || draw.mask_address != mask ||
+    for (size_t i=0;i<draws.size();++i) {
+        const auto& draw = draws[i];
+        if (draw.offset != plan.draws[first_display + i] || draw.mask_address != mask ||
             draw.mask_bytes != mask_size)
             throw std::runtime_error("inconsistent_indexed_attachment");
+        if (translated) continue;
         inputs.push_back(programs.prepare(draw, [&](uint32_t slot, uint32_t low, uint32_t high) {
             const char* reason = nullptr;
             std::vector<uint8_t> header;
@@ -118,8 +122,14 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
             journal.pin_rg16(use.draw,use.slot,feedback_surface(use.descriptor));
         }
     }
-    for (const auto& draw : draws)
-        journal.protect_vertex_matrix(draw.matrix_address,draw.vertex_uniform);
+    if (translated) {
+        for (const auto& [address,n,role] : inventory->operands())
+            if (role==IndexedOperand::Source::split_matrix)
+                journal.protect_vertex_matrix(address,gpu::resource_range(address,n,inventory->memory()));
+    } else {
+        for (const auto& draw : draws)
+            journal.protect_vertex_matrix(draw.matrix_address,draw.vertex_uniform);
+    }
     MixedDenseHandoff handoff(journal,work,plan);
     FeedbackCopy feedback{};
     auto execute = [&](size_t offset) {
@@ -134,36 +144,42 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
                 journal.read_ordered_image(feedback.sampled.address,
                                            std::span(pass.sampled).first(feedback.sampled.size));
             }
-        } else if (mixed) {
+        } else if (mixed && plan.pre_wait_count) {
             handoff.stage(engine,mappings,capture,offset);
         } else {
             work.stage(engine, mappings, capture, journal, offset);
         }
     };
     std::vector<uint8_t> linear;
-    if (mixed) {
+    auto project = [&](size_t first, size_t local) {
+        return windows->project(first,local,engine.memory(),shaders,std::ref(owned));
+    };
+    auto display = [&](auto original) {
+        if (!translated) return prepare_indexed_display(journal,surface,original,mask,mask_size,inputs);
+        return with_display_load(journal,surface,original,mask,mask_size,[&](auto initial,bool overwrite) {
+            // A translated shader provides no static opaque-coverage proof.
+            if (overwrite) throw std::runtime_error("unverified_indexed_color_load");
+            return indexed_queue.display(*inventory,*mixed,journal,surface,initial,project);
+        });
+    };
+    if (mixed && plan.pre_wait_count) {
         bool staged = false;
         auto prefix = [&](std::span<const size_t> offsets) {
             if (staged) throw std::runtime_error("unexpected_indexed_prefix");
-            indexed_queue.stage_mixed(*inventory,*mixed,work,journal,offsets,handoff,
-                [&](size_t first, size_t local) {
-                    return windows->project(first,local,engine.memory(),shaders,std::ref(owned));
-                });
+            indexed_queue.stage_mixed(*inventory,*mixed,work,journal,offsets,handoff,project);
             staged = true;
         };
         auto prepare = [&](auto original, std::span<const size_t> suffix) {
             if (!staged || !std::ranges::equal(suffix,draws,{},std::identity{},&ScopedIndexedDraw::offset))
                 throw std::runtime_error("incomplete_indexed_display");
-            return prepare_indexed_display(journal,surface,original,mask,mask_size,inputs);
+            return display(original);
         };
         linear = stage_ordered_color(plan,journal,surface,clock_ticks,execute,prefix,prepare,audit);
     } else if (independent) {
         // No implicit compiler, cache lookup or fallback when unbound.
         indexed_queue.stage(engine, mappings, capture, descriptor, plan, journal, clock_ticks, work, passes);
     } else {
-        linear = stage_ordered_color(plan, journal, surface, clock_ticks, execute, [&](auto original) {
-            return prepare_indexed_display(journal, surface, original, mask, mask_size, inputs);
-        }, audit);
+        linear = stage_ordered_color(plan, journal, surface, clock_ticks, execute, display, audit);
     }
     if (work.next != work.launches.size() || (plan.handle && linear.empty()))
         throw std::runtime_error("incomplete_indexed_work");
@@ -174,7 +190,10 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
         registers = pending;
         indexed_queue.publish(std::move(next_raster));
     });
-    if (plan.handle && audit) ++audit->shared_flips;
+    if (plan.handle && audit) {
+        ++audit->shared_flips;
+        if (translated) audit->translated_display_draws += draws.size();
+    }
     if (plan.handle && varied) *varied = gpu::indexed_rgb_varies(linear);
     return {plan.sync, plan.handle, plan.index, plan.argument};
 }
@@ -204,10 +223,11 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
         return indexed_detail::execute_captured(engine,mappings,shaders,video,registers,frame,descriptor,
             clock_ticks,owned,counter,varied,vm,completions,audit,indexed_queue,inventory,plan,borrowed);
     };
-    if (selection.handle && (selection.pre_wait_count || chain)) {
+    if (selection.handle && (selection.pre_wait_count || chain ||
+                             (indexed_queue.has_compiler() && !selection.offscreen_draw))) {
         const auto inventory = IndexedLiveInventory::capture(engine,mappings,shaders,capture,descriptor,vm,
                                                              false,0,0,std::ref(owned),std::move(chain));
-        if (!selection.pre_wait_count) {
+        if (!selection.pre_wait_count && !indexed_queue.has_compiler()) {
             const auto& frame=inventory.diagnostic();
             if (frame.resources.size()!=inventory.memory().size())
                 throw gpu::Error{"indexed_dependency_overflow",0};

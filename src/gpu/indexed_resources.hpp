@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu/compiled_draw.hpp"
 #include "gpu/dcc_sample.hpp"
+#include "gpu/indexed_display_sample.hpp"
 #include "gpu/indexed_fetch.hpp"
 #include "gpu/indexed_vertex_fetch.hpp"
 #include "gpu/indexed_bgra.hpp"
@@ -51,7 +52,7 @@ struct IndexedResources {
     std::vector<uint8_t> indices;
     std::vector<IndexedStream> streams;
     std::vector<std::vector<uint8_t>> vertex, fragment;
-    std::variant<std::monostate,IndexedSampleView,IndexedBgraSample> sample;
+    std::variant<std::monostate,IndexedSampleView,IndexedBgraSample,IndexedDisplaySample> sample;
 };
 
 namespace indexed_resources {
@@ -264,6 +265,20 @@ class Resolver {
             match(layout.direct_images,table.direct_images,image->guest_descriptor);
             match(layout.direct_samplers,table.direct_samplers,sampler->guest_descriptor);
             const auto t = std::span(image->guest_descriptor).first<8>();
+            if (indexed_unit_image(t)) {
+                require(std::ranges::equal(sampler->guest_descriptor,
+                        std::array<Word,4>{0x92,0xfff000,0x06500000,0}),"invalid_indexed_sampler");
+                out.sample = IndexedDisplaySample{1,1,read(Address(t[0])<<8,256)};
+                return;
+            }
+            if (const auto bytes = scoped_mip_allocation(t)) {
+                require(std::ranges::equal(sampler->guest_descriptor,
+                        std::array<Word,4>{0x600,0xfff000,0x06f00000,0}),"invalid_indexed_sampler");
+                const Word width = scoped_small_mip_descriptor(t) ? 128 : 512;
+                const Word height = scoped_rect_mip_descriptor(t) ? 256 : width;
+                out.sample = IndexedDisplaySample{width,height,read(Address(t[0])<<8,bytes)};
+                return;
+            }
             if (t[3] != 0x91b00fac) {
                 const auto view = indexed_bgra_layout(t);
                 require(view.has_value(),"invalid_indexed_bgra");

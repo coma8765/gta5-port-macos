@@ -10,6 +10,8 @@ struct IndexedDispatchAudit {
     uint64_t shared_flips{}, specialized_attempts{}, feedback_dispatches{}, shared_feedback_draws{};
     // Retain the probe field for compatibility. No CPU provider is installed.
     uint64_t cpu_feedback_draws{};
+    // Count only authenticated pairs retired with a committed display.
+    uint64_t translated_display_draws{};
 
     void require_shared(const gpu::metal::OrderedRuns& runs) {
         if (runs.route == gpu::metal::OrderedRuns::Route::shared) return;

@@ -29,6 +29,7 @@
 #include "gpu/metal/ordered_passes.hpp"
 #include "gpu/metal/observed_batch.hpp"
 #include "indexed_bindings.hpp"
+#include "scoped_mip.hpp"
 
 #include <iostream>
 
@@ -3052,7 +3053,19 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
                 image = metal::color_texture(device,format,width,height,MTLTextureUsageShaderRead);
                 if (!metal::upload_color8(image,0,pixels,width*4)) fail("indexed_sample_upload");
             };
-            if (const auto* bgra = std::get_if<IndexedBgraSample>(&data.sample)) {
+            if (const auto* display = std::get_if<IndexedDisplaySample>(&data.sample)) {
+                if (display->width==1) {
+                    upload(MTLPixelFormatRGBA8Unorm,1,1,std::span(display->tiles).first(4));
+                } else {
+                    desc.sAddressMode = desc.tAddressMode = MTLSamplerAddressModeRepeat;
+                    desc.maxAnisotropy = 8;
+                    desc.mipFilter = MTLSamplerMipFilterNearest;
+                    desc.lodMaxClamp = 4095.f/256.f;
+                    image = metal::sampled_color8(device,MTLPixelFormatBGRA8Unorm_sRGB,
+                        display->width,display->height,true,display->tiles,scoped_mip_level);
+                    if (!image) fail("indexed_sample_upload");
+                }
+            } else if (const auto* bgra = std::get_if<IndexedBgraSample>(&data.sample)) {
                 const auto& view = bgra->layout;
                 // The single allocated level bounds the shader's biased sample.
                 // Keep the S# filters independent of the number of T# levels.
@@ -3139,7 +3152,8 @@ MTLPixelFormat validate_indexed_plane(const IndexedAttachment& a, size_t size) {
 }
 
 void encode_indexed_draw(metal::OrderedPasses& passes, id<MTLTexture> output,
-                         const IndexedAttachment& target, const IndexedBatchItem& d) {
+                         const IndexedAttachment& target, const IndexedBatchItem& d,
+                         MTLLoadAction load = MTLLoadActionLoad) {
     validate_indexed_outputs(d,target.format);
     const auto blend = decode_blend_equations(d.blend_control,0);
     const auto& r = d.raster;
@@ -3166,7 +3180,8 @@ void encode_indexed_draw(metal::OrderedPasses& passes, id<MTLTexture> output,
 
     auto index = [device newBufferWithBytes:d.indices.data() length:d.indices.size()
                                    options:MTLResourceStorageModeShared];
-    auto encoder = passes.begin(output,false);
+    auto encoder = passes.begin(output,false,load == MTLLoadActionClear
+        ? std::optional{MTLClearColorMake(0,0,0,0)} : std::nullopt);
     if (!index || !encoder) fail("indexed_encoder_setup");
     const auto primitive = metal::bind_raster(encoder,pipeline,r,nil);
     [encoder setFrontFacingWinding:d.front_clockwise ? MTLWindingClockwise : MTLWindingCounterClockwise];
@@ -3230,8 +3245,7 @@ std::vector<uint8_t> replay_bound_indexed_batch(id<MTLCommandQueue> queue, const
     return pixels;
 }
 
-std::vector<uint8_t> replay_retained_indexed_batch(id<MTLCommandQueue> queue,
-        std::span<const uint8_t> initial, std::span<const RetainedIndexedDraw> draws) {
+static void validate_retained_draws(std::span<const RetainedIndexedDraw> draws) {
     if (draws.empty()) fail("empty_indexed_batch");
     // Match plan_scoped_indexed across all binding windows. Retiring a
     // command group releases its resources, not the submission budget.
@@ -3255,29 +3269,58 @@ std::vector<uint8_t> replay_retained_indexed_batch(id<MTLCommandQueue> queue,
             (i && d.packet_word_offset <= draws[i-1].inputs.draw.packet_word_offset))
             fail("invalid_indexed_batch_order");
     }
-    return replay_indexed_layers(queue,target,initial,draws,[&](const auto& draw, auto encode) {
-        // A retained target is newer than its journal snapshot after the
-        // first draw. Never satisfy feedback from the stale backing plane.
-        auto disjoint = [&](BufferRange input) {
-            check_resource_range(input.address,input.bytes);
-            for (const auto& plane : {target.color,target.keys})
-                if (plane.bytes && input.address < plane.address+plane.bytes &&
-                    plane.address < input.address+input.bytes)
-                    fail("indexed_batch_feedback");
-        };
-        auto inputs = draw.inputs;
-        if (inputs.read) inputs.read = [&](Address address, std::span<uint8_t> bytes) {
-            disjoint({address,bytes.size()});
-            draw.inputs.read(address,bytes);
-        };
-        if (inputs.dcc_sample) inputs.dcc_sample = [&] {
-            auto sample = draw.inputs.dcc_sample();
-            disjoint(sample.layout.color);
-            disjoint(sample.layout.keys);
-            return sample;
-        };
-        with_indexed_bindings(queue,draw.item,draw.vertex_abi,inputs,encode,IndexedInstanceBounds::zero_select);
+}
+
+static void bind_retained_draw(id<MTLCommandQueue> queue, const RetainedIndexedDraw& draw, auto encode) {
+    const auto& target = draw.target;
+    // A retained target is newer than its journal snapshot after the
+    // first draw. Never satisfy feedback from the stale backing plane.
+    auto disjoint = [&](BufferRange input) {
+        check_resource_range(input.address,input.bytes);
+        for (const auto& plane : {target.color,target.keys})
+            if (plane.bytes && input.address < plane.address+plane.bytes &&
+                plane.address < input.address+input.bytes)
+                fail("indexed_batch_feedback");
+    };
+    auto inputs = draw.inputs;
+    if (inputs.read) inputs.read = [&](Address address, std::span<uint8_t> bytes) {
+        disjoint({address,bytes.size()});
+        draw.inputs.read(address,bytes);
+    };
+    if (inputs.dcc_sample) inputs.dcc_sample = [&] {
+        auto sample = draw.inputs.dcc_sample();
+        disjoint(sample.layout.color);
+        disjoint(sample.layout.keys);
+        return sample;
+    };
+    with_indexed_bindings(queue,draw.item,draw.vertex_abi,inputs,encode,IndexedInstanceBounds::zero_select);
+}
+
+std::vector<uint8_t> replay_retained_indexed_batch(id<MTLCommandQueue> queue,
+        std::span<const uint8_t> initial, std::span<const RetainedIndexedDraw> draws) {
+    validate_retained_draws(draws);
+    return replay_indexed_layers(queue,draws.front().target,initial,draws,[&](const auto& draw, auto encode) {
+        bind_retained_draw(queue,draw,encode);
     });
+}
+
+std::unique_ptr<metal::OrderedRuns> prepare_compiled_display(id<MTLCommandQueue> queue,
+        std::shared_ptr<const IndexedLayers> layers, metal::InitialColor8 initial) {
+    if (!layers || !queue.device.hasUnifiedMemory) fail("invalid_indexed_device_or_stage");
+    const auto draws = std::span(layers->draws);
+    validate_retained_draws(draws);
+    const auto& target = draws.front().target;
+    if (target.format != IndexedAttachmentFormat::bgra8_tiled ||
+        target.row_bytes != 4*target.width || target.color.bytes > (64u<<20) ||
+        target.color.bytes != rgba_tiles(target.color.address,target.width,target.height).size)
+        fail("invalid_indexed_display_surface");
+    return metal::prepare_color_runs(queue,MTLPixelFormatBGRA8Unorm,target.width,target.height,draws,
+        [queue,layers](metal::OrderedPasses& passes,id<MTLTexture> output,
+                       const RetainedIndexedDraw& draw,MTLLoadAction load) {
+            bind_retained_draw(queue,draw,[&](const auto& item) {
+                encode_indexed_draw(passes,output,draw.target,item,load);
+            });
+        },initial);
 }
 }
 

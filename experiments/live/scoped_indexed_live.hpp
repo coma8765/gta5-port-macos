@@ -6,6 +6,7 @@
 #include "runtime/agc_submission.hpp"
 
 #include <functional>
+#include "gpu/metal/ordered_runs.hpp"
 
 namespace ps5::runtime::live_profile {
 std::optional<IndexedCompilerTools> indexed_live_tools();
@@ -144,6 +145,13 @@ public:
     IndexedRasterQueue pending(const IndexedLiveInventory& inventory) const {
         return raster.pending(inventory);
     }
+
+    bool has_compiler() const { return tools.has_value(); }
+
+    using Projection = std::function<IndexedCompilerWindow(size_t,size_t)>;
+    std::unique_ptr<gpu::metal::OrderedRuns> display(const IndexedLiveInventory&,
+        const MixedIndexedBindings&, ScopedWriteSet&, gpu::TiledSurface,
+        gpu::metal::InitialColor8, Projection) const;
 
     std::stop_token cancellation() const { return stop; }
 

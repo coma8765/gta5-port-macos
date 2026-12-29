@@ -111,7 +111,7 @@ class IndexedPack(unittest.TestCase):
 
         def project(ordinal, name, cache):
             wire = bytearray(original)
-            struct.pack_into("<II", wire, 4, ordinal, 35+5*ordinal)
+            struct.pack_into("<II", wire, 4, ordinal, 35+5*ordinal+(4 if ordinal == 257 else 0))
             context.write_bytes(wire)
             args.window_sha256 = exporter.sha(wire)
             args.output = self.root / name
@@ -133,6 +133,9 @@ class IndexedPack(unittest.TestCase):
                              [validator, translator, validator, translator])
         # Fresh, uncached export must produce exactly the same receipt.
         self.assertEqual(second, project(256, "uncached", None))
+        display = project(257, "display", cache)
+        self.assertNotEqual(second[76:], display[76:])
+        self.assertEqual(display, project(257, "display-uncached", None))
         # Exercise a changed descriptor without changing the selected range.
         # The current capture must be checked even on both translation hits.
         original_frame = self.frame.read_bytes()
@@ -147,14 +150,14 @@ class IndexedPack(unittest.TestCase):
 
         change_capacity(5)
         with patch.object(exporter, "run", wraps=exporter.run) as run:
-            updated = project(256, "updated", cache)
-            self.assertNotEqual(updated[4:36], second[4:36])
-            self.assertNotEqual(updated[76:], second[76:])
+            updated = project(257, "updated", cache)
+            self.assertNotEqual(updated[4:36], display[4:36])
+            self.assertNotEqual(updated[76:], display[76:])
             run.assert_not_called()
-        self.assertEqual(updated, project(256, "updated-uncached", None))
+        self.assertEqual(updated, project(257, "updated-uncached", None))
         change_capacity(1)
         with self.assertRaises(subprocess.CalledProcessError):
-            project(256, "short", cache)
+            project(257, "short", cache)
         self.assertFalse(args.output.exists())
         change_capacity(4)
 
