@@ -19,8 +19,28 @@ endif()
 if(APPLE AND BUILD_TESTING)
     add_executable(scoped_validation_fixture tests/runtime/scoped_validation_fixture.cpp)
 
+    set(PS5_WINDOW_SHADER_TOOLS "${CMAKE_BINARY_DIR}/shader-tools" CACHE PATH
+        "Trusted installation of first_draw, translate_stage, SPIR-V and Metal tools")
+    set(PS5_WINDOW_SHADER_WORKER "${PROJECT_SOURCE_DIR}/tools/anyps5/live_export_worker.py" CACHE FILEPATH
+        "Trusted window compiler worker with its Python modules alongside it")
+    add_library(window_shader_tools INTERFACE)
+    target_compile_definitions(window_shader_tools INTERFACE
+        LIVE_PYTHON="${Python3_EXECUTABLE}"
+        LIVE_SHADER_WORKER="${PS5_WINDOW_SHADER_WORKER}"
+        LIVE_SHADER_ROOT="${PS5_WINDOW_SHADER_TOOLS}")
+    # Keep the worker and the modules that define its cache identity together.
+    # Native compiler binaries are supplied separately by the host.
+    install(FILES
+        tools/anyps5/live_export_worker.py tools/anyps5/export_shader_projection.py
+        tools/anyps5/frame_manifest.py tools/anyps5/prove_dynamic_storage.py
+        tools/anyps5/metal_pack.py tools/anyps5/metal_pack_verify.py
+        tools/anyps5/metal_artifact_cache.py tools/anyps5/barycentric.py
+        tools/anyps5/metal_regions.py tools/anyps5/metal_ranges.py
+        DESTINATION shader-tools/anyps5 COMPONENT window-shader-worker EXCLUDE_FROM_ALL)
+
     add_executable(window_shader_config_test tests/live/window_shader_config.cpp)
     target_include_directories(window_shader_config_test PRIVATE experiments/live)
+    target_link_libraries(window_shader_config_test PRIVATE window_shader_tools)
     add_test(NAME live.window.shader_config COMMAND window_shader_config_test)
 
     add_library(live_indexed_compiler STATIC experiments/live/scoped_indexed_compiler.cpp)
@@ -350,7 +370,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     add_test(NAME live.window.checkpoint COMMAND window_checkpoint_test)
 
     add_executable(ps5_live experiments/live/main.cpp experiments/live/progression.mm)
-    target_link_libraries(ps5_live PRIVATE live_session ZLIB::ZLIB "-framework Foundation")
+    target_link_libraries(ps5_live PRIVATE live_session window_shader_tools ZLIB::ZLIB "-framework Foundation")
     if(PS5_ARM_OUTER_CLOCK)
         target_compile_definitions(ps5_runtime PRIVATE PS5_ARM_OUTER_CLOCK)
         target_compile_definitions(live_session PRIVATE PS5_ARM_OUTER_CLOCK)
@@ -401,7 +421,6 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_compile_definitions(ps5_live PRIVATE
         LIVE_CONFIG="$<CONFIG>"
         LIVE_CONTROLS="$<JOIN:${controls},:>:ps5_live"
-        LIVE_PYTHON="${Python3_EXECUTABLE}"
         LIVE_SCRIPT="${PROJECT_SOURCE_DIR}/tests/cpu/serialized.py"
         LIVE_BUILD="${CMAKE_BINARY_DIR}")
     option(PS5_SSH_BENCH "Resolve the Release qualification bundle beside ps5_live" OFF)
