@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
@@ -40,12 +41,33 @@ def private(path, *, directory=True):
         raise Failure('unsafe_static_cache')
 
 
+def capture(command, cwd):
+    return subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
 def run(command, cwd, reason):
-    proc = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    proc = capture(command, cwd)
     if proc.returncode:
         raise Failure(reason)
     return proc.stdout
+
+
+def inspect_failure(proc):
+    # Mirror preflight's stable error codes. Never forward child diagnostics.
+    if proc.returncode != 1 or len(proc.stdout) > 1024:
+        return {}
+    try:
+        report = json.loads(proc.stdout)
+    except (ValueError, RecursionError):
+        return {}
+    if (isinstance(report, dict) and type(report.get('schema_version')) is int and
+            report['schema_version'] == 1 and report.get('track') == 'inspect' and
+            report.get('status') == 'fail' and report.get('executed') is False and
+            report.get('last_stage') in ('none', 'source_opened', 'identified') and
+            isinstance(report.get('reason'), str) and re.fullmatch('[a-z_0-9]{1,128}', report['reason'])):
+        return {'inspect_reason': report['reason']}
+    return {}
 
 
 def recipe(build):
@@ -266,6 +288,7 @@ def main():
     os.environ.pop('PS5_EXPERIMENT_ARM_COLD', None)
     os.environ['PS5_EXPERIMENT_ARM_STATIC'] = '1'
     result = dict(cache_hit=False, emit_ms=0, compile_ms=0, link_ms=0, sign_ms=0)
+    detail = {}
     try:
         if opts.standby:
             # This process receives a single selection, then execs the signed
@@ -288,8 +311,11 @@ def main():
         source = opts.source.absolute()
         build = opts.build_dir.resolve(strict=True)
         if opts.launch is not None and not os.getenv('PS5_SELECTED_EXECUTABLE_SHA256'):
-            inspected = run([build / 'ps5run', 'inspect', source, '--json'], build, 'static_inspect_failed')
-            os.environ['PS5_SELECTED_EXECUTABLE_SHA256'] = json.loads(inspected)['executable_sha256']
+            inspected = capture([build / 'ps5run', 'inspect', source, '--json'], build)
+            if inspected.returncode:
+                detail = inspect_failure(inspected)
+                raise Failure('static_inspect_failed')
+            os.environ['PS5_SELECTED_EXECUTABLE_SHA256'] = json.loads(inspected.stdout)['executable_sha256']
         worker = prepare(build, source, result)
         result['total_ms'] = elapsed(start)
         print('ARM_PREBUILD', json.dumps(result, sort_keys=True), file=sys.stderr, flush=True)
@@ -305,7 +331,7 @@ def main():
         reason = str(exc)
     except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError):
         reason = 'static_preparation_failed'
-    print(json.dumps(dict(status='fail', reason=reason, executed=False)),
+    print(json.dumps(dict(status='fail', reason=reason, executed=False, **detail)),
           file=sys.stdout if opts.standby else sys.stderr)
     return 1
 
