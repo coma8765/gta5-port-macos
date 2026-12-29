@@ -11,7 +11,6 @@ from capstone.x86_const import (X86_INS_JMP, X86_INS_LJMP, X86_INS_UD0, X86_INS_
 from fex_regions_aot import decoder, valid_text_range
 
 
-MAX_DECODE_ATTEMPTS = 5_000_000
 MAX_METADATA_PROPOSALS = 1_000_000
 MAX_PROVIDER_PROPOSALS = 500_000
 
@@ -65,23 +64,29 @@ def _reader(data, base):
         _cs.cs_free(buffer, 1)
 
 
-def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=(), providers=(),
+def discover(data, base, entry, limit=None, *, stats=None, seeds=(), providers=(),
              instructions=None):
     """Return unweighted rows for arm_native.inventory, from entry and proven seeds.
 
     A decoded instruction may still require checked execution. Leave lowering
     to inventory. A decode failure ends its path and spends one work unit.
+    By default exhaust reachable paths. An explicit positive limit bounds
+    attempts across the entry, metadata seeds and discovery providers.
     An optional instructions dict receives the validated decodes for inventory.
     Read-only provider views include the terminal branch (ID, immediate target
     or None) or None for non-branches. A provider can also check compatible(offset,
     size) before proposing a group of starts. Returned rows omit these transient hints.
     """
     if (not isinstance(data, (bytes, bytearray)) or
-            any(type(v) is not int for v in (base, entry, limit)) or
+            any(type(v) is not int for v in (base, entry)) or
             not valid_text_range(base, len(data)) or not base <= entry < base + len(data) or
-            not 0 < limit <= MAX_DECODE_ATTEMPTS):
+            (limit is not None and (type(limit) is not int or limit <= 0))):
         raise ValueError('invalid image range or instruction budget')
     data = bytes(data)
+    # Each attempted start permanently marks at least one byte, including
+    # invalid decodes and rejected optional starts. No offset is tried twice.
+    if limit is None:
+        limit = len(data)
     end = base + len(data)
     # 1..15 are decoded lengths. A queued start reserves its boundary even
     # if a different path decodes the containing bytes first.

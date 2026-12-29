@@ -1,5 +1,4 @@
 """Reachability and inventory tests using synthetic x86-64 bytes only."""
-from inspect import signature
 from itertools import chain, repeat
 from io import BytesIO
 from pathlib import Path
@@ -255,13 +254,24 @@ class StaticProgram(unittest.TestCase):
             self.rows('c3 c3 c3', providers=[lambda *_: batch(500_000),
                                              lambda *_: [(0, 'extra')]])
 
-    def test_expanded_instruction_budget(self):
-        for operation in (discover, audit):
-            self.assertEqual(signature(operation).parameters["limit"].default, 5_000_000)
-        for limit in (500_000, 500_001, 5_000_000):
-            self.assertEqual(self.rows('c3', limit=limit), self.rows('c3'))
-        with self.assertRaisesRegex(ValueError, 'instruction budget'):
-            self.rows('c3', limit=5_000_001)
+    def test_default_reaches_return_after_five_million_instructions(self):
+        data = b'\x90' * 5_000_000 + b'\xc3'
+        stats = {}
+        rows = discover(data, BASE, BASE, stats=stats)
+        self.assertEqual((stats['decoded'], stats['capped']), (len(data), 0))
+        self.assertEqual((rows[-1]['pc'], rows[-1]['hex']), (BASE + len(data) - 1, 'c3'))
+
+    def test_explicit_budget_is_optional_and_shared_across_paths(self):
+        data = b'\xc3' * 3
+        stats = {}
+        inputs = dict(seeds=[(1, 'symbol')], providers=[lambda *_: [(2, 'callback')]])
+        for limit, decoded, capped in [(2, 2, 1), (None, 3, 0), (5_000_001, 3, 0)]:
+            discover(data, BASE, BASE, limit, stats=stats, **inputs)
+            self.assertEqual((stats['decoded'], stats['capped']), (decoded, capped))
+        self.assertEqual(audit(data, BASE, BASE, 5_000_001), audit(data, BASE, BASE))
+        for limit in (False, True, -1):
+            with self.assertRaisesRegex(ValueError, 'instruction budget'):
+                discover(data, BASE, BASE, limit)
 
     def test_budget_includes_decode_failures(self):
         stats = {}

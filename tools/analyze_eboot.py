@@ -300,18 +300,19 @@ def discover(img, destination, extended=False):
     seeds, meta = arm_prebuild.read_seeds(img.seeds, frames=frames)
     providers = arm_prebuild.static_providers(img.callbacks, img.tables, frames)
     stats = {}
-    stock = arm_static.MAX_DECODE_ATTEMPTS
-    # One attempt at most per RX byte. The optional second pass changes
-    # only this in-process budget, never the checkout or production build.
+    # Current compilers already allow one attempt per RX byte. Only older
+    # --repo checkouts enforce a smaller global ceiling on explicit limits.
+    stock = getattr(arm_static, "MAX_DECODE_ATTEMPTS", len(text.data))
     budget = max(stock, len(text.data)) if extended else stock
     note(f"{img.name}  {'extended' if extended else 'default'} discovery, limit {budget:,}")
     try:
-        if extended:
+        if budget > stock:
             arm_static.MAX_DECODE_ATTEMPTS = budget
         rows = arm_static.discover(text.data, img.base, img.entry, limit=budget,
                                    seeds=seeds, providers=providers, stats=stats)
     finally:
-        arm_static.MAX_DECODE_ATTEMPTS = stock
+        if budget > stock:
+            arm_static.MAX_DECODE_ATTEMPTS = stock
     rows.sort(key=lambda row: row["pc"])
     end = used = 0
     with destination.open("wb") as out:
@@ -388,7 +389,7 @@ def compiler_info(root, tool):
                    if getattr(module, "__file__", None)
                    and Path(module.__file__).parent == root / "tools")
     return dict(revision=revision, loader_sha256=arm_prebuild.digest(tool),
-                capstone=capstone.__version__, default_limit=arm_static.MAX_DECODE_ATTEMPTS,
+                capstone=capstone.__version__, default_limit=getattr(arm_static, "MAX_DECODE_ATTEMPTS", None),
                 source_sha256={f.name: arm_prebuild.digest(f) for f in files})
 
 
@@ -497,7 +498,7 @@ def main():
     parser.add_argument("--libraries", action="store_true",
                         help="include adjacent application PRXs selected by the actual loader")
     parser.add_argument("--extended", action="store_true",
-                        help="for capped images, retry with a higher decode budget and label additional sites")
+                        help="retry older compilers' capped images with a higher decode budget and label additional sites")
     parser.add_argument("-j", "--jobs", type=int, default=min(4, os.cpu_count() or 1),
                         help="inventory worker processes (1 through 16, default up to 4)")
     args = parser.parse_args()

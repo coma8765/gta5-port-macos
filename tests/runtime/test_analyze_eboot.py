@@ -155,10 +155,20 @@ class EbootAudit(unittest.TestCase):
         self.assertEqual(totals["indirect_transfers"], 1)
         self.assertEqual(self.table("indirect.csv")[0]["mnemonic"], "call")
 
-    def test_extended_pass_preserves_default_sites_and_budget(self):
+    def test_extended_uses_current_image_budget_once(self):
+        code = bytes.fromhex("90 90 0fa2 0f0b")
+        report = self.invoke(program(code), "--extended")
+        image, = report["images"]
+        self.assertIsNone(report["compiler"]["default_limit"])
+        self.assertEqual(image["default"]["budget"], len(code))
+        self.assertEqual(image["default"]["decoded"], 4)
+        self.assertIsNone(image["extended"])
+        self.assertEqual(report["totals"], report["default_totals"])
+
+    def test_legacy_extended_pass_preserves_default_sites_and_budget(self):
         self.source.write_bytes(program(bytes.fromhex("90 90 0fa2 0f0b")))
         image, = audit.extract(self.source, LOADER, self.root, False)
-        with patch.object(arm_static, "MAX_DECODE_ATTEMPTS", 2):
+        with patch.object(arm_static, "MAX_DECODE_ATTEMPTS", 2, create=True):
             result = audit.scan(ROOT, image, self.out, True, 1)
             self.assertEqual(arm_static.MAX_DECODE_ATTEMPTS, 2)
         self.assertTrue(result["default"]["capped"])
