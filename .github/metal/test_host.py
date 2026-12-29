@@ -1,4 +1,6 @@
+import io
 import subprocess
+import urllib.error
 import sys
 import tempfile
 import time
@@ -7,6 +9,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 import host
+import receive
 import builder
 
 
@@ -60,6 +63,23 @@ class WorkerTest(unittest.TestCase):
                 with patch('builder.api', return_value=dict(jobs=[{**job, **change}])):
                     with self.assertRaises(ValueError):
                         builder.verify_active('12', metadata, name)
+
+    @patch('receive.time.sleep')
+    @patch('receive.urllib.request.urlopen')
+    def test_bounded_metadata_retry(self, request, sleep):
+        for error in [TimeoutError(), urllib.error.HTTPError('url', 504, 'timeout', {}, io.BytesIO())]:
+            request.side_effect = [error, io.BytesIO(b'{"ok":true}')]
+            self.assertTrue(receive.api('/test')['ok'])
+        request.reset_mock()
+        request.side_effect = urllib.error.HTTPError('url', 403, 'forbidden', {}, io.BytesIO())
+        with self.assertRaises(urllib.error.HTTPError):
+            receive.api('/test')
+        self.assertEqual(request.call_count, 1)
+        request.reset_mock()
+        request.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            receive.api('/test')
+        self.assertEqual(request.call_count, 2)
 
     def test_master_source_cache_is_pinned_and_never_used_for_pr(self):
         calls = []
