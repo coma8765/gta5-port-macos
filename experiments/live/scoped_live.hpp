@@ -7,6 +7,7 @@
 #include "services/scoped_sort.hpp"
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <string_view>
 
@@ -27,6 +28,7 @@ struct Checkpoints {
     static constexpr uint64_t max_probe_seconds = 5400;
     uint64_t skip_draw_flips{};
     uint64_t seconds = 360;
+    std::chrono::seconds flip_watchdog{};
     unsigned guest_clock_divisor = 1;
 
     // Select before automatic heap defaults obscure an explicit --extended-mappings.
@@ -40,6 +42,7 @@ struct Checkpoints {
     }
 
     bool enabled() const { return load || save || observe; }
+    bool headless_only() const { return until_submission || skip_draw_flips || menu.enabled(); }
     int save_triggers() const {
         return varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
     }
@@ -47,8 +50,7 @@ struct Checkpoints {
     // Retries keep their output path and must reproduce the same prefix.
     bool interactive_resume(bool windowed) const {
         return windowed && load && !save && !save_triggers() && !observe && !expected_prefix &&
-               !capture && !gpu_directory && !prepare_only && !until_submission &&
-               !skip_draw_flips && !menu.enabled();
+               !capture && !gpu_directory && !prepare_only && !headless_only();
     }
     bool native_launch_allowed(bool automatic, bool windowed) const {
         return automatic && request == CpuRequest::automatic && !shader_library &&
@@ -72,7 +74,7 @@ struct Checkpoints {
         automatic_direct = true;
     }
 
-    bool parse(int argc, char** argv) {
+    bool parse(int argc, char** argv, bool automatic_window = false) {
         bool timeout_set = false, divisor_set = false;
         for (int i = 3; i < argc; ++i) {
             std::string_view flag(argv[i]);
@@ -153,8 +155,13 @@ struct Checkpoints {
             varied || failure || before_event || !nid.empty())) return false;
         // Checkpoint deadlines are relative to the unscaled host clock.
         if (enabled() && guest_clock_divisor != 1) return false;
-        return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) &&
-               int(save != nullptr) == save_triggers();
+        if ((failure && (capture || gpu_directory)) || (capture && gpu_directory) ||
+            int(save != nullptr) != save_triggers()) return false;
+        // Only ordinary Automatic windows use the startup timeout between surface flips.
+        const bool interactive = automatic_window && !timeout_set && !enabled() && !headless_only() &&
+                                 !validate_runtime && !capture && !gpu_directory && guest_clock_divisor == 1;
+        flip_watchdog = std::chrono::seconds(interactive ? seconds : 0);
+        return true;
     }
 };
 struct Window;

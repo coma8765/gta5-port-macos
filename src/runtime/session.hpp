@@ -392,11 +392,16 @@ public:
     bool has_runnable() const { return !runnable.empty(); }
     unsigned switches() const { return changes; }
     unsigned ticks() const { return elapsed; }
-    // Scoped execution uses a dispatch budget between completed indexed
-    // flips. Keep the original per-invocation deadline and cancellation.
+    // Scoped execution resets its dispatch budget on each completed flip.
+    // Only an opt-in watchdog renews the deadline, and never after expiry.
     // The checkpoint stores this interval's ticks. Lifetime call and event
     // counts belong to the scoped dispatcher and continue monotonically.
-    void begin_scoped_flip_interval() { elapsed = 0; }
+    void begin_scoped_flip_interval(std::chrono::seconds watchdog = {}) {
+        elapsed = 0;
+        if (watchdog <= std::chrono::seconds::zero() || cancelled()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now < deadline) deadline = now + watchdog;
+    }
     unsigned fast_service_ret_count() const { return fast_service_returns; }
     void enable_upload_slices(unsigned dispatches, std::chrono::milliseconds timeout,
                               bool preserve_join_time, bool live_progression) {

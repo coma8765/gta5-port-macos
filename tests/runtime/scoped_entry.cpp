@@ -9,6 +9,8 @@
 #include "services/scoped_agc.hpp"
 #include "services/init_env.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 
@@ -21,19 +23,35 @@ void check(bool ok, const char* reason) {
 }
 
 void deadline_options() {
-    auto parse = [](std::vector<std::string> flags, uint64_t expected) {
+    using namespace std::chrono_literals;
+    auto parse = [](std::vector<std::string> flags, uint64_t expected, std::chrono::seconds watchdog = 0s) {
         std::vector<char*> argv(3);
         for (auto& flag : flags) argv.push_back(flag.data());
         Checkpoints options;
         check(options.parse(static_cast<int>(argv.size()), argv.data()) == (expected != 0),
               "unexpected scoped deadline parse result");
-        if (expected) check(options.seconds == expected && !options.enabled(), "wrong scoped deadline");
+        if (!expected) return;
+        check(options.seconds == expected && !options.enabled() && options.flip_watchdog == 0s,
+              "wrong scoped deadline");
+        Checkpoints window;
+        check(window.parse(static_cast<int>(argv.size()), argv.data(), true) &&
+              window.seconds == expected && window.flip_watchdog == watchdog, "wrong Automatic window deadline");
     };
     constexpr auto flag = "--scoped-seconds";
-    parse({}, 360);
-    parse({"--shader-library", "cache"}, 360);
+    parse({}, 360, 360s);
+    parse({flag, "360"}, 360);
+    parse({"--extended-mappings"}, 360, 360s);
+    parse({"--large-mappings"}, 360, 360s);
+    parse({"--guest-clock-divisor", "1"}, 360, 360s);
+    parse({"--guest-clock-divisor", "2"}, 360);
+    parse({"--validate-runtime"}, 360);
+    parse({"--capture-submission", "packet"}, 360);
+    parse({"--gpu-capture-dir", "output"}, 360);
+    parse({"--stop-after-first-submission"}, 360);
+    parse({"--skip-draw-flips", "2"}, 360);
+    parse({"--shader-library", "cache"}, 360, 360s);
     parse({"--shader-library", "cache", "--shader-requests", "new",
-           "--shader-exporter", "tools", "--shader-store", "store"}, 360);
+           "--shader-exporter", "tools", "--shader-store", "store"}, 360, 360s);
     parse({"--shader-requests", "new"}, 0);
     parse({"--shader-library", "cache", "--shader-exporter", "tools"}, 0);
     parse({"--shader-library", "cache", "--shader-library", "other"}, 0);
@@ -131,7 +149,8 @@ void resumed_window_input() {
         std::vector<char*> argv(3);
         for (auto& flag : flags) argv.push_back(flag.data());
         Checkpoints options;
-        check(options.parse(static_cast<int>(argv.size()),argv.data()),"invalid checkpoint fixture");
+        check(options.parse(static_cast<int>(argv.size()), argv.data(), true), "invalid checkpoint fixture");
+        if (options.enabled()) check(!options.flip_watchdog.count(), "checkpoint renewed window deadline");
         check(!options.interactive_resume(false),"headless controller");
         if (options.native_checkpoint) {
             check(!options.native_launch_allowed(false,true) && options.native_launch_allowed(true,false),
@@ -141,7 +160,7 @@ void resumed_window_input() {
         return options.interactive_resume(true);
     };
     constexpr auto load = "--checkpoint-load";
-    check(!parse({}) && parse({load,"state","--extended-mappings","--validate-runtime"}),
+    check(!parse({}) && parse({load,"state"}) && parse({load,"state","--extended-mappings","--validate-runtime"}),
           "wrong interactive continuation");
     check(!parse({load,"state","--checkpoint-observe-from","1"}) &&
           !parse({load,"state","--capture-submission","packet"}) &&
@@ -334,6 +353,7 @@ void varied_flip_options() {
 }
 
 void scoped_flip_interval() {
+    using namespace std::chrono_literals;
     using Clock = std::chrono::steady_clock;
     constexpr uint64_t pc = 0x100000;
     auto engine = cpu::unicorn();
@@ -351,10 +371,27 @@ void scoped_flip_interval() {
     next(pc);
     session.begin_scoped_flip_interval();
     check(!session.ticks() && session.current_deadline() == deadline, "flip changed deadline or retained ticks");
+    // Vary the interval to prove each renewal starts at the flip without sleeping.
+    for (auto duration : {60s, 360s}) {
+        const auto before = Clock::now();
+        session.begin_scoped_flip_interval(duration);
+        const auto renewed = session.current_deadline();
+        check(renewed >= before + duration && renewed <= Clock::now() + duration,
+              "window watchdog did not restart at the flip");
+    }
     next(pc + 1);
     const auto stop = session.dispatch(traps);
     check(stop.exit.reason == cpu::Reason::cancelled && stop.exit.detail == "dispatch_limit" &&
           stop.exit.state.rip == pc + 2 && session.ticks() == 1, "unrenewed flip interval exceeded budget");
+
+    for (bool cancelled : {false, true}) {
+        const auto limit = Clock::now() + (cancelled ? 60s : -1s);
+        std::atomic_bool interrupted{cancelled};
+        runtime::Session ended(*engine, std::array{thread}, 8, 1, limit);
+        ended.bind_cancellation(interrupted);
+        ended.begin_scoped_flip_interval(360s);
+        check(ended.current_deadline() == limit, "flip revived an expired or cancelled session");
+    }
 }
 
 using scoped_fixture::Elf;

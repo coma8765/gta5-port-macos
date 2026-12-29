@@ -414,7 +414,10 @@ and allocation padding. It starts watching after restore. A hit is a
 candidate for visual review and does not imply a recognizable scene.
 
 The scoped CPU dispatch allowance applies from startup to the first
-committed indexed flip and between consecutive committed indexed flips.
+committed surface flip and between consecutive committed surface flips.
 Restores retain the unused allowance. Labels and failed draws never renew
-it. The six-minute per-run deadline remains independent, and the service
-and event counters remain cumulative.
+it. Checkpoint runs, including windowed continuations, keep an independent
+per-run deadline of six minutes by default. Only ordinary interactive
+Automatic sessions renew the default deadline on a completed surface flip.
+An explicit `--scoped-seconds` always sets a fixed limit. Service and
+event counters remain cumulative.

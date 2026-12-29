@@ -489,7 +489,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
         }
         if (automatic || mode == "--execute-session" || mode == "--execute-scoped") {
             profile::Checkpoints options;
-            if (!options.parse(argc, argv) || ((options.until_submission || options.menu.enabled() || options.skip_draw_flips) && window)) {
+            if (!options.parse(argc, argv, automatic && window != nullptr) || (window && options.headless_only())) {
                 std::cerr << "usage: ps5_live IMAGE " << mode << " [--shader-library DIR [--shader-requests NEW_DIR [--shader-exporter DIR [--shader-store DIR]]]] [--stop-after-first-submission | --skip-draw-flips N | --menu-probe-flips A,B,C] [--scoped-seconds 1..1800 (1..5400 with --menu-probe-flips)] [--guest-clock-divisor 1..32 (no checkpoints above 1)] [--native-arm64 | --unicorn | --unset-experimental-arm64-batching | --experimental-fexcore | --experimental-arm64-batching | --experimental-native-blocks (checkpoints support plain Unicorn and explicit checked FEX)] [--validate-runtime] [--extended-mappings | --large-mappings (8 GiB, no checkpoints)] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
                              "[--native-checkpoint (--auto only, window requires load-only)] [--checkpoint-load FILE] [--checkpoint-observe-from COUNT] "
                              "[--checkpoint-save NEW_FILE (--checkpoint-after-init | "
