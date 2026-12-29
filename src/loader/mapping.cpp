@@ -292,7 +292,7 @@ Mapping inspect_main(std::string entry, std::span<const uint8_t> file, NativeImp
 }
 
 static Plan build_plan(std::string entry, const Reader& read, const LinkOptions& options,
-                       const LegacyServices& services) {
+                       const LegacyServices& services, bool mapping_only = false) {
     Plan result;
     NativeImports scoped;
     try {
@@ -374,9 +374,35 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
             candidates.insert(candidates.end(), found.begin(), found.end());
         }
     }
-    link(result, options, services, result.modules.front().native_imports);
+    if (!mapping_only) link(result, options, services, result.modules.front().native_imports);
     initialize(result);
     return result;
+}
+
+// Discovery uses the same checked mapping order as startup. It cannot
+// issue provider bindings or confer execution authority.
+std::vector<Mapping> inspect_application_mappings(std::string entry, const Reader& read) {
+    LinkOptions options;
+    options.scoped_native = true;
+    auto plan = build_plan(std::move(entry), read, options, {}, true);
+    if (!plan.blockers.empty() || plan.modules.empty() ||
+        plan.initialization.size() != plan.modules.size())
+        throw std::runtime_error("invalid_application_mappings");
+    for (const auto& image : plan.modules) {
+        for (const auto& c : image.module.candidates) {
+            if (c.reason == "module_read_limit") throw std::runtime_error("module_read_limit");
+            if (c.reason == "ambiguous_dependency" ||
+                (!c.reason.empty() && c.path.starts_with("Media/Modules/")))
+                throw std::runtime_error("unverified_application_library");
+        }
+        if (&image != &plan.modules.front()) {
+            if (image.module.elf_type != 0xfe18 || !image.native_imports.valid ||
+                !image.module.native_exports)
+                throw std::runtime_error("unverified_application_library");
+            validate_writes(image);
+        }
+    }
+    return std::move(plan.modules);
 }
 
 Plan plan_typed(std::string entry, const Reader& read, const LinkOptions& options) {
