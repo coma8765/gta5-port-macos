@@ -131,8 +131,8 @@ def lower(i, operand=None):
     if op == 'sbb':
         require(len(args) == 2 and a.type == X86_OP_REG and not i.prefix[2])
         b = args[1]
-        require((bits == 32 and b.type == X86_OP_IMM and i.imm_size == 4) or
-                (bits == 64 and b.type == X86_OP_REG and b.size == 8))
+        require((bits == 32 and b.type == X86_OP_IMM and i.imm_size in (1, 4)) or
+                (bits in (32, 64) and b.type == X86_OP_REG and b.size == a.size))
         emit(f'const uint64_t x = {read(a)}, y = uint{bits}_t({read(b)});')
         emit('const unsigned borrow = m.flags & 1;')
         emit('const uint64_t diff = x - y - borrow;')
@@ -142,12 +142,20 @@ def lower(i, operand=None):
              f'((((x ^ y) & (x ^ diff)) >> {bits-1}) << 11 & 0x800u);')
         return out, [end], None
     if op == 'adc':
-        require(len(args) == 2 and bits == 32 and a.type == X86_OP_REG)
+        require(len(args) == 2 and a.type == X86_OP_REG)
+        b = args[1]
+        require(bits == 32 or (bits == 64 and not i.prefix[2] and
+                               b.type == X86_OP_IMM and i.imm_size in (1, 4)))
         emit(f'const uint64_t x = {read(a)};')
-        emit(f'const uint64_t y = uint32_t({read(args[1])});')
-        emit('const uint64_t sum = x + y + (m.flags & 1);')
-        write(a, 'm.logic(sum, 32)')
-        emit('m.flags |= (sum >> 32) | ((x ^ y ^ sum) & 16) | ((~(x ^ y) & (x ^ sum) & 0x80000000) >> 20);')
+        rhs = f'sext({read(b)}, {8*i.imm_size})' if bits == 64 else f'uint32_t({read(b)})'
+        emit(f'const uint64_t y = {rhs};')
+        # Widen before adding so even UINT64_MAX + CF keeps its carry.
+        wide = '__uint128_t' if bits == 64 else 'uint64_t'
+        emit(f'const auto sum = {wide}(x) + y + (m.flags & 1);')
+        emit('const uint64_t v = uint64_t(sum);')
+        write(a, f'm.logic(v, {bits})')
+        emit(f'm.flags |= unsigned(sum >> {bits}) | ((x ^ y ^ v) & 16) | '
+             f'(((~(x ^ y) & (x ^ v)) >> {bits-1} & 1) << 11);')
         return out, [end], None
     if op in ('jmp', 'call', 'push'):
         # Direct edges and PUSH r64 were handled by base_lower. Capture the

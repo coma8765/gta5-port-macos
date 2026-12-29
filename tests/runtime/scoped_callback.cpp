@@ -1,6 +1,8 @@
 #include "scoped_schedule.hpp"
 #include "checkpoint/archive.hpp"
 #include "scoped_growth.hpp"
+#include "scoped_np_callbacks.hpp"
+#include "services/batch6.hpp"
 #include "runtime/session.hpp"
 
 #include <chrono>
@@ -59,6 +61,65 @@ void limits() {
     reject("invalid_scoped_callback_nesting", [&] { enter(1, 0); });
     for (unsigned i = 1; i < 16; ++i) enter(i, i);
     reject("scoped_callback_depth", [&] { enter(16, 16); });
+}
+
+void np_notifications() {
+    using namespace runtime::live_profile;
+    constexpr uint64_t trampoline = first + 0x200, stop = ScopedNotification::stop(trampoline);
+    constexpr uint64_t user = 0x123456789abcdef0, reach = outer + 32;
+    auto engine = cpu::unicorn();
+    engine->map(entry, 4096, 5);
+    engine->map(first, 4096, 5);
+    engine->map(stack, 4096, 6);
+    stub(*engine, first);
+    ScopedNotification::install(*engine, trampoline);
+    engine->write(entry, std::array<uint8_t, 1>{0xe8});
+    engine->write(entry + 1, std::bit_cast<std::array<uint8_t, 4>>(int32_t(first - (entry + 5))));
+    engine->write(entry + 5, std::array<uint8_t, 1>{0xcc});
+    // Both guest callbacks return zero in AL. A void callback ignores it.
+    for (auto pc : {outer, reach}) engine->write(pc, std::array<uint8_t, 4>{0xcc, 0x31, 0xc0, 0xc3});
+    const auto thread = engine->create({entry, top, stack});
+    runtime::Session session(*engine, std::array{thread}, 6, 64,
+                             std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    const runtime::Trap traps[]{{first, first + 1}, {outer, outer + 1}, {reach, reach + 1},
+                                {stop, stop + 1}, {entry + 5, entry + 6}};
+    auto run = [&](uint64_t pc) {
+        const auto event = session.dispatch(traps);
+        check(event.thread == thread && event.exit.reason == cpu::Reason::service &&
+              event.exit.trap_pc == pc, "wrong NP trap");
+        return event.exit.state;
+    };
+    services::ScopedNpManager manager;
+    services::Batch6 batch;
+    services::ScopedOffline offline;
+    auto& memory = engine->memory();
+    check(!batch.session6("hw5KNqAAels", memory, {.rdi=reach, .rsi=user+1}, manager, offline) &&
+          manager.dispatch("qQJfO8HAiaY", memory, {.rdi=outer, .rsi=user}) == 1, "NP registration");
+    ScopedNpCallbacks notifications;
+    auto advance = [&](auto regs, bool resume) {
+        return notifications.advance(manager, *engine, thread, regs, entry + 5, stack, top, trampoline,
+                                     resume, [](uint64_t pc) { return pc == outer || pc == reach; });
+    };
+    const auto start = run(first);
+    check(advance(start, false), "missing NP state");
+    for (auto pc : {outer, reach}) {
+        const auto call = run(pc);
+        check(call.rdi == services::ScopedUser::initial_user && call.rsi == (pc == outer) &&
+              call.rdx == user + (pc == reach) && call.rsp == start.rsp - 32, "NP callback ABI");
+        check(notifications.accepts(thread, call, trampoline + 19) &&
+              !notifications.accepts(thread + 1, call, trampoline + 19), "NP callback ownership");
+        auto result = run(stop);
+        auto stale = result;
+        ++stale.fs;
+        reject("invalid_np_callback_return", [&] { advance(stale, true); });
+        check(advance(result, true) == (pc == outer), "NP callback order");
+    }
+    check(!notifications.active() && !advance(start, false), "NP callback repeated");
+    reject("unsolicited_np_callback_return", [&] { advance(start, true); });
+    engine->set_rax(thread, 0);
+    check(run(entry + 5).rsp == top, "NP caller link lost");
+    check(manager.dispatch("qQJfO8HAiaY", memory, {.rdi=stack}) == 2, "NP target registration");
+    reject("invalid_np_callback_target", [&] { advance(start, false); });
 }
 
 void growth(bool success) {
@@ -291,6 +352,7 @@ int main() try {
     limits();
     execute(false);
     execute(true);
+    np_notifications();
     growth(false);
     growth(true);
 } catch (const std::runtime_error& e) {

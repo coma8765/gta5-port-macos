@@ -40,18 +40,17 @@ class ScopedSort {
     }
 
 public:
-    enum class Limit { standard, live };
+    enum class Limit { standard, automatic, live };
 
     // The dispatcher handles zero and one element without calling the guest.
     void begin(cpu::GuestMemory& memory, const cpu::Registers& r, Limit limit = Limit::standard) {
         if (pending) throw std::runtime_error("invalid_sort_state");
-        // The live bridge opts in with large mappings. Only the final
-        // checked permutation needs a second buffer of the same size.
+        // Only explicit large mappings expand the byte budget.
         const size_t byte_limit = limit == Limit::live ? 8u << 20 : 1u << 20;
-        // The larger profile can use every representable uint16_t index.
+        // Automatic and large mappings can use every representable uint16_t index.
         // Two index arrays cost at most 256 KiB and 16 merge passes bound
         // callback work even when the comparator is inconsistent.
-        const size_t max_count = limit == Limit::live ? size_t{UINT16_MAX} + 1 : 4096;
+        const size_t max_count = limit == Limit::standard ? 4096 : size_t{UINT16_MAX} + 1;
         if (!r.rdi || r.rsi < 2 || r.rsi > max_count || !r.rdx || r.rdx > byte_limit / r.rsi ||
             r.rdi > UINT64_MAX - (r.rsi * r.rdx - 1))
             throw std::runtime_error("invalid_sort_extent");

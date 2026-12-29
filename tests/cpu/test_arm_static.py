@@ -1,0 +1,183 @@
+"""Reachability and inventory tests using synthetic x86-64 bytes only."""
+from pathlib import Path
+import sys
+import unittest
+from tempfile import TemporaryDirectory
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+from arm_native import candidates, continuations, inventory
+from native_warm import StartupText
+from arm_static import discover
+from audit_static_candidates import audit
+from fex_regions_aot import LIMIT
+
+
+BASE = 0x1000
+
+
+class StaticProgram(unittest.TestCase):
+    def rows(self, hexcode, **kwargs):
+        return discover(bytes.fromhex(hexcode), BASE, BASE, **kwargs)
+
+    def test_providers_share_reachable_snapshot(self):
+        image = bytes.fromhex('90 90 c3 cc ff e0 cc 31 c0 c3')
+        seen = []
+
+        def pointers(data, base, rows):
+            self.assertEqual((data, base), (image, BASE))
+            with self.assertRaises(TypeError):
+                rows[0]['pc'] = 0
+            seen.append(len(rows))
+            return [(4, 'pointer'), (1, 'callback')]
+
+        def tables(data, base, rows):
+            return [(7, 'table')] if any(r['hex'] == 'ffe0' for r in rows) else []
+
+        def run(*providers):
+            return discover(image, BASE, BASE, seeds=[(1, 'symbol')]*2, providers=providers)
+
+        rows = run(pointers, tables)
+        self.assertEqual(seen, [2, 3, 4])
+        self.assertEqual(rows, run(tables, pointers))
+        self.assertEqual(rows[1]['sources'], ('callback', 'symbol'))
+        self.assertEqual([r['pc']-BASE for r in rows], [0, 1, 4, 7])
+        self.assertTrue(all(c.weight is None for c in candidates(rows, 1)[1]))
+        self.assertEqual(set(inventory(rows, 1)[0]), {r['pc'] for r in rows})
+
+    def test_optional_starts_preserve_existing_boundaries(self):
+        stats = {}
+        rows = self.rows('b8 01 00 00 00 c3 eb f9', stats=stats,
+                         seeds=[(1, 'inside'), (-1, 'below'), (8, 'above'), (6, 'bad-edge')])
+        self.assertEqual([r['hex'] for r in rows], ['b801000000c3'])
+        self.assertEqual(stats['skipped'], 4)
+        for seed in [(True, 'bad'), (0, '')]:
+            with self.assertRaises(ValueError):
+                self.rows('c3', seeds=[seed])
+        self.assertEqual(len(self.rows('c3 c3', seeds=[(1, 'extra')], limit=1, stats=stats)), 1)
+        self.assertTrue(stats['capped'])
+
+    def test_trained_static_parity(self):
+        data = bytes.fromhex('e8 03 00 00 00 90 c3 cc 31 c0 c3')
+        static = discover(data, BASE, BASE)
+        trained = [dict(pc=BASE+8, hex=data[8:].hex(), retired=3),
+                   dict(pc=BASE, hex=data[:7].hex(), retired=7)]
+        with TemporaryDirectory() as folder:
+            rx = Path(folder) / 'rx'
+            rx.write_bytes(data)
+            image = StartupText(str(BASE), rx)
+            def plan(rows):
+                blocks, spans, _ = inventory(rows, len(rows), image=image)
+                return ([(pc, [(i.address, i.size, edges) for i, _, edges, _ in seq])
+                         for pc, seq in blocks.items()], spans, continuations(blocks))
+            self.assertEqual(plan(static), plan(trained))
+            self.assertEqual(plan(static)[2], {BASE+10: {BASE+5}})
+            base, shapes = candidates(trained + [dict(trained[0], retired=1)], 3, image=image)
+            self.assertEqual(base, BASE)
+            self.assertEqual([(s.offset, s.weight) for s in shapes], [(0, 7), (8, 3)])
+            for pc in (BASE-1, BASE, BASE+len(data)):
+                with self.assertRaises(ValueError):
+                    inventory([dict(pc=pc, hex='90', retired=1)], 1, image=image)
+
+    def test_conflicts_and_checked_interiors(self):
+        def trained(offset, raw):
+            return dict(pc=BASE+offset, hex=raw, retired=1)
+        for rows in ([trained(0, '90c3'), trained(1, '90')],
+                     [trained(0, '0f0b'), trained(1, '0b')],
+                     [trained(0, 'b801000000ebfa')]):
+            for order in (rows, rows[::-1]):
+                with self.assertRaisesRegex(ValueError, 'conflicting|overlapping'):
+                    inventory(order, len(order), allow_empty=True)
+
+    def test_sparse_entry_and_direct_jump(self):
+        image = bytes.fromhex('cc cc eb 02 cc cc 31 c0 c3')
+        rows = discover(image, BASE, BASE+2)
+        self.assertEqual(rows, [dict(pc=BASE+2, hex='eb02', sources=('entry',)),
+                                dict(pc=BASE+6, hex='31c0c3', sources=('direct',))])
+        blocks, spans, observed = inventory(rows, len(rows))
+        self.assertEqual(set(blocks), observed)
+        self.assertEqual(spans, [(BASE+2, image[2:4]), (BASE+6, image[6:])])
+
+    def test_unreachable_calls_and_loops_are_data(self):
+        for suffix in ('cc 83 e9 01 75 fb c3', 'e8 01 00 00 00 c3 31 c0 c3'):
+            self.assertEqual(self.rows('c3 '+suffix), [dict(pc=BASE, hex='c3', sources=('entry',))])
+
+    def test_speculative_targets_stay_out_of_inventory(self):
+        loop = bytes.fromhex('c3 cc 83 e9 01 75 fb c3')
+        call = bytes.fromhex('c3 e8 01 00 00 00 c3 31 c0 c3')
+        self.assertEqual(audit(loop, BASE, BASE)['unverified_loops'], 1)
+        self.assertEqual(audit(call, BASE, BASE)['unverified_calls'], 1)
+        self.assertEqual(audit(call, BASE, BASE+1)['unique_candidates'], 0)
+        self.assertTrue(audit(loop, BASE, BASE, limit=1)['incomplete'])
+        self.assertEqual(audit(bytes.fromhex('c3 e8 00 10 00 00'), BASE, BASE)['unique_candidates'], 0)
+
+    def test_direct_call_and_return_continuation(self):
+        stats = {}
+        rows = self.rows('e8 03 00 00 00 90 c3 cc 31 c0 c3', stats=stats)
+        self.assertEqual({r['pc']-BASE: r['hex'] for r in rows},
+                         {0: 'e803000000', 5: '90c3', 8: '31c0c3'})
+        blocks, _, _ = inventory(rows, len(rows))
+        self.assertEqual(blocks[BASE][0][2], [BASE+8, BASE+5])
+        self.assertEqual((stats['decoded'], stats['direct'], stats['continuations']), (5, 1, 1))
+
+    def test_indirect_call_only_has_continuation(self):
+        stats = {}
+        rows = self.rows('ff 15 02 00 00 00 90 c3 10 10 00 00 00 00 00 00 c3', stats=stats)
+        self.assertEqual([r['hex'] for r in rows], ['ff1502000000', '90c3'])
+        self.assertEqual((stats['indirect'], stats['continuations']), (1, 1))
+        for jump in ('ff e0', 'ff 25 00 00 00 00', '3e ff e0'):
+            self.assertEqual([r['hex'] for r in self.rows(jump+' 90 c3')], [jump.replace(' ', '')])
+
+    def test_backedge_and_duplicate_paths(self):
+        code = '90 83 e9 01 75 fb c3'
+        rows = self.rows(code)
+        self.assertEqual([r['hex'] for r in rows], ['90', '83e90175fb', 'c3'])
+        self.assertEqual(self.rows(code), rows)
+        # LOOP is relative even though Capstone omits the generic jump group.
+        for op in ('e2', '75'):
+            rows = self.rows(op+' 00 90 c3')
+            self.assertEqual([r['pc']-BASE for r in rows], [0, 2])
+
+    def test_external_edges_are_boundaries(self):
+        stats = {}
+        self.assertEqual([r['hex'] for r in self.rows('75 fc c3', stats=stats)], ['75fc', 'c3'])
+        self.assertEqual(stats['external'], 1)
+        self.assertEqual([r['hex'] for r in self.rows('eb 01 c3')], ['eb01'])
+
+    def test_stops_and_checked_gap(self):
+        for stop in ('cc', '0f 0b', 'f4', 'cd 80', '0f 05', 'c2 08 00', 'f3 c3'):
+            self.assertEqual([r['hex'] for r in self.rows(stop+' 90 c3')], [stop.replace(' ', '')])
+        rows = self.rows('90 9f 31 c0 c3')  # LAHF remains checked.
+        blocks, spans, _ = inventory(rows, len(rows))
+        self.assertEqual(set(blocks), {BASE, BASE+2})
+        self.assertEqual([(pc, data.hex()) for pc, data in spans], [(BASE, '90'), (BASE+2, '31c0c3')])
+
+    def test_budget_includes_decode_failures(self):
+        stats = {}
+        self.assertEqual(self.rows('90 eb fd', limit=1, stats=stats)[0]['hex'], '90')
+        self.assertEqual(stats['capped'], 1)
+        self.assertEqual(len(self.rows('90 eb fd', limit=2, stats=stats)), 1)
+        self.assertEqual(stats['capped'], 0)
+        self.assertEqual(self.rows('0f', stats=stats), [])
+        self.assertEqual((stats['invalid'], stats['decoded']), (1, 0))
+        self.assertEqual([r['hex'] for r in self.rows('74 01 c3 0f', limit=2, stats=stats)], ['7401'])
+        self.assertEqual((stats['invalid'], stats['capped']), (1, 1))
+        self.assertEqual([r['hex'] for r in self.rows('90 e8 00 00')], ['90'])
+        rows = self.rows('90 '*129 + 'c3')
+        self.assertEqual([len(r['hex'])//2 for r in rows], [64, 64, 2])
+
+    def test_invalid_ranges_and_overlaps(self):
+        for data, base, entry, limit in (
+                (b'', BASE, BASE, 1), (b'X', 0, 0, 1), (b'X', BASE, BASE-1, 1),
+                (b'X', BASE, BASE+1, 1), (b'XX', LIMIT-1, LIMIT-1, 1),
+                (b'X', BASE, BASE, 0), (b'X', BASE, BASE, 1.5)):
+            with self.assertRaises(ValueError):
+                discover(data, base, entry, limit)
+        self.assertEqual(discover(b'\xc3', LIMIT-1, LIMIT-1)[0]['pc'], LIMIT-1)
+        # A backward target inside MOV, then a MOV spanning a prior target.
+        for image in ('b8 01 00 00 00 eb fa', '75 02 b8 01 c3 00 00 c3'):
+            with self.assertRaisesRegex(ValueError, 'overlapping'):
+                self.rows(image)
+
+
+if __name__ == '__main__':
+    unittest.main()

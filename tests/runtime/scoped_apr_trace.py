@@ -26,17 +26,22 @@ for line in traced.stderr.splitlines():
     assert match, line
     rows.append(tuple(map(int, match.groups())))
 
-# The command budget rejects two submissions before either touches the source.
+# The command budget rejects over-budget submissions before either touches the source.
 # A failed final chunk still reports bytes returned by previous chunks.
 mib = 1 << 20
-assert rows[:5] == [
+assert rows[:10] == [
     (1, 0, 64*mib, 0, 2),
     (1, 0, 128*mib, 0, 2),
     (1, 0, 128*mib, 0, 2),
+    (1, 0, 1 << 32, 0, 2),
+    (1, 0, 1 << 31, 0, 2),
+    (1, 0, 1 << 31, 0, 2),
+    (0, 0, 257*mib, 0, 14),
+    (0, 0, 64*mib+33, 0, -1),
     (0, 0, 64*mib+33, 64*mib, 5),
     (0, 0, 64*mib+33, 64*mib+17, 0),
 ]
-assert rows[5:7] == [(0, 0x12345678, 4, 4, 0), (0, 0x400000015, 4, 2, 0)]
+assert rows[10:12] == [(0, 0x12345678, 4, 4, 0), (0, 0x400000015, 4, 2, 0)]
 assert (99, 0x12345678, 4, 0, 2) in rows
 assert (0, 0x400000015, 4, 2, 14) in rows
 assert (0, 7, 4, 0, 5) in rows

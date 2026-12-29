@@ -468,6 +468,20 @@ void independent(Runner run, unsigned k) {
 }
 
 void exercise(Runner run) {
+    for (unsigned x : {0u,1u}) for (unsigned cf : {0u,1u}) {
+        auto s = seed(carry_slot);
+        s.flags = 0x202 | (cf ^ 1);
+        s.r[2] = 1-cf; // CMP sets CF opposite the entry value.
+        s.r[0] = x;
+        for (unsigned cut = 1; cut < 8; ++cut) compare(run,s,{.budget=cut});
+        const auto start = s.pc;
+        const auto stats = run(s,{});
+        const bool borrow = x || cf;
+        require(stats.regions == 1 && s.retired == 8 && s.pc == start+128 &&
+                s.r[0] == uint64_t(x)-1+cf && s.r[8] == (borrow ? UINT32_MAX : 0) &&
+                (s.r[3]&255) == borrow && s.flags == (borrow ? 0x297 : 0x246),
+                "graph carry propagation");
+    }
     {
         auto prefix = seed(10);
         prefix.hi[0][0] = 0;

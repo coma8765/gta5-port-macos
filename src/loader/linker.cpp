@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <set>
+#include <stdexcept>
 
 namespace ps5::loader {
 
@@ -11,6 +12,30 @@ bool writable(const Module& m, uint64_t target) {
         return (s.flags & 2) && s.memsz >= 8 && target >= s.vaddr &&
                target - s.vaddr <= s.memsz - 8;
     });
+}
+
+std::string write_target(const Mapping& image, const Relocation& r, uint64_t& target) {
+    if (r.vaddr > UINT64_MAX - image.bias) return "relocation_target_overflow";
+    target = image.bias + r.vaddr;
+    if (r.type != 1 && r.type != 6 && r.type != 7 && r.type != 8)
+        return "unsupported_relocation";
+    if (target > UINT64_MAX - 7 || !writable(image.module, r.vaddr)) return "invalid_relocation_target";
+    return {};
+}
+
+bool claim_write(const Module& m, std::set<uint64_t>& writes, uint64_t offset) {
+    // Compact offsets are already sorted and disjoint. Compare in
+    // module coordinates so we need no second, biased copy of the table.
+    if (m.compact_relative) {
+        auto next = std::ranges::lower_bound(m.relative, offset, {}, &Relative::vaddr);
+        if ((next != m.relative.end() && next->vaddr - offset < 8) ||
+            (next != m.relative.begin() && offset - std::prev(next)->vaddr < 8)) return false;
+    }
+    auto next = writes.lower_bound(offset);
+    if ((next != writes.end() && *next - offset < 8) ||
+        (next != writes.begin() && offset - *std::prev(next) < 8)) return false;
+    writes.insert(next, offset);
+    return true;
 }
 
 SymbolKind kind(const Symbol& symbol) {
@@ -179,11 +204,7 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
         if (native && (sym.visibility & 3)) conflict = "unsupported_import_visibility";
         else conflict = requirements(image, *use, r, b);
     }
-    if (r.vaddr > UINT64_MAX - image.bias) return "relocation_target_overflow";
-    b.target = image.bias + r.vaddr;
-    if (r.type != 1 && r.type != 6 && r.type != 7 && r.type != 8)
-        return "unsupported_relocation";
-    if (b.target > UINT64_MAX - 7 || !writable(m, r.vaddr)) return "invalid_relocation_target";
+    if (auto error = write_target(image, r, b.target); !error.empty()) return error;
     // Stored values use modulo 2^64 arithmetic, independently of write bounds.
     if (r.type == 8) {
         b.provider = image.name;
@@ -241,6 +262,18 @@ std::string resolve(const Mapping& image, const Imports& imports, const Scope* p
 }
 }
 
+void validate_writes(const Mapping& image) {
+    // Compact relatives passed full writable-span and disjointness checks at parse.
+    std::set<uint64_t> writes;
+    for (const auto& r : image.module.relocations) {
+        uint64_t target;
+        if (auto error = write_target(image, r, target); !error.empty())
+            throw std::runtime_error(error);
+        if (!claim_write(image.module, writes, r.vaddr))
+            throw std::runtime_error("overlapping_relocations");
+    }
+}
+
 void link(Plan& plan, const LinkOptions& options, const LegacyServices& services,
           const NativeImports& scoped) {
     auto imports = collect_imports(plan);
@@ -287,15 +320,6 @@ void link(Plan& plan, const LinkOptions& options, const LegacyServices& services
         for (auto& c : image.module.candidates)
             if (!resolved.contains(c.dependency) && !plan.stateless_dependencies.contains(c.dependency))
                 plan.blockers.push_back(image.name + ":" + c.reason + ":" + c.path);
-        // Compact offsets are already sorted and disjoint. Compare in
-        // module coordinates so we need no second, biased copy of the table.
-        auto overlaps_relative = [&](uint64_t offset) {
-            const auto& m = image.module;
-            if (!m.compact_relative) return false;
-            auto next = std::ranges::lower_bound(m.relative, offset, {}, &Relative::vaddr);
-            return (next != m.relative.end() && next->vaddr - offset < 8) ||
-                   (next != m.relative.begin() && offset - std::prev(next)->vaddr < 8);
-        };
         std::set<uint64_t> writes;
         for (const auto& r : image.module.relocations) {
             Binding b;
@@ -303,19 +327,13 @@ void link(Plan& plan, const LinkOptions& options, const LegacyServices& services
             b.type = r.type;
             b.symbol_index = r.symbol;
             b.reason = resolve(image, imports, valid ? &providers : nullptr, services, r, b);
-            if (b.reason.empty() || b.deferred) {
-                auto next = writes.lower_bound(b.target);
-                if (overlaps_relative(r.vaddr) || (next != writes.end() && *next - b.target < 8) ||
-                    (next != writes.begin() && b.target - *std::prev(next) < 8)) {
-                    b.reason = "overlapping_relocations";
-                    b.deferred = false;
-                    b.decision = BindingDecision::rejected;
-                    b.selected.reset();
-                    b.provider.clear();
-                    b.value = 0;
-                } else {
-                    writes.insert(next, b.target);
-                }
+            if ((b.reason.empty() || b.deferred) && !claim_write(image.module, writes, r.vaddr)) {
+                b.reason = "overlapping_relocations";
+                b.deferred = false;
+                b.decision = BindingDecision::rejected;
+                b.selected.reset();
+                b.provider.clear();
+                b.value = 0;
             }
             if (!b.reason.empty() && !b.deferred)
                 plan.blockers.push_back(image.name + ":" + b.reason + ":" + std::to_string(r.type)

@@ -228,6 +228,11 @@ PROGRAMS.append([(0, '48894608 eb1a'), (32, '48895e10 eb1a'),
                  (64, '488b4608 eb1a'), (96, '488b5e10 eb1a'),
                  (128, '488b5608 eb1a'), (160, '4c8b4610 4889f2 4889fe 4889d7 ffc9 0f854bffffff')])
 
+# CMP EDX,1 -> ADC RAX,-1 -> SBB R8D,R8D -> SETB BL across graph edges.
+CARRY_SLOT = len(PROGRAMS)
+PROGRAMS.append([(0, '83fa01 eb1b'), (32, '4883d0ff eb1a'),
+                 (64, '4519c0 eb1b'), (96, '0f92c3 eb1b')])
+
 
 def program():
     # Three trips around CALL, RET and a conditional backedge. The callee
@@ -413,6 +418,7 @@ def generate(folder, memory_stats=False):
         'constexpr uint8_t image[] = {'+payload+'};\n'
         f'constexpr unsigned frame_slot = {FRAME_SLOT};\n'
         f'constexpr unsigned object_slot = {OBJECT_SLOT};\n'
+        f'constexpr unsigned carry_slot = {CARRY_SLOT};\n'
         f'constexpr unsigned dispatch_slot = {len(PROGRAMS)};\n'
         f'constexpr unsigned transfer_slot = {TRANSFER_SLOT};\n'
         'constexpr uint8_t transfer_sites[] = {' + ','.join(map(str, sizes)) + '};\n')

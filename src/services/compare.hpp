@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include "services/callback_nids.hpp"
 #include "services/libc_binding.hpp"
 
 namespace ps5::services {
@@ -43,7 +44,6 @@ inline uint32_t guest_memcmp(cpu::GuestMemory& memory, uint64_t a, uint64_t b, u
     return 0;
 }
 
-inline constexpr auto qsort_nid = "AEJdIVZTEmo";
 inline bool qsort_binding(const loader::Binding& binding, uint64_t trap) {
     return trap && trap != UINT64_MAX && libc_function_binding(binding, trap, qsort_nid);
 }

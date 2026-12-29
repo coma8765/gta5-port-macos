@@ -1,5 +1,6 @@
 """Synthetic CLI checks for private N0 startup extension, without a guest or compiler."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -69,6 +70,28 @@ class Startup(unittest.TestCase):
                 os.umask(saved)
         self.assertEqual(out.stat().st_mode & 0o077, 0)
         return out.read_text()
+
+    def test_static_owner_from_bytes_only(self):
+        # Conditional branch, fallthrough, join and return. Skip trailing data.
+        rx = self.root / 'rx'
+        rx.write_bytes(bytes.fromhex('85c0 7404 01d0 eb02 29d0 c3 90 c3'))
+        args = ['--static', rx, '--base', 4096, '--entry', 4096]
+        header = self.cli(*args)
+        self.assertEqual(header, self.cli(*args))
+        self.assertEqual(entries(header), {4096, 4100, 4104, 4106})
+        self.assertEqual(spans(header), {4096: rx.read_bytes()[:11]})
+        self.assertIn('#define PS5_ARM_OWNER_GRAPHS 2', header)
+        self.assertIn('void graph4096(', header)
+        self.assertIn('#define PS5_ARM_IMAGE_SHA256 {' +
+                      ','.join(map(str, hashlib.sha256(rx.read_bytes()).digest())) + '}', header)
+        self.assertNotIn('PS5_ARM_WARM_SITES', header)
+        self.assertIn('PS5_ARM_DISPATCH_PLAN', self.cli(*args, '--dispatch-stats'))
+        self.cli(*args[:-2], error=True)
+        for extra in (self.warm, self.profile, ['--graph-trace', rx], ['--region-trace', rx],
+                      ['--fallback-log', rx], ['--blocks', 1], ['--page-bridges']):
+            self.cli(*args, *extra, error=True)
+        rx.write_bytes(bytes.fromhex('90 c3'))
+        self.cli(*args, error=True)
 
     def test_legacy_raw_and_warm_unchanged(self):
         self.evidence([(4096, 2, '90c3'), (8192, 1, '90')])
@@ -345,6 +368,10 @@ class Startup(unittest.TestCase):
         self.assertTrue(header.startswith('#define PS5_ARM_OWNER_GRAPHS 2\n'))
         self.assertEqual(header, self.cli(*args, '--arm-runtime'))
         self.assertIn('#define PS5_ARM_OWNER_GRAPHS 2', header)
+        self.assertIn('#define PS5_ARM_PROGRAM_ABI 1', header)
+        self.assertIn('#define PS5_ARM_GENERATOR_VERSION 1', header)
+        expected = ','.join(map(str, hashlib.sha256(data).digest()))
+        self.assertIn(f'#define PS5_ARM_IMAGE_SHA256 {{{expected}}}', header)
         self.assertIn('#define PS5_ARM_DATA_OFFSETS 1', header)
         self.assertNotIn('#define PS5_ARM_PAGE_BRIDGES', header)
         self.assertNotIn('control_graph', header)

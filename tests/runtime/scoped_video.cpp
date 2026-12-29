@@ -4,6 +4,8 @@
 #include "services/video_attribute.hpp"
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 
 using namespace ps5;
 namespace live = ps5::runtime::live_profile;
@@ -11,6 +13,10 @@ namespace live = ps5::runtime::live_profile;
 namespace {
 void check(bool value) {
     if (!value) throw std::runtime_error("scoped_video_test_failed");
+}
+
+bool has(std::string_view text, std::string_view field) {
+    return text.find(field) != std::string_view::npos;
 }
 
 struct ReadbackMemory final : cpu::GuestMemory {
@@ -51,7 +57,9 @@ void zero_readback() {
     auto capture = [&] {
         const auto index = flips++ % 2;
         memory.expected_address = display.addresses[index];
-        cache.capture(display, index, "zero", true, memory, [&](const auto& ppm) {
+        cache.capture(display, index, flips, "zero", true, memory, [&](auto ppm, const auto& metadata) {
+            check(!metadata.empty());
+            if (ppm.empty()) return;
             check(ppm.back() == memory.guest[memory.guest.size() - 2]);
             if (fail_save) throw std::runtime_error("save_failed");
             ++saves;
@@ -77,6 +85,46 @@ void zero_readback() {
     blue = 2;
     capture();
     check(saves == 4 && memory.reads == 5 && memory.comparisons == 14);
+}
+
+void readback_evidence() {
+    const gpu::OfflineDisplay display{7, 2, 1, {0x10000}, 1, 3, 0x22000000, 4};
+    ReadbackMemory memory;
+    memory.expected_address = display.address(4);
+    memory.supported = true;
+    memory.guest = {12,23,34,0, 12,23,34,1, 0,0,0,0};
+    live::ScopedReadback cache;
+    unsigned records{}, saves{};
+    auto capture = [&](uint64_t sequence) {
+        std::string result;
+        cache.capture(display, 4, sequence, "session", true, memory, [&](auto ppm, const auto& metadata) {
+            saves += !ppm.empty();
+            records += !metadata.empty();
+            result = metadata;
+        });
+        return result;
+    };
+    const std::string identity = R"("solid_rgb":true,"rgb_sha256":"5f15cffb3738c00b79c7ac79f9a785b01375a9066b81fcd31078c104beec3d65")";
+    check(capture(2) == R"({"retired_sequence":2,"slot":4,"handle":7,"width":2,"height":1,)"
+                        R"("mode":1,"pitch":3,"format":570425344,"frame":"flip-2.ppm","duplicate":false,)"
+                        + identity + "}\n");
+    for (auto stale : {0, 1, 2}) {
+        try { capture(stale); throw std::logic_error("accepted stale observation"); }
+        catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "invalid_scoped_readback"); }
+    }
+    check(memory.reads == 1 && !memory.comparisons);
+    memory.guest[3] = 99;
+    memory.guest.back() = 17;
+    const auto duplicate = capture(5);
+    check(has(duplicate, identity) && has(duplicate, R"("frame":"flip-2.ppm","duplicate":true)"));
+    ++memory.guest[0];
+    const auto changed = capture(6);
+    check(has(changed, R"("frame":"flip-6.ppm","duplicate":false,"solid_rgb":false)") &&
+          !has(changed, "5f15cffb"));
+    for (unsigned i = 7; i <= cache.record_limit + 4; ++i) capture(i);
+    check(records == cache.record_limit && saves == 2 && memory.reads == 3);
+    ++memory.guest[1];
+    check(capture(cache.record_limit + 5).empty() && saves == 3);
 }
 
 void readback_layout() {
@@ -106,8 +154,13 @@ void readback_layout() {
         auto capture = [&](bool changes = true, std::string_view dir = "session") {
             const auto index = flips++ % 2;
             memory.expected_address = display.addresses[index];
-            cache.capture(display, index, dir, changes, memory, [&](const auto& ppm) {
-                check(ppm == expected);
+            cache.capture(display, index, flips, dir, changes, memory, [&](auto ppm, const auto& metadata) {
+                check(has(metadata, R"("solid_rgb":false)"));
+                if (ppm.empty()) {
+                    check(has(metadata, R"("frame":"flip-1.ppm","duplicate":true)"));
+                    return;
+                }
+                check(std::ranges::equal(ppm, expected));
                 ++saves;
             });
         };
@@ -151,6 +204,7 @@ void readback_layout() {
 }
 
 int main() try {
+    readback_evidence();
     readback_layout();
     zero_readback();
     constexpr auto open = services::video_out_open_nid;
@@ -470,9 +524,30 @@ int main() try {
     }
     status(flip_status, blank);
     check(!presentations);
-    complete(first_frame, [] {});
-    check(presentations == 1);
-    output(first_frame, false);
+    char directory[] = "scoped-readback-XXXXXX";
+    check(mkdtemp(directory) && !setenv("PS5_SCOPED_READBACK_DIR", directory, 1));
+    check(!setenv("PS5_SCOPED_READBACK_CHANGES", "1", 1));
+    const std::filesystem::path root(directory);
+    auto reject_output = [&](std::string_view reason) {
+        try { output(first_frame, false); throw std::logic_error("accepted invalid readback"); }
+        catch (const std::runtime_error& e) { check(e.what() == reason); }
+    };
+    reject_output("invalid_scoped_readback");
+    check(std::filesystem::is_empty(root));
+    video.complete_graphics(completions, first_frame, services::Counter::frequency(), [] {});
+    const auto sidecar = root / "flip-2.json";
+    const auto image = root / "flip-2.ppm";
+    std::ofstream(sidecar) << "existing";
+    reject_output("capture_create_failed");
+    check(!std::filesystem::exists(image) && std::filesystem::file_size(sidecar) == 8);
+    check(std::filesystem::remove(sidecar));
+    output(first_frame, true);
+    check(presentations == 1 && std::filesystem::exists(image));
+    std::string record;
+    std::getline(std::ifstream(sidecar), record);
+    check(has(record, R"("retired_sequence":2,"slot":1,"handle":1)") &&
+          has(record, R"("frame":"flip-2.ppm","duplicate":false)"));
+    reject_output("invalid_scoped_readback");
     // A subsequent offscreen submission must not replay the active slot.
     complete({0, 1, 0}, [] {});
     check(presentations == 1);
@@ -508,6 +583,14 @@ int main() try {
     check(video.retired_surface_sequence(1) == 2 && !video.retired_surface_sequence(0));
     complete({uint32_t(handle), 0, high | 8}, [&] { status(flip_status, active); });
     check(presentations == 2);
+    std::getline(std::ifstream(root / "flip-3.json"), record);
+    check(has(record, R"("retired_sequence":3,"slot":0)") &&
+          has(record, R"("frame":"flip-2.ppm","duplicate":true)") &&
+          !std::filesystem::exists(root / "flip-3.ppm"));
+    reject_output("invalid_scoped_readback"); // Superseded slot.
+    unsetenv("PS5_SCOPED_READBACK_DIR");
+    unsetenv("PS5_SCOPED_READBACK_CHANGES");
+    std::filesystem::remove_all(root);
     active[0] = 3;
     active[6] = 8;
     active[14] = 0;

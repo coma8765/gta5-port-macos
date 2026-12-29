@@ -1,10 +1,10 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include "services/callback_nids.hpp"
 #include "services/libc_binding.hpp"
 #include "services/scoped_cxx_sync.hpp"
 
 namespace ps5::services {
-inline constexpr auto cxa_atexit_nid = "tsvEmnenz48";
 
 struct CxxExit {
     uint64_t callback, argument, dso;

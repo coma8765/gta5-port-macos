@@ -1,0 +1,271 @@
+"""Prepare a signed worker using the existing Release build and owner ABI."""
+import argparse
+from collections import Counter
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+CODESIGN = '/usr/bin/codesign'
+
+
+class Failure(Exception):
+    pass
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def private(path, *, directory=True):
+    info = path.lstat()
+    if (info.st_uid != os.getuid() or info.st_mode & 0o077 or
+            not (stat.S_ISDIR(info.st_mode) if directory else
+                 stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+        raise Failure('unsafe_static_cache')
+
+
+def run(command, cwd, reason):
+    proc = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if proc.returncode:
+        raise Failure(reason)
+    return proc.stdout
+
+
+def recipe(build):
+    # CMake supplies the SDK, CPU ABI, libraries and qualification controls.
+    # Link the generated object ahead of the unbound archive member.
+    if build.stat().st_uid != os.getuid() or build.stat().st_mode & 0o022:
+        raise Failure('unsafe_static_build')
+    source = ROOT / 'src/cpu/arm_native.cpp'
+    commands = json.loads((build / 'compile_commands.json').read_text())
+    owner, = [c for c in commands if Path(c['file']) == source and
+              'CMakeFiles/ps5_cpu.dir/' in c['command']]
+    compile_args = shlex.split(owner['command'])
+    link = shlex.split((build / 'CMakeFiles/ps5_live.dir/link.txt').read_text())
+    macro = '-DPS5_ARM_NATIVE_HEADER="' + str(source.with_name('static_unbound.hpp')) + '"'
+    if (Path(owner['directory']).resolve() != build or macro not in compile_args
+            or link[link.index('-o') + 1] != 'ps5_live' or 'libps5_cpu.a' not in link
+            or '-DPS5_ARM_FIXED_PAGES' not in compile_args or '-DPS5_ARM_SERVICE_RESUME' not in compile_args):
+        raise Failure('static_build_required')
+    return compile_args, link, macro
+
+
+def fingerprint(build, recipe_args):
+    compile_args, link, _ = recipe_args
+    h = hashlib.sha256(json.dumps(recipe_args).encode())
+    paths = [ROOT / 'experiments/cpu/entitlements.plist', build / 'ps5_live', build / 'ps5_native_text']
+    for pattern in ('arm_*.py', 'native_*.py', 'graph_*.py', 'fex_regions_aot.py'):
+        paths.extend(sorted((ROOT / 'tools').glob(pattern)))
+    paths.extend(sorted((ROOT / 'src/cpu').glob('*.hpp')))
+    paths.append(ROOT / 'src/cpu/arm_native.cpp')
+    for path in paths:
+        h.update(path.name.encode() + bytes.fromhex(digest(path)))
+    for arg in [compile_args[0], link[0], *(a for a in link if a.endswith(('.o', '.a')))]:
+        info = (build / arg).stat()
+        h.update(str((arg, info.st_size, info.st_mtime_ns, info.st_ino)).encode())
+    h.update(sys.version.encode())
+    return h.hexdigest()
+
+
+def read_seeds(path):
+    """Read the extractor's RX-relative proposals from the private stage."""
+    with path.open(encoding='ascii') as stream:
+        image_format, unwind = next(stream).split()
+        seeds = []
+        for line in stream:
+            if line == 'overflow\n':
+                return (), dict(format=image_format, unwind=unwind, overflow=True)
+            offset, source = line.split()
+            seeds.append((int(offset), source))
+    return seeds, dict(format=image_format, unwind=unwind, starts=len({p for p, _ in seeds}),
+                       sources=Counter(source for _, source in seeds))
+
+
+def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds):
+    from functools import partial
+    import arm_tables
+    import arm_native
+    from arm_pointers import pointers
+    original = sys.argv
+    try:
+        sys.argv = ['arm_native.py', '--static', str(rx), '--base', str(base),
+                    '--entry', str(entry), '--output', str(header)]
+        if stats:
+            sys.argv.append('--dispatch-stats')
+        with contextlib.redirect_stdout(sys.stderr):
+            slots = {int(slot): reg for slot, reg in
+                     (line.split() for line in callbacks.read_text().splitlines())}
+            readonly = tuple(arm_tables.ranges(tables.read_bytes()))
+            providers = (pointers(slots), partial(arm_tables.targets, readonly=readonly))
+            arm_native.main(seeds=seeds, providers=providers)
+    except (SystemExit, ValueError) as exc:
+        raise Failure('static_generation_failed') from exc
+    finally:
+        sys.argv = original
+
+
+def valid(directory, key):
+    try:
+        private(directory)
+        worker, manifest = directory / 'ps5_live', directory / 'manifest.json'
+        private(worker, directory=False)
+        private(manifest, directory=False)
+        if (not os.access(worker, os.X_OK) or manifest.stat().st_size > 512 or
+                json.loads(manifest.read_text()) != dict(key=key, sha256=digest(worker))):
+            return False
+        run([CODESIGN, '--verify', '--strict', worker], directory, 'static_signature_failed')
+        return True
+    except (OSError, ValueError, Failure):
+        return False
+
+
+def elapsed(start):
+    return (time.monotonic_ns() - start) / 1e6
+
+
+def compile_worker(build, args, rx, base, entry, stage, result, *, seeds):
+    compile_args, link, macro = args
+    header, obj, worker = stage / 'program.hpp', stage / 'owner.o', stage / 'ps5_live'
+    start = time.monotonic_ns()
+    generate(rx, base, entry, header, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
+             stage / 'callbacks', stage / 'tables', seeds=seeds)
+    result['emit_ms'] = elapsed(start)
+    start = time.monotonic_ns()
+    compile_args = compile_args.copy()
+    compile_args[compile_args.index(macro)] = f'-DPS5_ARM_NATIVE_HEADER="{header}"'
+    compile_args[compile_args.index('-o') + 1] = str(obj)
+    run(compile_args, build, 'static_compile_failed')
+    result['compile_ms'] = elapsed(start)
+    start = time.monotonic_ns()
+    link = link.copy()
+    link[link.index('-o') + 1] = str(worker)
+    link.insert(link.index('-o'), str(obj))
+    run(link, build, 'static_link_failed')
+    result['link_ms'] = elapsed(start)
+    start = time.monotonic_ns()
+    worker.chmod(0o700)
+    run([CODESIGN, '--force', '--sign', '-', '--options', 'runtime', '--entitlements',
+         ROOT / 'experiments/cpu/entitlements.plist', worker], build, 'static_sign_failed')
+    run([CODESIGN, '--verify', '--strict', worker], build, 'static_signature_failed')
+    result['sign_ms'] = elapsed(start)
+    return worker
+
+
+def prepare(build, source, result):
+    args = recipe(build)
+    directory = build / '.arm-static'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    private(directory)
+    with tempfile.TemporaryDirectory(dir=directory) as temp:
+        stage = Path(temp)
+        rx = stage / 'image'
+        start = time.monotonic_ns()
+        callbacks, tables = stage / 'callbacks', stage / 'tables'
+        metadata = stage / 'seeds'
+        coords = run([build / 'ps5_native_text', source, rx, '--callbacks', callbacks,
+                      '--tables', tables, '--seeds', metadata], build, 'static_image_failed')
+        base, entry = map(int, coords.split())
+        seeds, result['metadata'] = read_seeds(metadata)
+        result['extract_ms'] = elapsed(start)
+        identity = fingerprint(build, args)
+        inputs = [identity, base, entry, digest(rx), digest(callbacks), digest(tables), digest(metadata)]
+        key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+        slot = directory / key
+        with open(directory / (key + '.lock'), 'a', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result['cache_hit'] = valid(slot, key)
+            if not result['cache_hit']:
+                worker = compile_worker(build, args, rx, base, entry, stage, result, seeds=seeds)
+                if fingerprint(build, recipe(build)) != identity:
+                    raise Failure('static_build_changed')
+                publish = stage / 'publish'
+                publish.mkdir(mode=0o700)
+                (publish / 'manifest.json').write_text(json.dumps(dict(key=key, sha256=digest(worker))))
+                worker.rename(publish / 'ps5_live')
+                if slot.is_symlink() or slot.is_file():
+                    slot.unlink()
+                elif slot.exists():
+                    shutil.rmtree(slot)
+                publish.rename(slot)
+            return slot / 'ps5_live'
+
+
+def main():
+    start = time.monotonic_ns()
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--build-dir', type=Path, required=True)
+    mode = cli.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--source', type=Path)
+    mode.add_argument('--standby', action='store_true', help='preload once and await a picker request')
+    cli.add_argument('--launch', nargs=argparse.REMAINDER,
+                     help='exec the selected worker with these live arguments (default --auto)')
+    opts = cli.parse_args()
+    if opts.standby and opts.launch is not None:
+        cli.error('--launch requires --source')
+    os.umask(0o077)
+    os.environ.pop('PS5_FEX_CHECKED_PLAN', None)
+    os.environ.pop('PS5_EXPERIMENT_ARM_COLD', None)
+    os.environ['PS5_EXPERIMENT_ARM_STATIC'] = '1'
+    result = dict(cache_hit=False, emit_ms=0, compile_ms=0, link_ms=0, sign_ms=0)
+    try:
+        if opts.standby:
+            # This process receives a single selection, then execs the signed
+            # worker so the app's stop signal and stdout still follow its PID.
+            import arm_native, arm_static, native_graph, native_graph_emit, native_warm
+            import graph_offsets, graph_scalar, graph_state
+            result['preload_ms'] = elapsed(start)
+            data = sys.stdin.buffer.read(32769)
+            if not data:
+                return 0
+            start = time.monotonic_ns()
+            request = json.loads(data)
+            source, selected = request['source'], request['selected']
+            if (not isinstance(source, str) or not Path(source).is_absolute()
+                    or not isinstance(selected, str) or len(selected) != 64
+                    or any(c not in '0123456789abcdef' for c in selected)):
+                raise Failure('invalid_selection')
+            os.environ['PS5_SELECTED_EXECUTABLE_SHA256'] = selected
+            opts.source = Path(source)
+        source = opts.source.absolute()
+        build = opts.build_dir.resolve(strict=True)
+        if opts.launch is not None and not os.getenv('PS5_SELECTED_EXECUTABLE_SHA256'):
+            inspected = run([build / 'ps5run', 'inspect', source, '--json'], build, 'static_inspect_failed')
+            os.environ['PS5_SELECTED_EXECUTABLE_SHA256'] = json.loads(inspected)['executable_sha256']
+        worker = prepare(build, source, result)
+        result['total_ms'] = elapsed(start)
+        print('ARM_PREBUILD', json.dumps(result, sort_keys=True), file=sys.stderr, flush=True)
+        if opts.standby:
+            os.execv(worker, [str(worker), '--window', str(source), '--auto'])
+        if opts.launch is not None:
+            os.execv(worker, [str(worker), str(source), *(opts.launch or ['--auto'])])
+        print(worker)
+        return 0
+    except KeyboardInterrupt:
+        reason = 'cancelled'
+    except Failure as exc:
+        reason = str(exc)
+    except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError):
+        reason = 'static_preparation_failed'
+    print(json.dumps(dict(status='fail', reason=reason, executed=False)),
+          file=sys.stdout if opts.standby else sys.stderr)
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

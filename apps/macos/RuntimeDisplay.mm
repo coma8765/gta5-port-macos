@@ -2,6 +2,7 @@
 #include "gpu/metal/executor.hpp"
 #include "macos/pacing.hpp"
 #include "RuntimeTarget.hpp"
+#include "runtime/selected_executable.hpp"
 
 using namespace ps5::macos;
 using namespace ps5::gpu::metal;
@@ -23,11 +24,12 @@ struct Output {
     std::shared_ptr<RuntimeChannel> _channel;
     std::shared_ptr<Executor> _executor;
     dispatch_queue_t _producer;
+    dispatch_group_t _work;
     FrameQueue _frames;
     Cadence _cadence;
     std::array<Output, 2> _outputs;
     RuntimeResources _resources;
-    BOOL _generated, _encoding, _showing, _stopped;
+    BOOL _generated, _encoding, _showing, _stopped, _drained;
     uint64_t _taken, _peak;
     NSTimer *_timer;
     void (^_resize)(NSSize);
@@ -43,6 +45,7 @@ struct Output {
         _view = view;
         _channel = channel;
         _generated = generated;
+        if (ps5::runtime::cold_selection_enabled() || ps5::runtime::static_selection_enabled()) _work = dispatch_group_create();
         _resize = [resize copy];
         _update = [update copy];
         _failure = [failure copy];
@@ -68,8 +71,27 @@ struct Output {
     if (!keep) [_view reset];
     // Abandon unacknowledged copies. Never recycle them in another session.
     _outputs = {};
-    auto owner = std::move(_executor);
+    __block auto owner = std::move(_executor);
+    if (_work) {
+        // Stop admission immediately, but let accepted command buffers deliver
+        // their completions before Executor::stop can suppress them.
+        dispatch_group_notify(_work, _producer, ^{
+            if (owner) owner->stop();
+            owner.reset();
+            dispatch_async(dispatch_get_main_queue(), ^{ [self didDrain]; });
+        });
+        return;
+    }
     if (owner) dispatch_async(_producer, ^{ owner->stop(); });
+    [self didDrain];
+}
+
+- (void)didDrain {
+    _drained = YES;
+    _channel.reset();
+    _resize = nil;
+    _update = nil;
+    _failure = nil;
     auto done = _finished;
     _finished = nil;
     if (done) done();
@@ -82,7 +104,7 @@ struct Output {
 }
 
 - (void)drain:(void (^)(void))finished {
-    if (_stopped) return finished();
+    if (_drained) return finished();
     _paused = NO;
     _finished = [finished copy];
     [self pump];
@@ -125,7 +147,8 @@ struct Output {
     auto executor = _executor;
     auto generated = _generated;
     __weak PS5RuntimeDisplay *weak = self;
-    dispatch_async(producer, ^{
+    auto work = _work;
+    auto encode = ^{
         @autoreleasepool {
             auto fail = ^(NSString *reason) {
                 dispatch_async(dispatch_get_main_queue(), ^{ [weak fail:reason]; });
@@ -146,10 +169,14 @@ struct Output {
                         dispatch_async(producer, ^{
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 [weak complete:key texture:error ? nil : texture seconds:seconds];
+                                if (work) dispatch_group_leave(work);
                             });
                         });
                     });
                 if (reservation.status != Admission::accepted) return fail(@"runtime_admission");
+                // Completion runs through this same serial producer, so even
+                // immediate completion cannot leave before admission enters.
+                if (work) dispatch_group_enter(work);
                 auto cpu = (CACurrentMediaTime() - start) * 1000;
                 dispatch_async(dispatch_get_main_queue(), ^{
                     auto display = weak;
@@ -164,7 +191,9 @@ struct Output {
                 fail(@(e.what()));
             }
         }
-    });
+    };
+    if (work) dispatch_group_async(work, producer, encode);
+    else dispatch_async(producer, encode);
 }
 
 - (void)shown:(FrameId)key error:(NSString *)error {
@@ -216,7 +245,7 @@ struct Output {
         auto texture = _outputs[ready->slot].texture;
         _resize(NSMakeSize(texture.width, texture.height));
         __weak PS5RuntimeDisplay *weak = self;
-        [_view presentTexture:texture completion:^(NSString *error) {
+        [_view presentTexture:texture work:_work completion:^(NSString *error) {
             [weak shown:*ready error:error];
         }];
     }

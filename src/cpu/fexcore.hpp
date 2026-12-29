@@ -10,6 +10,7 @@
 namespace ps5::cpu {
 namespace arm_native { struct ScalarRun; }
 struct Registers;
+struct PreservedGprs;
 class FexMemory;
 class FexExecutor {
     struct Impl;
@@ -51,6 +52,7 @@ public:
     bool service_bank(uint64_t rip, uint64_t epoch, ServiceBank&) const;
 #endif
     void materialize(uc_engine*);
+    bool pending_preserved_gprs(PreservedGprs&) const;
     void overlay(Registers&, bool committed_ret = false);
     bool write_pending(int reg, uint64_t value);
 #ifdef PS5_ARM_NATIVE_HEADER
@@ -74,9 +76,10 @@ public:
     void charge_invalid();
     void invalidate_jump_pages();
     void after_reference_resume(bool invalid_instruction);
-    void invalidate();
+    void invalidate(uint64_t address, uint64_t size);
     void frame(uint64_t);
     bool primary_execution() const;
+    bool cold_active() const;
     bool detailed_timing() const;
     bool enable_coverage(uint64_t sequence);
     bool prepare(uint8_t&, std::chrono::steady_clock::time_point, uint64_t* startup_reads = nullptr);

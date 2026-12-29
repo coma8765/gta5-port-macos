@@ -53,7 +53,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const bool archive = mode == "archive";
     const bool recycle = mode == "recycle";
     const auto join = recycle ? import(5, "onNY9Byn-W8", true) : 0;
-    const bool clock = mode == "clock";
+    const bool clock = mode == "clock" || mode == "timeout";
     const auto tsc = clock ? import(5, "-2IRUCO--PM", true) : 0;
     const auto sleep = clock ? import(6, "1jfXLRVzisc", true) : 0;
     const bool graphics = mode == "graphics";
@@ -192,6 +192,15 @@ Elf app(uint32_t iterations, std::string_view mode) {
         pc += 4;
         call(sleep);
         call(tsc);
+        if (mode == "timeout") {
+            // Fault only when at least one millisecond of guest ticks elapsed.
+            emit({0x4c, 0x29, 0xe0, 0x48, 0x3d}); // sub rax,r12; cmp rax,imm32
+            elf.put(pc, uint32_t(1596301));
+            pc += 4;
+            emit({0x72, 5, 0x31, 0xc0, 0x48, 0x8b, 0x00}); // jb short; read [0]
+            call(missing);
+            return elf;
+        }
         emit({0x4c, 0x89, 0xe7, 0x48, 0x89, 0xc6}); // mov rdi,r12; mov rsi,rax
         call(missing);
         return elf;
@@ -202,7 +211,13 @@ Elf app(uint32_t iterations, std::string_view mode) {
         // the launcher-provided stack, callback trap and fresh RDI.
         constexpr uint64_t worker = 0x1500, fail = 0x1510, handle = 0x4200, result = 0x4210;
         const auto child = std::to_array<uint8_t>({0x48, 0x89, 0xf8, 0xc3}); // mov rax,rdi; ret
-        std::copy(child.begin(), child.end(), elf.bytes.begin() + worker);
+        // In the single-child control, keep the parent parked across budgets.
+        auto dest = elf.bytes.begin() + worker;
+        if (iterations == 1) {
+            constexpr uint8_t spin[]{0xb9,0,0,2,0, 0xff,0xc9, 0x75,0xfc}; // ecx=131072; dec; jnz
+            dest = std::copy_n(spin, sizeof spin, dest);
+        }
+        std::copy(child.begin(), child.end(), dest);
         elf.bytes[fail] = 0xcc; // forbidden trap on any mismatch
         auto check_zero = [&] { emit({0x85, 0xc0, 0x0f, 0x85}); displacement(fail); };
         emit({0x41, 0xbc}); elf.put(pc, iterations); pc += 4; // mov r12d,iterations
@@ -247,8 +262,27 @@ Elf app(uint32_t iterations, std::string_view mode) {
     emit({0x41, 0xbc}); // mov r12d, iterations
     elf.put(pc, iterations);
     pc += 4;
+    if (mode == "preserved") {
+        // Only the additional SysV bank changes between these imports.
+        const auto repeat = pc;
+        emit({0x44,0x89,0xe3, 0x45,0x89,0xe5, 0x45,0x89,0xe6, 0x45,0x89,0xe7}); // copy r12d
+        emit({0x31,0xff, 0x31,0xc0}); // null callback and stable eax
+        call(on_exit);
+        emit({0x41,0xff,0xcc, 0x0f,0x85}); // dec r12d; jnz repeat
+        displacement(repeat);
+        emit({0x31,0xdb, 0x45,0x31,0xed, 0x45,0x31,0xf6, 0x45,0x31,0xff}); // zero remaining counters
+        emit({0x48,0x8b,0x00}); // read [0] after atexit returns zero
+        return elf;
+    }
+    auto mirror = [&] {
+        // Mirror the counter in all remaining exposed GPRs except the
+        // stack and the required null callback argument.
+        emit({0x89,0xf0, 0x89,0xf1, 0x89,0xf2, 0x89,0xf5}); // eax, ecx, edx, ebp
+        emit({0x41,0x89,0xf0, 0x41,0x89,0xf1, 0x41,0x89,0xf3}); // r8d, r9d, r11d
+    };
     const auto loop = pc;
     emit({0x31, 0xff, 0x44, 0x89, 0xe6}); // xor edi,edi; mov esi,r12d
+    if (mode == "fault") mirror();
     if (mode != "slices") call(on_exit); // CPU-only loop for budget tracing
     emit({0x41, 0xff, 0xcc, 0x0f, 0x85}); // dec r12d; jnz loop
     displacement(loop);
@@ -257,10 +291,14 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0x39, 0xc0, 0x9f, 0x0f, 0xb6, 0xf4}); // cmp eax,eax; lahf; movzx esi,ah
     }
     if (mode == "fault") {
-        emit({0x31, 0xc0, 0x48, 0x8b, 0x00}); // xor eax,eax; mov rax,[rax]
+        emit({0x44, 0x89, 0xe6}); // expose the terminal count in esi
+        mirror();
+        emit({0xbf, 1, 0, 0, 0, 0x48, 0x8b, 0x00}); // mov edi,1; read [0]
     }
     emit({0xbf, 1, 0, 0, 0}); // mov edi,1 (non-executable callback)
     call(mode == "invalid" ? on_exit : missing);
+    // Bound the potential return path before the next section of data.
+    if (mode == "static") emit({0xc3});
     return elf;
 }
 
@@ -275,8 +313,8 @@ void write_image(const std::filesystem::path& path, const Elf& image) {
 int main(int argc, char** argv) try {
     if (argc < 3 || argc > 4) return 2;
     std::string_view mode = argc == 4 ? argv[3] : "";
-    if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "clock" && mode != "graphics" && mode != "slices" && mode != "fallback") return 2;
+    if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
+        mode != "indirect" && mode != "recycle" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

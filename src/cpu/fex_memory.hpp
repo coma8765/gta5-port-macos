@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "cold_mutations.hpp"
 #include <array>
 #include <cassert>
 #include <map>
@@ -156,8 +157,10 @@ private:
     static uint64_t next_epoch();
     uint64_t data_epoch{next_epoch()};
     uint64_t code_epoch{data_epoch};
+    std::shared_ptr<cold::Mutations> mutations;
     template<bool Host = false> uint8_t* fill(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const;
-    uint8_t* resolve(uint64_t address, uint64_t size, unsigned required, unsigned forbidden) const {
+    uint8_t* resolve(uint64_t address, uint64_t size, unsigned required, unsigned forbidden,
+                     uint64_t* fills=nullptr) const {
         if (!size || !required || required > 7) return nullptr;
         const auto offset = address % page;
         const auto& entry = tlb[address / page % tlb.size()];
@@ -167,6 +170,7 @@ private:
 #ifdef PS5_ARM_MEMORY_STATS
         if (native_stats && required == 4 && forbidden == 1) ++native_stats->ordinary_fills;
 #endif
+        if (fills) ++*fills;
         return fill(address, size, required, forbidden);
     }
 public:
@@ -196,15 +200,24 @@ public:
         template<class Visitor> void borrow_writable(const FexMemory& owner, Visitor visit) const {
             if (grant == owner.data_epoch) visit(start, size, host);
         }
+        // The cold owner keeps read-only and writable grants separate.
+        // A read proof may span pages with different write permissions.
+        // Its extent is valid only for reads within this exclusive run.
+        template<class Visitor> void borrow_current(const FexMemory& owner, Visitor visit) const {
+            if ((grant & ~read_only) == owner.data_epoch)
+                visit(start, size, host, grant == owner.data_epoch);
+        }
         // Borrow only for this operation. access<false> grants reads only.
         template<bool Write>
-        [[nodiscard]] uint8_t* access(FexMemory& memory, uint64_t address, unsigned width) {
+        [[nodiscard]] uint8_t* access(FexMemory& memory, uint64_t address, unsigned width,
+                                      uint64_t* refills=nullptr) {
             if (auto* result = hit<Write>(memory, address, width)) {
 #ifdef PS5_ARM_MEMORY_STATS
                 if (memory.native_stats) ++memory.native_stats->window_hits;
 #endif
                 return result;
             }
+            if (refills) ++*refills;
             auto* p = refill(memory, address, width, Write);
 #ifdef PS5_ARM_MEMORY_STATS
             if (auto* s = memory.native_stats) {
@@ -216,7 +229,14 @@ public:
         }
     };
     uint64_t text_epoch() const { return code_epoch; }
-    void bump_text_epoch() { code_epoch = next_epoch(); }
+    std::shared_ptr<const cold::Mutations> trace_mutations() {
+        if (!mutations) mutations = std::make_shared<cold::Mutations>();
+        return mutations;
+    }
+    void bump_text_epoch(cold::Mutation cause = cold::Mutation::unknown, uint64_t start = 0, uint64_t size = 0) {
+        code_epoch = next_epoch();
+        if (mutations) mutations->record(cause, start, size);
+    }
 
     // Read-only for the lifetime of one ExecuteThread call. No guest
     // address or guest code can choose the table's backing address.
@@ -326,8 +346,9 @@ public:
     }
     // Aligned pointer chasing must exclude all executable storage, including
     // readable text. Partial, hooked tails have no published backing here.
-    [[nodiscard]] const uint8_t* ordinary_read(uint64_t address, uint64_t size) const {
-        return resolve(address, size, 4, 1);
+    [[nodiscard]] const uint8_t* ordinary_read(uint64_t address, uint64_t size,
+                                               uint64_t* fills=nullptr) const {
+        return resolve(address, size, 4, 1, fills);
     }
     // A guest read-only page cannot be updated by a guest store or
     // submitted GPU write. Host publication occurs on the engine owner

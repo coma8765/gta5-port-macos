@@ -3,6 +3,7 @@
 #include "cpu_launch.hpp"
 #include "../../src/cpu/fex_goal30.hpp"
 #include "../../src/cpu/native_session.hpp"
+#include <cstdio>
 #include <string_view>
 
 namespace ps5::runtime::live_profile {
@@ -17,6 +18,15 @@ bool automatic_fex_enabled(bool capable, Get get) {
 // use the same positive launch settings as the production program.
 constexpr ArmRuntime generated_runtime(bool combined, bool diagnostic) {
     return combined || diagnostic ? ArmRuntime::required : ArmRuntime::unavailable;
+}
+
+// A linked dispatcher can decline the loaded text. Require its bounded
+// admission before the first dispatch, independently of deadline policy.
+inline void require_static_owner(const cpu::Engine& engine, bool prepared) {
+    if (!prepared || !cpu::arm_runtime_available() || !cpu::arm_session_active(engine) ||
+        engine.began_execution())
+        throw std::runtime_error("arm_program_not_admitted");
+    std::fprintf(stderr, "ARM_STATIC_OWNER admitted=1\n");
 }
 
 template<class Get>
