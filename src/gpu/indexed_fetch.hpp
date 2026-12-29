@@ -90,6 +90,25 @@ inline std::optional<IndexedCaptureLayout> indexed_capture_layout(
     return result;
 }
 
+// Recover exactly the declared table, never an adjacent snapshot or
+// a guest pointer outside the live user bank. Execution additionally
+// compares these bytes with ordered journal memory at the point of use.
+inline std::span<const uint8_t> indexed_extended_table(const IndexedCaptureLayout& layout,
+        std::span<const Word> users, std::span<const Snapshot> memory, size_t draw) {
+    if (!layout.extended_words) return {};
+    const auto slot=layout.pointer_slot;
+    if (slot>=31 || slot%2 || slot+2>users.size() || users.size()>32 ||
+        layout.extended_words>32 || layout.extended_words%4)
+        throw Error{"invalid_indexed_extended_pointer",draw};
+    const auto address=Address(users[slot]) | (Address(users[slot+1])<<32);
+    const size_t bytes=4*layout.extended_words;
+    if (!address || address%4 || address>(Address{1}<<48)-bytes)
+        throw Error{"invalid_indexed_extended_pointer",draw};
+    auto table=find_resource_range(address,bytes,memory);
+    if (table.empty()) throw Error{"missing_indexed_extended_table",draw,address,bytes,"resource"};
+    return table;
+}
+
 // Existing execution, projection and compiler paths accept only direct
 // layouts until all indirect descriptors can be authenticated there too.
 inline std::optional<IndexedFetchLayout> indexed_fetch_layout(

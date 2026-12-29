@@ -283,6 +283,44 @@ int main(int argc, char** argv) try {
         h[128+50] = 1;
         h[209] = 0x80;
     });
+    {
+        Fixture extended;
+        auto current=extended.pass();
+        auto& header=extended.capture.resources.at(2).bytes;
+        auto put=[&](size_t at,auto value){ std::memcpy(header.data()+at,&value,sizeof(value)); };
+        put(128+32,Word(0x4000+208));
+        put(128+40,uint16_t{4});
+        put(128+52,uint16_t{1});
+        put(184+10,uint16_t{0});
+        put(208,uint16_t{0x8020});
+        current.sh[12]=0xd000;
+        current.sh[13]=0;
+        extended.add(0xd000,{0x7000,16<<16,4,0x5204});
+        auto invoke=[&](bool retained=false) {
+            indexed_request::with_requests(extended.capture,current,[&](const auto&,const auto& ps,auto) {
+                check(ps.context.userData.size()==2 && ps.context.userData[0]==0xd000);
+                const auto& table=ps.context.memory.back();
+                check(table.guestAddress==0xd000 && table.bytes.size()==16);
+            },retained);
+        };
+        auto expect=[&](std::string_view reason, bool retained=false) {
+            try { invoke(retained); }
+            catch(const Error& e) {check(e.reason==reason);return;}
+            catch(const std::runtime_error& e) {check(e.what()==reason);return;}
+            check(false);
+        };
+        invoke();
+        expect("unsupported_indexed_stage_layout",true);
+        current.sh[13]=0x10000;
+        expect("invalid_indexed_extended_pointer");
+        current.sh[13]=0;
+        current.sh[12]+=2;
+        expect("invalid_indexed_extended_pointer");
+        current.sh[12]=0xd000;
+        extended.capture.resources.back().bytes.resize(8);
+        extended.add(0xd008,{4,0x5204});
+        expect("missing_indexed_extended_table");
+    }
     ordinary_draw();
     return 0;
 } catch (const Error& e) {
