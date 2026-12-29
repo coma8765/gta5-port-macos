@@ -72,6 +72,8 @@ class EbootAudit(unittest.TestCase):
         self.assertEqual(totals["accepted"], stats["lowered"])
         self.assertEqual(totals["rejected"], stats["unsupported"] + stats["cpuid"] + stats["ud2"])
         self.assertEqual(totals["trap_sites"], {"ud2": 1})
+        self.assertEqual(totals["checked_exits"], {"cpuid": 1, "ud2": 1})
+        self.assertEqual(totals["unsupported_sites"], 0)
         self.assertEqual(totals["undiscovered_bytes"], 1)
         sites = self.table("sites.csv")
         self.assertEqual([int(row["rx_offset_hex"], 16) for row in sites],

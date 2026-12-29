@@ -25,7 +25,7 @@ from functools import partial
 from pathlib import Path
 
 ROW = struct.Struct("<II")
-TRAPS = {"ud0", "ud1", "ud2", "int3"}
+TRAPS = {"ud0", "ud1", "ud2", "int", "int3"}
 BATCH = 1500
 HERE = Path(__file__).resolve().parent
 
@@ -343,6 +343,8 @@ def scan(root, img, folder, extend, jobs):
 
 
 def summarize(results, default_only=False):
+    import arm_native
+
     accepted, rejected, forms = Counter(), Counter(), Counter()
     for result in results:
         for scope, name, n in result["accepted"]:
@@ -354,6 +356,9 @@ def summarize(results, default_only=False):
                 forms[name, operands, why] += n
     decoded = sum(accepted.values()) + sum(rejected.values())
     traps = sum(rejected[m] for m in TRAPS)
+    # A selected older checkout may only distinguish CPUID and UD2.
+    exits = getattr(arm_native, "CHECKED_EXITS", ("cpuid", "ud2"))
+    checked = {m: rejected[m] for m in sorted(exits) if rejected[m]}
     steps = [r["default"] if default_only else r["extended"] or r["default"] for r in results]
     used = sum(step["discovered_bytes"] for step in steps)
     total = sum(step["image_bytes"] for step in steps)
@@ -362,6 +367,7 @@ def summarize(results, default_only=False):
                    rejected_only_mnemonics=len(rejected.keys() - accepted.keys()),
                    mixed_mnemonics=len(rejected.keys() & accepted.keys()),
                    trap_sites={m: rejected[m] for m in sorted(TRAPS) if rejected[m]},
+                   checked_exits=checked, unsupported_sites=sum(rejected.values()) - sum(checked.values()),
                    non_trap_rejections=sum(rejected.values()) - traps,
                    invalid_decodes=sum(s["invalid"] for s in steps),
                    indirect_transfers=sum(s["indirect"] for s in steps),

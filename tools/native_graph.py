@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 
 from fex_regions_aot import COND, LIMIT, X86_OP_IMM
+from native_strings import REPEATED
 
 MAX_NODES = 64
 MAX_GRAPHS = 768 // MAX_NODES
@@ -66,7 +67,7 @@ def _edges(seq, continuations):
     op, end = i.mnemonic, i.address + i.size
     if op == 'ret' and not out and cc is None:
         return 'ret', continuations.get(i.address, ())
-    if op == 'rep movsq' and not out and cc is None and i.bytes == b'\xf3\x48\xa5':
+    if op in REPEATED and not out and cc is None and i.bytes == REPEATED[op]:
         # Each iteration exits to a fresh budget/permission check at RIP.
         return 'indirect', ()
     if op in ('jmp', 'call') or op in COND:

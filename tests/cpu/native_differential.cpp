@@ -25,7 +25,7 @@ struct State {
     uint32_t flags{}, mxcsr{};
     uint64_t next{};
     uint16_t modified{};
-    alignas(8) std::array<uint8_t,128> bytes{};
+    alignas(16) std::array<uint8_t,128> bytes{};
     bool operator==(const State&) const = default;
 };
 struct Model : State {
@@ -282,9 +282,15 @@ int main() try {
             const unsigned dst = ((op.bytes[4] >> 3) & 7) | ((~op.bytes[1] & 128) >> 4);
             const bool update = op.bytes[0] == 0x48 && op.bytes[1] == 0xff &&
                                 (op.bytes[2] == 7 || op.bytes[2] == 15);
+            const bool atomic = std::strncmp(op.name,"lock ",5) == 0 || std::strncmp(op.name,"xchg ",5) == 0;
             for (unsigned k = 0; k < 64; ++k) {
                 Model m;
                 seed(m,u,rng,k,op.indirect,bit_ops,truncate64);
+                if (atomic && k != 62) {
+                    // Align both RDI and RDI+R8*8 for the widest update.
+                    m.r[7] = data + 32;
+                    check(uc_reg_write(u,UC_X86_REG_RDI,&m.r[7]));
+                }
                 if (op.fp_modes) {
                     m.scoped_ss = k % 8 != 6;
                     if (k == 60) m.mxcsr &= ~0x80u; // unmask invalid

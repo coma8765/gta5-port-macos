@@ -218,13 +218,13 @@ class Startup(unittest.TestCase):
 
     def test_unsupported_and_memory_fault_boundaries(self):
         # A supported prefix must side-exit at UD2. The later NOP can
-        # still be an independent entry. A LOCK operation stays outside
-        # native coverage. The load can fault after one completed NOP.
+        # still be an independent entry. The LOCK ADD is native. The
+        # load can fault after one completed NOP.
         self.evidence([(4096, 1, '90'), (8192, 3, '900f0b90'),
                        (12288, 1, 'f00107'), (16384, 2, '90488b07')])
         code = self.cli(*self.extended)
         self.assertEqual(spans(code), {4096: b'\x90', 8192: b'\x90', 8195: b'\x90',
-                                       16384: bytes.fromhex('90488b07')})
+                                       12288: bytes.fromhex('f00107'), 16384: bytes.fromhex('90488b07')})
         self.assertIn(8195, entries(code))
         self.assertNotIn(8193, entries(code))
         self.assertIn('m.commit(0x2001ULL, budget - 1)', code)

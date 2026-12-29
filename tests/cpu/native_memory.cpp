@@ -24,29 +24,45 @@ void check(bool ok, const char* message) {
 }
 
 void contention() {
+    using namespace ps5::cpu::integer;
     FexMemory memory;
     auto* p = memory.map(base, page, 6);
-    std::memset(p, 0, 8);
-    std::atomic<unsigned> ready{};
+    std::memset(p, 0, 12);
+    uint32_t probe = 1;
+    check(!locked_fetch<Fetch::add>(base, p+1, probe) &&
+          !locked_fetch<Fetch::add>(base+1, p, probe) && probe == 1, "unaligned host or guest");
+    std::atomic<unsigned> ready{}, published[2]{};
     auto increment = [&] {
         uint64_t observed = 0;
-        ++ready;
+        const unsigned self = ready++;
         while (ready != 2) std::this_thread::yield();
         for (unsigned i = 0; i < 1024;) {
             const auto old = observed;
-            check(ps5::cpu::integer::locked_cmpxchg(base, p, observed, old+1), "atomic grant");
+            check(locked_cmpxchg(base, p, observed, old+1), "atomic grant");
             if (observed == old) {
                 ++observed;
                 ++i;
             }
+        }
+        // The failed CAS must observe at least our own increment. Every
+        // peer increment it observes must also publish the preceding store.
+        for (unsigned i = 1; i <= 1024; ++i) {
+            published[self].store(i, std::memory_order_relaxed);
+            uint32_t ticket = 1, now = UINT32_MAX;
+            check(locked_fetch<Fetch::add>(base+8, p+8, ticket), "fetch add");
+            check(locked_cmpxchg(base+8, p+8, now, 0), "mismatched CAS");
+            check(now > ticket && now <= i + published[1-self].load(std::memory_order_relaxed),
+                  "locked update ordering");
         }
     };
     std::thread worker(increment);
     increment();
     worker.join();
     uint64_t total;
+    uint32_t tickets;
     std::memcpy(&total, p, 8);
-    check(total == 2048, "lost atomic update");
+    std::memcpy(&tickets, p+8, 4);
+    check(total == 2048 && tickets == 2048, "lost atomic update");
 }
 
 void boundaries() {

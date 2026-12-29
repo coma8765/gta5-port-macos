@@ -24,9 +24,17 @@ import native_moves
 import native_packed
 import native_frame
 import native_region
+import native_strings
+
+
+# The checked engine owns exception delivery, guest feature queries and
+# wait policy. None of these sites may appear in a native instruction span.
+CHECKED_EXITS = frozenset(('ud2', 'cpuid', 'int', 'int3', 'hlt', 'xgetbv', 'monitorx', 'mwaitx'))
 
 
 def lower(i, operand=None):
+    if i.mnemonic in CHECKED_EXITS:
+        raise Unsupported
     if not i.mnemonic.startswith('v'):
         return integer(i, operand)
     if i.mnemonic in native_moves.OPS:
@@ -126,7 +134,7 @@ def decoded_shape(shape, pc, instructions):
 
 
 def inventory(rows, count, *, allow_empty=False, image=None, stats=None, instructions=None):
-    ud2 = cpuid = 0
+    checked = dict(ud2=0, cpuid=0)
     base, shapes = candidates(rows, count, image=image)
     code, starts, observed = {}, set(), set()
     # Decode each publication separately so a short tail cannot borrow
@@ -153,15 +161,13 @@ def inventory(rows, count, *, allow_empty=False, image=None, stats=None, instruc
             try:
                 body, edges, cc = lower(i)
             except Unsupported:
-                # Deliberate exits stay outside the generated spans. UD2
-                # terminates discovery and CPUID uses the guest CPU model.
-                ud2 += i.mnemonic == 'ud2'
-                cpuid += i.mnemonic == 'cpuid'
+                if i.mnemonic in CHECKED_EXITS:
+                    checked[i.mnemonic] = checked.get(i.mnemonic, 0) + 1
                 starts.add(end)
                 continue
             instruction = i if instructions is not None else Instruction(pc, bytes(i.bytes), intern(i.mnemonic))
             code[pc] = (instruction, body, edges, cc)
-            if i.mnemonic == 'rep movsq':
+            if i.mnemonic in native_strings.REPEATED:
                 starts.add(pc)  # A fault or budget cut can resume the same REP.
             if edges != [end] or i.mnemonic == 'jmp':
                 starts.update(edges)
@@ -174,8 +180,8 @@ def inventory(rows, count, *, allow_empty=False, image=None, stats=None, instruc
     if any(pc+j in sizes or pc+j in targets for pc, size in sizes.items() for j in range(1, size)):
         raise ValueError('overlapping instructions')
     if stats is not None:
-        stats.update(lowered=len(code), ud2=ud2, cpuid=cpuid,
-                     unsupported=len(sizes)-len(code)-ud2-cpuid)
+        stats.update(lowered=len(code), **checked,
+                     unsupported=len(sizes)-len(code)-sum(checked.values()))
     del sizes, targets, shapes, bodies
     if not code and not allow_empty:
         raise ValueError('no compilable entries')
@@ -230,7 +236,7 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
     # canonicalizes partial registers, including ESP, BP and SPL.
     active, groups = {}, []
     delta = 0
-    for j, (i, *_) in enumerate(seq):
+    for j, (i, body, *_) in enumerate(seq):
         op, args = i.mnemonic, i.operands
         mem = [(k, a) for k, a in enumerate(args) if a.type == X86_OP_MEM]
         base = None
@@ -257,8 +263,11 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
             group['write'] |= write
             group['uses'].append((j, disp, pos, width))
         changed = {REG.get(i.reg_name(r)) for r in i.regs_access()[1]}
-        if op == 'lock cmpxchg':
-            changed.add(0)  # Capstone omits the implicit RAX write on mismatch.
+        if op.startswith('lock ') or op == 'xchg':
+            # Include implicit mismatch outputs and the parents of AH..BH,
+            # which are missing from Capstone's canonical register writes.
+            writes = native_region.modified(i, body)
+            changed.update(k for k in range(16) if writes & (1 << k))
         changed.update(REG.get(i.reg_name(a.reg)) for a in args if a.type == X86_OP_REG)
         if stack:
             # POP RSP is rejected by the lowerer. Exclude dual accesses

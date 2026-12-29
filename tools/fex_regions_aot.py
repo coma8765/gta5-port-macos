@@ -51,7 +51,13 @@ def lower(i, operand=None):
     end = i.address + i.size
     op = i.mnemonic
     args = i.operands
-    require(i.addr_size == 8 and not any(i.prefix))
+    require(i.addr_size == 8)
+    if any(i.prefix):
+        # The padded 64-bit direct CALL still pushes the end of the whole
+        # instruction. Do not accept ambiguous 66 E8 or an indirect form.
+        require(op == 'call' and i.size == 8 and i.bytes[:4] == b'\x66\x66\x48\xe8'
+                and i.imm_size == 4 and len(args) == 1 and args[0].type == X86_OP_IMM
+                and args[0].imm == end + int.from_bytes(i.bytes[4:], 'little', signed=True))
     require(all(a.size in (1, 4, 8) for a in args))
 
     def reg(r):

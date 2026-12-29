@@ -95,7 +95,61 @@ void budget_cuts(Engine& cpu) {
     }
 }
 
+void guest_control(Engine& cpu, Engine& ref) {
+    arm_native::Dispatcher table;
+    // INT imm8 (including vector 3), INT3, HLT, XGETBV, MONITORX and MWAITX.
+    struct Control { unsigned length; Reason reason; std::string_view detail; };
+    constexpr Control controls[]{
+        {2, Reason::fault, "unsupported_interrupt"}, {2, Reason::fault, "unsupported_interrupt"},
+        {1, Reason::service, "int3"}, {1, Reason::fault, "unexpected_halt"},
+        {3, Reason::budget, ""}, {3, Reason::fault, "invalid_instruction"},
+        {3, Reason::fault, "invalid_instruction"}
+    };
+    unsigned frame = 1;
+    for (unsigned k=0; k<std::size(controls); ++k) {
+        const auto& c = controls[k];
+        const auto pc = code+112+8*k;
+        check(!table.lookup(pc) && table.lookup(pc+c.length), "checked control boundary");
+        for (auto* engine : {&ref, &cpu}) engine->reset_thread(0,seed(pc,0));
+        const auto a = ref.run(0,1,unlimited);
+        const auto b = cpu.run(0,1,unlimited);
+        check(observe(a) == observe(b) && banks(ref) == banks(cpu), "guest control state");
+        const bool retry = c.detail == "invalid_instruction";
+        check(b.reason == c.reason && b.detail == c.detail && b.state.rip == (retry ? pc : pc+c.length),
+              "guest control exit");
+        cpu.profile_frame(++frame);
+        const auto x = ref.run(0,2,unlimited);
+        const auto y = cpu.run(0,2,unlimited);
+        check(observe(x) == observe(y) && banks(ref) == banks(cpu), "guest control resume");
+        check(retry ? observe(y) == observe(b) :
+              (y.reason == Reason::service && y.trap_pc == pc+c.length+3 && y.state.r11 == b.state.r11+1),
+              "guest exception or continuation");
+        cpu.profile_frame(++frame);
+    }
+
+    constexpr auto call = code+80, target = code+96;
+    check(table.lookup(call) && table.lookup(target) && !table.lookup(call+8), "padded CALL boundary");
+    const auto initial = seed(call,0);
+    for (auto* engine : {&ref, &cpu}) engine->reset_thread(0,initial);
+    for (auto budget : {1, 3}) {
+        const auto a = ref.run(0,budget,unlimited);
+        const auto b = cpu.run(0,budget,unlimited);
+        check(observe(a) == observe(b) && banks(ref) == banks(cpu), "padded CALL state");
+        if (budget == 1) {
+            check(b.reason == Reason::budget && b.state.rip == target &&
+                  b.state.rsp == initial.rsp-8, "padded CALL target");
+            for (auto* engine : {&ref, &cpu}) {
+                std::array<uint8_t,8> bytes{};
+                engine->read(b.state.rsp,bytes);
+                check(std::bit_cast<uint64_t>(bytes) == call+8, "padded CALL return address");
+            }
+        } else check(b.reason == Reason::service && b.trap_pc == call+8 &&
+                     b.state.rsp == initial.rsp && b.state.r11 == initial.r11+1, "padded CALL return");
+    }
+}
+
 void checked_exits(Engine& cpu, Engine& ref) {
+    guest_control(cpu, ref);
     constexpr auto start = code + 16, cpuid = start + 3, trap = cpuid + 5;
     arm_native::Dispatcher table;
     check(table.lookup(start) && !table.lookup(cpuid) && table.lookup(cpuid+2) &&

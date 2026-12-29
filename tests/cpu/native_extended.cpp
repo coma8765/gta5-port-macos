@@ -138,23 +138,24 @@ int main() try {
             }
             // Last legal operand, then crossing and inaccessible addresses.
             s.r[7] = end-e.width + (k == 28 ? 1 : k == 29 ? e.width : 0);
-            const bool atomic = e.op == "lock cmpxchg" || e.op == "xchg";
+            const bool atomic = e.op.starts_with("lock ") || e.op == "xchg";
             const bool streaming = e.op.starts_with("vmovnt");
             const bool masked = e.op == "vmaskmovps" || e.op == "vpmaskmovd" || e.op == "vpmaskmovq";
             const bool aligned = streaming || e.op == "vmovdqa" || e.op == "vmovaps" || e.op == "vmovapd";
-            if (e.op == "lock cmpxchg" && k%2 == 0 && k != 30) {
+            if (e.op.starts_with("lock cmpxchg") && k%2 == 0 && k != 30) {
                 // Unicorn clears high RAX even on success. Cover the high
                 // bits independently in test_native_integer.
                 if (e.width == 4) s.r[0] = uint32_t(s.r[0]);
-                std::memcpy(s.page.data()+4096-e.width,&s.r[0],e.width);
+                const uint64_t expected[]{s.r[0],s.r[2]};
+                std::memcpy(s.page.data()+4096-e.width,expected,e.width);
             }
-            if (e.op == "inc" || e.op == "dec") {
+            if (e.op == "inc" || e.op == "dec" || e.op == "lock inc" || e.op == "lock dec") {
                 const auto sign = 1ULL << (8*e.width-1);
                 const uint64_t values[]{0,1,15,16,sign-1,sign,UINT64_MAX};
                 std::memcpy(s.page.data()+4096-e.width,&values[(k/2)%7],e.width);
             }
             // For YMM, 16-byte alignment alone is insufficient.
-            const bool misaligned = k == 27 && e.width && (atomic || aligned);
+            const bool misaligned = k == 27 && e.width > 1 && (atomic || aligned);
             if (misaligned) s.r[7] -= e.width == 32 ? 16 : 1;
             uint8_t cancel = k == 31;
             bool decline = cancel || misaligned || (e.width && !e.relative && (k == 28 || k == 29));
