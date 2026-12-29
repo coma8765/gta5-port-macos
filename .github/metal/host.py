@@ -12,7 +12,7 @@ root = Path.home() / 'ps5-metal-ci'
 launch = root / 'launch'
 game = Path.home() / 'awbench'
 os.umask(0o077)
-os.environ['PATH'] = str(root/'classic/bin') + ':/usr/bin:/bin:/usr/sbin:/sbin'
+os.environ['PATH'] = str(root/'native/bin') + ':/usr/bin:/bin:/usr/sbin:/sbin'
 
 
 def run(args, cwd, deadline, output=sp.DEVNULL):
@@ -24,6 +24,13 @@ def run(args, cwd, deadline, output=sp.DEVNULL):
             os.killpg(proc.pid, signal.SIGKILL)
             raise
         if status:
+            if output != sp.DEVNULL:
+                try:
+                    output.flush()
+                    report = json.loads(Path(output.name).read_text())
+                    print('Launch stopped', report.get('reason'), report.get('submissions_returned'), flush=True)
+                except (OSError, ValueError):
+                    pass
             raise RuntimeError('exit ' + str(status))
 
 
@@ -35,8 +42,8 @@ def capture(key, mode, deadline):
         work = Path(tmp)
         count = 1010 if video else 963
         with (work/'result.json').open('wb') as output:
-            run([root/'classic/ps5_live', game/'input.ffpfsc', '--execute-launch',
-                 '--shader-library', game/'shaders', '--headless-audio', '--realtime-frames',
+            run([root/'native/ps5_live', game/'input.ffpfsc', '--execute-launch', '--native-arm64',
+                 '--shader-library', game/'cpu-game-library-599def1', '--headless-audio', '--realtime-frames',
                  str(count), '--realtime-samples', 'frames',
                  '--realtime-gameplay', 'obs'], work, deadline, output)
         report = json.loads((work/'result.json').read_text())
@@ -81,7 +88,7 @@ def serve(key, mode):
             stage = 'Animal Well launch or capture'
             reply['file'] = capture(key, mode, start+265)
             frames = 'frames 963–1010 at 24 fps' if mode == 'video' else 'frame 963'
-            reply['message'] += ' Animal Well · guarded Unicorn reference 25ff3add · ' + frames + '.'
+            reply['message'] += ' Animal Well · native ARM64 reference e5475d8d · ' + frames + '.'
         reply['ok'] = True
     except Exception as exc:
         reply['message'] = stage + ' failed (' + type(exc).__name__ + ').'

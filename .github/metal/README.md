@@ -65,22 +65,22 @@ the trusted reference runtime and the Mac's private game and shader library.
 
 ## Private reference installation
 
-Keep the image and matching precompiled shader library at
-`~/awbench/input.ffpfsc` and `~/awbench/shaders` on the Mac. The capture
-runtime uses the guarded Unicorn ARM64 Release reference at `25ff3add`.
-It runs offscreen at 3840 × 2160, with a scripted menu input and silent
-audio. The video plays samples 963 through 1010 at a fixed rate. It does not
-represent measured gameplay speed. The separate CPU benchmark is unchanged.
+The reference is e5475d8d with an untrained native ARM64 header built from
+the private image. Keep the game in `~/awbench/input.ffpfsc` and its indexed
+shader library in `~/awbench/cpu-game-library-599def1` on the Mac. Run
+offscreen at 3840 × 2160 with a scripted menu input and silent audio.
+The video plays frames 963 through 1010 at a fixed rate. It does not
+represent measured gameplay speed.
 
-Use a disposable checkout of the reference revision. Replace
-`@CAPTURE_ROOT@` in capture.patch with the absolute path of the Mac's
-classic directory, then apply the patch with git apply. Set PS5_CPU=ON,
-CMAKE_BUILD_TYPE=Release, CPU_INCLUDE and CPU_LIBRARY to the checked
-Unicorn v3 headers and static library. Set PS5_STB_VORBIS_FILE to the
-pinned stb_vorbis.c required by src/runtime/targets.cmake even with silent
-audio. Build ps5_live and stage its same-build controls, fixtures, tests and
-CTest manifest in classic. Resolve test paths against this directory. Put
-ctest and ld.lld in classic/bin. The patch selects the requested frames and
-keeps the 14 tests, cold launches, cancellations and scheduling cases while
-omitting the two synthetic throughput benchmarks. Keep the original benchmark
-installation separate. Never commit the private bundle.
+In a disposable checkout of that revision apply capture.patch to use the
+existing correctness-only CPU qualification for captures. This retains the
+startup tests, cold launches, cancellations and scheduling cases, skipping
+the two synthetic throughput benchmarks. Configure a Release build with
+PS5_CPU, PS5_SSH_BENCH and PS5_SOURCE_SMEM_COLLECTOR enabled. Set
+PS5_STB_VORBIS_FILE to the pinned stb_vorbis.c required by
+src/runtime/targets.cmake even for silent audio. Enable PS5_FEXCORE and
+PS5_FEX_CHECKED_IR, turn off PS5_CPU_AUTO_PGO and set PS5_ARM_NATIVE_HEADER
+to the statically generated header. Build ps5_live and run
+`python3 stage.py SOURCE BUILD DESTINATION` from this directory.
+Install the resulting directory as `~/ps5-metal-ci/native`. Keep all
+title-specific outputs private.
