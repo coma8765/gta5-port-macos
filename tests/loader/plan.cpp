@@ -665,34 +665,40 @@ static void check_scoped_services(const fs::path& root) {
     auto trial = [&](const char* name) {
         return build({{"eboot.bin", load(root / name)}}, options);
     };
-    const auto plan = trial("services");
-    check(plan.blockers.empty() && plan.bindings.size() == 2);
-    check(plan.stateless_dependencies == std::set<std::string>{
-        "libSceRemoteplay.prx", "libSceRtc.prx", "libSceAudio3d.prx", "libSceRandom.prx"});
-    for (const auto& b : plan.bindings)
-        check(b.required.module == "libSceRemoteplay.prx" && b.required.version == "257/1" &&
-              b.decision == BindingDecision::deferred && b.deferred && !b.selected && !b.value &&
-              b.reason == "unresolved_symbol");
+    auto lazy = [&](const char* fixture, const char* service) {
+        const auto plan = trial(fixture);
+        check(plan.blockers.empty() && plan.bindings.size() == 2);
+        check(plan.stateless_dependencies == std::set<std::string>{
+            service, "libSceRtc.prx", "libSceAudio3d.prx", "libSceRandom.prx"});
+        for (const auto& b : plan.bindings)
+            check(b.type == 7 && b.required.module == service && b.required.version == "257/1" &&
+                  b.decision == BindingDecision::deferred && b.deferred && !b.selected && !b.value &&
+                  b.reason == "unresolved_symbol");
+    };
+    lazy("services", "libSceRemoteplay.prx");
+    lazy("rudp", "libSceRudp.prx");
     const auto rtc = trial("services-rtc");
     check(rtc.blockers.empty() && std::ranges::any_of(rtc.bindings, [](const auto& b) {
         return b.required.module == "libSceRtc.prx" && b.selected && b.selected->address == 0x71000000;
     }));
-    for (auto name : {"services-now", "services-data", "services-audio"})
+    for (auto name : {"services-now", "services-data", "services-audio",
+                      "rudp-unused", "rudp-data", "rudp-now"})
         check(trial(name).blockers.at(0) == "unsupported_native_startup");
     check(trial("services-cross").blockers.at(0) == "module_mismatch");
-    for (auto name : {"libSceRemoteplay.prx", "libSceRtc.prx", "libSceAudio3d.prx"}) {
+    for (auto name : {"libSceRemoteplay.prx", "libSceRtc.prx", "libSceAudio3d.prx", "libSceRudp.prx"}) {
+        const auto fixture = std::string_view(name) == "libSceRudp.prx" ? "rudp" : "services";
         auto& catalog = options.native_dependencies;
         auto dep = std::ranges::find(catalog, name, &NativeDependency::dependency);
         check(dep != catalog.end());
         ++dep->module_bits;
-        check(trial("services").blockers.at(0) == "version_mismatch");
+        check(trial(fixture).blockers.at(0) == "version_mismatch");
         --dep->module_bits;
         auto guest = load(root / name);
         guest[7] = 9;
         guest[8] = 2;
         guest[16] = 0x18;
         guest[17] = 0xfe;
-        check(build({{"eboot.bin", load(root / "services")}, {"sce_module/" + std::string(name), guest}},
+        check(build({{"eboot.bin", load(root / fixture)}, {"sce_module/" + std::string(name), guest}},
                     options).blockers.at(0) == "ambiguous_dependency");
     }
 }
