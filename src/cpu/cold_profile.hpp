@@ -39,7 +39,7 @@ private:
     Site other{0,0,&forms[Form{}]};
     Site* current{};
     Reason reason{unknown};
-    bool retry{};
+    bool retry{}, saw_frame{};
 public:
     // Called only on a real compile, before recording the checked attempt.
     // A first visit is per session, even when the text epoch changes.
@@ -89,8 +89,8 @@ public:
         if (retired) select(nullptr,unknown);
         return (*site.group)[kind];
     }
-    void snapshot(uint64_t frame, Scale ns, bool timed) const {
-        if (frame!=1 && frame!=1821 && frame!=1940) return;
+private:
+    void report_groups(uint64_t frame, Scale ns, bool timed) const {
         static constexpr const char* names[]{"semantics","prefix","memory","alignment","target","vector","capacity","unknown"};
         static_assert(std::size(names)==count);
         // Independently sum the site ledger for reconciliation with the
@@ -101,21 +101,37 @@ public:
             all.retired+=site.total.retired;
             all.ticks+=site.total.ticks;
         }
-        std::fprintf(stderr,"ARM_CHECKED_TOTAL %llu %llu %llu %llu %d\n",
-                     frame,all.calls,all.retired,ns(all.ticks),timed);
+        char label[48]="ARM_CHECKED_TERMINAL_FORM";
+        if (frame) {
+            std::fprintf(stderr,"ARM_CHECKED_TOTAL %llu %llu %llu %llu %d\n",
+                         frame,all.calls,all.retired,ns(all.ticks),timed);
+            std::snprintf(label,sizeof(label),"ARM_CHECKED_FORM %llu",frame);
+        } else {
+            if (!all.calls) return;
+            std::fprintf(stderr,"ARM_CHECKED_TERMINAL_TOTAL %llu %llu %llu\n",
+                         all.calls,all.retired,ns(all.ticks));
+        }
         for (const auto& [form,group]:forms) for (unsigned i=0;i<count;++i) {
             const auto& r=group[i];
             if (!r.calls) continue;
-            std::fprintf(stderr,"ARM_CHECKED_FORM %llu %s %u %s %s %llu %llu %llu %llu %llu\n",
-                         frame,form.family.data(),form.bits,form.address.data(),names[i],
+            std::fprintf(stderr,"%s %s %u %s %s %llu %llu %llu %llu %llu\n",
+                         label,form.family.data(),form.bits,form.address.data(),names[i],
                          r.calls,r.retired,ns(r.ticks),r.retries,r.invalidated);
-            if (r.cycle_calls)
+            if (frame && r.cycle_calls)
                 std::fprintf(stderr,"ARM_CHECKED_CYCLE_FORM %llu %s %u %s %s %llu %llu %llu\n",
                              frame,form.family.data(),form.bits,form.address.data(),names[i],
                              r.cycle_calls,r.cycle_retired,ns(r.cycle_ticks));
         }
     }
+public:
+    void snapshot(uint64_t frame, Scale ns, bool timed) {
+        if (!frame) return;
+        saw_frame=true;
+        if (frame==1 || frame==1821 || frame==1940) report_groups(frame,ns,timed);
+    }
     void report_sites(Scale ns) const {
+        // Only teardown before the first frame needs a substitute ledger.
+        if (!saw_frame) report_groups(0,ns,false);
         auto emit=[&](const Site& site) {
             const auto& t=site.total;
             if (t.calls && observer) std::fprintf(stderr,"ARM_CHECKED_SITE %llu %llu %llu %llu\n",
