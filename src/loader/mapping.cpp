@@ -214,12 +214,13 @@ static Mapping main_mapping(std::string entry, Module module) {
     return {std::move(entry), std::move(module), bias, {}, {}};
 }
 
-Mapping inspect_main(std::string entry, std::span<const uint8_t> file) {
+Mapping inspect_main(std::string entry, std::span<const uint8_t> file, NativeImports* evidence) {
     // Scoped inspection also rejects duplicate relocation tags and table aliasing.
     NativeImports imports;
     auto image = main_mapping(std::move(entry), inspect_scoped(file, imports));
     validate(image, {});
     validate_writes(image);
+    if (evidence) *evidence = std::move(imports);
     return image;
 }
 

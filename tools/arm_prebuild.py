@@ -97,8 +97,9 @@ def read_seeds(path):
                        sources=Counter(source for _, source in seeds))
 
 
-def generate(rx, base, entry, header, stats, *, seeds):
+def generate(rx, base, entry, header, stats, callbacks, *, seeds):
     import arm_native
+    from arm_pointers import pointers
     original = sys.argv
     try:
         sys.argv = ['arm_native.py', '--static', str(rx), '--base', str(base),
@@ -106,7 +107,9 @@ def generate(rx, base, entry, header, stats, *, seeds):
         if stats:
             sys.argv.append('--dispatch-stats')
         with contextlib.redirect_stdout(sys.stderr):
-            arm_native.main(seeds=seeds)
+            slots = {int(slot): reg for slot, reg in
+                     (line.split() for line in callbacks.read_text().splitlines())}
+            arm_native.main(seeds=seeds, providers=(pointers(slots),))
     except (SystemExit, ValueError) as exc:
         raise Failure('static_generation_failed') from exc
     finally:
@@ -136,7 +139,8 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds):
     compile_args, link, macro = args
     header, obj, worker = stage / 'program.hpp', stage / 'owner.o', stage / 'ps5_live'
     start = time.monotonic_ns()
-    generate(rx, base, entry, header, '-DPS5_ARM_DISPATCH_STATS' in compile_args, seeds=seeds)
+    generate(rx, base, entry, header, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
+             stage / 'callbacks', seeds=seeds)
     result['emit_ms'] = elapsed(start)
     start = time.monotonic_ns()
     compile_args = compile_args.copy()
@@ -168,13 +172,16 @@ def prepare(build, source, result):
         stage = Path(temp)
         rx = stage / 'image'
         start = time.monotonic_ns()
+        callbacks = stage / 'callbacks'
         metadata = stage / 'seeds'
-        coords = run([build / 'ps5_native_text', source, rx, '--seeds', metadata], build, 'static_image_failed')
+        coords = run([build / 'ps5_native_text', source, rx, '--callbacks', callbacks,
+                      '--seeds', metadata], build, 'static_image_failed')
         base, entry = map(int, coords.split())
         seeds, result['metadata'] = read_seeds(metadata)
         result['extract_ms'] = elapsed(start)
         identity = fingerprint(build, args)
-        key = hashlib.sha256(json.dumps([identity, base, entry, digest(rx), digest(metadata)]).encode()).hexdigest()
+        inputs = [identity, base, entry, digest(rx), digest(callbacks), digest(metadata)]
+        key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
         slot = directory / key
         with open(directory / (key + '.lock'), 'a', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

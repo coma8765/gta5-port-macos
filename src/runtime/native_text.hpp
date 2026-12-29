@@ -27,7 +27,8 @@ struct NativeText {
 
 // The picker pins the entire file. The owner validates the effective RX bytes
 // again at admission. Both digests derive from the same bounded snapshot.
-inline NativeText native_text(const content::Tree& tree, std::optional<std::string_view> selected = {}) {
+inline NativeText native_text(const content::Tree& tree, std::optional<std::string_view> selected = {},
+                              loader::NativeImports* imports = nullptr) {
     const auto entry = content::describe(tree).entry;
     NativeText text;
     text.snapshot = read_entry_snapshot(tree, entry);
@@ -35,7 +36,7 @@ inline NativeText native_text(const content::Tree& tree, std::optional<std::stri
     text.executable_sha256 = source_sha256(file);
     if (selected && *selected != text.executable_sha256)
         throw std::runtime_error("selected_executable_changed");
-    text.image = loader::inspect_main(entry, file);
+    text.image = loader::inspect_main(entry, file, imports);
     const auto& image = text.image;
     text.entry = image.bias + image.module.entry;
     uint64_t remaining = 64u << 20;

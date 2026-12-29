@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "services/callback_nids.hpp"
 #include "services/libc_binding.hpp"
 
 #include <bit>
@@ -11,7 +12,6 @@ namespace ps5::services {
 inline constexpr auto thread_attr_init_nid = "nsYoNRywwNg";
 inline constexpr auto thread_attr_stack_nid = "UTXzJbWhhTE";
 inline constexpr auto thread_attr_destroy_nid = "62KCwEMmzcM";
-inline constexpr auto thread_create_nid = "6UgtwV+0zb4";
 inline constexpr uint32_t thread_eagain = 0x80020023u;
 
 inline bool thread_attr_init_binding(const loader::Binding& binding, uint64_t trap) {
