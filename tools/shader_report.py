@@ -28,6 +28,15 @@ REASONS = {
     "realtime_export_startup_timeout", "realtime_prewarm_identity_mismatch", "ordered_draw_artifact_unavailable",
     "ordered_frame_artifact_identity_mismatch", "ordered_metal_pack_capture_mismatch",
     "missing_ordered_draw_artifact", "extra_ordered_draw_artifact", "compiled_draw_packet_mismatch",
+    "empty_realtime_shader_index", "invalid_realtime_shader_index", "invalid_realtime_shader_index_key",
+    "duplicate_realtime_shader_index_key", "realtime_shader_index_entry_limit", "realtime_shader_file_size",
+    "realtime_shader_source_draw_count", "realtime_shader_source_not_live", "invalid_realtime_shader_empty_source",
+    "invalid_realtime_prewarm_digest", "conflicting_realtime_shader_library", "missing_realtime_shader_library",
+    "expected_owned_realtime_shader", "invalid_shader_projection_packet", "missing_linear_sampled_backing",
+    "ordered_execution_failed", "shader_batch_size", "shader_queue_closed", "shader_queue_timeout",
+    "shader_store_create", "shader_store_read", "shader_store_publish", "shader_store_size",
+    "invalid_window_shader_workspace", "window_shader_config_write_failed", "export_poll_failed",
+    "export_spawn_actions", "export_spawn_attributes",
 }
 
 

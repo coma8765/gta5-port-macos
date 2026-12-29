@@ -105,6 +105,18 @@ class ShaderReportTests(unittest.TestCase):
         self.assertEqual((failed["pipeline_failures"], failed["completed_draws"]), (1, 4))
         self.assertEqual(failed["first_failure"]["sequence"], 2)
 
+    def test_setup_and_replay_failures_before_first_completed_draw(self):
+        setup = summary(["RT_SHADER_FAILURE 0 stage=setup reason=realtime_shader_index_entry_limit"])
+        self.assertEqual(setup["status"], "failed")
+        self.assertEqual(setup["first_failure"], dict(sequence=0, draw=None, stage="setup",
+                                                     reason="realtime_shader_index_entry_limit"))
+        replay = summary(["RT_SHADER_LOOKUP 1 prepared=3 memory=0 restored=0 missing=0 lookup_us=7",
+                          "RT_SHADER_FAILURE 1 stage=replay reason=missing_linear_sampled_backing draw=1", END])
+        self.assertEqual(replay["lookups"]["prepared"], 3)
+        self.assertEqual(replay["first_failure"]["reason"], "missing_linear_sampled_backing")
+        self.assertTrue(replay["before_first_draw"])
+        self.assertIsNone(replay["completed_draws"])
+
     def test_truncation_missing_measurements_and_redaction(self):
         for rows in ([], [MISS, QUEUE], ['RT_FRAME {"status":"gpu_completed"}'], ['{"live_index":true}']):
             report = summary(rows)
