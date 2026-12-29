@@ -13,5 +13,5 @@ control.write_text(control.read_text().replace('${CMAKE_CURRENT_LIST_DIR}', '$EN
 sampling = dest/'fixtures/sampling.profile'
 data = re.sub(r'^sample .*\n', '', sampling.read_text(), flags=re.MULTILINE)
 lines = data.splitlines()
-lines.insert(2, 'sample 963 1010')
+lines.insert(2, 'sample 963 980')
 sampling.write_text('\n'.join(lines) + '\n')

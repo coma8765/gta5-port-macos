@@ -40,7 +40,7 @@ def capture(key, mode, deadline):
     out.mkdir(parents=True)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         work = Path(tmp)
-        count = 1010 if video else 963
+        count = 980 if video else 963
         with (work/'result.json').open('wb') as output:
             run([root/'native/ps5_live', game/'input.ffpfsc', '--execute-launch', '--native-arm64',
                  '--shader-library', game/'cpu-game-library-599def1', '--headless-audio', '--realtime-frames',
@@ -56,11 +56,11 @@ def capture(key, mode, deadline):
         if video:
             name = 'launch.mp4'
             args += ['-f', 'image2', '-vcodec', 'rawvideo', '-pixel_format', 'rgba',
-                     '-video_size', '3840x2160', '-framerate', '24', '-start_number', '963',
-                     '-i', 'frames/%d.rgba', '-vf', 'scale=1280:720', '-frames:v', '48',
+                     '-video_size', '3840x2160', '-framerate', '12', '-start_number', '963',
+                     '-i', 'frames/%d.rgba', '-vf', 'scale=1280:720', '-frames:v', '18',
                      '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
                      '-movflags', '+faststart']
-            for n in range(963, 1011):
+            for n in range(963, 981):
                 if (work/f'frames/{n}.rgba').stat().st_size != frame.stat().st_size:
                     raise RuntimeError('incomplete clip')
         else:
@@ -86,7 +86,7 @@ def serve(key, mode):
         if mode != 'check':
             stage = 'Animal Well launch or capture'
             reply['file'] = capture(key, mode, start+265)
-            frames = 'frames 963–1010 at 24 fps' if mode == 'video' else 'frame 963'
+            frames = 'frames 963–980 at 12 fps' if mode == 'video' else 'frame 963'
             reply['message'] += ' Animal Well · native ARM64 reference e5475d8d · ' + frames + '.'
         reply['ok'] = True
     except Exception as exc:

@@ -7,7 +7,7 @@ Physical Metal workflow runs on open, reopen and push. Apply one label at a time
 | --- | --- |
 | `metal-check` | Repeat texture copy and Metal scene readback |
 | `metal-photo` | Also launch Animal Well offscreen and save a PNG |
-| `metal-video` | Also launch and encode 48 consecutive frames at 24 fps |
+| `metal-video` | Also launch and encode 18 consecutive frames at 12 fps |
 
 The bot posts a new result, folds older results of that kind and removes
 the request label. If a job is cancelled before reporting, remove the label
@@ -71,7 +71,9 @@ shader library in `~/awbench/cpu-game-library-599def1` on the Mac. Run
 offscreen at 3840 × 2160 with neutral input and silent audio.
 This captures a launch and does not assert parity with the separate scripted
 gameplay benchmark or send a menu selection.
-The video plays frames 963 through 1010 at a fixed rate. It does not
+The installed library covers the neutral launch through frame 980. A longer
+run requests an additional shader compiler at frame 981.
+The video plays frames 963 through 980 at a fixed rate. It does not
 represent measured gameplay speed.
 
 In a disposable checkout of that revision apply capture.patch to use the
