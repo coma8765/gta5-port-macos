@@ -13,9 +13,17 @@ namespace ps5::runtime::live_profile {
 class IndexedPassMemory {
     ScopedWriteSet& journal;
     const gpu::IndexedAttachment& target;
+    size_t draw;
 public:
-    IndexedPassMemory(ScopedWriteSet& writes, const gpu::IndexedAttachment& attachment)
-        : journal(writes), target(attachment) {}
+    IndexedPassMemory(ScopedWriteSet& writes, const gpu::IndexedAttachment& attachment, size_t offset=0)
+        : journal(writes), target(attachment), draw(offset) {}
+    void stream_array(gpu::Word slot, const std::array<gpu::Word,8>& descriptor, auto&& upload) const {
+        const auto range=gpu::indexed_standard_input(descriptor,draw).plane;
+        for (auto r : {target.color,target.keys})
+            if (r.bytes && range.address < r.address+r.bytes && r.address < range.address+range.bytes)
+                throw std::runtime_error("indexed_pass_self_alias");
+        journal.stream_array({draw,slot,descriptor},upload);
+    }
     void read_ordered_image(uint64_t address, std::span<uint8_t> data) const {
         gpu::check_resource_range(address,data.size());
         for (auto r : {target.color,target.keys})
@@ -139,7 +147,7 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
         previous_rg.reset();
         if (size > (4u<<20)) throw gpu::Error{"indexed_pass_plane_limit",pass.draw};
         auto draw = [&](std::span<const uint8_t> initial) {
-            const IndexedPassRequest request{capture,pass,ordinal,target,initial,{journal,target},
+            const IndexedPassRequest request{capture,pass,ordinal,target,initial,{journal,target,pass.draw},
                 [&](const gpu::CompiledDraw& compiled) {
                     return bind_indexed_dcc_sample(capture,descriptor,plan,ordinal,pass,compiled,samples,journal);
                 }};
