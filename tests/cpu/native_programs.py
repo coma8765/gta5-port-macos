@@ -20,6 +20,9 @@ def generate(path, pc, value, hints, *, bridge=False):
         # Compiled NOP, isolated NOP prefix, crossing CALL, NOP continuation and RET callee.
         rows += [dict(pc=pc+8189, hex='90', retired=1), dict(pc=pc+8196, hex='90', retired=1),
                  dict(pc=pc+8200, hex='c3', retired=1)]
+        # A direct CALL to the RET on the third page, across two mappings.
+        call = b'\xe8' + (8200 - 85).to_bytes(4, 'little')
+        rows.append(dict(pc=pc+80, hex=call.hex(), retired=1))
         # Enter the graph root through an ordinary JMP as well as by lookup.
         # A denied second store can retry per operand only on the owner path.
         from native_graph import Block, Graph

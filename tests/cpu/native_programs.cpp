@@ -1,6 +1,7 @@
 // Exercise the real generated entry tables without a JIT or guest assets.
 #include "cpu/arm_native.hpp"
 #include "cpu/native_threads.hpp"
+#include <CommonCrypto/CommonDigest.h>
 #include <cstring>
 #include <stdexcept>
 
@@ -19,10 +20,10 @@ struct Session {
     uint8_t* code;
     uint8_t *extra, *tail, *last;
 
-    explicit Session(unsigned permissions = 5, bool split = false)
+    explicit Session(unsigned permissions = 5, bool split = false, unsigned tail_permissions = 5)
         : code(memory.map(shared - 4095, 8192, permissions) + 4095),
           extra(memory.map(other, split ? 4096 : 12288, 5)),
-          tail(split ? memory.map(other + 4096, 8192, 5) : extra + 4096),
+          tail(split ? memory.map(other + 4096, 8192, tail_permissions) : extra + 4096),
           last(tail + 4096) {}
 
     void load(uint8_t value, bool third = false) {
@@ -33,6 +34,9 @@ struct Session {
         extra[62] = 0xeb; // JMP to the graph root at +64.
         constexpr uint8_t stores[]{0x48,0x89,0x06,0x48,0x89,0x46,0x08,0xeb,0x00,0xff,0xe2};
         std::memcpy(extra + 64, stores, sizeof(stores));
+        extra[80] = 0xe8;
+        constexpr uint32_t displacement = 8200 - 85;
+        std::memcpy(extra + 81, &displacement, sizeof(displacement));
         extra[4094] = 0x90;
         extra[4095] = 0xc5;
         tail[0] = 0xfa;
@@ -225,6 +229,81 @@ struct Session {
     }
 };
 
+void library_checks() {
+    using namespace arm_native;
+    Session session(5, true);
+    session.load(44, true);
+    auto& memory = session.memory;
+    auto image = [&](uint64_t base, uint32_t size) {
+        Image result{base, size};
+        CC_SHA256(memory.text(base), size, result.sha256.data());
+        return result;
+    };
+    auto owner = Dispatcher::linked_programs().back();
+    owner.descriptor.image = image(other, 4096);
+    const Image library = image(other + 4099, 8201 - 4099);
+    owner.libraries = {&library, 1};
+    // The optional page bridges include a span crossing the gap between
+    // allocations. Its bytes match but no one image owns that instruction.
+    auto admitted = [&](Program p) {
+        return Dispatcher(std::make_shared<Program>(p)).admit(memory);
+    };
+    check(!admitted(owner), "cross-image bridge admitted");
+    owner.bridges = {};
+    owner.bridge_text = {};
+    Dispatcher d(std::make_shared<Program>(owner));
+    constexpr uint64_t stack = 0x300000;
+    memory.map(stack, 4096, 6);
+    check(d.admit(memory), "disjoint owner images rejected");
+    uint64_t regs[16]{};
+    regs[4] = stack + 8;
+    uint8_t lo[256]{}, hi[256]{}, cancel{};
+    Bank bank{regs, lo, hi, other + 80, 2, 0, 2, 0x1f80, true};
+    check(d.run(bank, memory, other + 85, 0, cancel, false, false, nullptr,
+                [](void*, Bank&) { return false; }) == arm_native::Exit::stop &&
+          !bank.left && regs[4] == stack + 8, "library CALL and RET");
+
+    for (auto byte : {session.extra + 512, session.tail + 512}) {
+        *byte ^= 1;
+        memory.bump_text_epoch();
+        check(!d.current(memory) && !d.lookup(other) && !d.lookup(other + 8200),
+              "changed image gap retained owner");
+        *byte ^= 1;
+        memory.bump_text_epoch();
+        check(d.current(memory), "restored owner images rejected");
+    }
+    auto candidate = owner;
+    const Image whole = Dispatcher::linked_programs().back().descriptor.image;
+    candidate.descriptor.image = image(shared, 5);
+    candidate.libraries = {&whole, 1};
+    check(!admitted(candidate), "library assembled from split allocations");
+    candidate = owner;
+    std::array<Image, 128> excess{};
+    for (size_t i = 0; i < excess.size(); ++i) excess[i] = {other + 8192 + i, 1};
+    candidate.libraries = excess;
+    check(!candidate.compatible(), "library count exceeded loader limit");
+    candidate = owner;
+    candidate.descriptor = {};
+    check(!candidate.compatible(), "non-owner accepted libraries");
+    candidate = owner;
+    const Image duplicate[]{library, library};
+    candidate.libraries = duplicate;
+    check(!candidate.compatible(), "overlapping libraries");
+    const Image overlap[]{owner.descriptor.image};
+    candidate.libraries = overlap;
+    check(!candidate.compatible(), "library overlaps main");
+    Image invalid = library;
+    candidate.libraries = {&invalid, 1};
+    invalid.size = UINT64_MAX;
+    check(!candidate.compatible(), "overflowing library");
+    invalid = library;
+    invalid.sha256[0] ^= 1;
+    check(!admitted(candidate), "wrong library digest");
+    Session writable(5, true, 7);
+    writable.load(44, true);
+    check(!Dispatcher(std::make_shared<Program>(owner)).admit(writable.memory), "writable library");
+}
+
 void interface_checks() {
     using namespace arm_native;
     Session session;
@@ -276,6 +355,7 @@ void interface_checks() {
 
 int main() {
     interface_checks();
+    library_checks();
     Session writable(7);
     writable.load(11);
     writable.fallback(); // Matching bytes in writable memory cannot qualify.

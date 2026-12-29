@@ -47,6 +47,9 @@ struct Program {
     std::span<const Entry> bridges{};
     ProgramDescriptor descriptor{};
     std::span<const Relocation> relocations{};
+    // Borrowed from the same linked owner. The serialized descriptor still
+    // identifies the main image, independent of these guest libraries.
+    std::span<const Image> libraries{};
 
     bool compatible() const;
     bool matches(std::span<const Span>, FexMemory&) const;
