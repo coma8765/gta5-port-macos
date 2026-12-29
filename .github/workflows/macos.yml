@@ -6,10 +6,6 @@ on:
     branches: [master]
   workflow_dispatch:
     inputs:
-      test_jobs:
-        description: Number of parallel macOS test jobs (1–8)
-        type: number
-        default: 4
       animal_well:
         description: Owner only, run the private static ARM64 skip-draw diagnostic
         type: boolean
@@ -42,7 +38,6 @@ jobs:
       github.base_ref == 'master') && 'ps5-metal-m1' || 'macos-26' }}
     timeout-minutes: ${{ github.event_name == 'pull_request' && github.actor == github.repository_owner && github.event.pull_request.user.login == github.repository_owner && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'master' && 5 || 60 }}
     outputs:
-      shards: ${{ steps.inputs.outputs.shards }}
       physical: ${{ steps.inputs.outputs.physical }}
       checks_digest: ${{ steps.stage.outputs.digest }}
     env:
@@ -57,13 +52,9 @@ jobs:
       - name: Test Metal artifact verification and runner guards
         if: runner.os == 'macOS'
         run: python3 -B -m unittest discover -s .github/metal
-      - name: Fingerprint build inputs and plan test jobs
+      - name: Fingerprint build inputs
         id: inputs
-        env:
-          TEST_JOBS: ${{ github.event_name == 'workflow_dispatch' && inputs.test_jobs || 4 }}
         run: |
-          [[ "$TEST_JOBS" =~ ^[1-8]$ ]] || exit 1
-          echo "shards=$(jq -cn --argjson n "$TEST_JOBS" '[range(1; $n+1)]')" >> "$GITHUB_OUTPUT"
           if [[ "$RUNNER_OS" == Linux ]]; then
             echo 'physical=true' >> "$GITHUB_OUTPUT"
             exit 0
@@ -256,15 +247,11 @@ jobs:
         run: rm "/tmp/ps5-checks/$GITHUB_RUN_ID-$GITHUB_SHA"
 
   test:
-    name: Test ${{ matrix.shard }}
+    name: Test
     needs: [build, publish-checks]
     if: >-
       !cancelled() && needs.build.result == 'success' &&
       (needs.build.outputs.physical != 'true' || needs.publish-checks.result == 'success')
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJSON(needs.build.outputs.shards) }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -293,7 +280,6 @@ jobs:
           fi
           arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
       - name: Test benchmark analysis with synthetic inputs
-        if: matrix.shard == 1
         run: |
           python3 -B tools/test_skip_draw.py
           python3 -B .github/test_static_benchmark.py
@@ -313,8 +299,8 @@ jobs:
             grep -Fx "$test" execution.txt
           done
           sort -u .github/macos-standard.txt execution.txt > selected.txt
-          python3 -B .github/test_shard.py ${{ strategy.job-index }} ${{ strategy.job-total }}
-          ctest --test-dir build --parallel 4 --tests-from-file "$PWD/shard.txt" \
+          echo "Running $(wc -l < selected.txt) tests with one CTest worker"
+          ctest --test-dir build --parallel 1 --tests-from-file "$PWD/selected.txt" \
             --no-tests=error --output-on-failure
 
   benchmark:

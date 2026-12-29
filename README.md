@@ -532,8 +532,8 @@ to a writable location. No private applications or shader libraries are included
 * **ps5-gui-macos-arm64.zip** contains `ps5_ui.app` and its adjacent `runner`
   directory. Keep both together. The GUI needs a Metal-capable desktop.
 
-Test and Benchmark run independently after Build. Test uses the normal
-build tree. Benchmark exercises the packaged CLI on a generated guest
+Benchmark starts after Build. Test waits for the test archive and uses
+the normal build tree. Benchmark exercises the packaged CLI on a generated guest
 and reports [elapsed time before GPU dispatch](docs/session-bench.md#first-submission-diagnostic-without-rendering).
 
 Build reuses the test bundle and both ZIPs when the hosted image, tool paths,
@@ -542,8 +542,6 @@ directory are excluded from the input fingerprint. Changes to code, build
 recipes or workflows trigger a rebuild with the compiler and dependency
 caches. Test and Benchmark run again on every workflow run.
 
-Test defaults to four parallel macOS jobs. Set `test_jobs` to 1–8 when
-starting a manual run. Three groups cover the slow serial live sessions,
-each of which requires CPU qualification on a fresh runner. The other
-tests use four local CTest workers per runner. Smaller matrices combine
-groups and larger ones distribute the remaining tests across more runners.
+Test runs the full selection in one macos-26 job with one CTest worker.
+The job downloads the archive once and shares CPU qualification across
+live sessions. Benchmark runs independently.
