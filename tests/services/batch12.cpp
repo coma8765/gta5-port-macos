@@ -2,6 +2,7 @@
 #include "scoped_qsort.hpp"
 #include "scoped_json_init.hpp"
 #include "scoped_providers.hpp"
+#include "services/batch11.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_memory.hpp"
 #include <chrono>
@@ -212,10 +213,11 @@ void verified_records(ComparatorCase mode, bool execute_only = false) {
     const auto r = run(service);
     if (mode == ComparatorCase::automatic) {
         auto narrow = r;
-        narrow.rsi = 12;
         narrow.rdx = 4;
-        check(ScopedQsort{}.verified_u32(e.memory(), narrow));
-        check(!sort.verified_u32(e.memory(), narrow));
+        narrow.rsi = 4096;
+        check(services::verified_sort_u32(e.memory(), narrow));
+        ++narrow.rsi;
+        check(!services::verified_sort_u32(e.memory(), narrow));
     }
     const auto completed = sort.begin(e,t,r,code+5,data,top,stub,
                                       mode == ComparatorCase::no_image ? nullptr : &image);

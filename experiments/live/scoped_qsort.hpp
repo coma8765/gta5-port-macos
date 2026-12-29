@@ -1,7 +1,7 @@
 #pragma once
 #include "scoped_comparator.hpp"
 #include "services/scoped_sort.hpp"
-#include "services/batch11.hpp"
+#include "services/compare.hpp"
 #include <unordered_map>
 
 namespace ps5::runtime::live_profile {
@@ -21,9 +21,6 @@ class ScopedQsort : private ScopedComparator {
   public:
     explicit ScopedQsort(services::ScopedSort::Limit limit = services::ScopedSort::Limit::standard)
         : limit(limit) {}
-    bool verified_u32(cpu::GuestMemory& memory, const cpu::Registers& r) const {
-        return limit != services::ScopedSort::Limit::automatic && services::verified_sort_u32(memory, r);
-    }
     using ScopedComparator::stop;
     static void install(cpu::Engine& engine, uint64_t stub) {
         ScopedComparator::install(engine, stub, "invalid_qsort_stub");
