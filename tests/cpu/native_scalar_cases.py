@@ -52,6 +52,8 @@ def integer_forms():
                 '66488d05e0ffffff', '678d81f0ffffff', '678d4488ff')
     yield from ('fe07', 'fe0f', '42fe444701', '42fe4c4701', 'f617', '42f6544701',
                 'f717', '42f7544701', '48f717', '42f65c4701', '66f71f', 'f71f', '48f71f')
+    # Byte and indexed dword NEG, AL * m8 -> AX, and TZCNT aliasing its index.
+    yield from ('f61f', '42f75c4701', '42f6644701', 'f3420fbc444701', 'f3460fbc444701')
 
     # RCX supplies the source, including zero. Also alias the destination.
     for opcode in ('0fbc', '0fbd', 'f30fbc', 'f30fb8', 'f3480fb8'):
@@ -98,8 +100,10 @@ def integer_forms():
                 '190f', '1b0f', '488317ff', '831780', '831f01', '48831fff',
                 '66150080', '481d00000080')
     for imm in ('00', '7f', '80', 'ff'):
-        for prefix in ('80d0', '80d8', '6683d8', '4883d8'):
+        for prefix in ('80d0', '80d8', '6683d0', '664183d2', '6683d8', '4883d8'):
             yield prefix + imm
+    # ADCX EAX,ECX and ADCX R10D,R10D preserve all flags except carry.
+    yield from ('660f38f6c1', '66450f38f6d2')
 
     # D0/D1 implicit one, CL aliases (including CH), and extended registers.
     yield from ('d0c4', '66d1c0', '66d1c8', '6641d1c9', 'd2c1', 'd2cd',
@@ -107,6 +111,11 @@ def integer_forms():
                 '49d3c2', '49d3cb')
     # Full byte/word rotations still update CF. Counts of 32 or 64 mask to zero.
     yield from ('c0c003', 'c0cd08', '66c1c810', '66c1c81f', 'c1c01f', 'c1c920', '48c1c940')
+    # SHR byte [RDI],1 has implicit D0 and explicit C0 encodings.
+    yield 'd02f'
+    for count in (0, 1, 7, 8, 31, 32, 33, 255):
+        for prefix in ('c02f', 'c0cc', '41c0ca'):
+            yield f'{prefix}{count:02x}'
     # SHRD with distinct and aliased inputs, at and beyond the dword boundary.
     for count in (0, 1, 7, 31, 32, 255):
         yield f'0facd0{count:02x}'
@@ -121,6 +130,9 @@ def integer_forms():
 
 
 def excluded():
+    # ADCX memory and qword forms, ADOX, repeated prefixes and unqualified byte shifts.
+    yield from ('660f38f607', '66480f38f6c1', 'f30f38f6c1', '66660f38f6c1',
+                'd22f', '66c02f01', '67c02f01', '64c02f01')
     # Other segments, based FS, 32-bit memory addresses and narrow POP.
     yield from ('65488b042520000000', '64488b07', '64c70701000000', '678b07', '665c')
     # Redundant mandatory prefix, narrow counts and address overrides.

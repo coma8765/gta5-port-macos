@@ -73,6 +73,8 @@ struct Op {
     uint8_t bytes[15];
     unsigned length;
     bool indirect, fp_modes, legacy, integer;
+    unsigned scalar_width;
+    int scalar_offset;
 };
 #include "native_differential.hpp"
 
@@ -219,9 +221,15 @@ void seed_integer(const Op& op, Model& m, uc_engine* u, unsigned k) {
     constexpr uint16_t controls[]{0,1,31,32,63,64,65,0x4000,0x013f,0xff00,0xffff,0x011f};
     const std::string_view name = op.name;
     const auto j = k / 2;
-    const auto offset = name.find("*2") == name.npos ? 36 : 41;
+    const auto offset = 36 + op.scalar_offset;
+    if (op.scalar_width && (k == 59 || k == 61)) {
+        // Last complete operand and first split operand, including the SIB and displacement.
+        m.r[7] = data + m.bytes.size() - op.scalar_width + (k == 61) - op.scalar_offset;
+        check(uc_reg_write(u,UC_X86_REG_RDI,&m.r[7]));
+    }
     if (j < std::size(values)) {
         m.r[0] = m.r[1] = m.r[10] = values[j];
+        if (name.starts_with("adcx ")) m.r[1] = ~m.r[0];
         m.r[2] = 0xdeadbeefabcd0000ULL | controls[j % std::size(controls)];
         const uint64_t value = name.starts_with("bextr ") || name.starts_with("bzhi ") ?
             UINT64_MAX : values[j];
@@ -249,6 +257,18 @@ void check_integer_retry(const Op& op, const Model& m, uc_engine* u, unsigned k,
     // These are plain x86 instructions. Retry the faulting input in the
     // checked CPU and verify precise RIP, stack and division outputs.
     const std::string_view name = op.name;
+    if (op.scalar_width) {
+        const bool denied = m.readonly && !name.starts_with("mul ") && !name.starts_with("tzcnt ");
+        const bool fault = denied || k == 61 || k == 62;
+        if (m.ok == fault) throw std::runtime_error(op.name);
+        if (fault) {
+            // Move the synthetic span boundary to the real end of the page.
+            // A split read-modify-write fails on its initial read.
+            const auto base = m.r[7] + (k == 61 ? 4096 - m.bytes.size() : 0);
+            legacy_fault(u,pc,base,data,denied,denied);
+        }
+        return;
+    }
     uc_err expected;
     if (name.starts_with("div ") && k < 2) expected = UC_ERR_EXCEPTION;
     else if (k == 62 && (name == "pop rsp" || name.starts_with("div ") || name.find("fs:") != name.npos))

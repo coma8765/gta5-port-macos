@@ -153,6 +153,7 @@ inline VectorStep correct_vex(uc_engine* uc, auto& memory, uint64_t pc, uint32_t
         auto step = x87::checked_step(uc, memory, pc, size);
         if (step.next || step.detail) return step;
     }
+    if (op[0] == 0x66 && (size == 5 || size == 6)) return bmi_step(uc, memory, pc, size);
     if (op[0] != 0xc5 && op[0] != 0xc4) return delegate;
     if (size == 4 && op[0] == 0xc5 && (op[1] & 7) == 2 && op[3] >= 0xc0 &&
         (op[2] == 0x5e || op[2] == 0x58)) {

@@ -240,7 +240,8 @@ class NativeInteger(unittest.TestCase):
         # POP RSP loads an arbitrary new stack. Writes to AH change the
         # address in RAX even though Capstone reports the byte register.
         pc = 0x100000
-        for code in ('488b0424 5c 488b0c24', '488b08 10c4 488b10',
+        for code in ('488b0424 5c 488b0c24', '488b08 10c4 488b10', '488b08 c0cc01 488b10',
+                     '488b08 42f6644701 488b10', '488b08 660f38f6c1 488b10',
                      '64488b042520000000 64c704252000000078563412'):
             with self.subTest(code=code):
                 blocks, _, _ = arm_native.inventory([dict(pc=pc, hex=code, retired=1)], 1)
@@ -250,13 +251,22 @@ class NativeInteger(unittest.TestCase):
 
     def test_scalar_carry_and_conditional_flag_effects(self):
         flags = graph_state.FLAGS
-        for code in ('f5', '4811c8', '48831fff', '48d327', '48d3c1', '0facd001'):
+        for code in ('f5', '4811c8', '48831fff', '48d327', '48d3c1', '0facd001',
+                     '6683d080', '660f38f6c1', '66450f38f6d2', 'c02f20', '41c0ca01'):
             with self.subTest(code=code):
                 i = decode(code)
                 body, edges, cc = arm_native.lower(i)
                 uses, writes = graph_state.effects(i, body, edges, cc)
                 self.assertTrue(uses & flags and writes & flags)
                 self.assertIsNone(graph_flags.producer(i, body))
+
+    def test_byte_shift_grant(self):
+        # The masked count is zero. The guest still needs write permission.
+        pc = 0x100000
+        blocks, _, _ = arm_native.inventory([dict(pc=pc, hex='8a07 c02f20', retired=1)], 1)
+        group, = arm_native.fuse(blocks[pc])
+        self.assertTrue(group['write'])
+        self.assertEqual((group['start'], group['end']), (0, 1))
 
     def test_indirect_targets(self):
         for code in ('ffd0', 'ff10', 'ff20', 'ff25f0ffffff'):
