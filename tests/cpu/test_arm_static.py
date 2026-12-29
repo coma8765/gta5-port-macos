@@ -2,6 +2,7 @@
 from inspect import signature
 from io import BytesIO
 from pathlib import Path
+import json
 import sys
 import unittest
 from unittest.mock import patch
@@ -12,6 +13,7 @@ from arm_native import candidates, continuations, emit, inventory
 from native_warm import StartupText
 from arm_static import discover
 from audit_static_candidates import audit
+import arm_prebuild
 from fex_regions_aot import LIMIT, valid_text_range
 
 
@@ -212,6 +214,57 @@ class StaticProgram(unittest.TestCase):
         for image in ('b8 01 00 00 00 eb fa', '75 02 b8 01 c3 00 00 c3'):
             with self.assertRaisesRegex(ValueError, 'overlapping'):
                 self.rows(image)
+
+
+class LibraryInputs(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.row = dict(index=1, base=BASE + 16, entry=BASE + 17, sha256='a'*64)
+        for index in (1, 2):
+            for name in ('image', 'callbacks', 'tables', 'seeds'):
+                self.write(f'{index}.{name}', b'abc')
+
+    def write(self, name, data):
+        path = self.root / name
+        path.write_bytes(data)
+        path.chmod(0o600)
+
+    def parse(self, rows, version=1):
+        self.write('manifest.json', json.dumps(dict(version=version, libraries=rows)).encode())
+        return arm_prebuild.read_libraries(self.root, BASE, 16)
+
+    def test_mapping_order_identity_and_all_sidecars(self):
+        self.assertFalse(self.parse([]))
+        lower = dict(self.row, index=2, base=BASE-4, entry=BASE-3)
+        first, second = self.parse([self.row, lower])
+        self.assertEqual([first.base, second.base], [BASE+16, BASE-4])
+        original = first.identity()
+        for name in ('image', 'callbacks', 'tables', 'seeds'):
+            self.write('1.'+name, b'xyz')
+            self.assertNotEqual(original, first.identity())
+            self.write('1.'+name, b'abc')
+        for field in (dict(entry=BASE+16), dict(sha256='b'*64), dict(base=BASE+17)):
+            changed, = self.parse([dict(self.row, **field)])
+            self.assertNotEqual(original, changed.identity())
+
+    def test_invalid_manifest(self):
+        for changes in (dict(index=2), dict(index=True), dict(base=BASE+15),
+                        dict(base=LIMIT-1, entry=LIMIT-1), dict(entry=BASE+19),
+                        dict(entry=BASE+15), dict(sha256='not-a-digest'), dict(path='../')):
+            with self.subTest(changes=changes), self.assertRaises(arm_prebuild.Failure):
+                self.parse([dict(self.row, **changes)])
+        with self.assertRaises(arm_prebuild.Failure):
+            self.parse([self.row, dict(self.row, index=2)])
+        with self.assertRaises(arm_prebuild.Failure):
+            self.parse([], version=2)
+        self.write('manifest.json', b'{"version":1,"libraries":[],"libraries":[]}')
+        with self.assertRaises(arm_prebuild.Failure):
+            arm_prebuild.read_libraries(self.root, BASE, 16)
+        (self.root / '1.image').chmod(0o644)
+        with self.assertRaisesRegex(arm_prebuild.Failure, 'unsafe_static_cache'):
+            self.parse([self.row])
 
 
 if __name__ == '__main__':

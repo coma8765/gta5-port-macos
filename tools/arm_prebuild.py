@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
@@ -98,16 +99,77 @@ def read_seeds(path):
                        sources=Counter(source for _, source in seeds))
 
 
+@dataclass(frozen=True)
+class Library:
+    base: int
+    entry: int
+    sha256: str
+    image: Path
+    callbacks: Path
+    tables: Path
+    seeds: Path
+
+    def identity(self):
+        return [self.base, self.entry, self.sha256, digest(self.image), digest(self.callbacks),
+                digest(self.tables), digest(self.seeds)]
+
+
+def read_libraries(directory, base, size):
+    """Validate the ordered, private extractor output before looking up a worker."""
+    from fex_regions_aot import valid_text_range
+    private(directory)
+    manifest = directory / 'manifest.json'
+    private(manifest, directory=False)
+    if manifest.stat().st_size > 65536:
+        raise Failure('invalid_static_libraries')
+
+    def unique(fields):
+        record = dict(fields)
+        if len(record) != len(fields):
+            raise Failure('invalid_static_libraries')
+        return record
+
+    data = json.loads(manifest.read_bytes(), object_pairs_hook=unique)
+    if (not isinstance(data, dict) or set(data) != {'version', 'libraries'} or
+            type(data['version']) is not int or data['version'] != 1 or
+            not isinstance(data['libraries'], list) or len(data['libraries']) > 127 or
+            not valid_text_range(base, size)):
+        raise Failure('invalid_static_libraries')
+    ranges = [(base, base + size)]
+    images = []
+    for index, row in enumerate(data['libraries'], 1):
+        if (not isinstance(row, dict) or set(row) != {'index', 'base', 'entry', 'sha256'} or
+                any(type(row[k]) is not int for k in ('index', 'base', 'entry')) or
+                row['index'] != index or not isinstance(row['sha256'], str) or
+                len(row['sha256']) != 64 or any(c not in '0123456789abcdef' for c in row['sha256'])):
+            raise Failure('invalid_static_libraries')
+        files = [directory / f'{index}.{ext}' for ext in ('image', 'callbacks', 'tables', 'seeds')]
+        for path in files:
+            private(path, directory=False)
+        start, length = row['base'], files[0].stat().st_size
+        if (not valid_text_range(start, length) or not start <= row['entry'] < start + length or
+                any(start < b and a < start + length for a, b in ranges)):
+            raise Failure('invalid_static_libraries')
+        ranges.append((start, start + length))
+        images.append(Library(start, row['entry'], row['sha256'], *files))
+    return images
+
+
 class ImageUnits:
     """Route complete graph and block definitions to private C++ units."""
 
-    def __init__(self, files):
+    def __init__(self, files, pages=None, library=False):
         self.files = files
+        self.pages = pages
+        self.library = library
 
     def start(self, owner, blocks):
         self.owner = owner
         stage = Path(owner.name).parent
         self.shared = self.stream = self.files.enter_context((stage / 'shared.hpp').open('x'))
+        if self.pages is not None:
+            self.spans = self.files.enter_context((stage / 'spans.inc').open('x'))
+            self.entries = self.files.enter_context((stage / 'entries.inc').open('x'))
         self.parts = []
         # Bound simultaneous Clang memory and avoid launching idle compilers
         # for small fixtures. Keep graph wrappers together with their graph.
@@ -125,7 +187,7 @@ class ImageUnits:
         self.next = (self.next + 1) % len(self.parts)
 
 
-def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timings):
+def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timings, pages=None, library=False):
     from functools import partial
     import arm_tables
     import arm_native
@@ -142,13 +204,59 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timing
             readonly = tuple(arm_tables.ranges(tables.read_bytes()))
             providers = (pointers(slots), partial(arm_tables.targets, readonly=readonly))
             with contextlib.ExitStack() as files:
-                units = ImageUnits(files)
+                units = ImageUnits(files, pages, library)
                 arm_native.main(seeds=seeds, providers=providers, units=units, timings=timings)
                 return [header, *(Path(out.name) for out in units.parts)]
     except (SystemExit, ValueError) as exc:
         raise Failure('static_generation_failed') from exc
     finally:
         sys.argv = original
+
+
+def generate_images(header, rx, base, entry, stats, seeds, timings, libraries):
+    """Stream disjoint inventories one at a time. No image consumes another's decode budget."""
+    stage = header.parent
+    if not libraries:
+        return generate(rx, base, entry, header, stats, stage / 'callbacks', stage / 'tables',
+                        seeds=seeds, timings=timings)
+    pages, headers, ranges = [], [header], []
+    discovery = 0
+    with header.open('x') as owner:
+        for index, image in enumerate([None, *libraries]):
+            directory = stage / str(index)
+            directory.mkdir()
+            if image:
+                rx, base, entry = image.image, image.base, image.entry
+                callbacks, tables = image.callbacks, image.tables
+                seeds, _ = read_seeds(image.seeds)
+            else:
+                callbacks, tables = stage / 'callbacks', stage / 'tables'
+            parts = generate(rx, base, entry, directory / 'program.hpp', stats, callbacks,
+                             tables, seeds=seeds, timings=timings, pages=pages, library=bool(image))
+            discovery += timings['discovery_ms']
+            headers.extend(parts[1:])
+            ranges.append((base, index))
+            print(f'#include "{index}/program.hpp"', file=owner)
+        # Array order follows guest addresses, independent of dependency order.
+        for kind, name in [('Span', 'spans'), ('Entry', 'entries')]:
+            print(f'static constexpr {kind} {name}[] = {{', file=owner)
+            for _, index in sorted(ranges):
+                print(f'#include "{index}/{name}.inc"', file=owner)
+            print('};', file=owner)
+        print('#define PS5_ARM_LIBRARY_IMAGES 1', file=owner)
+        print('static constexpr Image library_images[] = {', file=owner)
+        for image in libraries:
+            print(f'  library_{image.base},', file=owner)
+        print('};', file=owner)
+    # Every unit must agree on the meaning of a Machine page grant slot.
+    import arm_native
+    with (stage / 'shared.hpp').open('x') as shared:
+        print('#pragma once', file=shared)
+        for line in arm_native.page_plan(pages, 'inline'):
+            print(line, file=shared)
+    timings['discovery_ms'] = discovery
+    timings['library_images'] = len(libraries)
+    return headers
 
 
 def valid(directory, key):
@@ -209,6 +317,14 @@ def compile_headers(headers, compile_unit, result):
     # ImageUnits includes shared.hpp in the owner and every image.
     shared = headers[0].with_name('shared.hpp').stat().st_size
     sizes = [path.stat().st_size + shared for path in headers]
+    # The combined owner includes each image's bytes, declarations and tables.
+    directories = {path.parent for path in headers[1:] if path.parent != headers[0].parent}
+    for directory in directories:
+        sizes[0] += sum((directory / name).stat().st_size
+                        for name in ('program.hpp', 'shared.hpp', 'spans.inc', 'entries.inc'))
+    for i, path in enumerate(headers[1:], 1):
+        if path.parent in directories:
+            sizes[i] += path.with_name('shared.hpp').stat().st_size
     cpus = os.cpu_count() or 1
     available = available_memory()
     batches = compile_batches(sizes, cpus, available)
@@ -222,12 +338,12 @@ def compile_headers(headers, compile_unit, result):
     return times
 
 
-def compile_worker(build, args, rx, base, entry, stage, result, *, seeds):
+def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, libraries):
     compile_args, link, macro = args
     header, worker = stage / 'program.hpp', stage / 'ps5_live'
     start = time.monotonic_ns()
-    headers = generate(rx, base, entry, header, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
-                       stage / 'callbacks', stage / 'tables', seeds=seeds, timings=result)
+    headers = generate_images(header, rx, base, entry, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
+                              seeds, result, libraries)
     result['emit_ms'] = elapsed(start)
     # Keep the original wall total. Generation includes setup and file closure.
     result['generation_ms'] = result['emit_ms'] - result['discovery_ms']
@@ -271,13 +387,17 @@ def prepare(build, source, result):
         callbacks, tables = stage / 'callbacks', stage / 'tables'
         metadata = stage / 'seeds'
         coords = run([build / 'ps5_native_text', source, rx, '--callbacks', callbacks,
-                      '--tables', tables, '--seeds', metadata], build, 'static_image_failed')
+                      '--tables', tables, '--seeds', metadata, '--libraries', stage / 'libraries'],
+                     build, 'static_image_failed')
         base, entry = map(int, coords.split())
+        libraries = read_libraries(stage / 'libraries', base, rx.stat().st_size)
         seeds, result['metadata'] = read_seeds(metadata)
         result['extract_ms'] = elapsed(start)
         start = time.monotonic_ns()
         identity = fingerprint(build, args)
         inputs = [identity, base, entry, digest(rx), digest(callbacks), digest(tables), digest(metadata)]
+        if libraries:
+            inputs.append([image.identity() for image in libraries])
         key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
         result['identity_ms'] = elapsed(start)
         slot = directory / key
@@ -287,7 +407,7 @@ def prepare(build, source, result):
             result['cache_hit'] = valid(slot, key)
             result['verify_ms'] = elapsed(start)
             if not result['cache_hit']:
-                worker = compile_worker(build, args, rx, base, entry, stage, result, seeds=seeds)
+                worker = compile_worker(build, args, rx, base, entry, stage, result, seeds=seeds, libraries=libraries)
                 if fingerprint(build, recipe(build)) != identity:
                     raise Failure('static_build_changed')
                 publish = stage / 'publish'
