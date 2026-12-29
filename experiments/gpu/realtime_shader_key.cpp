@@ -119,12 +119,9 @@ RealtimeShaderKeys::~RealtimeShaderKeys() = default;
 
 std::string RealtimeShaderKeys::key(const CommandEvent& draw, std::string* range_family) {
     auto& [capture, snapshots, prefixes, bytes, prefilter] = *state;
-    const auto& commands = capture.commands.words;
-    if (!draw.is_reduced_draw() || draw.offset > commands.size() || commands.size() - draw.offset < 3 ||
-        commands[draw.offset] != 0xc0012d00 || commands[draw.offset + 1] != draw.count ||
-        commands[draw.offset + 2] != 2)
-        throw Error{"unsupported_draw", draw.offset};
-    const std::array programs{draw.require(0x2cc8), draw.require(0x2cc9), draw.require(0x2c08), draw.require(0x2c09)};
+    const auto vs = fragment_resource::reduced_draw_binding(capture, draw, true);
+    const auto ps = fragment_resource::reduced_draw_binding(capture, draw, false);
+    const ProgramRegisters programs{vs.lo, vs.hi, ps.lo, ps.hi};
     auto& prefix = prefixes.prepare(programs, [&](Word slot, Word low, Word high) {
         return resolve_program(capture, {low, high, draw.offset}, slot == 0xc8, prefilter);
     }, [&](const ShaderAllocation& vertex, const ShaderAllocation& fragment) {
@@ -144,6 +141,9 @@ std::string RealtimeShaderKeys::key(const CommandEvent& draw, std::string* range
 
     bytes.clear();
     const auto vertex_users = append_users(bytes, draw, 0x2c8b);
+    // The supported fetch reads both pointers at user words 8..11. Never
+    // follow inherited registers outside the span included in this key.
+    if (vertex_users < 12) throw Error{"short_realtime_vertex_users", draw.offset};
     const auto fragment_users = append_users(bytes, draw, 0x2c0b);
 
     // Match the pinned producer's vertex fetch input and its one indirect
@@ -156,10 +156,12 @@ std::string RealtimeShaderKeys::key(const CommandEvent& draw, std::string* range
     if (fragment_users == 30) {
         const Address srt = draw.require(0x2c28) | (Address(draw.require(0x2c29)) << 32);
         const auto root = std::ranges::find(snapshots, srt, &Snapshot::address);
-        if (!srt || srt % 16 || root == snapshots.end() || root->data.size() > 128)
+        if (!srt || srt % 16 || root == snapshots.end() || root->data.empty() ||
+            root->data.size() % sizeof(Word) || root->data.size() > 128)
             throw Error{"invalid_realtime_shader_srt", draw.offset, srt};
-        append(bytes, root->data);
         srt_bytes = root->data.size();
+        // As with the vertex tables, reject partial aliases and overflow.
+        append(bytes, resource_range(srt, srt_bytes, snapshots));
     }
 
     // Producer pixel inputs, export formats and optional stencil/depth state.
@@ -204,8 +206,7 @@ std::string RealtimeShaderKeys::key(const CommandEvent& draw, std::string* range
             relocate(1 + 8);
             if (srt_bytes) {
                 auto& required = prefix.table_bytes;
-                if (!required) required = reviewed_table(fragment_resource::lookup(capture,
-                    {programs[2], programs[3], draw.offset}, false, prefilter));
+                if (!required) required = reviewed_table(fragment_resource::lookup(capture, ps, false, prefilter));
                 if (realtime_relocation::covers_table(*required, srt_bytes, draw.require(0x2c0b)))
                     relocate(1 + vertex_users + 1 + 28);
             }

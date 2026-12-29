@@ -45,6 +45,11 @@ public:
         reserved_ = count;
     }
 
+    void release_seeds(size_t count) {
+        if (count > reserved_) throw std::logic_error("invalid seed release");
+        reserved_ -= count;
+    }
+
     bool seed(const std::string& key, OrderedReplayArtifact&& artifact) {
         if (size() == capacity() || !entries.try_emplace(key, Entry{std::move(artifact), 0}).second)
             return false;

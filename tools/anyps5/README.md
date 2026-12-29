@@ -274,6 +274,62 @@ remain exact-only. The renderer still creates Metal pipeline states on
 demand. A previously unseen incompatible draw may still trigger an export.
 With preparation disabled, lookup stays exact.
 
+### Admitting and restoring live shaders
+
+1. Keep the [queue session](../../experiments/live/shader_queue.md), immutable
+   capture and draws reduced from that capture together. Pass the trusted
+   worker's `toolchain_sha256` to `RealtimeShaderCache`, `WindowShaderStore`
+   and `VerifiedShaderPacks` for the session. Omitting this pin preserves
+   compatibility with existing mixed-toolchain indexes. Only a missing
+   `index.json` permits `Bootstrap::on_demand` to start empty. Leave a
+   malformed or stale prepared library in place and report the error.
+2. On a cache miss try `WindowShaderStore::restore`. If it rejects the
+   candidate, use the optional reason to diagnose the miss and request
+   fresh work. Retain the exact bytes sent to the worker, including any
+   `project_shaders` selection. Import with `import_realtime_shader_artifacts`
+   using those bytes and the expected toolchain. The importer checks
+   capture, producer revision, pack and sidecar identities, stage requests,
+   module and library hashes, entry points, ABI, layouts and resources.
+   Unsupported specialization or a mismatched storage proof rejects the pack.
+3. Before publishing, match the complete result to the requested ordinals.
+   Call `validate_compiled_draw` for every original packet and compare its
+   `realtime_shader_key` with the imported key. Guard publication with
+   `queue.publish(owner, ...)`. Pass the unmodified imports to
+   `RealtimeShaderCache::remember` and retain the completed directory with
+   `WindowShaderStore::remember_batch`. This rechecks the full request or
+   its exact projection before atomically replacing each marker. A false
+   return means persistence was unsuccessful. Keep all linked files alive.
+4. Call `Frame::bind_for_replay` with each current draw, including after
+   restore. The v2 key covers registered programs, user words, tables,
+   shader context and draw range. Mutable vertex and buffer contents come
+   from the current capture. Only verified range-independent or triangle
+   basis translations can share ranges. Relocation also requires the
+   supported fetch and unchanged table bytes. A saved alias names one
+   exact target and its original pack. Storage proofs never supply aliases.
+   Each use rechecks the live descriptor, guarded access and exact extent.
+   Replay still checks fills, ordered writes and texture backing.
+
+The private store binds each pack to the Metal device, OS and replay ABI
+with a `host-<pack digest>` file. Missing or mismatched pins cause a miss.
+To reuse trusted older requests on this host, rerun the
+[seeding command](../../docs/legacy/live-window.md) with a rebuilt
+`realtime_shader_keys`. Prepared v2 files remain read-only.
+
+Run the generated tests on macOS without game files or a compiler worker.
+
+```sh
+cmake -S . -B build-cache -DPS5_CPU=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cache --target gpu_realtime_shader_cache_test window_shader_store_test
+ctest --test-dir build-cache -R '^(gpu[.]realtime[.]shader_cache|live[.]window[.]shader_store)$' -V
+```
+
+The store test compares a synthetic output digest from the bound library
+and current vertex bytes across a process restart. A cold draw needs two
+simulated stages, one link and one pipeline. Restoring it creates one
+process-local pipeline with zero compiles or links. A color change reuses
+the binding and changes the digest. A new fragment needs one additional
+stage, link and pipeline in the original process.
+
 ### Reviewed fragment tables
 
 Prepared gameplay accepts an optional trusted audit file named by
