@@ -26,6 +26,65 @@ static void rejects(std::string_view expected, F operation) {
     throw std::runtime_error("unexpected native startup acceptance");
 }
 
+static void module_tls() {
+    auto engine = cpu::unicorn();
+    constexpr uint64_t first = 0x1000000, second = 0x2000000;
+    std::array<loader::Mapping, 3> images{};
+    auto& main = images.front();
+    auto& library = images.back();
+    main.bias = 0x800000;
+    library.bias = 0x900000;
+    for (auto* image : {&main, &library}) {
+        image->module.segments.push_back({0, 0, 4096, 4096, 6, 4096});
+        engine->map(image->bias, 4096, 6);
+    }
+    main.module.tls = loader::Segment{0, 0, 8, 10, 4, 8};
+    library.module.tls = loader::Segment{64, 64, 8, 24, 4, 64};
+    const auto layout = native_tls_layout(images, first);
+    require(layout.resolve(first, 1, 0) == first - native_tls_layout(main, first).block &&
+            layout.resolve(first, 3, 0) == first - 64 &&
+            layout.resolve(first, 3, 23) == first - 41, "wrong TLS packing");
+    for (auto id : {0, 2, 4})
+        rejects("invalid_tls_index", [&] { layout.resolve(first, id, 0); });
+    rejects("invalid_tls_index", [&] { layout.resolve(first, 3, 24); });
+    rejects("invalid_tls_index", [&] { layout.resolve(first, 1, UINT64_MAX); });
+    rejects("native_tls_address", [&] { layout.resolve(layout.pages, 1, 0); });
+
+    // Model relocation after layout verification. The second thread must
+    // start from the image template even after the first thread writes TLS.
+    using Word = std::array<uint8_t, 8>;
+    auto read = [&](uint64_t address) {
+        Word bytes{};
+        engine->read(address, bytes);
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    engine->write(main.bias, std::bit_cast<Word>(library.bias));
+    engine->write(library.bias + 64, std::bit_cast<Word>(main.bias));
+    for (auto fs : {first, second}) {
+        install_native_tls(*engine, images, fs, layout);
+        require(read(fs) == fs && read(fs - 16) == library.bias && read(fs - 64) == main.bias &&
+                read(fs - 56) == 0 && read(fs - 8) == 0, "incorrect TLS template");
+        engine->write(fs - 64, std::bit_cast<Word>(fs));
+        engine->write(fs - 56, std::bit_cast<Word>(fs));
+    }
+    require(read(first - 56) == first && read(second - 56) == second, "shared TLS data");
+
+    library.module.tls->align = 8192;
+    const auto aligned = native_tls_layout(images, first);
+    require(aligned.pages == 8192, "missing TLS alignment padding");
+    rejects("native_tls_address", [&] { aligned.resolve(first + 4096, 3, 0); });
+    rejects("native_tls_layout_mismatch", [&] { install_native_tls(*engine, images, first, layout); });
+    library.module.tls->offset++;
+    rejects("invalid_scoped_tls_template", [&] { native_tls_layout(images, first); });
+    library.module.tls->offset--;
+    library.module.tls->memsz = 1u << 20;
+    rejects("invalid_scoped_tls", [&] { native_tls_layout(images, first); });
+    main.module.tls.reset();
+    const auto full = native_tls_layout(images, first);
+    require(full.resolve(first, 3, 0) == first - (1u << 20), "wrong maximum TLS placement");
+    rejects("invalid_tls_index", [&] { full.resolve(first, 1, 0); });
+}
+
 static void malformed_entries(loader::Plan plan, const std::vector<uint8_t>& bytes) {
     constexpr size_t start = 0x1000, calls = start + 48;
     auto bad = bytes;
@@ -120,6 +179,7 @@ int main(int argc, char** argv) try {
         service_return(bytes, argv[2]);
         return 0;
     }
+    module_tls();
     auto plan = loader::plan("eboot.bin", [&](auto) { return bytes; });
     const auto process = verify_native_process(plan, bytes);
     const auto prefix = process.environment;
