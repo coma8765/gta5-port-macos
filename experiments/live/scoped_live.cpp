@@ -283,7 +283,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     const TscBinding tsc{engine, options.guest_clock_divisor != 1};
     services::FallbackKernel kernel(nullptr, scoped_fs);
     services::ScopedEqueue queues;
-    services::ScopedApr apr(files, &queues, &mapper.counters, options.large_mappings);
+    services::ScopedApr apr(files, &queues, &mapper.counters, options.apr_read_budget());
     const auto out = std::ranges::find(objects.exports(), services::scoped_stdout_nid, &loader::NativeExport::nid);
     const auto stdout_address = out == objects.exports().end() ? 0 : out->address;
     services::ThreadPad thread_pad;

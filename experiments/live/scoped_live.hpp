@@ -2,6 +2,7 @@
 #include "cpu_launch.hpp"
 #include "realtime.hpp"
 #include "menu_probe.hpp"
+#include "services/apr_read_budget.hpp"
 #include "services/guest_clock.hpp"
 #include <atomic>
 #include <charconv>
@@ -39,6 +40,10 @@ struct Checkpoints {
 
     bool enabled() const { return load || save || observe; }
     bool automatic_direct{};
+    services::AprReadBudget apr_read_budget() const {
+        if (automatic_direct) return services::AprReadBudget::automatic;
+        return large_mappings ? services::AprReadBudget::large : services::AprReadBudget::ordinary;
+    }
     void apply_automatic_defaults() {
         if (enabled() || extended_mappings || large_mappings) return;
         extended_mappings = true; // Keep the expanded session heap.

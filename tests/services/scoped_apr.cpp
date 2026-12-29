@@ -1,4 +1,5 @@
 #include "services/scoped_apr.hpp"
+#include "scoped_live.hpp"
 #include "scoped_validation.hpp"
 #include "services/batch4.hpp"
 
@@ -196,19 +197,39 @@ void consecutive_reads() {
     std::filesystem::remove_all(tmp);
 }
 
-void large_reads() {
+services::AprReadBudget automatic_apr_reads() {
+    using services::AprReadBudget;
+    using runtime::live_profile::Checkpoints;
+    Checkpoints options;
+    check(options.apr_read_budget() == AprReadBudget::ordinary);
+    options.apply_automatic_defaults();
+    check(options.apr_read_budget() == AprReadBudget::automatic && !options.large_mappings);
+    Checkpoints extended{.extended_mappings=true};
+    extended.apply_automatic_defaults();
+    check(extended.apr_read_budget() == AprReadBudget::ordinary);
+    check(Checkpoints{.large_mappings=true}.apr_read_budget() == AprReadBudget::large);
+    for (auto checkpoint : {Checkpoints{.load="previous"}, Checkpoints{.save="next", .initialized=true},
+                            Checkpoints{.observe=1}}) {
+        checkpoint.apply_automatic_defaults();
+        check(checkpoint.apr_read_budget() == AprReadBudget::ordinary);
+    }
+    return options.apr_read_budget();
+}
+
+void large_reads(services::AprReadBudget budget) {
     using namespace services;
     constexpr uint32_t mib=1u<<20, chunk=4*mib, source_size=64*mib+17, request=source_size+16;
     constexpr uint64_t destination=0x100010000;
     struct Source final : Tree {
         mutable size_t consumed{};
-        bool fail_last{};
+        bool fail_last{}, exhaust{};
         std::optional<content::Entry> stat(std::string_view name) const override {
             check(name=="dir/a");
             return content::Entry{"a", source_size};
         }
         content::Bytes read(std::string_view name,uint64_t at,size_t n) const override {
             check(name=="dir/a" && at==consumed && n && n<=chunk && at+n<=source_size);
+            if (exhaust) throw std::bad_alloc();
             consumed+=n;
             if (fail_last && consumed==source_size) throw std::runtime_error("late_source_io");
             return content::Bytes(n,uint8_t(1+at/chunk));
@@ -228,15 +249,15 @@ void large_reads() {
         }
     } memory;
     GuestFiles files(source);
-    ScopedApr ordinary(files), expanded(files,nullptr,nullptr,true);
+    ScopedApr ordinary(files), expanded(files,nullptr,nullptr,true), automatic(files,nullptr,nullptr,budget);
     constexpr uint64_t object=64, commands=96, ticket=160, paths=192, id=208;
     memory.put(paths,256);
     memory.text(256,"/app0/dir/a");
-    check(!expanded.dispatch("WT-5NKy42fw",memory,{.rdi=paths,.rsi=1,.rdx=id}) && !memory.get(id));
-    auto install=[&](uint32_t size,uint32_t extra=0,uint32_t file=0) {
+    check(!automatic.dispatch("WT-5NKy42fw",memory,{.rdi=paths,.rsi=1,.rdx=id}) && !memory.get(id));
+    auto install=[&](uint64_t size,uint64_t extra=0,uint32_t file=0) {
         std::array<uint32_t,10> reads{
-            0x428,size-1,file,uint32_t(destination),uint32_t(destination>>32),
-            0x428,extra-1,file,uint32_t(destination),uint32_t(destination>>32)};
+            0x428,uint32_t(size-1),file,uint32_t(destination),uint32_t(destination>>32),
+            0x428,uint32_t(extra-1),file,uint32_t(destination),uint32_t(destination>>32)};
         memory.put(object,uint64_t(extra ? 40 : 20)<<32);
         memory.put(object+8,uint64_t{40}<<32);
         memory.put(object+16,commands);
@@ -246,7 +267,7 @@ void large_reads() {
     auto issue=[&](ScopedApr& session) {
         return session.dispatch(with_id,memory,{.rdi=object,.rdx=ticket});
     };
-    auto status=[&] {return expanded.dispatch(wait,memory,{.rdi=memory.get(ticket)});};
+    auto status=[&](ScopedApr& session) {return session.dispatch(wait,memory,{.rdi=memory.get(ticket)});};
     auto refused = [&](ScopedApr& session, std::string_view expected) {
         const auto before = memory.data;
         try { issue(session); }
@@ -283,22 +304,40 @@ void large_reads() {
     install(64*mib,0,1);
     check(!issue(ordinary) && memory.get(ticket)==1);
     install(128*mib,128*mib,1);
-    check(!issue(expanded) && memory.get(ticket)==1 && status()==0x80020002);
+    check(!issue(expanded) && memory.get(ticket)==1 && status(expanded)==0x80020002);
+    constexpr uint64_t cap = 1ULL << 32;
+    install(cap/2,cap/2+1);
+    refused(automatic, R"("apr_read_budget":{"ordinal":2,"requested_bytes":2147483649,"remaining_bytes":2147483648,"limit_bytes":4294967296})");
+    install(cap,0,1);
+    check(!issue(automatic) && memory.get(ticket)==1 && status(automatic)==0x80020002);
+    install(cap/2,cap/2,1);
+    check(!issue(automatic) && status(automatic)==0x80020002);
+    install(257*mib);
+    check(!issue(automatic) && status(automatic)==0x8002000e && !source.consumed && !memory.writes);
     install(request);
+    source.exhaust=true;
+    check(!issue(automatic) && status(automatic)==0x8002000c && !source.consumed && !memory.writes);
+    source.exhaust=false;
     source.fail_last=true;
-    check(!issue(expanded) && status()==0x80020005 && source.consumed==source_size && !memory.writes);
+    check(!issue(automatic) && status(automatic)==0x80020005 && source.consumed==source_size && !memory.writes);
     source.fail_last=false;
     source.consumed=0;
-    check(!issue(expanded) && !status() && source.consumed==source_size && memory.writes==1);
+    check(!issue(automatic) && !status(automatic) && source.consumed==source_size && memory.writes==1);
 }
 
-void counter_commands() {
+void counter_commands(services::AprReadBudget budget) {
     using namespace services;
-    Memory m;
+    struct FaultMemory : Memory {
+        uint64_t fail_at = UINT64_MAX;
+        cpu::CopyResult read(uint64_t at, std::span<uint8_t> out) override {
+            if (at == fail_at) throw std::bad_alloc();
+            return Memory::read(at, out);
+        }
+    } m;
     Tree tree;
     GuestFiles files(tree);
     Batch4 amm, other;
-    ScopedApr apr(files, nullptr, &amm.counters);
+    ScopedApr apr(files, nullptr, &amm.counters, budget);
     ScopedApr isolated(files, nullptr, &other.counters);
     ScopedApr detached(files);
     constexpr uint64_t producer = 64, consumer = 128, stack = 256;
@@ -343,6 +382,10 @@ void counter_commands() {
     rejects(issue, "apr_write_address_denied");
     check(m.data == before && amm.counters[0] == 1);
     m.denied = UINT64_MAX;
+    m.fail_at = output + 8;
+    check(issue() == UINT32_MAX && apr.last_error() == 12);
+    check(m.data == before && amm.counters[0] == 1);
+    m.fail_at = UINT64_MAX;
     check(!issue() && m.get(ticket) == 2 && amm.counters[0] == 0x5a01 && !other.counters[0]);
     check(m.get<uint64_t>(output) == 3 && m.get<uint64_t>(output + 8) == 4);
     descriptor(producer, src);
@@ -352,8 +395,10 @@ void counter_commands() {
 }
 
 int main() {
-    counter_commands();
-    large_reads();
+    const auto automatic = automatic_apr_reads();
+    counter_commands(services::AprReadBudget::ordinary);
+    counter_commands(automatic);
+    large_reads(automatic);
     Memory m;
     Tree tree;
     services::GuestFiles files(tree);
