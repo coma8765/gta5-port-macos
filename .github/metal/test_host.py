@@ -7,6 +7,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 import host
+import builder
 
 
 class WorkerTest(unittest.TestCase):
@@ -44,6 +45,21 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(reply['frames'][0][0], 963)
             host.prepare.assert_called_once()
             capture.assert_called_once()
+
+    @patch('builder.time.sleep')
+    def test_active_master_job_in_queued_workflow(self, sleep):
+        name = 'Animal Well frames (master)'
+        job = dict(name=name, status='in_progress', runner_name='ps5-m1-metal', run_attempt=1)
+        metadata = dict(status='queued', run_attempt=1)
+        with patch('builder.api', return_value=dict(jobs=[job])):
+            builder.verify_active('12', metadata, name)
+            for change in (dict(status='completed'), dict(run_attempt=2)):
+                with self.assertRaises(ValueError):
+                    builder.verify_active('12', {**metadata, **change}, name)
+            for change in (dict(status='queued'), dict(name='other'), dict(runner_name='other')):
+                with patch('builder.api', return_value=dict(jobs=[{**job, **change}])):
+                    with self.assertRaises(ValueError):
+                        builder.verify_active('12', metadata, name)
 
     def test_master_frames(self):
         with patch.object(host, 'build', return_value='d'*64), patch.object(host, 'unpack'), \

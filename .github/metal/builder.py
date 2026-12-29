@@ -10,7 +10,7 @@ import tempfile
 import time
 
 from artifact import REPO
-from receive import PODMAN, trusted_build
+from receive import PODMAN, api, trusted_build
 
 WORK = Path('/private/tmp/ps5-m1-ci')
 SCRIPTS = Path(__file__).resolve().parent
@@ -32,12 +32,28 @@ def compile_release(deadline):
                 raise
 
 
+def verify_active(run_id, metadata, name):
+    # The overall run can remain queued while other jobs are running.
+    if metadata['status'] not in ('queued', 'in_progress'):
+        raise ValueError('Inactive workflow run')
+    for attempt in range(3):
+        jobs = api(f'/actions/runs/{run_id}/jobs?per_page=100')['jobs']
+        if any(job['name'] == name and job['status'] == 'in_progress'
+               and job['runner_name'] == 'ps5-m1-metal'
+               and job['run_attempt'] == metadata['run_attempt'] for job in jobs):
+            return
+        if attempt < 2:
+            time.sleep(2)
+    raise ValueError('No active build job on this runner')
+
+
 def build(key, run_id, number, sha, deadline, baseline=None):
     start = time.monotonic()
     metadata = trusted_build(run_id, number, sha)
-    if (metadata['status'] != 'in_progress' or WORK.is_symlink()
-            or WORK.stat().st_uid != os.getuid() or WORK.stat().st_mode & 0o077):
-        raise ValueError('Inactive run or invalid workspace')
+    if baseline is not None or metadata['status'] != 'in_progress':
+        verify_active(run_id, metadata, 'Animal Well frames (master)' if baseline else 'Build')
+    if WORK.is_symlink() or WORK.stat().st_uid != os.getuid() or WORK.stat().st_mode & 0o077:
+        raise ValueError('Invalid workspace')
 
     if baseline is not None:
         # Pin the GitHub run's base, never accept a caller-selected ref.
