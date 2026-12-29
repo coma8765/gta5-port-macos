@@ -226,7 +226,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedAudio audio;
     services::ScopedAjm ajm;
     services::ScopedPad pad;
-    // Checkpoint replay must never consume external events or host timestamps.
+    // Leave the pad unbound while the archive is being validated.
     if (host && !options.enabled()) pad.bind(host->pad_source());
     auto& menu = progress.menu;
     if (menu.enabled()) pad.bind([&] { return window_pad_input(menu.buttons()); });
@@ -562,6 +562,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (options.submissions && options.submissions < progress.retired_submissions) ||
             (options.before_event && options.before_event <= progress.events))
             throw std::runtime_error("checkpoint_trigger_passed");
+        if (options.interactive_resume(host != nullptr))
+            pad.bind(host->resume_pad_source());
     }
     // Admit only after all executable mappings and service bindings exist.
     // Checkpoint replay retains its original scheduler and context lifetime.

@@ -48,6 +48,17 @@ retain their previous layout. Checked FEX restores guest registers and shared
 memory into a fresh engine and rebuilds host translations. The CPU version
 field rejects loads across backends.
 
+## Continuing in a window
+
+Prefix a load-only session with `--window` to continue with keyboard input.
+After the archive and worker slots validate, the window clears held keys and
+queued input. Release and press any keys held during loading. New controller
+samples use the ordinary live timestamps. No host events are restored.
+
+Headless loads, saves, failure retries, checkpoint observation and GPU capture
+remain independent of the window controller. Use the headless mode for a
+repeatable baseline. An interactive continuation cannot be saved again.
+
 ## Selecting the boundary
 
 Specify exactly one trigger with `--checkpoint-save`. Counts are positive,
