@@ -582,7 +582,9 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
     if (execute) {
         // Offscreen samples retain correctness controls without running the
         // synthetic throughput benchmarks before a time-bounded capture.
-        const bool sampling = realtime && !realtime_config.sample_directory.empty() &&
+        const bool sampling = launch.cpu.backend == ps5::runtime::Backend::native_blocks &&
+                              realtime && !realtime_config.sample_directory.empty() &&
+                              realtime_config.gameplay_directory.empty() &&
                               realtime_config.headless_audio && !window && !pad && !runtime;
         if (int status = prepare_cpu(launch.cpu, pad || runtime, sampling)) return status;
     }
