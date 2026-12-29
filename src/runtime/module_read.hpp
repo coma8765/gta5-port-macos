@@ -3,6 +3,7 @@
 #include "ps5/content.hpp"
 
 #include <stdexcept>
+#include <utility>
 
 namespace ps5::runtime {
 inline constexpr uint64_t module_read_budget = content::snapshot_limit;
@@ -22,5 +23,12 @@ inline std::optional<content::Bytes> read_planned_module(const content::Tree& tr
     if (item->size > remaining) throw std::runtime_error("module_read_limit");
     remaining -= item->size;
     return read_module(tree, path, item->size);
+}
+
+inline content::Bytes read_entry_snapshot(const content::Tree& tree, std::string_view entry) {
+    auto remaining = module_read_budget;
+    auto file = read_planned_module(tree, entry, remaining);
+    if (!file) throw std::runtime_error("missing_entry");
+    return std::move(*file);
 }
 }

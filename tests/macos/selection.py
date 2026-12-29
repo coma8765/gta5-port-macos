@@ -15,6 +15,7 @@ def run(test, probe, fixtures, folder):
     args = [test, probe, str(fixtures / "A"), str(fixtures / "bad")]
     control = {**os.environ, "PS5_EXPERIMENT_ARM_COLD": "0"}
     cold = {**control, "PS5_EXPERIMENT_ARM_COLD": "1"}
+    static = {**control, "PS5_EXPERIMENT_ARM_STATIC": "1"}
     for name in ("A", "B"):
         image = folder / (name + " local.dat")
         image.write_bytes(pack(fixtures / name, reverse=name == "B"))
@@ -22,6 +23,8 @@ def run(test, probe, fixtures, folder):
         cli = [probe, "inspect", image, "--json"]
         before = json.loads(subprocess.check_output(cli, env=control))
         after = json.loads(subprocess.check_output(cli, env=cold))
+        if json.loads(subprocess.check_output(cli, env=static)) != after:
+            raise ValueError("static selection identity differs")
         if "executable_sha256" in before or after != {**before, "executable_sha256": digest}:
             raise ValueError("CLI identity or control changed")
         args.extend([str(image), digest])

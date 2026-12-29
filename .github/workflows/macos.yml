@@ -10,6 +10,10 @@ on:
         description: Number of parallel macOS test jobs (1–8)
         type: number
         default: 4
+      animal_well:
+        description: Owner only, run the private static ARM64 skip-draw diagnostic
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -172,6 +176,7 @@ jobs:
         if: matrix.shard == 1
         run: |
           python3 -B tools/test_skip_draw.py
+          python3 -B .github/test_static_benchmark.py
           python3 -B tools/test_cpu_bench.py
           PYTHONPATH=. python3 -B tools/test_session_bench.py
           # cpu.fex_fallback runs the FEX analysis suite with both compiled probes.
@@ -216,3 +221,54 @@ jobs:
             tail -100 "$cli/Testing/Temporary/LastTest.log"
             exit 1
           }
+
+  native-benchmark:
+    name: Static ARM64 (synthetic)
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: checks
+      - name: Build both signed owners without PGO
+        run: bash .github/static-build.sh fixture
+      - name: Require native retirement and a mismatched-image rejection
+        run: |
+          codesign --verify --strict build/native_static_test
+          codesign --verify --strict build/native_owner_test
+          ctest --test-dir build -R '^cpu[.]native_(static|owner)$' --no-tests=error --output-on-failure
+      - name: Compare the same synthetic loop in both programs
+        run: |
+          for kind in static owner; do
+            echo "### Synthetic ARM64 $kind (thread CPU nanoseconds)" >> "$GITHUB_STEP_SUMMARY"
+            python3 -B tests/cpu/native_owner.py "build/native_${kind}_test" --benchmark | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+  animal-well:
+    name: Animal Well (private, unrendered)
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.animal_well &&
+      github.repository == 'coma8765/gta5-port-macos' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    needs: [build, native-benchmark]
+    environment: aw-native
+    runs-on: macos-26
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: checks
+      - name: Prepare the generic Release worker before private selection
+        run: bash .github/static-build.sh worker
+      # Never cache or upload this job's workspace, worker, input or logs.
+      - name: Measure cold selection and verify cached ARM64 ownership
+        env:
+          AW_TEMPORARY_URL: ${{ secrets.AW_TEMPORARY_URL }}
+        run: python3 -IB .github/static_benchmark.py

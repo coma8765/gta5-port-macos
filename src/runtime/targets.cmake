@@ -12,6 +12,13 @@ target_link_libraries(ps5run PRIVATE ps5_runtime)
 if(APPLE)
     add_executable(ps5_bounded src/cli/bounded.cpp)
     target_link_libraries(ps5_bounded PRIVATE ps5_runtime)
+
+    add_executable(ps5_native_text src/cli/native_text.cpp)
+    target_link_libraries(ps5_native_text PRIVATE ps5_loader ps5_content)
+    if(BUILD_TESTING)
+        add_test(NAME runtime.native_text COMMAND "${Python3_EXECUTABLE}"
+            "${PROJECT_SOURCE_DIR}/tests/runtime/native_text.py" "$<TARGET_FILE:ps5_native_text>")
+    endif()
 endif()
 
 option(PS5_SOURCE_SMEM_COLLECTOR "Build the live SMEM descriptor collector from source" OFF)

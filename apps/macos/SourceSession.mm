@@ -7,7 +7,7 @@
 }
 
 - (instancetype)init {
-    if ((self = [super init])) _cold = ps5::runtime::cold_selection_enabled();
+    if ((self = [super init])) _cold = ps5::runtime::cold_selection_enabled() || ps5::runtime::static_selection_enabled();
     return self;
 }
 

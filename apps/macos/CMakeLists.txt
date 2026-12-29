@@ -24,6 +24,15 @@ add_dependencies(ps5_ui ps5run)
 target_compile_definitions(ps5_ui PRIVATE STATIC_RUNNER="$<TARGET_FILE:ps5run>")
 if(TARGET ps5_live AND TARGET generated_frames)
     add_dependencies(ps5_ui ps5_live)
+    if(PS5_ARM_STATIC_LAUNCH)
+        if(PS5_PACKAGED_UI)
+            message(FATAL_ERROR "Static compilation requires the local toolchain and Release build tree")
+        endif()
+        add_dependencies(ps5_ui ps5_native_text)
+        target_compile_definitions(ui_runner PRIVATE
+            STATIC_PYTHON="${Python3_EXECUTABLE}" STATIC_BUILD="${CMAKE_BINARY_DIR}"
+            STATIC_PREBUILD="${PROJECT_SOURCE_DIR}/tools/arm_prebuild.py")
+    endif()
     target_compile_definitions(ps5_ui PRIVATE LIVE_RUNNER="$<TARGET_FILE:ps5_live>"
         DRAW_DIRECTORY="${CMAKE_BINARY_DIR}/draw")
     target_link_libraries(ps5_ui PRIVATE generated_frames)

@@ -1,0 +1,68 @@
+#pragma once
+
+#include "ps5/loader.hpp"
+#include "runtime/module_read.hpp"
+#include "runtime/selected_executable.hpp"
+
+namespace ps5::runtime {
+struct NativeText {
+    struct Range {
+        uint64_t base;
+        content::Bytes bytes;
+        std::string sha256;
+    };
+    loader::Mapping image;
+    uint64_t entry{};
+    std::string executable_sha256;
+    std::vector<Range> ranges;
+
+    const Range& single_range() const {
+        // The live worker maps each PT_LOAD separately. FexMemory::immutable
+        // requires one host allocation even for adjacent guest addresses.
+        if (ranges.size() != 1) throw std::runtime_error("unsupported_text_layout");
+        return ranges.front();
+    }
+};
+
+// The picker pins the entire file. The owner validates the effective RX bytes
+// again at admission. Both digests derive from the same bounded snapshot.
+inline NativeText native_text(const content::Tree& tree, std::optional<std::string_view> selected = {}) {
+    const auto entry = content::describe(tree).entry;
+    const auto file = read_entry_snapshot(tree, entry);
+    NativeText text;
+    text.executable_sha256 = source_sha256(file);
+    if (selected && *selected != text.executable_sha256)
+        throw std::runtime_error("selected_executable_changed");
+    text.image = loader::inspect_main(entry, file);
+    const auto& image = text.image;
+    text.entry = image.bias + image.module.entry;
+    uint64_t remaining = 64u << 20;
+    bool found = false;
+    for (const auto& segment : image.module.segments) {
+        if (!(segment.flags & 1) || !segment.filesz) continue;
+        const auto base = image.bias + segment.vaddr;
+        if (!base || segment.filesz > remaining || segment.offset > file.size() ||
+            segment.filesz > file.size() - segment.offset)
+            throw std::runtime_error("invalid_text_range");
+        // Startup maps each executable segment in whole guest pages. Never
+        // let a byte-disjoint writable neighbour share the same page.
+        constexpr uint64_t page = 4096;
+        const auto begin = segment.vaddr & ~(page - 1);
+        const auto end = (segment.vaddr + segment.memsz + page - 1) & ~(page - 1);
+        if (image.module.elf_type == 0xfe10 && begin != segment.vaddr)
+            throw std::runtime_error("unsupported_text_alignment");
+        for (const auto& other : image.module.segments)
+            if (&other != &segment && other.memsz && other.vaddr < end &&
+                begin < other.vaddr + other.memsz)
+                throw std::runtime_error("shared_text_page");
+        remaining -= segment.filesz;
+        // Mapping validation rejects W+X and requires every relocation to
+        // write wholly inside a writable segment, leaving file-backed X intact.
+        const auto bytes = std::span(file).subspan(segment.offset, segment.filesz);
+        text.ranges.push_back({base, {bytes.begin(), bytes.end()}, source_sha256(bytes)});
+        found |= text.entry >= base && text.entry - base < segment.filesz;
+    }
+    if (!found) throw std::runtime_error("invalid_entry");
+    return text;
+}
+}

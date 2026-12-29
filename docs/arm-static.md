@@ -1,8 +1,24 @@
 # Static compilation after selection
 
-Acceptance contract for #1241. Reserve PS5_EXPERIMENT_ARM_STATIC=1 as
-the single opt-in for S6. The signed precompiled control runs today.
-Keep first-touch compilation and automatic PGO off in both arms.
+Build a macOS arm64 Release tree with Unix Makefiles, patched FEX,
+Unicorn, Python with Capstone, BUILD_TESTING, PS5_CPU, PS5_FEXCORE,
+PS5_FEX_CHECKED_IR and PS5_ARM_STATIC_LAUNCH enabled. Disable PS5_CPU_AUTO_PGO.
+Keep the build tree and compiler installed. This is a developer build.
+
+```sh
+cmake --build "$BUILD" --target ps5_ui ps5_live ps5_native_text
+python3 -B tools/arm_prebuild.py --build-dir "$BUILD" --source "$GAME" --launch --auto
+```
+
+For the picker set PS5_EXPERIMENT_ARM_STATIC=1 before launching the UI.
+The helper prepares one selected image and replaces itself with a signed
+worker. Omitting --launch prepares and prints the worker path. The private
+.arm-static directory under the build holds signed workers and metadata.
+Only the owner translation unit is compiled per image. The remaining objects
+and link command come from the local build. Treat that build, its cache and
+the compiler as trusted. A warm hit still extracts and checks the image,
+verifies the signature and requires runtime admission. Indirect targets
+outside the discovered graph may incur checked fallback.
 
 ## Shared pipeline
 

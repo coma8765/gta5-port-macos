@@ -3040,7 +3040,15 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
     auto step = [](void* opaque, arm_native::Bank& b) {
         auto& [x, uc, r, entry_mxcsr, used] = *static_cast<Bridge*>(opaque);
         used = true;
-        if (x.detailed_timing) ++x.fallback_requests;
+        if (x.detailed_timing) {
+            // Early startup may spend a long time in checked code before a
+            // frame report. Log cumulative work at powers of two, without
+            // sampling guest addresses or adding another timer.
+            const auto requests = ++x.fallback_requests;
+            if (requests >= (1ULL << 20) && !(requests & (requests - 1)))
+                std::fprintf(stderr, "ARM_CHECKED_PROGRESS requests=%llu entries=%llu native_charges=%llu checked_retired=%llu owners=%llu\n",
+                             requests, x.arm->entries, x.arm->charges, x.fex_retired, x.owner_runs);
+        }
         auto& run = x.hooks.run;
         run.VectorLive = 0xffff;
         run.VectorDirty = b.dirty;
