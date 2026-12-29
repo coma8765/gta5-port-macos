@@ -172,6 +172,10 @@ inline void stage_ordered_indexed(cpu::Engine& engine, const services::ScopedMap
             return;
         }
         const auto clear = std::ranges::find(clears,address,&Clear::address);
+        if (clear == clears.end() && target.format == IndexedAttachmentFormat::bgra8_linear) {
+            journal.stage_bgra_load(target.color,target.width,target.height,pass.draw,draw);
+            return;
+        }
         if (clear == clears.end() || clear->width != target.width || clear->height != target.height)
             throw gpu::Error{"missing_indexed_pass_clear",pass.draw};
         std::vector<uint8_t> initial(size);

@@ -872,7 +872,7 @@ public:
 private:
     friend void stage_scoped_compute(const gpu::SubmissionCapture&, const ScopedDispatchState&, ScopedWriteSet&);
 
-    // Called only after encode_dense_image verifies a complete dispatch.
+    // A verified dense dispatch or complete linear attachment owns this range.
     // Unlike tiled copies, this packed byte stream can be divided at VM
     // page boundaries. No intersection authorizes any other operation.
     void stage_compute_image(uint64_t address, std::span<const uint8_t> data, uint32_t rg16_width = 0,
@@ -933,6 +933,31 @@ private:
         closed = false;
     }
 public:
+    // A linear attachment need not have a compute clear. Load its actual
+    // contents only on first use. Even a full alias with an untyped store
+    // must not bypass the producer and layout checks for pending images.
+    void stage_bgra_load(gpu::BufferRange color, uint32_t width, uint32_t height,
+                         size_t offset, auto&& draw) try {
+        const auto [address,n] = color;
+        if (!width || !height || width>16384 || height>16384 || width%64 ||
+            n!=size_t(width)*height*4 || address%65536 || n%65536 || n>(4u<<20) ||
+            n>(8u<<20)-dense_bytes)
+            throw gpu::Error{"invalid_indexed_bgra_load",offset};
+        verify_owners();
+        for (const auto& w : writes)
+            if (overlaps(address,n,w.address,w.size))
+                throw gpu::Error{"missing_indexed_pass_clear",offset};
+        std::vector<uint8_t> initial(n);
+        read_wave_range(address,initial,true);
+        // Reserve before encoding. Keep the version token local to this
+        // one load so no later draw can claim a compute clear.
+        const auto index = compute_images.size();
+        stage_compute_image(address,initial,0,initial);
+        const auto result = draw(std::span<const uint8_t>(initial));
+        if (result.size()!=n) throw gpu::Error{"invalid_indexed_pass_result",offset};
+        replace_dense_image({this,index},address,initial,result);
+    } catch (...) { discard(); throw; }
+
     // Load, render and replace one complete linear RG16 plane. No other
     // attachment, clear format or partial alias can lend its pending bytes.
     void stage_rg16_draw(gpu::BufferRange color, uint32_t width, uint32_t height, auto&& draw) try {
