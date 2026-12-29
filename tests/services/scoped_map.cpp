@@ -182,7 +182,8 @@ void sparse_memory(cpu::Engine& engine) {
 struct PlanEngine final : cpu::Engine {
     void map(uint64_t, uint64_t, unsigned) override {}
     void protect_data(uint64_t, uint64_t, unsigned) override {}
-    void set_prt_ranges(std::span<const cpu::PrtRange> ranges) override { check(ranges.empty()); }
+    size_t expected_ranges{};
+    void set_prt_ranges(std::span<const cpu::PrtRange> ranges) override { check(ranges.size() == expected_ranges); }
     cpu::GuestMemory& memory() override { throw std::runtime_error("unexpected_memory"); }
     void write(uint64_t, std::span<const uint8_t>) override { check(false); }
     void read(uint64_t, std::span<uint8_t>) override { check(false); }
@@ -194,6 +195,31 @@ struct PlanEngine final : cpu::Engine {
     bool began_execution() const override { return false; }
     void cancel() override { check(false); }
 };
+
+void sparse_record_limit() {
+    using namespace services;
+    constexpr uint64_t page = ScopedDirect::page, base = ScopedVm::base, count = 65536;
+    constexpr auto window = 2*count*page;
+    // Generate the full sparse table in one pass, without committing any pages.
+    struct Ranges {
+        uint64_t next = base;
+        bool loading() const { return true; }
+        void operator()(uint64_t& n) { n = count; }
+        void operator()(uint64_t& address, uint64_t& size) {
+            address = next;
+            size = page;
+            next += 2*page;
+        }
+    } archive;
+    ScopedMap maps;
+    ScopedDirect direct;
+    PlanEngine planner;
+    planner.expected_ranges = count;
+    ScopedPrt::checkpoint(archive, planner, maps, direct, base, window);
+    const auto revision = maps.generation();
+    check(ScopedPrt(maps, direct).stage({25, base+page, page}, base, window) == 0x8002000c);
+    check(maps.generation() == revision && maps.sparse_ranges().size() == count && !maps.mapped_bytes());
+}
 
 void whole_prt_release(cpu::Engine& engine, bool accelerated) {
     using namespace cpu;
@@ -243,7 +269,7 @@ void whole_prt_release(cpu::Engine& engine, bool accelerated) {
     check(memory.read(base, data) == CopyResult::ok && data == bytes);
 }
 
-void sparse_release_limits(cpu::Engine& engine, bool large, bool whole = false) {
+void sparse_release_limits(cpu::Engine& engine, services::ScopedMap maps, bool large, bool whole = false) {
     using namespace services;
     constexpr uint64_t page = ScopedDirect::page, mib = 1ull << 20;
     constexpr uint64_t slot = 0x100000, buffer = slot + 128, commands = slot + 512;
@@ -252,7 +278,6 @@ void sparse_release_limits(cpu::Engine& engine, bool large, bool whole = false) 
     const auto cap = (large ? 512 : 256)*mib;
     engine.map(slot, page, 6);
     auto& memory = engine.memory();
-    auto maps = large ? ScopedMap::large() : ScopedMap{};
     ScopedDirect direct;
     ScopedVm vm;
     ScopedEqueue queues;
@@ -732,11 +757,15 @@ int main(int argc, char** argv) try {
     if (cpu::fexcore_primary_available()) gpu_only(*cpu::fexcore());
     whole_prt_release(*cpu::unicorn(), false);
     if (cpu::fexcore_primary_available()) whole_prt_release(*cpu::fexcore(), true);
-    for (bool large : {false, true}) {
-        sparse_release_limits(*cpu::unicorn(), large);
-        if (cpu::fexcore_primary_available()) sparse_release_limits(*cpu::fexcore(), large);
-    }
-    if (cpu::fexcore_primary_available()) sparse_release_limits(*cpu::fexcore(), true, true);
+    sparse_record_limit();
+    auto release_limits = [](services::ScopedMap maps, bool large) {
+        sparse_release_limits(*cpu::unicorn(), maps, large);
+        if (cpu::fexcore_primary_available()) sparse_release_limits(*cpu::fexcore(), maps, large);
+    };
+    release_limits(services::ScopedMap::automatic(), false);
+    release_limits(services::ScopedMap{}, false);
+    release_limits(services::ScopedMap::large(), true);
+    if (cpu::fexcore_primary_available()) sparse_release_limits(*cpu::fexcore(), services::ScopedMap::large(), true, true);
     sparse_memory(*cpu::unicorn());
     if (cpu::fexcore_primary_available()) sparse_memory(*cpu::fexcore());
     memory_types(*cpu::unicorn());
