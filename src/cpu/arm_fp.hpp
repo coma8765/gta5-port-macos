@@ -101,17 +101,18 @@ inline bool arithmetic_mode(const auto& m) {
     return (m.mxcsr & ~(m.scoped_ss ? 0x807fu : 63u)) == 0x1f80;
 }
 
+// This range keeps nonzero sums, products and quotients normal and finite.
+// With a nonzero divisor, precision is the only possible new sticky flag.
+inline bool fits_double(uint64_t x) {
+    return !(x << 1) || ((x >> 52) & 2047u) - (1023 - 500) < 1000u;
+}
+
 template<unsigned Op>
 inline bool scalar_sd(auto& m, unsigned d, unsigned l, uint64_t rhs) {
     if (!arithmetic_mode(m)) return false;
     auto result = lanes<16, uint64_t>(m, l);
     auto status = m.mxcsr;
-    // On this exponent grid all nonzero sums, products and quotients are
-    // normal and finite. Precision is the only possible new sticky flag.
-    auto fits = [](uint64_t x) {
-        return !(x << 1) || ((x >> 52) & 2047u) - (1023 - 500) < 1000u;
-    };
-    if ((status & 32) && fits(result[0]) && fits(rhs) && (Op != 0x5e || (rhs << 1))) {
+    if ((status & 32) && fits_double(result[0]) && fits_double(rhs) && (Op != 0x5e || (rhs << 1))) {
         const auto x = std::bit_cast<double>(result[0]), y = std::bit_cast<double>(rhs);
         const double value = Op == 0x58 ? x+y : Op == 0x59 ? x*y : Op == 0x5c ? x-y : x/y;
         result[0] = std::bit_cast<uint64_t>(value);
@@ -119,18 +120,73 @@ inline bool scalar_sd(auto& m, unsigned d, unsigned l, uint64_t rhs) {
     return publish<false>(m, d, result, status);
 }
 
+template<unsigned Control>
+inline bool dot_ps(auto& m, unsigned d, unsigned l, auto rhs) {
+    if (!arithmetic_mode(m)) return false;
+    const auto left = lanes<16>(m, l), right = lanes<16>(m, rhs);
+#if defined(__aarch64__)
+    if (m.mxcsr & 32) {
+        auto mask = [](unsigned bits) {
+            return uint32x4_t{0u - (bits & 1), 0u - (bits >> 1 & 1),
+                              0u - (bits >> 2 & 1), 0u - (bits >> 3 & 1)};
+        };
+        // Suppress disabled inputs before even checking for exceptional values.
+        const auto x = vandq_u32(vld1q_u32(left.data()), mask(Control >> 4));
+        const auto y = vandq_u32(vld1q_u32(right.data()), mask(Control >> 4));
+        auto unsafe = [](uint32x4_t v) {
+            // Exponents in [-40,40] keep even a cancellation residual normal.
+            constexpr unsigned lo = (127u - 40) << 23, hi = (127u + 41) << 23;
+            const auto mag = vandq_u32(v, vdupq_n_u32(0x7fffffff));
+            const auto outside = vcgeq_u32(vsubq_u32(mag, vdupq_n_u32(lo)), vdupq_n_u32(hi - lo));
+            return vbicq_u32(outside, vceqzq_u32(mag));
+        };
+        if (!vmaxvq_u32(vorrq_u32(unsafe(x), unsafe(y)))) {
+            const auto p = vmulq_f32(vreinterpretq_f32_u32(x), vreinterpretq_f32_u32(y));
+            const auto pairs = vpaddq_f32(p, p);
+            const auto sum = vreinterpretq_u32_f32(vpaddq_f32(pairs, pairs));
+            put_xmm(m, d, vreinterpretq_u8_u32(vandq_u32(sum, mask(Control))));
+            return true;
+        }
+    }
+#endif
+    std::array<uint32_t, 8> result{};
+    auto status = m.mxcsr;
+    if (!detail::dot_ps(left.data(), right.data(), result.data(), Control, status, true, m.scoped_ss)) return false;
+    return publish<false>(m, d, result, status);
+}
+
 template<bool Wide, bool Double, unsigned Op>
 inline bool packed_math(auto& m, unsigned d, unsigned l, auto rhs) {
-    if (!arithmetic_mode(m) || (Op == 0x5e && !m.scoped_ss)) return false;
+    if (!arithmetic_mode(m) || (!Double && Op == 0x5e && !m.scoped_ss)) return false;
     constexpr auto bytes = Wide ? 32 : 16;
     const auto left = lanes<bytes>(m, l);
     const auto right = lanes<bytes>(m, rhs);
     std::array<uint32_t, 8> result{};
     auto status = m.mxcsr;
     if constexpr (Double) {
+#if defined(__aarch64__)
+        if constexpr (Op == 0x59 || Op == 0x5e) {
+            const auto x = std::bit_cast<std::array<uint64_t, 4>>(left);
+            const auto y = std::bit_cast<std::array<uint64_t, 4>>(right);
+            bool safe = status & 32;
+            for (unsigned i = 0; safe && i < bytes / 8; ++i)
+                safe = fits_double(x[i]) && fits_double(y[i]) && (Op != 0x5e || (y[i] << 1));
+            if (safe) {
+                for (unsigned i = 0; i < bytes / 4; i += 4) {
+                    const auto a = vreinterpretq_f64_u32(vld1q_u32(left.data() + i));
+                    const auto b = vreinterpretq_f64_u32(vld1q_u32(right.data() + i));
+                    const auto value = Op == 0x59 ? vmulq_f64(a, b) : vdivq_f64(a, b);
+                    vst1q_u32(result.data() + i, vreinterpretq_u32_f64(value));
+                }
+                return publish<Wide>(m, d, result, status);
+            }
+        }
+#endif
         if (packed_double(Op, left, right, result, status, true, Wide, m.scoped_ss)) return false;
+    } else if constexpr (Op == 0x7c) {
+        if (detail::horizontal_ps(Op, left, right, result, status, true, Wide, m.scoped_ss)) return false;
     } else {
-        if (detail::packed_float(Op, 0, 0, left, right, result, status, true, Wide, m.scoped_ss)) return false;
+        if (detail::packed_float(Op, Op == 0xd0 ? 3 : 0, 0, left, right, result, status, true, Wide, m.scoped_ss)) return false;
     }
     return publish<Wide>(m, d, result, status);
 }
@@ -144,8 +200,8 @@ inline bool fused(auto& m, unsigned d, unsigned l, auto rhs) {
     const auto left = lanes<active, Word>(m, l);
     const auto right = lanes<active, Word>(m, rhs);
     auto status = m.mxcsr;
-    if (!fused_lanes(Op, result.data(), left.data(), right.data(), active / sizeof(Word),
-                     status, true, m.scoped_ss)) return false;
+    if (!fused_lanes<true>(Op, result.data(), left.data(), right.data(), active / sizeof(Word),
+                          status, true, m.scoped_ss && (status & 0x8040u))) return false;
     return publish<Wide>(m, d, result, status);
 }
 
@@ -164,19 +220,20 @@ inline bool select_vector(auto& m, unsigned d, unsigned l, auto rhs) {
     return publish<Wide>(m, d, result, status);
 }
 
-enum class Conversion { cvtps2pd, cvtpd2ps, cvtdq2ps, cvttps2dq, cvttpd2dq };
+enum class Conversion { cvtps2pd, cvtpd2ps, cvtdq2ps, cvtdq2pd, cvttps2dq, cvttpd2dq };
 
 template<Conversion Op, bool Wide>
 inline bool convert_vector(auto& m, unsigned d, auto rhs) {
     using enum Conversion;
     constexpr bool doubles = Op == cvtpd2ps || Op == cvttpd2dq;
-    constexpr unsigned bytes = (Wide ? 32 : 16) / (Op == cvtps2pd ? 2 : 1);
+    constexpr bool widening = Op == cvtps2pd || Op == cvtdq2pd;
+    constexpr unsigned bytes = (Wide ? 32 : 16) / (widening ? 2 : 1);
     using Word = std::conditional_t<doubles, uint64_t, uint32_t>;
-    using Result = std::conditional_t<Op == cvtps2pd, uint64_t, uint32_t>;
+    using Result = std::conditional_t<widening, uint64_t, uint32_t>;
     if (!Wide && !m.scoped_ss && (Op == cvttps2dq || Op == cvttpd2dq)) return false;
-    if constexpr (Op == cvtps2pd || Op == cvttpd2dq) {
+    if constexpr (Op == cvtps2pd || Op == cvttpd2dq || (Op == cvtdq2ps && !Wide)) {
         if ((m.mxcsr & 0x1f80u) != 0x1f80u) return false;
-    } else if (!arithmetic_mode(m)) return false;
+    } else if (Op != cvtdq2pd && !arithmetic_mode(m)) return false;
     const auto input = lanes<bytes, Word>(m, rhs);
     std::array<Result, 32 / sizeof(Result)> result{};
     auto status = m.mxcsr;
@@ -185,6 +242,7 @@ inline bool convert_vector(auto& m, unsigned d, auto rhs) {
         if constexpr (Op == cvtps2pd) result[i] = detail::widen_binary32(x, status & 0x40u, status);
         if constexpr (Op == cvttpd2dq) result[i] = truncate_binary64(x, false, status);
         if constexpr (Op == cvtdq2ps) result[i] = detail::dword_to_binary32(x, status);
+        if constexpr (Op == cvtdq2pd) result[i] = std::bit_cast<uint64_t>(double(std::bit_cast<int32_t>(x)));
         if constexpr (Op == cvtpd2ps || Op == cvttps2dq) {
             const auto prior = status;
             const bool modes = prepare_scoped_fp(m.scoped_ss, status, x);
@@ -198,6 +256,35 @@ inline bool convert_vector(auto& m, unsigned d, auto rhs) {
         }
     }
     return publish<Wide && !doubles>(m, d, result, status);
+}
+
+template<bool Wide>
+inline bool from_half(auto& m, unsigned d, auto rhs) {
+    if (!m.mxcsr) return false;
+    const auto input = lanes<Wide ? 16 : 8, uint16_t>(m, rhs);
+    std::array<uint32_t, Wide ? 8 : 4> result;
+    uint32_t flags{};
+    for (unsigned i = 0; i < result.size(); ++i) result[i] = detail::widen_half(input[i], flags);
+    if (flags & ~(m.mxcsr >> 7)) return false;
+    return publish<Wide>(m, d, result, m.mxcsr | flags);
+}
+
+template<bool Wide, unsigned Imm>
+inline bool to_half(auto& m, auto dst, unsigned s) {
+    if (!m.mxcsr) return false;
+    const auto input = lanes<Wide ? 32 : 16>(m, s);
+    const auto mode = Imm & 4 ? (m.mxcsr >> 13) & 3 : Imm & 3;
+    std::array<uint16_t, 8> result{};
+    uint32_t flags{};
+    for (unsigned i = 0; i < (Wide ? 8 : 4); ++i)
+        result[i] = detail::narrow_half(input[i], mode, m.mxcsr & 0x40, flags);
+    // A memory destination grants only the active 8 or 16 bytes. Register
+    // destinations additionally zero every byte above the packed halves.
+    if (flags & ~(m.mxcsr >> 7)) return false;
+    if constexpr (std::is_pointer_v<decltype(dst)>) std::memcpy(dst, result.data(), Wide ? 16 : 8);
+    else load<false>(m, dst, reinterpret_cast<const uint8_t*>(result.data()));
+    m.mxcsr |= flags;
+    return true;
 }
 
 template<class Word, bool Wide, unsigned Imm>
@@ -284,13 +371,16 @@ inline bool packed(auto& m, unsigned d, unsigned l, const uint8_t* rhs) {
     return true;
 }
 
-// Checked XMM conversions use the delegated SSE semantics. They preserve
-// YMMH and reported MXCSR. Avoid ARM saturation, NaNs and denormals.
+// Unscoped XMM conversions retain delegated SSE semantics, which
+// preserve YMMH and reported MXCSR.
 template<bool ToInteger>
-inline bool convert_ps(auto& m, unsigned d, unsigned s) {
+inline bool convert_ps(auto& m, unsigned d, auto s) {
+    if constexpr (!ToInteger && std::is_pointer_v<decltype(s)>)
+        if (m.scoped_ss) return convert_vector<Conversion::cvtdq2ps, false>(m, d, s);
     if (!enabled(m)) return false;
     uint32_t raw[4];
-    std::memcpy(raw, m.xmm + 16*s, 16);
+    if constexpr (std::is_pointer_v<decltype(s)>) std::memcpy(raw, s, 16);
+    else std::memcpy(raw, m.xmm + 16*s, 16);
 #if defined(__aarch64__)
     auto bits = vld1q_u32(raw);
     if constexpr (ToInteger) {
@@ -348,26 +438,20 @@ inline void insert(auto& m, unsigned d, unsigned l, uint32_t rhs, unsigned sel) 
 template<unsigned Op>
 inline bool binary(auto& m, unsigned d, unsigned l, uint32_t rhs) {
     if (!enabled(m)) return false;
-    constexpr bool fma = Op == 0xa9 || Op == 0xad;
-    constexpr int lo = fma ? -40 : Op == 0x59 ? -63 : Op == 0x5e ? -62 : -103;
-    constexpr int hi = fma ? 63 : Op == 0x59 || Op == 0x5e ? 64 : 127;
+    constexpr int lo = Op == 0x59 ? -63 : Op == 0x5e ? -62 : -103;
+    constexpr int hi = Op == 0x59 || Op == 0x5e ? 64 : 127;
     auto fits = [](uint32_t v) {
         return !(v << 1) || ((v >> 23) & 255u) - (127 + lo) < unsigned(hi - lo);
     };
     const auto lhs = word(m, l);
-    if ((m.mxcsr & 32) && fits(lhs) && fits(rhs) && (Op != 0x5e || (rhs << 1)) &&
-        (!fma || fits(word(m, d)))) {
+    if ((m.mxcsr & 32) && fits(lhs) && fits(rhs) && (Op != 0x5e || (rhs << 1))) {
         const auto x = std::bit_cast<float>(lhs), y = std::bit_cast<float>(rhs);
         float result;
-        if constexpr (fma) {
-            const float a = std::bit_cast<float>(word(m, d));
-            result = std::fma(Op == 0xad ? -a : a, x, y);
-        } else if constexpr (Op == 0x58) result = x + y;
+        if constexpr (Op == 0x58) result = x + y;
         else if constexpr (Op == 0x5c) result = x - y;
         else if constexpr (Op == 0x59) result = x * y;
-        else if constexpr (Op == 0x5e) result = x / y;
-        else static_assert(Op == 0xa9);
-        if (!fma && d != l) std::memcpy(m.xmm + 16*d, m.xmm + 16*l, 16);
+        else { static_assert(Op == 0x5e); result = x / y; }
+        if (d != l) std::memcpy(m.xmm + 16*d, m.xmm + 16*l, 16);
         std::memcpy(m.xmm + 16*d, &result, 4);
     } else {
         // FexFloat stages the low lane and status before committing either.
@@ -410,26 +494,45 @@ inline uint64_t qword(const auto& m, unsigned reg) {
     return result;
 }
 
-// Corrected VFMADD213SD keeps the high qword of its destination and clears
-// YMMH. The input grid starts at exponent -440, so the product's smallest
-// spacing is 2^-984. All nonzero rounded results are normal, and a product
-// below 2^1000 plus an addend below 2^500 cannot overflow.
-inline bool fma_sd(auto& m, unsigned d, unsigned l, uint64_t rhs) {
-    if (!enabled(m)) return false;
-    auto fits = [](uint64_t v) {
-        return !(v << 1) || ((v >> 52) & 2047u) - (1023 - 440) < 940u;
+template<class Word, bool Wide, bool Scalar>
+inline bool square_root(auto& m, unsigned d, unsigned src, unsigned merge) {
+    if ((!Wide && !m.scoped_ss) || !arithmetic_mode(m)) return false;
+    constexpr unsigned count = Scalar ? 1 : (Wide ? 32 : 16) / sizeof(Word);
+    auto result = lanes<Wide ? 32 : 16, Word>(m, Scalar ? merge : src);
+    if constexpr (Scalar) result[0] = qword(m, src);
+    auto status = m.mxcsr;
+#if defined(__aarch64__)
+    // On ordinary inputs only precision can change. When it is already
+    // sticky, issue FSQRT directly under the dispatcher's saved FPCR.
+    auto ordinary = [](Word bits) {
+        using Float = std::conditional_t<sizeof(Word) == 4, float, double>;
+        return !(bits << 1) || (bits >= std::bit_cast<Word>(std::numeric_limits<Float>::min()) &&
+                                bits < std::bit_cast<Word>(std::numeric_limits<Float>::infinity()));
     };
-    const auto lhs = qword(m, l), dst = qword(m, d);
-    if ((m.mxcsr & 32) && fits(lhs) && fits(rhs) && fits(dst)) {
-        const auto result = std::fma(std::bit_cast<double>(dst), std::bit_cast<double>(lhs),
-                                     std::bit_cast<double>(rhs));
-        std::memcpy(m.xmm + 16*d, &result, 8);
-    } else {
-        const FexFloat op{.length=1, .dest=d, .lhs=l, .opcode=0xa9, .fp64=true};
-        if (!op.execute(reinterpret_cast<uint64_t (*)[2]>(m.xmm), m.mxcsr, &rhs)) return false;
+    if ((status & 32) && std::all_of(result.begin(), result.begin() + count, ordinary)) {
+        if constexpr (Scalar)
+            result[0] = std::bit_cast<Word>(std::sqrt(std::bit_cast<double>(result[0])));
+        else for (unsigned i = 0; i < count; i += 16 / sizeof(Word)) {
+            auto* p = result.data() + i;
+            if constexpr (sizeof(Word) == 4)
+                vst1q_u32(p, vreinterpretq_u32_f32(vsqrtq_f32(vreinterpretq_f32_u32(vld1q_u32(p)))));
+            else
+                vst1q_u64(p, vreinterpretq_u64_f64(vsqrtq_f64(vreinterpretq_f64_u64(vld1q_u64(p)))));
+        }
+        return publish<Wide>(m, d, result, status);
     }
-    mark(m, d);
-    return true;
+#endif
+    if (!sqrt_lanes(result.data(), count, status)) return false;
+    return publish<Wide>(m, d, result, status);
+}
+
+template<bool Root, bool Scalar>
+inline void estimate(auto& m, unsigned d, unsigned src, unsigned merge) {
+    auto result = lanes<16>(m, Scalar ? merge : src);
+    if constexpr (Scalar) result[0] = word(m, src);
+    for (unsigned i = 0; i < (Scalar ? 1 : 4); ++i)
+        result[i] = Root ? reciprocal_sqrt_estimate_bits(result[i]) : reciprocal_estimate_bits(result[i]);
+    load<false>(m, d, reinterpret_cast<const uint8_t*>(result.data()));
 }
 
 // Delegated SSE conversion and rounding preserve every byte above the low
@@ -441,13 +544,13 @@ inline bool convert_signed(auto& m, unsigned d, Integer value) {
     legacy_write(m, d, Float(value));
     return true;
 }
-template<class Integer>
+template<class Integer, bool Round = false>
 inline bool truncate_sd(auto& m, uint64_t& dst, uint64_t bits) {
-    if (!enabled(m)) return false;
-    constexpr auto bound = sizeof(Integer) == 8 ? 0x43e0000000000000ULL : 0x41e0000000000000ULL;
-    constexpr auto indefinite = 1ULL << (8*sizeof(Integer)-1);
-    dst = (bits & 0x7fffffffffffffffULL) >= bound ? indefinite :
-        std::make_unsigned_t<Integer>(Integer(std::bit_cast<double>(bits)));
+    if (m.scoped_ss ? (m.mxcsr & ~0xe07fu) != 0x1f80 : !enabled(m)) return false;
+    auto status = m.mxcsr;
+    if constexpr (Round) dst = round_binary64_to_dword(bits, status);
+    else dst = truncate_binary64(bits, sizeof(Integer) == 8, status);
+    if (m.scoped_ss) m.mxcsr = status;
     return true;
 }
 inline bool widen(auto& m, unsigned d, uint32_t bits) {

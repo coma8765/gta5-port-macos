@@ -132,7 +132,9 @@ inline uint32_t dword_to_binary32(uint32_t bits, uint32_t& status) {
     const uint32_t halfway = 1u << (shift - 1);
     const uint32_t significant = magnitude >> shift;
     if (discarded) status |= 32;
-    const bool up = discarded > halfway || (discarded == halfway && (significant & 1));
+    const auto mode = (status >> 13) & 3;
+    const bool up = mode ? (discarded && mode == (sign ? 1u : 2u))
+                         : (discarded > halfway || (discarded == halfway && (significant & 1)));
     return sign | (((exponent + 127u) << 23) + (significant & 0x7fffffu) + up);
 }
 
@@ -259,6 +261,39 @@ inline Word compare_binary(Word a, Word b, unsigned opcode, uint32_t& status, un
     return (truth[predicate & 15] & relation) ? ~Word{0} : 0;
 }
 
+// One separately rounded operation, with sign changes applied after NaN
+// selection. A zero with the product's sign preserves negative zero in MUL.
+inline bool arithmetic_ps(uint32_t& result, uint32_t a, uint32_t b, unsigned opcode,
+                          uint32_t& status, bool accelerated, bool scoped) {
+    const auto prior = status;
+    const bool modes = prepare_scoped_fp(scoped, status, a, b);
+    const bool multiply = opcode == 0x59;
+    uint32_t factor = multiply ? b : 0x3f800000u;
+    const auto addend = multiply ? (a ^ b) & 0x80000000u : b;
+    const auto flip = opcode == 0x5c ? 0x80000000u : 0u;
+    if (!fma213_nonfinite(factor, a, addend, status, 0u, flip) &&
+        !fused_scalar(factor, a, addend ^ flip, status, accelerated)) return false;
+    if (modes) finish_scoped_fp(factor, status, prior);
+    result = factor;
+    return true;
+}
+
+// DPPS suppresses masked multiplications entirely. The low nibble only
+// controls publication, including when it is zero. Round at every node.
+inline bool dot_ps(const uint32_t* a, const uint32_t* b, uint32_t* out, unsigned control,
+                   uint32_t& status, bool accelerated, bool scoped) {
+    uint32_t p[4]{};
+    for (unsigned j = 0; j < 4; ++j)
+        if ((control & (16u << j)) && !arithmetic_ps(p[j], a[j], b[j], 0x59, status, accelerated, scoped))
+            return false;
+    for (unsigned stride : {1u, 2u})
+        for (unsigned j = 0; j < 4; j += 2*stride)
+            if (!arithmetic_ps(p[j], p[j], p[j+stride], 0x58, status, accelerated, scoped))
+                return false;
+    for (unsigned j = 0; j < 4; ++j) out[j] = control & (1u << j) ? p[0] : 0;
+    return true;
+}
+
 // Included after the scalar FMA helpers in vector.hpp. Commit the complete
 // YMM result and sticky flags together only after all active lanes succeed.
 // VEX.128 clears YMMH without evaluating any of its lanes.
@@ -266,11 +301,13 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
                                 const std::array<uint32_t, 8>& lhs, const std::array<uint32_t, 8>& rhs,
                                 std::array<uint32_t, 8>& dst, uint32_t& mxcsr, bool accelerated = false,
                                 bool wide = true, bool scoped = false) {
-    if (pp != 0 && !(opcode == 0x5b && pp == 2)) return "unsupported_packed_float";
+    if (pp != 0 && !(opcode == 0x5b && pp == 2) && !(opcode == 0xd0 && pp == 3))
+        return "unsupported_packed_float";
     const unsigned predicate = immediate & 31u;
     if (opcode == 0xc2 && predicate != 1 && !scoped) return "unsupported_packed_float";
     const bool modes = scoped && (mxcsr & 0x8040u);
-    if ((mxcsr & ~(modes ? 0x807fu : 63u)) != 0x1f80) return "unsupported_packed_float_mxcsr";
+    const auto controls = opcode == 0x5b && !pp && !wide && scoped ? 0xe07fu : modes ? 0x807fu : 63u;
+    if ((mxcsr & ~controls) != 0x1f80) return "unsupported_packed_float_mxcsr";
     auto status = mxcsr;
     std::array<uint32_t, 8> result{};
     for (unsigned i = 0; i < (wide ? 8u : 4u); ++i) {
@@ -286,29 +323,39 @@ inline const char* packed_float(unsigned opcode, unsigned pp, unsigned immediate
             result[i] = scoped_divide_bits(a, b, status);
             continue;
         }
-        const auto prior = status;
-        prepare_scoped_fp(modes, status, a, b);
         if (opcode == 0x5b || (scoped && opcode == 0x5d) || opcode == 0x5f || opcode == 0xc2) {
+            const auto prior = status;
+            prepare_scoped_fp(modes, status, a, b);
             result[i] = opcode == 0x5b ? truncate_binary32(b, status)
                                       : compare_binary(a, b, opcode, status, predicate);
             status |= prior;
             continue;
         }
-        if (opcode != 0x58 && opcode != 0x59 && opcode != 0x5c) return "unsupported_packed_float";
-        // Use a*1 +/- b or a*b + signed zero for a single rounding. Keep
-        // NaN payloads in source order and apply subtraction after NaN selection.
-        const bool multiply = opcode == 0x59;
-        uint32_t factor = multiply ? b : 0x3f800000u;
-        const auto addend = multiply ? (a ^ b) & 0x80000000u : b;
-        const auto flip = opcode == 0x5c ? 0x80000000u : 0u;
-        if (!fma213_nonfinite(factor, a, addend, status, 0u, flip) &&
-            !fused_scalar(factor, a, addend ^ flip, status, accelerated))
+        const auto op = opcode == 0xd0 ? (i & 1 ? 0x58u : 0x5cu) : opcode;
+        if (op != 0x58 && op != 0x59 && op != 0x5c) return "unsupported_packed_float";
+        if (!arithmetic_ps(result[i], a, b, op, status, accelerated, modes))
             return "packed_float_host_environment_failed";
-        if (modes) finish_scoped_fp(factor, status, prior);
-        result[i] = factor;
     }
     dst = result;
     mxcsr = status;
     return nullptr;
+}
+
+// Pair adjacent lanes independently in each 128-bit half, preserving source
+// order for subtraction, NaN selection and signed zero.
+inline const char* horizontal_ps(unsigned opcode, const std::array<uint32_t, 8>& lhs,
+                                 const std::array<uint32_t, 8>& rhs, std::array<uint32_t, 8>& dst,
+                                 uint32_t& status, bool accelerated, bool wide, bool scoped) {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON)
+    if (opcode == 0x7c && horizontal_ps_neon(lhs, rhs, dst, status, wide, scoped)) return nullptr;
+#endif
+    std::array<uint32_t, 8> even{}, odd{};
+    for (unsigned i = 0; i < (wide ? 8u : 4u); ++i) {
+        const auto& source = (i & 2) ? rhs : lhs;
+        const unsigned index = (i & ~3u) | ((i & 1) << 1);
+        even[i] = source[index];
+        odd[i] = source[index + 1];
+    }
+    return packed_float(opcode == 0x7d ? 0x5c : 0x58, 0, 0, even, odd, dst, status, accelerated, wide, scoped);
 }
 }

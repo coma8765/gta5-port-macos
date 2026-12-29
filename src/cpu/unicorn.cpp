@@ -902,12 +902,14 @@ private:
         switch (map) {
         case 1:
             switch (opcode) {
-            case 0x2c: return (op[prefix - 1] & 3) == 3; // VCVTTSD2SI
+            case 0x2c: case 0x2d: return (op[prefix - 1] & 3) == 3; // VCVT[T]SD2SI
             case 0x14: case 0x15: return (op[prefix - 1] & 3) <= 1; // VUNPCKL/HPS, VUNPCKL/HPD
             case 0x6c: case 0x6d: return (op[prefix - 1] & 3) == 1; // VPUNPCKL/HQDQ
             case 0x60: case 0x61: case 0x68: case 0x69: // VPUNPCKL/HBW, VPUNPCKL/HWD
             case 0x6a: case 0xf6: return (op[prefix - 1] & 3) == 1; // VPUNPCKHDQ / VPSADBW
-            case 0x52: case 0x53: return (op[prefix - 1] & 3) == 0; // VRSQRTPS/VRCPPS
+            case 0x51: return (op[prefix - 1] & 3) != 2; // VSQRTPS/PD/SD
+            case 0x52: case 0x53: return !(op[prefix - 1] & 1); // VRSQRT and VRCP, PS/SS
+            case 0xd0: return op[prefix - 1] & 1; // VADDSUBPS/PD
             case 0xda: case 0xde: case 0xea: case 0xee: return (op[prefix - 1] & 3) == 1; // VPMIN/MAXUB/SW
             case 0xd5: case 0xd9: case 0xdc: // VPMULLW, VPSUBUSW, VPADDUSB
             case 0xe0: case 0xe3: // VPAVGB/W
@@ -927,7 +929,8 @@ private:
                 if ((op[prefix - 1] & 7) == 2) return true; // VSUBSS
                 [[fallthrough]];
             case 0x5b:
-                return (op[prefix - 1] & 4) != 0 || (op[prefix - 1] & 3) == 2;
+                return (op[prefix - 1] & 4) != 0 || (op[prefix - 1] & 3) == 2 ||
+                       (!(op[prefix - 1] & 3) && op[prefix + 1] < 0xc0); // VCVTDQ2PS m128
             case 0x5d: case 0x5f: case 0xc2: // Scoped VMIN/MAX and VCMP
                 return true;
             case 0x58: case 0x59:
@@ -936,7 +939,7 @@ private:
                 if ((op[prefix - 1] & 7) == 3) return true; // VADDSD/VMULSD
                 [[fallthrough]];
             case 0x5e:
-                if ((op[prefix - 1] & 3) == 0) return true; // VDIVPS XMM/YMM
+                if ((op[prefix - 1] & 3) <= 1) return true; // VDIVPS/PD XMM/YMM
                 return (op[prefix - 1] & 7) == 3 || (op[prefix - 1] & 7) == 2; // VDIVSD/SS
             case 0x10: case 0x11: case 0x12: case 0x13: case 0x16: case 0x17: case 0x28: case 0x29:
             case 0x50: case 0x57: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67: case 0x6b: case 0x6e: case 0x6f: case 0x70:
@@ -974,6 +977,7 @@ private:
             }
         case 3:
             if (opcode == 0x44 || opcode == 0xdf) return (op[2] & 3) == 1; // VPCLMULQDQ / VAESKEYGENASSIST
+            if (opcode == 0x40) return (op[2] & 7) == 1; // VDPPS XMM
             if (opcode == 0x08 || opcode == 0x09) return true; // VROUNDPS/PD
             return opcode == 0x06 || opcode == 0x46 || // VPERM2F128 / VPERM2I128
                    opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||

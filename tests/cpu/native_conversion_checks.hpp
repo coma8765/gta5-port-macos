@@ -1,0 +1,61 @@
+// Independent expectations for conversions whose reference path shares
+// the native rounding helpers.
+void check_conversions() {
+    auto execute = [](Model& m, std::initializer_list<uint8_t> bytes) {
+        m.ok = false;
+        fp_op(bytes).run(m);
+        return m.ok;
+    };
+    auto rounded = [&](double value, unsigned mode, uint32_t expected, unsigned flags) {
+        Model m;
+        m.scoped_ss = true;
+        m.mxcsr = mode;
+        m.r[0] = ~0ULL;
+        m.lo[2][0] = std::bit_cast<uint64_t>(value);
+        if (!execute(m, {0xc5, 0xfb, 0x2d, 0xc2}) || m.r[0] != expected || m.mxcsr != (mode | flags))
+            throw std::runtime_error("VCVTSD2SI range or rounding");
+    };
+    rounded(2.5, 0x1f84, 2, 32);
+    rounded(-3.5, 0x1f80, 0xfffffffcu, 32);
+    rounded(-2.1, 0x3f80, 0xfffffffdu, 32);
+    rounded(2.1, 0x5f80, 3, 32);
+    rounded(2.9, 0x7f80, 2, 32);
+    rounded(2147483647.5, 0x1f80, 0x80000000, 1);
+    rounded(-2147483648.5, 0x1f80, 0x80000000, 32);
+    rounded(0x1p-1074, 0x5fc0, 0, 0);
+    rounded(0x1p-1074, 0x5f80, 1, 32);
+
+    Model m;
+    m.scoped_ss = true;
+    m.mxcsr = 0x5f84; // Towards +infinity, existing sticky divide-by-zero.
+    m.r[7] = data + m.bytes.size() - 16;
+    constexpr int32_t ints[]{16777217, -16777217, INT32_MIN, INT32_MAX};
+    std::memcpy(m.bytes.end() - 16, ints, 16);
+    if (!execute(m, {0xc5, 0xf8, 0x5b, 0x07}) || m.lo[0][0] != 0xcb8000004b800001 ||
+        m.lo[0][1] != 0x4f000000cf000000 || m.mxcsr != 0x5fa4)
+        throw std::runtime_error("VCVTDQ2PS directed ties");
+
+    // Last eight accessible bytes. Check both directions and refusal before
+    // any write on a crossing, a protected destination or unmasked invalid.
+    m.r[7] += 8;
+    m.mxcsr = 0x5f84;
+    m.lo[2][0] = 0xbf8010003f801000;
+    m.lo[2][1] = 0x800000003f800000;
+    auto store = [&] { return execute(m, {0xc4, 0xe3, 0x79, 0x1d, 0x17, 4}); };
+    auto load = [&] { return execute(m, {0xc4, 0xe2, 0x79, 0x13, 0x07}); };
+    if (!store() || m.mxcsr != 0x5fa4 || !load() ||
+        m.lo[0][0] != 0xbf8000003f802000 || m.lo[0][1] != 0x800000003f800000)
+        throw std::runtime_error("F16C exact-width memory");
+    ++m.r[7];
+    State before = m;
+    if (store() || load() || !(before == m)) throw std::runtime_error("F16C crossing");
+    --m.r[7];
+    m.lo[2][0] = 0x7f800001;
+    m.readonly = true;
+    before = m;
+    if (store() || !(before == m)) throw std::runtime_error("F16C protected write");
+    m.readonly = false;
+    m.mxcsr = 0x1f00;
+    before = m;
+    if (store() || !(before == m)) throw std::runtime_error("F16C unmasked invalid");
+}

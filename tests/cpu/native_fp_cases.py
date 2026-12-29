@@ -2,13 +2,22 @@
 
 
 def forms():
+    # Exercise the product mask independently of the broadcast mask.
+    for mask in ('00', '0f', '10', '11', '23', '55', '7f', 'a5', 'f0', 'f1', 'ff'):
+        for modrm in ('c2', 'c0', 'ca', '07'):
+            yield 'c4e37140' + modrm + mask
+    yield from ('c4a37140444701f3', 'c4a17159444701')
+    for opcode in ('c5f159', 'c5f559', 'c5f15e', 'c5f55e', 'c5f37c', 'c5f77c',
+                   'c5f3d0', 'c5f7d0', 'c5f1d0', 'c5f5d0'):
+        for modrm in ('c2', 'c0', 'ca', '07'):
+            yield opcode + modrm
+
     # Distinct operands and an aliased RHS, across both banks and precisions.
     for opcode in ('c5f358', 'c5f35c', 'c5f35e', 'c5f458', 'c5f459', 'c5f45c',
-                   'c5f15c', 'c5f55c', 'c5f05e', 'c4e271ab', 'c4e2f1ab',
-                   'c4e271b9', 'c4e2f1a8', 'c4e271b8', 'c4e275a8'):
+                   'c5f15c', 'c5f55c', 'c5f05e'):
         yield opcode + 'c2'
         yield opcode + 'c0'
-    yield from ('c5f35e07', 'c5f1584701', 'c4e2f1a807', 'c44229abd3')
+    yield from ('c5f35e07', 'c5f1584701')
 
     # Scalar UCOMI changes flags only. Compare masks retain the VEX merge source.
     yield from ('c5f92ec2', 'c5f92e07', 'c5f92ec0', 'c5f35dc2', 'c5f3c2c201',
@@ -29,6 +38,7 @@ def forms():
 
 
 def excluded():
+    yield from ('67c4e3714007ff', '64c5f15907', 'c4a37140c2ff', 'c4e37540c2ff')
     # Address and segment overrides, X bit without memory, L=1 scalar,
     # and unsupported compare predicates.
     yield from ('67c5f35e07', '64c5f92e07', 'c4a271abc2',

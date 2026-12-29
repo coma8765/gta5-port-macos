@@ -7,14 +7,19 @@ from arm_native import REG, decoder, lower
 from fex_regions_aot import Unsupported
 from native_region import FLAGS, modified
 import native_arithmetic_cases
+import native_conversion_cases
+import native_fma_cases
 import native_fp_cases
 import native_masked_cases
 import native_packed_cases
 import native_permute_cases
 import native_scalar_cases
 import native_shift_cases
+import native_sqrt_cases
 import native_transfer_cases
 import native_widen_cases
+
+FP_CASES = (native_fp_cases, native_fma_cases, native_sqrt_cases, native_conversion_cases)
 
 
 def crypto_forms():
@@ -286,7 +291,8 @@ def forms():
     yield from native_shift_cases.forms()
     yield from native_widen_cases.forms()
     yield from native_scalar_cases.forms()
-    yield from native_fp_cases.forms()
+    for family in FP_CASES:
+        yield from family.forms()
     yield from native_permute_cases.forms()
     yield from native_transfer_cases.forms()
     yield from native_masked_cases.forms()
@@ -312,7 +318,7 @@ def check_rex_nop_exclusions():
 def generate(encodings=None):
     check_rex_nop_exclusions()
     check_vaes_exclusions()
-    for encoded in (*native_packed_cases.excluded(), *native_fp_cases.excluded(),
+    for encoded in (*native_packed_cases.excluded(), *(e for family in FP_CASES for e in family.excluded()),
                     *native_permute_cases.excluded(), *native_transfer_cases.excluded(),
                     *native_masked_cases.excluded(), *native_arithmetic_cases.excluded(),
                     *native_shift_cases.excluded(), *native_widen_cases.excluded(),
@@ -323,7 +329,7 @@ def generate(encodings=None):
         except Unsupported:
             continue
         raise ValueError('unexpected VEX acceptance: ' + encoded)
-    fp_forms = set(native_fp_cases.forms())
+    fp_forms = {e for family in FP_CASES for e in family.forms()}
     yield 'static const Op ops[] = {'
     for j, encoded in enumerate(forms() if encodings is None else encodings):
         raw = bytes.fromhex(encoded)

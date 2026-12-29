@@ -706,6 +706,7 @@ if(PS5_FEXCORE)
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_differential.py" "${diff_header}"
                 DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py ${arm_lowerers} tools/fex_regions_aot.py
                         tests/cpu/native_differential.py tests/cpu/native_fp_cases.py
+                        tests/cpu/native_conversion_cases.py tests/cpu/native_fma_cases.py tests/cpu/native_sqrt_cases.py
                         tests/cpu/native_packed_cases.py tests/cpu/native_scalar_cases.py
                         tests/cpu/native_permute_cases.py tests/cpu/native_transfer_cases.py
                         tests/cpu/native_arithmetic_cases.py tests/cpu/native_shift_cases.py

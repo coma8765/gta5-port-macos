@@ -1,40 +1,6 @@
 #pragma once
 
 // Included inside ps5::cpu after fused_scalar and fma213_nonfinite.
-inline const char* packed_double(uint8_t opcode, const std::array<uint32_t, 8>& left,
-                                 const std::array<uint32_t, 8>& rhs, std::array<uint32_t, 8>& value,
-                                 uint32_t& mxcsr, bool accelerated, bool wide, bool scoped = false) {
-    if (opcode != 0x58 && opcode != 0x59 && opcode != 0x5c) return "unsupported_packed_double";
-    if ((mxcsr & ~(scoped ? 0x807fu : 63u)) != 0x1f80) return "unsupported_packed_double_mxcsr";
-
-    using Lanes = std::array<uint64_t, 4>;
-    auto a = std::bit_cast<Lanes>(left);
-    auto b = std::bit_cast<Lanes>(rhs);
-    Lanes result{};
-    auto status = mxcsr;
-    constexpr uint64_t sign = uint64_t{1} << 63;
-    constexpr uint64_t one = std::bit_cast<uint64_t>(1.0);
-    const bool multiply = opcode == 0x59;
-    const uint64_t flip = opcode == 0x5c ? sign : 0;
-    for (unsigned i = 0; i < (wide ? 4u : 2u); ++i) {
-        const auto prior = status;
-        const bool modes = prepare_scoped_fp(scoped, status, a[i], b[i]);
-        // Keep source order for NaN selection before applying subtraction.
-        // A zero matching the product's sign preserves signed zero in MULPD.
-        uint64_t factor = multiply ? b[i] : one;
-        const uint64_t addend = multiply ? (a[i] ^ b[i]) & sign : b[i];
-        if (!fma213_nonfinite(factor, a[i], addend, status, uint64_t{}, flip) &&
-            !fused_scalar(factor, a[i], addend ^ flip, status, accelerated))
-            return "packed_double_host_environment_failed";
-        if (modes) finish_scoped_fp(factor, status, prior);
-        result[i] = factor;
-    }
-    // Commit only active-lane exceptions and clear the unused VEX.128 upper half.
-    value = std::bit_cast<std::array<uint32_t, 8>>(result);
-    mxcsr = status;
-    return nullptr;
-}
-
 // VDIVSD with masked exceptions and round-to-nearest-even. Handle NaNs
 // as bits so the host cannot select a different payload or invalid result.
 inline bool divide_binary64(uint64_t& x, uint64_t y, uint32_t& status) {
@@ -92,6 +58,29 @@ inline const char* scalar_binary64(uint8_t opcode, uint64_t& left, uint64_t righ
     return nullptr;
 }
 
+inline const char* packed_double(uint8_t opcode, const std::array<uint32_t, 8>& left,
+                                 const std::array<uint32_t, 8>& rhs, std::array<uint32_t, 8>& value,
+                                 uint32_t& mxcsr, bool accelerated, bool wide, bool scoped = false) {
+    if (opcode != 0x58 && opcode != 0x59 && opcode != 0x5c && opcode != 0x5e && opcode != 0xd0)
+        return "unsupported_packed_double";
+    if ((mxcsr & ~(scoped ? 0x807fu : 63u)) != 0x1f80) return "unsupported_packed_double_mxcsr";
+    using Lanes = std::array<uint64_t, 4>;
+    const auto a = std::bit_cast<Lanes>(left);
+    const auto b = std::bit_cast<Lanes>(rhs);
+    Lanes result{};
+    auto status = mxcsr;
+    for (unsigned i = 0; i < (wide ? 4u : 2u); ++i) {
+        // ADDSUB subtracts even elements and adds odd ones.
+        const auto op = opcode == 0xd0 ? (i & 1 ? 0x58 : 0x5c) : opcode;
+        result[i] = a[i];
+        if (scalar_binary64(op, result[i], b[i], status, accelerated, scoped))
+            return "packed_double_host_environment_failed";
+    }
+    value = std::bit_cast<std::array<uint32_t, 8>>(result);
+    mxcsr = status;
+    return nullptr;
+}
+
 // VCVTTSD2SI always truncates, regardless of RC. Work on bits to avoid
 // out-of-range host casts. Invalid inputs return the signed integer indefinite.
 inline uint64_t truncate_binary64(uint64_t bits, bool quad, uint32_t& status) {
@@ -117,4 +106,14 @@ inline uint64_t truncate_binary64(uint64_t bits, bool quad, uint32_t& status) {
     if (exponent < 52 && (magnitude << (52 - exponent)) != significand) status |= 32;
     const uint64_t result = negative ? 0 - magnitude : magnitude;
     return quad ? result : uint32_t(result);
+}
+
+// VCVTSD2SI rounds before checking the signed range. Invalid takes
+// precedence over inexact, including a carry out of the positive bound.
+inline uint32_t round_binary64_to_dword(uint64_t bits, uint32_t& status) {
+    uint32_t flags{};
+    const auto rounded = detail::round_integral(bits, (status >> 13) & 3, status & 0x40, false, flags);
+    const auto result = truncate_binary64(rounded, false, flags);
+    status |= (flags & 1) ? 1u : flags;
+    return uint32_t(result);
 }
