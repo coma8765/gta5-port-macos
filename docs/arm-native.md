@@ -266,6 +266,49 @@ For the native microbenchmark, run
 `python3 -B tests/cpu/native_owner.py BUILD/native_owner_test --benchmark`
 under the exclusive host lock on an idle machine. Use separate builds for comparisons.
 
+### Transition profiling
+
+Use the same signed native worker for two complete 181-flip skip-draw
+sessions under one exclusive host lease. Set `PS5_FEX_TIMING=1` on both.
+Leave `PS5_FEX_TRANSITIONS` unset on the control and set it to `1` on the
+second run. Counters-only mode disables the probes. Check admission, source
+identity and successful completion before comparing private stderr logs.
+
+```sh
+python3 -B tools/arm_transitions.py control.log profiled.log
+```
+
+Each `ARM_TRANSITION` row contains the flip number, site class, phase,
+call count and nanoseconds since the previous report. Storage is fixed at
+two classes by twelve phases. The analyzer reconciles checked and reference
+totals with cumulative `FEX_FRAME` counters, allowing for integer conversion
+of ticks. It separates startup through flip 1 from subsequent intervals
+and reports means, medians, nearest-rank p95, maxima and control deltas.
+
+- `service` marks the same thread resuming at its saved INT3 continuation.
+  Initial control and input reads use that match. Checked execution and
+  fallback additionally require a live C3 at the first owner lookup.
+  Redirected callbacks, ordinary sites and adapter work count as `other`.
+- `checked` and `empty` reuse the ExecuteThread timer for positive and zero
+  retirement. The two `retry_` buckets isolate calls after memory or vector
+  refills at the same remaining budget. Refill handling itself is excluded.
+  `reference` reuses the existing fallback timer after materialization.
+- `controls` times owner control reads. `registers` covers exports and spills
+  without vector writes, including any batched control writes. `mixed`
+  covers fused GPR and vector transfers. `vector` covers vector-only imports
+  and resident XMM copies. `flags` covers the two checked bridge conversions.
+  Aliased registers require no copy. Adapter state transfers are outside
+  these owner probes.
+- `reentry` and `miss` time the next owner lookup after checked progress or
+  reference retirement within a quantum. The site belongs to the preceding
+  operation. A hit says nothing about subsequent retirement. The timer
+  excludes execution of the target and preceding dispatcher guards.
+
+These are selected costs inside broader timing intervals. Never add them
+to engine, service or native totals. Short operations include clock overhead.
+Paired deltas include run-to-run noise and reporting overhead. Compare guest
+work before inferring any gain. Skip-draw does not measure rendered gameplay.
+
 ## Build and run
 
 Use only authorized input and a trusted compiler. The generated header is C++ source. It contains private instruction bytes, as do the resulting objects and executable. Keep the profile, header, build directory, plans and logs outside the repository. Never use a header supplied by an untrusted source.

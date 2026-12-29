@@ -606,6 +606,9 @@ private:
         Context saved;
         uint64_t service_stop{};
         bool at_service{};
+#ifdef PS5_ARM_NATIVE_HEADER
+        uint64_t resumed_service{};
+#endif
 #ifdef PS5_ARM_WORKER_SHADOW
         bool shadow_valid{};
 #endif
@@ -1956,6 +1959,9 @@ public:
         auto& slot = threads.at(thread);
         initialize_thread(regs);
         check(uc_context_save(engine.get(), slot.saved.get()));
+#ifdef PS5_ARM_NATIVE_HEADER
+        slot.resumed_service = 0;
+#endif
         slot.service_stop = 0;
         slot.at_service = false;
     }
@@ -2399,6 +2405,7 @@ public:
                                      bool(retire), exits_seen == 0};
                 FexExecutor::Boundary boundary;
 #ifdef PS5_ARM_NATIVE_HEADER
+                run.resumed_service = std::exchange(t.resumed_service, 0);
                 if (admitted) {
 #ifdef PS5_ARM_SERVICE_RESUME
                     if (scalar && deadline == Clock::time_point::max() && run.primary &&
@@ -2572,6 +2579,10 @@ public:
         }
         if (reason == Reason::stopped && !at_stop(regs.rip))
             return {Reason::fault, regs, "unexpected_halt"};
+#ifdef PS5_ARM_NATIVE_HEADER
+        if constexpr (PrimaryFex)
+            t.resumed_service = reason == Reason::service && std::string_view(detail) == "int3" ? regs.rip : 0;
+#endif
         t.at_service = reason == Reason::stopped && regs.rip == service_stop;
         return {reason, regs, detail,
                 reason == Reason::service || reason == Reason::fault ? instruction_pc : 0, fault_address};

@@ -983,6 +983,15 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
         ++probes;
         uint64_t retired{};
         const auto b = owned_lookup(bank.pc);
+        // Stop before executing the target. A hit need not retire.
+        if (transitions.enabled) {
+            if (transitions.returning) {
+                transitions.service = transitions.return_service;
+                transitions.finish(b ? Transitions::reentry : Transitions::miss, start);
+                transitions.returning = transitions.service = false;
+            }
+            transitions.service = transitions.service && *code == 0xc3;
+        }
         if (b) {
             uint16_t modified{};
             uint32_t status = bank.fp_enabled ? bank.mxcsr : 0;
@@ -1015,7 +1024,10 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
             --bank.left; // The INT3 committed, but RIP still points at C3.
             return Exit::stop;
         }
-        if (retired) continue;
+        if (retired) {
+            if (transitions.enabled) transitions.service = false;
+            continue;
+        }
         // A cancelled block can refuse without progress. Do not charge
         // that instruction or treat cancellation as unsupported execution.
         if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) return Exit::cancelled;
@@ -1026,6 +1038,7 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
         const auto left = bank.left;
         if (!step(opaque, bank)) return Exit::unsupported;
         if (trace_links && bank.left < left) {
+            if (transitions.enabled) transitions.resume();
             ++progress.steps;
             checked = true;
         }

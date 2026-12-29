@@ -64,7 +64,7 @@ def generate(header, include, flags=()):
     program(128, '01d0 418b00 83e901 cc', 2, 5)
     # Same work inside the admitted image, deliberately absent from the profile.
     image.extend(b'\xcc' * (CHECKED_OFFSET - len(image)))
-    image.extend(LOOP)
+    image.extend(LOOP + b"\xc3")
     # A former launcher published a service tail outside the image.
     # Its absence in this session must not veto the generated loops.
     span(32768, bytes.fromhex('4489d8c3'))
@@ -84,11 +84,41 @@ def generate(header, include, flags=()):
     write_image(include, image, loop_only=False)
 
 
-def run(exe, benchmark=False, reject=None, static=False):
+def check_transitions(log, fex, require):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+    from arm_transitions import transitions
+
+    # Reconcile every attempt and reference call with the independent FEX
+    # counters, including elapsed time, then check the known guest paths.
+    frames = transitions(log, len(fex))
+    for n, frame in enumerate(frames):
+        if n == 10:
+            attempts = sum(frame['service', phase][0] for phase in
+                           ('checked', 'empty', 'retry_checked', 'retry_empty'))
+            require(attempts == fex[n][3] > 0 and frame['service', 'reference'][0] == fex[n][19],
+                    'service RET attribution')
+            continue
+        require(not any(count for (site, _), (count, _) in frame.items() if site == 'service'),
+                'ordinary fixture classified as service return')
+        counts = {phase: count for (site, phase), (count, _) in frame.items() if site == 'other'}
+        if n in (1, 8):
+            require(counts['checked'] == counts['reentry'] == ROUNDS and
+                    counts['flags'] == 2*ROUNDS, 'mixed loop handoff')
+        if n in (4, 5):
+            require(counts['empty'] + counts['retry_empty'] == fex[n][3],
+                    'failed gap retired checked work')
+        if n == 9:
+            require(counts['checked'] + counts['retry_checked'] == 4*ROUNDS and
+                    not counts['reentry'], 'checked-only loop')
+
+
+def run(exe, benchmark=False, reject=None, static=False, transitions=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_MULTIBLOCK='1',
                PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE='1',
                PS5_FEX_TIMING=str(int(not benchmark)))
+    if transitions:
+        env['PS5_FEX_TRANSITIONS'] = '1'
     cmd = [exe, '--benchmark'] if benchmark else [exe]
     if reject:
         cmd.append(reject)
@@ -96,6 +126,8 @@ def run(exe, benchmark=False, reject=None, static=False):
     if proc.returncode:
         sys.stderr.write(proc.stderr)
         proc.check_returncode()
+    if not transitions and 'ARM_TRANSITION ' in proc.stderr:
+        raise RuntimeError('transition profiling enabled by default')
     warm, = [line for line in proc.stderr.splitlines() if line.startswith('ARM_WARM ')]
     preparation = dict(item.split('=') for item in warm.split()[1:])
     if int(preparation['wall_ns']) <= 0:
@@ -142,7 +174,7 @@ def run(exe, benchmark=False, reject=None, static=False):
 
     def deltas(tag):
         frames = rows(tag)
-        require([r[0] for r in frames] == list(range(1, 11)), tag)
+        require([r[0] for r in frames] == list(range(1, 12)), tag)
         return [[x-y for x, y in zip(a, b)] for a, b in zip(frames, [[0]*len(frames[0])] + frames)]
 
     arm, fex = deltas('ARM_NATIVE'), deltas('FEX_FRAME')
@@ -168,7 +200,7 @@ def run(exe, benchmark=False, reject=None, static=False):
     for tag in ('ARM_DEADLINE', 'ARM_DUE'):
         # Both finite runs poll on quantum entry. Only the two-charge
         # refresh reaches its last-instruction adapter poll.
-        expected = [0]*7 + [1, int(tag == 'ARM_DEADLINE'), 0]
+        expected = [0]*7 + [1, int(tag == 'ARM_DEADLINE'), 0, 0]
         require([r[:2] for r in rows(tag)] == [[n, v] for n, v in enumerate(expected, 1)], tag)
 
     # A gap splits productive entries, never internal edges. The last
@@ -189,6 +221,9 @@ def run(exe, benchmark=False, reject=None, static=False):
                 [r for r in sites if r[0] == n+1] == [[n+1, BASE+gap, attempts, attempts, 0, 0]],
                 'lost zero-progress call or reference recovery')
     require(arm[4][3] == 2 and arm[5][3] == 1 and arm[6][3] == 0, 'recovery or stale generation')
+    if transitions:
+        check_transitions(proc.stderr, fex, require)
+    return owner, [r[:8] for r in arm], [(r[1:4], r[5], r[19]) for r in fex], sites
 
 
 if __name__ == '__main__':
@@ -203,6 +238,8 @@ if __name__ == '__main__':
     elif sys.argv[2:] == ['--benchmark']:
         run(sys.argv[1], benchmark=True)
     else:
-        run(sys.argv[1])
+        control = run(sys.argv[1])
+        if run(sys.argv[1], transitions=True) != control:
+            raise RuntimeError('transition profiling changed guest work or dispatch')
         run(sys.argv[1], reject='--split')
         run(sys.argv[1], reject='--wrong-image')
