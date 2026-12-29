@@ -3,6 +3,9 @@ from fex_regions_aot import REG, X86_OP_IMM, X86_OP_MEM, X86_OP_REG, literal, re
 
 # Opcode map, mandatory prefix, opcode.
 OPS = {
+    'vpextrb': (3, 1, 0x14), 'vpmovmskb': (1, 1, 0xd7),
+    'vpmaxuw': (2, 1, 0x3e), 'vpcmpeqw': (1, 1, 0x75),
+    'vpackuswb': (1, 1, 0x67), 'vpaddq': (1, 1, 0xd4),
     'vpand': (1, 1, 0xdb), 'vpxor': (1, 1, 0xef), 'vandnps': (1, 0, 0x55),
     'vpcmpeqd': (1, 1, 0x76), 'vpsubd': (1, 1, 0xfa), 'vpor': (1, 1, 0xeb),
     'vpaddb': (1, 1, 0xfc), 'vpaddd': (1, 1, 0xfe),
@@ -26,7 +29,7 @@ def lower(i, operand=None):
     wide = int(bool(ctrl & 4))
     require((i.bytes[1] & 31 if vex3 else 1, ctrl & 3, i.bytes[3 if vex3 else 2]) == OPS[op])
     require(not vex3 or bool(ctrl & 128) == (op == 'vpermq'))
-    if op in ('vpbroadcastd', 'vpbroadcastq', 'vpmovsxbd', 'vpmovsxbw'):
+    if op in ('vpmovmskb', 'vpbroadcastd', 'vpbroadcastq', 'vpmovsxbd', 'vpmovsxbw'):
         require(len(args) == 2 and (ctrl & 0x78) == 0x78)
     else:
         require(len(args) == (4 if op in ('vpinsrd', 'vshufps', 'vblendvps') else 3))
@@ -56,12 +59,14 @@ def lower(i, operand=None):
         return operand or ' + '.join(terms)
 
     if op in ('vpermq', 'vpsllw', 'vextracti128'):
-        require(wide and args[2].type == X86_OP_IMM)
+        require((wide or op == 'vpsllw') and args[2].type == X86_OP_IMM)
         # Only VPSLLW uses VEX.vvvv as a destination.
         require(op == 'vpsllw' or (ctrl & 0x78) == 0x78)
         extract = op == 'vextracti128'
-        dst, src = vector(args[0], 16 if extract else 32), vector(args[1])
+        dst, src = vector(args[0], 16 if extract else width), vector(args[1])
         imm = args[2].imm & (1 if extract else 255)
+        if op == 'vpsllw' and not wide:
+            return [f'fp::vpsllw<{imm}, false>(m, {dst}, {src});'], [end], None
         return [f'fp::{op}<{imm}>(m, {dst}, {src});'], [end], None
 
     if op in ('vpmovsxbd', 'vpmovsxbw'):
@@ -75,8 +80,13 @@ def lower(i, operand=None):
             body = [f'auto* p = m.xmm + 16 * {vector(src, 16)};']
         return body + [f'fp::{op}(m, {dst}, p);'], [end], None
 
-    if op in ('vpcmpgtb', 'vpunpckldq'):
-        require(not wide and args[2].type == X86_OP_MEM)
+    if op in ('vpcmpgtb', 'vpunpckldq', 'vpaddq'):
+        require(not wide)
+        if args[2].type == X86_OP_REG:
+            require(op == 'vpcmpgtb')
+            dst, lhs, rhs = map(vector, args)
+            return [f'fp::{op}(m, {dst}, {lhs}, m.xmm + 16*{rhs});'], [end], None
+        require(args[2].type == X86_OP_MEM)
         dst, lhs = vector(args[0]), vector(args[1])
         return [f'auto* p = m.ram<false>({mem(args[2], 16)}, 16); if (!p) return;',
                 f'fp::{op}(m, {dst}, {lhs}, p);'], [end], None
@@ -86,10 +96,11 @@ def lower(i, operand=None):
         dst, src = map(vector, args)
         return [f'fp::vpbroadcastq(m, {dst}, {src});'], [end], None
 
-    if op in ('vpminud', 'vpackssdw', 'vpacksswb'):
-        require(wide)
+    if op in ('vpminud', 'vpackssdw', 'vpacksswb', 'vpackuswb', 'vpmaxuw', 'vpcmpeqw'):
+        require(op != 'vpackuswb' if wide else op not in ('vpminud', 'vpackssdw'))
         dst, lhs, rhs = map(vector, args)
-        return [f'fp::binary_ymm(m, {dst}, {lhs}, {rhs}, fp::{op});'], [end], None
+        bank = 'ymm' if wide else 'xmm'
+        return [f'fp::binary_{bank}(m, {dst}, {lhs}, {rhs}, fp::{op});'], [end], None
 
     if op in ('vpaddb', 'vpaddd'):
         require(wide)
@@ -106,13 +117,19 @@ def lower(i, operand=None):
         last = int(op == 'vaesdeclast')
         return [f'if (!fp::vaesdec<{last}>(m, {dst}, {rhs})) return;'], [end], None
 
-    if op == 'vpextrd':
+    if op == 'vpmovmskb':
+        dst, src = args
+        require(not wide and dst.type == X86_OP_REG and dst.size == 4)
+        return [f'{gpr(dst.reg)} = fp::vpmovmskb(m, {vector(src)});'], [end], None
+
+    if op in ('vpextrb', 'vpextrd'):
         # The reference corrects only register destinations. A dword
         # register write clears its high half and leaves both AVX banks.
         dst, src, selector = args
         require(not wide and (ctrl & 0x78) == 0x78 and selector.type == X86_OP_IMM)
         require(dst.type == X86_OP_REG and dst.size == 4)
-        word = f'fp::word(m, {vector(src)}, {selector.imm & 3})'
+        word = (f'm.xmm[16*{vector(src)} + {selector.imm & 15}]' if op == 'vpextrb'
+                else f'fp::word(m, {vector(src)}, {selector.imm & 3})')
         return [f'{gpr(dst.reg)} = {word};'], [end], None
 
     # Snapshot both VEX inputs before publication, including on aliases.

@@ -66,7 +66,17 @@ def lower(i, operand=None):
         body.append(f'auto* p = m.ram<{int(store)}>({mem(a, width)}, {width}); if (!p) return;')
         return 'p'
 
-    if op == 'vmovq':
+    if op in ('vsubpd', 'vhaddpd'):
+        require(len(args) == 3 and (ctrl & 3) == 1)
+        dst, lhs = xmm(args[0]), xmm(args[1])
+        horizontal = op == 'vhaddpd'
+        if horizontal:
+            rhs = f'm.xmm + 16*{xmm(args[2])}'
+        else:
+            require(args[2].type == X86_OP_MEM)
+            rhs = vector_mem(args[2])
+        statement = f'if (!fp::double_pair<{int(horizontal)}>(m, {dst}, {lhs}, {rhs})) return;'
+    elif op == 'vmovq':
         reserved()
         require(len(args) == 2)
         a, b = args

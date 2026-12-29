@@ -13,6 +13,10 @@ FORMS = """
     c5f56bc2 c5f56bc0 c5f563c2 c5f563c9
     c5fd71f100 c5fd71f10f c5fd71f010 c5fd71f1ff c5f16407
     c4e27959c1 c4e27959c0 c4e37d39c801 c4e37d39c000 c5f16207 c5f96f07
+    c4e37914c800 c4e37914c8ff c5f163d2 c4e2713eca c5f167ca
+    c5f1d40f c5f15c0f c5f164d2 c5f175d2 c5f171f100 c5f171f10f
+    c5f171f110 c5f171f1ff c5f9d7c1 c4e2753ed2 c5f575ca c5f17cd2
+    c4e270f3d9 c4e278f3da d3c1 d3c0 48f7e2 48f7e0
     ff07 66ff07 ff0f 66ff0f f0480fb10f f0480fb107
     81d801000080 4819c8 4819c0 48f7f1 48f737
     c4e2e8f5c1 c4e2e8f5d1 f3480fbcc1 f3480fbcc9 480fc8 480fabd0 480fabd2
@@ -22,6 +26,11 @@ FORMS = """
 def generate(header, image):
     rows = [dict(pc=0x100000 + 16*j, hex=form+'0f0b', retired=1)
             for j, form in enumerate(FORMS)]
+    # RIP-relative reads end at the same page boundary as the RDI cases.
+    for opcode in ('d4', '5c'):
+        pc = 0x100000 + 16*len(rows)
+        disp = 0x200ff0 - (pc + 3 + 8)
+        rows.append(dict(pc=pc, hex=f'c5f1{opcode}0d{disp.to_bytes(4, "little").hex()}0f0b', retired=1))
     # BSWAP RBX makes duplicate retirement on a memory retry observable.
     chunks = [dict(pc=r['pc'], hex='480fcb'+r['hex'], retired=1) for r in rows]
     blocks, spans, observed = inventory(chunks, len(chunks))
@@ -35,8 +44,9 @@ def generate(header, image):
         if bytes(i.bytes) != raw[:-2] or edges != [pc+i.size] or pc+i.size in blocks:
             raise ValueError('incorrect instruction or trap boundary')
         width = next((a.size for a in i.operands if a.type == X86_OP_MEM), 0)
+        relative = any(a.type == X86_OP_MEM and i.reg_name(a.mem.base) == 'rip' for a in i.operands)
         raw = bytes(prefix[0].bytes) + raw
-        entries.append(f'{{"{i.mnemonic}", {pc}, {width}, {i.size}, {{{",".join(map(str, raw))}}}}},')
+        entries.append(f'{{"{i.mnemonic}", {pc}, {width}, {i.size}, {int(relative)}, {{{",".join(map(str, raw))}}}}},')
     header.write_text('\n'.join(emit(blocks, spans, observed)) + '\n')
     image.write_text('\n'.join(entries) + '\n')
 

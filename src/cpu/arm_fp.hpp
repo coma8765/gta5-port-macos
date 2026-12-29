@@ -60,6 +60,9 @@ inline void put_xmm(auto& m, unsigned d, uint8x16_t v) {
     vst1q_u8(m.xmm + 16*d, v);
     mark(m, d);
 }
+inline void binary_xmm(auto& m, unsigned d, unsigned l, unsigned r, auto operation) {
+    put_xmm(m, d, operation(vld1q_u8(m.xmm + 16*l), vld1q_u8(m.xmm + 16*r)));
+}
 inline void binary_ymm(auto& m, unsigned d, unsigned l, unsigned r, auto operation) {
     auto half = [&](const uint8_t* bank) {
         return operation(vld1q_u8(bank + 16*l), vld1q_u8(bank + 16*r));
@@ -77,6 +80,26 @@ inline uint8x16_t vpacksswb(uint8x16_t a, uint8x16_t b) {
     auto lo = vqmovn_s16(vreinterpretq_s16_u8(a));
     return vreinterpretq_u8_s8(vqmovn_high_s16(lo, vreinterpretq_s16_u8(b)));
 }
+inline uint8x16_t vpackuswb(uint8x16_t a, uint8x16_t b) {
+    auto lo = vqmovun_s16(vreinterpretq_s16_u8(a));
+    return vqmovun_high_s16(lo, vreinterpretq_s16_u8(b));
+}
+inline uint8x16_t vpmaxuw(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_u16(vmaxq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
+}
+inline uint8x16_t vpcmpeqw(uint8x16_t a, uint8x16_t b) {
+    return vreinterpretq_u8_u16(vceqq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
+}
+inline void vpaddq(auto& m, unsigned d, unsigned l, const uint8_t* p) {
+    auto a = vreinterpretq_u64_u8(vld1q_u8(m.xmm + 16*l));
+    put_xmm(m, d, vreinterpretq_u8_u64(vaddq_u64(a, vreinterpretq_u64_u8(vld1q_u8(p)))));
+}
+inline unsigned vpmovmskb(const auto& m, unsigned s) {
+    constexpr uint8x8_t weights{1,2,4,8,16,32,64,128};
+    auto signs = vshrq_n_u8(vld1q_u8(m.xmm + 16*s), 7);
+    return vaddv_u8(vmul_u8(vget_low_u8(signs), weights)) |
+           (vaddv_u8(vmul_u8(vget_high_u8(signs), weights)) << 8);
+}
 inline void vpmovsxbd(auto& m, unsigned d, const uint8_t* p) {
     auto words = vmovl_s8(vreinterpret_s8_u8(vld1_u8(p)));
     put_ymm(m, d, vreinterpretq_u8_s32(vmovl_s16(vget_low_s16(words))),
@@ -87,13 +110,14 @@ inline void vpmovsxbw(auto& m, unsigned d, const uint8_t* p) {
     put_ymm(m, d, vreinterpretq_u8_s16(vmovl_s8(vget_low_s8(bytes))),
             vreinterpretq_u8_s16(vmovl_high_s8(bytes)));
 }
-template<unsigned Count>
+template<unsigned Count, bool Wide = true>
 inline void vpsllw(auto& m, unsigned d, unsigned s) {
     auto half = [&](const uint8_t* bank) {
         if constexpr (Count >= 16) return vdupq_n_u8(0);
         else return vreinterpretq_u8_u16(vshlq_n_u16(vreinterpretq_u16_u8(vld1q_u8(bank + 16*s)), Count));
     };
-    put_ymm(m, d, half(m.xmm), half(m.high));
+    if constexpr (Wide) put_ymm(m, d, half(m.xmm), half(m.high));
+    else put_xmm(m, d, half(m.xmm));
 }
 template<unsigned Imm>
 inline void vpermq(auto& m, unsigned d, unsigned s) {
@@ -120,6 +144,22 @@ inline void vextracti128(auto& m, unsigned d, unsigned s) {
     put_xmm(m, d, vld1q_u8((High ? m.high : m.xmm) + 16*s));
 }
 #endif
+
+// Stage both lanes and sticky exceptions until the entire operation succeeds.
+template<bool Horizontal>
+inline bool double_pair(auto& m, unsigned d, unsigned l, const uint8_t* p) {
+    if (!enabled(m)) return false;
+    uint64_t a[2], b[2];
+    std::memcpy(a, m.xmm + 16*l, 16);
+    std::memcpy(b, p, 16);
+    if constexpr (Horizontal) std::swap(a[1], b[0]);
+    auto status = m.mxcsr;
+    for (unsigned i = 0; i < 2; ++i)
+        if (scalar_binary64(Horizontal ? 0x58 : 0x5c, a[i], b[i], status, true)) return false;
+    load<false>(m, d, reinterpret_cast<const uint8_t*>(a));
+    m.mxcsr = status;
+    return true;
+}
 
 template<bool Last>
 inline bool vaesdec(auto& m, unsigned d, unsigned s) {

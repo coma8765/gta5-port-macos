@@ -144,7 +144,9 @@ class NativeInteger(unittest.TestCase):
 
     def test_refuse_unsupported_packed_variants(self):
         # Keep other operand widths, memory directions and register forms checked.
-        for code in ('c4e3fd00071b', 'c4e27d20c1', 'c5f56b07', 'c5f164c2',
+        for code in ('c4e3fd00071b', 'c4e27d20c1', 'c5f56b07', 'c5f564c2',
+                     'c4e379140700', 'c5fdd7c1', 'c5f567ca', 'c5f1d4ca',
+                     'c5f15cca', 'c5f17c0f', 'c5f17507', 'c4e2713e07',
                      'c4e27d59c1', 'c4e37d390701', 'c5f162c2', 'c5fd6f07',
                      'c5f97f07', 'c5f96fc2'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
@@ -155,7 +157,7 @@ class NativeInteger(unittest.TestCase):
                      '480fbcc1', 'c4e2e8f507', 'c4e268f5c1', '481907', '1908', '1b08',
                      '6619c0', '18c0', '4811c8', '481307', '48831001',
                      '831801', '6683d801', '4883d801', '80d801',
-                     '66f7f1', '0fc8'):
+                     '66f7f1', '0fc8', 'c4e2f0f3d9', '48d3c1', 'f7e2', '48f727'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 native_integer.lower(decode(code))
 

@@ -13,6 +13,7 @@ struct Entry {
     std::string_view op;
     uint64_t pc;
     unsigned width, length;
+    bool relative;
     uint8_t bytes[16];
 };
 constexpr Entry entries[] = {
@@ -74,11 +75,19 @@ int main() try {
             for (auto& v : s.lo) for (auto& x : v) x = rng();
             for (auto& v : s.hi) for (auto& x : v) x = rng();
             for (auto& b : s.page) b = rng();
-            constexpr uint64_t edges[]{0,1,63,64,65,255,256,UINT64_MAX,1ULL<<63,INT64_MAX};
+            constexpr uint64_t edges[]{0,1,31,32,33,63,64,65,255,256,1ULL<<31,UINT64_MAX,1ULL<<63,INT64_MAX};
             if (k < std::size(edges)) {
                 s.r[1] = edges[k];
                 s.r[2] = edges[k];
+                if (e.op == "mul") s.r[0] = edges[k];
                 if (e.op == "bzhi") s.r[1] = UINT64_MAX;
+            }
+            if (!k) {
+                const int16_t words[]{-32768,-129,-128,-1,0,127,128,32767};
+                const int16_t right[]{-32768,0,1,127,128,254,255,256};
+                std::memcpy(s.lo[1],words,16);
+                std::memcpy(s.lo[2],right,16);
+                s.hi[2][1] = s.hi[1][1];
             }
             // Last legal operand, then crossing and inaccessible addresses.
             s.r[7] = end-e.width + (k == 28 ? 1 : k == 29 ? e.width : 0);
@@ -93,7 +102,23 @@ int main() try {
             const bool misaligned = k == 27 && (atomic || e.op == "vmovdqa");
             if (misaligned) --s.r[7];
             uint8_t cancel = k == 31;
-            bool decline = cancel || misaligned || (e.width && (k == 28 || k == 29));
+            bool decline = cancel || misaligned || (e.width && !e.relative && (k == 28 || k == 29));
+            if (e.op == "vsubpd" || e.op == "vhaddpd") {
+                constexpr uint64_t values[]{0,1ULL<<63,0x7ff0000000000000,0xfff0000000000000,
+                    0x7ff8123456789abc,0x7ff0000000000001,1,0x7fefffffffffffff};
+                if (k < std::size(values)) {
+                    s.lo[1][0] = values[k];
+                    s.lo[1][1] = s.lo[2][0] = values[(k+1)%std::size(values)];
+                    s.lo[2][1] = values[k];
+                    std::memcpy(s.page.data()+4080,s.lo[2],16);
+                    s.mxcsr |= 4;
+                }
+                constexpr uint32_t modes[]{0x3f80,0x1f00,0x1fc0,0x9f80};
+                if (k >= 20 && k < 24) {
+                    s.mxcsr = modes[k-20];
+                    decline = true;
+                }
+            }
             if (e.op == "div") {
                 const uint64_t divisor = k == 0 ? 0 : rng() | 1;
                 s.r[1] = divisor;
