@@ -45,7 +45,8 @@ class Vex:
         terms = [literal(x.disp)]
         if x.base:
             terms.append(literal(self.end) if self.i.reg_name(x.base) == 'rip' else self.gpr(x.base))
-        if x.index:
+        # Capstone can spell an absent SIB index as the pseudo-register RIZ.
+        if x.index and self.i.reg_name(x.index) != 'riz':
             terms.append(f'{self.gpr(x.index)} * {x.scale}')
         return self.operand or ' + '.join(terms)
 

@@ -7,7 +7,14 @@ from array import array
 from collections import Counter
 import re
 import sys
+import native_masked
 from fex_regions_aot import LIMIT, REG, literal, X86_OP_MEM, X86_OP_REG, X86_OP_IMM
+
+
+def fixed_access(op):
+    # Masked loads and stores grant individual active lanes at execution.
+    # A full-width probe could reject an inactive lane on another page.
+    return op not in ('lea', 'nop') and op not in native_masked.MASKED
 
 
 def inventory_marker(i, graph=0, resume_only=False):
@@ -136,7 +143,7 @@ def grants(path, blocks):
             elif op in ('add', 'sub') and args[0].type == X86_OP_REG and (
                     i.reg_name(args[0].reg) == 'rsp' and args[1].type == X86_OP_IMM):
                 delta = args[1].imm * (1 if op == 'add' else -1)
-            elif len(mem) == 1 and op not in ('lea', 'nop'):
+            elif len(mem) == 1 and fixed_access(op):
                 x = mem[0].mem
                 if x.base and not x.index and not x.segment and i.addr_size == 8:
                     base = REG.get(i.reg_name(x.base))

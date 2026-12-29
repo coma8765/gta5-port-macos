@@ -936,7 +936,7 @@ private:
             case 0x5e:
                 if ((op[prefix - 1] & 3) == 0) return true; // VDIVPS XMM/YMM
                 return (op[prefix - 1] & 7) == 3 || (op[prefix - 1] & 7) == 2; // VDIVSD/SS
-            case 0x10: case 0x11: case 0x12: case 0x13: case 0x16: case 0x28: case 0x29:
+            case 0x10: case 0x11: case 0x12: case 0x13: case 0x16: case 0x17: case 0x28: case 0x29:
             case 0x50: case 0x57: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: case 0x67: case 0x6b: case 0x6e: case 0x6f: case 0x70:
             case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77: case 0x7c: case 0x7d:
             case 0x7e: case 0x7f: case 0xc5: case 0xc6: case 0xd2: case 0xf2: case 0xd4: case 0xd6: case 0xd7: case 0xdb: case 0xdf:
@@ -953,7 +953,7 @@ private:
             case 0x28: return (op[2] & 3) == 1; // VPMULDQ
             case 0x2c: case 0x2d: case 0x2e: case 0x2f: // VMASKMOVPS/PD
             case 0x8c: case 0x8e: return (op[2] & 3) == 1; // VPMASKMOVD/Q
-            case 0x00: case 0x0c: case 0x0d: case 0x0e: case 0x0f: case 0x13: case 0x16: case 0x17: case 0x18: case 0x19: case 0x1a: case 0x29: case 0x2b:
+            case 0x00: case 0x0c: case 0x0d: case 0x0e: case 0x0f: case 0x13: case 0x16: case 0x17: case 0x18: case 0x19: case 0x1a: case 0x29: case 0x2a: case 0x2b:
             case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25:
             case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35:
             case 0x02: case 0x40: // VPHADDD / VPMULLD
@@ -974,7 +974,7 @@ private:
             return opcode == 0x06 || opcode == 0x46 || // VPERM2F128 / VPERM2I128
                    opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||
                    opcode == 0x18 || opcode == 0x19 || opcode == 0x1d || opcode == 0x20 || opcode == 0x21 || opcode == 0x0c || opcode == 0x0d ||
-                   opcode == 0x0e || opcode == 0x14 || opcode == 0x15 || opcode == 0x16 ||
+                   opcode == 0x0e || opcode == 0x0f || opcode == 0x14 || opcode == 0x15 || opcode == 0x16 ||
                    opcode == 0x17 || opcode == 0x22 || opcode == 0x38 || opcode == 0x39 || opcode == 0x4a || opcode == 0x4b || opcode == 0x4c;
         default:
             return false;
@@ -997,8 +997,8 @@ private:
         // Wide moves, including stack SIB operands, need checked 32-byte
         // transfers even when Unicorn reports a complete SSE translation.
         if (op[0] == 0xc5 && size >= 4) {
-            // Leave VMOVLPS/LPD to vector_step. Unicorn can commit the
-            // mapped prefix of a low-lane store before a split-page fault.
+            // Leave half stores to vector_step. Unicorn can commit the
+            // mapped prefix of a store before a split-page fault.
             if (op[2] == 0x10 || op[2] == 0x11) {
                 const auto pp = op[1] & 3;
                 if (pp >= 2) return op[3] < 0xc0 || (op[1] & 4);

@@ -15,18 +15,24 @@ OPS = {
     'vpaddb': (1, 1, 0xfc), 'vpaddw': (1, 1, 0xfd), 'vpaddd': (1, 1, 0xfe),
     'vpaddq': (1, 1, 0xd4), 'vpsubw': (1, 1, 0xf9), 'vpsubd': (1, 1, 0xfa),
     'vpmaddwd': (1, 1, 0xf5), 'vpmulhw': (1, 1, 0xe5),
-    'vpermq': (3, 1, 0x00), 'vpminud': (2, 1, 0x3b),
+    'vpermq': (3, 1, 0x00), 'vpermpd': (3, 1, 0x01), 'vpminud': (2, 1, 0x3b),
+    'vpermps': (2, 1, 0x16), 'vpermd': (2, 1, 0x36),
     'vpmovsxbd': (2, 1, 0x21), 'vpmovsxbw': (2, 1, 0x20),
     'vpackssdw': (1, 1, 0x6b), 'vpacksswb': (1, 1, 0x63),
     'vpackuswb': (1, 1, 0x67), 'vpackusdw': (2, 1, 0x2b),
     'vpunpcklbw': (1, 1, 0x60), 'vpunpckhbw': (1, 1, 0x68),
     'vpunpcklwd': (1, 1, 0x61), 'vpunpckhwd': (1, 1, 0x69),
     'vpunpckldq': (1, 1, 0x62), 'vpunpckhdq': (1, 1, 0x6a),
-    'vpunpcklqdq': (1, 1, 0x6c), 'vmovlhps': (1, 0, 0x16),
+    'vpunpcklqdq': (1, 1, 0x6c), 'vpunpckhqdq': (1, 1, 0x6d), 'vmovlhps': (1, 0, 0x16),
+    'vunpcklps': (1, 0, 0x14), 'vunpckhps': (1, 0, 0x15),
+    'vunpcklpd': (1, 1, 0x14), 'vunpckhpd': (1, 1, 0x15),
     'vpshufb': (2, 1, 0x00), 'vpshufd': (1, 1, 0x70), 'vmovshdup': (1, 2, 0x16),
+    'vpshufhw': (1, 2, 0x70), 'vpshuflw': (1, 3, 0x70), 'vmovsldup': (1, 2, 0x12),
     'vshufps': (1, 0, 0xc6), 'vshufpd': (1, 1, 0xc6), 'vperm2i128': (3, 1, 0x46),
+    'vperm2f128': (3, 1, 0x06), 'vpalignr': (3, 1, 0x0f),
     'vpermilps': (3, 1, 0x04), 'vpermilpd': (3, 1, 0x05),
     'vpblendw': (3, 1, 0x0e), 'vpblendd': (3, 1, 0x02),
+    'vblendps': (3, 1, 0x0c), 'vblendpd': (3, 1, 0x0d),
     'vblendvps': (3, 1, 0x4a), 'vblendvpd': (3, 1, 0x4b), 'vpblendvb': (3, 1, 0x4c),
     'vpand': (1, 1, 0xdb), 'vpxor': (1, 1, 0xef), 'vpor': (1, 1, 0xeb),
     'vpandn': (1, 1, 0xdf), 'vandnps': (1, 0, 0x55), 'vandnpd': (1, 1, 0x55),
@@ -46,6 +52,7 @@ NEON = {
     'vpunpcklbw': 'unpack_low_bytes', 'vpunpckhbw': 'unpack_high_bytes',
     'vpunpcklwd': 'unpack_low_words', 'vpunpckhwd': 'unpack_high_words',
     'vpunpckldq': 'unpack_low', 'vpunpckhdq': 'unpack_high',
+    'vunpcklps': 'unpack_low', 'vunpckhps': 'unpack_high',
     'vpsllvd': 'shift_left', 'vpsrlvd': 'shift_right',
     'vpand': 'bit_and', 'vandps': 'bit_and', 'vandpd': 'bit_and',
     'vpor': 'bit_or', 'vorps': 'bit_or', 'vorpd': 'bit_or',
@@ -55,7 +62,9 @@ NEON = {
 SHIFTS = {'vpsllw': (16, 'left', 6), 'vpsrlw': (16, 'right', 2), 'vpsraw': (16, 'arithmetic', 4),
           'vpslld': (32, 'left', 6), 'vpsrld': (32, 'right', 2), 'vpsrad': (32, 'arithmetic', 4)}
 MASKS = {'vblendvps': 32, 'vblendvpd': 64, 'vpblendvb': 8}
-PERMUTES = ('vpshufd', 'vmovshdup', 'vpermilps', 'vpermilpd')
+BLENDS = {'vpblendw': 16, 'vpblendd': 32, 'vblendps': 32, 'vblendpd': 64}
+DUPLICATES = {'vmovshdup': 0xf5, 'vmovsldup': 0xa0}
+PERMUTES = ('vpshufd', 'vpermilps', 'vpermilpd')
 
 
 def lower(i, operand=None):
@@ -64,20 +73,26 @@ def lower(i, operand=None):
     vex = Vex(i, operand)
     wide, vector, source = vex.wide, vex.vector, vex.source
     encoding = OPS[op]
+    # Map 2 uses an explicit index vector. Map 3 reserves VEX.vvvv and
+    # supplies the four lane selectors in an immediate.
+    variable = op == 'vpermilps' and vex.table == 2
+    unary = op in DUPLICATES or (op in PERMUTES and not variable)
+    if variable:
+        encoding = (2, 1, 0x0c)
     if op in SHIFTS and len(args) == 3 and args[2].type == X86_OP_IMM:
         bits, _, group = SHIFTS[op]
         encoding = (1, 1, 0x71 if bits == 16 else 0x72)
         require((i.modrm >> 3) & 7 == group and not (wide and op == 'vpsraw'))
     require((vex.table, vex.ctrl & 3, vex.opcode) == encoding)
-    require(vex.w == (op in ('vpermq', 'vpsllvq')))
-    if op in ('vpmovmskb', 'vmovmskps', 'vmovmskpd', 'vptest', 'vpmovsxbd', 'vpmovsxbw', 'vmovshdup'):
+    require(vex.w == (op in ('vpermq', 'vpermpd', 'vpsllvq')))
+    if op in DUPLICATES or op in ('vpmovmskb', 'vmovmskps', 'vmovmskpd', 'vptest', 'vpmovsxbd', 'vpmovsxbw'):
         require(len(args) == 2)
         vex.reserved()
-    elif op in MASKS or op in ('vshufps', 'vshufpd', 'vpblendd', 'vpblendw', 'vperm2i128'):
+    elif op in MASKS or op in BLENDS or op in ('vshufps', 'vshufpd', 'vperm2i128', 'vperm2f128', 'vpalignr'):
         require(len(args) == 4)
     else:
         require(len(args) == 3)
-        if op in PERMUTES or op == 'vpermq':
+        if unary or op in ('vpermq', 'vpermpd', 'vpshufhw', 'vpshuflw'):
             vex.reserved()
 
     if op in ('vpmovmskb', 'vmovmskps', 'vmovmskpd'):
@@ -120,12 +135,14 @@ def lower(i, operand=None):
     elif op in ('vpslldq', 'vpsrldq'):
         left = int(op == 'vpslldq')
         line = f'fp::byte_shift<{wide}, {left}, {vex.immediate()}>(m, {dst}, {vector(args[1])});'
-    elif op == 'vpermq':
+    elif op in ('vpermq', 'vpermpd'):
         require(wide)
-        line = f'fp::vpermq<{vex.immediate()}>(m, {dst}, {vector(args[1])});'
-    elif op in PERMUTES or op in ('vshufps', 'vshufpd'):
-        unary = op in PERMUTES
-        imm = 0xf5 if op == 'vmovshdup' else vex.immediate()
+        line = f'fp::vpermq(m, {dst}, {source(args[1])}, {vex.immediate()});'
+    elif op in ('vpshufhw', 'vpshuflw'):
+        high = int(op == 'vpshufhw')
+        line = f'fp::shuffle_words<{wide}, {high}>(m, {dst}, {source(args[1])}, {vex.immediate()});'
+    elif unary or op in ('vshufps', 'vshufpd'):
+        imm = DUPLICATES[op] if op in DUPLICATES else vex.immediate()
         lhs = 0 if unary else vector(args[1])
         rhs = source(args[1 if unary else 2])
         control = f'{wide}, {int(op.endswith("pd"))}, {int(unary)}, {imm}'
@@ -138,16 +155,20 @@ def lower(i, operand=None):
             # Checked AES reads old dst as the first source.
             require(not wide and i.size == 5 and i.bytes[4] >= 0xc0 and dst == lhs)
             line = f'if (!fp::vaesdec<{int(op == "vaesdeclast")}>(m, {dst}, {rhs})) return;'
-        elif op == 'vperm2i128':
-            require(wide and args[2].type == X86_OP_REG)
-            line = f'fp::vperm2i128<{vex.immediate()}>({values});'
+        elif op in ('vperm2i128', 'vperm2f128'):
+            require(wide)
+            line = f'fp::vperm2i128({values}, {vex.immediate()});'
+        elif op in ('vpermps', 'vpermd'):
+            require(wide)
+            line = f'fp::vpermd({values});'
+        elif op == 'vpalignr':
+            line = f'fp::packed_binary<{wide}>({values}, fp::vpalignr<{vex.immediate()}>);'
         elif op in MASKS:
             mask = vector(args[3])
             require(mask == i.bytes[-1] >> 4)
             line = f'fp::blend_mask<{wide}, {MASKS[op]}>({values}, {mask});'
-        elif op in ('vpblendd', 'vpblendw'):
-            bits = 16 if op == 'vpblendw' else 32
-            line = f'fp::blend_imm<{wide}, {bits}, {vex.immediate()}>({values});'
+        elif op in BLENDS:
+            line = f'fp::blend_imm<{wide}, {BLENDS[op]}>({values}, {vex.immediate()});'
         else:
             if op in ('vpaddb', 'vpminud'):
                 require(wide and args[2].type == X86_OP_REG)
@@ -160,7 +181,7 @@ def lower(i, operand=None):
             if op in NEON:
                 line = f'fp::neon_binary<{wide}, detail::VectorKind::{NEON[op]}>({values});'
             else:
-                fn = {'vmovlhps': 'vpunpcklqdq',
+                fn = {'vmovlhps': 'vpunpcklqdq', 'vunpcklpd': 'vpunpcklqdq', 'vunpckhpd': 'vpunpckhqdq',
                       'vpmaddwd': 'word_product<true>', 'vpmulhw': 'word_product<false>'}.get(op, op)
                 line = f'fp::packed_binary<{wide}>({values}, fp::{fn});'
     return vex.finish(line)

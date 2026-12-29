@@ -1,5 +1,5 @@
 """Emit checked split-AVX operations for the native ARM64 dispatcher."""
-from fex_regions_aot import X86_OP_MEM, X86_OP_REG, require
+from fex_regions_aot import Unsupported, X86_OP_MEM, X86_OP_REG, require
 from native_vex import Vex
 
 PACKED_MATH = {'vaddps': 0x58, 'vmulps': 0x59, 'vsubps': 0x5c, 'vdivps': 0x5e,
@@ -21,7 +21,7 @@ def lower(i, operand=None):
     wide, width, w = vex.wide, vex.width, vex.w
     xmm, gpr, mem, source = vex.vector, vex.gpr, vex.mem, vex.source
     require(not wide or op in WIDE)
-    require(not w or op in FUSED or op in ('vfmadd213sd', 'vcvtsi2ss', 'vcvtsi2sd', 'vcvttsd2si', 'vcvttss2si', 'vmovq'))
+    require(not w or op in FUSED or op in ('vfmadd213sd', 'vcvtsi2ss', 'vcvtsi2sd', 'vcvttsd2si', 'vcvttss2si'))
     if op in FUSED or op in EXTEND or op in ('vfmadd213ss', 'vfnmadd213ss', 'vfmadd213sd'):
         map_id = 2
     elif op in ('vinsertps', 'vroundss', 'vroundsd', 'vroundps', 'vroundpd'):
@@ -98,31 +98,6 @@ def lower(i, operand=None):
         dst, rhs = xmm(args[0]), source(args[1], width * small // large)
         sign = '' if op == 'vpmovsxdq' else 'u'
         statement = f'fp::extend<{sign}int{small}_t, {sign}int{large}_t, {wide}>(m, {dst}, {rhs});'
-    elif op == 'vmovq':
-        vex.reserved()
-        require(len(args) == 2)
-        a, b = args
-        opcode = vex.opcode
-        # The checked vector path handles GPR transfers and ordinary
-        # memory operands. SIB forms and XMM copies can be delegated.
-        require((i.modrm >> 6) == 3 or ((i.modrm & 7) != 4 and (not vex.vex3 or i.bytes[1] & 64)))
-        if w:
-            require((vex.ctrl & 3) == 1 and opcode in (0x6e, 0x7e))
-        else:
-            require(((vex.ctrl & 3), opcode) in ((2, 0x7e), (1, 0xd6)))
-            require(a.type == X86_OP_MEM or b.type == X86_OP_MEM)
-        if a.size == 16:
-            statement = f'fp::load_qword(m, {xmm(a)}, {qword(b, True)});'
-        elif a.type == X86_OP_MEM:
-            statement = f'if (!m.write({mem(a, 8)}, 8, {qword(b)})) return;'
-        else:
-            require(a.type == X86_OP_REG and a.size == 8)
-            statement = f'{gpr(a.reg)} = {qword(b)};'
-    elif op == 'vmovddup':
-        # Snapshot the single source qword before publishing the VEX result.
-        vex.reserved()
-        require(len(args) == 2 and not vex.vex3 and args[1].type == X86_OP_MEM)
-        statement = f'fp::duplicate_qword(m, {xmm(args[0])}, {qword(args[1])});'
     elif op in ('vcvtps2dq', 'vcvtdq2ps'):
         vex.reserved()
         require(len(args) == 2)
@@ -200,14 +175,5 @@ def lower(i, operand=None):
         rhs = word(args[2], lane=sel >> 6)
         statement = f'fp::insert(m, {xmm(args[0])}, {xmm(args[1])}, {rhs}, {sel});'
     else:
-        require(op == 'vmovd' and len(args) == 2)
-        vex.reserved()
-        a, b = args
-        if a.size == 16:
-            statement = f'fp::load_dword(m, {xmm(a)}, {word(b, True)});'
-        elif a.type == X86_OP_MEM:
-            statement = f'if (!m.write({mem(a)}, 4, {word(b)})) return;'
-        else:
-            require(a.type == X86_OP_REG and a.size == 4)
-            statement = f'{gpr(a.reg)} = {word(b)};'
+        raise Unsupported
     return vex.finish(statement)

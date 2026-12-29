@@ -34,6 +34,21 @@ def flag_graph(code, path, roots=(0,)):
 
 
 class NativeInteger(unittest.TestCase):
+    def test_masked_access_grants(self):
+        # An inactive lane can point outside mapped RAM, even on the stack.
+        pc = 0x100000
+        for code in ('c4e2752c0f c4e2752e17',       # VMASKMOVPS [rdi]
+                     'c4e2f58c4d00 c4e2f58e5500',   # VPMASKMOVQ [rbp]
+                     'c4e2758c0c24 c4e2758e1424'):  # VPMASKMOVD [rsp]
+            blocks, _, _ = arm_native.inventory([dict(pc=pc, hex=code, retired=1)], 1)
+            seq = blocks[pc]
+            self.assertEqual(len(seq), 2)
+            self.assertFalse(arm_native.fuse(seq, stack_singles=True, data_singles=True))
+            self.assertEqual(arm_native.native_region.grants([pc], blocks), ([], {}))
+            for i, *_ in seq:
+                with self.assertRaises(aot.Unsupported):
+                    arm_native.lower(i, 'proof')
+
     def test_locked_cmpxchg_fusion(self):
         # A mismatch replaces RAX. The next access cannot reuse the old grant.
         for code in ('f0480fb108', 'f00fb108', '8700'):
@@ -155,10 +170,10 @@ class NativeInteger(unittest.TestCase):
 
     def test_refuse_unsupported_packed_variants(self):
         # Keep other operand widths, memory directions and register forms checked.
-        for code in ('c4e3fd00071b', 'c4e27d20c1', 'c5f56b07', 'c5f564c2',
+        for code in ('c4e27d20c1', 'c5f56b07', 'c5f564c2',
                      'c5fdd7c1', 'c5f567ca', 'c5f1d4ca', 'c5f17c0f', 'c5f17507',
-                     'c4e2713e07', 'c4e37d390701', '67c5fd6f07', '64c5f97f07',
-                     'c4a17d6fc2', '67c4e27d5907', 'c4e279db07', 'c4e37d181100'):
+                     'c4e2713e07', '67c5fd6f07', '64c5f97f07', 'c4a17d6fc2',
+                     '67c4e27d5907', 'c4e279db07'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
 

@@ -223,7 +223,7 @@ void masked_qwords(Engine& cpu, uint64_t& pc, bool wide, bool integer, bool stor
     pc += 32;
 }
 
-void streaming_stores(Engine& cpu, uint64_t pc) {
+void streaming_transfers(Engine& cpu, uint64_t pc) {
     constexpr uint64_t readonly=end+4096;
     cpu.map(readonly,4096,4);
     Bytes source{}, sentinel{};
@@ -231,6 +231,31 @@ void streaming_stores(Engine& cpu, uint64_t pc) {
     sentinel.fill(0xcd);
     cpu.write(data,source);
     cpu.write(readonly,sentinel);
+    // Check the execution hook as well as the reference step. Set the
+    // upper bank first so a narrow VMOVNTDQA must visibly clear it.
+    for (unsigned width : {16,32}) {
+        const uint8_t bytes[]{
+            0xc5,0x7e,0x6f,0x0f,
+            0xc4,0x62,uint8_t(width==32 ? 0x7d : 0x79),0x2a,0x0e,
+            0xc5,0x7e,0x7f,0x4f,32,0xcc
+        };
+        cpu.write(pc,bytes);
+        for (auto address : {data, data+width/2, end}) {
+            auto id=cpu.create({.rip=pc,.rdi=data,.rsi=address});
+            const auto result=cpu.run(id,8,std::chrono::steady_clock::now()+3s);
+            if (address==data) {
+                Bytes expected{}, spill{};
+                std::copy_n(source.begin(),width,expected.begin());
+                cpu.read(data+32,spill);
+                if (result.reason!=Reason::service || spill!=expected)
+                    throw std::runtime_error("streaming load width");
+            } else if (result.reason!=Reason::fault || result.state.rip!=pc+4 ||
+                       result.fault_address!=address ||
+                       result.detail!=(address==end ? "read_unmapped" : "unaligned_vmovntdqa"))
+                throw std::runtime_error("streaming load fault");
+        }
+        pc+=32;
+    }
     struct Form { uint8_t opcode, prefix; const char* unaligned; };
     constexpr Form forms[]{{0x2b,0,"unaligned_vmovntps"},{0x2b,1,"unaligned_vmovntpd"},
                            {0xe7,1,"unaligned_vmovntdq"}};
@@ -598,7 +623,7 @@ int main(int argc, char** argv) try {
     }
     unpack_signed_scale(*cpu,pc);
     packed_reduction(*cpu,pc);
-    streaming_stores(*cpu,pc);
+    streaming_transfers(*cpu,pc);
     streaming_prefixes(*cpu);
 } catch (const std::runtime_error& error) {
     if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;

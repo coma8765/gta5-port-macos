@@ -81,14 +81,6 @@ inline void vpmovsxbw(auto& m, unsigned d, const uint8_t* p) {
     put_ymm(m, d, vreinterpretq_u8_s16(vmovl_s8(vget_low_s8(bytes))),
             vreinterpretq_u8_s16(vmovl_high_s8(bytes)));
 }
-template<unsigned Imm>
-inline void vpermq(auto& m, unsigned d, unsigned s) {
-    // Each two-bit selector addresses the entire source, across banks.
-    uint64_t q[4];
-    store<true>(m, reinterpret_cast<uint8_t*>(q), s);
-    const uint64_t out[] = {q[Imm & 3], q[(Imm >> 2) & 3], q[(Imm >> 4) & 3], q[Imm >> 6]};
-    load<true>(m, d, reinterpret_cast<const uint8_t*>(out));
-}
 template<unsigned High>
 inline void vextracti128(auto& m, unsigned d, unsigned s) {
     put_xmm(m, d, vld1q_u8((High ? m.high : m.xmm) + 16*s));

@@ -2,6 +2,7 @@
 #include "arm_native.hpp"
 #include "native_reference.hpp"
 #include <cstdio>
+#include <optional>
 #include <random>
 #include <string_view>
 
@@ -26,7 +27,7 @@ struct State {
     bool operator==(const State&) const = default;
 };
 
-void reference(Memory& mem, const Entry& e, State& s) {
+void reference(Memory& mem, const Entry& e, State& s, std::optional<uint64_t> fault = {}) {
     auto* u = mem.u;
     check(uc_mem_write(u,data,s.page.data(),s.page.size()));
     check(uc_reg_write(u,UC_X86_REG_EFLAGS,&s.flags));
@@ -36,7 +37,17 @@ void reference(Memory& mem, const Entry& e, State& s) {
         check(uc_reg_write(u,UC_X86_REG_YMM0+i,v));
         check(uc_reg_write(u,regs[i],&s.r[i]));
     }
-    if (!mem.execute(e.pc,e.length,s.pc)) throw std::runtime_error("reference refused");
+    if (fault) {
+        check(uc_reg_write(u,UC_X86_REG_RIP,&e.pc));
+        const auto step = correct_vex(u,mem,e.pc,e.length);
+        const std::string_view reason = step.detail ? step.detail : "";
+        const bool misaligned = e.op.starts_with("vmovnt") && s.r[7] % e.width;
+        const bool reported = misaligned ? reason.starts_with("unaligned_") :
+                              reason == (e.store ? "write_unmapped" : "read_unmapped");
+        if (step.next || step.fault != fault || !reported)
+            throw std::runtime_error("incorrect checked vector fault");
+        check(uc_reg_read(u,UC_X86_REG_RIP,&s.pc));
+    } else if (!mem.execute(e.pc,e.length,s.pc)) throw std::runtime_error("reference refused");
     for (unsigned i=0; i<16; ++i) {
         uint64_t v[4];
         check(uc_reg_read(u,UC_X86_REG_YMM0+i,v));
@@ -47,6 +58,41 @@ void reference(Memory& mem, const Entry& e, State& s) {
     check(uc_reg_read(u,UC_X86_REG_EFLAGS,&s.flags));
     check(uc_reg_read(u,UC_X86_REG_MXCSR,&s.mxcsr));
     check(uc_mem_read(u,data,s.page.data(),s.page.size()));
+}
+
+// All masked fixtures use register 1 as the mask and register 2 as data.
+// Check both unmapped edges, including a late fault after a legal lane.
+std::optional<uint64_t> mask_boundary(State& s, const Entry& e, unsigned k) {
+    const unsigned stride = e.op == "vpmaskmovq" ? 8 : 4;
+    auto enable = [&](unsigned offset) {
+        auto* bank = offset < 16 ? s.lo[1] : s.hi[1];
+        reinterpret_cast<uint8_t*>(bank)[offset % 16 + stride - 1] |= 0x80;
+    };
+    if (k < 23) return {};
+    // Set every bit except the sign bit in each inactive lane.
+    const uint64_t inactive = stride == 8 ? INT64_MAX : 0x7fffffff7fffffffULL;
+    for (auto* bank : {s.lo[1], s.hi[1]}) bank[0] = bank[1] = inactive;
+    if (k == 23) {
+        s.r[7] = end; // no active lanes, even the base is unmapped
+    } else if (k == 24) {
+        s.r[7] = end - stride;
+        enable(0);
+    } else if (k == 25) {
+        s.r[7] = data - stride;
+        enable(stride);
+    } else if (k == 26 || k == 27) {
+        s.r[7] = end - e.width / 2;
+        enable(0);
+        if (k == 27) {
+            enable(e.width / 2);
+            return end;
+        }
+    } else {
+        for (unsigned offset = 0; offset < e.width; offset += stride) enable(offset);
+        if (k == 28) return end + 1 - stride; // last active lane straddles the page
+        if (k == 29) return end;
+    }
+    return {};
 }
 }
 
@@ -92,7 +138,9 @@ int main() try {
             // Last legal operand, then crossing and inaccessible addresses.
             s.r[7] = end-e.width + (k == 28 ? 1 : k == 29 ? e.width : 0);
             const bool atomic = e.op == "lock cmpxchg" || e.op == "xchg";
-            const bool aligned = e.op == "vmovdqa" || e.op == "vmovaps" || e.op == "vmovapd";
+            const bool streaming = e.op.starts_with("vmovnt");
+            const bool masked = e.op == "vmaskmovps" || e.op == "vpmaskmovd" || e.op == "vpmaskmovq";
+            const bool aligned = streaming || e.op == "vmovdqa" || e.op == "vmovaps" || e.op == "vmovapd";
             if (e.op == "lock cmpxchg" && k%2 == 0 && k != 30) {
                 // Unicorn clears high RAX even on success. Cover the high
                 // bits independently in test_native_integer.
@@ -109,6 +157,10 @@ int main() try {
             if (misaligned) s.r[7] -= e.width == 32 ? 16 : 1;
             uint8_t cancel = k == 31;
             bool decline = cancel || misaligned || (e.width && !e.relative && (k == 28 || k == 29));
+            std::optional<uint64_t> fault;
+            if (masked) fault = mask_boundary(s,e,k);
+            if (streaming && decline && !cancel) fault = s.r[7];
+            decline |= fault.has_value();
             if (e.op == "vsubpd" || e.op == "vhaddpd") {
                 constexpr uint64_t values[]{0,1ULL<<63,0x7ff0000000000000,0xfff0000000000000,
                     0x7ff8123456789abc,0x7ff0000000000001,1,0x7fefffffffffffff};
@@ -149,11 +201,13 @@ int main() try {
                 ++refused;
             }
             State expected = s;
-            if (!decline) reference(mem,e,expected);
+            if (!decline || fault) reference(mem,e,expected,fault);
+            if (fault && expected != s) throw std::runtime_error("checked transfer published a partial result");
             uint16_t dirty{};
             auto n = dispatch.execute(block,memory,s.r,s.lo,s.hi,s.mxcsr,dirty,s.flags,s.pc,1,0,0,cancel);
             std::memcpy(s.page.data(),page,4096);
-            if (n != unsigned(!decline) || s != expected || (decline && dirty)) {
+            const bool wrong_dirty = (masked || streaming) && dirty != (!decline && !e.store ? 1u << 2 : 0);
+            if (n != unsigned(!decline) || s != expected || (decline && dirty) || wrong_dirty) {
                 std::fprintf(stderr,"%s case %u retired %llu flags %x/%x\n",e.op.data(),k,n,s.flags,expected.flags);
                 return 1;
             }
