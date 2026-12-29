@@ -1,6 +1,7 @@
 """Build a live or projected shader request from its own ordered PS5S capture."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,16 @@ from prove_dynamic_storage import prepare_proof
 
 # Native importer handshake name. The proof identifies its actual packet.
 PROOF = "draw70-storage-proof.json"
+
+
+@contextmanager
+def measure_phase(name):
+    started = time.monotonic_ns()
+    try:
+        yield
+    finally:
+        elapsed = (time.monotonic_ns() - started) // 1000
+        print(f"RT_SHADER_TIMING {name}_us={elapsed}", file=sys.stderr, flush=True)
 
 
 def metal_bin(work):
@@ -132,9 +143,11 @@ class LiveExporter:
         capture = frame / "frame.ps5s"
         with tempfile.TemporaryDirectory(prefix=".compile-", dir=frame) as tmp:
             bundle = Path(tmp)
-            manifest = export_frame(self.first_draw, capture, bundle / "export", digest, projected)
+            with measure_phase("guest_export"):
+                manifest = export_frame(self.first_draw, capture, bundle / "export", digest, projected)
             pack = bundle / "pack"
-            self.compiler.build_verified(capture, manifest, pack, self.cache)
+            with measure_phase("compile"):
+                self.compiler.build_verified(capture, manifest, pack, self.cache)
             proof = prepare_proof(capture, manifest, pack / "pack.json", self.spirv / "spirv-val",
                                   self.spirv / "spirv-dis", projected=projected)
             if proof:

@@ -646,6 +646,7 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
                                   std::span<const Snapshot> snapshots, std::span<const uint8_t> lib,
                                   bool after_suspend = false, ReplayCache* cache = nullptr,
                                   const ReplayCache::LibraryBytes& stable_library = {},
+                                  const OrderedReplayCompletion* completion = nullptr, size_t ordinal = 0,
                                   PipelineVariant variant = PipelineVariant::normal, bool composition = false,
                                   bool specialize = false, bool nearest_linear = false) {
     const auto reject = [&](const char* reason) {
@@ -792,8 +793,12 @@ PreparedPipeline prepare_pipeline(id<MTLDevice> device, const CompiledDraw& comp
                       (write_mask & 4 ? MTLColorWriteMaskBlue : MTLColorWriteMaskNone) |
                       (write_mask & 8 ? MTLColorWriteMaskAlpha : MTLColorWriteMaskNone);
     if (variant == PipelineVariant::mask_coverage) configure_mask_coverage(color);
+    const auto start = ReplayClock::now();
     auto pipeline = program ? cache->archive.create(device, descriptor, &error) :
         [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+    if (completion)
+        std::fprintf(stderr, "RT_SHADER_PIPELINE %u draw=%zu us=%" PRIu64 " ok=%d\n",
+                     completion->sequence, ordinal, elapsed_us(start), pipeline != nil);
     if (!pipeline) throw reject("compiled_metal_pipeline_failed");
     if (program) {
         program->pipelines.emplace(key, ReplayCache::Pipeline{pipeline, selected});
@@ -2038,6 +2043,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
                                                              proof ? &*proof : nullptr);
             auto pipeline = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
                                              views, snapshots, artifacts[i].library, after_suspend, &cache, artifacts[i].stable_library,
+                                             completion, i,
                                              lighting(i) == LightAction::preserve_rgb ? PipelineVariant::alpha_only : PipelineVariant::normal,
                                              completion && !ephemeral && cache.composition && i + 1 == plan.draws.size(),
                                              completion && !ephemeral && i + 1 < plan.draws.size(),
@@ -2050,7 +2056,7 @@ int run_ordered_compiled(const OrderedFrameReplay& plan, const SubmissionCapture
             if (lighting(i) == LightAction::cover_tiles)
                 coverage = prepare_pipeline(device, compiled, draw, plan.reset_state, plan.draws[i].target,
                     views, snapshots, artifacts[i].library, after_suspend, &cache,
-                    artifacts[i].stable_library, PipelineVariant::mask_coverage).pipeline;
+                    artifacts[i].stable_library, completion, i, PipelineVariant::mask_coverage).pipeline;
             prepared.push_back({std::move(pipeline), vertex, fragment, coverage});
         }
     };

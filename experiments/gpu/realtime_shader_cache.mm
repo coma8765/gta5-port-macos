@@ -202,12 +202,12 @@ struct RealtimeShaderCache::State {
     explicit State(Capacity capacity, bool optimized)
         : share(optimized), entries(extended ? Capacity::extended : capacity) {}
     RealtimeShaderCacheEntries entries;
-    struct Source {
+    struct IndexSource {
         std::filesystem::path root;
         std::unordered_set<std::string> keys;
         std::string pack_digest, toolchain;
     };
-    std::vector<Source> sources;
+    std::vector<IndexSource> sources;
     std::unordered_map<std::string, size_t> deferred;
     // The interning table never keeps evicted dynamic code alive.
     std::map<LibraryDigest, std::weak_ptr<const std::vector<uint8_t>>> libraries;
@@ -240,7 +240,7 @@ struct RealtimeShaderCache::State {
 
     // Regular indexes may mix compiler configurations. Only a prepared
     // index explicitly pinning both pack and compiler can supply ranges.
-    void load(const Source& source) {
+    void load(const IndexSource& source) {
         @autoreleasepool {
             const auto& root = source.root;
             auto pending = source.keys;
@@ -288,8 +288,8 @@ struct RealtimeShaderCache::State {
         }
     }
 
-    const OrderedReplayArtifact* find(const std::string& key) {
-        if (const auto* entry = entries.lookup(key)) return entry;
+    const OrderedReplayArtifact* find(const std::string& key, Source& source) {
+        if (const auto* entry = entries.lookup(key, &source)) return entry;
         auto it = deferred.find(key);
         if (it == deferred.end()) return nullptr;
         struct Done {
@@ -298,7 +298,7 @@ struct RealtimeShaderCache::State {
         } done{loading};
         loading(true);
         load(sources.at(it->second));
-        return entries.lookup(key);
+        return entries.lookup(key, &source);
     }
 };
 
@@ -345,7 +345,7 @@ RealtimeShaderCache::RealtimeShaderCache(const std::filesystem::path& directory,
                 if (state->deferred.size() >= state->entries.capacity()) fail("realtime_shader_index_entry_limit");
                 if (!state->deferred.emplace(key, index).second) fail("duplicate_realtime_shader_index_key");
             }
-            State::Source next{root, std::move(pending), {}, {}};
+            State::IndexSource next{root, std::move(pending), {}, {}};
             // Verify every declared pin, even for deferred or exact-only loads.
             if (pin || source[@"pack_sha256"]) next.pack_digest = checked_digest(source[@"pack_sha256"]);
             if (id ranges = source[@"share_ranges"]) {
@@ -416,7 +416,7 @@ bool RealtimeShaderCache::admit(const SubmissionCapture& capture, const CommandE
     // Older retained packs may come from a different translation toolchain.
     // They can prove an exact key but must never authorize sibling ranges.
     if (persisted) candidate.range_independent = false;
-    state->entries.remember(key, candidate);
+    state->entries.remember(key, candidate, persisted ? Source::restored : Source::memory);
     if (alias) state->entries.index_range(family, key);
     if (retain) state->entries.retain_provenance(key, std::move(family), pack_digest);
     return state->entries.lookup(key) != nullptr;
@@ -444,7 +444,7 @@ bool RealtimeShaderCache::restore_alias(const SubmissionCapture& capture, const 
     validate_compiled_draw(candidate.draw, capture, event);
     validate_realtime_shader_inputs(candidate.draw, event, snapshots, candidate.storage);
     // The alias itself cannot serve as a source, even for a matching family.
-    state->entries.remember(target, state->shared(std::move(candidate)));
+    state->entries.remember(target, state->shared(std::move(candidate)), Source::restored);
     return state->entries.lookup(target) != nullptr;
 }
 
@@ -467,12 +467,12 @@ OrderedReplayArtifact RealtimeShaderCache::Frame::bind(const CommandEvent& event
 OrderedReplayArtifact RealtimeShaderCache::Frame::bind_for_replay(const CommandEvent& event) {
     alias = {};
     const auto key = keys.key(event);
-    const auto* found = cache.state->find(key);
+    const auto* found = cache.state->find(key, source);
     const bool range_hit = !found && cache.state->reuse_ranges;
     if (range_hit) {
         std::string family;
         keys.key(event, &family);
-        found = cache.state->entries.lookup_range(family, event.first_vertex(), event.count, &alias.source);
+        found = cache.state->entries.lookup_range(family, event.first_vertex(), event.count, &alias.source, &source);
     }
     if (!found) fail("realtime_shader_cache_miss", event.offset);
 

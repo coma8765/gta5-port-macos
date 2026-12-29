@@ -162,7 +162,14 @@ void test_admission(const std::filesystem::path& root) {
             cache.remember_persisted(capture, draw, valid, std::string(64, '0'));
         });
         cache.remember(capture, draw, valid);
-        check(Cache::Frame(cache, capture).bind(draw).library == valid.library, "exact binding changed");
+        Cache::Frame current(cache, capture);
+        check(current.bind(draw).library == valid.library, "exact binding changed");
+        check(current.last_source() == Cache::Source::memory, "fresh origin");
+        Cache restored(root, Cache::Bootstrap::on_demand, shared);
+        check(restored.remember_persisted(capture, draw, valid, digest), "store admission");
+        Cache::Frame warm(restored, capture);
+        warm.bind_for_replay(draw);
+        check(warm.last_source() == Cache::Source::restored, "restored origin");
         auto moved = fixture::capture(9, 0x23000);
         const auto rebound = [&] { return Cache::Frame(cache, moved).bind(fixture::draw(moved)); };
         if (shared)
@@ -199,7 +206,9 @@ void test_admission(const std::filesystem::path& root) {
     migrated.remember(capture, draw, rebuilt->draws.front().artifact);
     check(*Cache::Frame(migrated, capture).bind(draw).library != *valid.library, "compiler change ignored");
     Cache unchanged(root);
-    check(*Cache::Frame(unchanged, capture).bind(draw).library == *valid.library, "prepared library changed");
+    Cache::Frame seeded(unchanged, capture);
+    check(*seeded.bind(draw).library == *valid.library, "prepared library changed");
+    check(seeded.last_source() == Cache::Source::prepared, "prepared origin");
 
     auto library = dir / "pack/pair.metallib";
     auto stamp = std::filesystem::last_write_time(library);
@@ -364,7 +373,10 @@ int main(int argc, char** argv) {
     phases.index_range("triangles", "canonical");
     phases.index_range("triangles", "old");
     std::string source;
-    if (!phases.lookup_range("triangles", 1, 3, &source) || source != "canonical") return 24;
+    using Source = RealtimeShaderCache::Source;
+    Source origin{};
+    if (!phases.lookup_range("triangles", 1, 3, &source, &origin) || source != "canonical" ||
+        origin != Source::memory) return 24;
     canonical.basis_offset = 2;
     phases.remember("wrong", canonical);
     phases.index_range("triangles", "wrong");
@@ -394,6 +406,10 @@ int main(int argc, char** argv) {
     if (!ranges.lookup_range("family") || ranges.lookup_range("different")) return 21;
     ranges.remember("other", {});
     if (ranges.lookup_range("family")) return 22;
+    if (!ranges.seed("prepared", std::move(fixed))) return 38;
+    ranges.index_range("family", "prepared");
+    if (!ranges.lookup_range("family", 0, 3, &source, &origin) || source != "prepared" ||
+        origin != Source::prepared) return 39;
 
     RealtimeShaderCacheEntries cache;
     for (size_t i = 0; i < 1022; ++i)

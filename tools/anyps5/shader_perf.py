@@ -17,11 +17,34 @@ BASELINE = Path(__file__).with_name("shader-perf-baseline.json")
 TOLERANCE = {"cold_ms": 10., "persistent_ms": 1., "resident_ms": .05, "resident_p95_ms": .05}
 COHORTS = ("aw", "pixel")
 WORKERS = 3
+PHASES = ("spirv_translate", "metal_compile", "metal_link", "pipeline")
+PHASE_KEYS = ["retained_pipeline"] + [f"{mode}_{phase}" for mode in ("cold", "worker") for phase in PHASES]
+
+
+def valid_time(value):
+    return type(value) in (float, int) and math.isfinite(value) and value > 0
+
+
+def validate_phases(row):
+    samples = row.get("phases_ms")
+    if not isinstance(samples, dict) or samples.keys() != set(PHASE_KEYS):
+        raise ValueError(f"incorrect phase measurements for {row['id']}")
+    for key, values in samples.items():
+        if not isinstance(values, list) or not values or not all(map(valid_time, values)):
+            raise ValueError(f"invalid {key} measurements for {row['id']}")
+        if key.endswith("_pipeline") and len(values) != row["draws"]:
+            raise ValueError(f"incomplete {key} measurements for {row['id']}")
+    for phase in PHASES:
+        if len(samples["cold_" + phase]) != len(samples["worker_" + phase]):
+            raise ValueError(f"{phase} sample count changed for {row['id']}")
 
 
 def validate(rows):
     seen = set()
-    has_worker = any("worker_cold_ms" in row or "worker_setup_ms" in row for row in rows)
+    has_guest = any(row.get("guest_export_ms") is not None for row in rows)
+    has_phases = any("phases_ms" in row for row in rows)
+    has_worker = has_phases or any("worker_cold_ms" in row or "worker_setup_ms" in row for row in rows)
+    setup = None
     for row in rows:
         name = row["id"]
         if name in seen:
@@ -39,11 +62,17 @@ def validate(rows):
             if not re.fullmatch("[0-9a-f]{64}", row[digest]):
                 raise ValueError(f"invalid {digest} for {name}")
         metrics = list(TOLERANCE)
+        if has_guest and name.startswith("aw-"):
+            metrics.append("guest_export_ms")
         if has_worker and name.startswith("aw-"):
             metrics.extend(("worker_cold_ms", "worker_setup_ms"))
+            if setup is not None and setup != row.get("worker_setup_ms"):
+                raise ValueError("inconsistent worker_setup_ms")
+            setup = row.get("worker_setup_ms")
+            if has_phases:
+                validate_phases(row)
         for key in metrics:
-            value = row.get(key)
-            if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+            if not valid_time(row.get(key)):
                 raise ValueError(f"invalid {key} for {name}")
         if row["resident_p95_ms"] < row["resident_ms"]:
             raise ValueError(f"invalid resident percentile for {name}")
@@ -51,18 +80,30 @@ def validate(rows):
         raise ValueError("requires all 13 AW requests and 457 Pathless shaders")
 
 
+def distribution(samples):
+    values = sorted(samples)
+    n = len(values)
+    if not n:
+        return None
+    return dict(count=n, median=median(values), p95=values[(95*n-1)//100], maximum=values[-1])
+
+
 def summarize(rows):
     result = {}
     for cohort in COHORTS:
         group = [r for r in rows if r["id"].startswith(cohort + "-")]
-        result[cohort] = {}
-        metrics = list(TOLERANCE)
-        if cohort == "aw" and "worker_cold_ms" in group[0]:
-            metrics.extend(("worker_cold_ms", "worker_setup_ms"))
-        for key in metrics:
-            values = sorted(r[key] for r in group)
-            result[cohort][key] = dict(median=median(values), p95=values[math.ceil(.95*len(values))-1],
-                                       maximum=values[-1])
+        stats = {key: distribution(r[key] for r in group) for key in TOLERANCE}
+        result[cohort] = stats
+        if cohort != "aw":
+            continue
+        stats["guest_export_ms"] = distribution(r["guest_export_ms"] for r in group
+                                               if r.get("guest_export_ms") is not None)
+        if "worker_cold_ms" in group[0]:
+            stats["worker_setup_ms"] = distribution([group[0]["worker_setup_ms"]])
+            stats["worker_cold_ms"] = distribution(r["worker_cold_ms"] for r in group)
+        if "phases_ms" in group[0]:
+            for key in PHASE_KEYS:
+                stats[key + "_ms"] = distribution(v for r in group for v in r["phases_ms"][key])
     return result
 
 
@@ -79,6 +120,10 @@ def compare(baseline, current):
             raise ValueError(f"fixture identity changed for {name}")
         if old["output_sha256"] != row["output_sha256"]:
             raise ValueError(f"GPU output changed for {name}")
+        if "phases_ms" in old and "phases_ms" not in row:
+            raise ValueError(f"missing phase measurements for {name}")
+        if old.get("guest_export_ms") is not None and row.get("guest_export_ms") is None:
+            raise ValueError(f"missing guest export measurement for {name}")
     before, after = (summarize(report["rows"]) for report in (baseline, current))
     failures = []
     for group in COHORTS:
@@ -108,6 +153,8 @@ def measure(config, project_build):
         return (config.parent / cfg[key]).resolve(strict=True)
     metal_build = path("metal_build")
     tools = {"spirv": path("spirv_bin"), "metal": path("metal_bin")}
+    if "first_draw" in cfg:
+        tools["first_draw"] = path("first_draw")
     rows = []
     with TemporaryDirectory(prefix="shader-perf-") as tmp:
         for row in run_aw(path("aw_root"), project_build, metal_build, tools, Path(tmp)):

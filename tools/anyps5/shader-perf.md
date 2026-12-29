@@ -18,9 +18,15 @@ JSON file. Relative paths resolve from the config file's directory.
   "pathless_root": "fixtures",
   "metal_build": "build-metal",
   "spirv_bin": "spirv-tools-build/tools",
-  "metal_bin": "Metal.xctoolchain/usr/bin"
+  "metal_bin": "Metal.xctoolchain/usr/bin",
+  "first_draw": "first-draw-build/first_draw"
 }
 ```
+
+The optional `first_draw` field selects the [pinned exporter](README.md#first-draw-compiler-bridge)
+for a separate guest export measurement. Omit it to use the retained exports
+alone. Run the generated contract tests with
+`python3 -B tools/anyps5/test_shader_perf.py` without private inputs or Metal.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=OFF -DBUILD_TESTING=ON
@@ -92,10 +98,37 @@ add a second gate for `worker_cold_ms` with the cold tolerance. The one-time
 setup cost is informational.
 
 The two workloads have different timing boundaries. Animal Well starts
-with exported SPIR-V and excludes live guest export. Its extra `reverified`
+the cold timer with exported SPIR-V. Its extra `reverified`
 fields time re-admission to an empty draw cache with a verified pack in
 memory. Pathless uses three concurrent workers. Cold refers to application
 cache state. OS file caches and driver caches remain intact.
+
+### Animal Well phase measurements
+
+Each distribution has `count`, `median`, nearest-rank `p95` and `maximum`.
+The suite counts worker setup once, each request mode once per projection
+and each resident median and p95 once per projection across 21 lookups.
+The per-request `phases_ms` arrays use `cold_` and `worker_` prefixes for
+the two fresh builds. Summary fields append `_ms` and pool individual calls
+across the same verified requests. The retained pack supplies a third
+pipeline control, `retained_pipeline_ms`.
+
+| Measurement | Timed interval |
+|---|---|
+| `guest_export_ms` | One fresh `first_draw --frame` invocation per projection with `ANYPS5_NO_SHADER_CACHE=1`, including process startup and file I/O. Omission gives `null`. |
+| `spirv_translate` | Each successful `translate_stage` call from SPIR-V to Metal source and reflection. |
+| `metal_compile` | Each successful `metal -c` invocation producing AIR. |
+| `metal_link` | Each successful `metallib` invocation linking a pair. |
+| `pipeline` | Each synchronous Metal pipeline creation call in the projection probe, excluding library loading, drawing and readback. |
+
+Guest export must reproduce all retained export filenames and file digests.
+Exit 3 is accepted only for matching input diagnostics. Comparison and
+readback are outside the phase timers. Compiler calls may overlap and fall
+within request time. Never add these intervals together. Use the
+[live report](../shader_report.md) for queue delay, handoff, draw blocking
+and wait-free frame counts. The offline probe measures no frame waits.
+
+### Comparison
 
 Any missing, duplicate, renamed or changed request, malformed timing,
 different output or incompatible hardware/OS profile fails comparison.

@@ -1,0 +1,94 @@
+# Compare live shader runs
+
+Use the same Release binary, private image, trusted exporter and input sequence
+for both [Automatic launches](https://github.com/coma8765/gta5-port-macos/issues/1490).
+Start cold with an empty library and a new store. Close the window cleanly,
+keep the cold request directory referenced by the store, then restart with
+the same store and a fresh request directory. For the optional control, set
+`LIBRARY` to the directory containing the prepared `index.json`.
+
+From the same shell as the two launches, run the following commands.
+
+```sh
+"$BUILD/ps5_live" --window "$AW" --auto --shader-library "$LIBRARY" \
+  >"$RUN/prepared.log" 2>&1
+python3 -B tools/shader_report.py \
+  --cold "$RUN/cold.log" --cold-requests "$RUN/cold-requests" \
+  --warm "$RUN/warm.log" --warm-requests "$RUN/warm-requests" \
+  --prepared "$RUN/prepared.log" >"$RUN/summary.json"
+```
+
+Supply any subset of the three log arguments. Capture stdout and stderr
+together in a new private file per launch. The optional request directories
+provide worker timings from the corresponding full or projected
+`shader-export.log`. Only supply a directory from the same run. Keep raw
+logs, captures, paths and code private. The JSON report exposes aggregate
+values, ordinals and allowlisted reasons. A zero CLI exit means the report
+was readable. Inspect each run's `status` before comparing results.
+
+## Reading the report
+
+* `observed` means the renderer ended with at least one completed draw.
+  `failed` records a fatal renderer error. `stopped_before_draw` means the
+  session or renderer ended without a completed draw. `truncated` marks
+  missing end evidence or unfinished work. A log can be both truncated and
+  `before_first_draw`. Check `session_stop` separately for a host stop such
+  as a deadline. Legacy logs without the new completion records cannot prove
+  a live draw. The analyzer's `--live-index` describes historical inputs only.
+* Compare `completed_draws` and `frames` over matching workloads. A warm
+  restart with `lookups.restored` used the store. `lookups.prepared`
+  identifies the configured index. `lookups.memory` is reuse of entries
+  first compiled in this process. All three retain their origin on repeat
+  binds. `missing` counts draws still needing a shader. Several misses may
+  share one new job. Check `jobs.new` and `jobs.joined` separately.
+* `first_failure` gives the sequence, stage, reason and zero-based draw
+  when known. Sequence zero denotes setup. A batch error names the first
+  dependent draw unless the importer identifies a particular packet.
+  `fallbacks` counts projection retries. `recovered` requires a successful
+  full import and at least one completed draw in that sequence.
+* `timings_us` gives sample count, median, nearest-rank p95 and maximum in
+  microseconds for each interval. Missing measurements are `null`. Zero
+  microseconds can represent a measured sub-microsecond interval.
+  `blocked_pct`, `wait_free_frames` and `wait_free_pct` use only completed
+  frames. A wait in a failed frame still contributes to `draw_wait`.
+
+## Log fields and timing boundaries
+
+New `RT_SHADER_*` records start with the submission sequence followed by
+decimal fields, except for the end marker. Attempts include failures.
+
+| Record | Fields and interpretation |
+|---|---|
+| `RT_SHADER_LOOKUP` | `prepared memory restored missing` count draw lookups, including seed ranges and preloaded or aliased store entries. `lookup_us` covers preparation lookup excluding foreground store calls, or synchronous cache binds on the direct path. `restore_us` covers foreground attempts, including misses, only when a store was consulted. |
+| `RT_SHADER_QUEUE` | `new joined` count unique keys and shared futures in a started batch. `us` is enqueue to worker start. Final `RT_SHADER_STATS` supplies definitive job counts, including jobs cancelled before starting. Direct replay has no queue. |
+| `RT_SHADER_EXPORT` | `projected=1` selects a reduced submission and `0` a full one. `us` is inclusive handoff wall time through the response. `ok=0` counts an export failure. |
+| `RT_SHADER_IMPORT` | `projected us ok` describe import and validation of a returned pack. A failed projection can still trigger `RT_PROJECT_FALLBACK`. |
+| `RT_SHADER_PIPELINE` | `draw us ok` cover one Metal pipeline creation, including archive lookup and retry. A resident pipeline emits no creation sample. A draw can require a second pipeline. |
+| `RT_SHADER_FAILURE` | `stage reason` and optional `draw` describe the first unrecovered failure. Worker exceptions propagated through futures count once. |
+| `RT_SHADER_FRAME` | `draws` counts resolved packets after successful GPU replay. `wait_us` measures blocking on the draw thread, including a synchronous request. `blocked` records whether it waited before rounding. `RT_SHADER_WAIT` times each blocking event. |
+| `RT_SHADER_END` | Renderer shutdown. No sequence or fields. |
+
+`RT_SHADER_WARMUP.import_us` measures background pack loading and
+`RT_SHADER_STARTUP.join_us` measures the startup join. `RT_SHADER_PREP.us`
+is the successful worker batch duration. `RT_EXPORT_WORKER` reports the
+request and, where measured, process spawn or setup wait. A separate
+`RT_EXPORT_STARTUP` can report spawn and complete setup once. Worker
+`RT_EXPORT_HANDOFF.elapsed_us` measures the worker side. In each request's
+private log, `RT_SHADER_TIMING.guest_export_us` covers guest export and its
+manifest checks. `RT_SHADER_TIMING.compile_us` covers the verified Metal pack
+build, including cache reuse and validation. Both record failed attempts.
+Unreached phases and older logs without these samples stay null. These intervals
+can overlap. Never sum them or use them as frame stalls.
+See the [performance suite](anyps5/shader-perf.md)
+for matched cold, worker-ready, disk and resident measurements and bytewise
+GPU comparisons. The live report alone cannot prove pixel equivalence or
+gameplay.
+
+## Generated tests
+
+```sh
+python3 -B tools/test_shader_report.py
+python3 -B tools/anyps5/test_shader_perf.py
+ctest --test-dir build --output-on-failure \
+  -R '^(gpu\.(shader_report|shader_export_worker|shader_perf\.contract|shader\.projection|realtime\.shader_cache|arm_host_time)|live\.(window\.(export|shader_store)|shader\.queue)|integration\.animal_well\.runner)$'
+```

@@ -12,9 +12,14 @@ namespace ps5::gpu {
 
 // Owned by the render thread. Startup keys are pinned (last_use == 0).
 class RealtimeShaderCacheEntries {
+public:
+    enum class Source { prepared, memory, restored };
+
+private:
     struct Entry {
         OrderedReplayArtifact artifact;
         uint64_t last_use;
+        Source source;
         // Set only after validating a retained range-compatible pack. This
         // is never inserted into families and disappears on normal eviction.
         std::string persisted_family{}, pack_digest{};
@@ -51,16 +56,17 @@ public:
     }
 
     bool seed(const std::string& key, OrderedReplayArtifact&& artifact) {
-        if (size() == capacity() || !entries.try_emplace(key, Entry{std::move(artifact), 0}).second)
+        if (size() == capacity() || !entries.try_emplace(key, Entry{std::move(artifact), 0, Source::prepared}).second)
             return false;
         if (reserved_) --reserved_;
         return true;
     }
 
-    const OrderedReplayArtifact* lookup(const std::string& key) {
+    const OrderedReplayArtifact* lookup(const std::string& key, Source* source = nullptr) {
         const auto it = entries.find(key);
         if (it == entries.end()) return nullptr;
         if (it->second.last_use) it->second.last_use = ++clock;
+        if (source) *source = it->second.source;
         return &it->second.artifact;
     }
 
@@ -83,12 +89,12 @@ public:
     }
 
     const OrderedReplayArtifact* lookup_range(const std::string& family, Word first = 0, Word count = 0,
-                                               std::string* source = nullptr) {
+                                               std::string* source_key = nullptr, Source* source = nullptr) {
         auto it = families.find(family);
         if (it == families.end()) it = families.find(family + static_cast<char>(first % 3));
         if (it == families.end() || !entries.at(it->second).artifact.accepts_range(first, count)) return nullptr;
-        if (source) *source = it->second;
-        return lookup(it->second);
+        if (source_key) *source_key = it->second;
+        return lookup(it->second, source);
     }
 
     void retain_provenance(const std::string& key, std::string family, std::string digest) {
@@ -106,7 +112,7 @@ public:
         return lookup(source);
     }
 
-    void remember(std::string key, const OrderedReplayArtifact& artifact) {
+    void remember(std::string key, const OrderedReplayArtifact& artifact, Source source = Source::memory) {
         if (lookup(key)) return;
         if (size() + reserved_ == capacity()) {
             // Scan only on cold admission. A hit needs no extra allocation.
@@ -120,7 +126,7 @@ public:
             std::erase_if(families, [&](const auto& item) { return item.second == oldest->first; });
             entries.erase(oldest);
         }
-        entries.try_emplace(std::move(key), Entry{artifact, ++clock});
+        entries.try_emplace(std::move(key), Entry{artifact, ++clock, source});
     }
 };
 } // namespace ps5::gpu
