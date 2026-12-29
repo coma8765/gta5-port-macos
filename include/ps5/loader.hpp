@@ -16,6 +16,10 @@ struct Mapping {
 
     std::optional<uint64_t> callable(std::string_view symbol) const;
 };
+// The main image before provider selection. Validate address ranges, permissions
+// and every relocation's write footprint without resolving or invoking imports.
+Mapping inspect_main(std::string entry, std::span<const uint8_t> file);
+
 enum class SymbolKind { unknown, function, data };
 struct SymbolIdentity {
     std::optional<std::string> module;
