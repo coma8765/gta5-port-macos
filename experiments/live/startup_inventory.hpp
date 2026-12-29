@@ -25,6 +25,7 @@ inline std::string_view startup_reason(std::string_view error) {
         "missing_dependency", "unsupported_native_startup", "ambiguous_provider",
         "invalid_import_metadata", "conflicting_import_kind", "unresolved_symbol",
         "incompatible_data", "incompatible_callable", "insufficient_import_evidence",
+        "native_tls_resolver_unverified",
         "unsupported_relocation", "invalid_relocation_target", "unsupported_permissions",
         "metadata_limit", "dependency_limit", "invalid_scoped_image", "incomplete_scoped_plan"
     };

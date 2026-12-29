@@ -85,6 +85,7 @@ std::vector<std::string> startup_blockers(const loader::Plan& plan) {
 
     // Linker bindings follow module and relocation order. Check completeness
     // before using that correspondence to distinguish PLT calls from eager writes.
+    bool needs_tls_resolver = false;
     size_t index = 0;
     for (const auto& image : plan.modules) {
         const auto& module = image.module;
@@ -100,6 +101,7 @@ std::vector<std::string> startup_blockers(const loader::Plan& plan) {
                 blockers.emplace_back("binding_mismatch");
                 return blockers;
             }
+            if (r.type == 16 && b.decision != loader::BindingDecision::rejected) needs_tls_resolver = true;
             if (b.deferred) {
                 if (!r.plt || r.type != 7 || module.bind_now ||
                     b.decision != loader::BindingDecision::deferred || b.symbol.empty())
@@ -112,6 +114,8 @@ std::vector<std::string> startup_blockers(const loader::Plan& plan) {
         }
     }
     if (index != plan.bindings.size()) blockers.emplace_back("binding_mismatch");
+    // The linker can describe a local TLS slot before a thread has a module table.
+    if (needs_tls_resolver) blockers.emplace_back("native_tls_resolver_unverified");
     return blockers;
 }
 

@@ -68,9 +68,11 @@ with tempfile.TemporaryDirectory() as scratch:
     for dep in deps:
         library(root, llvm, dep, ".text\nret")
 
-    def generate(count, *, eager_object=False):
+    def generate(count, *, eager_object=False, local_tls=False):
         first = (".data\n.type FirstImportXXXX,@object\n.quad FirstImportXXXX\n.text"
                  if eager_object else "call FirstImportXXXX@PLT")
+        if local_tls:
+            first = '.section .tbss,"awT",@nobits\nlocal: .zero 8\n.text\nlea local@TLSGD(%rip), %rdi'
         assemble(root, llvm, "app/eboot.bin", f"""
             .text
             .global _start
@@ -78,8 +80,8 @@ with tempfile.TemporaryDirectory() as scratch:
                 {first}
                 call ExitHandlerXXXX@PLT
                 ret
-        """, "-pie", "-Ttext=0x2000", "-z", "lazy", "--unresolved-symbols=ignore-all",
-                 "--no-as-needed", *deps[:3 * count])
+        """, "-shared" if local_tls else "-pie", "-e", "_start", "-Ttext=0x2000", "-z", "lazy",
+                 "--unresolved-symbols=ignore-all", "--no-as-needed", *deps[:3 * count])
         data = bytearray(entry.read_bytes())
         struct.pack_into("<H", data, 7, 0x209)
         struct.pack_into("<H", data, 16, 0xfe10)
@@ -131,6 +133,17 @@ with tempfile.TemporaryDirectory() as scratch:
     libc.write_bytes(valid)
     control = startup()
     assert control["deferred_slots"] == 1 and control["startup_issues"] == 0
+    # LLD emits a symbol-free DTPMOD64 for a local general-dynamic TLS access.
+    tls_image = generate(1, local_tls=True)
+    tls = json.loads(subprocess.check_output([probe, "--compare", source]))["bare"]
+    assert summarize(tls)["counts"]["tls_module"] == 1
+    slot, = (b for b in tls["bindings"] if b["type"] == 16)
+    assert slot["value"] == 1 and not slot["deferred"]
+    assert slot["selected"] is slot["required"] is None
+    assert startup("typed_plan", "native_tls_resolver_unverified")["rejected_slots"] == 0
+    struct.pack_into("<H", tls_image, 16, 3)
+    entry.write_bytes(tls_image)
+    assert compare(source)["bare"]["counts"]["rejected"] == 1
     wrong_abi = bytearray(lazy)
     struct.pack_into("<H", wrong_abi, 7, 0x309)
     entry.write_bytes(wrong_abi)
