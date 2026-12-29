@@ -5,10 +5,10 @@ from pathlib import Path
 
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
-from arm_static import discover
+from arm_static import MAX_DECODE_ATTEMPTS, discover
 
 
-def audit(data, base, entry, limit=500000):
+def audit(data, base, entry, limit=MAX_DECODE_ATTEMPTS):
     stats = {}
     rows = discover(data, base, entry, limit, stats=stats)
     decoder = Cs(CS_ARCH_X86, CS_MODE_64)

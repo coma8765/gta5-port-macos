@@ -93,7 +93,7 @@ selects a different backend.
 ## Shared candidate API
 
 For #1266–1268 use the keyword arguments on
-`arm_static.discover(data, base, entry, limit=500000, *, stats=None, seeds=(), providers=())`.
+`arm_static.discover(data, base, entry, limit=5_000_000, *, stats=None, seeds=(), providers=())`.
 The static path of `arm_native.main(*, seeds=(), providers=(), units=None)` forwards both
 collections. The default needs only the verified relocated RX bytes, their
 runtime base and the absolute entry PC. There is no profile or trace input.
@@ -202,7 +202,7 @@ enters the instruction inventory.
 The worklist starts at the entry, follows direct targets, both conditional
 successors and known call continuations. It stops at returns, traps, indirect
 jumps and invalid decodes. It never scans unreachable bytes for apparent
-functions. ARM_STATIC reports aggregate discovery counts. A cap of 500,000
+functions. ARM_STATIC reports aggregate discovery counts. A cap of 5,000,000
 decode attempts bounds exploration. A cap hit leaves partial coverage.
 Overlapping encodings and an empty native graph fail generation.
 
