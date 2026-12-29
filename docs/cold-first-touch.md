@@ -248,8 +248,8 @@ destinations. The shared address decoder handles SIB, displacement and
 RIP-relative addressing. Compute the address before assigning an aliased
 destination. Borrow exactly one byte through the ordinary access path.
 `LDARB W8,[X1]` clears the upper bits, including for REX.W, and leaves
-flags untouched. An unavailable grant exits at the original PC. Register
-sources and operand-size or segment overrides stay checked.
+flags untouched. An unavailable grant exits at the original PC. Segment
+overrides stay checked.
 
 Run `cpu.cold_movzx` for Unicorn parity, fault boundaries, truncated
 instructions, rights changes, remapping, GPU watches and fences. To time
@@ -268,3 +268,41 @@ scans of 4,096 bytes. Times include the arithmetic and branch on each byte.
 The native scan used one proof and 4,095 reuses. The load stays in its own
 leaf, so the two-block cycle still requires separate promotion work.
 These synthetic results do not measure application startup or gameplay.
+
+## Widening moves (#1165)
+
+The first-touch owner extends register or memory bytes to 16, 32 or 64
+bits and words to 32 or 64 bits for MOVSX and MOVZX. REX.W MOVSXD also
+accepts a register source. A REX prefix suppresses AH through BH, even
+when all its extension bits are clear. A 16-bit destination preserves
+the other 48 bits. Every 32-bit destination clears the upper 32 bits.
+Redundant prefixes and non-widening forms stay checked.
+
+An ordinary register source folds extension into the bank load. For
+example, MOVSX EAX,AH becomes `LDRSB W8,[X0,#1]` and `STR X8,[X0]`.
+Promoted loops extract directly from resident registers and preserve
+the last arithmetic flags. A memory load still needs its own leaf and
+a grant for the exact input width. An unaligned word first proves both
+bytes and then uses the existing copy and acquire fence.
+
+Run `cpu.cold_widen` for direct bank checks, a cross-page GPU fence,
+precise denial and Unicorn comparisons at every instruction cut.
+`cpu.cold_optimizer` also tests an AH alias inside a promoted loop.
+With the same settings as the byte scan, `cold_widen_test --bench`
+sums 4,096 signed words plus a zero-extended byte per iteration.
+
+Signed Release binaries with memory statistics used the same benchmark
+object linked against the owner at `2424ca79` and the widened owner.
+The shared-host comparison reversed launch order on the second pass.
+Each process ran one warm-up and 31 timed scans. Values are thread CPU
+microseconds per scan.
+
+| Pass | Before median / p95 / max | Widened median / p95 / max |
+|---|---:|---:|
+| Before first | 915.709 / 959.084 / 978.250 | 75.625 / 76.750 / 78.375 |
+| Widened first | 837.250 / 917.750 / 973.625 | 78.333 / 89.917 / 90.541 |
+
+The first scan dropped from 12,290 checked attempts to zero. It retired
+28,672 native instructions with two memory proofs and 4,094 grant reuses.
+These numbers isolate an extension-heavy loop. Application impact still
+requires matched frame captures.

@@ -11,9 +11,9 @@ Use the [first-touch build](cold-first-touch.md) with
 VPXOR with identical register sources. It reuses the checked 0F-map move
 decoder for packed 128-bit and 256-bit register copies and unaligned
 VMOVUPS, VMOVUPD and VMOVDQU memory moves. VMOVSS and VMOVSD memory
-operands use exactly four or eight bytes. Scalar register merges, aligned
-memory forms, arithmetic and non-identical XOR sources retain checked
-execution.
+operands use exactly four or eight bytes. VMOVAPS, VMOVAPD and VMOVDQA
+memory transfers require full natural alignment. Scalar register merges,
+arithmetic and non-identical XOR sources retain checked execution.
 
 ```text
 reached VEX PC -> validated instruction bytes -> isolated vector leaf
@@ -101,3 +101,50 @@ The measured batch includes only the path to the first service, before
 the vector dumps and deliberate faults. The page crossings make this a
 specific stress case. A separate matched replay is needed to measure
 gameplay impact.
+
+## Aligned memory moves (#1165)
+
+The owner accepts the same aligned memory encodings as the vector
+reference. VMOVAPS and VMOVAPD use VEX map 0F, opcodes 0x28/0x29 and
+prefix values 0/1. VMOVDQA uses 0x6f/0x7f with prefix value 1. Both
+two- and three-byte VEX prefixes require raw vvvv=1111. L selects 16
+or 32 bytes. The legacy FEX fragment rewriter retains its narrower
+compatibility subset.
+
+The owner recomputes the effective address for each access. Failing
+the full 16- or 32-byte alignment check leaves the PC, budget and
+registers untouched. The original checked bridge reports the alignment
+fault before any page fault. Aligned transfers still need a complete
+memory grant. A 128-bit load clears the destination YMM high half, and
+a store preserves both source halves.
+
+Build the signed `cold_aligned_test` target and run the following.
+
+    ctest --test-dir build -R '^cpu\.cold_aligned$' --repeat until-fail:2
+
+The engine comparison with Unicorn covers six family and width
+combinations with high vector registers, a read ending at the last
+mapped byte, independent and dependent stores, seven budget cuts,
+and fault priority against unmapped and read-only memory. A direct
+compiler check inspects the pristine bank and guards on misalignment,
+invalid reserved fields and GPU fences before any fallback can run.
+
+### Aligned synthetic comparison
+
+Run `cold_aligned_test --bench` under the same eager-bank settings as
+the scalar comparison. The signed Release builds used the same fixture
+object and runtime, replacing the first-touch compiler from `2424ca79`.
+The fixture warms each form once. It then measures 64 repetitions of
+the six forms, including thread reset, two seed instructions, one
+aligned load, two aligned stores, two observation stores and INT3.
+
+| Median thread CPU for 384 runs | Before | With aligned transfers |
+|---|---:|---:|
+| PS5_FEX_TIMING=0 | 599.000 µs | 350.375 µs |
+| PS5_FEX_TIMING=1 | 636.292 µs | 367.459 µs |
+
+Across 15 alternating pairs per timing mode after a warm-up pair on a
+shared host, the native path was faster in all 30 comparisons. Checked
+calls fell from 1,152 to zero, reference calls from 384 to zero and
+native charges rose from 1,536 to 2,688. The measurement excludes
+deliberate faults and cannot establish an application frame-time gain.

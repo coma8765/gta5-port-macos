@@ -44,6 +44,21 @@ struct VectorLeaf {
             operand.length=prefix+2;
             operand.width=move.width;
             operand.store=move.store;
+        } else if ((pp<=1 && (opcode==0x28 || opcode==0x29)) ||
+                   (pp==1 && (opcode==0x6f || opcode==0x7f))) {
+            // Match the vector reference's VMOVAPS, VMOVAPD and VMOVDQA
+            // memory cases. Its full YMM support is broader than the
+            // compatibility subset used to rewrite legacy FEX fragments.
+            if (lhs) return 0;
+            FexOperand m;
+            m.opcode=opcode;
+            m.vex=control&(three?0xff:0x7f);
+            m.width=control&4?32:16;
+            m.store=opcode==0x29 || opcode==0x7f;
+            const unsigned rex=((~unsigned(bytes[1]))>>5)&(three?7:4);
+            operand=decode_address(bytes,prefix+1,rex,m);
+            if (!operand.length) return 0;
+            memory=true;
         } else {
             auto m=decode_operand(bytes);
             // vex_move checks L=0 and reserved vvvv for scalar memory

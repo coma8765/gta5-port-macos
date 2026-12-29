@@ -13,7 +13,7 @@ namespace ps5::cpu::cold {
 // and storage growth occur on first use or a fresh executable generation.
 class CheckedProfile {
 public:
-    enum Reason { semantics, prefix, memory, target, vector, capacity, unknown, count };
+    enum Reason { semantics, prefix, memory, alignment, target, vector, capacity, unknown, count };
     struct Totals {
         uint64_t calls{}, retired{}, ticks{}, retries{}, invalidated{};
         void add(uint64_t n, uint64_t elapsed, bool retry, bool changed) {
@@ -69,7 +69,7 @@ public:
     }
     void snapshot(uint64_t frame, Scale ns, bool timed) const {
         if (frame!=1 && frame!=1821 && frame!=1940) return;
-        static constexpr const char* names[]{"semantics","prefix","memory","target","vector","capacity","unknown"};
+        static constexpr const char* names[]{"semantics","prefix","memory","alignment","target","vector","capacity","unknown"};
         static_assert(std::size(names)==count);
         // Independently sum the site ledger for reconciliation with the
         // owner, checked retirements and the grouped records below.
