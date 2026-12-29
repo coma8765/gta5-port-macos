@@ -271,6 +271,13 @@ For offline comparisons pass the same provider to `static_inventory` using
 `partial(arm_tables.targets, readonly=tuple(arm_tables.ranges(snapshot)))`.
 The provider checks unsigned fallthrough guards and RIP-relative bases,
 then reads signed table-relative dwords or absolute runtime pointers.
+For a 32-bit comparison it requires a zero-extended index before using
+the full register. It tracks 32-bit conditional moves back to a defining
+move and recognizes matching stack spills of the pre-subtraction index.
+A frame-pointer spill needs a local zero-extension proof. Interleaved
+VMOVSD, VCVTSD2SS and MOVZX instructions must target registers and
+preserve the registers used to load the table and select the destination.
+
 A virtual slot requires an immutable receiver and a constant slot in its
 immutable table. The provider examines up to 256 cases per switch and
 16,384 slots per round. Shared discovery handles boundaries and recursion.

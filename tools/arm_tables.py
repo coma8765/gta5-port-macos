@@ -1,7 +1,7 @@
 """Propose unweighted dispatch roots from reachable code and immutable loader ranges."""
 from struct import unpack_from
 
-from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RIP, X86_REG_RSP
+from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RBP, X86_REG_RIP, X86_REG_RSP
 from fex_regions_aot import LIMIT, REG, decoder
 
 MAX_CASES = 256
@@ -26,6 +26,58 @@ def rip_base(insn):
     return None, None
 
 
+def spilled_index(before, move, src):
+    """Recover the pre-SUB index from an adjacent stack spill and reload."""
+    if len(before) < 3 or before[-3].mnemonic != 'mov':
+        return False
+    store = before[-3]
+    slot, saved = store.operands
+    dst, value = move.operands
+    if not reg(dst) or not reg(saved) or slot.type != X86_OP_MEM:
+        return False
+    base = slot.mem.base
+    if (base not in (X86_REG_RSP, X86_REG_RBP) or
+            not memory(store, slot, 8, base) or not memory(move, value, 8, base) or
+            slot.mem.disp != value.mem.disp):
+        return False
+    # SUB must not change the address of the slot, even via a 32-bit alias.
+    index = REG[store.reg_name(src.reg)]
+    if index == REG[store.reg_name(base)]:
+        return False
+    if src.size == 8 and base == X86_REG_RSP:
+        return saved.reg == src.reg
+    # Extend frame spills only for a locally proven zero-extended index.
+    if len(before) < 4:
+        return False
+    producer = before[-4]
+    if src.size == 8:
+        return (saved.reg == src.reg and producer.mnemonic == 'movzx' and
+                REG.get(producer.reg_name(producer.operands[0].reg)) == index and
+                producer.operands[0].size in (4, 8))
+    # MOV r32, index32 cleared the upper half before the 64-bit store.
+    if producer.mnemonic != 'mov':
+        return False
+    copy, original = producer.operands
+    return (reg(original, 4) == src.reg and reg(copy, 4) and
+            REG[store.reg_name(copy.reg)] == REG[store.reg_name(saved.reg)])
+
+
+def zero_extended(before, src):
+    # A 32-bit CMP alone says nothing about the upper half of the index.
+    # Follow conditional assignments back to an unconditional 32-bit write.
+    for insn in reversed(before):
+        if insn.mnemonic == 'cmp':
+            continue
+        if insn.mnemonic != 'mov' and not insn.mnemonic.startswith('cmov'):
+            break
+        dst = insn.operands[0]
+        if not reg(dst, 4):
+            break
+        if dst.reg == src.reg and insn.mnemonic == 'mov':
+            return True
+    return False
+
+
 def bounds(before, copies):
     """Unsigned fallthrough, with the original index or an exact zero-extending copy."""
     if len(before) < 2 or len(copies) > 1:
@@ -44,22 +96,13 @@ def bounds(before, copies):
         if move.mnemonic != 'mov':
             return None
         dst, value = move.operands
-        if not reg(dst, src.size):
-            return None
         if check.mnemonic == 'sub':
-            # SUB destroys the index. Only accept an adjacent spill/reload
-            # of the pre-subtraction value, with no intervening stack change.
-            if (src.size != 8 or len(before) < 3 or before[-3].mnemonic != 'mov' or
-                    not memory(move, value, 8, X86_REG_RSP) or src.reg == X86_REG_RSP):
+            if not spilled_index(before, move, src):
                 return None
-            slot, saved = before[-3].operands
-            if (reg(saved) != src.reg or not memory(before[-3], slot, 8, X86_REG_RSP)
-                    or slot.mem.disp != value.mem.disp):
-                return None
-        elif reg(value, src.size) != src.reg:
+        elif not reg(dst, src.size) or reg(value, src.size) != src.reg:
             return None
         src = dst
-    elif check.mnemonic != 'cmp' or src.size != 8:
+    elif check.mnemonic != 'cmp' or (src.size == 4 and not zero_extended(before[:-2], src)):
         return None
     number = REG.get(check.reg_name(src.reg))
     if number is not None:
@@ -67,6 +110,24 @@ def bounds(before, copies):
 
 
 def switch(before, code):
+    # Independent register loads/conversions may be scheduled among the
+    # address calculation and jump. Reject writes to any live GPR alias.
+    unrelated = set()
+    core = []
+    for insn in code:
+        if insn.mnemonic in ('vmovsd', 'vcvtsd2ss', 'movzx'):
+            dst = insn.operands[0]
+            if dst.type != X86_OP_REG:
+                return
+            if insn.mnemonic == 'movzx':
+                unrelated.add(REG[insn.reg_name(dst.reg)])
+        else:
+            core.append(insn)
+    if unrelated:
+        for insn in core:
+            if any(REG.get(insn.reg_name(r)) in unrelated for r in insn.regs_access()[0]):
+                return
+    code = core
     relative = [i.mnemonic for i in code[-4:]] == ['lea', 'movsxd', 'add', 'jmp']
     length = 4 if relative else 2
     if len(code) < length or code[-1].mnemonic != 'jmp':

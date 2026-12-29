@@ -153,16 +153,28 @@ public:
 };
 }
 
-// FIH offsets are little endian. Only inspect the public CNT table and a
-// unique, unflagged param.json record. Never read the PFS segment.
-PackageVersions detail::fih_versions(const Volume& volume) {
+// The little-endian outer headers locate a big-endian CNT. Only inspect
+// its table and a unique, unflagged param.json record.
+PackageVersions detail::package_versions(const Volume& volume, std::string_view magic) {
     const auto header = volume.read(0, 0x60);
-    View fih{header};
-    const auto base = fih.get<uint64_t>(0x58);
-    if (fih.text(0, 4) != "\x7f" "FIH" || fih.get<uint64_t>(0x10) != 0x10000 ||
-        base <= 0x10000 || base > volume.length || base - 0x10000 != fih.get<uint64_t>(0x18))
-        invalid();
+    View outer{header};
+    if (outer.text(0, 4) != magic) invalid();
+    uint64_t base, available;
+    if (magic == "\x7f" "FIH") {
+        base = outer.get<uint64_t>(0x58);
+        if (outer.get<uint64_t>(0x10) != 0x10000 || base <= 0x10000 || base > volume.length ||
+            base - 0x10000 != outer.get<uint64_t>(0x18)) invalid();
+        available = volume.length - base;
+    } else if (magic == "\x7f" "LIH") {
+        base = outer.get<uint64_t>(0x30);
+        available = outer.get<uint64_t>(0x38);
+        const auto next = outer.get<uint64_t>(0x40);
+        if (outer.get<uint64_t>(0x18) != volume.length || base < header.size() ||
+            base > next || next > volume.length || next - base != available ||
+            volume.length - next != outer.get<uint64_t>(0x48)) invalid();
+    } else invalid();
 
+    if (available < 0x30) invalid();
     const auto container = volume.read(base, 0x30);
     View cnt{container};
     if (cnt.text(0, 4) != "\x7f" "CNT") invalid();
@@ -170,8 +182,8 @@ PackageVersions detail::fih_versions(const Volume& volume) {
     const auto table = __builtin_bswap32(cnt.get<uint32_t>(0x18));
     const auto body = __builtin_bswap64(cnt.get<uint64_t>(0x20));
     const auto size = __builtin_bswap64(cnt.get<uint64_t>(0x28));
-    if (!count || count > 4096 || body < 0x5a0 || body > volume.length - base ||
-        size > volume.length - base - body || table < body || table - body > size ||
+    if (!count || count > 4096 || body < 0x5a0 || body > available ||
+        size > available - body || table < body || table - body > size ||
         count * 32 > size - (table - body)) invalid();
 
     const auto entries = volume.read(base + table, count * 32);
