@@ -251,10 +251,13 @@ int main() try {
                     e.op.starts_with("vtest") || e.op == "vcomiss" ||
                     e.op.starts_with("vaes") || e.op == "vpmullw" || e.op == "vpabsd" ||
                     e.op == "vpmulhuw" || e.op == "vpmaddubsw" || e.op == "vphaddw" || e.op == "vphsubd" ||
+                    e.op == "vhsubps" || e.op.starts_with("vsqrt") || e.op.starts_with("vround") ||
+                    e.op == "vcvtss2sd" || e.op == "vrcpss" || e.op == "vrsqrtss" ||
                     e.op == "vpsubusw" || e.op == "vpaddusb" || e.op == "vpavgw" || e.op == "vphminposuw")
                     fault = end;
                 else if (e.scoped() || compare || e.transfer || e.op == "vptest" ||
                     e.op == "vpackuswb" || e.op == "vpackssdw" || e.op == "vpsignb" ||
+                    e.op == "vrcpps" || e.op == "vrsqrtps" ||
                          e.op.starts_with("vpmov") || e.op == "vpaddq" || e.op == "vpmulld" ||
                          e.op == "vpsrlvq" || e.op == "vpsravd" || e.op == "vpsrlq")
                     fault = address;

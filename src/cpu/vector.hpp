@@ -454,6 +454,11 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const bool fma = map == 2 && pp == 1 && is_fma3_opcode(opcode) && (!wide || !scalar_fma(opcode));
     const bool round_packed = map == 3 && (wide || scoped_vdivss) && (opcode == 0x08 || opcode == 0x09);
     if (round_packed && (pp != 1 || lhs)) return {};
+    // Delegated register forms keep their pinned SSE behavior. Memory
+    // forms must read only the low element and merge from VEX.vvvv.
+    const bool round_scalar = !direct && !wide && map == 3 && pp == 1 && (opcode == 0x0a || opcode == 0x0b);
+    const bool widen_scalar = !direct && !wide && map == 1 && pp == 2 && opcode == 0x5a;
+    const bool rounding = round_packed || round_scalar;
     const bool to_half = map == 3 && opcode == 0x1d;
     const bool from_half = map == 2 && opcode == 0x13;
     if ((to_half || from_half) && (pp != 1 || w || lhs)) return {};
@@ -605,13 +610,16 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     // VBROADCASTF128 and VBROADCASTI128 duplicate the same checked m128 bits.
     const bool broadcast_half = map == 2 && (opcode == 0x1a || opcode == 0x5a);
     if (broadcast_half && (pp != 1 || w || !wide || direct || lhs)) return {};
-    const bool reciprocal = map == 1 && (!pp || (pp == 2 && direct && !wide)) &&
+    const bool square_root = map == 1 && opcode == 0x51 && pp != 2 && (!direct || wide || scoped_vdivss);
+    if (square_root && (pp == 3 ? wide : lhs != 0)) return {};
+    const bool reciprocal = map == 1 && (!pp || (pp == 2 && !wide)) &&
                             (opcode == 0x52 || opcode == 0x53);
     // VMASKMOVPS/PD encode lane width in the opcode, VPMASKMOVD/Q in W.
     const bool mask_float = map == 2 && pp == 1 && opcode >= 0x2c && opcode <= 0x2f;
     const bool mask_move = mask_float || (map == 2 && pp == 1 && (opcode == 0x8c || opcode == 0x8e));
     if ((reciprocal && !pp && lhs) || (mask_move && direct) || (mask_float && w)) return {};
-    if ((sib || extended_index) && !crypto && !round_packed && !to_half && !from_half && !reciprocal && !mask_move &&
+    if ((sib || extended_index) && !crypto && !rounding && !widen_scalar && !to_half && !from_half &&
+        !square_root && !reciprocal && !mask_move &&
         !packed_or && !sign_bytes && !paired && !test_bits && !widen && !horizontal && !lane_permute && !permute_halves && !integer_sd && !scoped_convert &&
         !comiss && !select_fp && !scalar_binary && !scalar_double && !fma && !double_convert && !double_binary && !float_convert && !float_binary && !packed_and_not && !float_xor && !checked_move && !packed_and && !permute32 && !permute64 &&
         !packed_xor && !move_qword && !load_dword && !insert_integer && !extract && !multiply_even &&
@@ -633,29 +641,6 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         void* values[]{&mxcsr, lanes};
         return uc_reg_write_batch(uc, outputs, values, 2) == UC_ERR_OK;
     };
-    // Unscoped XMM roots keep the pinned SSE contract. VSQRTSS also has
-    // its own legacy path. VSQRTSD merges the upper qword from VEX.vvvv.
-    if (direct && map == 1 && opcode == 0x51 && pp != 2 && (wide || scoped_vdivss)) {
-        if (pp == 3 ? wide : lhs != 0) return {};
-        if (decoded_size && decoded_size != prefix + 2) return delegate;
-        auto apply = [&]<class Word>() -> VectorStep {
-            alignas(uint64_t) std::array<Word, 32 / sizeof(Word)> result{};
-            uint32_t status{};
-            if (!read((wide ? UC_X86_REG_YMM0 : UC_X86_REG_XMM0) + rm, result) ||
-                !read(UC_X86_REG_MXCSR, status)) return {};
-            if (pp == 3) {
-                std::array<uint64_t, 2> merge{};
-                if (!read(UC_X86_REG_XMM0 + lhs, merge)) return {};
-                result[1] = merge[1];
-            }
-            const auto original = status;
-            const unsigned count = pp == 3 ? 1 : (wide ? 32 : 16) / sizeof(Word);
-            if (!sqrt_lanes(result.data(), count, status)) return {0, {}, "unsupported_sqrt_mxcsr"};
-            if (!commit_scalar(result.data(), status, original)) return {};
-            return {pc + prefix + 2};
-        };
-        return pp ? apply.template operator()<uint64_t>() : apply.template operator()<uint32_t>();
-    }
     // Unicorn treats these register forms as destructive SSE. Snapshot both
     // operands before writing, including when the destination is the RHS.
     if (!vex3 && (pp == 2 || pp == 3) && !wide && direct && opcode == 0x59) {
@@ -703,8 +688,12 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         length = 4;
     } else if (packed_or) {
         kind = Kind::bit_or;
+    } else if (round_scalar || widen_scalar || square_root || reciprocal) {
+        kind = Kind::load;
+        if (round_scalar) length = opcode == 0x0b ? 8 : 4;
+        else if (pp >= 2) length = pp == 3 ? 8 : 4;
     } else if (crypto || absolute || min_position || average || saturating || align_right || round_packed ||
-               reciprocal || mask_move || sign_bytes || paired || test_bits || horizontal || lane_permute || permute_halves) {
+               mask_move || sign_bytes || paired || test_bits || horizontal || lane_permute || permute_halves) {
         kind = Kind::load;
     } else if (comiss) {
         kind = Kind::load;
@@ -874,7 +863,7 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
     const auto operand = op[prefix + 2];
     const bool no_base = sib && mod == 0 && (operand & 7) == 5;
     const unsigned displacement = relative || no_base || mod == 2 ? 4 : mod == 1 ? 1 : 0;
-    const bool immediate = (crypto && map == 3) || align_right || dot || round_packed || to_half ||
+    const bool immediate = (crypto && map == 3) || align_right || dot || rounding || to_half ||
                            ((float_binary || select_fp) && opcode == 0xc2) || extract_small ||
                            insert_integer || kind == Kind::extract || kind == Kind::extract_lane128 ||
                            kind == Kind::shuffle || kind == Kind::blend || kind == Kind::blend_immediate ||
@@ -1055,7 +1044,8 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
                 dot || addsub_ps || double_binary || fma || float_convert || double_convert ||
                 extract || align_right || (insert_integer && length != 4) || (duplicate_float && wide) ||
                 mix_pd || merge_memory || half_store || scalar_divide || (blend_variable && opcode == 0x4c) ||
-                unpack_q || unpack_small || unpack_high || sad_bytes || round_packed || scalar_memory_move ||
+                unpack_q || unpack_small || unpack_high || sad_bytes || rounding || widen_scalar || square_root ||
+                (reciprocal && pp == 2) || scalar_memory_move ||
                 test_signs || to_half || from_half || lane_permute || permute_halves || (horizontal && pp == 3)) {
                 const auto first = 4096 - address % 4096;
                 if (first < length &&
@@ -1085,18 +1075,42 @@ inline VectorStep vector_step(uc_engine* uc, auto& memory, uint64_t pc, unsigned
         if (!write(UC_X86_REG_YMM0 + reg, value)) return {};
         return {next};
     }
-    if (round_packed) {
+    if (square_root) {
+        auto apply = [&]<class Word>() -> VectorStep {
+            alignas(uint64_t) std::array<Word, 32 / sizeof(Word)> result{};
+            uint32_t status{};
+            if (!read(UC_X86_REG_MXCSR, status)) return {};
+            if (pp == 3 && !read(UC_X86_REG_XMM0 + lhs, result)) return {};
+            std::memcpy(result.data(), rhs.data(), length);
+            const auto original = status;
+            if (!sqrt_lanes(result.data(), length / sizeof(Word), status)) return {0, {}, "unsupported_sqrt_mxcsr"};
+            if (!commit_scalar(result.data(), status, original)) return {};
+            return {next};
+        };
+        return pp ? apply.template operator()<uint64_t>() : apply.template operator()<uint32_t>();
+    }
+    if (widen_scalar) {
         uint32_t status{}, flags{};
+        if (!read(UC_X86_REG_MXCSR, status) || !read(UC_X86_REG_XMM0 + lhs, value)) return {};
+        const auto bits = detail::widen_binary32(rhs[0], status & 0x40, flags);
+        if (flags & ~(status >> 7)) return {0, {}, "unsupported_cvtss2sd_mxcsr"};
+        std::memcpy(value.data(), &bits, sizeof(bits));
+        if (!commit_scalar(value.data(), status | flags, status)) return {};
+        return {next};
+    }
+    if (rounding) {
+        uint32_t status{}, flags{};
+        if (round_scalar && !read(UC_X86_REG_XMM0 + lhs, value)) return {};
         if (!read(UC_X86_REG_MXCSR, status)) return {};
         const unsigned mode = (selector & 4) ? (status >> 13) & 3 : selector & 3;
         auto apply = [&]<class Word>() {
-            std::array<Word, 32 / sizeof(Word)> lanes{};
+            auto lanes = std::bit_cast<std::array<Word, 32 / sizeof(Word)>>(value);
             std::memcpy(lanes.data(), rhs.data(), length);
             for (unsigned i = 0; i < length / sizeof(Word); ++i)
                 lanes[i] = detail::round_integral(lanes[i], mode, status & 0x40, selector & 8, flags);
             return std::bit_cast<Vector>(lanes);
         };
-        value = opcode == 0x08 ? apply.template operator()<uint32_t>() : apply.template operator()<uint64_t>();
+        value = opcode & 1 ? apply.template operator()<uint64_t>() : apply.template operator()<uint32_t>();
         if (flags & ~(status >> 7)) return {0, {}, "unsupported_round_mxcsr"};
         if (!commit_scalar(value.data(), status | flags, status)) return {};
         return {next};

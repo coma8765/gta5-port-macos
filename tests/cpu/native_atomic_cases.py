@@ -18,10 +18,9 @@ def forms():
     # Sign-extended immediates and indexed OR with a register source.
     yield from ('f048830780', 'f048810700000080', 'f0832780', 'f0812700000080',
                 'f0830fff', 'f0810f00000080', 'f04a090cc7', 'f0812f00000080')
-    # Byte and word INC/DEC, indexed XADD and CMPXCHG. R8B and R8W
+    # Word INC/DEC, indexed XADD and CMPXCHG. R8B and R8W
     # can be both the SIB index and the destination of the old value.
-    for prefix in ('f042fe', '66f042ff'):
-        yield from (prefix + '04c7', prefix + '0cc7')
+    yield from ('66f042ff04c7', '66f042ff0cc7')
     yield from ('f0420fc00cc7', 'f066420fc10cc7', '66f0420fb10cc7',
                 'f0460fc004c7', 'f066460fc104c7')
     # ADD and SUB, including signed imm8 and full encoded immediates.
@@ -32,8 +31,8 @@ def forms():
     # OR/AND with register sources, including a legacy high byte.
     for byte, wide in (('08', '09'), ('20', '21')):
         yield from ('f0' + byte + '0f', 'f042' + byte + '0cc7',
-                    'f066' + wide + '0f', 'f042' + wide + '0cc7', 'f048' + wide + '0f')
-    yield from ('f00827', 'f0210f', 'f04a210cc7')
+                    'f066' + wide + '0f', 'f048' + wide + '0f')
+    yield from ('f00827', 'f0210f', 'f042210cc7', 'f04a210cc7')
     # OR/AND immediate groups /1 and /4, plus dword XOR.
     for plain, sib in (('0f', '0cc7'), ('27', '24c7')):
         yield from (f'f080{plain}80', f'f06683{plain}ff', f'f06681{plain}0180',

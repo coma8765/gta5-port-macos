@@ -924,7 +924,7 @@ private:
             case 0xc4: case 0xe4: case 0xe5: case 0xf5: // VPINSRW, VPMULH[U]W, VPMADDWD
             case 0xd1: case 0xd3: case 0xe1: case 0xe2: case 0xf1: case 0xf3: // Shared shifts
                 return (op[prefix - 1] & 3) == 1;
-            case 0x5a: return (op[prefix - 1] & 3) <= 1; // VCVTPS2PD / VCVTPD2PS
+            case 0x5a: return (op[prefix - 1] & 3) <= 2; // VCVTPS2PD / VCVTPD2PS / VCVTSS2SD
             case 0x5c:
                 if ((op[prefix - 1] & 7) == 3) return true; // VSUBSD
                 if ((op[prefix - 1] & 3) <= 1) return true; // VSUBPS/PD XMM/YMM
@@ -975,7 +975,7 @@ private:
         case 3:
             if (opcode == 0x44 || opcode == 0xdf) return (op[2] & 3) == 1; // VPCLMULQDQ / VAESKEYGENASSIST
             if (opcode == 0x40) return (op[2] & 7) == 1; // VDPPS XMM
-            if (opcode == 0x08 || opcode == 0x09) return true; // VROUNDPS/PD
+            if (opcode >= 0x08 && opcode <= 0x0b) return true; // VROUNDPS/PD/SS/SD
             if (opcode >= 0x61 && opcode <= 0x63) return op[2] == 0x79 && (op[4] & 0xc0) == 0xc0;
             return opcode == 0x06 || opcode == 0x46 || // VPERM2F128 / VPERM2I128
                    opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||

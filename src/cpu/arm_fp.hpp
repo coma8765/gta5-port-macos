@@ -335,11 +335,13 @@ inline bool to_half(auto& m, auto dst, unsigned s) {
     return true;
 }
 
-template<class Word, bool Wide, unsigned Imm>
-inline bool round_vector(auto& m, unsigned d, auto rhs) {
-    if (!m.mxcsr || (!Wide && !m.scoped_ss)) return false;
-    constexpr unsigned bytes = Wide ? 32 : 16;
+template<class Word, bool Wide, unsigned Imm, bool Scalar = false>
+inline bool round_vector(auto& m, unsigned d, auto rhs, unsigned merge = 0) {
+    if (!m.mxcsr || (!Scalar && !Wide && !m.scoped_ss)) return false;
+    constexpr unsigned bytes = Scalar ? sizeof(Word) : Wide ? 32 : 16;
     auto result = lanes<bytes, Word>(m, rhs);
+    if constexpr (Scalar)
+        std::memcpy(result.data() + 1, m.xmm + 16*merge + bytes, 16 - bytes);
     const auto mode = Imm & 4 ? (m.mxcsr >> 13) & 3 : Imm & 3;
     uint32_t flags{};
     for (unsigned i = 0; i < bytes / sizeof(Word); ++i)
@@ -543,11 +545,11 @@ inline uint64_t qword(const auto& m, unsigned reg) {
 }
 
 template<class Word, bool Wide, bool Scalar>
-inline bool square_root(auto& m, unsigned d, unsigned src, unsigned merge) {
-    if ((!Wide && !m.scoped_ss) || !arithmetic_mode(m)) return false;
+inline bool square_root(auto& m, unsigned d, auto src, unsigned merge) {
+    if ((!Wide && !std::is_pointer_v<decltype(src)> && !m.scoped_ss) || !arithmetic_mode(m)) return false;
     constexpr unsigned count = Scalar ? 1 : (Wide ? 32 : 16) / sizeof(Word);
-    auto result = lanes<Wide ? 32 : 16, Word>(m, Scalar ? merge : src);
-    if constexpr (Scalar) result[0] = qword(m, src);
+    auto result = lanes<count * sizeof(Word), Word>(m, src);
+    if constexpr (Scalar) std::memcpy(result.data()+1, m.xmm + 16*merge + 8, 8);
     auto status = m.mxcsr;
 #if defined(__aarch64__)
     // On ordinary inputs only precision can change. When it is already
@@ -574,13 +576,14 @@ inline bool square_root(auto& m, unsigned d, unsigned src, unsigned merge) {
     return publish<Wide>(m, d, result, status);
 }
 
-template<bool Root, bool Scalar>
-inline void estimate(auto& m, unsigned d, unsigned src, unsigned merge) {
-    auto result = lanes<16>(m, Scalar ? merge : src);
-    if constexpr (Scalar) result[0] = word(m, src);
-    for (unsigned i = 0; i < (Scalar ? 1 : 4); ++i)
+template<bool Root, bool Scalar, bool Wide = false>
+inline void estimate(auto& m, unsigned d, auto src, unsigned merge) {
+    constexpr unsigned bytes = Scalar ? 4 : Wide ? 32 : 16;
+    auto result = lanes<bytes>(m, src);
+    if constexpr (Scalar) std::memcpy(result.data()+1, m.xmm + 16*merge + 4, 12);
+    for (unsigned i = 0; i < bytes / 4; ++i)
         result[i] = Root ? reciprocal_sqrt_estimate_bits(result[i]) : reciprocal_estimate_bits(result[i]);
-    load<false>(m, d, reinterpret_cast<const uint8_t*>(result.data()));
+    load<Wide>(m, d, reinterpret_cast<const uint8_t*>(result.data()));
 }
 
 // Delegated SSE conversion and rounding preserve every byte above the low
@@ -601,14 +604,18 @@ inline bool truncate_sd(auto& m, uint64_t& dst, uint64_t bits) {
     if (m.scoped_ss) m.mxcsr = status;
     return true;
 }
-inline bool widen(auto& m, unsigned d, uint32_t bits) {
-    if (!enabled(m)) return false;
-    if ((bits & 0x7fffffffu) > 0x7f800000u) {
-        const uint64_t nan = (uint64_t(bits >> 31) << 63) | 0x7ff8000000000000ULL |
-                             (uint64_t(bits & 0x7fffffu) << 29);
-        legacy_write(m, d, nan);
-    } else legacy_write(m, d, double(std::bit_cast<float>(bits)));
-    return true;
+inline bool widen(auto& m, unsigned d, uint32_t bits, unsigned merge = 16) {
+    uint32_t flags{};
+    const auto value = detail::widen_binary32(bits, m.mxcsr & 0x40, flags);
+    if (merge == 16) {
+        if (!enabled(m)) return false;
+        legacy_write(m, d, value);
+        return true;
+    }
+    if (!m.mxcsr || (flags & ~(m.mxcsr >> 7))) return false;
+    auto result = lanes<16, uint64_t>(m, merge);
+    result[0] = value;
+    return publish<false>(m, d, result, m.mxcsr | flags);
 }
 inline bool narrow(auto& m, unsigned d, uint64_t bits) {
     if (!enabled(m)) return false;

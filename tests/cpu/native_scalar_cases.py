@@ -123,7 +123,7 @@ def integer_forms():
     yield from ('660f38f6c1', '66450f38f6d2', 'f30f38f6c1', 'f3450f38f6d2')
 
     # D0/D1 implicit one, CL aliases (including CH), and extended registers.
-    yield from ('d0c4', '66d1c0', '66d1c8', '6641d1c9', 'd2c1', 'd2cd',
+    yield from ('d0c4', '66d1c0', '66d1c8', '6641d1c9', 'd2c1', 'd2cd', 'd2c8',
                 'd2e5', 'd2ed', 'd2fd', 'd3c1', 'd3c9', '48d3c1', '48d3c9',
                 '49d3c2', '49d3cb')
     # Full byte/word rotations still update CF. Counts of 32 or 64 mask to zero.

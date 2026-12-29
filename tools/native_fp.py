@@ -21,7 +21,7 @@ FUSED = {
 }
 CONVERT = {'vcvtps2pd', 'vcvtpd2ps', 'vcvtdq2ps', 'vcvtdq2pd', 'vcvttps2dq', 'vcvttpd2dq'}
 WIDE = ({op for op in PACKED_MATH | FUSED if op.endswith(('ps', 'pd'))} |
-        CONVERT | {'vroundps', 'vroundpd', 'vsqrtps', 'vcvtph2ps', 'vcvtps2ph'})
+        CONVERT | {'vroundps', 'vroundpd', 'vsqrtps', 'vrcpps', 'vrsqrtps', 'vcvtph2ps', 'vcvtps2ph'})
 
 
 def lower(i, operand=None):
@@ -151,14 +151,15 @@ def lower(i, operand=None):
         require(len(args) == 2 + scalar)
         if not scalar:
             vex.reserved()
-        dst, src = xmm(args[0]), xmm(args[-1])
+        size = (8 if op == 'vsqrtsd' else 4) if scalar else width
+        dst, src = xmm(args[0]), source(args[-1], size)
         merge = xmm(args[1]) if scalar else 0
         if op.startswith('vsqrt'):
             ty = 'uint64_t' if op.endswith('d') else 'uint32_t'
             statement = f'if (!fp::square_root<{ty}, {wide}, {scalar}>(m, {dst}, {src}, {merge})) return;'
         else:
             root = int(op.startswith('vrsqrt'))
-            statement = f'fp::estimate<{root}, {scalar}>(m, {dst}, {src}, {merge});'
+            statement = f'fp::estimate<{root}, {scalar}, {wide}>(m, {dst}, {src}, {merge});'
     elif op == 'vsqrtss':
         require(len(args) == 3)
         xmm(args[1])  # Unused legacy merge input.
@@ -173,6 +174,9 @@ def lower(i, operand=None):
         require(len(args) == 3)
         opcode = {'vaddsd': 0x58, 'vmulsd': 0x59, 'vsubsd': 0x5c, 'vdivsd': 0x5e}[op]
         statement = f'if (!fp::scalar_sd<{opcode}>(m, {xmm(args[0])}, {xmm(args[1])}, {qword(args[2])})) return;'
+    elif op == 'vcvtss2sd' and args[2].type == X86_OP_MEM:
+        require(len(args) == 3)
+        statement = f'if (!fp::widen(m, {xmm(args[0])}, {word(args[2])}, {xmm(args[1])})) return;'
     elif op in ('vcvtss2sd', 'vcvtsd2ss'):
         require(len(args) == 3 and args[2].type == X86_OP_REG)
         xmm(args[1])
@@ -191,9 +195,13 @@ def lower(i, operand=None):
         rounded = int(op == 'vcvtsd2si')
         require(not rounded or (bits == 32 and args[1].type == X86_OP_REG))
         statement = f'if (!fp::truncate_sd<int{bits}_t, {rounded}>(m, {gpr(args[0].reg)}, {qword(args[1])})) return;'
+    elif op in ('vroundss', 'vroundsd') and args[2].type == X86_OP_MEM:
+        require(len(args) == 4)
+        size = 4 if op == 'vroundss' else 8
+        params = f'uint{8*size}_t, false, {vex.immediate() & 15}, true'
+        statement = f'if (!fp::round_vector<{params}>(m, {xmm(args[0])}, {source(args[2], size)}, {xmm(args[1])})) return;'
     elif op in ('vroundss', 'vroundsd'):
-        # The delegated memory form reads a full 16 bytes. Avoid binding a
-        # scalar-sized RAM proof to a wider access.
+        # Preserve the delegated SSE register contract.
         require(len(args) == 4 and args[2].type == X86_OP_REG)
         xmm(args[1])
         immediate = vex.immediate()

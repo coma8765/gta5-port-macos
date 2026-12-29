@@ -2,6 +2,13 @@
 
 
 def forms():
+    # Exact scalar widths and non-destructive merge, including dst == lhs.
+    yield from ('c5f25a07', 'c5f25a0f', 'c4a1725a444701')
+    for opcode in ('0a', '0b'):
+        for mode in ('00', '01', '02', '03', '04', '08', 'ff'):
+            yield f'c4e371{opcode}07{mode}'
+            yield f'c4a371{opcode}4c4701{mode}'
+
     # F16C register aliases, exact-width memory operands and extended SIB.
     # High immediate bits are ignored. Bit 2 selects guest MXCSR rounding.
     for control in ('79', '7d'):

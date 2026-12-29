@@ -35,6 +35,8 @@ def forms():
         yield f'c4a1{ctrl}c244470104'
     for ctrl in ('70', '72', '74'):
         yield f'c4a1{ctrl}c244470100'
+    yield from ('c5f4c2c211', 'c5f4c2c20c', 'c5f2c2c20c',
+                'c4a170c244470102', 'c4a174c244470102', 'c4a170c244470106')
 
     # Widen, narrow, and truncate with nonzero old destination lanes.
     for opcode in ('c5fa5b', 'c5fe5b', 'c5f9e6', 'c5fde6', 'c5f85a', 'c5fc5a',
