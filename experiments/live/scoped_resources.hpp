@@ -37,6 +37,7 @@ struct CapturedResources {
     const char* first_failure = "missing_indexed_dependency";
     std::vector<IndexedArrayUse> arrays;
     std::vector<IndexedArrayUse> rg16;
+    std::optional<gpu::BufferRange> graphics_overflow;
 };
 
 // Observation only. The original packets, including unsupported ones, remain
@@ -106,6 +107,11 @@ class Snapshotter {
     const gpu::OfflineDisplay* display;
     bool indexed_inputs = false;
     bool borrow_images = false;
+    bool dispatch_inputs = false;
+    // Starts of every non-dispatch operand, including cache hits. A later
+    // overlapping read can change the backing start, so classify the final
+    // disjoint regions only after all packets have been observed.
+    std::set<Address> graphics_reads;
     std::set<std::pair<Address,size_t>> rg16_reads;
     bool copy_inputs = false;
     const services::ScopedVm* independent_vm{};
@@ -140,7 +146,10 @@ class Snapshotter {
     using Source = IndexedOperand::Source;
     std::span<const uint8_t> fetch(Address base, size_t n, Source source = Source::mapping) {
         const auto bytes = snapshot(base,n,source);
-        if (live && !bytes.empty()) live->record({base,n,source});
+        if (live && !bytes.empty()) {
+            live->record({base,n,source});
+            if (borrow_images && !dispatch_inputs) graphics_reads.insert(base);
+        }
         return bytes;
     }
 
@@ -972,7 +981,9 @@ class Snapshotter {
                 // ranges after authenticating the actual compute shader.
                 if (op == 0x15 && control && control->front() == block_move_resource2 &&
                     at<2>(state.sh,0x20c) && at<16>(state.sh,0x240)) {
+                    dispatch_inputs = true;
                     program(state,0x20c);
+                    dispatch_inputs = false;
                     break;
                 }
                 if (control && control->front() != copy_resource2 && control->front() != 0x90 &&
@@ -981,7 +992,9 @@ class Snapshotter {
                     throw gpu::Error{"unsupported_indexed_compute_layout",offset,0,0,"packet",p.front()};
                 }
             }
+            dispatch_inputs = op == 0x15;
             bindings(state, true);
+            dispatch_inputs = false;
             break;
         }
         case 0x3c: case 0x93:
@@ -1164,13 +1177,34 @@ public:
         auto paths = queue.paths;
         scan(submission.commands.words, paths);
         coalesce(paths);
+        // Independent draw compilation replays every register table but
+        // never executes a dispatch. Keep compute-only inputs in the same
+        // checked live inventory without spending PS5S slots on them.
+        // Preserve the ordinary projection when it already fits.
+        bool project = false;
+        if (live && borrow_images) {
+            size_t total = 0;
+            for (const auto& [address, bytes] : data) total += bytes.size() + 12;
+            project = total > available || data.size() > gpu::max_submission_resources;
+        }
         for (auto& [address, bytes] : data) {
+            if (project) {
+                const auto next = graphics_reads.lower_bound(address);
+                if (next == graphics_reads.end() || *next-address >= bytes.size()) {
+                    result.overflow.push_back({address,std::move(bytes)});
+                    continue;
+                }
+            }
             // A PS5S v1 resource descriptor is an address plus a byte count.
             auto size = bytes.size() + 12;
             if (size <= available && submission.resources.size() < gpu::max_submission_resources) {
                 submission.resources.push_back({address, std::move(bytes)});
                 available -= size;
-            } else result.overflow.push_back({address, std::move(bytes)});
+            } else {
+                if (project && !result.graphics_overflow)
+                    result.graphics_overflow = gpu::BufferRange{address,bytes.size()};
+                result.overflow.push_back({address, std::move(bytes)});
+            }
         }
         queue.paths = std::move(paths);
         return std::move(result);
@@ -1185,8 +1219,9 @@ class IndexedLiveInventory {
     std::optional<IndexedCommandChain> segments;
     gpu::SubmissionCapture frame;
     resource_detail::IndexedProvenance proof;
-    std::vector<gpu::Resource> overflow;
+    CapturedResources extra;
     std::vector<gpu::Snapshot> views;
+    bool independent_inputs{};
 
     IndexedLiveInventory(cpu::Engine& engine, const services::ScopedMap& mappings,
             const services::ScopedShader& shaders, const gpu::SubmissionCapture& root,
@@ -1203,19 +1238,19 @@ class IndexedLiveInventory {
         }
         ScopedResourceState fresh;
         resource_detail::Snapshotter scan(engine,mappings,frame,shaders,fresh,nullptr,&proof,std::move(owner));
-        auto extra = independent ? scan.indexed_dependencies(0,0,&vm)
+        independent_inputs = independent;
+        extra = independent ? scan.independent_dependencies(vm)
                                  : scan.display_dependencies(vm,draw,dispatch);
         if (!extra.missing.empty()) {
             const auto& range = extra.missing.front();
             throw gpu::Error{extra.first_failure,draw,range.address,range.bytes,"resource"};
         }
         if (mappings.generation() != proof.generation) throw gpu::Error{"stale_scoped_mapping",0};
-        overflow = std::move(extra.overflow);
         gpu::validate_submission(frame);
         // Snapshotter already charged every read and checked ownership
         // before splitting its disjoint map. Never join adjacent allocations.
-        views.reserve(frame.resources.size() + overflow.size());
-        for (const auto* part : {&frame.resources, &overflow})
+        views.reserve(frame.resources.size() + extra.overflow.size());
+        for (const auto* part : {&frame.resources, &extra.overflow})
             for (const auto& r : *part) views.push_back({r.address,r.bytes});
     }
 public:
@@ -1239,6 +1274,13 @@ public:
     }
 
     const gpu::SubmissionCapture& diagnostic() const & { return frame; }
+    const CapturedResources& independent_graphics() const & {
+        if (!independent_inputs) throw gpu::Error{"invalid_indexed_inventory",0};
+        if (auto missing = extra.graphics_overflow)
+            throw gpu::Error{"indexed_dependency_overflow",0,missing->address,missing->bytes,"resource"};
+        return extra;
+    }
+    const CapturedResources& independent_graphics() const && = delete;
     std::span<const gpu::Snapshot> memory() const & { return views; }
 
     const IndexedCommandChain* chain() const { return proof.chain; }

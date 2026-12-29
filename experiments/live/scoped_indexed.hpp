@@ -219,6 +219,13 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     const bool independent_inputs = !selection.handle && !selection.draws.empty();
     const auto draw_offset = selection.offscreen_draw;
     const auto copy_offset = selection.offscreen_dispatch;
+    if (independent_inputs && !draw_offset && !copy_offset && !selection.dispatches.empty() &&
+        capture.resources.empty() && capture.vertex.words.empty() && capture.fragment.words.empty()) {
+        const auto inventory = IndexedLiveInventory::capture(engine,mappings,shaders,capture,descriptor,vm,
+                                                             true,0,0,std::ref(owned));
+        const auto& graphics = inventory.independent_graphics();
+        return execute(inventory.diagnostic(),&inventory,plan_scoped_indexed(inventory),&graphics);
+    }
     ScopedResourceState fresh;
     resource_detail::Snapshotter inputs_snapshot(engine,mappings,capture,shaders,fresh,nullptr,nullptr,std::ref(owned));
     auto extra = independent_inputs && !draw_offset && !copy_offset ? inputs_snapshot.independent_dependencies(vm)
