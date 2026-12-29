@@ -1,0 +1,59 @@
+"""Reconcile resolution paths with independent guest effects and denial totals."""
+import subprocess
+import sys
+
+def run(trace):
+    cmd = [sys.argv[1]] + (['--trace'] if trace else [])
+    result = subprocess.run(cmd, text=True, capture_output=True, timeout=10)
+    if result.returncode:
+        sys.stderr.write(result.stderr)
+        result.check_returncode()
+
+    def rows(tag):
+        return [dict((k, int(v)) for k, v in (x.split('=') for x in line.split()[1:]))
+                for line in result.stderr.splitlines() if line.startswith(tag+' ')]
+
+    cpu = rows('ARM_COLD')
+    grants = rows('ARM_COLD_GRANTS')
+    services = rows('ARM_COLD_SERVICES')
+    clocks = rows('ARM_COLD_MEMORY')
+    if len(cpu) != 8 or len(services) != 8 or len(grants) != 8*trace:
+        raise RuntimeError('missing owner or wrong trace mode')
+    for i, g in enumerate(grants):
+        if g['frame'] != i+1:
+            raise RuntimeError('missing grant boundary')
+        def total(field):
+            return sum(g[k+'_'+field] for k in ('scalar', 'vector', 'stack', 'service'))
+        if (cpu[i]['memory'] != g['stack_guard']+g['vector_guard']+total('denied')-g['service_denied']
+                or g['handoffs'] != services[i]['calls']+services[i]['declined']):
+            raise RuntimeError('owner denial or handoff mismatch')
+        if clocks and any(clocks[i][k] != v for k, v in (
+                ('reuse', total('reuse')), ('proofs', total('proofs')),
+                ('slow', total('denied')), ('unaligned', g['unaligned']))):
+            raise RuntimeError('detailed diagnostic mismatch')
+    return [(row['charges'], row['entries'], row['memory']) for row in cpu], grants
+
+quiet, _ = run(False)
+active, g = run(True)
+if quiet != active:
+    raise RuntimeError('observer changed execution')
+
+def expect(frame, **delta):
+    for key, value in delta.items():
+        diff = g[frame-1][key] - (g[frame-2][key] if frame > 1 else 0)
+        if value != diff:
+            raise RuntimeError(f'frame {frame} {key} expected {value}, observed {diff}')
+
+for n in (1, 2):
+    expect(n, scalar_reuse=1, scalar_proofs=1, scalar_refills=2-n, scalar_grants=1,
+           vector_reuse=1, vector_proofs=0, stack_reuse=1, stack_proofs=1,
+           stack_refills=2-n, stack_grants=1)
+expect(3, unaligned=2, vector_guard=1, stack_guard=1, vector_proofs=0, stack_proofs=0)
+expect(4, scalar_proofs=2, scalar_refills=2, scalar_denied=1, scalar_grants=0)
+expect(5, scalar_proofs=1, scalar_refills=1, scalar_denied=1, scalar_grants=0)
+for n in (6, 7):
+    expect(n, slots=1, slot_fills=7-n, slot_denied=0, handoffs=1, revoked=1,
+           service_proofs=1, service_refills=7-n, service_grants=1,
+           scalar_proofs=7-n, scalar_reuse=0, scalar_refills=0)
+expect(8, slots=1, slot_fills=1, slot_denied=1, service_proofs=0, handoffs=0,
+       stack_proofs=1, stack_denied=0)

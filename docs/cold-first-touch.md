@@ -153,6 +153,85 @@ and service families keep their ordinary exits. Cumulative
 returns. `ARM_DEADLINE` and `ARM_DUE` count per-frame deadline reads and
 bypasses when detailed timing is enabled. Finite limits still apply.
 
+### Counting cold RAM checks
+
+Use the existing cold trace with `PS5_ARM_MEMORY_STATS=OFF`. Each
+`ARM_COLD_GRANTS` row contains cumulative counters. Subtract the previous
+return for one frame, or subtract frame 1821 from 1940 for the 119-frame
+gameplay window. A missing row means the measurement is unavailable.
+No address or per-access timer enters this record.
+
+The prefixes `scalar`, `vector`, `stack` and `service` identify scalar and
+vector operands, implicit stack operations and the scalar helper's CALL
+push respectively. For each prefix use these identities.
+
+| Count | Calculation |
+|---|---|
+| Resolution attempts | `reuse + proofs` |
+| Local writable range hits | `reuse` |
+| Epoch-checked window hits | `proofs - refills` |
+| Successful backing and rights refills | `refills - denied` |
+| Failed window requests | `denied` |
+| Local writable range publications | `grants` |
+
+A successful read-only proof need not publish a writable range.
+`stack_guard` and `vector_guard` count rejections before a resolution.
+`unaligned` counts ordered scalar copies. The helper's live import slot
+uses the ordinary TLB. Its reads, fills and denials appear under `slots`,
+`slot_fills` and `slot_denied`. A rejected candidate can still execute
+an ordinary CALL. Count helper transfers from `handoffs` and local slots
+cleared immediately before transfer from `revoked`. The latter excludes
+automatic expiry at owner return.
+
+### Measuring mapping CPU share
+
+The 2% criterion concerns CPU time. A refill fraction cannot establish
+it. A separate paired run needs CPU-time attribution for the same
+gameplay frames and owner threads, with equal guest charges and outputs.
+Count range and epoch checks, refills, backed-page and GPU rights checks,
+mapping changes and invalidation, checked-path translations and service
+memory guards. Include inlined operations. Attribute nested intervals
+once and exclude payload loads and stores. Divide the resulting mapping
+CPU time by full CPU-runtime thread time across the same frames. Report
+the aggregate and per-frame share. Exclude GPU execution and waits from
+both. Compare to an uninstrumented run for probe cost.
+
+The optional `PS5_ARM_MEMORY_STATS=ON` build times each window probe,
+including warm hits. Its `ARM_COLD_MEMORY.mapping_ns` excludes local
+range hits, slot checks, mapping changes and work outside this helper.
+Neither trace provides complete timed attribution. Keep the gate open
+until that coverage and instrumentation error are accounted for.
+
+### Grant counter checks
+
+Build `cold_grants_test` and run `cpu.cold_grants` twice with each
+memory-statistics setting. The signed test checks trace-on and trace-off
+execution, including revocation, alignment, slot fencing, admitted and
+declined helper callbacks and the resumed stack load. With detailed
+clocks enabled it independently reconciles the two counter sets.
+
+Run `cold_grants_test --bench` and `cold_grants_test --trace --bench`.
+Both cases perform 4,096 loads on one page in a single owner run or
+4,096 separate runs. Across the warm-up and 31 timed batches both had
+exactly one window refill. The single-run case had 32 proofs and
+131,040 local reuses. The split case had 131,072 proofs and no reuse.
+
+These shared-host Release measurements give median thread CPU µs per
+batch. The same fixture ran in six pairs with reversed launch order.
+The comparison owner at `266dfcf3` already supported the cold trace.
+Per-proof timers were disabled.
+
+| Owner and trace | One run | Split runs |
+|---|---:|---:|
+| Previous, off | 89.6 | 117.4 |
+| Updated, off | 90.1 | 118.1 |
+| Previous, on | 94.3 | 152.4 |
+| Updated, on | 93.3 | 154.8 |
+
+A separate process with both diagnostics enabled measured 919.6 µs
+for split runs. This illustrates why proof clocks belong in a separate
+diagnostic. The count-only trace also has overhead.
+
 ### Synthetic checks
 
 Use the checked Release build above with Unicorn checked RET support.

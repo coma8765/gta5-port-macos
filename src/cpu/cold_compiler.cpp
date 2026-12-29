@@ -858,6 +858,7 @@ struct Compiler::Impl {
     std::unordered_map<uint64_t,Hint> hints;
     uint64_t probes{}, entries{}, charges{}, misses{}, compiled{}, bytes{}, setup_ns{},
              compile_ns{}, publish_ns{}, unsupported{}, denied{}, invalidations{}, full{};
+    GrantTrace grants;
 
     explicit Impl(bool enable, bool promote) : linking(enable), optimize(enable && promote) {
         auto begin=now();
@@ -1109,7 +1110,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
     if (s.optimizer && !std::atomic_ref(cancel).load(std::memory_order_relaxed)) s.install(mem);
     Block* previous=nullptr;
     const bool diagnose=trace_enabled();
-    Access access(mem, s.windows, s.access);
+    Access access(mem, s.windows, s.access, diagnose ? &s.grants : nullptr);
     while (bank.left && bank.pc && bank.pc<limit && bank.pc!=stop && bank.pc!=service &&
            !std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
         const auto pc=bank.pc;
@@ -1147,6 +1148,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             // The checked path reports the alignment fault before any
             // page probe. No lazy source import is needed for a fault.
             if (data_operand && !m.unaligned && (addr & (m.width-1))) {
+                if (diagnose) ++s.grants.vector_guard;
                 ++s.denied;
                 return checked(CheckedProfile::alignment);
             }
@@ -1161,14 +1163,15 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         if (push || b->edge==Edge::ret || b->edge==Edge::pop) {
             const auto addr=bank.gpr[4]-(push?8:0);
             if (addr<limit && !(addr&7))
-                operand=reinterpret_cast<uintptr_t>(access.resolve(addr, 8, push));
+                operand=reinterpret_cast<uintptr_t>(access.resolve(addr, 8, push, GrantTrace::stack));
+            else if (diagnose) ++s.grants.stack_guard;
             if (!operand) { ++s.denied; return checked(CheckedProfile::memory); }
         }
         uint64_t aligned_input;
         if (data_operand) {
             if (m.lea) operand=addr;
             else {
-                auto* p = access.resolve(addr, m.width, m.store);
+                auto* p = access.resolve(addr, m.width, m.store, b->vector?GrantTrace::vector:GrantTrace::scalar);
                 if (!p) { ++s.denied; return checked(CheckedProfile::memory); }
                 if ((m.compare || b->load_tail) && (addr & (m.width-1))) {
                     // LDAR requires alignment. Copy only the granted width.
@@ -1284,6 +1287,7 @@ void Compiler::report(uint64_t sequence) const {
                  sequence,h.hinted,h.queued,h.coalesced,h.deferred,h.stale,h.declined,h.published,h.invocations,
                  h.queue_ns,h.cpu_ns,h.publish_ns,h.peak_publish_ns,h.peak_schedule_ns,h.bytes);
     const auto& a = s.access;
+    if (trace_enabled()) s.grants.report(sequence);
     std::fprintf(stderr,"ARM_COLD_SERVICES frame=%llu calls=%llu declined=%llu pending=%llu\n",
                  sequence, a.calls, a.declined, a.pending);
 #ifdef PS5_ARM_MEMORY_STATS
