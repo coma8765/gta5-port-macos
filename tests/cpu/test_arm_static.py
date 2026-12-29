@@ -18,6 +18,7 @@ from native_warm import StartupText
 from arm_static import discover
 from audit_static_candidates import audit
 import arm_prebuild
+from capstone.x86_const import X86_INS_CALL
 from fex_regions_aot import LIMIT, valid_text_range
 
 
@@ -63,6 +64,19 @@ class StaticProgram(unittest.TestCase):
         self.assertEqual([r['pc']-BASE for r in rows], [0, 1, 4, 7])
         self.assertTrue(all(c.weight is None for c in candidates(rows, 1)[1]))
         self.assertEqual(set(inventory(rows, 1)[0]), {r['pc'] for r in rows})
+
+    def test_terminal_branch_follows_late_split(self):
+        rounds = []
+
+        def provider(data, base, rows):
+            rounds.append({r['pc']-base: r['branch'] for r in rows})
+            return [(1, 'late')]
+
+        rows = self.rows('90 e8 00 00 00 00 ff d0 c3', providers=(provider,))
+        direct, indirect = (X86_INS_CALL, BASE+6), (X86_INS_CALL, None)
+        self.assertEqual(rounds, [{0: direct, 6: indirect, 8: None},
+                                  {0: None, 1: direct, 6: indirect, 8: None}])
+        self.assertTrue(all('branch' not in r for r in rows))
 
     def test_optional_starts_preserve_existing_boundaries(self):
         stats = {}

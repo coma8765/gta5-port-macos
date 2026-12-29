@@ -1,10 +1,11 @@
 """Prepare a signed worker using the existing Release build and owner ABI."""
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import contextlib
 from dataclasses import dataclass
 import fcntl
+import gc
 import hashlib
 import json
 import os
@@ -195,12 +196,14 @@ class ImageUnits:
         self.parts = []
         # Bound simultaneous Clang memory and avoid launching idle compilers
         # for small fixtures. Keep graph wrappers together with their graph.
-        count = min(8, max(2, (blocks + 9999) // 10000))
+        count = min(24, max(2, (blocks + 3999) // 4000))
+        self.resumes = self.files.enter_context((stage / 'resumes.hpp').open('x'))
+        print('#define PS5_ARM_IMAGE_UNIT 1', file=self.resumes)
         for index in range(count):
             part = self.files.enter_context((stage / f'image{index}.hpp').open('x'))
             print('#define PS5_ARM_IMAGE_UNIT 1', file=part)
             self.parts.append(part)
-        for out in [owner, *self.parts]:
+        for out in [owner, self.resumes, *self.parts]:
             print('#include "shared.hpp"', file=out)
         self.next = 0
 
@@ -215,6 +218,10 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timing
     import arm_native
     from arm_pointers import pointers
     original = sys.argv
+    # The request-local instruction inventory is acyclic. Repeatedly scanning
+    # the entire graph for cycles during lowering is expensive on large images.
+    collect = gc.isenabled()
+    gc.disable()
     try:
         sys.argv = ['arm_native.py', '--static', str(rx), '--base', str(base),
                     '--entry', str(entry), '--output', str(header)]
@@ -228,11 +235,13 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timing
             with contextlib.ExitStack() as files:
                 units = ImageUnits(files, pages, library)
                 arm_native.main(seeds=seeds, providers=providers, units=units, timings=timings)
-                return [header, *(Path(out.name) for out in units.parts)]
+                return [header, Path(units.resumes.name), *(Path(out.name) for out in units.parts)]
     except (SystemExit, ValueError) as exc:
         raise Failure('static_generation_failed') from exc
     finally:
         sys.argv = original
+        if collect:
+            gc.enable()
 
 
 def generate_images(header, rx, base, entry, stats, seeds, timings, libraries):
@@ -319,24 +328,26 @@ def available_memory():
 
 
 def compile_batches(sizes, cpus, available):
-    # Reserve half the snapshot for the host. These are admission weights,
-    # not RSS predictions. Allow 512 MiB for Clang and common headers,
-    # then 32x generated text for AST, IR and optimizer working space.
-    # A unit over budget must still run on its own.
-    batches = []
-    used = 0
-    for index, size in enumerate(sizes):
-        weight = (512 << 20) + 32 * size
-        if not batches or len(batches[-1]) >= cpus or used + weight > available // 2:
-            batches.append([])
-            used = 0
-        batches[-1].append(index)
-        used += weight
-    return batches
+    """Yield each admission group. Send the indices that have finished."""
+    # Reserve half the snapshot for the host. A unit over budget must still
+    # run on its own. Refill free slots without waiting for the slowest unit.
+    weights = [(512 << 20) + 32 * size for size in sizes]
+    active = set()
+    next_unit = 0
+    while next_unit < len(weights) or active:
+        first = next_unit
+        used = sum(weights[i] for i in active)
+        while next_unit < len(weights) and len(active) < cpus:
+            used += weights[next_unit]
+            if active and used > available // 2:
+                break
+            active.add(next_unit)
+            next_unit += 1
+        finished = yield range(first, next_unit)
+        active.difference_update(finished)
 
 
 def compile_headers(headers, compile_unit, result):
-    # ImageUnits includes shared.hpp in the owner and every image.
     shared = headers[0].with_name('shared.hpp').stat().st_size
     sizes = [path.stat().st_size + shared for path in headers]
     # The combined owner includes each image's bytes, declarations and tables.
@@ -349,14 +360,30 @@ def compile_headers(headers, compile_unit, result):
             sizes[i] += path.with_name('shared.hpp').stat().st_size
     cpus = os.cpu_count() or 1
     available = available_memory()
-    batches = compile_batches(sizes, cpus, available)
-    widths = list(map(len, batches))
+    plan = compile_batches(sizes, cpus, available)
+    groups = []
+    active = {}
+    peak = 0
+    times = [None] * len(headers)
+    batch = next(plan)
+    with ThreadPoolExecutor(max_workers=cpus) as pool:
+        while True:
+            if batch:
+                groups.append(len(batch))
+            for i in batch:
+                active[pool.submit(compile_unit, headers[i])] = i
+            peak = max(peak, len(active))
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            finished = []
+            for future in done:
+                i = active.pop(future)
+                times[i] = future.result()
+                finished.append(i)
+            if not active and sum(groups) == len(headers):
+                break
+            batch = plan.send(finished)
     result.update(compile_cpu_limit=cpus, compile_budget_mib=(available // 2) >> 20,
-                  compile_batches=widths, compile_workers=max(widths))
-    times = []
-    with ThreadPoolExecutor(max_workers=max(widths)) as pool:
-        for batch in batches:
-            times.extend(pool.map(compile_unit, [headers[i] for i in batch]))
+                  compile_batches=groups, compile_workers=peak)
     return times
 
 
@@ -374,12 +401,14 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, librar
         command = compile_args.copy()
         command[command.index(macro)] = f'-DPS5_ARM_NATIVE_HEADER="{path}"'
         command[command.index('-o') + 1] = str(path.with_suffix('.o'))
+        if path.name.startswith('image'):
+            command.append('-O1')
         begin = time.monotonic_ns()
         run(command, build, 'static_compile_failed')
         return elapsed(begin)
 
-    owner, *images = compile_headers(headers, compile_unit, result)
-    result.update(owner_ms=owner, image_units=len(images), slowest_image_ms=max(images))
+    owner, resumes, *images = compile_headers(headers, compile_unit, result)
+    result.update(owner_ms=owner, resumes_ms=resumes, image_units=len(images), slowest_image_ms=max(images))
     result['compile_ms'] = elapsed(start)
     start = time.monotonic_ns()
     link = link.copy()

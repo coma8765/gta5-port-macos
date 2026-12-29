@@ -116,12 +116,16 @@ class Startup(unittest.TestCase):
         self.assertIn('inline constexpr std::array', shared)
         self.assertNotIn('Machine& m)', owner + shared)
         parts = [Path(part.name).read_text() for part in units.parts]
+        resumes = Path(units.resumes.name).read_text()
+        self.assertEqual(owner.count(', r4096}'), single.count(', r'))
+        self.assertEqual(resumes.count('PS5_ARM_BLOCK void r4096(Machine& m)'), 1)
         self.assertGreater(len(parts), 1)
         for part in parts:
             self.assertIn('Machine& m)', part)
             self.assertNotIn('Entry entries', part)
+            self.assertNotIn('template<bool Resume>', part)
         def definitions(text):
-            return re.findall(r'PS5_ARM_BLOCK void (\w+)\(Machine& m\)', text)
+            return re.findall(r'PS5_ARM_BLOCK void ((?:b|ordinary|graph)\d+)\(Machine& m\)', text)
         self.assertCountEqual(definitions(single), [fn for part in parts for fn in definitions(part)])
 
     def test_static_owner_from_bytes_only(self):

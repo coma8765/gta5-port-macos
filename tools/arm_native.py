@@ -12,8 +12,9 @@ from pathlib import Path
 from sys import intern
 
 from capstone import CS_GRP_BRANCH_RELATIVE
-from capstone.x86_const import X86_OP_IMM
+from capstone.x86_const import X86_OP_IMM, X86_REG_RIP
 
+from arm_decode import MAX_FORMS
 from fex_regions_aot import (decoder, REG, LIMIT, valid_text_range, literal, Unsupported, require,
                              X86_OP_MEM, X86_OP_REG)
 from native_integer import lower as integer
@@ -104,19 +105,36 @@ class Instruction:
         return getattr(self.detail(), name)
 
 
-def inventory(rows, count, *, allow_empty=False, image=None, stats=None):
+def decoded_shape(shape, pc, instructions):
+    if instructions is None:
+        yield from decoder.disasm(shape.data, pc)
+        return
+    # A later split may shorten a row. Reuse only complete instructions
+    # whose bytes still match the exact publication, including checked gaps.
+    offset = 0
+    while offset < len(shape.data):
+        i = instructions.get(pc)
+        if (i is None or i.address != pc or i.size <= 0 or
+                shape.data[offset:offset+i.size] != i.bytes):
+            raise ValueError('stale static instruction')
+        yield i
+        pc += i.size
+        offset += i.size
+
+
+def inventory(rows, count, *, allow_empty=False, image=None, stats=None, instructions=None):
     ud2 = cpuid = 0
     base, shapes = candidates(rows, count, image=image)
     code, starts, observed = {}, set(), set()
     # Decode each publication separately so a short tail cannot borrow
     # bytes from a gap. Checked instructions reserve their boundaries too.
-    sizes, targets = {}, set()
+    sizes, targets, bodies = {}, set(), {}
     for shape in shapes:
         entry = base + shape.offset
         observed.add(entry)
         if shape.weight is None:
             starts.add(entry)
-        for i in decoder.disasm(shape.data, entry):
+        for i in decoded_shape(shape, entry, instructions):
             pc = i.address
             if pc in sizes:
                 continue
@@ -125,6 +143,10 @@ def inventory(rows, count, *, allow_empty=False, image=None, stats=None):
                 args = i.operands
                 if len(args) == 1 and args[0].type == X86_OP_IMM:
                     targets.add(args[0].imm)
+            end = pc + i.size
+            if instructions is not None and i.bytes in bodies:
+                code[pc] = (i, bodies[i.bytes], [end], None)
+                continue
             try:
                 body, edges, cc = lower(i)
             except Unsupported:
@@ -132,21 +154,26 @@ def inventory(rows, count, *, allow_empty=False, image=None, stats=None):
                 # terminates discovery and CPUID uses the guest CPU model.
                 ud2 += i.mnemonic == 'ud2'
                 cpuid += i.mnemonic == 'cpuid'
-                starts.add(pc+i.size)
+                starts.add(end)
                 continue
-            code[pc] = (Instruction(pc, bytes(i.bytes), intern(i.mnemonic)), body, edges, cc)
+            instruction = i if instructions is not None else Instruction(pc, bytes(i.bytes), intern(i.mnemonic))
+            code[pc] = (instruction, body, edges, cc)
             if i.mnemonic == 'rep movsq':
                 starts.add(pc)  # A fault or budget cut can resume the same REP.
-            if edges != [pc+i.size] or i.mnemonic == 'jmp':
+            if edges != [end] or i.mnemonic == 'jmp':
                 starts.update(edges)
-                starts.add(pc+i.size)
+                starts.add(end)
+            elif (instructions is not None and cc is None and len(bodies) < MAX_FORMS and
+                  not any(a.type == X86_OP_MEM and a.mem.base == X86_REG_RIP for a in i.operands)):
+                # Only straight-line, location-independent bodies are reusable.
+                bodies[i.bytes] = body
     targets.update(observed)
     if any(pc+j in sizes or pc+j in targets for pc, size in sizes.items() for j in range(1, size)):
         raise ValueError('overlapping instructions')
     if stats is not None:
         stats.update(lowered=len(code), ud2=ud2, cpuid=cpuid,
                      unsupported=len(sizes)-len(code)-ud2-cpuid)
-    del sizes, targets, shapes
+    del sizes, targets, shapes, bodies
     if not code and not allow_empty:
         raise ValueError('no compilable entries')
     blocks = {}
@@ -266,7 +293,7 @@ def bind(seq, resume, *, data=False):
     return guards, operands
 
 
-def verified_ret(slot, options, refusal, remaining, dispatch_stats):
+def verified_ret(slot, options, refusal, remaining, dispatch_stats, *, tail=native_region.tail):
     """RET to a compiled continuation in this validated immutable epoch."""
     # Only inventory-produced block entries can be predicted. The ordinary
     # slot read is authoritative, including a pivot or a changed target.
@@ -274,13 +301,13 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats):
     if len(options) > 4:
         yield 'if (auto next = m.recall(regs[4], target)) {'
         yield f'  regs[4] += 8; m.commit(target, {remaining});'
-        yield '  ' + native_region.tail('next', dispatch_stats)
+        yield '  ' + tail('next', dispatch_stats)
         yield '}'
     else:
         for pc in sorted(options):
             yield f'if (target == {literal(pc)}) {{'
             yield f'  regs[4] += 8; m.commit(target, {remaining});'
-            yield '  ' + native_region.tail(f'b{pc}', dispatch_stats)
+            yield '  ' + tail(f'b{pc}', dispatch_stats)
             yield '}'
     # Without an exact match, require the ordinary canonical address and
     # executable mapping before committing anything, including RSP.
@@ -339,13 +366,14 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
     # A short quantum can stop at any lowered instruction. Static discovery
     # has no observed interior PCs, so use the same resume body as a trained
     # block with an observed cut. Never publish intervening bytes or gaps.
+    shared_resume = f'r{base}' if units else None
     entrypoints, split_blocks = {}, set()
     for pc, seq in blocks.items():
         entrypoints[pc] = f'b{pc}'
         if len(seq) > 1 and (resume_all or any(i.address in observed for i, *_ in seq[1:])):
             split_blocks.add(pc)
             for i, *_ in seq[1:]:
-                entrypoints[i.address] = f'r{pc}'
+                entrypoints[i.address] = shared_resume or f'r{pc}'
     if warm is not None:
         if warm_fallback_only:
             warm = [pc for pc in warm if pc not in entrypoints]
@@ -374,9 +402,9 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
     else:
         yield '};'
     if units:
-        for pc in sorted(split_blocks):
-            yield f'PS5_ARM_BLOCK void r{pc}(Machine&);'
         units.stream = units.shared
+        if split_blocks:
+            yield f'PS5_ARM_BLOCK void {shared_resume}(Machine&);'
     for pc in blocks:
         yield f'{linkage}PS5_ARM_BLOCK void b{pc}(Machine&);'
 
@@ -447,7 +475,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             units.function()
         last = seq[-1][0]
         end = last.address + last.size
-        split = pc in split_blocks
+        split = pc in split_blocks and not units
         resume = 'Resume' if split else 'false'
         guards, operands = bind(seq, resume, data=data_offsets)
         ordinary = f'ordinary{pc}' if pc in regions or pc in graph_roots else f'b{pc}'
@@ -487,10 +515,10 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         if fast and split:
             yield '  }'
         yield f'  if (!m.enter({literal(pc)}, {end-pc}, {len(seq)})) {{'
-        if split:
-            # Only the slow branch checks why entry failed. The cold switch
-            # rechecks cancellation and the full stop/service guard.
-            yield f'    if (budget && budget < {len(seq)}) {{ [[clang::musttail]] return r{pc}(m); }}'
+        if pc in split_blocks:
+            # A short budget and an interior entry use the same guarded path.
+            target = shared_resume or f'r{pc}'
+            yield f'    if (budget && budget < {len(seq)}) {{ [[clang::musttail]] return {target}(m); }}'
         yield '    return;'
         yield '  }'
         for j, (i, body, edges, cc) in enumerate(seq):
@@ -507,7 +535,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 refuse = ' && !m.data_offsets' if probe.startswith('m.affine_ram<') else ''
                 yield f'      if (!{name}{refuse}) {exit_at}'
                 yield '    }'
-            if data_offsets and (j not in operands or split):
+            # Fixed pages are required for split workers and exclude memory stats.
+            if not units and data_offsets and (j not in operands or split):
                 yield from native_region.inventory_marker(i, resume_only=j in operands)
             options = shortcuts.get(i.address)
             if options:
@@ -556,6 +585,11 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         yield f'  {{{literal(pc)}, {target}}},'
     if not combined:
         yield '};'
+    if units and split_blocks:
+        from arm_resume import Resumes
+        units.stream = units.resumes
+        yield from Resumes(blocks, shortcuts, pages, predicted, dispatch_stats, lower, verified_ret).emit(shared_resume)
+        units.stream = units.owner
     if bridges:
         yield '#define PS5_ARM_PAGE_BRIDGES 1'
         for pc, seq in bridges:
@@ -688,7 +722,7 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
         cli.error('--graph-prefix-replay requires --graph-prefix-study')
     if args.blocks < 1 or bool(args.raw or args.static) != (args.base is not None):
         cli.error('positive block count required, --base is for raw or static input only')
-    text = None
+    text = instructions = None
     if args.static:
         import arm_static
         import native_warm
@@ -696,8 +730,9 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
         stats = {}
         if timings is not None:
             start = time.monotonic_ns()
+        instructions = {}
         rows = arm_static.discover(text.data, text.base, args.entry, stats=stats,
-                                   seeds=seeds, providers=providers)
+                                   seeds=seeds, providers=providers, instructions=instructions)
         if timings is not None:
             timings['discovery_ms'] = (time.monotonic_ns() - start) / 1e6
     elif args.raw:
@@ -731,7 +766,9 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
     library = units is not None and units.library and units.pages is not None
     image = text if args.arm_runtime else None
     blocks, spans, observed = inventory(rows, args.blocks, allow_empty=library or bool(startup),
-                                        image=image, stats=stats if args.static else None)
+                                        image=image, stats=stats if args.static else None,
+                                        instructions=instructions)
+    del instructions
     if args.static:
         print('ARM_STATIC', json.dumps(stats, sort_keys=True))
     if startup is not None:
@@ -832,7 +869,7 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
                          bridges=bridges, arm_runtime=args.arm_runtime, units=units,
                          resume_all=bool(args.static),
                          image=(text.base, text.data) if text else None):
-            print(line, file=units.stream if units else f)
+            (units.stream if units else f).write(line + '\n')
     print('native blocks', len(blocks), 'instruction sites', sum(map(len, blocks.values())),
           'immutable spans', len(spans))
     if args.graph_prefix_study is not None:

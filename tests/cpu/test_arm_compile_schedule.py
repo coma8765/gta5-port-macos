@@ -14,16 +14,34 @@ MIB = 1 << 20
 GIB = 1 << 30
 
 
+def full_batches(*args):
+    plan = prebuild.compile_batches(*args)
+    batches = []
+    batch = next(plan)
+    while True:
+        batches.append(list(batch))
+        try:
+            batch = plan.send(batch)
+        except StopIteration:
+            return batches
+
+
 class CompileSchedule(unittest.TestCase):
+    def test_incremental_admission(self):
+        plan = prebuild.compile_batches([MIB] * 4, 2, 8 * GIB)
+        self.assertEqual(list(next(plan)), [0, 1])
+        self.assertEqual(list(plan.send([1])), [2])
+        self.assertEqual(list(plan.send([2])), [3])
+
     def test_large_and_mixed(self):
-        plan = prebuild.compile_batches
+        plan = full_batches
         self.assertEqual(plan([160 * MIB] * 3, 8, 8 * GIB), [[0], [1], [2]])
         self.assertEqual(plan([MIB, MIB, 160 * MIB, MIB, MIB], 8, 8 * GIB),
                          [[0, 1], [2], [3, 4]])
         self.assertEqual(plan([16 * MIB] * 3, 8, 4 * GIB), [[0, 1], [2]])
 
     def test_small_and_cpu_cap(self):
-        plan = prebuild.compile_batches
+        plan = full_batches
         self.assertEqual(plan([MIB] * 3, 8, 8 * GIB), [[0, 1, 2]])
         self.assertEqual(plan([MIB] * 3, 2, 8 * GIB), [[0, 1], [2]])
         self.assertEqual(plan([MIB] * 3, 8, 0), [[0], [1], [2]])

@@ -46,6 +46,14 @@ def _arguments(data, base, body, callbacks):
     return values
 
 
+def _thunk(data, base, target):
+    # Match exactly JMP [RIP+disp32]. Never read a mutable import slot.
+    if target is not None and base <= target <= base + len(data) - 6:
+        pos = target - base
+        if data[pos:pos+2] == b'\xff\x25':
+            return target + 6 + int.from_bytes(data[pos+2:pos+6], 'little', signed=True)
+
+
 def pointers(callbacks):
     """Bind verified import slot -> argument register facts for one image."""
     callbacks = dict(callbacks)
@@ -53,13 +61,15 @@ def pointers(callbacks):
     def provide(data, base, rows):
         end = base + len(data)
         for row in rows:
-            raw = bytes.fromhex(row['hex'])
-            # Calls terminate discovery rows. Avoid decoding non-call rows
-            # when neither possible opcode occurs in the final instruction.
-            tail = raw[-15:]
-            if b'\xff' not in tail and (not callbacks or tail[-5:-4] != b'\xe8'):
-                continue
-            *body, call = decoder.disasm(raw, row['pc'])
+            if 'branch' in row:
+                branch = row['branch']
+                if not branch or branch[0] != X86_INS_CALL:
+                    continue
+                target = branch[1]
+                # A direct call can only propose an argument to a known PLT thunk.
+                if target is not None and _thunk(data, base, target) not in callbacks:
+                    continue
+            *body, call = decoder.disasm(bytes.fromhex(row['hex']), row['pc'])
             if call.id != X86_INS_CALL or any(call.prefix) or len(call.operands) != 1:
                 continue
             arg, = call.operands
@@ -72,12 +82,8 @@ def pointers(callbacks):
                 target = _value(data, base, call, arg, values, callbacks)
                 if target is not None and base <= target < end:
                     yield target - base, 'pointer'
-            # A direct call (or proven pointer) can name a PLT thunk. Match
-            # exactly JMP [RIP+disp32]. Never read a mutable import slot.
-            if target is not None and base <= target <= end - 6:
-                pos = target - base
-                if data[pos:pos+2] == b'\xff\x25':
-                    slot = target + 6 + int.from_bytes(data[pos+2:pos+6], 'little', signed=True)
+            if (thunk := _thunk(data, base, target)) is not None:
+                slot = thunk
             register = callbacks.get(slot)
             if register:
                 if values is None:

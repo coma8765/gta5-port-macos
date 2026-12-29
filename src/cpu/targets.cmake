@@ -574,7 +574,7 @@ if(PS5_FEXCORE)
             add_custom_command(OUTPUT "${span_header}" "${CMAKE_CURRENT_BINARY_DIR}/native_spans.inc"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_spans.py" "${span_header}"
                 DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py ${arm_lowerers} tools/fex_regions_aot.py
-                        tools/arm_static.py tools/arm_tables.py tests/cpu/native_spans.py VERBATIM)
+                        tools/arm_static.py tools/arm_decode.py tools/arm_tables.py tests/cpu/native_spans.py VERBATIM)
             add_executable(native_spans_test tests/cpu/native_spans.cpp src/cpu/arm_native.cpp
                            src/cpu/fex_memory.cpp "${span_header}")
             target_compile_definitions(native_spans_test PRIVATE PS5_ARM_NATIVE_HEADER="${span_header}")
@@ -671,6 +671,12 @@ if(PS5_FEXCORE)
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_tables.py")
             add_test(NAME cpu.native_static_discovery COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_static.py")
+            add_test(NAME cpu.native_static_decode COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_decode.py")
+            add_test(NAME cpu.native_static_resume COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_resume.py")
+            add_test(NAME cpu.native_static_schedule COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_compile_schedule.py")
             add_test(NAME cpu.native_graph_plan COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_graph.py")
             add_test(NAME cpu.native_graph_prefix COMMAND "${Python3_EXECUTABLE}" -B
@@ -708,7 +714,7 @@ if(PS5_FEXCORE)
             add_test(NAME cpu.native_differential COMMAND native_differential_test)
             # Substitute only the fixture's compiled program. Exercise the
             # real checked adapter and engine from the production CPU archive.
-            foreach(program IN ITEMS owner static)
+            foreach(program IN ITEMS owner static static_units)
                 set(owner_target native_${program}_test)
                 set(owner_header "${CMAKE_CURRENT_BINARY_DIR}/native_${program}.hpp")
                 set(owner_image "${CMAKE_CURRENT_BINARY_DIR}/native_${program}.inc")
@@ -717,11 +723,15 @@ if(PS5_FEXCORE)
                 if(program STREQUAL "static")
                     set(owner_generate --generate-static)
                     set(owner_mode --static)
+                elseif(program STREQUAL "static_units")
+                    set(owner_generate --generate-units)
+                    set(owner_mode --static)
                 endif()
                 add_custom_command(OUTPUT "${owner_header}" "${owner_image}"
                     COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py"
                             ${owner_generate} "${owner_header}" "${owner_image}" ${dispatch_args}
                     DEPENDS tools/arm_native.py tools/arm_static.py tools/native_region.py tools/native_frame.py
+                        tools/arm_prebuild.py tools/arm_decode.py tools/arm_resume.py tools/arm_pointers.py tools/arm_tables.py
                         ${arm_lowerers} tools/fex_regions_aot.py
                         tools/native_graph.py tools/native_graph_emit.py tools/graph_offsets.py tools/graph_grants.py
                         tools/graph_scalar.py tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
