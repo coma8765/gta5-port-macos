@@ -51,9 +51,14 @@ def spilled_index(before, move, src):
         return False
     producer = before[-4]
     if src.size == 8:
-        return (saved.reg == src.reg and producer.mnemonic == 'movzx' and
-                REG.get(producer.reg_name(producer.operands[0].reg)) == index and
-                producer.operands[0].size in (4, 8))
+        # A 32-bit MOV clears the high half even when the frame spill,
+        # comparison and reload all use the full 64-bit register.
+        if saved.reg != src.reg or producer.mnemonic not in ('mov', 'movzx'):
+            return False
+        dst = producer.operands[0]
+        if not reg(dst, 4) and not (producer.mnemonic == 'movzx' and reg(dst)):
+            return False
+        return REG.get(producer.reg_name(dst.reg)) == index
     # MOV r32, index32 cleared the upper half before the 64-bit store.
     if producer.mnemonic != 'mov':
         return False
@@ -62,19 +67,22 @@ def spilled_index(before, move, src):
             REG[store.reg_name(copy.reg)] == REG[store.reg_name(saved.reg)])
 
 
-def zero_extended(before, src):
+def zero_extended(before, index):
     # A 32-bit CMP alone says nothing about the upper half of the index.
     # Follow conditional assignments back to an unconditional 32-bit write.
     for insn in reversed(before):
         if insn.mnemonic == 'cmp':
             continue
-        if insn.mnemonic != 'mov' and not insn.mnemonic.startswith('cmov'):
+        if insn.mnemonic not in ('mov', 'lea', 'xor') and not insn.mnemonic.startswith('cmov'):
             break
         dst = insn.operands[0]
-        if not reg(dst, 4):
+        if dst.type != X86_OP_REG or dst.size not in (4, 8):
             break
-        if dst.reg == src.reg and insn.mnemonic == 'mov':
-            return True
+        if REG.get(insn.reg_name(dst.reg)) == index:
+            if dst.size != 4:
+                return False
+            if not insn.mnemonic.startswith('cmov'):
+                return True
     return False
 
 
@@ -102,11 +110,12 @@ def bounds(before, copies):
         elif not reg(dst, src.size) or reg(value, src.size) != src.reg:
             return None
         src = dst
-    elif check.mnemonic != 'cmp' or (src.size == 4 and not zero_extended(before[:-2], src)):
+    elif check.mnemonic != 'cmp':
         return None
     number = REG.get(check.reg_name(src.reg))
-    if number is not None:
-        return number, count
+    if number is None or (not copies and src.size == 4 and not zero_extended(before[:-2], number)):
+        return None
+    return number, count
 
 
 def switch(before, code):

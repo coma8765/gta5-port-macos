@@ -169,6 +169,36 @@ def select_static(blocks, spans, continuations, entry):
     return _graphs(blocks, spans, legal, edges, entry=entry)
 
 
+def _reachable(roots, targets):
+    live, todo = set(roots), list(roots)
+    while todo:
+        for v in targets[todo.pop()]:
+            if v not in live:
+                live.add(v)
+                todo.append(v)
+    return live
+
+
+def _static_roots(candidates, targets, entry):
+    # A closed cycle may have no ingress, or only external exits.
+    if not any(targets[u] for u in candidates):
+        candidates.add(min(u for u in targets if targets[u]))
+    if len(candidates) <= MAX_ROOTS:
+        return candidates
+
+    # Count outgoing edges once per reachable source, after bounding RETs.
+    reach = {u: _reachable([u], targets) for u in candidates}
+    roots, live = [], set()
+    while len(roots) < MAX_ROOTS:
+        def rank(u):
+            gain = sum(len(targets[v]) for v in reach[u] - live)
+            return u != entry, -gain, u
+        root = min(reach, key=rank)
+        live.update(reach.pop(root))
+        roots.append(root)
+    return roots
+
+
 def _graphs(blocks, spans, legal, edges, *, visits=None, entry=None):
     starts = [pc for pc, _ in spans]
     groups = _partition(edges, entry=entry)
@@ -188,11 +218,7 @@ def _graphs(blocks, spans, legal, edges, *, visits=None, entry=None):
             # Preserve external ingress and starts after a checked gap.
             interior = {v for dests in targets.values() for v in dests}
             candidates = (group - interior) | (group & external)
-            roots = sorted(candidates, key=lambda u: (u != entry, u))[:MAX_ROOTS]
-            if not any(targets[u] for u in roots):
-                # A closed loop can have a lower-address exit. Choose a root
-                # with a real internal edge instead of emitting only the exit.
-                roots = roots[:MAX_ROOTS-1] + [min(u for u in group if targets[u])]
+            roots = _static_roots(candidates, targets, entry)
         else:
             # All remaining visits entered from outside the retained edges.
             incoming = {u: visits[u] for u in group}
@@ -200,12 +226,7 @@ def _graphs(blocks, spans, legal, edges, *, visits=None, entry=None):
                 for v in targets[u]:
                     incoming[v] -= edges[u, v]
             roots = sorted(group, key=lambda u: (-incoming[u], -visits[u], u))[:MAX_ROOTS]
-        live, todo = set(roots), list(roots)
-        while todo:
-            for v in targets[todo.pop()]:
-                if v not in live:
-                    live.add(v)
-                    todo.append(v)
+        live = _reachable(roots, targets)
         labels = {u: j for j, u in enumerate(sorted(live))}
         nodes = tuple(Block(u, len(blocks[u]), _size(u, blocks[u], starts, spans),
                             legal[u][0], tuple(labels[v] for v in targets[u]))
