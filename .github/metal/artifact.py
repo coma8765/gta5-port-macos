@@ -5,7 +5,7 @@ REPO = 'coma8765/gta5-port-macos'
 OWNER = REPO.split('/')[0]
 CLI = 'ps5-cli-macos-arm64.zip'
 LIMIT = 100 * 1024 * 1024
-REQUEST = rb'([0-9a-f]{32}) (check|photo|video|build) ([1-9][0-9]{0,14}) ([1-9][0-9]{0,14}) ([0-9a-f]{64}|[0-9a-f]{40}) ([0-9]{10})'
+REQUEST = rb'([0-9a-f]{32}) (check|photo|video|build|frames|baseline) ([1-9][0-9]{0,14}) ([1-9][0-9]{0,14}) ([0-9a-f]{64}|[0-9a-f]{40}) ([0-9]{10})'
 
 
 def verify_build(build, number, sha):

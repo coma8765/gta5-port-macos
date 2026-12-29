@@ -3,9 +3,11 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import socket
 import stat
 import subprocess
 import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -16,8 +18,19 @@ PODMAN = '/opt/homebrew/bin/podman'
 
 
 def api(path):
-    with urllib.request.urlopen('https://api.github.com/repos/' + REPO + path, timeout=6) as reply:
-        return json.load(reply)
+    request = urllib.request.Request('https://api.github.com/repos/' + REPO + path,
+                                     headers={'Cache-Control': 'no-cache'})
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=8) as reply:
+                return json.load(reply)
+        except urllib.error.HTTPError as error:
+            if attempt or error.code not in (502, 503, 504):
+                raise
+        except (TimeoutError, socket.timeout, urllib.error.URLError):
+            if attempt:
+                raise
+        time.sleep(1)
 
 
 def receive(key, item, work, deadline):
@@ -62,6 +75,11 @@ def trusted_build(run_id, number, sha):
     run = '/actions/runs/' + run_id
     build = api(run)
     pr = api('/pulls/' + number)
+    if pr['head']['sha'] != sha:
+        # GitHub can briefly return the previous PR head on synchronize.
+        # Re-read before rejecting. Never authorize a mismatched head.
+        time.sleep(2)
+        pr = api('/pulls/' + number)
     if (pr['state'] != 'open' or pr['user']['login'] != OWNER or pr['head']['sha'] != sha or
             pr['head']['repo']['full_name'] != REPO or pr['base']['ref'] != 'master'):
         raise ValueError('PR head changed or is not trusted')

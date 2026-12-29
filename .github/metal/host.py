@@ -12,7 +12,8 @@ import time
 scripts = Path(__file__).resolve().parent
 sys.path.insert(0, str(scripts))
 from artifact import REQUEST
-from receive import prepare
+from receive import prepare, unpack
+from frames import measure
 from builder import build
 
 root = Path.home() / 'ps5-metal-ci'
@@ -38,12 +39,12 @@ def sandbox(work, program, preview):
     return args + ['-p', profile], env
 
 
-def run(args, cwd, deadline, output=sp.DEVNULL):
+def run(args, cwd, deadline, output=sp.DEVNULL, errors=sp.DEVNULL):
     prefix, env = [], None
     if args[0] != '/opt/homebrew/bin/ffmpeg':
         prefix, env = sandbox(cwd, args[0], output != sp.DEVNULL)
     with sp.Popen(prefix + args, cwd=cwd, env=env, stdin=sp.DEVNULL, stdout=output,
-                  stderr=sp.DEVNULL, start_new_session=True) as proc:
+                  stderr=errors, start_new_session=True) as proc:
         try:
             status = proc.wait(timeout=max(0, deadline - time.monotonic()))
         except sp.TimeoutExpired:
@@ -118,7 +119,20 @@ def serve(key, mode, run_id, number, sha, expires):
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             work = Path(tmp)/'checks'
             work.mkdir()
-            digest = prepare(key, mode, run_id, number, sha, work, min(deadline, start+45))
+            if mode == 'baseline':
+                stage = 'Compile master CLI'
+                package = Path(tmp)/'baseline.zip'
+                sha = build(key, run_id, number, sha, deadline, baseline=package)
+                unpack(package, work.parent/'preview', cli=True)
+                sp.run(['/usr/bin/codesign', '--verify', '--strict', work.parent/'preview/ps5-cli/ps5_live'],
+                       check=True, timeout=5)
+            else:
+                digest = prepare(key, mode, run_id, number, sha, work, min(deadline, start+45))
+            if mode in ('frames', 'baseline'):
+                stage = 'Animal Well offscreen frames 963–980'
+                rows = measure(work.parent/'preview', game, run, deadline)
+                return dict(reply, ok=True, message=stage, revision=sha, frames=rows,
+                            seconds=time.monotonic()-start)
             ready = time.monotonic()
             stage = 'texture copy'
             run([work/'texture_copy_test'], work, min(deadline, ready+6))
