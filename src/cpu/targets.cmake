@@ -763,6 +763,9 @@ if(PS5_FEXCORE)
                 ps5_sign_cpu(cold_optimizer_test)
                 add_test(NAME cpu.cold_optimizer COMMAND cold_optimizer_test)
                 set_tests_properties(cpu.cold_optimizer PROPERTIES TIMEOUT 30)
+                # Background-QoS publication deadlines can expire under concurrent JIT tests.
+                set_tests_properties(cpu.cold_recipes cpu.cold_recipe_session cpu.cold_optimizer
+                    PROPERTIES RUN_SERIAL TRUE)
             endif()
             function(ps5_continuous_case case)
                 add_executable(${case}_test tests/cpu/${case}.cpp)

@@ -18,10 +18,11 @@ for bin in "$out"/metal-bin/*; do
   codesign --verify --strict "$bin"
   lipo "$bin" -verify_arch arm64
 done
-# Keep the source and CTest at their original absolute paths on hosted runners.
+# CTest needs the FEX prefix and Unicorn wheel. Skip compiler intermediates
+# and the checked static Unicorn build, already linked into the probes.
 export COPYFILE_DISABLE=1
-tar -cf - --exclude=CMakeFiles --exclude=.cpu-qualification --exclude=build/deps \
-    --exclude=Testing --exclude='.ninja*' src build fixture-tools | \
+tar -cf - --exclude=CMakeFiles --exclude=.cpu-qualification --exclude='build/deps/checked-*' \
+    --exclude=Testing --exclude='.ninja*' build fixture-tools | \
     zstd -T3 -1 --long=26 -o "$out/checks.tar.zst"
 cmake -S src -B build -DPS5_SSH_BENCH=ON
 cmake --build build --target ps5_live --parallel 6

@@ -223,6 +223,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          ref: ${{ needs.build.outputs.physical == 'true' && github.event.pull_request.head.sha || github.sha }}
       - uses: actions/download-artifact@v8
         with:
           name: checks
@@ -232,8 +233,13 @@ jobs:
             root=/private/tmp/ps5-m1-ci
             mkdir -m 700 "$root"
             zstd -dc checks.tar.zst | tar -xf - -C "$root"
-            ln -s "$root/build" "$root/src/build"
-            echo "TEST_ROOT=$root/src" >> "$GITHUB_ENV"
+            # Preserve CTest's source paths and Git checkout for runtime.inventory.
+            ln -s "$GITHUB_WORKSPACE" "$root/src"
+            ln -s "$root/build" build
+            # The host Xcode Python is 3.9. Several tests use zip(strict=True).
+            python3 -c 'import sys; assert sys.version_info >= (3, 10)'
+            find "$root/build" -name CTestTestfile.cmake -exec \
+              sed -i '' 's|"/usr/bin/python3"|"'"$(command -v python3)"'"|g' {} +
           else
             zstd -dc checks.tar.zst | tar -xf -
           fi
@@ -241,14 +247,12 @@ jobs:
       - name: Test benchmark analysis with synthetic inputs
         if: matrix.shard == 1
         run: |
-          cd "${TEST_ROOT:-$GITHUB_WORKSPACE}"
           python3 -B tools/test_skip_draw.py
           python3 -B tools/test_cpu_bench.py
           PYTHONPATH=. python3 -B tools/test_session_bench.py
           # cpu.fex_fallback runs the FEX analysis suite with both compiled probes.
       - name: Run standard, CPU and runtime checks
         run: |
-          cd "${TEST_ROOT:-$GITHUB_WORKSPACE}"
           # CTest silently ignores unknown names in --tests-from-file.
           ctest --test-dir build --show-only=json-v1 | jq -r '.tests[].name' > registered.txt
           if grep -Fxv -f registered.txt .github/macos-standard.txt; then

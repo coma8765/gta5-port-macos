@@ -12,8 +12,8 @@ a PR run cancels its Actions jobs. A native operation already in progress
 can finish before the worker accepts another request.
 
 Build publishes the checks archive, CLI, GUI and `metal-<PR head SHA>`.
-Hosted test shards restore the physical build's source and binary paths
-for CTest. Benchmark stays on macos-26 and measures synthetic FEX startup
+Hosted test shards map the physical build's source path to the matching Git
+checkout, restore the build path and use the runner Python for CTest. Benchmark stays on macos-26 and measures synthetic FEX startup
 using the published CLI. Its queue and the build are outside the timed
 session. The physical Metal job downloads the published probes after Build.
 
