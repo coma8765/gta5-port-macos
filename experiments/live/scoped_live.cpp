@@ -1624,6 +1624,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (thread != main_thread) ++progress.worker_calls;
         if (environment) initialized = true;
         complete_service();
+        // Callbacks and parked imports can resume through their own stubs.
+        // Offer only a normal image caller, after all service effects commit.
+        if (prepared && !bridge.active() &&
+            ScopedThreadExit::executable(image, progress.caller))
+            cpu::offer_scoped_return(engine, thread, exit, progress.caller);
     }
     throw std::runtime_error("cancelled");
 }
