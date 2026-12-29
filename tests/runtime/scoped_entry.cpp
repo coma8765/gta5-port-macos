@@ -133,6 +133,11 @@ void resumed_window_input() {
         Checkpoints options;
         check(options.parse(static_cast<int>(argv.size()),argv.data()),"invalid checkpoint fixture");
         check(!options.interactive_resume(false),"headless controller");
+        if (options.native_checkpoint) {
+            check(!options.native_launch_allowed(false,true) && options.native_launch_allowed(true,false),
+                  "native automatic mode");
+            return options.native_launch_allowed(true,true);
+        }
         return options.interactive_resume(true);
     };
     constexpr auto load = "--checkpoint-load";
@@ -144,6 +149,14 @@ void resumed_window_input() {
           !parse({load,"state","--checkpoint-save","next","--checkpoint-after-submission","5"}) &&
           !parse({load,"state","--checkpoint-save","next","--checkpoint-before-failure"}),
           "deterministic replay accepted live input");
+
+    constexpr auto native = "--native-checkpoint";
+    check(parse({native,load,"state","--validate-runtime"}) &&
+          !parse({native,"--checkpoint-save","next","--checkpoint-after-init"}) &&
+          !parse({native,load,"state","--checkpoint-save","next","--checkpoint-after-calls","2"}) &&
+          !parse({native,load,"state","--checkpoint-observe-from","1"}) &&
+          !parse({native,load,"state","--gpu-capture-dir","directory"}),
+          "native window requires load-only");
 
     struct TestWindow final : Window {
         void present(DisplayFrame,uint32_t,uint64_t,uint64_t,std::optional<uint64_t>) override {}
@@ -159,11 +172,22 @@ void resumed_window_input() {
     char path[] = "pad-state-XXXXXX";
     const int fd = mkstemp(path);
     check(fd>=0 && !close(fd) && !unlink(path),"temporary pad checkpoint");
-    checkpoint::Archive{}.save(path,{},[&](auto& ar){ar(original);});
+    const checkpoint::Digest identity{1};
+    checkpoint::Archive(true,[]{}).save(path,identity,[&](auto& ar){ar(original);});
     window.pad->publish(window_pad_input(0x4000),false);
     window.pad->publish(window_pad_input(0x40),false);
     services::ScopedPad restored;
-    checkpoint::Archive{}.load(path,{},[&](auto& ar){ar(restored);});
+    auto restore = [&](checkpoint::Digest expected) {
+        checkpoint::Archive(true,[]{}).load(path,expected,[&](auto& ar){ar(restored);});
+    };
+    try {
+        restore({});
+        throw std::logic_error("accepted mismatched controller archive");
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what())=="checkpoint_incompatible" && !restored.initialized(),
+              "decoded controller before identity validation");
+    }
+    restore(identity);
     check(!unlink(path) && restored.known_handle(1),"restore controller");
     auto sample = [&](bool state, uint32_t expected, uint8_t y, bool interactive) {
         const auto nid = state ? services::scoped_pad_nids[1] : services::pad_read_nid;

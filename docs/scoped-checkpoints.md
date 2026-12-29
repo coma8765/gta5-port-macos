@@ -62,8 +62,8 @@ repeatable baseline. An interactive continuation cannot be saved again.
 
 ## Native automatic checkpoints
 
-Use a qualified generated ARM64 owner with checked FEX in headless automatic
-mode. Pass the opt-in on both launches. The same options work with a
+Save headlessly in automatic mode with a qualified generated ARM64 owner
+and checked FEX fallback. Pass the opt-in on both launches. The same options work with a
 selection-specific worker through the normal automatic launcher.
 
 ```sh
@@ -72,6 +72,12 @@ build/ps5_live "$IMAGE" --auto --native-checkpoint \
 build/ps5_live "$IMAGE" --auto --native-checkpoint \
   --checkpoint-load "$STATE/retired.ps5state"
 ```
+
+For fresh input, use the same worker and replace the second command with
+`build/ps5_live --window "$IMAGE" --auto --native-checkpoint --checkpoint-load "$STATE/retired.ps5state"`.
+The window accepts only a load. Keep saves, observation and GPU capture
+headless. Input starts after owner admission and full archive validation,
+as described above. A failed controller reset aborts the continuation.
 
 A native save publishes once and **continues**. Check stderr for
 `checkpoint_save_ms` and the absolute call and event counts. The final
@@ -124,7 +130,7 @@ metadata, the verified file and restored service state also consume memory.
 
 Fragmented allocations, merged backing
 views, outstanding graphics or callback work without a representation,
-external input, explicit mapping/CPU overrides, single-submission capture and
+archived host input, explicit mapping/CPU overrides, single-submission capture and
 pre-dispatch triggers are unsupported. Retired slot counters, register
 history, suspension and known indexed raster state survive. Missing raster
 history remains unknown. Ordinary checkpoints below retain their original

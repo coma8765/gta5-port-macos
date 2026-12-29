@@ -40,12 +40,19 @@ struct Checkpoints {
     }
 
     bool enabled() const { return load || save || observe; }
+    int save_triggers() const {
+        return varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
+    }
     // Only a windowed continuation may start consuming fresh host input.
     // Retries keep their output path and must reproduce the same prefix.
     bool interactive_resume(bool windowed) const {
-        return windowed && !native_checkpoint && load && !save && !observe && !failure && !expected_prefix &&
+        return windowed && load && !save && !save_triggers() && !observe && !expected_prefix &&
                !capture && !gpu_directory && !prepare_only && !until_submission &&
                !skip_draw_flips && !menu.enabled();
+    }
+    bool native_launch_allowed(bool automatic, bool windowed) const {
+        return automatic && request == CpuRequest::automatic && !shader_library &&
+               (!windowed || interactive_resume(windowed));
     }
     bool legacy_checkpoint() const { return enabled() && !native_checkpoint; }
     bool automatic_direct{};
@@ -146,7 +153,8 @@ struct Checkpoints {
             varied || failure || before_event || !nid.empty())) return false;
         // Checkpoint deadlines are relative to the unscaled host clock.
         if (enabled() && guest_clock_divisor != 1) return false;
-        return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) && int(save != nullptr) == varied + failure + initialized + !!calls + !!submissions + !!before_event + !nid.empty();
+        return !(failure && (capture || gpu_directory)) && !(capture && gpu_directory) &&
+               int(save != nullptr) == save_triggers();
     }
 };
 struct Window;
