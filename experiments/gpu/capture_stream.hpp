@@ -88,6 +88,7 @@ class Writer {
     int fd = -1;
     Order order;
     size_t count{}, length{};
+    size_t remaining;
     uint32_t crc{};
     bool pending{}, seen_graphics{};
 
@@ -106,25 +107,40 @@ class Writer {
     }
 
 public:
-    explicit Writer(const fs::path& root) : directory(root) {
+    explicit Writer(const fs::path& root, size_t payload_limit = SIZE_MAX, bool missing_prefix = false)
+        : directory(root), remaining(payload_limit) {
         require(mkdir(directory.c_str(), 0700) == 0, "capture_directory_create");
         fd = open((directory / index_name).c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
         require(fd >= 0, "capture_index_create");
-        try { record("PS5GPU 1"); }
+        try {
+            record("PS5GPU 1");
+            if (missing_prefix) record("missing_prefix");
+        }
         catch (...) { close(fd); throw; }
     }
     Writer(const Writer&) = delete;
     Writer& operator=(const Writer&) = delete;
     ~Writer() { if (fd >= 0) close(fd); }
 
-    void submit(const SubmissionCapture& capture, std::span<const Resource> extra = {},
+    bool submit(const SubmissionCapture& capture, std::span<const Resource> extra = {},
                 std::span<const BufferRange> missing = {}, const OfflineDisplay* display = nullptr,
                 bool fresh_graphics = false) {
-        require(!pending && count < max_events, "invalid_capture_submit");
+        require(!pending, "invalid_capture_submit");
+        if (count == max_events && remaining != SIZE_MAX) {
+            record("capture_limit");
+            return false;
+        }
+        require(count < max_events, "invalid_capture_submit");
         if (display) display->validate();
-        order.observe(capture.queue_id, capture.sequence);
         auto bytes = encode_submission(capture);
         auto ranges = encode_ranges(extra, missing);
+        // Charge both files before creating either. Index and rejection have separate caps.
+        if (bytes.size() > remaining || ranges.size() > remaining - bytes.size()) {
+            record("capture_limit");
+            return false;
+        }
+        if (remaining != SIZE_MAX) remaining -= bytes.size() + ranges.size();
+        order.observe(capture.queue_id, capture.sequence);
         const auto id = std::to_string(count + 1);
         auto path = directory / id;
         require(mkdir(path.c_str(), 0700) == 0, "capture_event_create");
@@ -158,6 +174,7 @@ public:
         }
         ++count;
         pending = true;
+        return true;
     }
     void suspend(Word queue, Word serial) {
         require(!pending, "invalid_capture_suspend");

@@ -626,7 +626,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     auto comparisons = ScopedCompareProgress::open();
     if (validation) schedule.observe(validation->lifecycle, bool(options.load));
     bool varied_flip = false, save_pending = options.save != nullptr;
-    if (options.gpu_directory) progress.stream.emplace(options.gpu_directory);
+    if (options.gpu_directory) {
+        // A save continues with the same writer. A restore never imports a journal.
+        const bool gap = options.native_checkpoint && options.load &&
+                         (progress.retired_submissions || progress.suspend_points);
+        progress.stream.emplace(options.gpu_directory,
+                                options.native_checkpoint ? ScopedCapture::native_limit : SIZE_MAX, gap);
+    }
     while (!interrupted && !cancelled) {
         if (validation) validation->boundary();
         if (parked) resume_graphics();
@@ -1823,7 +1829,9 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
                         interrupted, options, layout, host);
         } catch (...) {
             if (progress.menu.enabled()) engine->profile_frame(progress.menu.sequence);
-            if (progress.stream) progress.stream->finish();
+            // A failed seal cannot replace the session failure.
+            try { if (progress.stream) progress.stream->finish(); }
+            catch (...) { std::cerr << "gpu_capture_incomplete=1\n"; }
             throw;
         }
         if (progress.stream) progress.stream->finish();

@@ -92,9 +92,10 @@ int main(int argc, char** argv) try {
         writer.finish();
         return 0;
     }
-    const bool reject = mode == "reject" || mode == "missing" || mode == "mismatch" || mode == "success";
+    const bool gap = mode == "gap", limited = mode == "limited";
+    const bool reject = gap || limited || mode == "reject" || mode == "missing" || mode == "mismatch" || mode == "success";
     if (argc != 2 && !reject && mode != "no-root" && mode != "prefix") return 2;
-    stream::Writer writer(argv[1]);
+    stream::Writer writer(argv[1], limited ? 0 : SIZE_MAX, gap);
     if (mode == "no-root") {
         writer.finish();
         writer.rejected("packet", "invalid_descriptor");
@@ -103,7 +104,12 @@ int main(int argc, char** argv) try {
     SubmissionCapture release{Origin::generated, 33, 4, 0x100001040};
     release.commands = {0x4000, {0xc0064900, 0x528, 0x60000000, 0x2000, 1, 0, 0, 0}};
     std::array<Resource, 1> label{{{0x100002000, std::vector<uint8_t>(8)}}};
-    writer.submit(release, label);
+    if (!writer.submit(release, label)) {
+        if (!limited) return 1;
+        writer.finish();
+        writer.rejected("execute", "original_failure");
+        return 0;
+    }
     writer.clock(0x803cf014803c28dc);
     writer.retire();
     writer.suspend(1, 1);

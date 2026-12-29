@@ -33,16 +33,14 @@ def owner(binary):
     assert totals == ['FEX_FALLBACK total {}'] * 4, totals
 
 
-def graphics(live, fixture):
+def graphics(live, fixture, replay):
     with tempfile.TemporaryDirectory() as tmp:
         root, saved = Path(tmp) / 'graphics', Path(tmp) / 'state'
         run([fixture, root, '2', 'graphics'], 0)
-        command = [live, root]
-        if Path(live).is_dir():
-            script = Path(__file__).resolve().parents[2] / 'tools/arm_prebuild.py'
-            command = [sys.executable, '-B', script, '--build-dir', live, '--source', root, '--launch']
+        script = Path(__file__).resolve().parents[2] / 'tools/arm_prebuild.py'
 
         def launch(*args, reason='unresolved_call'):
+            command = [sys.executable, '-B', script, '--build-dir', live, '--source', root, '--launch']
             p = run([*command, '--auto', '--validate-runtime', *args], 1)
             info = json.loads(p.stdout)
             assert info['reason'] == reason, (info, p.stderr[-1200:])
@@ -74,6 +72,56 @@ def graphics(live, fixture):
             bad.write_bytes(source.read(128))
         bad.chmod(0o600)
         launch('--native-checkpoint', '--checkpoint-load', bad, reason='checkpoint_invalid')
+
+        refused = Path(tmp) / 'refused'
+        for extra in (['--unicorn'], ['--extended-mappings'], ['--guest-clock-divisor', '2'],
+                      ['--capture-submission', Path(tmp) / 'single'], ['--stop-after-first-submission']):
+            run([Path(live) / 'ps5_live', root, '--auto', '--native-checkpoint', '--checkpoint-load',
+                 saved, '--gpu-capture-dir', refused, *extra], 2)
+            assert not refused.exists()
+
+        # A CPU exit after successful GPU work is not a rejected submission.
+        clean = Path(tmp) / 'clean'
+        launch('--native-checkpoint', '--checkpoint-load', saved, '--gpu-capture-dir', clean)
+        assert not (clean / 'rejected.ps5gpu').exists()
+
+        root = Path(tmp) / 'reject'
+        run([fixture, root, '2', 'graphics-reject'], 0)
+        state = Path(tmp) / 'before-rejection'
+        baseline, _ = launch(reason='unsupported_scoped_submission')
+        keys = ('guest_pc', 'service_count', 'worker_calls', 'workers_exited', 'retired_submissions',
+                'retired_releases', 'command_words', 'mapped_bytes')
+        for name, flags, count in (
+                ('cold', [], 2),
+                ('continue', ['--native-checkpoint', '--checkpoint-save', state,
+                              '--checkpoint-after-submission', '1'], 2),
+                ('restore', ['--native-checkpoint', '--checkpoint-load', state], 1)):
+            directory = Path(tmp) / name
+            info, log = launch(*flags, '--gpu-capture-dir', directory, reason='unsupported_scoped_submission')
+            assert info['retired_submissions'] == info['retired_releases'] == 2
+            assert all(info[k] == baseline[k] for k in keys), (baseline, info)
+            assert log.count('checkpoint_save_ms=') == int(name == 'continue')
+            assert log.count('checkpoint_load_ms=') == int(name == 'restore')
+            index = (directory / 'stream.ps5gpu').read_text().splitlines()
+            assert ('missing_prefix' in index) == (name == 'restore')
+            assert [int(s.split()[3]) for s in index if s.startswith('submit ')] == list(range(3-count, 3))
+            assert sum(s.startswith('retire ') for s in index) == count
+            assert index[-1].startswith(f'end {count} ')
+            assert (directory / 'rejected.ps5gpu').is_file() and not (directory / str(count + 1)).exists()
+            # A known mismatch between the two decoders must never be counted as reproduction.
+            dest = Path(tmp) / (name + '-out')
+            result = run([replay, directory, '--render', '--output', dest], 1)
+            rows = [json.loads(line) for line in result.stdout.splitlines()]
+            attempt, summary = rows[-2:]
+            assert attempt['type'] == 'rejected_attempt' and attempt['sequence'] == 3, rows
+            assert attempt['reason'] == info['reason'] and attempt['stage'] == 'execute'
+            assert summary['submissions'] == attempt['after'] == count and summary['frames'] == 0
+            if name == 'restore':
+                assert attempt['replay'] == 'missing_evidence' and not dest.exists(), rows
+            else:
+                assert attempt['replay'] == 'mismatch' and attempt['resources_complete'], rows
+        launch('--native-checkpoint', '--checkpoint-load', state, '--gpu-capture-dir', directory,
+               reason='capture_directory_create')
 
 
 if __name__ == '__main__':
