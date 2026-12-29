@@ -9,6 +9,7 @@ std::string qualify_native(const Plan&, const std::vector<NativeDependency>&, Li
 Module inspect_scoped(std::span<const uint8_t>, NativeImports&, bool main_program = true);
 std::string match_application_library(const Mapping&, const NativeImports&, std::string_view,
                                       const LinkOptions&);
+void index_exports(Mapping&);
 void validate_writes(const Mapping&);
 std::string qualify_scoped(const Plan&, const NativeImports&, const std::vector<NativeDependency>&,
                            LinkOptions&, std::set<std::string>&);

@@ -24,9 +24,22 @@ bool visible(const Symbol& sym) {
            ((sym.visibility & 3) == 0 || (sym.visibility & 3) == 3) && type <= 2;
 }
 
-void exports(Mapping& image) {
+// A zero-size global SHN_ABS / STT_NOTYPE marker in a native PRX is
+// metadata. It has no mapped guest address, even if its value falls in a LOAD.
+bool native_marker(const Module& m, const Symbol& s) {
+    return m.elf_type == 0xfe18 && s.section == 0xfff1 && s.info == 0x10 &&
+           !s.visibility && !s.size;
+}
+}
+
+void index_exports(Mapping& image) {
+    const auto& m = image.module;
+    if (m.elf_type == 0xfe18)
+        for (const auto& r : m.relocations)
+            if (r.symbol < m.symbols.size() && native_marker(m, m.symbols[r.symbol]))
+                throw std::runtime_error("unsupported_export");
     for (const auto& sym : image.module.symbols) {
-        if (!visible(sym)) continue;
+        if (!visible(sym) || native_marker(m, sym)) continue;
         if (sym.section >= 0xff00 || !backed(image.module, sym))
             throw std::runtime_error("unsupported_export");
         if (!image.exports.emplace(sym.name, image.bias + sym.value).second)
@@ -37,6 +50,7 @@ void exports(Mapping& image) {
     }
 }
 
+namespace {
 void validate(const Mapping& image, const Plan& plan) {
     // Every relative target has already passed the full writable span
     // check. Bounding each biased segment also bounds all compact writes.
@@ -77,9 +91,9 @@ std::string match_application_library(const Mapping& image, const NativeImports&
     if (mod == imports.modules.end() || mod->second.name != tags.module.name) return "module_mismatch";
     if (mod->second.version != tags.module.version) return "version_mismatch";
 
-    std::map<std::string_view, unsigned> kinds;
+    std::map<std::string_view, const Symbol*> definitions;
     for (const auto& s : m.symbols)
-        if (visible(s) && !kinds.emplace(s.name, s.info & 15).second) return "duplicate_export";
+        if (visible(s) && !definitions.emplace(s.name, &s).second) return "duplicate_export";
     bool requested = false;
     for (const auto& ref : imports.symbols) {
         if (ref.module != mod->first) continue;
@@ -90,9 +104,9 @@ std::string match_application_library(const Mapping& image, const NativeImports&
         });
         if (exported == tags.libraries.end()) return "module_mismatch";
         if (exported->second.version != lib.version) return "version_mismatch";
-        auto symbol = kinds.find(ref.nid + "#" + native_alphabet.at(exported->first) + "#A");
-        if (symbol == kinds.end()) return "unresolved_symbol";
-        if (!ref.type || symbol->second != ref.type) return "symbol_kind_mismatch";
+        auto symbol = definitions.find(ref.nid + "#" + native_alphabet.at(exported->first) + "#A");
+        if (symbol == definitions.end() || native_marker(m, *symbol->second)) return "unresolved_symbol";
+        if (!ref.type || (symbol->second->info & 15) != ref.type) return "symbol_kind_mismatch";
     }
     return requested ? "" : "unreferenced_dependency";
 }
@@ -133,7 +147,7 @@ std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader
                 else if (m.abi != plan.modules.front().module.abi) c.reason = "abi_mismatch";
                 else if (alias || m.soname != dep) c.reason = "identity_mismatch";
                 if (c.reason.empty()) {
-                    exports(image);
+                    index_exports(image);
                     c.exports = image.exports.size();
                     validate(image, plan);
                     selected = std::move(image);
@@ -244,7 +258,7 @@ std::vector<Provider> guest_exports(const Mapping& image) {
     std::vector<Provider> result;
     const auto& m = image.module;
     for (const auto& sym : m.symbols) {
-        if (!visible(sym)) continue;
+        if (!visible(sym) || native_marker(m, sym)) continue;
         auto it = image.exports.find(sym.name);
         if (it == image.exports.end()) continue;
         SymbolIdentity id;
@@ -292,7 +306,7 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
         validate(main, {});
         if (!main.module.symbol_error.empty()) throw std::runtime_error(main.module.symbol_error);
         if (main.module.versioned) throw std::runtime_error("unsupported_symbol_version");
-        exports(main);
+        index_exports(main);
     } catch (const std::runtime_error& error) {
         main.exports.clear();
         main.functions.clear();

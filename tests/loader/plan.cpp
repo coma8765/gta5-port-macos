@@ -524,6 +524,47 @@ static void check_application_library(const fs::path& root) {
     guest.module = inspect_scoped(load(root / "guest-provider"), guest.native_imports, false);
     auto match = [&] { return match_application_library(guest, imports, "audio.prx", options); };
     check(imports.valid && guest.native_imports.valid && match().empty());
+    // An absolute marker may sit inside the executable range by value.
+    // Retain the symbol without publishing an address or callable entry.
+    const auto index = uint32_t(guest.module.symbols.size());
+    guest.module.symbols.push_back({"MarkerValue#D#A", guest.module.entry, 0, 0xfff1, 0x10, 0});
+    check(match().empty());
+    auto mapped = guest;
+    index_exports(mapped);
+    const auto& marker = mapped.module.symbols.at(index);
+    check(!mapped.exports.contains(marker.name) && !mapped.callable(marker.name));
+    check(mapped.exports.size() == 3 && guest_exports(mapped).size() == 3);
+    check(mapped.callable("PrintNumber#D#A").has_value());
+    auto reject = [](Mapping image) {
+        try {
+            index_exports(image);
+        } catch (const std::runtime_error& e) {
+            return std::string_view(e.what()) == "unsupported_export";
+        }
+        return false;
+    };
+    auto& extra = guest.module.symbols.back();
+    guest.module.relocations.push_back({0, 0, 1, index, false});
+    check(reject(guest));
+    guest.module.relocations.pop_back();
+    extra.section = 0xfff2;
+    check(reject(guest));
+    extra.section = 0xfff1;
+    extra.size = 1;
+    check(reject(guest));
+    extra.size = 0;
+    extra.info = 0x12;
+    check(reject(guest));
+    extra.info = 0x10;
+    guest.module.elf_type = 3;
+    check(reject(guest));
+    guest.module.elf_type = 0xfe18;
+    extra.name = guest.module.symbols.at(1).name;
+    check(match() == "duplicate_export");
+    guest.module.symbols.at(1).name = "UnusedValue#D#A";
+    check(match() == "unresolved_symbol");
+    guest.module.symbols.at(1).name = extra.name;
+    guest.module.symbols.pop_back();
     options.scoped_native = false;
     check(match() == "unsupported_library_type");
     options.scoped_native = true;
