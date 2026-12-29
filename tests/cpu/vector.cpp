@@ -1638,7 +1638,7 @@ void scalar_fma_memory(bool guarded) {
         const auto step = run(*cpu, id, 4);
         if (crosses) {
             check(step.reason == Reason::fault && step.state.rip == code + 13 &&
-                  step.detail == "read_unmapped" && step.fault_address == edge - 3 &&
+                  step.detail == "read_unmapped" && step.fault_address == edge &&
                   cpu->scalar_args(id) == std::array<float, 2>{2.f, 3.f}, "VFNMSUB213SS read fault");
             return;
         }
@@ -1677,7 +1677,7 @@ void scalar_fma_memory(bool guarded) {
         const auto result = run(*cpu, id);
         if (crosses) {
             check(result.reason == Reason::fault && result.state.rip == code + 4 &&
-                  result.detail == "read_unmapped" && result.fault_address == edge - 7 &&
+                  result.detail == "read_unmapped" && result.fault_address == edge &&
                   cpu->double_arg(id) == a, "VFMADD213SD indexed read fault");
         } else {
             check(result.reason == Reason::service && result.trap_pc == code + 15 &&
@@ -1793,7 +1793,7 @@ void packed_double_lanes(bool guarded) {
             const auto result = run(*cpu, id);
             if (crosses)
                 check(result.reason == Reason::fault && result.state.rip == code + 4 &&
-                      result.detail == "read_unmapped" && result.fault_address == at + 1 &&
+                      result.detail == "read_unmapped" && result.fault_address == data + page &&
                       cpu->double_arg(id, 0) == 7, "VCVTDQ2PD SIB read fault");
             else
                 check(result.reason == Reason::service && read(*cpu, data) ==

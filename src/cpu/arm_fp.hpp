@@ -62,15 +62,6 @@ inline uint8x16_t vpackuswb(uint8x16_t a, uint8x16_t b) {
     auto lo = vqmovun_s16(vreinterpretq_s16_u8(a));
     return vqmovun_high_s16(lo, vreinterpretq_s16_u8(b));
 }
-inline uint8x16_t vpmaxuw(uint8x16_t a, uint8x16_t b) {
-    return vreinterpretq_u8_u16(vmaxq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
-}
-inline unsigned vpmovmskb(const auto& m, unsigned s) {
-    constexpr uint8x8_t weights{1,2,4,8,16,32,64,128};
-    auto signs = vshrq_n_u8(vld1q_u8(m.xmm + 16*s), 7);
-    return vaddv_u8(vmul_u8(vget_low_u8(signs), weights)) |
-           (vaddv_u8(vmul_u8(vget_high_u8(signs), weights)) << 8);
-}
 template<unsigned High>
 inline void vextracti128(auto& m, unsigned d, unsigned s) {
     put_xmm(m, d, vld1q_u8((High ? m.high : m.xmm) + 16*s));
@@ -210,7 +201,7 @@ inline bool select_vector(auto& m, unsigned d, unsigned l, auto rhs) {
     // Unscoped XMM compares delegate to destructive SSE. Keep those on the
     // checked path. VMAXPS YMM is also corrected outside scoped execution.
     if (!m.scoped_ss && !(Wide && sizeof(Word) == 4 && Op == 0x5f)) return false;
-    if constexpr (sizeof(Word) == 4) {
+    if constexpr (sizeof(Word) == 4 && Bytes > 4) {
         if (!arithmetic_mode(m)) return false;
     } else if ((m.mxcsr & 0x1f80u) != 0x1f80u) return false;
     auto result = lanes<Wide ? 32 : 16, Word>(m, l);
@@ -615,7 +606,12 @@ inline bool truncate(auto& m, uint64_t& dst, uint32_t rhs) {
 // Unicorn's UCOMI writes only arithmetic flags. Its private SoftFloat
 // exceptions do not affect the visible guest MXCSR.
 template<class Word>
-inline bool compare(auto& m, Word left, Word right) {
+inline bool compare(auto& m, Word left, Word right, bool ordered = false) {
+    if (ordered) {
+        if ((m.mxcsr & 0x1f80u) != 0x1f80u) return false;
+        m.flags = comiss_flags(left, right, m.flags, m.mxcsr);
+        return true;
+    }
     if (!enabled(m)) return false;
     using Float = std::conditional_t<sizeof(Word) == 8, double, float>;
     const auto x = std::bit_cast<Float>(left), y = std::bit_cast<Float>(right);

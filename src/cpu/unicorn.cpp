@@ -903,6 +903,7 @@ private:
         case 1:
             switch (opcode) {
             case 0x2c: case 0x2d: return (op[prefix - 1] & 3) == 3; // VCVT[T]SD2SI
+            case 0x2f: return (op[prefix - 1] & 3) == 0; // VCOMISS
             case 0x14: case 0x15: return (op[prefix - 1] & 3) <= 1; // VUNPCKL/HPS, VUNPCKL/HPD
             case 0x6c: case 0x6d: return (op[prefix - 1] & 3) == 1; // VPUNPCKL/HQDQ
             case 0x60: case 0x61: case 0x68: case 0x69: // VPUNPCKL/HBW, VPUNPCKL/HWD
@@ -979,6 +980,7 @@ private:
             if (opcode == 0x44 || opcode == 0xdf) return (op[2] & 3) == 1; // VPCLMULQDQ / VAESKEYGENASSIST
             if (opcode == 0x40) return (op[2] & 7) == 1; // VDPPS XMM
             if (opcode == 0x08 || opcode == 0x09) return true; // VROUNDPS/PD
+            if (opcode >= 0x61 && opcode <= 0x63) return op[2] == 0x79 && (op[4] & 0xc0) == 0xc0;
             return opcode == 0x06 || opcode == 0x46 || // VPERM2F128 / VPERM2I128
                    opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x04 || opcode == 0x05 ||
                    opcode == 0x18 || opcode == 0x19 || opcode == 0x1d || opcode == 0x20 || opcode == 0x21 || opcode == 0x0c || opcode == 0x0d ||

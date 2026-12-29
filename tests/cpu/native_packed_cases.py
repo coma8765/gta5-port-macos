@@ -35,11 +35,40 @@ def forms():
             yield encoded + imm
     yield from 'c5fa16c2 c5f016c2 c4e27100c2 c4e2710007 c4e2750007'.split()
     yield from '''c5f154c0 c5f054c2 c5f457c0 c5f156c2 c5f155c2 c5f056c0 c5f454c2
-        c5f1dfc2 c4e27917ca c4e27917c9 c5f950c2 c5fd50c2 c5f850c2 c4417d50d3'''.split()
+        c5f1dfc2 c5f950c2 c5fd50c2 c5f850c2 c4417d50d3'''.split()
+    yield from comparison_forms()
+    # Strings with implicit or explicit lengths, index/mask selection,
+    # both polarities, overlapping XMM0 and high registers.
+    for op in ('61', '62', '63'):
+        for mode in ('00', '40', '06', '47', '08', '19', '3a', '0c', '4d', 'ff'):
+            yield f'c4e379{op}ca{mode}'
+    yield from ('c4e37962c240', 'c4e37962c800', 'c4437963da40', 'c4437961da08')
+
+
+def comparison_forms():
+    # Compare signed lanes, select extrema and test the full m128/m256.
+    # The second register aliases the destination in the c0 variant.
+    for ctrl, reserved in (('71', '79'), ('75', '7d')):
+        for table, opcodes in (('e1', '64 65 66 75 da de ea ee'),
+                               ('e2', '37 38 39 3a 3b 3c 3d 3e 3f')):
+            for op in opcodes.split():
+                for rhs in ('c2', 'c0', '07'):
+                    yield 'c4' + table + ctrl + op + rhs
+        # Extended SIB with R8 as the scaled index.
+        for table, opcodes in (('a1', '75 ee'), ('a2', '3c 3d 3e')):
+            for op in opcodes.split():
+                yield 'c4' + table + ctrl + op + '444701'
+        for op in ('0e', '0f', '17'):
+            for rhs in ('ca', 'c9', '0f'):
+                yield 'c4e2' + reserved + op + rhs
+    yield from ('c5fdd7c2', 'c4417dd7d3')
 
 
 def excluded():
+    # String memory inputs, VPCMPESTRM and a noncanonical register X bit.
+    yield from ('c4e379620700', 'c4e379610700', 'c4e379630700', 'c4e37960ca00', 'c4a37963ca00')
     # Address/segment overrides, W=1 on a dword shift, W=1 on mask/test,
     # noncanonical register X bit, a permute with a variable control, SSE.
     yield from '''67c5f5f207 64c5f5d207 c4e1f572f101 c4e1f950c2 c4e2f917ca
-        c4a27547c2 c4e2710dc2 660f72f101'''.split()
+        c4a27547c2 c4e2710dc2 660f72f101 c4a2790eca c4a2790fca 67c4e27d170f
+        64c4e2753707 67c5f1ee07'''.split()

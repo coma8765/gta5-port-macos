@@ -183,11 +183,27 @@ class NativeInteger(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))
 
+    def test_comparison_graph_effects(self):
+        # Explicit strings read EAX/EDX. Both index forms replace RCX,
+        # while a mask result writes XMM0 and no general register.
+        flags = graph_state.FLAGS
+        for code, reads, writes in (
+                ('c5f564c2', 0, 0), ('c5fdd7c1', 0, 1),
+                ('c5f17507', 1 << 7, 0), ('c4e2713e07', 1 << 7, 0),
+                ('c5f82fc2', 0, flags), ('c4e2790e0f', 1 << 7, flags),
+                ('c4e2790fca', 0, flags), ('c4e27d170f', 1 << 7, flags),
+                ('c4e37961ca00', 5, flags | 2), ('c4e37963ca0c', 0, flags | 2),
+                ('c4e37962ca40', 0, flags)):
+            with self.subTest(code=code):
+                insn = decode(code)
+                body, edges, cc = arm_native.lower(insn)
+                self.assertEqual(edges, [insn.address + insn.size])
+                self.assertIsNone(cc)
+                self.assertEqual(graph_state.gpr_effects(insn, body), (reads, writes))
+
     def test_refuse_unsupported_packed_variants(self):
         # Keep other operand widths, memory directions and register forms checked.
-        for code in ('c5f56b07', 'c5f564c2',
-                     'c5fdd7c1', 'c5f17c0f', 'c5f17507',
-                     'c4e2713e07', '67c5fd6f07', '64c5f97f07', 'c4a17d6fc2',
+        for code in ('c5f56b07', 'c5f17c0f', '67c5fd6f07', '64c5f97f07', 'c4a17d6fc2',
                      '67c4e27d5907'):
             with self.subTest(code=code), self.assertRaises(aot.Unsupported):
                 arm_native.lower(decode(code))

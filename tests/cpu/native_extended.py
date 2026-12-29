@@ -9,6 +9,9 @@ from arm_native import X86_OP_MEM, emit, inventory, writes_memory
 # cross-lane permutations, both extract lanes and shifts at/above word width.
 FORMS = """
     c4e3fd00c11b c4e3fd00c0aa c4e2753bc2 c4e2753bc1
+    c5f82f07 c5f2c20704 c5f35f07 c5f0c2070c c5f4c20704 c5f1c20703
+    c4e2790e0f c4e2790f0f c4e279170f c4e27d170f c4e2753707 c4e2753e07 c5f57507
+    c4e37961ca00 c4e37962ca40 c4e37963ca0c c5fdd7c2
     c4e27d21c1 c4e27d21c0 c4e27d2107 c4e27d2007
     c5f56bc2 c5f56bc0 c5f563c2 c5f563c9
     c5fd71f100 c5fd71f10f c5fd71f010 c5fd71f1ff c5f16407
