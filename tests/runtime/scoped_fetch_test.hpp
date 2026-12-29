@@ -82,6 +82,32 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
         const auto it = std::ranges::find(resources,at,&gpu::Resource::address);
         return it != resources.end() && it->bytes.size() == bytes;
     };
+    // Packed array layers have independent Standard64KB padding. Even
+    // two 1x1 layers require two tiles, and an oversized array must fail
+    // at the consuming draw before reading an unbounded guest allocation.
+    {
+        auto array=input;
+        auto& w=array.commands.words;
+        w[35]=50u<<20;
+        w[36]=0;
+        w[37]=0xd0900fac;
+        w[38]=1;
+        check(has(observe(array),image,2*65536));
+        auto fails=[&](std::string_view reason,size_t size) {
+            try { (void)observe(array); check(false); }
+            catch (const gpu::Error& e) {
+                check(e.reason==reason && e.offset==w.size()-5 && e.address==image && e.bytes==size);
+            }
+        };
+        w[40]=1;
+        fails("invalid_indexed_sample_array",0);
+        w[40]=0;
+        w[36]=(128u<<14)|32; // 129x129 occupies four tiles per layer.
+        w[38]=512;
+        fails("indexed_sample_array_budget",513*4*65536);
+        w[38]=2048;
+        fails("invalid_indexed_sample_array",0);
+    }
     auto resources = observe(input);
     check(has(resources,vh,224));
     auto h = *std::ranges::find(resources,vh,&gpu::Resource::address);

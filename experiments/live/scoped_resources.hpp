@@ -119,7 +119,8 @@ class Snapshotter {
     std::set<Pair> programs, legacy_primitives;
     std::map<Pair, gpu::IndexedFetchLayout> layouts;
     size_t index_budget = gpu::generic_vertex_budget;
-    size_t read_budget = 128ull << 20;
+    static constexpr size_t read_limit = 128ull << 20;
+    size_t read_budget = read_limit;
     size_t table_budget = 1ull << 20;
 
     void missing(Address base, size_t n) {
@@ -490,7 +491,8 @@ class Snapshotter {
 
     // Restrict pointer chasing to the same descriptor encodings consumed by
     // the generic GPU views. A random scalar pair is not a guest allocation.
-    void bindings(const Registers& state, bool compute, Word count = 0, bool indexed = false) {
+    void bindings(const Registers& state, bool compute, Word count = 0, bool indexed = false,
+                  size_t draw = 0) {
         for (Word slot : services::Shader::program_registers)
             if (slot && (slot == 0x20c) == compute) program(state, slot);
         const auto resource = at<1>(state.sh, 0x213);
@@ -579,6 +581,28 @@ class Snapshotter {
                         else missing(address,bytes);
                         continue;
                     }
+                }
+                // A registered pixel input, not a writable volume. Standard64KB
+                // stores 128x128 packed 32-bit texels per tile. Each array
+                // slice includes its own edge padding. No mip or DCC alias.
+                if (indexed_inputs && indexed && bank==0xc && pixel && pixel->direct_images[i] &&
+                    d[3]==0xd0900fac && (d[1]&~0xc00000ffu)==(50u<<20)) {
+                    const auto image=image_words();
+                    const Address base=(Address(d[0])<<8) | (Address(d[1]&255)<<40);
+                    if (!image || !base || base%65536 || (d[2]&~0x0fffcfffu) || (*image)[4]>=2048 ||
+                        (*image)[5]!=0x700000 || (*image)[6] || (*image)[7])
+                        throw gpu::Error{"invalid_indexed_sample_array",draw,base,0,"resource"};
+                    const size_t width=1+(d[1]>>30)+4*(d[2]&4095), height=1+(d[2]>>14);
+                    const size_t layers=1+(*image)[4];
+                    const size_t bytes=((width+127)/128)*((height+127)/128)*65536*layers;
+                    if (bytes>(Address{1}<<48)-base)
+                        throw gpu::Error{"invalid_indexed_sample_array",draw,base,bytes,"resource"};
+                    // A dynamic index can reach any layer. Never substitute
+                    // slice zero or expand the submission snapshot budget.
+                    if (bytes>read_limit)
+                        throw gpu::Error{"indexed_sample_array_budget",draw,base,bytes,"resource"};
+                    fetch(base,bytes);
+                    continue;
                 }
                 if (declared && declared->direct_images[i] && d[3] == 0x90900f2e) {
                     if (auto image = image_words()) {
@@ -861,11 +885,11 @@ class Snapshotter {
             break;
         case 0x27:
             if (n == 6) indices(state, addr(2), 0, p[4], true);
-            bindings(state, false, 0, true);
+            bindings(state, false, 0, true, active_buffers.empty() ? size_t(p.data()-submission.commands.words.data()) : 0);
             break;
         case 0x35:
             if (n == 5) indices(state, state.index_base, p[2], p[3], true);
-            bindings(state, false, 0, true);
+            bindings(state, false, 0, true, active_buffers.empty() ? size_t(p.data()-submission.commands.words.data()) : 0);
             break;
         case 0x2d: bindings(state, false, p[1]); break;
         case 0x24: case 0x25: case 0x2c: case 0x38: {
