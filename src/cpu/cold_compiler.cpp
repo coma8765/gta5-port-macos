@@ -1319,6 +1319,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
     auto* grants=diagnose?s.grants.get():nullptr;
     Access access(mem, s.windows, s.access, grants);
     auto* cycles=diagnose?s.cycles.get():nullptr;
+    if (cycles) cycles->owner_start();
     while (bank.left && bank.pc && bank.pc<limit && bank.pc!=stop && bank.pc!=service &&
            !std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
         const auto pc=bank.pc;
@@ -1420,7 +1421,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                     --bank.left;
                     ++s.charges;
                     ++s.entries;
-                    if (cycles) cycles->native(pc,bank.pc,b->traits|CycleProfile::unaligned,1);
+                    if (cycles) cycles->native(pc,bank.pc,b->traits|CycleProfile::unaligned,1,0,false);
                     previous = b;
                     continue;
                 }
@@ -1444,6 +1445,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                     bank.left-=retired;
                     s.charges+=retired;
                     ++s.entries;
+                    if (cycles) cycles->incomplete();
                     ++s.links.vector_cuts;
                     break;
                 }
@@ -1456,6 +1458,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
         }
         if (b->load_tail) {
             if (left) {
+                if (cycles) cycles->incomplete();
                 bank.pc=pc+m.length;
                 --bank.left;
                 ++s.charges;
@@ -1466,7 +1469,10 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             s.links.tail_instructions+=b->count-1;
         }
         if (b->edge==Edge::ret) {
-            if (!result.value || result.value>=limit) return checked(CheckedProfile::target);
+            if (!result.value || result.value>=limit) {
+                if (cycles) cycles->incomplete();
+                return checked(CheckedProfile::target);
+            }
             bank.gpr[4]+=8;
         }
         if (b->flags==Flags::logic || b->flags==Flags::imul ||
@@ -1493,6 +1499,7 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                 // Keep the original observation point between the two
                 // instructions. The flags commit even if the Jcc is cancelled.
                 if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) {
+                    if (cycles) cycles->incomplete();
                     bank.pc=pc+m.length;
                     --bank.left;
                     ++s.charges;
@@ -1522,7 +1529,8 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                 s.admission.visit(*b,pc,repeated+uint64_t(bank.pc==b->target),s.threshold,s.index);
             if (cycles) {
                 const bool misaligned=data_operand && !m.lea && (addr & (m.width-1));
-                cycles->native(pc,bank.pc,b->traits|(misaligned?CycleProfile::unaligned:0),b->count,repeated);
+                cycles->native(pc,bank.pc,b->traits|(misaligned?CycleProfile::unaligned:0),
+                               b->count,repeated,!(s.linking && b->empty_branch));
             } else if (s.samples && (repeated || bank.pc<=pc)) {
                 const auto kind=b->edge==Edge::ret ? Recurrence::ret :
                     b->edge==Edge::indirect ? Recurrence::indirect :

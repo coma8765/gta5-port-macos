@@ -44,7 +44,34 @@ private:
 
     const Step& previous(unsigned i) const { return ring[(cursor-1-i)&mask]; }
 
+    // One observation per completed native invocation, even for an
+    // internally repeated loop. Each row partitions invocations independently.
+    // This bounds possible joins, without assuming operands can share a grant.
+    struct Runs {
+        uint64_t bins[8]{}, excluded{}, ram{}, stores{}, vectors{}, charges{};
+        unsigned length{};
+        void add(bool accept, unsigned traits, uint64_t instructions) {
+            if (!accept) { ++excluded; length=0; return; }
+            ++bins[length++];
+            if (length==8) length=0;
+            ram+=bool(traits&(read|write));
+            stores+=bool(traits&write);
+            vectors+=bool(traits&vector);
+            charges+=instructions;
+        }
+        void report(uint64_t frame, const char* kind) const {
+            std::fprintf(stderr,"ARM_COLD_LINEAR frame=%llu kind=%s excluded=%llu "
+                "ram=%llu stores=%llu vectors=%llu charges=%llu "
+                "one=%llu two=%llu three=%llu four=%llu five=%llu six=%llu seven=%llu eight=%llu\n",
+                frame,kind,excluded,ram,stores,vectors,charges,
+                bins[0],bins[1],bins[2],bins[3],bins[4],bins[5],bins[6],bins[7]);
+        }
+    } plain, linear, terminal;
+
+    void cut_run() { plain.length=linear.length=terminal.length=0; }
+
     void reset() {
+        cut_run();
         valid=gap=span=0;
         expected=streak=0;
         pending={};
@@ -145,12 +172,34 @@ private:
     }
 
 public:
+    void owner_start() { cut_run(); }
+
+    // A cut or rejected RET entered native code but did not retire the
+    // complete leaf. Include the invocation without inventing an edge.
+    void incomplete() {
+        ++plain.excluded;
+        ++linear.excluded;
+        ++terminal.excluded;
+        cut_run();
+    }
+
     void boundary(bool external_service) {
         services+=external_service;
         reset();
     }
 
-    void native(uint64_t pc, uint64_t next, unsigned traits, unsigned charges, uint64_t repeated=0) {
+    void native(uint64_t pc, uint64_t next, unsigned traits, unsigned charges, uint64_t repeated=0,
+                bool invoked=true) {
+        if (valid && pc!=expected) { ++discontinuities; reset(); }
+        if (!invoked) cut_run();
+        else {
+            const bool basic=!repeated && !(traits&(stack|transfer|split));
+            const bool straight=basic && !(traits&branch);
+            plain.add(straight && !(traits&(live|flags|unaligned)),traits,charges);
+            linear.add(straight,traits,charges);
+            terminal.add(basic,traits,charges);
+            if (traits&branch) cut_run();
+        }
         native_steps+=repeated+1;
         Step edge{pc,traits,charges};
         if (repeated) {
@@ -162,12 +211,14 @@ public:
     }
 
     void scalar(uint64_t pc, uint64_t next) {
+        cut_run();
         ++helpers;
         append({pc,helper,2},next);
     }
 
     void attempt(uint64_t pc, uint64_t next, uint64_t retired, uint64_t ticks,
                  CheckedProfile::Totals& form) {
+        cut_run();
         ++attempts;
         if (pending.calls && pc!=retry_pc) reset();
         retry_pc=pc;
@@ -184,6 +235,9 @@ public:
     }
 
     void report(uint64_t frame, CheckedProfile::Scale ns, bool timed) const {
+        plain.report(frame,"plain");
+        linear.report(frame,"linear");
+        terminal.report(frame,"terminal");
         std::fprintf(stderr,"ARM_COLD_CYCLES frame=%llu native=%llu checked=%llu attempts=%llu "
                      "zero=%llu bulk=%llu helpers=%llu external=%llu to_checked=%llu to_native=%llu "
                      "adjacent=%llu backward=%llu open=%llu unmatched=%llu overlap=%llu laps=%llu "

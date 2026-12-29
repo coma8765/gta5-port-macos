@@ -93,6 +93,22 @@ struct Guest {
 
 int main(int argc, char** argv) try {
     profile_boundaries();
+    if (argc==2 && std::string_view(argv[1])=="--linear") {
+        using C=cold::CycleProfile;
+        C p(64,16);
+        for (unsigned i=1;i<=9;++i) p.native(i,i+1,C::read,1);
+        p.native(10,11,C::flags,2);
+        p.native(11,12,C::branch,1);
+        p.native(12,13,C::write,1);
+        p.owner_start();
+        p.native(13,14,C::vector,1);
+        p.native(14,15,C::branch,1,0,false);
+        p.native(15,16,0,1);
+        p.native(20,21,0,1);
+        p.native(21,22,C::branch,1,10);
+        p.report(1,[](uint64_t n){ return n; },false);
+        return 0;
+    }
     Sink sink;
     if (argc>=2 && std::string_view(argv[1])=="--trace") cold::observer=&sink;
     auto oracle=unicorn(), candidate=fexcore();

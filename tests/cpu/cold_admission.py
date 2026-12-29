@@ -70,6 +70,13 @@ def run(trace, mode='', grants=False):
     exact = trace and mode == 'full'
     sampled = trace and mode == 'sampled'
     check(len(cycles) == 14*exact and bool(detail) == bool(forms) == exact, 'cycle routing')
+    for kind in ('plain', 'linear', 'terminal'):
+        histogram = rows('ARM_COLD_LINEAR', kind)
+        check(len(histogram) == 14*exact, 'linear routing')
+        for h, link in zip(histogram, rows('ARM_COLD_LINKS')):
+            bins = [h[k] for k in 'one two three four five six seven eight'.split()]
+            check(bins == sorted(bins, reverse=True), 'lost run prefix')
+            check(sum(bins)+h['excluded'] == link['invocations'], 'wrong invocation count')
     recurrence = rows('ARM_COLD_RECURRENCE')
     distance = rows('ARM_COLD_DISTANCE', 'direct')
     check(len(recurrence) == len(distance) == 14*sampled, 'sample routing')
@@ -133,6 +140,13 @@ def run(trace, mode='', grants=False):
 
 if __name__ == '__main__':
     reference = run(False)
+    test = subprocess.run([sys.argv[1], '--linear'], capture_output=True, text=True, check=True, timeout=10)
+    data = [dict(item.split('=') for item in line.split()[1:]) for line in test.stderr.splitlines()
+            if line.startswith('ARM_COLD_LINEAR ')]
+    check(len(data) == 3, 'missing synthetic histogram')
+    for h, excluded, two, three in zip(data, [3,2,1], [1,2,2], [1,1,2]):
+        check([int(h[k]) for k in ('excluded','one','two','three','eight','ram','stores','vectors')]
+              == [excluded,6,two,three,1,10,1,1], 'bad cuts or repeated loop count')
     check(reference == run(True, 'full', grants=True), 'combined diagnostics changed execution')
     for trace, mode in ((True, ''), (False, 'full'), (True, 'full'), (True, 'sampled')):
         check(reference == run(trace, mode), 'tracing changed execution')
