@@ -1,6 +1,7 @@
 #include "ps5/loader.hpp"
 #include "../../experiments/live/offline_dependencies.hpp"
 #include "loader/native_imports.hpp"
+#include "loader/internal.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -513,6 +514,82 @@ static void check_native_profile(const fs::path& root) {
     check(build(files, options).blockers.at(0) == "ambiguous_native_tags");
 }
 
+static void check_application_library(const fs::path& root) {
+    LinkOptions options;
+    options.scoped_native = true;
+    NativeImports imports;
+    inspect_scoped(load(root / "scoped"), imports);
+    Mapping guest;
+    guest.name = "Media/Modules/audio.prx";
+    guest.module = inspect_scoped(load(root / "guest-provider"), guest.native_imports, false);
+    auto match = [&] { return match_application_library(guest, imports, "audio.prx", options); };
+    check(imports.valid && guest.native_imports.valid && match().empty());
+    // An absolute marker may sit inside the executable range by value.
+    // Retain the symbol without publishing an address or callable entry.
+    const auto index = uint32_t(guest.module.symbols.size());
+    guest.module.symbols.push_back({"MarkerValue#D#A", guest.module.entry, 0, 0xfff1, 0x10, 0});
+    check(match().empty());
+    auto mapped = guest;
+    index_exports(mapped);
+    const auto& marker = mapped.module.symbols.at(index);
+    check(!mapped.exports.contains(marker.name) && !mapped.callable(marker.name));
+    check(mapped.exports.size() == 3 && guest_exports(mapped).size() == 3);
+    check(mapped.callable("PrintNumber#D#A").has_value());
+    auto reject = [](Mapping image) {
+        try {
+            index_exports(image);
+        } catch (const std::runtime_error& e) {
+            return std::string_view(e.what()) == "unsupported_export";
+        }
+        return false;
+    };
+    auto& extra = guest.module.symbols.back();
+    guest.module.relocations.push_back({0, 0, 1, index, false});
+    check(reject(guest));
+    guest.module.relocations.pop_back();
+    extra.section = 0xfff2;
+    check(reject(guest));
+    extra.section = 0xfff1;
+    extra.size = 1;
+    check(reject(guest));
+    extra.size = 0;
+    extra.info = 0x12;
+    check(reject(guest));
+    extra.info = 0x10;
+    guest.module.elf_type = 3;
+    check(reject(guest));
+    guest.module.elf_type = 0xfe18;
+    extra.name = guest.module.symbols.at(1).name;
+    check(match() == "duplicate_export");
+    guest.module.symbols.at(1).name = "UnusedValue#D#A";
+    check(match() == "unresolved_symbol");
+    guest.module.symbols.at(1).name = extra.name;
+    guest.module.symbols.pop_back();
+    options.scoped_native = false;
+    check(match() == "unsupported_library_type");
+    options.scoped_native = true;
+    options.native_dependencies.push_back({"audio.prx", "AudioModule", "AudioLibrary"});
+    check(match() == "ambiguous_dependency");
+    options.native_dependencies.clear();
+    auto& tags = *guest.module.native_exports;
+    ++tags.module.version;
+    check(match() == "version_mismatch");
+    --tags.module.version;
+    ++tags.libraries.at(3).version;
+    check(match() == "version_mismatch");
+    --tags.libraries.at(3).version;
+    guest.name = "sce_module/audio.prx";
+    check(match() == "unsupported_library_type");
+    guest.name = "Media/Modules/audio.prx";
+    auto& symbol = guest.module.symbols.at(1);
+    symbol.info ^= 3;
+    check(match() == "symbol_kind_mismatch");
+    symbol.name.back() = 'B';
+    check(match() == "unresolved_symbol");
+    guest.module = inspect_scoped(load(root / "provider"), guest.native_imports, false);
+    check(match() == "invalid_native_tags");
+}
+
 static void check_scoped_native(const fs::path& root) {
     Files files{{"eboot.bin", load(root / "scoped")}};
     LinkOptions options;
@@ -1017,6 +1094,7 @@ int main(int argc, char** argv) {
     check_typed_calls(extra);
     check_typed_data(extra);
     check_native_profile(extra);
+    check_application_library(extra);
     check_scoped_native(extra);
     check_offline(extra);
     check_scoped_services(extra);

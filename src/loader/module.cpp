@@ -130,7 +130,6 @@ size_t symbol_count(const Module& m, Bytes file, const std::map<uint64_t, uint64
     throw std::runtime_error("invalid_gnu_hash");
 }
 
-constexpr std::string_view native_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
 bool valid_name(std::string_view name) {
     return !name.empty() && name != "." && name != ".." && name.find_first_not_of(
         "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_+.-") == name.npos;
@@ -166,7 +165,7 @@ struct References {
 
 NativeImports native_imports(const Module& m, Bytes dynamic, Bytes strings, const References& refs) {
     NativeImports out;
-    if (m.elf_type != 0xfe10 || refs.invalid || !m.symbol_error.empty() || m.versioned) return {};
+    if ((m.elf_type != 0xfe10 && m.elf_type != 0xfe18) || refs.invalid || !m.symbol_error.empty() || m.versioned) return {};
     out.abi = m.abi;
     std::set<std::string> dependencies;
     // Only a module must immediately follow DT_NEEDED. Library IDs are global to this image.
@@ -188,7 +187,10 @@ NativeImports native_imports(const Module& m, Bytes dynamic, Bytes strings, cons
             if (!dependencies.insert(entry.dependency).second || !out.modules.emplace(id, entry).second) return {};
         } else if (!out.libraries.emplace(id, entry).second) return {};
     }
-    if (out.modules.empty() || out.libraries.empty()) return {};
+    if (out.modules.empty() || out.libraries.empty()) {
+        // A self-contained shared library need not import anything.
+        if (m.elf_type != 0xfe18 || m.import_tag_count || !m.dependencies.empty()) return {};
+    }
     for (size_t i = 1; i < refs.used.size(); ++i) {
         if (!refs.used[i]) continue;
         if (i >= m.symbols.size()) return {};
@@ -415,12 +417,11 @@ Module parse(Bytes file, bool main_program, RelocationInventory* counts, NativeI
     Wrapper wrapper(file);
     Bytes elf = wrapper.elf;
     auto type = get<uint16_t>(elf, 16);
-    // 0xfe18 was observed on nested libraries. Inventory only. The mapping
-    // planner requires ET_DYN before binding a dependency.
-    bool inventory_only = !main_program && type == 0xfe18;
+    // A native shared library can never be the main program.
+    bool native_library = !main_program && type == 0xfe18;
     if (get<uint32_t>(elf, 0) != 0x464c457f || elf[4] != 2 || elf[5] != 1 ||
         elf[6] != 1 || get<uint16_t>(elf, 18) != 62 ||
-        (type != 2 && type != 3 && type != 0xfe10 && !inventory_only))
+        (type != 2 && type != 3 && type != 0xfe10 && !native_library))
         throw std::runtime_error("unsupported_elf");
     auto count = get<uint16_t>(elf, 56);
     if (!count || count > 256 || get<uint16_t>(elf, 54) != 56 ||
@@ -486,9 +487,9 @@ Module inspect(Bytes file, bool main_program) {
     return parse(file, main_program, nullptr);
 }
 
-Module inspect_scoped(Bytes file, NativeImports& imports) {
+Module inspect_scoped(Bytes file, NativeImports& imports, bool main_program) {
     imports = {};
-    return parse(file, true, nullptr, &imports);
+    return parse(file, main_program, nullptr, &imports);
 }
 
 RelocationInventory count_relocations(Bytes file, NativeImports& imports) {
