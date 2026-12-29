@@ -76,7 +76,7 @@ struct Volume {
     uint64_t length;
     std::function<Bytes(uint64_t, size_t)> read;
 };
-PackageVersions fih_versions(const Volume& volume);
+PackageVersions package_versions(const Volume& volume, std::string_view magic);
 std::shared_ptr<const Tree> exfat(Volume volume);
 Source whole_files(std::shared_ptr<const Tree> tree);
 }

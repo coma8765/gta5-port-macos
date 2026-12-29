@@ -213,13 +213,14 @@ public:
     }
 };
 
-std::optional<PackageVersions> versions_for(int fd, uint64_t size, const std::filesystem::path& path) try {
+std::optional<PackageVersions> versions_for(int fd, uint64_t size, const std::filesystem::path& path,
+                                            std::string_view magic) try {
     struct stat initial, current, named;
     if (fstat(fd, &initial) || uint64_t(initial.st_size) != size) return {};
-    auto result = detail::fih_versions({size, [&](uint64_t at, size_t length) {
+    auto result = detail::package_versions({size, [&](uint64_t at, size_t length) {
         detail::bounds(size, at, length);
         return read_file(fd, at, length);
-    }});
+    }}, magic);
     if (fstat(fd, &current) || lstat(path.c_str(), &named) ||
         !same_file(initial, current) || !same_file(initial, named)) return {};
     return result;
@@ -231,15 +232,14 @@ std::optional<PackageVersions> versions_for(int fd, uint64_t size, const std::fi
 Bytes snapshot(int fd, uint64_t size, const std::filesystem::path& path,
                std::optional<PackageVersions>* versions = nullptr) {
     // Identify package containers before allocating a standalone image.
-    constexpr std::array<uint8_t, 4> fih{0x7f, 'F', 'I', 'H'};
-    constexpr std::array<uint8_t, 4> lih{0x7f, 'L', 'I', 'H'};
-    if (size >= fih.size()) {
-        const auto magic = read_file(fd, 0, fih.size());
-        if (std::ranges::equal(magic, fih)) {
-            if (versions) *versions = versions_for(fd, size, path);
-            throw std::runtime_error("unsupported_fih_package");
+    if (size >= 4) {
+        const auto prefix = read_file(fd, 0, 4);
+        const auto magic = detail::View{prefix}.text(0, 4);
+        const bool fih = magic == "\x7f" "FIH";
+        if (fih || magic == "\x7f" "LIH") {
+            if (versions) *versions = versions_for(fd, size, path, magic);
+            throw std::runtime_error(fih ? "unsupported_fih_package" : "unsupported_lih_package");
         }
-        if (std::ranges::equal(magic, lih)) throw std::runtime_error("unsupported_lih_package");
     }
     if (size > snapshot_limit) throw std::runtime_error("file_too_large");
     return read_file(fd, 0, size);
