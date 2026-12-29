@@ -47,7 +47,8 @@ struct Block {
     unsigned count{}, bits{}, condition{16};
     Flags flags{};
     Edge edge{};
-    bool backedge{}, reads_carry{};
+    bool reads_carry{};
+    bool backedge{};
     Tier tier{};
     unsigned taken{};
     // Direct edges use fixed taken/fallthrough slots. An indirect site
