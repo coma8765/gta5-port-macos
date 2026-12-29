@@ -68,7 +68,8 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
     auto cursor = layout.begin();
     std::vector<uint8_t> block(65536);
     static constexpr std::array<uint8_t, 65536> zeros{};
-    uint64_t previous{}, budget = ar.mapping_limit();
+    uint64_t previous{};
+    auto budget = ar.mapping_budget(native_owner);
     for (uint64_t i = 0; i < count; ++i) {
         uint64_t end{};
         CheckedMemory::Mapping m{};
@@ -85,13 +86,18 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
                 (m.gpu && ((m.start | end) % 16384)))
                 throw std::runtime_error("checkpoint_native_backing");
         }
-        if (m.start < previous || end <= m.start || end - m.start > budget ||
+        if (m.start < previous || end <= m.start ||
             m.start % 4096 || (end % 4096 && end != tail) || m.flags > 7 ||
             m.gpu > CheckedMemory::gpu_only || (m.gpu == CheckedMemory::gpu_read_only && m.flags != 6) ||
             (m.gpu == CheckedMemory::gpu_only && m.flags != 0))
             throw std::runtime_error("checkpoint_mapping_range");
         previous = end;
-        budget -= end - m.start;
+        budget.map(end - m.start);
+        // No new ranges have been installed yet. Never infer freshness from
+        // permissions or a zero marker alone. Native map and map_gpu_only
+        // use anonymous zero pages or Arena::claim (clears dirty slots).
+        const auto first = load && native_owner ? layout.upper_bound(m.start) : layout.end();
+        const bool fresh = load && native_owner && (first == layout.end() || first->second.start >= end);
         if (load) ranges.push_back({m, end, device});
         for (auto pos = m.start; pos < end;) {
             const auto size = std::min<uint64_t>(block.size(), end - pos);
@@ -101,8 +107,11 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
                 present = std::memcmp(block.data(), zeros.data(), size) != 0;
             }
             ar(present);
-            if (load) chunks.push_back({pos, size, present ? ar.take(size) : zeros.data(), bool(m.flags & 1)});
-            else if (present) ar.bytes(block.data(), size);
+            if (present) budget.store(size);
+            if (load) {
+                if (present || !fresh || (m.flags & 1))
+                    chunks.push_back({pos, size, present ? ar.take(size) : zeros.data(), bool(m.flags & 1)});
+            } else if (present) ar.bytes(block.data(), size);
             pos += size;
         }
     }
@@ -111,6 +120,7 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
         // contiguous, equally protected, fresh data ranges. Keep the original
         // guest boundaries in CheckedMemory for access and protection checks.
         for (size_t i = 0; i < ranges.size();) {
+            ar.poll();
             const auto& [m, end, device] = ranges[i];
             const auto first = layout.upper_bound(m.start);
             if (first != layout.end() && first->second.start < end) {
@@ -138,10 +148,13 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
             }
             i = j;
         }
-        for (const auto& [m, end, device] : ranges)
+        for (const auto& [m, end, device] : ranges) {
+            ar.poll();
             if (m.gpu && !device) protect_pages(m.start, end - m.start, m.flags, m.gpu);
+        }
         if (layout.size() != count) throw std::runtime_error("checkpoint_layout_mismatch");
         for (const auto& [m, end, device] : ranges) {
+            ar.poll();
             auto found = layout.find(end);
             if (found == layout.end() || found->second.start != m.start ||
                 found->second.flags != m.flags || found->second.gpu != m.gpu ||
@@ -167,8 +180,14 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
         }
         for (const auto& chunk : chunks) {
             ar.poll();
-            if (!chunk.executable)
-                checked.transfer<true>(engine.get(), chunk.start, chunk.data, chunk.size);
+            if (chunk.executable) continue;
+            // The loader may have initialized mutable bytes. Clear them if
+            // needed without dirtying every page of a sparse startup heap.
+            if (native_owner && chunk.data == zeros.data()) {
+                checked.transfer<false>(engine.get(), chunk.start, block.data(), chunk.size);
+                if (!std::memcmp(block.data(), zeros.data(), chunk.size)) continue;
+            }
+            checked.transfer<true>(engine.get(), chunk.start, chunk.data, chunk.size);
         }
         checked.invalidate_text();
         check(uc_ctl_flush_tb(engine.get()));

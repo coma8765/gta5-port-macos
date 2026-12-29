@@ -6,7 +6,7 @@ from capstone import (CS_GRP_BRANCH_RELATIVE, CS_GRP_CALL, CS_GRP_INT, CS_GRP_IR
                       CS_GRP_JUMP, CS_GRP_PRIVILEGE, CS_GRP_RET)
 from capstone.x86_const import (X86_INS_JMP, X86_INS_LJMP, X86_INS_UD0, X86_INS_UD1,
                                 X86_INS_UD2, X86_INS_XABORT, X86_OP_IMM)
-from fex_regions_aot import LIMIT, decoder
+from fex_regions_aot import decoder, valid_text_range
 
 
 MAX_DECODE_ATTEMPTS = 5_000_000
@@ -24,7 +24,7 @@ def discover(data, base, entry, limit=MAX_DECODE_ATTEMPTS, *, stats=None, seeds=
     """
     if (not isinstance(data, (bytes, bytearray)) or
             any(type(v) is not int for v in (base, entry, limit)) or
-            not 0 < len(data) <= 64 << 20 or not 0 < base <= entry < base + len(data) <= LIMIT or
+            not valid_text_range(base, len(data)) or not base <= entry < base + len(data) or
             not 0 < limit <= MAX_DECODE_ATTEMPTS):
         raise ValueError('invalid image range or instruction budget')
     data = bytes(data)

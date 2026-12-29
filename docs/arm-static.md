@@ -84,7 +84,10 @@ for performance comparisons.
 | Execution | fexcore.cpp run_native, arm_native.cpp Dispatcher::run and execute_resolved | Reuse Bank, direct tail calls, owned_lookup for dynamic targets, checked step and re-entry. No new mode branch inside dispatch. Verify retirement against the reference engine. |
 | Memory and services | arm_host_spans.hpp, Machine::try_service and CheckedEngine::invoke_scalar | Reuse native memory and service fixtures. Preserve grants, GPU fences and precise faults. Never replay INT3 for a pending RET. Join workers before releasing code. |
 
-The single-image descriptor admits at most 64 MiB below 2^47. Reject
+Extraction and the single-image descriptor allow up to 256 MiB of file-backed
+executable text below 2^47. The entire entry snapshot, including headers and
+other segments, must still fit in 256 MiB. Decode and compilation budgets
+remain independent of image size. Reject
 unsupported layouts explicitly. Generated blocks depend on the host's
 private Machine and calling convention. Warm metadata requires prebuilt
 bindings. S4 must prove loading in a signed worker. PS5_FEX_STATIC_HEADER

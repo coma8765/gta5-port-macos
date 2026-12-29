@@ -12,6 +12,13 @@ enum class Ownership : uint32_t { checked, standalone, owner };
 enum class Services : uint32_t { checked_scalar_v1 = 1 };
 enum class Exit : uint32_t { service, stop, yield, cancelled, invalidated, fetch, fence, unsupported };
 
+inline constexpr uint64_t max_text_bytes = 256ULL << 20;
+
+constexpr bool valid_text_range(uint64_t base, uint64_t size) {
+    constexpr uint64_t limit = 1ULL << 47;
+    return base && base < limit && size && size <= max_text_bytes && size <= limit - base;
+}
+
 struct Image {
     uint64_t base{}, size{};
     std::array<uint8_t, 32> sha256{};
@@ -37,8 +44,7 @@ struct ProgramDescriptor {
         if (abi != version || generator != compiler || !(required_cpu & arm64) || (required_cpu & ~host) ||
             services != Services::checked_scalar_v1) return false;
         if (ownership == Ownership::owner)
-            return image.base && image.base < (1ULL << 47) && image.size &&
-                   image.size <= (1ULL << 47) - image.base && image.size <= (64ULL << 20);
+            return valid_text_range(image.base, image.size);
         return (ownership == Ownership::checked || ownership == Ownership::standalone) &&
                !image.base && !image.size;
     }

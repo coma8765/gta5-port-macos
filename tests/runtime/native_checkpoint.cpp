@@ -39,6 +39,7 @@ auto start() {
     cpu->map(code,8192,5);
     cpu->write(code,image);
     cpu->map(data,16384,6);
+    cpu->map(data+16384,16384,6);
     require(cpu->create(seed(0)) == 0);
     require(arm_native_active(*cpu) && prepare_arm_session(*cpu, Clock::now()+std::chrono::seconds(5)));
     return cpu;
@@ -127,6 +128,69 @@ void scoped_returns(const std::string& path) {
     }
 }
 
+// Borrow just the version, tail and execution marker from a valid state.
+// Stop at a missing presence byte, before installing any mappings.
+void sparse_limits(Engine& cpu, const std::string& good, const std::string& trial) {
+    std::array<uint8_t, sizeof(unsigned) + sizeof(uint64_t) + 1> header{};
+    refuses("checkpoint_invalid", [&] {
+        checkpoint::Archive(true).load(good.c_str(), {}, [&](auto& ar) { ar(header); });
+    });
+    auto probe = [&](uint64_t total, std::string_view reason) {
+        checkpoint::Archive(true).save(trial.c_str(), {}, [&](auto& ar) {
+            uint64_t count = 2, start = 0x100000, end = start + 65536;
+            unsigned flags = 6;
+            uint8_t gpu = 0;
+            bool device_only = false, present = false;
+            ar(header, count, start, end, flags, gpu, device_only, present);
+            start = end;
+            end += total - 65536;
+            ar(start, end, flags, gpu, device_only);
+        });
+        refuses(reason, [&] {
+            checkpoint::Archive(true).load(trial.c_str(), {}, [&](auto& ar) { checkpoint_native(cpu, ar); });
+        });
+        std::filesystem::remove(trial);
+    };
+    probe((4ull << 30) + 4096, "checkpoint_invalid");
+    probe(12ull << 30, "checkpoint_invalid");
+    probe((12ull << 30) + 4096, "checkpoint_mapping_range");
+
+    // Cancellation in a run of absent chunks, before the missing tail.
+    checkpoint::Archive(true).save(trial.c_str(), {}, [&](auto& ar) {
+        uint64_t count = 1, start = 0x100000, end = start + (5ull << 30);
+        unsigned flags = 6;
+        uint8_t gpu = 0;
+        bool device_only = false;
+        std::array<uint8_t, 512> absent{};
+        ar(header, count, start, end, flags, gpu, device_only, absent);
+    });
+    unsigned polls{};
+    bool decoding{};
+    refuses("cancelled", [&] {
+        checkpoint::Archive(true, [&] {
+            if (decoding && ++polls == 256) throw std::runtime_error("cancelled");
+        }).load(trial.c_str(), {}, [&](auto& ar) {
+            decoding = true;
+            checkpoint_native(cpu, ar);
+        });
+    });
+    std::filesystem::remove(trial);
+}
+void mapping_budgets() {
+    constexpr uint64_t gib = 1ull << 30;
+    for (bool extended : {false, true}) {
+        for (bool native : {false, true}) {
+            auto budget = checkpoint::Archive(extended).mapping_budget(native);
+            const auto payload = (extended ? 4 : 2) * gib;
+            const auto coverage = extended && native ? 12 * gib : payload;
+            require(budget.coverage == coverage && budget.payload == payload);
+            budget.map(coverage);
+            budget.store(payload);
+            refuses("checkpoint_mapping_payload", [&] { budget.store(1); });
+            refuses("checkpoint_mapping_range", [&] { budget.map(1); });
+        }
+    }
+}
 void options() {
     using namespace runtime::live_profile;
     auto parse = [](std::string flag) {
@@ -150,6 +214,7 @@ void options() {
 }
 }
 int main() try {
+    mapping_budgets();
     options();
     auto root = (std::filesystem::temp_directory_path() / "native-checkpoint-XXXXXX").string();
     if (!mkdtemp(root.data())) throw std::runtime_error("mkdtemp");
@@ -214,6 +279,8 @@ int main() try {
         auto cpu = start();
         require(cpu->create(seed(1)) == 1);
         cpu->map_gpu_only(device,16384);
+        cpu->map(device+32768,16384,6);
+        cpu->map_gpu_only(device+49152,16384);
         cpu->map(device+16384,16384,6);
         cpu->protect_gpu_only(device+16384,16384);
         cpu->write(device,std::array<uint8_t,1>{31});
@@ -233,8 +300,15 @@ int main() try {
     const auto expected = cold(false);
     require(cold(true)==expected);
     auto restored = start();
+    sparse_limits(*restored, path, root+"/sparse");
+    restored->write(data+16384,std::array<uint8_t,1>{17});
     checkpoint::Archive(true).load(path.c_str(),identity,[&](auto& ar){ state(*restored,ar); });
     require(arm_native::thread_stats(*restored).active_workers == 0 && finish(*restored)==expected);
+    for (auto address : {data+16384, device+32768, device+49152}) {
+        std::array<uint8_t,1> value{99};
+        restored->read(address,value);
+        require(!value.front());
+    }
     identity[0] = 1;
     refuses("checkpoint_incompatible",[&]{
         checkpoint::Archive(true).load(path.c_str(),identity,[](auto&){ throw std::runtime_error("decoded"); });

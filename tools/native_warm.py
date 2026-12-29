@@ -2,7 +2,7 @@
 from bisect import bisect_left
 from pathlib import Path
 
-from fex_regions_aot import COND, LIMIT, decoder, Unsupported
+from fex_regions_aot import COND, LIMIT, decoder, Unsupported, valid_text_range
 
 
 def _straight(insn, lower):
@@ -20,11 +20,12 @@ class StartupText:
     def __init__(self, base, path):
         self.base = int(base, 0)
         path = Path(path)
-        if not path.is_file() or not 0 < path.stat().st_size <= 64 << 20:
+        size = path.stat().st_size if path.is_file() else 0
+        if not valid_text_range(self.base, size):
             raise ValueError('invalid startup text')
         with path.open('rb') as f:
-            self.data = f.read((64 << 20) + 1)
-        if not 0 < len(self.data) <= 64 << 20 or not 0 < self.base <= LIMIT - len(self.data):
+            self.data = f.read(size + 1)
+        if len(self.data) != size:
             raise ValueError('invalid startup text range')
         self.extents = {}
         self.occupied = set()

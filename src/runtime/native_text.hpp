@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cpu/native_program.hpp"
 #include "ps5/loader.hpp"
 #include "runtime/module_read.hpp"
 #include "runtime/selected_executable.hpp"
@@ -41,7 +42,7 @@ inline NativeText native_text(const content::Tree& tree, std::optional<std::stri
     text.image = loader::inspect_main(entry, file, imports);
     const auto& image = text.image;
     text.entry = image.bias + image.module.entry;
-    uint64_t remaining = 64u << 20;
+    uint64_t remaining = cpu::arm_native::max_text_bytes;
     bool found = false;
     for (const auto& segment : image.module.segments) {
         const bool readonly = segment.flags == 4 && (tables || image.module.eh_frame_hdr);
@@ -75,7 +76,8 @@ inline NativeText native_text(const content::Tree& tree, std::optional<std::stri
             tables->insert(tables->end(), bytes.begin(), bytes.end());
             continue;
         }
-        if (!base || segment.filesz > remaining || segment.offset > file.size() ||
+        if (!cpu::arm_native::valid_text_range(base, segment.filesz) ||
+            segment.filesz > remaining || segment.offset > file.size() ||
             segment.filesz > file.size() - segment.offset)
             throw std::runtime_error("invalid_text_range");
         if (image.module.elf_type == 0xfe10 && begin != segment.vaddr)
