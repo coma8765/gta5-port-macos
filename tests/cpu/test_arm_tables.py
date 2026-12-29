@@ -146,6 +146,45 @@ class Dispatch(unittest.TestCase):
         self.assertFalse(scheduled('c5 fb 11 03'))  # store
         self.assertFalse(scheduled('31 ff'))  # unknown effects
 
+    def test_immediate_bias_defines_the_checked_index(self):
+        def biased(prefix):
+            return self.starts(switch(prefix=prefix, guard='83 ff 03 77'))
+        self.assertEqual(biased('83 c7 f8'), {FIRST, SECOND})  # ADD EDI, -8
+        self.assertFalse(biased('48 83 c7 f8'))  # writes the full RDI
+        self.assertFalse(biased('66 83 c7 f8'))
+        self.assertFalse(biased('83 c6 f8'))  # wrong index
+        self.assertFalse(biased('83 c7 f8 48 89 cf'))  # upper half replaced
+
+    def test_spilled_low_index_requires_exact_movzx_before_sub(self):
+        def narrow(copy='0f b6 c8', guard='2c 03 77', store='48 89 4d f8',
+                   reload='48 8b 7d f8'):
+            return self.starts(switch(prefix=copy+' '+store, guard=guard, between=reload))
+        # MOVZX ECX, AL then spill RCX, subtract from AL and reload RDI.
+        self.assertEqual(narrow(), {FIRST, SECOND})
+        self.assertEqual(narrow('48 0f b6 c8', '2c 04 73'), {FIRST, SECOND})
+        self.assertEqual(narrow('0f b7 c8', '66 83 e8 03 77'), {FIRST, SECOND})
+        for copy in ('89 c1', '0f be c8', '0f b6 ca', '0f b6 cc', '0f b7 c8',
+                     '66 0f b6 c8', '0f b6 c8 90'):
+            with self.subTest(copy=copy):
+                self.assertFalse(narrow(copy))
+        self.assertFalse(narrow(guard='2c 03 7f'))  # signed
+        self.assertFalse(narrow(guard='80 ec 03 77'))  # AH
+        self.assertFalse(narrow(guard='2c 03 77', store='48 89 55 f8'))
+        self.assertFalse(narrow(reload='48 8b 7d f0'))
+        self.assertFalse(narrow('0f b6 cd', '40 80 ed 03 77'))  # BPL changes the frame
+        self.assertFalse(self.starts(switch(guard='40 80 ff 03 77')))
+
+    def test_large_readonly_switch_and_exact_limit(self):
+        def large(count, truncate=False):
+            guard = '48 81 ff ' + pack('<I', count-1).hex() + ' 77'
+            data = switch(guard=guard, entries=())[:TABLE]
+            table = pack('<i', FIRST-TABLE)*(count-1) + pack('<i', SECOND-TABLE)
+            return self.starts(data, [(BASE+TABLE, table[:-1] if truncate else table)])
+        self.assertEqual(large(257), {FIRST, SECOND})
+        self.assertEqual(large(1024), {FIRST, SECOND})
+        self.assertFalse(large(1025))
+        self.assertFalse(large(1024, True))
+
     def test_recovered_case_keeps_call_continuation(self):
         data = switch(prefix='89 cf', guard='83 ff 03 77', entries=(FIRST,)*4)
         data[FIRST:FIRST+7] = bytes.fromhex('e8 03 00 00 00 90 c3')
