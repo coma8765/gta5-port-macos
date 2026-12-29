@@ -128,6 +128,13 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
         // Split between a user-bank update and a later draw. Keep the
         // descriptor on the parent and all scratch references in the child.
         const auto first=scoped_detail::scan_indexed(root,true).draws.at(101);
+        // A terminal continuation restores compute users while an indexed
+        // draw is pending. It must neither launch a grid nor change its input.
+        words.insert(words.begin()+first,14,0);
+        words[first]=0xc00c7600;
+        words[first+1]=0x240;
+        words[first+2]=73;
+        nop+=14;
         const auto count=words.size()-first;
         check(count<=tile/4 && first < nop+launch.size());
         map(child,tile);
@@ -219,7 +226,7 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
           completion.reserve(slot).slot_ticket == 2 && audit.shared_flips == 1 && !audit.specialized_attempts);
     check(registers.vertex_present[0] && registers.vertex[0] == matrix &&
           registers.pixel_present[0] && registers.pixel[0] == texture>>8 &&
-          registers.present[0] && registers.words[0] == image>>8);
+          registers.present[0] && registers.words[0] == (segmented ? 73u : image>>8));
     check(load(image)==0x4747474747474747ull && load(marker) == 7 && load(label) == 23 && load(label+16) == 42 &&
           load(mask) == UINT64_MAX);
 
@@ -258,6 +265,14 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
     single.origin = gpu::Origin::live;
     single.resources.clear();
     single.commands.address = root.commands.address;
+    // A pixel uniform physically after the root can be inside the joined
+    // command interval. Its bytes belong to neither physical segment.
+    const Word uniform = single.commands.address + 4*single.commands.words.size()+32;
+    if (segmented) {
+        check(uniform+16 <= single.commands.address+4*(single.commands.words.size()-14+tail.size()));
+        single.commands.words.at(display.pixel+14) = uniform;
+        write(uniform,std::array<Word,4>{1,2,3,4});
+    }
     single.commands.words[1] = single.commands.words[display.flip+1] = port;
     engine.write(single.commands.address,{reinterpret_cast<const uint8_t*>(single.commands.words.data()),
                                           single.commands.words.size()*4});
@@ -266,26 +281,35 @@ void mixed_live(cpu::Engine& engine, services::ScopedMap& mappings, const servic
     QueueCompletion slots(gpu::video_slot_count);
     if (segmented) {
         const auto before=registers;
-        auto fail=[&](bool stale) {
+        auto fail=[&](std::string_view expected) {
             try {
                 execute_scoped_indexed(engine,mappings,registry,ordinary_video,registers,single,descriptor,
                     [] { return 1ull; },owned,[&] {
-                        if (stale) write(child+8,Word(99));
+                        if (expected=="stale_indexed_segment") write(child+8,Word(99));
+                        if (expected=="stale_indexed_dependency") write(uniform+12,Word(99));
                         return 2ull;
                     },nullptr,vm,slots,&audit,ordinary);
                 check(false);
             } catch (const gpu::Error& e) {
-                if (std::string_view(e.reason)!=(stale ? "stale_indexed_segment" :
-                        "unsupported_scoped_indexed_submission")) throw;
+                if (std::string_view(e.reason)!=expected) throw;
             }
             check(!load(label+24) && !load(scratch) && ordinary_video.fresh_graphics() &&
                   audit.shared_flips==1 && before.words==registers.words && before.vertex==registers.vertex &&
                   before.pixel==registers.pixel);
         };
+        for (Word alias : {Word(single.commands.address+4),child}) {
+            single.commands.words.at(display.pixel+14) = alias;
+            write(single.commands.address+4*(display.pixel+14),alias);
+            fail("indexed_segment_input_alias");
+        }
+        single.commands.words.at(display.pixel+14) = uniform;
+        write(single.commands.address+4*(display.pixel+14),uniform);
         write(child+4,Word(0x24f)); // two words cross the bank
-        fail(false);
+        fail("unsupported_scoped_indexed_submission");
         write(child+4,Word(0x240));
-        fail(true);
+        fail("stale_indexed_dependency");
+        write(uniform+12,Word(4));
+        fail("stale_indexed_segment");
         write(child+8,Word(71));
     }
     const auto done = execute_scoped_indexed(engine,mappings,registry,ordinary_video,registers,single,descriptor,

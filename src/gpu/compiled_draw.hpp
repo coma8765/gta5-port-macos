@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu/submission.hpp"
+#include "gpu/indexed_literal_sampler.hpp"
 
 #include <map>
 
@@ -53,6 +54,7 @@ struct CompiledModule {
     bool physical_addresses;
     Word runtime_image_count, memory_offset_dword, shader_data_dwords;
     std::vector<Word> shader_data_user_words;
+    std::optional<IndexedSamplerSites> indexed_sampler_sites{};
 };
 
 struct CompiledDraw {

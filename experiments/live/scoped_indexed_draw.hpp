@@ -187,7 +187,10 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
             if (size) require(base >= address + bytes || (base < address && size <= address - base));
         };
         for (const auto& [base,data] : memory) check(base,data.size());
-        for (auto buf : {&capture.commands, &capture.vertex, &capture.fragment})
+        if (mixed && mixed->inventory.chain())
+            require(!mixed->inventory.chain()->overlaps(address,bytes));
+        else check(capture.commands.address,capture.commands.words.size()*4);
+        for (auto buf : {&capture.vertex, &capture.fragment})
             check(buf->address, buf->words.size()*4);
     };
     if (handle) disjoint(target, surface.size);
@@ -221,6 +224,8 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
             pairs_left -= p[4];
             if (const auto grid = scoped_detail::delayed_grid(words.subspan(i)))
                 delayed = i + grid;
+            else if (const auto first = scoped_detail::leading_grid(words.subspan(i)))
+                delayed = i + first;
             auto& bank = op == 0xc0039f00 ? cx : op == 0xc0036300 ? sh : uc;
             const auto base = A(p[1]) | (A(p[2]) << 32);
             require(base && !(base % 4));
@@ -468,11 +473,12 @@ inline std::vector<ScopedIndexedDraw> scoped_indexed_draws(
 // One immutable source for both planning and reduction. No batch escapes
 // until the wait, display inputs, predicate, flip and restores all validate.
 // The caller still owns display registration and ordered memory validation.
-inline MixedIndexedBindings scoped_mixed_indexed_draws(const IndexedLiveInventory& inventory,
+namespace indexed_detail {
+inline MixedIndexedBindings inventory_draws(const IndexedLiveInventory& inventory,
         uint64_t target, uint32_t width, uint32_t height) {
     MixedIndexedBindings result{plan_scoped_indexed(inventory)};
     const auto& plan = result.plan;
-    indexed_detail::require(plan.handle && plan.pre_wait_count && plan.pre_wait_count < plan.draws.size() &&
+    indexed_detail::require(plan.handle && (plan.pre_wait_count || inventory.chain()) && plan.pre_wait_count < plan.draws.size() &&
                             !plan.offscreen_draw && !plan.offscreen_dispatch);
     auto programs = std::make_unique<gpu::SubmissionCapture>();
     size_t available = gpu::max_submission_bytes;
@@ -491,6 +497,13 @@ inline MixedIndexedBindings scoped_mixed_indexed_draws(const IndexedLiveInventor
         width,height,&result.final_sh,plan.dispatches,nullptr,nullptr,&mixed);
     indexed_detail::require(mixed.ordinal == plan.draws.size() &&
                             result.display.size() == plan.draws.size()-plan.pre_wait_count);
+    return result;
+}
+} // namespace indexed_detail
+inline MixedIndexedBindings scoped_mixed_indexed_draws(const IndexedLiveInventory& inventory,
+        uint64_t target, uint32_t width, uint32_t height) {
+    auto result = indexed_detail::inventory_draws(inventory,target,width,height);
+    indexed_detail::require(result.plan.pre_wait_count);
     return result;
 }
 // The display spans must never outlive a temporary inventory.

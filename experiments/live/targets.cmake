@@ -144,9 +144,13 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         if(PS5_ARM_NATIVE_HEADER AND "#define FEXCORE_CHECKED_VEX_V1 1" IN_LIST fex_vex)
             set(scoped_arm ON)
         endif()
+        set(scoped_fex_archive OFF)
+        if(TEST cpu.checkpoint_fex)
+            set(scoped_fex_archive ON)
+        endif()
         add_test(NAME runtime.scoped_fex COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_fex.py"
-            "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>" "${scoped_arm}")
+            "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>" "${scoped_arm}" "${scoped_fex_archive}")
         set_tests_properties(runtime.scoped_fex PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 420)
     endif()
 
@@ -202,7 +206,8 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         "$<BOOL:${PS5_TRACE_SCOPED_MAP}>" "--config=$<CONFIG>")
     set_tests_properties(services.scoped_map_trace PROPERTIES SKIP_RETURN_CODE 77)
 
-    add_library(feedback_metal STATIC experiments/live/scoped_feedback.mm experiments/live/scoped_block_move.mm)
+    add_library(feedback_metal STATIC experiments/live/scoped_feedback.mm experiments/live/scoped_block_move.mm
+        experiments/live/scoped_r16_upload.mm)
     set_target_properties(feedback_metal PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
     target_link_libraries(scoped_indexed_compute_test PRIVATE feedback_metal)
     target_link_libraries(scoped_copy_layout_test PRIVATE feedback_metal)

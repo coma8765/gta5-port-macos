@@ -78,6 +78,7 @@ void buffer_fill(bool vector) {
 #include "scoped_split_copy_test.hpp"
 #include "scoped_dcc_transfer_test.hpp"
 #include "scoped_block_move_test.hpp"
+#include "scoped_r16_upload_test.hpp"
 
 static int register_tests() {
     buffer_fill(false);
@@ -154,6 +155,7 @@ int main() try {
     if (register_tests()) return 1;
     mixed_copy_test();
     block_move_test();
+    r16_upload_tests::check_upload(generated_volume_shader());
     split_copy_test();
     dcc_transfer_test();
     return 0;

@@ -117,6 +117,12 @@ public:
           raster(tools && !resumed ? IndexedRasterQueue::initial() : IndexedRasterQueue{}),
           retained(std::move(renderer)) {}
 
+    // The scoped archive identity distinguishes indexed sessions. Leave
+    // the no-tools wire unchanged and never serialize compiler objects.
+    void checkpoint(auto& ar, uint32_t graphics_serial) {
+        if (tools) raster.checkpoint(ar,graphics_serial);
+    }
+
     template<class A> void checkpoint(A& ar, uint32_t sequence, uint32_t suspended) {
         bool enabled = tools.has_value();
         ar(enabled);
@@ -130,10 +136,11 @@ public:
 
     // Ordinary work must continue when the optional context observer
     // cannot prove the successor. Independent and mixed draws require it.
-    IndexedRasterQueue pending(const gpu::SubmissionCapture& capture, bool independent) const {
+    IndexedRasterQueue pending(const gpu::SubmissionCapture& capture, bool independent,
+                               const IndexedLiveInventory* inventory = nullptr) const {
         if (!tools) return {};
         try {
-            return raster.pending(capture);
+            return inventory ? raster.pending(*inventory) : raster.pending(capture);
         } catch (const gpu::Error&) {
             if (independent) throw;
             return {};
@@ -202,7 +209,7 @@ public:
     void stage(cpu::Engine& engine, const services::ScopedMap& mappings,
             const gpu::SubmissionCapture& capture, uint64_t descriptor, const ScopedIndexedPlan& plan,
             ScopedWriteSet& journal, auto&& ticks, ScopedIndexedWork& work,
-            std::span<const IndexedPassBindings> passes) const {
+            std::span<const IndexedPassBindings> passes, const IndexedCommandChain* chain = nullptr) const {
         if (passes.empty() || plan.handle || plan.offscreen_draw || plan.offscreen_dispatch ||
             !std::ranges::equal(plan.draws,passes,{},std::identity{},&IndexedPassBindings::draw))
             throw std::runtime_error("incomplete_indexed_passes");
@@ -212,7 +219,8 @@ public:
         // check. Keep descriptor padding out of the compiler input too.
         for (const auto& r : capture.resources)
             exclude_agc_descriptor(descriptor,r.address,r.bytes.size());
-        IndexedCompilerJob job(*tools,capture,plan.draws,stop);
+        IndexedCompilerJob job(*tools,capture,plan.draws,stop,
+                               chain ? chain->independent_link() : std::span<const uint32_t>{});
         const auto provider = live_indexed_provider(job,raster);
         if (!provider.draw()) throw std::runtime_error("indexed_metal_unavailable");
         stage_ordered_indexed(engine,mappings,capture,descriptor,plan,journal,ticks,work,passes,provider.draw());

@@ -33,11 +33,20 @@
 namespace ps5::runtime::live_profile {
 struct CapturedResources {
     std::vector<gpu::Resource> overflow;
+    size_t logical_collisions{};
     std::vector<gpu::BufferRange> missing;
     const char* first_failure = "missing_indexed_dependency";
     std::vector<IndexedArrayUse> arrays;
     std::vector<IndexedArrayUse> rg16;
     std::optional<gpu::BufferRange> graphics_overflow;
+    size_t first_offset{};
+    std::optional<gpu::Word> first_operation;
+
+    void require_complete() const {
+        if (missing.empty()) return;
+        const auto& range = missing.front();
+        throw gpu::Error{first_failure,first_offset,range.address,range.bytes,"resource",first_operation};
+    }
 };
 
 // Observation only. The original packets, including unsupported ones, remain
@@ -134,11 +143,22 @@ class Snapshotter {
     size_t read_budget = read_limit;
     size_t table_budget = 1ull << 20;
 
+    size_t root_offset{};
     void missing(Address base, size_t n) {
         if (!n || !absent.emplace(base, n).second) return;
         if (absent.size() > 4096) throw gpu::Error{"capture_dependency_limit", 0, base, n};
+        if (result.missing.empty()) {
+            result.first_offset = root_offset;
+            result.first_operation = submission.commands.words.at(root_offset);
+        }
         result.missing.push_back({base, n});
     }
+
+    // Joining a display chain does not extend the physical root. PS5S
+    // still requires disjoint serialized buffers, so retain any colliding
+    // backing only in the live inventory. Independent compiler inputs must
+    // remain self-contained and never use this projection.
+    bool display_chain() const { return live && live->chain && display_vm; }
 
     // Requests can be repeated, nested or partially overlapping. Never
     // merge adjacent allocations. Never authorize a read from an address
@@ -200,6 +220,12 @@ class Snapshotter {
         for (const auto* buf : {&submission.commands, &submission.vertex, &submission.fragment}) {
             if (!live && lo >= buf->address && hi - buf->address <= buf->words.size() * 4)
                 return {reinterpret_cast<const uint8_t*>(buf->words.data()) + (base - buf->address), n};
+            if (buf == &submission.commands && display_chain()) {
+                // Check the entire union as well as each individual read.
+                if (live->chain->overlaps(lo,length))
+                    throw gpu::Error{"indexed_segment_input_alias",root_offset,lo,length,"resource"};
+                continue;
+            }
             if (aliases(buf->address, buf->words.size() * 4)) {
                 missing(base, n);
                 return {};
@@ -582,8 +608,7 @@ class Snapshotter {
                     continue;
                 }
                 if (declared && declared->direct_buffers[i]) {
-                    const bool typed = (stride == 16 && d[3] == 0x5204) ||
-                        (stride == 4 && (d[3] == 0x1d22c || d[3] == 0x39fac));
+                    const bool typed = gpu::indexed_typed_storage(vertex && bank == 0x8c,stride,d[3]);
                     if (typed && d[2]) {
                         const size_t bytes = size_t(stride)*d[2];
                         if (address % 4) missing(address,bytes);
@@ -976,10 +1001,11 @@ class Snapshotter {
             // Missing controls in a partial snapshot are checked at bind time.
             if (indexed_inputs && !copy_inputs && active_buffers.empty()) {
                 const auto control = at<1>(state.sh, 0x213);
-                // A complete direct buffer bank may describe a block move.
+                // A full bank may describe a block move or volume upload.
                 // Snapshot only program evidence here. Resolve all buffer
                 // ranges after authenticating the actual compute shader.
-                if (op == 0x15 && control && control->front() == block_move_resource2 &&
+                if (op == 0x15 && control &&
+                    (control->front() == block_move_resource2 || control->front() == 0xba0) &&
                     at<2>(state.sh,0x20c) && at<16>(state.sh,0x240)) {
                     dispatch_inputs = true;
                     program(state,0x20c);
@@ -1106,6 +1132,9 @@ class Snapshotter {
             }
             const auto length = 2 + ((words.front() >> 16) & 0x3fff);
             if ((words.front() >> 30) != 3 || length > words.size()) break;
+            // Record the requesting packet before resolving its table.
+            // A nested failure remains anchored to the root indirect call.
+            if (active_buffers.empty()) root_offset = words.data()-submission.commands.words.data();
             const auto p = words.first(length);
             const auto op = (p[0] >> 8) & 255;
             if (words.size() <= after_scratch && op == 0x10)
@@ -1197,9 +1226,14 @@ public:
             }
             // A PS5S v1 resource descriptor is an address plus a byte count.
             auto size = bytes.size() + 12;
-            if (size <= available && submission.resources.size() < gpu::max_submission_resources) {
-                submission.resources.push_back({address, std::move(bytes)});
+            if (size <= available && submission.resources.size()+result.logical_collisions < gpu::max_submission_resources) {
                 available -= size;
+                const auto& cmd = submission.commands;
+                if (display_chain() && address < cmd.address+cmd.words.size()*4 &&
+                    cmd.address < address+bytes.size()) {
+                    ++result.logical_collisions;
+                    result.overflow.push_back({address,std::move(bytes)});
+                } else submission.resources.push_back({address, std::move(bytes)});
             } else {
                 if (project && !result.graphics_overflow)
                     result.graphics_overflow = gpu::BufferRange{address,bytes.size()};
@@ -1230,7 +1264,8 @@ class IndexedLiveInventory {
             std::optional<IndexedCommandChain> chain)
         : segments(std::move(chain)), frame(root), proof{descriptor,mappings.generation(),{}} {
         if (segments) {
-            if (segments->root()!=root.commands || independent || draw || dispatch)
+            if (independent) (void)segments->independent_link();
+            if (segments->root()!=root.commands || draw || dispatch)
                 throw gpu::Error{"invalid_indexed_segment_root",0};
             segments->verify(engine,mappings,descriptor);
             proof.chain=&*segments;
@@ -1241,10 +1276,7 @@ class IndexedLiveInventory {
         independent_inputs = independent;
         extra = independent ? scan.independent_dependencies(vm)
                                  : scan.display_dependencies(vm,draw,dispatch);
-        if (!extra.missing.empty()) {
-            const auto& range = extra.missing.front();
-            throw gpu::Error{extra.first_failure,draw,range.address,range.bytes,"resource"};
-        }
+        extra.require_complete();
         if (mappings.generation() != proof.generation) throw gpu::Error{"stale_scoped_mapping",0};
         gpu::validate_submission(frame);
         // Snapshotter already charged every read and checked ownership
@@ -1284,6 +1316,7 @@ public:
     std::span<const gpu::Snapshot> memory() const & { return views; }
 
     const IndexedCommandChain* chain() const { return proof.chain; }
+    bool exceeds_projection_budget() const { return extra.overflow.size() > extra.logical_collisions; }
     uint64_t descriptor() const { return proof.descriptor; }
     uint64_t mapping_generation() const { return proof.generation; }
     const std::set<IndexedOperand>& operands() const & { return proof.operands; }

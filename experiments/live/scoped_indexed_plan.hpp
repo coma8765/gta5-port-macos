@@ -28,6 +28,10 @@ struct ScopedIndexedPlan {
     std::vector<SyncStep> effects;
     ScopedSyncResult sync;
     std::vector<size_t> buffer_continuations; // Grids sharing a final partial flush and acquire.
+
+    // Without a display wait all independent draws count toward the prefix.
+    // A larger resource inventory does not imply a display suffix.
+    bool mixed_display() const { return handle && pre_wait_count; }
 };
 
 // Structural planning only. The caller must prove the register bindings,
@@ -85,7 +89,10 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             require(rest.size() >= j + 2 && rest[j] == 0xc0004600 && rest[j + 1] == event, relative + j);
             j += 2;
         }
-        require(rest.size() >= 55 && rest[j] == 0xc0081000, relative + j);
+        // Terminal user restores can separate the four events from
+        // scratch. Do not consume them here: both reducers apply the writes.
+        if (chain) j += chain->restore_words(at + relative + j);
+        require(rest.size() >= j + 47 && rest[j] == 0xc0081000, relative + j);
     };
     size_t rebind = SIZE_MAX;
     bool awaiting_flush = false, awaiting_draw = false;
@@ -117,8 +124,11 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         const size_t n = 2 + ((p[0] >> 16) & 0x3fff);
         const bool graphics_user = n <= p.size() && scoped_graphics_user_write(p.first(n));
         // A new graphics bank may begin the next draw in the same pass.
-        // Only index setup and graphics user writes may precede that draw.
-        if (awaiting_draw && !graphics_user)
+        // A compute user restore may interrupt graphics setup. The draw
+        // remains mandatory and this write cannot authorize a dispatch.
+        const bool restore_compute = p[0] == 0xc00c7600 && n < p.size() &&
+                                     p[1] == 0x240 && p[n] != 0xc0031500;
+        if (awaiting_draw && !graphics_user && !restore_compute)
             require(p[0] == 0xc0036400 || p[0] == 0xc0002f00 || p[0] == 0xc0012600 ||
                     p[0] == 0xc0001300 || p[0] == 0xc0017a00 ||
                     p[0] == 0xc0033500 || p[0] == 0xc0042700);
@@ -217,7 +227,11 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             // delayed grid. A bank restore alone grants no launch authority.
             require((!plan.handle || p[0] == 0xc0107600) && p[1] == 0x240);
             if (after_sh) {
-                if (const auto grid = delayed_grid(words.subspan(at-5))) {
+                const auto binding = words.subspan(at-5);
+                if (const auto first = leading_grid(binding)) {
+                    require(!plan.handle && delayed == SIZE_MAX);
+                    delayed = at - 5 + first;
+                } else if (const auto grid = delayed_grid(binding)) {
                     barrier(n);
                     delayed = at - 5 + grid;
                 }

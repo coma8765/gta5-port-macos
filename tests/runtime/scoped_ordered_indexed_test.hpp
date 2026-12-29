@@ -58,6 +58,50 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
         }
         pristine();
     }
+    // Move the compute clear away from the second attachment. The clipped
+    // draw must load its original nonzero pixels on the untouched half.
+    for (std::string_view mode : {"stale","commit"}) {
+        auto loaded = input;
+        const auto other = image+3*tile;
+        const auto saved = read(other,tile);
+        loaded.commands.words.at(state.offset-12) = other >> 8;
+        const auto& words = loaded.commands.words;
+        engine.write(input.commands.address,{reinterpret_cast<const uint8_t*>(words.data()),commands.size()});
+        const auto ordered = plan_scoped_indexed(loaded);
+        ScopedIndexedWork work;
+        work.launches.push_back({capture_indexed_compute(loaded,ordered.dispatches,
+            [&](auto){return state.code;}).at(0),{}});
+        pack.write(loaded,bindings,{});
+        auto provider = generated_metal_provider(pack.root,pack.pins,IndexedRasterQueue::initial());
+        const std::vector<uint8_t> before(tile,0x53);
+        engine.write(image,before);
+        ScopedWriteSet journal(engine,mappings,loaded,descriptor);
+        stage_ordered_indexed(engine,mappings,loaded,descriptor,ordered,journal,[]{return 0ull;},
+                              work,bindings,provider.draw());
+        check(read(image,tile)==before && read(other,tile)==saved && !read(label,8).front());
+        std::vector<uint8_t> result(tile);
+        journal.read_ordered_image(image,result);
+        for (size_t i=0; i<tile; i+=4) {
+            if (i%linear.row_bytes < linear.row_bytes/2)
+                check(!result[i] && result[i+1]==255 && !result[i+2] && result[i+3]==255);
+            else for (size_t j=0;j<4;++j) check(result[i+j]==before[i+j]);
+        }
+        if (mode=="stale") {
+            engine.write(image+tile-1,std::array<uint8_t,1>{1});
+            try { journal.commit(); throw std::runtime_error("accepted_stale_bgra_load"); }
+            catch (const std::runtime_error& e) { check(std::string_view(e.what())=="stale_scoped_write_target"); }
+            check(read(image+tile-1,1).front()==1 && read(other,tile)==saved && !read(label,8).front());
+        } else {
+            journal.commit();
+            check(read(image,tile)==result && read(other,4)==std::vector<uint8_t>({0,0,255,255}) &&
+                  read(label,8).front()==31);
+        }
+        for (auto r : {packed.color,packed.keys,linear.color,gpu::BufferRange{label,8}})
+            engine.write(r.address,std::vector<uint8_t>(r.bytes));
+        engine.write(other,saved);
+        engine.write(input.commands.address,commands);
+        pristine();
+    }
     pack.write(input,bindings,{});
     auto raster = IndexedRasterQueue::initial();
     const auto& inherited = raster.inherited(input);

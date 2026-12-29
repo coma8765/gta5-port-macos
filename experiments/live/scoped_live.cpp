@@ -36,6 +36,7 @@
 #include "scoped_indexed.hpp"
 #include "scoped_image_copy.hpp"
 #include "scoped_queue.hpp"
+#include "scoped_compute_submission.hpp"
 #include "scoped_automatic.hpp"
 #include "../gpu/save.hpp"
 #include "scoped_entry.hpp"
@@ -222,7 +223,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
              const services::ScopedProcess& process, const content::Tree& tree,
              const content::Application& application, Progress& progress,
              const std::atomic_bool& interrupted, const Checkpoints& options, const SessionHeap& layout,
-             Window* host) {
+             Window* host, const std::optional<IndexedCompilerTools>& indexed_tools) {
     using scoped_detail::check;
     std::optional<ScopedCpuTiming> timing;
     if (options.skip_draw_flips || ScopedCpuTiming::enabled()) timing.emplace(progress.calls, progress.indexed_flips, progress.chain_flips);
@@ -258,7 +259,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedAudio audio;
     services::ScopedAjm ajm;
     services::ScopedPad pad;
-    // Checkpoint replay must never consume external events or host timestamps.
+    // Leave the pad unbound while the archive is being validated.
     if (host && !options.enabled()) pad.bind(host->pad_source());
     auto& menu = progress.menu;
     if (menu.enabled()) pad.bind([&] { return window_pad_input(menu.buttons()); });
@@ -297,7 +298,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::Counter counter;
     services::Heap heap;
     std::stop_source file_stop;
-    const auto indexed_tools = indexed_live_tools();
     IndexedLiveQueue indexed_queue(indexed_tools,bool(options.load),file_stop.get_token(),
                                    live_mixed_renderer(indexed_tools));
     services::GuestFiles files(tree, file_stop.get_token());
@@ -452,6 +452,25 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         ScopedChainState state;
     };
     std::optional<Parked> parked;
+    std::optional<ScopedComputeSubmission> pending_compute;
+    auto resume_compute = [&] {
+        if (!pending_compute || !pending_compute->ready(engine,mappings)) return;
+        auto owned = [&](uint64_t at,uint64_t bytes,bool code) {
+            return owns_shader_range(engine,mappings,heap,plan,at,bytes,code);
+        };
+        ScopedSyncResult result;
+        auto ticket=completions.reserve();
+        completions.publish(ticket,[&] {
+            result=pending_compute->execute(engine,mappings,shaders,owned,clock_ticks);
+        });
+        pending_compute.reset();
+        progress.retired_releases+=result.releases;
+        progress.retired_waits+=result.waits;
+        progress.retired_acquires+=result.acquires;
+        ++progress.retired_submissions;
+        progress.submission="compute";
+        session.waits.wake();
+    };
     auto execute_segment = [&](ScopedCommandChain chain, gpu::SubmissionCapture& capture,
                                uint64_t descriptor, ScopedChainState state) {
         auto pending_registers = queue_registers;
@@ -546,6 +565,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         ar(video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json, json_init,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches);
+        if (!options.native_checkpoint) indexed_queue.checkpoint(ar,progress.serials[0]);
         if (options.render) ar(suspended_serial);
         if (options.native_checkpoint) {
             if (pending) throw std::runtime_error("checkpoint_pending_dispatch");
@@ -582,6 +602,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (!load && thread_pad.active()) throw std::runtime_error("checkpoint_active_thread_pad");
         if (!load && ngs2.lookup(services::Ngs2::system_handle))
             throw std::runtime_error("checkpoint_active_ngs2");
+        if (pending_compute) throw std::runtime_error("checkpoint_pending_compute");
         if (parked) throw std::runtime_error("checkpoint_pending_scoped_rewind");
         if (json_init.active()) throw std::runtime_error("checkpoint_pending_json_allocator");
         if (notifications.active()) throw std::runtime_error("checkpoint_pending_np_callback");
@@ -624,6 +645,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (options.submissions && options.submissions < progress.retired_submissions) ||
             (options.before_event && options.before_event <= progress.events))
             throw std::runtime_error("checkpoint_trigger_passed");
+        if (options.interactive_resume(host != nullptr)) pad.bind(host->resume_pad_source());
     }
     auto comparisons = ScopedCompareProgress::open();
     if (validation) {
@@ -640,6 +662,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     }
     while (!interrupted && !cancelled) {
         if (validation) validation->boundary();
+        if (pending_compute) resume_compute();
         if (parked) resume_graphics();
         if (menu.complete() || (options.skip_draw_flips && skipped == options.skip_draw_flips)) return;
         if (save_pending && options.native_checkpoint && options.submissions &&
@@ -668,6 +691,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         const auto preserved = validation ? ScopedValidation::sample_preserved(
             engine, event.thread, event.exit, dispatched) : std::nullopt;
         // Direct guest stores can release the tail between two service calls.
+        if (pending_compute) resume_compute();
         if (parked) resume_graphics();
         if (menu.complete() || (options.skip_draw_flips && skipped == options.skip_draw_flips)) return;
         pending.reset();
@@ -945,6 +969,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
                 const auto& words = capture.commands.words;
                 using Work = ScopedQueueWork;
+                if (pending_compute && capture.queue_id==pending_compute->queue())
+                    throw std::runtime_error("pending_scoped_compute_queue");
+                bool deferred_compute=false;
                 const auto work = observe_submission(progress.stream, "classify", &capture, [&] {
                     return scoped_queue_work(capture, video.fresh_graphics());
                 });
@@ -984,6 +1011,24 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         progress.submission = "registers_and_releases";
                     });
                     break;
+                case Work::compute_dispatch: {
+                    ScopedComputeSubmission job(engine,mappings,shaders,capture,descriptor,owned,clock_ticks);
+                    if (job.ready(engine,mappings)) {
+                        complete_offscreen([&] { result=job.execute(engine,mappings,shaders,owned,clock_ticks); });
+                        progress.submission="compute";
+                    } else {
+                        // A stream currently records one synchronous retirement.
+                        // Do not claim it can replay a cross-queue dependency.
+                        if (progress.stream || pending_compute)
+                            throw std::runtime_error("unsupported_deferred_compute_queue");
+                        complete_offscreen([&] {
+                            result.releases=job.defer(engine,mappings);
+                        });
+                        pending_compute.emplace(std::move(job));
+                        deferred_compute=true;
+                    }
+                    break;
+                }
                 case Work::sync:
                     complete_offscreen([&] {
                         result = execute_scoped_sync(engine, mappings, capture, clock_ticks, descriptor,
@@ -1089,7 +1134,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
                 ++serial;
                 if (compute || agr) ++progress.fallback_calls;
-                if (parked) progress.submission = "waiting_for_rewind";
+                if (deferred_compute) progress.submission="waiting_for_compute";
+                else if (parked) progress.submission = "waiting_for_rewind";
                 else {
                     ++progress.retired_submissions;
                     if (progress.stream) progress.stream->retire();
@@ -1135,7 +1181,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                     context.worker.top, json_stub, image, json, nid, process.compiled_sdk);
                             return h.dispatch(nid, memory, r, context.error_slot, &media, &json);
                         } else if constexpr (std::is_same_v<Provider, services::Batch4>) {
-                            if (nid == Provider::imports[Provider::Fuse].nid) {
+                            if (Provider::index(nid) == Provider::Fuse) {
                                 check(agc.initialized(), "invalid_agc_setup");
                                 services::ScopedFusionStorage storage{engine, vm, direct, mappings, shaders};
                                 const auto status = services::fuse_shader(memory, r, shaders,
@@ -1775,6 +1821,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         const auto libc = read_planned_module(*tree, path, remaining);
         if (!image || !libc) throw std::runtime_error("missing_scoped_module");
         services::NativeObjects objects(*libc, object_base);
+        const auto indexed_tools = indexed_live_tools();
         checkpoint::Hash hash;
         auto module = [&](std::string_view name, const auto& data) {
             if (options.enabled() && data) {
@@ -1799,6 +1846,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             else hash.string("PS5STATE/4/scoped-abi2/services43-np-callbacks/unicorn-2.1.4/x86_64");
             if (options.render) hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
+            if (!options.native_checkpoint && indexed_tools) hash.string("indexed-raster-v1");
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");
@@ -1832,7 +1880,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         try {
             if (!options.prepare_only)
                 execute(*engine, plan, startup, objects, cxx, process, *tree, application, progress,
-                        interrupted, options, layout, host);
+                        interrupted, options, layout, host, indexed_tools);
         } catch (...) {
             if (progress.menu.enabled()) engine->profile_frame(progress.menu.sequence);
             // A failed seal cannot replace the session failure.

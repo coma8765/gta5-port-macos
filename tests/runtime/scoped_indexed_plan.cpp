@@ -681,7 +681,7 @@ int main() try {
             return input;
         };
         const auto split = plan_scoped_indexed(mixed_run(482));
-        check(split.pre_wait_count == 482 && split.draws.size() == 484 &&
+        check(split.mixed_display() && split.pre_wait_count == 482 && split.draws.size() == 484 &&
               split.draws[481] < split.render_wait && split.draws[482] > split.render_wait);
         auto input = mixed_run(4094);
         check(scoped_feedback_offsets(input,&independent_inputs) == std::pair<size_t,size_t>{0,0});
@@ -714,7 +714,17 @@ int main() try {
             invalid(changed);
         };
         corrupt(33,gpu::generic_vertex_budget / 6); // unresolved UC still costs expanded indices
-        corrupt(53,0x240); // compute bank between draws
+        corrupt(53,0x240); // not a complete compute user restore
+        {
+            auto changed=input;
+            auto& pending=changed.commands.words;
+            pending.resize(55);
+            pending.insert(pending.end(),{0xc00c7600,0x240});
+            pending.resize(69);
+            invalid(changed); // restore cannot replace the pending draw
+            pending.insert(pending.end(),{0xc0031500,1,1,1,0x41});
+            invalid(changed); // no launch between the graphics bank and draw
+        }
         corrupt(55,0xc0064900); // release inside an unfinished draw run
         corrupt(wait-6,0x40000000);
         corrupt(wait,0xc0021019);
@@ -847,10 +857,53 @@ int main() try {
         check(scoped_feedback_offsets(input,&independent_inputs) == std::pair<size_t,size_t>{0,0});
         check(independent_inputs);
         const auto ordered = plan_scoped_indexed(input);
+        check(!ordered.mixed_display() && ordered.pre_wait_count == ordered.draws.size());
         check(!ordered.handle && !ordered.sync.interrupt && !ordered.offscreen_draw &&
               ordered.draws == std::vector<size_t>{first,second} &&
               ordered.dispatches == std::vector<size_t>{grid} &&
               ordered.sync.waits == 3 && ordered.sync.acquires == 4 && ordered.sync.releases == 4);
+        {
+            // Move only the final scratch unit and releases into a physical
+            // child. User restores must survive reduction but not alter draws.
+            auto joined=input;
+            auto& words=joined.commands.words;
+            constexpr uint32_t child=0x37000000;
+            const auto at=second+5+8;
+            std::vector<uint32_t> restore{0xc00c7600,0x240};
+            restore.resize(14,29);
+            restore.insert(restore.end(),{0xc0017600,12,31,0xc0017600,0x8c,37});
+            words.insert(words.begin()+at,restore.begin(),restore.end());
+            for (auto j : {14,20,28,31})
+                words[at+restore.size()+j]=child+4*(restore.size()+1);
+            words.insert(words.end()-8,{0xc0064900,0x528,0x60000000,label+8,0,0,0,0});
+            std::vector<uint32_t> link{0xc00c3f00,1,0,0,0,0,0,0,child,0,uint32_t(words.size()-at),0,0,0};
+            auto scan=[&]() {
+                const auto chain=IndexedCommandChain::compiler_tail(joined.commands,link);
+                return scoped_detail::scan_indexed(joined,false,nullptr,&chain);
+            };
+            const auto restored=scan();
+            check(restored.draws==ordered.draws && restored.dispatches==ordered.dispatches &&
+                  !restored.handle && restored.sync.waits==3 && restored.sync.releases==5);
+            indexed_detail::Bank final;
+            std::vector<IndexedPassBindings> passes;
+            scoped_indexed_draws(joined,0,0,0,0,0,&final,restored.dispatches,nullptr,&passes);
+            check(passes.size()==2 && passes.back().sh.at(12)==23 && final.at(12)==31 &&
+                  final.at(0x8c)==37 && final.at(0x240)==29);
+            auto bad=[&](uint32_t& field,uint32_t value) {
+                auto old=field;
+                field=value;
+                bool caught=false;
+                try { (void)scan(); } catch (const gpu::Error&) { caught=true; }
+                field=old;
+                check(caught);
+            };
+            bad(link[8],child+256);
+            bad(link[10],link[10]-1);
+            bad(link[11],1);
+            bad(words[at+1],0x213);
+            bad(words[at+15],8);
+            bad(words[at+restore.size()+31],child);
+        }
         for (auto at : {first+9, first+11, grid+1, second+6}) {
             auto invalid = input;
             invalid.commands.words[at] = 0;

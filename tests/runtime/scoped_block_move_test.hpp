@@ -140,7 +140,7 @@ void block_move_test() {
            "invalid_block_move_bounds");
     reject([&]{ block_move_grid(0,64,std::array<W,4>{1,9,UINT32_MAX,0},map,70,77); },
            "invalid_block_move_bounds");
-    for (std::string_view mode : {"collision","bounds","budget","stale","valid"}) {
+    for (std::string_view mode : {"collision","bounds","budget","traffic","stale","valid"}) {
         auto indices=map;
         if (mode=="collision") indices[1]=indices[0];
         if (mode=="bounds") indices[1]=UINT32_MAX;
@@ -149,8 +149,8 @@ void block_move_test() {
         auto work=prepare();
         ScopedWriteSet journal(*host,mappings,frame,base+512);
         auto stage=[&]{work.stage(*host,mappings,frame,journal,grids[0]);};
-        if (mode=="budget") {
-            work.budget=work.launches[0].move->bytes-1;
+        if (mode=="budget" || mode=="traffic") {
+            (mode=="budget" ? work.budget : work.move_budget)=work.launches[0].move->bytes-1;
             reject(stage,"block_move_budget");
             check(work.next==0 && read()==original);
             continue;
@@ -172,7 +172,11 @@ void block_move_test() {
             host->write(table,bytes(std::array<W,9>{}));
             journal.stage(table,bytes(map));
         }
+        const auto move_bytes=work.launches[0].move->bytes;
+        work.budget=move_bytes;
+        work.move_budget=move_bytes;
         stage();
+        check(work.budget==move_bytes-original.size() && !work.move_budget);
         check(work.next==1 && read()==original);
         auto result=original;
         journal.read_ordered_image(target,result);

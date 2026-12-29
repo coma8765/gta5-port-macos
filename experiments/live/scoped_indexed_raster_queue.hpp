@@ -10,6 +10,7 @@
 #include "scoped_resources.hpp"
 #include "gpu/buffer_view.hpp"
 #include "gpu/submission.hpp"
+#include <array>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -38,6 +39,42 @@ public:
         };
         state.cx.insert(initial_scissors.begin(),initial_scissors.end());
         return state;
+    }
+
+    // indexed-raster-v1 stores only values in ascending CX register order.
+    // No register addresses or variable-size containers come from the file.
+    // An unknown history stays unknown until a verified suspend.
+    void checkpoint(auto& ar, uint32_t graphics_serial) {
+        auto next = initial();
+        std::array<uint32_t,31+initial_scissors.size()> values{};
+        bool known = !cx.empty();
+        uint32_t saved = known ? serial : graphics_serial;
+        auto require = [](bool ok) {
+            if (!ok) throw std::runtime_error("invalid_indexed_raster_checkpoint");
+        };
+        require(next.cx.size()==values.size());
+        if (!ar.loading() && known) {
+            require(cx.size()==values.size());
+            size_t i = 0;
+            for (const auto& [reg,value] : cx) {
+                require(next.cx.contains(reg));
+                values[i++] = value;
+            }
+        }
+        ar(known,saved,values);
+        require(saved==graphics_serial);
+        if (known) {
+            size_t i = 0;
+            for (auto& entry : next.cx) {
+                require(saved || values[i]==entry.second);
+                entry.second = values[i++];
+            }
+            next.serial = saved;
+        } else {
+            for (auto value : values) require(!value);
+            next = {};
+        }
+        if (ar.loading()) *this = std::move(next);
     }
 
     // Only values for the fixed register bank are transferable. Unknown

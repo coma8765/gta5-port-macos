@@ -2582,6 +2582,25 @@ bool generated_arm_available([[maybe_unused]] bool checked_plan) {
 
 bool FexExecutor::primary_execution() const { return impl->primary_execution; }
 
+bool fexcore_checkpoint_available() {
+#if defined(PS5_HAS_COLD_COMPILER) && !defined(PS5_FEX_REPLAY)
+    return fexcore_primary_available();
+#else
+    return false;
+#endif
+}
+
+// Called on a paused engine after its resident register bank was spilled.
+// Only ordinary checked primary execution has no additional owner to restore.
+bool FexExecutor::checkpoint_ready() const {
+#if defined(PS5_HAS_COLD_COMPILER) && !defined(PS5_FEX_REPLAY)
+    return impl->primary_execution && impl->hooks.guest && !impl->aot &&
+           !impl->cold_owner && !impl->inversion && !impl->pending && !impl->jump_recovery;
+#else
+    return false;
+#endif
+}
+
 bool FexExecutor::enable_coverage(uint64_t sequence) {
     if (!impl->coverage_after || sequence < *impl->coverage_after) return false;
     // A diagnostic sample must probe even historically unprofitable PCs.

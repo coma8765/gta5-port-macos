@@ -12,8 +12,9 @@ void require(bool ok) {
     if (!ok) throw std::runtime_error("checkpoint_roundtrip_failed");
 }
 
-auto prepare() {
-    auto engine = cpu::unicorn();
+auto prepare(bool fex) {
+    auto engine = fex ? cpu::fexcore() : cpu::unicorn();
+    if (fex) cpu::enable_native_instruction_guard(*engine);
     engine->map(0x1000, 4096, 5);
     engine->map(0x4000, 49152, 6);
     engine->map_tail(0x10000, 7);
@@ -31,8 +32,10 @@ std::string read_file(const std::string& path) {
 }
 }
 
-int main() try {
-    auto cold = prepare();
+int main(int argc, char** argv) try {
+    const bool fex = argc == 2 && std::string_view(argv[1]) == "--checked-fex";
+    require(argc == 1 || fex);
+    auto cold = prepare(fex);
     cold->protect_data(0x8000, 16384, 4);
     cold->map(0x40000, 4096, 0);
     // Adjacent dynamic mappings share backend storage on restore but
@@ -75,6 +78,28 @@ int main() try {
         require(engine.memory().write(hole, middle) == cpu::CopyResult::unmapped);
     };
     check_split(*cold);
+    constexpr uint64_t device = 0x80000;
+    auto check_device = [&](cpu::Engine& engine) {
+        Page bytes;
+        for (auto at : {device,device+2*page}) {
+            require(engine.gpu_readable(at,page) && engine.gpu_writable(at,page));
+            require(engine.memory().read(at,bytes) == cpu::CopyResult::protected_access);
+            require(engine.memory().write(at,middle) == cpu::CopyResult::protected_access);
+            engine.read(at,bytes);
+            require(bytes == (at == device ? left : right));
+        }
+        require(!engine.gpu_readable(device,3*page));
+        require(!engine.gpu_writable(device+page,page));
+        require(engine.memory().read(device+page,bytes) == cpu::CopyResult::unmapped);
+    };
+    if (fex) {
+        cold->map_gpu_only(device,3*page);
+        cold->write(device,left);
+        cold->write(device+page,middle);
+        cold->write(device+2*page,right);
+        cold->unmap_data(device+page,page);
+        check_device(*cold);
+    }
     cold->create({0x1000, 0x8888, 0x4000});
     auto run = [](cpu::Engine& engine) {
         auto exit = engine.run(0, 10000, std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -89,7 +114,7 @@ int main() try {
     char dir[] = "cpu-checkpoint-XXXXXX";
     require(mkdtemp(dir));
     const auto first = std::string(dir) + "/first", second = std::string(dir) + "/second";
-    auto restored = prepare();
+    auto restored = prepare(fex);
     checkpoint::Archive{}.save(first.c_str(), {}, [&](auto& ar) { cold->checkpoint_state(ar); });
     checkpoint::Archive{}.load(first.c_str(), {}, [&](auto& ar) { restored->checkpoint_state(ar); });
     checkpoint::Archive{}.save(second.c_str(), {}, [&](auto& ar) { restored->checkpoint_state(ar); });
@@ -99,7 +124,7 @@ int main() try {
     const auto trial = std::string(dir) + "/trial";
     checkpoint::Archive{true}.save(trial.c_str(), {}, [&](auto& ar) { cold->checkpoint_state(ar); });
     require(read_file(first) == read_file(trial));
-    auto larger = prepare();
+    auto larger = prepare(fex);
     checkpoint::Archive{true}.load(first.c_str(), {}, [&](auto& ar) { larger->checkpoint_state(ar); });
     check_split(*larger);
     unlink(trial.c_str());
@@ -109,6 +134,34 @@ int main() try {
         catch (const std::runtime_error& e) { require(e.what() == reason); return; }
         throw std::runtime_error("checkpoint_limit_not_enforced");
     };
+    if (fex) {
+        check_device(*restored);
+        restored->protect_data(device, page, 6);
+        Page bytes;
+        require(restored->memory().read(device,bytes) == cpu::CopyResult::ok && bytes == left);
+        restored->map_gpu_only(device+page,page);
+        restored->read(device+page,bytes);
+        require(bytes == Page{});
+        restored->unmap_data(device+page,page);
+        restored->protect_gpu_only(device,page);
+        check_device(*restored);
+        auto plain = prepare(false);
+        rejects("checkpoint_cpu_mismatch", [&] {
+            checkpoint::Archive{}.load(first.c_str(), {}, [&](auto& ar) { plain->checkpoint_state(ar); });
+        });
+        rejects("checkpoint_requires_fresh_engine", [&] {
+            checkpoint::Archive{}.load(first.c_str(), {}, [&](auto& ar) { restored->checkpoint_state(ar); });
+        });
+        bool published{};
+        const cpu::GpuWriteRange fence{base,page};
+        require(cold->defer_gpu_writes({&fence,1}, [&] { published = true; }));
+        rejects("unsupported_checkpoint_engine_state", [&] {
+            checkpoint::Archive{}.save(trial.c_str(), {}, [&](auto& ar) { cold->checkpoint_state(ar); });
+        });
+        require(!published);
+        cold->finish_gpu_writes();
+        require(published);
+    }
     // Reuse the generated backend/version and tail fields. Stop parsing
     // before restore so the size checks need no multi-GiB host allocation.
     const auto valid = read_file(first);
@@ -119,7 +172,7 @@ int main() try {
         const uint64_t mapping_cap = (extended ? 4ull : 2ull) << 30;
         const uint64_t count_cap = extended ? 262144 : 131072;
         auto load = [&] {
-            auto target = prepare();
+            auto target = prepare(fex);
             checkpoint::Archive{extended}.load(trial.c_str(), {}, [&](auto& ar) { target->checkpoint_state(ar); });
         };
         // Sparse oversized files must fail the stat check before allocation.
@@ -171,7 +224,7 @@ int main() try {
     restored->protect_data(0x54000, 16384, 4);
     require(restored->memory().write(0x50000, tail) == cpu::CopyResult::ok);
     require(restored->memory().write(0x54000, tail) == cpu::CopyResult::protected_access);
-    auto incompatible = prepare();
+    auto incompatible = prepare(fex);
     incompatible->write(0x1000, tail);
     bool mismatch = false;
     try {

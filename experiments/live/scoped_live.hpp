@@ -40,6 +40,13 @@ struct Checkpoints {
     }
 
     bool enabled() const { return load || save || observe; }
+    // Only a windowed continuation may start consuming fresh host input.
+    // Retries keep their output path and must reproduce the same prefix.
+    bool interactive_resume(bool windowed) const {
+        return windowed && !native_checkpoint && load && !save && !observe && !failure && !expected_prefix &&
+               !capture && !gpu_directory && !prepare_only && !until_submission &&
+               !skip_draw_flips && !menu.enabled();
+    }
     bool legacy_checkpoint() const { return enabled() && !native_checkpoint; }
     bool automatic_direct{};
     bool expanded_shader_registry() const { return automatic_direct || large_mappings; }

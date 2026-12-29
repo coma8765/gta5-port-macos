@@ -7,6 +7,14 @@
 #include <cstring>
 
 namespace ps5::gpu {
+// Direct, tightly packed read buffers. Storage reads use the entire
+// declared range, independent of the selected vertex attribute interval.
+inline bool indexed_typed_storage(bool vertex, Word stride, Word format) {
+    return (stride == 16 && format == 0x5204) ||
+           (stride == 4 && (format == 0x1d22c || format == 0x39fac)) ||
+           (vertex && stride == 8 && format == 0x4022c);
+}
+
 // Capture only. ShaderUserData records offsets in dwords relative to the
 // current stage's user bank. Two neighboring V# words are not a pointer.
 struct IndexedFetchLayout {

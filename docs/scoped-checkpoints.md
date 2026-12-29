@@ -21,6 +21,44 @@ Load alone continues through the ordinary dispatcher and returns its usual
 status, including 1 for a runtime failure. A run that stops before a requested
 trigger reports the real stop. A file that already exists is never replaced.
 
+## Repeating an indexed submission
+
+Use the same CPU selection, mapping profile and indexed compiler configuration
+for save and load. The default checkpoint backend remains Unicorn. A checked
+FEX build with no generated ARM owner can opt in with `--experimental-fexcore`.
+The ordinary ARM64-first launch path is unchanged.
+
+```sh
+build/ps5_live "$GAME" --execute-session --experimental-fexcore --extended-mappings \
+  --checkpoint-after-submission "$RETIRED" --checkpoint-save "$STATE/before.ps5state"
+build/ps5_live "$GAME" --execute-session --experimental-fexcore --extended-mappings \
+  --checkpoint-load "$STATE/before.ps5state"
+```
+
+Keep any shader library and exporter arguments on both commands. Choose a
+successful retirement before the rejection. After fixing and replaying the
+archived packet, load the same state to exercise the live queue again. To
+advance the boundary, add a larger absolute retirement count and a fresh
+save path to the load command.
+
+Indexed compiler sessions record the graphics queue serial and the verified
+raster registers. Unknown history stays unknown. The indexed archive identity
+excludes older sessions lacking these fields. Archives without indexed tools
+retain their previous layout. Checked FEX restores guest registers and shared
+memory into a fresh engine and rebuilds host translations. The CPU version
+field rejects loads across backends.
+
+## Continuing in a window
+
+Prefix a load-only session with `--window` to continue with keyboard input.
+After the archive and worker slots validate, the window clears held keys and
+queued input. Release and press any keys held during loading. New controller
+samples use the ordinary live timestamps. No host events are restored.
+
+Headless loads, saves, failure retries, checkpoint observation and GPU capture
+remain independent of the window controller. Use the headless mode for a
+repeatable baseline. An interactive continuation cannot be saved again.
+
 ## Native automatic checkpoints
 
 Use a qualified generated ARM64 owner with checked FEX in headless automatic
@@ -196,8 +234,9 @@ provide a guest save format. An in-process copy-on-write snapshot would
 retain backend resources and depend on the same executable. This version
 uses disk snapshots so a new process can reconstruct those resources.
 
-Ordinary boundaries require a paused scoped Unicorn dispatcher with no
-outstanding native GPU work. No FEX, Rosetta, native block execution,
+Legacy checkpoint boundaries require a paused Unicorn or checked primary FEX dispatcher
+with no outstanding GPU work. Unsupported modes include generated ARM owners,
+cold compilation, FEX AOT, inversion, Rosetta, native block execution,
 external controller sources, asynchronous Metal queues or mid-instruction
 snapshots. Limits include 65 CPU contexts, 2 GiB of guest mappings, 131072
 mapping records and a 3 GiB file. Other launch modes keep their existing
@@ -217,7 +256,7 @@ remain readable. Older binaries reject counters above 64. On resume, the
 loader checks worker addresses, identities, active counts and errno slots
 before recycling any mapping. The generated `runtime.scoped_recycle_live`
 test saves during worker 80 and verifies the remaining guest joins against
-a cold launch. Only Unicorn supports restoring a snapshot.
+a cold launch.
 
 For larger workloads, pass `--extended-mappings` with `--execute-session`
 or its `--execute-scoped` alias. On a fresh launch the secondary heap grows

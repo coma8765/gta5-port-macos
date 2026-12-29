@@ -76,7 +76,7 @@ inline void stage_dcc_copy(ScopedWriteSet& journal, const services::ScopedMap& m
         require_copy_mapping(mappings, r, offset, stage);
         std::vector<uint8_t> data(r.bytes);
         if (output) journal.read_wave_range(r.address, data, true);
-        else journal.read_ordered_image(r.address, data);
+        else journal.read_dcc_copy_source(r.address, data, r.address==op.source.keys.address);
         return data;
     };
     const auto source = read(op.source.color, false, "dcc_source_color");
@@ -112,12 +112,24 @@ inline void stage_dcc_copy(ScopedWriteSet& journal, const services::ScopedMap& m
         journal.closed=false;
         return;
     }
-    auto target = read(op.target.color, true, "dcc_target_color");
-    auto metadata = read(op.target.keys, true, "dcc_target_keys");
+    const auto initial = read(op.target.color, true, "dcc_target_color");
+    const auto initial_keys = read(op.target.keys, true, "dcc_target_keys");
+    auto target = initial;
+    auto metadata = initial_keys;
     apply_dcc_copy(op, source, keys, target, metadata);
     const auto first=journal.writes.size();
-    journal.stage_dense_image(op.target.color.address, target);
-    journal.stage_wave_image(op.target.keys.address, metadata);
+    // Retained array outputs share the journal's attachment ceiling.
+    // Keep the independent batch copy limit, including both planes, and
+    // leave the dense compute allowance for producers and their refills.
+    if (target.empty() || target.size()>(4u<<20) || target.size()%65536 ||
+        op.target.color.address%65536 || metadata.empty() || metadata.size()>(4u<<20) ||
+        op.target.keys.address%256 || bytes>(64u<<20)-journal.attachment_bytes-journal.captured_bytes)
+        throw std::runtime_error("invalid_scoped_attachment");
+    journal.attachment_bytes+=bytes;
+    journal.begin();
+    journal.append(op.target.color.address,target,false,true,nullptr,initial);
+    journal.begin();
+    journal.append(op.target.keys.address,metadata,false,true,nullptr,initial_keys);
     journal.dcc_transfers.emplace(op.target.color.address,ScopedWriteSet::DccTransfer{
         first,first+1,op.mip_offset,op.mip_bytes,op.slice_bytes});
     budget-=bytes;
@@ -157,11 +169,17 @@ inline void stage_linear_transfer(ScopedWriteSet& journal, const ScopedCopyShade
     if (bytes>(4u<<20) || bytes>budget)
         throw gpu::Error{"scoped_copy_batch_budget",shader.dispatch_offset,0,bytes,"target_slice"};
     std::vector<uint8_t> data(bytes);
-    journal.read_ordered_image(from,data);
+    journal.read_copy_slice(from,data,shader.dispatch_offset);
     if (rg) {
         const auto surface=gpu::color_tiles(to,w,h,gpu::TiledPixelFormat::rg16_float);
         journal.stage_rg16_transfer(surface,feedback_tile(surface,data));
-    } else journal.stage_dense_image(to,data);
+    } else {
+        // Full linear R8 stores cover the complete aligned slice. Reuse
+        // the same reservation, tile checks and ordered forwarding as a
+        // standard copy without granting a larger destination view.
+        journal.check_standard_view({to,bytes},shader.dispatch_offset);
+        journal.stage_standard_slice(to,data);
+    }
     budget-=bytes;
 } catch (...) { journal.discard(); throw; }
 
@@ -184,7 +202,7 @@ inline void stage_image_copy(cpu::Engine& engine, const services::ScopedMap& map
     budget -= op.target.slice_pitch;
     const auto out = op.target.address + op.layer * op.target.slice_pitch;
     std::vector<uint8_t> source(op.source.slice_pitch), target(op.target.slice_pitch);
-    journal.read_ordered_image(op.source.address, source);
+    journal.read_copy_slice(op.source.address,source,shader.dispatch_offset);
     if (!engine.gpu_readable(out, target.size()) ||
         engine.memory().read(out, target) != cpu::CopyResult::ok)
         throw std::runtime_error("unreadable_scoped_copy_image");

@@ -18,4 +18,14 @@ inline size_t delayed_grid(std::span<const uint32_t> words) {
     return p[0] == 0xc0004600 && p[2] == 0xc0004600 && p[4] == 0xc0004600 &&
            p[6] == 0xc0004600 && p[8] == 0xc0081000 ? grid : 0;
 }
+
+// A direct launch may precede the next program's independent binding
+// and full barrier. Both launches still require fresh register evidence.
+inline size_t leading_grid(std::span<const uint32_t> words) {
+    constexpr size_t launch = 5 + 18;
+    if (words.size() < launch + 5 || words[0] != 0xc0036300 ||
+        words[5] != 0xc0107600 || words[6] != 0x240 || words[launch] != 0xc0031500)
+        return 0;
+    return delayed_grid(words.subspan(launch + 5)) ? launch : 0;
+}
 }
