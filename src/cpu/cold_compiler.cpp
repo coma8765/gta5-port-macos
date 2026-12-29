@@ -63,6 +63,7 @@ struct Block {
     struct Link { uint64_t pc{}; Block* block{}; };
     Link links[2]{};
     unsigned replace{};
+    bool load_tail{};
     CheckedProfile::Site* site{};
     bool indirect() const { return edge==Edge::indirect || edge==Edge::call_reg || edge==Edge::ret; }
 };
@@ -580,7 +581,7 @@ struct Builder {
             return m.length;
         }
         if (modrm<0xc0) {
-            // A data operand is a separate block. A failed proof cannot
+            // A data operand starts a block. A failed proof cannot
             // skip a prior register change or replay a completed store.
             if (b.count || (op!=0x8b && op!=0x89 && op!=0x8d)) return 0;
             auto m=decode_operand(s);
@@ -643,6 +644,45 @@ struct Builder {
         return i;
     }
 
+    void register_tail(Block& b, FexMemory& mem, Fetch& fetch) {
+        const auto& m=b.operand;
+        if (b.count!=1 || b.edge!=Edge::fallthrough || b.flags!=Flags::none || b.vector ||
+            !m.length || m.store || m.lea || m.arithmetic || m.compare) return;
+        if (m.opcode!=0x8a && m.opcode!=0x8b && m.opcode!=0x63 &&
+            !(m.extended && (m.opcode==0xb6 || m.opcode==0xb7 || m.opcode==0xbe || m.opcode==0xbf))) return;
+
+        // Preserve the original cancellation point after committing the
+        // load. A non-looping leaf normally returns X3 (zero). Return one
+        // only for a cut here, before any suffix result or flag is live.
+        const unsigned start=used;
+        word(0x08dffc8b); // LDARB W11,[X4]
+        word(0x3400006b); // CBZ W11,tail
+        word(0xd2800020); // MOV X0,#1
+        word(0xd65f03c0); // RET
+        Block tail;
+        tail.count=1; // instruction() isolates memory, stack and vector ops.
+        tail.end=b.end;
+        while (tail.count<max_insns) {
+            const unsigned at=used;
+            const auto n=instruction(tail,fetch.at(mem,tail.end));
+            if (!n) { used=at; break; }
+            // Leave control-flow blocks intact, including hot register
+            // backedges. Never make a RAM read part of an emitted loop.
+            if (tail.edge!=Edge::fallthrough || tail.operand.length || tail.vector) {
+                used=start;
+                return;
+            }
+            ++tail.count;
+            tail.end+=n;
+        }
+        if (tail.count==1 || tail.count==max_insns) { used=start; return; }
+        b.load_tail=true;
+        b.end=tail.end;
+        b.count=tail.count;
+        b.flags=tail.flags;
+        b.bits=tail.bits;
+    }
+
     void build(Block& b, FexMemory& mem, uint64_t pc, bool single, bool linking) {
         b.end=pc;
         Fetch fetch;
@@ -652,6 +692,7 @@ struct Builder {
             b.end+=length;
             ++b.count;
         } while (!single && b.count<max_insns && b.edge==Edge::fallthrough && !b.operand.length);
+        if (linking && !single && b.operand.length && !b.operand.compare) register_tail(b,mem,fetch);
         if (linking && !single && b.operand.compare) {
             // Only absorb one forward Jcc. A backwards edge must return
             // to the owner for a fresh memory read on every iteration.
@@ -1119,19 +1160,19 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
                 operand=reinterpret_cast<uintptr_t>(access.resolve(addr, 8, push));
             if (!operand) { ++s.denied; return checked(CheckedProfile::memory); }
         }
-        uint64_t compare_input;
+        uint64_t aligned_input;
         if (data_operand) {
             if (m.lea) operand=addr;
             else {
                 auto* p = access.resolve(addr, m.width, m.store);
                 if (!p) { ++s.denied; return checked(CheckedProfile::memory); }
-                if (m.compare && (addr & (m.width-1))) {
+                if ((m.compare || b->load_tail) && (addr & (m.width-1))) {
                     // LDAR requires alignment. Copy only the granted width.
                     // Both paths execute the same operand order and flag code.
                     first_guest();
-                    compare_input=0;
-                    access.unaligned(p,compare_input,m.width,false);
-                    p=reinterpret_cast<uint8_t*>(&compare_input);
+                    aligned_input=0;
+                    access.unaligned(p,aligned_input,m.width,false);
+                    p=reinterpret_cast<uint8_t*>(&aligned_input);
                 } else if (!b->vector && (addr & (m.width-1))) {
                     first_guest();
                     auto& dst=bank.gpr[m.reg];
@@ -1168,6 +1209,17 @@ bool Compiler::run(FexMemory& mem, arm_native::Bank& bank, uint64_t stop, uint64
             left=b->entry(bank.gpr,operand,&result,extra,&cancel,bank.lo,bank.hi);
             bank.dirty |= b->vector.writes;
             ++s.links.invocations;
+        }
+        if (b->load_tail) {
+            if (left) {
+                bank.pc=pc+m.length;
+                --bank.left;
+                ++s.charges;
+                ++s.entries;
+                break;
+            }
+            ++s.links.load_tails;
+            s.links.tail_instructions+=b->count-1;
         }
         if (b->edge==Edge::ret) {
             if (!result.value || result.value>=limit) return checked(CheckedProfile::target);
@@ -1243,9 +1295,11 @@ void Compiler::report(uint64_t sequence) const {
     if (trace_enabled()) s.admission.report(sequence);
     std::fprintf(stderr,"ARM_COLD_LINKS frame=%llu owner_runs=%llu invocations=%llu direct_hits=%llu "
                  "direct_misses=%llu indirect_hits=%llu indirect_misses=%llu checked=%llu recompiled=%llu "
-                 "direct_negative_hits=%llu direct_service_hits=%llu branch_elided=%llu cmp_jcc=%llu\n",
+                 "direct_negative_hits=%llu direct_service_hits=%llu branch_elided=%llu cmp_jcc=%llu "
+                 "load_tails=%llu tail_instructions=%llu\n",
                  sequence,l.owner_runs,l.invocations,l.direct_hits,l.direct_misses,
                  l.indirect_hits,l.indirect_misses,l.checked,l.recompiled,
-                 l.direct_negative_hits,l.direct_service_hits,l.branch_elided,l.cmp_jcc);
+                 l.direct_negative_hits,l.direct_service_hits,l.branch_elided,l.cmp_jcc,
+                 l.load_tails,l.tail_instructions);
 }
 }

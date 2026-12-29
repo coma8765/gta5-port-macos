@@ -16,7 +16,8 @@ struct VectorInputs { uint16_t live{}, request{}; };
 
 struct Links {
     uint64_t owner_runs{}, invocations{}, direct_hits{}, direct_misses{},
-             indirect_hits{}, indirect_misses{}, recompiled{}, checked{}, direct_negative_hits{}, direct_service_hits{}, branch_elided{}, cmp_jcc{};
+             indirect_hits{}, indirect_misses{}, recompiled{}, checked{}, direct_negative_hits{}, direct_service_hits{},
+             branch_elided{}, cmp_jcc{}, load_tails{}, tail_instructions{};
 };
 struct Promotions {
     uint64_t hinted{}, queued{}, coalesced{}, deferred{}, stale{}, declined{}, published{}, invocations{},
