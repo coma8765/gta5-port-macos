@@ -6,7 +6,7 @@ guest services. All writes remain visible, including spills, PUSH and CALL.
 """
 from fex_regions_aot import (REG, Unsupported, require, literal, X86_OP_MEM,
                              X86_OP_REG, X86_OP_IMM)
-from native_region import tail
+from native_region import call_event, tail
 
 
 class Frame:
@@ -274,7 +274,7 @@ class Frame:
         return out+['    }', '  }']
 
 
-def trace(seq, blocks, shortcuts, *, dispatch_stats=False, data_offsets=False):
+def trace(seq, blocks, shortcuts, *, dispatch_stats=False, data_offsets=False, call_events=False):
     """Probe the entire fast path before touching architectural state.
     A miss runs the original guarded code, including its precise resumes.
     """
@@ -306,6 +306,8 @@ def trace(seq, blocks, shortcuts, *, dispatch_stats=False, data_offsets=False):
             if dispatch_stats and part is not seq:
                 frame.emit('if (m.links) ++m.links->local;')
             frame.block(part, index, shortcuts, outer, dispatch_stats)
+            if call_events and index <= 0:
+                frame.emit(call_event(part[-1][2]))
         if outer:
             # Require a single, statically-derived stack grant for the
             # larger specialization to repay the additional code size.

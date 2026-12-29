@@ -3,7 +3,7 @@ from collections import Counter
 from functools import partial
 
 from fex_regions_aot import LIMIT, X86_OP_MEM, X86_OP_REG, literal
-from native_region import indirect_exit, inventory_marker, local, tail
+from native_region import call_event, indirect_exit, inventory_marker, local, tail
 
 
 def fixed_read(i):
@@ -53,7 +53,7 @@ def ordinary_pages(pages, graphs, blocks, hits):
 
 
 def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm_runtime=False, compiled_services=False, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, linkage="static "):
+         edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, linkage="static ", call_events=False):
     if data_offsets:
         if offsets is None:
             raise ValueError('data offsets require graph offsets')
@@ -437,6 +437,8 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
                 yield '    ' + inline + line.replace('return;', fault)
                 if compare:
                     yield '    flags = m.flags;'
+            if call_events and i.mnemonic == 'call':
+                yield '    ' + call_event(out)
             if not distances:
                 yield '    --left;'
             if j+1 == len(seq):

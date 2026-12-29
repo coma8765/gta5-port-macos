@@ -354,3 +354,22 @@ proposals and per-source counts. An omitted category contributes zero.
 Aliases retain source labels. Discovery decides which proposals survive
 instruction conflicts and the shared budget. An oversized batch falls back
 to entry traversal. No metadata is a visit count or runtime admission proof.
+
+### Held-out guest calls
+
+Generate a separate trained graph owner with `--call-events` and compile
+the owner and CPU library with `PS5_ARM_CALL_AUDIT` defined. Under the
+exclusive replay lease set `PS5_ARM_CALL_FILE` to the absolute path of
+`calls.bin` inside a fresh private replay directory. Each return from
+1881 through 1940 publishes a numbered file. Keep the inputs and all
+numbered files local. Never use this build for timing.
+
+Run `python3 -B tools/arm_call_coverage.py RUN INVENTORY RX TRAINED_HEADER`
+with the static inventory from `static_coverage.static_inventory`.
+Each committed guest CALL contributes its destination once. Jumps,
+tail transfers, returns and the initial PC contribute nothing. The reader
+requires complete boundaries, reconciled execution counts and a matching
+image. Overflow, missing files, checked retirements or ambiguous fallback
+instructions invalidate the window. The 99% set uses the same weighted
+ordering as instruction coverage. A miss at the public entry stage is an
+emitted interior. Actual runtime admission remains unknown.

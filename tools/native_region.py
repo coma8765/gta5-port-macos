@@ -165,6 +165,13 @@ def grants(path, blocks):
     return probes, slots
 
 
+def call_event(edges):
+    # Only after operand validation and the return-address push succeeded.
+    if edges:
+        return f'call_audit::entered({literal(edges[0])}, false);'
+    return 'call_audit::entered(target, true);'
+
+
 def service_call(i):
     """Only a canonical PLT JMP supplies a fixed slot, never a binding."""
     if i.mnemonic == 'jmp' and i.size == 6 and i.bytes[:2] == b'\xff\x25':
