@@ -214,6 +214,10 @@ public:
 };
 
 Bytes snapshot(int fd, uint64_t size) {
+    // A package is not a standalone application image, regardless of its size.
+    constexpr std::array<uint8_t, 4> fih{0x7f, 'F', 'I', 'H'};
+    if (size >= fih.size() && std::ranges::equal(read_file(fd, 0, fih.size()), fih))
+        throw std::runtime_error("unsupported_fih_package");
     if (size > snapshot_limit) throw std::runtime_error("file_too_large");
     return read_file(fd, 0, size);
 }
