@@ -62,7 +62,9 @@ public:
             std::atomic_thread_fence(std::memory_order_release);
             std::memcpy(p, &reg, width);
         } else {
-            reg = 0;
+            // A 16-bit MOV replaces only the low word. A 32-bit load
+            // must still clear the upper half before any sign extension.
+            if (width != 2) reg = 0;
             std::memcpy(&reg, p, width);
             std::atomic_thread_fence(std::memory_order_acquire);
         }
