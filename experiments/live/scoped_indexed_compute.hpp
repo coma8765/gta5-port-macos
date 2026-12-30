@@ -1,12 +1,27 @@
 #pragma once
 
-#include "gpu/buffer_view.hpp"
+#include "gpu/scalar_views.hpp"
 #include "scoped_capture.hpp"
+#include "scoped_copy_extent.hpp"
 #include "scoped_delayed_grid.hpp"
 #include "scoped_resources.hpp"
 
 namespace ps5::runtime::live_profile {
 namespace scoped_detail {
+// A graphics compiler can check the final copy binding without reading
+// the constants. Live execution also proves the program and memory owners.
+inline std::array<gpu::BufferRange,2> indexed_copy_operands(const ScopedDispatchState& state) {
+    if (state.resource2 != copy_resource2 || state.threads != copy_local_threads ||
+        !state.present[12] || !state.present[13])
+        throw gpu::Error{"invalid_scoped_copy_state",state.offset};
+    const uint64_t destination = state.user[12] | (uint64_t(state.user[13]) << 32);
+    if (!destination || destination % 4)
+        throw gpu::Error{"invalid_scoped_copy_state",state.offset};
+    gpu::check_resource_range(destination,32);
+    const gpu::Float4Buffer constants(std::span(state.user).subspan<8,4>(),3);
+    return {{{constants.address(), constants.size_bytes()}, {destination, 32}}};
+}
+
 // Called after plan_scoped_indexed has proved the dispatch boundaries,
 // synchronization and absence of conditional control flow before the draws.
 // The caller authenticates each final program pair against live registration.
@@ -57,10 +72,13 @@ inline std::vector<ScopedDispatchState> fold_indexed_compute(
 
     const std::span<const Word> words = capture.commands.words;
     size_t remaining = gpu::max_submission_bytes / 8;
+    size_t leading = SIZE_MAX;
+    IndexedRestores restores;
     for (size_t at = 0; at < words.size();) {
         const auto p = words.subspan(at);
         const size_t n = 2 + ((p[0] >> 16) & 0x3fff);
         require(p[0] >> 30 == 3 && n <= p.size());
+        const bool restoring = restores.contains(at,p);
         if (p[0] == 0xc0031500) {
             require(states.size() < offsets.size() && offsets[states.size()] == at &&
                     program && p[1] && p[2] && p[3] && p[4] == 0x41 &&
@@ -70,6 +88,7 @@ inline std::vector<ScopedDispatchState> fold_indexed_compute(
                 throw gpu::Error{"incomplete_block_move_bank",at,0,0,"packet",p[0]};
             direct_bank = false;
             state.offset = at;
+            state.leading_grid = at == leading;
             state.code = verified_prefix(*program);
             states.push_back(state);
         } else if (states.size() < offsets.size()) {
@@ -78,7 +97,7 @@ inline std::vector<ScopedDispatchState> fold_indexed_compute(
                 require(n >= 3 && p[1] < 0x400 && n - 2 <= 0x400 - p[1]);
                 apply(n - 2, [&](size_t i) { return std::pair{p[1] + Word(i), p[2 + i]}; });
                 if (p[0] == 0xc0107600 && p[1] == 0x240) direct_bank = true;
-            } else if (p[0] == 0xc0036300) {
+            } else if (p[0] == 0xc0036300 && !restoring) {
                 const auto base = p[1] | (uint64_t(p[2]) << 32);
                 require(base && !(base % 4) && p[3] == 0x80000000 &&
                         p[4] && p[4] <= 0x3fff && p[4] <= remaining);
@@ -88,6 +107,7 @@ inline std::vector<ScopedDispatchState> fold_indexed_compute(
                 // resource controls and workgroup shape. A graphics restore
                 // cannot reuse stale compute state across an acquire.
                 const auto first = leading_grid(p);
+                if (first) leading = at + first;
                 const auto delayed = first ? first : delayed_grid(p);
                 constexpr std::array<Word,6> required{0x207,0x208,0x209,0x20c,0x212,0x213};
                 std::array<bool,required.size()> found{};

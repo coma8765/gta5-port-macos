@@ -227,8 +227,13 @@ public:
         // check. Keep descriptor padding out of the compiler input too.
         for (const auto& r : capture.resources)
             exclude_agc_descriptor(descriptor,r.address,r.bytes.size());
-        IndexedCompilerJob job(*tools,capture,plan.draws,stop,
-                               chain ? chain->independent_link() : std::span<const uint32_t>{});
+        std::span<const uint32_t> link;
+        if (chain) {
+            chain->validate_inputs(capture);
+            chain->verify(engine,mappings,descriptor);
+            link = chain->independent_link();
+        }
+        IndexedCompilerJob job(*tools,capture,plan.draws,stop,link);
         const auto provider = live_indexed_provider(job,raster);
         if (!provider.draw()) throw std::runtime_error("indexed_metal_unavailable");
         stage_ordered_indexed(engine,mappings,capture,descriptor,plan,journal,ticks,work,passes,provider.draw());

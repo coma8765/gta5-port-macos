@@ -190,7 +190,9 @@ IndexedCompilerJob::IndexedCompilerJob(const IndexedCompilerTools& tools,
         tail.write(reinterpret_cast<const char*>(link.data()),link.size_bytes());
         tail.close();
         if (!tail) throw std::runtime_error("indexed_compiler_snapshot");
-        args.insert(args.end(),{"--terminal",path});
+        gpu::IndexedManifestHash link_hash;
+        CC_SHA256(link.data(),static_cast<CC_LONG>(link.size_bytes()),link_hash.data());
+        args.insert(args.end(),{"--terminal",path,"--terminal-sha256",hex(link_hash)});
     }
     process.start(std::move(args));
     // IPN1: capture SHA-256 and draw count, then one (ordinal, packet

@@ -129,6 +129,8 @@ std::vector<Packet> inspect(Submission input, RegisterTables tables) try {
         if (cx_or_sh && tables == RegisterTables::c1_uc_only) continue;
         if ((cx_or_sh || p.opcode == 0x64) && (input.words[p.offset] & 0xff))
             throw Error{"unsupported_table", p.offset};
+        if (tables == RegisterTables::defer_empty_sh && p.opcode == 0x63 &&
+            p.payload.size() == 4 && !p.payload[3]) continue;
         validate(p, memory, budget);
     }
     return stream;

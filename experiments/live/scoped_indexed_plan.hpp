@@ -83,17 +83,13 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
     // Verify the complete graphics barrier envelope. The sync decoder still
     // checks and journals every event, scratch operation and acquire in order.
     auto barrier = [&](size_t relative) {
-        const auto rest = words.subspan(at + relative);
-        size_t j = 0;
-        for (auto event : {0x407u, 0x410u, 0x2eu, 0x2cu}) {
-            require(rest.size() >= j + 2 && rest[j] == 0xc0004600 && rest[j + 1] == event, relative + j);
-            j += 2;
-        }
-        // Terminal user restores can separate the four events from
-        // scratch. Do not consume them here: both reducers apply the writes.
-        if (chain) j += chain->restore_words(at + relative + j);
-        require(rest.size() >= j + 47 && rest[j] == 0xc0081000, relative + j);
+        size_t fault = 0;
+        const auto b = indexed_barrier(words.subspan(at + relative), &fault);
+        require(b.end != 0, relative + fault);
+        return b;
     };
+    IndexedRestores restores;
+    bool terminal_pair = false;
     size_t rebind = SIZE_MAX;
     bool awaiting_flush = false, awaiting_draw = false;
     size_t expected_wait = SIZE_MAX;
@@ -117,8 +113,9 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
     for (at = start; at < words.size();) {
         const auto p = words.subspan(at);
         if (at == rebind) { awaiting_draw = true; rebind = SIZE_MAX; }
+        const bool restoring = restores.contains(at,p);
         const bool after_sh = fresh_sh;
-        fresh_sh = p[0] == 0xc0036300;
+        fresh_sh = !restoring && p[0] == 0xc0036300;
         // A direct grid can overlap graphics state setup only. Fall through
         // to the ordinary validators so UC updates and budgets stay ordered.
         const size_t n = 2 + ((p[0] >> 16) & 0x3fff);
@@ -176,7 +173,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         }
         require(!flipped && (!predicate || p[0] == 0xc004105c));
         require(n <= p.size());
-        if ((p[0] == 0xc0017a00 && p[1] == 0x10000242) ||
+        if (restoring || (p[0] == 0xc0017a00 && p[1] == 0x10000242) ||
             (p[0] == 0xc0017900 && p[1] == 0x24a) || graphics_user) {
             at += n;
             continue;
@@ -231,9 +228,12 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 if (const auto first = leading_grid(binding)) {
                     require(!plan.handle && delayed == SIZE_MAX);
                     delayed = at - 5 + first;
-                } else if (const auto grid = delayed_grid(binding)) {
-                    barrier(n);
-                    delayed = at - 5 + grid;
+                } else if (p.size() > n + 2 && p[n] == 0xc0004600 && p[n+2] == 0xc0004600) {
+                    const auto b = barrier(n);
+                    if (b.grid) {
+                        require(delayed == SIZE_MAX && b.matches(n), n + b.end);
+                        delayed = at + n + b.grid;
+                    }
                 }
             }
             break;
@@ -324,21 +324,32 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                     barrier(end);
                 }
             } else {
-                // The paired feedback pass has distinct ownership rules.
+                // Only an uninterrupted narrow pair uses the dedicated
+                // feedback proof. A restored or rebound pair must fold all
+                // user writes and verify the effective binding at launch.
                 table(n, 0xc0036300);
-                if (plan.draws.empty() && plan.dispatches.empty() && q.size() > 5 &&
-                    q[5] == 0xc00e7600) {
-                    require(q.size() >= 21 && q[6] == 0x240, n + 5);
-                    barrier(n + 21);
-                    require(q.size() >= 21 + 55 + 5, n + 21 + 55);
+                const auto bank = bound_compute_bank(q);
+                require(bank != 0, n + 5);
+                const auto events = n + 5 + bank;
+                const auto b = barrier(events);
+                require(b.matches(bank), events + b.end);
+                const auto launch = at + events + b.grid;
+                const bool first = plan.draws.empty() && plan.dispatches.empty();
+                const bool resumed = b.restore != b.scratch || b.end != b.grid;
+                if (first && !resumed && q[5] == 0xc00e7600) {
                     plan.offscreen_draw = at;
-                    at += n + 21; // Leave all sync effects to the shared decoder.
-                    plan.offscreen_dispatch = at + 55;
-                    continue;
+                    plan.offscreen_dispatch = launch;
+                } else {
+                    require(delayed == SIZE_MAX);
+                    plan.draws.push_back(at);
+                    ++plan.pre_wait_count;
+                    delayed = launch;
+                    // Like the feedback pair, a lone resumed pair can end
+                    // at the grid. Longer runs still need a final release.
+                    terminal_pair = first && resumed && launch + 5 == words.size();
                 }
-                // Parse the table and bank in the normal loop. Both the
-                // envelope and the grid still need independent validation.
-                require(delayed_grid(q) != 0, n + 5);
+                at += events; // Leave all sync effects to the shared decoder.
+                continue;
             }
             plan.draws.push_back(at);
             ++plan.pre_wait_count;
@@ -397,7 +408,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         throw gpu::Error{"unsupported_scoped_indexed_submission",
                          std::max(plan.offscreen_draw, plan.dispatches.front())};
     if (plan.handle) require(flipped && plan.sync.interrupt);
-    else if (!plan.draws.empty()) {
+    else if (!plan.draws.empty() && !terminal_pair) {
         require(!plan.effects.empty());
         const auto& last = plan.effects.back();
         require(last.kind == SyncStep::release && last.address && !last.timestamp &&
@@ -414,7 +425,7 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, boo
                                       const IndexedLiveInventory* inventory = nullptr,
                                       const IndexedCommandChain* chain = nullptr) {
     if (inventory) chain = inventory->chain();
-    if (chain && capture.commands != chain->commands()) throw gpu::Error{"invalid_indexed_segment_root",0};
+    if (chain) chain->validate_inputs(capture);
     if (inventory && (preliminary || &inventory->diagnostic() != &capture))
         throw gpu::Error{"invalid_indexed_inventory",0};
     // Submission validation reports resource or sequence offsets, not packets.

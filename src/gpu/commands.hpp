@@ -42,7 +42,9 @@ struct Packet {
 };
 // The public C1 probe has snapshots for UC only. Leave CX/SH opaque
 // there, while normal inspection requires every referenced register pair.
-enum class RegisterTables { all, c1_uc_only };
+// Indexed raster history verifies zero-pair SH restores against a complete
+// graphics barrier itself. All other callers still require nonempty tables.
+enum class RegisterTables { all, c1_uc_only, defer_empty_sh };
 std::vector<Packet> inspect(Submission input, RegisterTables tables = RegisterTables::all);
 
 // Generated draw and 1D dispatch boundaries. The consumer decides which

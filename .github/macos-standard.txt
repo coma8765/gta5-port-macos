@@ -6,6 +6,7 @@ content_parity
 dependency_relocation
 fixture_digests
 gpu.alpha_composite
+gpu.analyze_submission
 gpu.arm_host_time
 gpu.buffer_view
 gpu.c1

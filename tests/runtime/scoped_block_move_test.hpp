@@ -1,4 +1,5 @@
 #pragma once
+#include "scoped_copy_plan.hpp"
 
 // Assemble a block permutation using a disjoint set of temporaries and
 // a different scalar pair from the constant-buffer descriptor.
@@ -105,6 +106,36 @@ void block_move_test() {
            cb,16<<16,1,0x4dfac};
     const std::array<size_t,1> grids{words.size()};
     words.insert(words.end(),{0xc0031500,1,1,1,0x41});
+    // Rebind all four descriptors after an interrupted barrier. The
+    // constants occupy slots 12–15 here, unlike an image copy.
+    {
+        auto split=frame;
+        auto& w=split.commands.words;
+        w={0xc0002f00,1,0xc0017a00,0x20000243,0x400,0xc0042700,3,base+32768,0,3,0};
+        w.insert(w.end(),words.begin(),words.begin()+grids[0]);
+        w[w.size()-4]=0; // Stale constants address.
+        constexpr W child=base+40960;
+        const auto cut=w.size()+8;
+        const W restore[]{0xc0036300,0,0,0x80000000,0,0xc0017600,0x24f,0xc0031500};
+        append_copy_barrier(w,child,0,restore,cut);
+        w.insert(w.end(),words.begin()+5,words.end());
+        const auto grid=w.size()-5;
+        const W link[]{0xc00c3f00,1,0,0,0,0,0,0,child,0,W(w.size()-cut),0,0,0};
+        const auto chain=IndexedCommandChain::compiler_tail(split.commands,link);
+        const auto plan=scoped_detail::scan_indexed(split,false,nullptr,&chain);
+        check(plan.dispatches==std::vector<size_t>{grid});
+        auto bind=[&] {
+            return capture_indexed_work(split,plan.dispatches,[&](auto pair) {
+                check(pair[1]==shader>>8);
+                return std::optional<services::Shader::Program>{{{0,shader,0},{0,bytes(code).size()}}};
+            });
+        };
+        const auto work=bind();
+        check(work.launches.size()==1 && work.launches[0].move &&
+              work.launches[0].move->buffers[3].address==cb);
+        w[grid-4]=0;
+        reject(bind,"invalid_block_move_layout");
+    }
     host->write(base,bytes(words));
     auto prepare=[&]{
         return capture_indexed_work(frame,grids,[&](auto pair)->std::optional<services::Shader::Program>{

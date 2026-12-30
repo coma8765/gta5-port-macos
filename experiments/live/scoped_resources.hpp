@@ -2,6 +2,7 @@
 #include "scoped_vertex_matrix.hpp"
 #include "scoped_empty_fetch.hpp"
 #include "scoped_graphics_sync.hpp"
+#include "scoped_delayed_grid.hpp"
 #include "scoped_block_move.hpp"
 #include "scoped_indexed_segments.hpp"
 #include <functional>
@@ -1099,7 +1100,7 @@ class Snapshotter {
         active_buffers.erase(base);
     }
 
-    // Only the root can supply command scratch. A validated immediate clear
+    // Only the captured command segments can supply scratch. A validated clear
     // and release supersede the original NOP dword before its tagged wait.
     // Keep scanning both UC tags and do not authorize any later use by address.
     size_t scratch_words(Words words) const {
@@ -1124,6 +1125,7 @@ class Snapshotter {
     }
 
     void scan(Words words, Paths& paths) {
+        scoped_detail::IndexedRestores restores;
         size_t after_scratch = words.size();
         while (!words.empty()) {
             if (words.front() == 0x80000000 || words.front() == 0xffff1000) {
@@ -1137,6 +1139,12 @@ class Snapshotter {
             if (active_buffers.empty()) root_offset = words.data()-submission.commands.words.data();
             const auto p = words.first(length);
             const auto op = (p[0] >> 8) & 255;
+            if (indexed_inputs && active_buffers.empty()) {
+                const bool restoring = restores.contains(root_offset,words);
+                if (p[0] == 0xc0036300 && !p[4] &&
+                    !(restoring && scoped_detail::empty_sh_restore(p)))
+                    throw gpu::Error{"invalid_indexed_table",root_offset};
+            }
             if (words.size() <= after_scratch && op == 0x10)
                 after_scratch = words.size() - scratch_words(words);
             if (words.size() > after_scratch && (op == 0x50 || op == 0x3c)) {

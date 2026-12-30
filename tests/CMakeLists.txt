@@ -28,6 +28,15 @@ if(PS5_PRIVATE_IMAGE)
     set_tests_properties(private_inventory PROPERTIES LABELS private TIMEOUT 15)
 endif()
 
+add_executable(indexed_preflight "${PROJECT_SOURCE_DIR}/tools/indexed_preflight.cpp")
+target_include_directories(indexed_preflight PRIVATE
+    "${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/experiments/live")
+target_link_libraries(indexed_preflight PRIVATE ps5_gpu)
+add_test(NAME gpu.analyze_submission COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tools/test_analyze_gpu_submission.py")
+set_tests_properties(gpu.analyze_submission PROPERTIES
+    ENVIRONMENT "INDEXED_PREFLIGHT=$<TARGET_FILE:indexed_preflight>" TIMEOUT 30)
+
 add_test(NAME gpu.analyze_shaders COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tools/test_analyze_shaders.py")
 

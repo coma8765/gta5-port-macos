@@ -173,6 +173,12 @@ def pack(args, translations=None):
     digest = sha(data)
     require(digest == args.sha256, "capture_digest_mismatch")
     context = getattr(args, "window", None)
+    terminal = getattr(args, "terminal", None)
+    if terminal is not None:
+        with terminal.open("rb") as stream:
+            link = stream.read(57)
+        require(context is None and len(link) == 56 and sha(link) == getattr(args, "terminal_sha256", None),
+                "invalid_indexed_compiler_tail")
     draws = identities(data, window=context is not None)
     if context is not None:
         require(args.receipt_fd is not None and 56 <= context.stat().st_size <= 56 + 3*4096*8,
@@ -196,6 +202,12 @@ def pack(args, translations=None):
         snapshot = Path(tmp) / "frame.ps5s"
         snapshot.write_bytes(data)
         snapshot.chmod(0o400)
+        if terminal is not None:
+            # Every ordinal must compile with the same original jump packet.
+            args = argparse.Namespace(**vars(args))
+            args.terminal = Path(tmp) / "terminal.bin"
+            args.terminal.write_bytes(link)
+            args.terminal.chmod(0o400)
         if context is not None:
             context = Path(tmp) / "context"
             context.write_bytes(wire)
@@ -207,6 +219,8 @@ def pack(args, translations=None):
             receipt.extend(struct.pack("<II32s", draw["ordinal"], draw["packet_word_offset"], pin))
         if context is not None:
             require(context.read_bytes() == wire, "indexed_context_changed")
+        if terminal is not None:
+            require(args.terminal.read_bytes() == link, "indexed_link_changed")
         require(snapshot.read_bytes() == data, "indexed_snapshot_changed")
         require(not os.path.lexists(args.output), "output_exists")
         result.rename(args.output)
@@ -239,6 +253,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--terminal", type=Path)
+    parser.add_argument("--terminal-sha256")
     parser.add_argument("--window", type=Path)
     parser.add_argument("--window-sha256")
     parser.add_argument("--window-count", type=int, default=1)
