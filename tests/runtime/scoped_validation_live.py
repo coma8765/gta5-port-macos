@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from scoped_imports_live import check_plugin
 
 live, fixture = sys.argv[1:]
 validate = "--validate-runtime"
@@ -236,23 +237,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([fixture, plugin, "1", "plugin"], check=True)
     (done,), (report,) = run(plugin, validate)
     assert done["reason"] == "unresolved_call" and report["current"]["nid"] == "BBBBBBBBBBB", report
-    # Init=1, function=2, fini=3. Calls to the same symbol on two live
-    # handles return 14 and 24. A failed start must leave no dirty state.
-    assert report["current"]["args"][:3] == [1122233123, 3 * 14 + 24, 0xffffffff], report
-
-    def results(nid):
-        return [row["result"] for row in report["history"] if row["nid"] == nid]
-
-    missing, traversal, invalid, failed, first, duplicate, other, second = results("wzvqT4UqKX8")
-    assert missing == traversal == 0x80020002 and invalid == failed == 0x80020008, report
-    handles = {first, other, second}
-    assert first == duplicate and len(handles) == 3 and all(0 < h < 2**31 for h in handles), report
-    absent = 0x80020003
-    # Invalid handle, name, optional hook, bare NID, stale before and after
-    # reload, and finally the same name with the fresh handle.
-    assert results("LwG8g3niqwA") == [absent, 0, absent, 0, 0, absent, absent, 0], report
-    assert results("QKd0qM58Qes") == [0, 0, absent, 0, 0], report
-    assert results("BNowx2l588E") == [1596300209] * 4, report
+    check_plugin(report)
 
     # The same plugin now calls a bundled PRX during DT_INIT. Its provider
     # records init=1, export=2, fini=3 on rollback, normal unload and reload.
@@ -261,10 +246,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([fixture, bundled, "1", "plugin-bundled"], check=True)
     (done,), (report,) = run(bundled, validate)
     assert done["reason"] == "unresolved_call" and report["current"]["nid"] == "BBBBBBBBBBB", report
-    assert report["current"]["args"][:4] == [1122233123, 3 * 14 + 24, 0xffffffff, 123123123], report
-    # A transitive export must not become visible on its importer's handle.
-    assert results("LwG8g3niqwA")[2] == absent, report
-    assert results("BNowx2l588E") == [1596300209] * 4, report
+    check_plugin(report, bundled=True)
 
     # A fault between imports must not be attributed to the last provider.
     fault = root / "fault"

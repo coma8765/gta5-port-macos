@@ -10,7 +10,7 @@ import sys
 import tempfile
 from collections import defaultdict
 
-from native_libraries import library
+from native_libraries import importer, library, plugin_with_support
 
 repo = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(repo / "tools"))
@@ -22,13 +22,13 @@ def run(build, fixture, root):
     app = root / "application"
     subprocess.run([fixture, app, "1"], check=True)
 
-    def report(name, *options, expected=0):
+    def report(name, *options, expected=0, source=None):
         out = root / name
         args = [
             sys.executable,
             "-B",
             repo / "tools/analyze_imports.py",
-            app / "eboot.bin",
+            source or app / "eboot.bin",
             "--build",
             build,
             "--out",
@@ -101,6 +101,7 @@ def run(build, fixture, root):
     subprocess.run([fixture, app, "1", app.name], check=True)
     offline = report("pathless-report")
     assert not offline["blockers"] and [r["nid"] for r in offline["unresolved"]] == ["BBBBBBBBBBB"]
+    wrong_library = defaultdict(list)
     # AnyPS5 7251c7a8, libSceHttp and libSceNpSessionSignaling Export.cpp.
     for module, names in [
         ("libSceHttp", ("SendRequest", "GetStatusCode", "GetResponseContentLength", "GetAllResponseHeaders", "ReadData")),
@@ -112,6 +113,37 @@ def run(build, fixture, root):
             assert row["dependency"] == module + ".prx" and row["module"] == row["library"] == module
             assert row["status"] == row["provider"] == "runtime" and row["kind"] == "function"
             assert (row["abi"], row["module_version"], row["library_version"]) == ("521", "257", "1")
+            # Hold even the module and version constant. A different library
+            # exporting the same NID must not mask a gap in either catalog.
+            other = "libSceHttp2" if module == "libSceHttp" else "libSceNpSignaling"
+            wrong_library["request"].append([row[k] for k in audit.REQUEST])
+            wrong_library["offer"].append(["runtime", *audit.identity(dict(row, library=other))])
+    unmatched = dict(imports=[], images=[])
+    audit.optional(unmatched, wrong_library, repo, None, None, None)
+    assert unmatched["additional_totals"]["application"]["new_unmatched"] == 6
+
+    # A patch can supply both images while inheriting base-only metadata.
+    # The individual layouts must keep their distinct failure diagnostics.
+    pair = root / "paired"
+    pair.mkdir()
+    base = pair / "PPSA12345-app0"
+    patch = pair / "PPSA12345-app0-patch0-union"
+    subprocess.run([fixture, base, "1"], check=True)
+    (base / "sce_sys/param.json").write_text('{"titleId":"PPSA12345","contentVersion":"01"}')
+    for path in ("eboot.bin", "sce_module/libc.prx"):
+        (base / path).write_bytes(struct.pack("<I28x", 0x1D3D154F))  # empty, invalid SELF
+    app.rename(patch)
+    (patch / "sce_sys/param.json").unlink()
+    for source, reason in [(base, "self_header"), (patch, "missing_metadata")]:
+        invalid = report("standalone-" + reason, source=source, expected=1)
+        assert invalid["blockers"] == [reason] and not invalid["inventory_complete"] and "totals" not in invalid
+    merged = report("merged", source=pair)
+    assert not merged["blockers"] and merged["inventory_complete"]
+    assert merged["imports"] == offline["imports"] and merged["totals"] == offline["totals"]
+
+    app = root / "web-api"
+    subprocess.run([fixture, app, "1"], check=True)
+    web_providers(app, report)
 
     app = root / "tls"
     subprocess.run([fixture, app, "1", "tls"], check=True)
@@ -119,6 +151,48 @@ def run(build, fixture, root):
     assert tls["images"][0]["tls_module_relocations"] == 1
     assert tls["blockers"] == [] and tls["startup_probe"]["startup_issues"] == 0
     assert [r["nid"] for r in tls["unresolved"]] == ["BBBBBBBBBBB"]
+
+    # The executable and outer PRX each need their own resolver import.
+    # Placement is a separate check, even when every required import binds.
+    outer, inner = "Media/Modules/outer.prx", "Media/Modules/inner.prx"
+    resolver = "vNe1w4diLCs"
+
+    def mappings():
+        probe = json.loads(subprocess.check_output([build / "ps5_inventory_probe", "--mappings", app]))
+        assert not probe["executed"] and not probe["prepared"] and probe["mappings"]["module_count"] == 3
+        return probe
+
+    for mode in ("dependencies", "dependency-overlap"):
+        app = root / mode
+        subprocess.run([fixture, app, "1", mode], check=True)
+        linked = report(mode + "-report")
+        assert linked["inventory_complete"] and not linked["blockers"]
+        assert {r["image"]: r["tls_module_relocations"] for r in linked["images"]} == {
+            "eboot.bin": 1, outer: 1, inner: 0,
+        }
+        assert {(r["importer"], r["provider"]) for r in linked["imports"] if r["status"] == "guest"} == {
+            ("eboot.bin", outer), (outer, inner),
+        }
+        slots = [r for r in linked["imports"] if r["nid"] == resolver]
+        assert {r["importer"] for r in slots} == {"eboot.bin", outer}
+        assert all(r["dependency"] == "libkernel.prx" and r["provider"] == r["status"] == "runtime" for r in slots)
+        placement = mappings()
+        if mode == "dependencies":
+            assert placement["admission"] == "no_static_blocker"
+            continue
+        assert (placement["stage"], placement["reason"]) == ("mappings", "scoped_mapping_overlap")
+        outer_file = app / outer
+        image = outer_file.read_bytes()
+        assert image.count(b"vNe1w4diLCs#D#D") == 1
+        outer_file.write_bytes(image.replace(b"vNe1w4diLCs#D#D", b"NoResolverX#D#D"))
+        missing = report("missing-resolver")
+        assert missing["inventory_complete"] and missing["blockers"] == ["native_tls_resolver_unverified"]
+        assert {(r["importer"], r["nid"]) for r in missing["imports"] if r["status"] == "deferred"} == {
+            ("eboot.bin", "BBBBBBBBBBB"), (outer, "NoResolverX"),
+        }
+        blocked = mappings()
+        assert (blocked["stage"], blocked["reason"]) == ("typed_plan", "native_tls_resolver_unverified")
+        assert blocked["mappings"] == placement["mappings"]
 
     app = root / "bundled"
     subprocess.run([fixture, app, "1", "plugin-bundled"], check=True)
@@ -143,6 +217,73 @@ def run(build, fixture, root):
     with (root / "bundled-denied/plugin_plans.csv").open() as file:
         blocked = next(r for r in csv.DictReader(file) if r["plugin"] == plugin)
     assert blocked["decision"] == "blocked" and provider in blocked["first_blocker"], blocked
+
+
+def web_providers(app, report):
+    # One invented function represents the file-only Web API exports. The
+    # other function already has a runtime implementation in the same module.
+    web, symbol, runtime = "libSceNpCppWebApi", "WebApiValue", "iLnckwH2WBQ"
+    entry = app / "eboot.bin"
+    provider = f"sce_module/{web}.prx"
+    plugin, support = "Media/Plugins/guest.prx", "sce_module/inner.prx"
+    (app / plugin).parent.mkdir(parents=True)
+    (app / plugin).write_bytes(plugin_with_support(web, symbol))
+    (app / support).write_bytes(library(module="inner", export="AccessInner", dependency=web, request=symbol))
+    (app / provider).write_bytes(library(module=web, export=symbol, dependency="libSceLibcInternal",
+                                         request="InnerSymbol", eager=True))
+    entry.write_bytes(importer(web, (symbol,), eager=True))
+    eager = report("web-eager")
+    assert eager["inventory_complete"] and "unresolved_symbol" in eager["blockers"]
+    assert eager["totals"]["unresolved_eager_symbols"] == 1 and not eager["totals"]["deferred"]
+    assert eager["unresolved"][0]["eager_slots"] == 1
+
+    # Repeating the lazy import in the main image, an unloaded plugin and
+    # a support library adds no further missing identities in the full scan.
+    entry.write_bytes(importer(web, (symbol, symbol, runtime)))
+    lazy = report("web-lazy", "--all")
+    assert not lazy["executed"] and not lazy["blockers"] and not lazy["scan_warnings"]
+    assert [i["image"] for i in lazy["images"]] == ["eboot.bin"]
+    assert (lazy["totals"]["deferred"], lazy["totals"]["deferred_identities"]) == (2, 1)
+    assert [(r["nid"], r["slots"]) for r in lazy["unresolved"]] == [(symbol, 2)]
+    assert [(p["plugin"], p["decision"]) for p in lazy["plugin_plans"]] == [(plugin, "blocked")]
+    choices = [p for p in lazy["bundled_providers"] if p["path"] == provider]
+    assert {p["root"] for p in choices} == {"startup", plugin}
+    for choice in choices:
+        assert choice["decision"] == "declined" and choice["eager"] == 1
+        assert choice["reason"] == f"{provider}:missing_dependency:sce_module/libSceLibcInternal.prx"
+    repeat = [r for r in lazy["additional_imports"] if r["nid"] == symbol]
+    assert {r["importer"] for r in repeat} == {plugin, support}
+    assert all(r["resolution"] == "bundled_export" and r["bundled_matches"] == provider for r in repeat)
+    counts = lazy["additional_totals"]["application"]
+    assert counts["new_bundled"] == 1 and not counts["new_unmatched"]  # AccessInner only
+    counts = lazy["additional_totals"]["support"]
+    assert counts["new_unmatched"] == counts["new_unmatched_eager"] == 1 and not counts["new_bundled"]
+
+    def offer(**options):
+        return library(module=web, export=symbol, dependency="libkernel", request="6UgtwV+0zb4", **options)
+
+    for reason, options in [("version_mismatch", dict(version=0x102)), ("symbol_kind_mismatch", dict(info=0x11))]:
+        (app / provider).write_bytes(offer(**options))
+        rejected = report("web-" + reason)
+        choice, = rejected["bundled_providers"]
+        assert choice["decision"] == "declined" and choice["reason"] == reason
+        assert rejected["unresolved"] == lazy["unresolved"]
+
+    (app / provider).write_bytes(offer())
+    selected = report("web-selected", "--all")
+    assert selected["inventory_complete"] and not selected["blockers"] and not selected["unresolved"]
+    assert [(p["plugin"], p["decision"]) for p in selected["plugin_plans"]] == [(plugin, "planned")]
+    assert {(p["root"], p["path"], p["decision"]) for p in selected["bundled_providers"]} == {
+        ("startup", provider, "selected"), (plugin, support, "selected")}
+    assert not selected["executed"] and {i["image"] for i in selected["images"]} == {"eboot.bin", provider}
+    assert [(r["nid"], r["status"], r["provider"]) for r in selected["imports"] if r["importer"] == "eboot.bin"] == [
+        (symbol, "guest", provider), (symbol, "guest", provider), (runtime, "runtime", "runtime")]
+
+    (app / f"{web}.prx").write_bytes(offer())
+    duplicate = report("web-duplicate", "--all")
+    assert "ambiguous_dependency" in duplicate["blockers"]
+    shared = [r for r in duplicate["additional_imports"] if r["nid"] == symbol]
+    assert len(shared) == 2 and all(r["resolution"] == "ambiguous_file" for r in shared)
 
 
 def grouping():

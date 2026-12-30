@@ -55,9 +55,49 @@ void check_route(size_t index, const loader::LinkOptions& live, const loader::Li
     wrong.selected->identity.module = "other.prx";
     check(!services::progression_index(wrong, pc), "wrong provider");
 }
+
+// Compare both complete catalogs. Their trampolines differ, but the
+// qualified function and the returning / terminal split must agree.
+void paired_imports(const loader::LinkOptions& live, const loader::LinkOptions& scoped) {
+    using namespace services;
+    auto verify = [&](std::string module, std::string_view nid, ProviderGroup group) {
+        const auto dep = module + ".prx";
+        const auto entry = std::ranges::find_if(progression_imports, [&](const auto& e) {
+            return e.module == dep && e.nid == nid;
+        });
+        check(entry != progression_imports.end() && entry->group == group, "missing interactive operation");
+        check_route(entry - progression_imports.begin(), live, scoped);
+        for (auto catalog : {&live, &scoped}) {
+            for (auto& d : catalog->native_dependencies) {
+                if (!std::ranges::count(d.exports, nid, &loader::NativeExport::nid)) continue;
+                check(d.dependency == dep && d.module == module && d.library == module &&
+                      d.abi == 0x209 && d.module_bits == 0x101 && d.library_bits == 1 &&
+                      d.startup == loader::NativeStartup::stateless, "profile qualification mismatch");
+            }
+        }
+        const auto pc = find_offer(scoped, *entry);
+        const auto slot = std::ranges::find(scoped_calls, pc, &ScopedCall::pc);
+        if (module == "libc") {
+            check(slot != scoped_calls.end() && slot->nid == nid && slot->dependency == dep &&
+                  slot->terminal == (group == ProviderGroup::terminal), "wrong scoped libc handler");
+        } else {
+            check(pc >= fallback_base && pc < fallback_end && !(pc & 1), "wrong scoped AGC address");
+            const auto& offer = fallback_offers[(pc - fallback_base) / 2];
+            check(offer.dependency == dep && offer.library == module && offer.nid == nid, "wrong scoped AGC handler");
+        }
+    };
+    for (auto nid : {"6nths4DHNrs", "AAeX-U5-P3M", "vieBRwlh1Lw"}) verify("libSceAgc", nid, ProviderGroup::reuse);
+    for (auto nid : {"6UzEidRZwkg", "+T8Xo6LtFJI", "HF3YllT3mXU"}) verify("libSceAgcDriver", nid, ProviderGroup::submit);
+    verify("libc", "L7f7zYwBvZA", ProviderGroup::workers);
+    for (auto nid : {"-QgqOT5u2Vk", "W0j6vCxh9Pc"}) verify("libc", nid, ProviderGroup::terminal);
+}
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "paired") {
+        paired_imports(provider_catalog(realtime_providers), provider_catalog(session_providers(nullptr)));
+        return 0;
+    }
     unsigned batch{};
     if (argc != 2 || std::from_chars(argv[1], argv[1]+std::char_traits<char>::length(argv[1]), batch).ec != std::errc{})
         return 2;
