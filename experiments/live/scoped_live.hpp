@@ -27,8 +27,10 @@ struct Checkpoints {
 
     static constexpr uint64_t max_seconds = 1800;
     static constexpr uint64_t max_probe_seconds = 5400;
+    static constexpr uint64_t default_seconds = 360;
+    static constexpr uint64_t window_startup_seconds = 900;
     uint64_t skip_draw_flips{};
-    uint64_t seconds = 360;
+    uint64_t seconds = default_seconds;
     std::chrono::seconds flip_watchdog{};
     unsigned guest_clock_divisor = 1;
 
@@ -158,10 +160,11 @@ struct Checkpoints {
         if (enabled() && guest_clock_divisor != 1) return false;
         if ((failure && (capture || gpu_directory)) || (capture && gpu_directory) ||
             int(save != nullptr) != save_triggers()) return false;
-        // Only ordinary Automatic windows use the startup timeout between surface flips.
+        // Give interactive guest initialization extra time only until the first surface flip.
         const bool interactive = automatic_window && !timeout_set && !enabled() && !headless_only() &&
                                  !validate_runtime && !capture && !gpu_directory && guest_clock_divisor == 1;
-        flip_watchdog = std::chrono::seconds(interactive ? seconds : 0);
+        flip_watchdog = std::chrono::seconds(interactive ? default_seconds : 0);
+        if (interactive) seconds = window_startup_seconds;
         return true;
     }
 };

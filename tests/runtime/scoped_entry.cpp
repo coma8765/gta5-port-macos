@@ -35,11 +35,13 @@ void deadline_options() {
               "wrong scoped deadline");
         Checkpoints window;
         check(window.parse(static_cast<int>(argv.size()), argv.data(), true) &&
-              window.seconds == expected && window.flip_watchdog == watchdog, "wrong Automatic window deadline");
+              window.seconds == (watchdog == 0s ? expected : 900) && window.flip_watchdog == watchdog,
+              "wrong Automatic window deadline");
     };
     constexpr auto flag = "--scoped-seconds";
     parse({}, 360, 360s);
     parse({flag, "360"}, 360);
+    parse({flag, "900"}, 900);
     parse({"--extended-mappings"}, 360, 360s);
     parse({"--large-mappings"}, 360, 360s);
     parse({"--guest-clock-divisor", "1"}, 360, 360s);
@@ -361,7 +363,10 @@ void scoped_flip_interval() {
     engine->write(pc, std::array<uint8_t, 3>{0xcc, 0xcc, 0xcc});
     const auto thread = engine->create({.rip = pc});
     const std::array<runtime::Trap, 3> traps{{{pc, pc + 1}, {pc + 1, pc + 2}, {pc + 2, pc + 3}}};
-    const auto deadline = Clock::now() + std::chrono::seconds(2);
+    Checkpoints window;
+    std::array<char*, 3> argv{};
+    check(window.parse(3, argv.data(), true), "Automatic window defaults rejected");
+    const auto deadline = Clock::now() + std::chrono::seconds(window.seconds);
     runtime::Session session(*engine, std::array{thread}, 8, 1, deadline);
     auto next = [&](uint64_t expected) {
         const auto event = session.dispatch(traps);
@@ -371,11 +376,12 @@ void scoped_flip_interval() {
     next(pc);
     session.begin_scoped_flip_interval();
     check(!session.ticks() && session.current_deadline() == deadline, "flip changed deadline or retained ticks");
-    // Vary the interval to prove each renewal starts at the flip without sleeping.
-    for (auto duration : {60s, 360s}) {
+    // The first renewal must shorten the startup allowance, even on an early flip.
+    for (auto duration : {window.flip_watchdog, 60s, 360s}) {
         const auto before = Clock::now();
         session.begin_scoped_flip_interval(duration);
         const auto renewed = session.current_deadline();
+        check(renewed < deadline, "window retained its startup allowance after a flip");
         check(renewed >= before + duration && renewed <= Clock::now() + duration,
               "window watchdog did not restart at the flip");
     }

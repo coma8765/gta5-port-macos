@@ -7,6 +7,8 @@ from statistics import median
 
 
 RUNS = ("cold", "warm", "prepared")
+WINDOW_COUNTS = ("frames", "shown", "completed", "dropped", "failed")
+DROP_COUNTS = ("dropped_occluded", "dropped_closed", "dropped_backpressure", "dropped_no_drawable")
 TIMERS = ("lookup", "restore", "preload_import", "startup_join", "queue", "prepare",
           "handoff", "worker_spawn", "worker_setup", "setup_wait", "worker_request", "worker_handoff",
           "guest_export", "compile", "import", "pipeline", "draw_wait", "frame_wait")
@@ -106,9 +108,34 @@ def summary(log, requests=None):
     frames, fallbacks, full_imports = {}, set(), set()
     seen, attempted = set(), set()
     first_failure = stats = session_stop = None
+    first_presented = window = None
     ended = False
     blocked = 0
     for line in log:
+        # The drawable callback and final window report are independent of
+        # renderer shutdown. Only the explicit callback confirms first display.
+        if line in ("WINDOW first_presented=1", "WINDOW first_presented=1\n"):
+            if first_presented:
+                raise ValueError("duplicate first presentation")
+            # A drawable can present after the final snapshot on close.
+            if window is not None and not window["completed"]:
+                raise ValueError("presentation without a completed command")
+            first_presented = True
+            continue
+        if line.startswith("WINDOW fps="):
+            if window is not None:
+                raise ValueError("duplicate window statistics")
+            window = fields(t for t in line.split() if t.partition("=")[0] in WINDOW_COUNTS + DROP_COUNTS)
+            if (not all(k in window for k in WINDOW_COUNTS) or window["shown"] > window["completed"] or
+                    (first_presented and not window["shown"]) or
+                    window["completed"] + window["failed"] + window["dropped"] > window["frames"]):
+                raise ValueError("invalid window statistics")
+            # Earlier builds provided the total only.
+            if any(k in window for k in DROP_COUNTS):
+                if (not all(k in window for k in DROP_COUNTS) or
+                        sum(window[k] for k in DROP_COUNTS) != window["dropped"]):
+                    raise ValueError("inconsistent dropped frames")
+            continue
         # Automatic prints one terminal session object, even on a stop before
         # renderer creation. Its frames field is unrelated to Metal draws.
         if line.startswith("{") and '"graphics_submission"' in line:
@@ -230,7 +257,13 @@ def summary(log, requests=None):
         status = "truncated"
     else:
         status = "observed"
+    presentation = None
+    if first_presented or window:
+        presentation = window or dict.fromkeys(WINDOW_COUNTS)
+        presentation["first_presented"] = first_presented
+        presentation["submitted"] = presentation.pop("frames")
     return dict(status=status, ended=ended, session_stop=session_stop, before_first_draw=first_draw is None,
+                presentation=presentation,
                 first_draw_sequence=first_draw, first_failure=first_failure,
                 frames=n, completed_draws=sum(frames.values()) if n else None,
                 wait_free_frames=n-blocked if n else None, wait_free_pct=100*(n-blocked)/n if n else None,
