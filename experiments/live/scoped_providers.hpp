@@ -58,8 +58,6 @@
 namespace ps5::runtime::live_profile {
 using runtime::scoped_usleep_nid;
 using runtime::scoped_posix_usleep_nid;
-// Additional object and trampoline storage owned by the session.
-inline constexpr uint64_t object_base = 0x62000000;
 inline constexpr std::string_view scoped_query_nid = "rVjRvHJ0X6c";
 inline constexpr uint64_t scoped_services = traps + 2 * page;
 inline constexpr uint64_t scoped_divide_trap = scoped_services + 0x140;

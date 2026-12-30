@@ -69,6 +69,10 @@ struct NativeDependency {
     bool allow_unused{};
 };
 
+struct AddressRange {
+    uint64_t start, end; // Half-open guest address range.
+};
+
 struct LinkOptions {
     // Runtime offers only. Guest providers come from validated mapped exports.
     std::vector<Provider> providers;
@@ -83,6 +87,8 @@ struct LinkOptions {
     // Opt in to independent native module and library IDs. Supply one
     // NativeDependency per pair, version and ABI. Only exact matches offer symbols.
     bool scoped_native{};
+    // Runtime-owned ranges that selected native libraries must avoid.
+    std::vector<AddressRange> native_reservations;
 };
 
 enum class BindingDecision { relative, bound, weak_zero, deferred, rejected, tls_module };

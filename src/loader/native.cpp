@@ -283,7 +283,7 @@ std::string qualify_scoped(const Plan& plan, const Mapping& image, const NativeI
         return reason;
     };
     for (const auto& c : m.candidates) {
-        if (c.reason == "module_read_limit") return problem(c.dependency, c.reason);
+        if (c.reason == "module_read_limit" || placement_error(c)) return problem(c.dependency, c.reason);
         if (c.reason == "missing_dependency") continue;
         if (c.reason.empty()) {
             const Mapping* child = nullptr;

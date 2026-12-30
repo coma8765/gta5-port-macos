@@ -26,6 +26,7 @@ inline ProviderCapabilities session_providers(const services::NativeObjects* obj
 inline loader::LinkOptions provider_catalog(ProviderCapabilities caps = {}) {
     loader::LinkOptions options;
     options.scoped_native = caps.session_services;
+    if (caps.session_services) options.native_reservations = native_reservations();
     offer_primary(options, caps.through, caps.dynamic_agc, caps.progression, caps.headless_audio);
     if (caps.session_services) offer_session_services(options, caps.objects);
     if (caps.progression && caps.dynamic_agc && caps.through == Through::launch)

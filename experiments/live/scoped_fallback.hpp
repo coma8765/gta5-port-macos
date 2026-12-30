@@ -38,10 +38,6 @@ inline constexpr uint64_t fallback_base = traps + 2 * page + 0x800;
 inline constexpr std::array<std::string_view, 3> locale_nids{
     "sUP1hBaouOw", "1uJgoVq3bQU", "rcQCUr0EaRU"
 };
-inline constexpr uint64_t locale_base = guard + page;
-// One writable errno slot per registered context in a reserved session page.
-// libkernel __error, ps5rs 6122a08e.
-inline constexpr uint64_t scoped_errno_address = locale_base + page;
 inline constexpr std::string_view scoped_errno_nid = "9BcDykPmo1I";
 inline constexpr size_t locale_stride = 257 * 2;
 inline constexpr std::string_view scoped_setlocale_nid = "PtsB1Q9wsFA";

@@ -15,9 +15,9 @@ sys.path.insert(0, str(tests.parent / "tools"))
 from inventory_compare import summarize
 
 sys.path.insert(0, str(tests / "runtime"))
-from native_libraries import callback_image, library as native_library
+from native_libraries import DATA, RX, callback_image, library as native_library
 
-probe, llvm = sys.argv[1:]
+probe, llvm, *extractor = sys.argv[1:]
 tool = tests.parent / "tools" / "inventory_compare.py"
 
 
@@ -153,16 +153,19 @@ with tempfile.TemporaryDirectory() as scratch:
     control = startup()
     assert control["deferred_slots"] == 1 and control["startup_issues"] == 0
 
-    def added_segments(*segments, agc=False):
+    def with_segments(raw, segments, bias):
         # Move the program header table past the fixture so any appended
         # zero-fill PT_LOADs leave the file-backed segments intact.
-        raw = callback_image("libSceAgc", "libSceAgc", ("2JtWUUiYBXs",)) if agc else callback_image()
         struct.pack_into("<Q", raw, 32, len(raw))
         raw.extend(raw[64:64 + 3 * 56])
         struct.pack_into("<H", raw, 56, 3 + len(segments))
         for address, size, flags in segments:
-            raw.extend(struct.pack("<IIQQQQQQ", 1, flags, 0, address - 0x800000, 0, 0, size, 1))
-        entry.write_bytes(raw)
+            raw.extend(struct.pack("<IIQQQQQQ", 1, flags, 0, address - bias, 0, 0, size, 1))
+        return raw
+
+    def added_segments(*segments, agc=False):
+        raw = callback_image("libSceAgc", "libSceAgc", ("2JtWUUiYBXs",)) if agc else callback_image()
+        entry.write_bytes(with_segments(raw, segments, 0x800000))
 
     primary, secondary, page = 0x50000000, 0x5a000000, 4096
     # Touching the primary heap is legal. Only the expanded secondary heap
@@ -212,6 +215,15 @@ with tempfile.TemporaryDirectory() as scratch:
 
     assert risks()["primary_heap"]["image_overlap_bytes"] == 65 * page
 
+    # At the old fixed bias these three LOADs cover the entire primary
+    # heap and split the secondary heap between BSS and a no-access tail.
+    heap_loads = ((primary, 16 << 20, 6), (secondary, 10_704_112, 6),
+                  (secondary + 10_704_112, 28_728_696, 0))
+    added_segments(*heap_loads)
+    fixed = startup("mappings", "scoped_mapping_overlap", mappings=True)["mappings"]
+    for profile, tail in (("default", 6_073_104), ("extended_mappings", 28_728_696)):
+        assert [hit["overlap_bytes"] for hit in fixed[profile]["conflicts"]] == [16 << 20, 10_704_112, tail]
+
     # LLD emits a symbol-free DTPMOD64 for a local general-dynamic TLS access.
     tls_image = generate(1, local_tls=True)
     tls = json.loads(subprocess.check_output([probe, "--compare", source]))["bare"]
@@ -249,21 +261,56 @@ with tempfile.TemporaryDirectory() as scratch:
     mapped = startup("native_objects", "missing_native_libc")
     assert mapped["eager"] == mapped["eager_slots"] == mapped["functions"] == 2, mapped
     assert mapped["unqualified_dependencies"] == mapped["startup_issues"] == mapped["unresolved"] == 0
-    # The first selected PRX has both of its load segments inside the
-    # primary heap. Its imports still bind and legacy startup stays unchanged.
+
+    def clean_layout(modules, segments):
+        layout = startup(mappings=True)["mappings"]
+        assert layout["module_count"] == modules and layout["segment_count"] == segments
+        for profile, size in (("default", 16), ("extended_mappings", 64)):
+            assert layout[profile] == dict(secondary_heap_bytes=size << 20, conflicts=[],
+                                           conflict_count=0, truncated=False)
+        return layout
+
     libc.write_bytes(valid)
     assert startup()["rejected_slots"] == 0
-    layout = startup("mappings", "scoped_mapping_overlap", mappings=True)["mappings"]
-    assert layout["module_count"] == 2
+    layout = clean_layout(2, 4)
     names_report = subprocess.run([probe, "--mappings", source], check=True, capture_output=True,
                                   env=dict(os.environ, PS5_IMPORT_REPORT="modules"), timeout=15)
     assert names_report.stderr.splitlines() == [b"MODULE 0 eboot.bin", b"MODULE 1 Media/Modules/guest.prx"]
     assert b"guest.prx" not in names_report.stdout and json.loads(names_report.stdout)["mappings"] == layout
-    for profile in ("default", "extended_mappings"):
-        assert layout[profile]["conflict_count"] == 2
-        assert layout[profile]["conflicts"] == [
-            dict(left={"reservation": "primary_heap"}, right={"module": 1, "segment": i},
-                 overlap_bytes=page) for i in (0, 1)]
+
+    # Shift the file-backed LOADs past the leading BSS. Update e_entry,
+    # program headers, pointer tags, the export and the import slot together.
+    large = native_library(dependency="inner")
+    addresses = [24, 64 + 16, 64 + 56 + 16, 64 + 112 + 16, 768 + 512 + 48 + 8, 768 + 792]
+    for offset in range(768, 768 + 240, 16):
+        if struct.unpack_from("<Q", large, offset)[0] in (4, 5, 6, 12, 23):
+            addresses.append(offset + 8)
+    for offset in addresses:
+        address, = struct.unpack_from("<Q", large, offset)
+        struct.pack_into("<Q", large, offset, address + (16 << 20))
+    guest.write_bytes(with_segments(large, heap_loads, primary))
+    inner = guest.with_name("inner.prx")
+    inner.write_bytes(native_library(module="inner"))
+    layout = clean_layout(3, 9)
+    if extractor:
+        # Both libraries export a function at RX + 1 and initialize at RX + 3.
+        # Compare static addresses with the actual scoped providers, in import order.
+        report = subprocess.run([probe, "--mappings", source], check=True, capture_output=True,
+                                env=dict(os.environ, PS5_IMPORT_REPORT="providers"), timeout=15)
+        assert json.loads(report.stdout)["mappings"] == layout
+        providers = [int(line.split()[-1]) for line in report.stderr.splitlines()]
+        libs = root / "libraries"
+        subprocess.run([*extractor, source, root / "main", "--libraries", libs], capture_output=True,
+                       check=True, timeout=15)
+        first, second = json.loads((libs / "manifest.json").read_text())["libraries"]
+        assert second["base"] - RX >= first["base"] - RX - (16 << 20)
+        assert providers[:2] == [first["base"] + 1, second["base"] + 1]
+        assert all(lib["entry"] == lib["base"] + 3 for lib in (first, second))
+        assert (libs / "2.callbacks").read_text() == f"{second['base'] - RX + DATA + 1016} rcx\n"
+    inner.unlink()
+    # Even the lowest possible bias leaves this LOAD outside the application arena.
+    guest.write_bytes(with_segments(native_library(), [(1 << 32, page, 6)], primary))
+    assert startup("typed_plan", "native_placement_exhausted", mappings=True)["mappings"] is None
     libc.unlink()
     # Change just the imported libc symbol, not the similarly named guest export.
     guest.write_bytes(child.replace(b"AEJdIVZTEmo#D#C", b"hEQ2Yi4PJXA#D#C"))

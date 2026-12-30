@@ -19,7 +19,7 @@ if(APPLE)
         add_test(NAME runtime.native_text COMMAND "${Python3_EXECUTABLE}"
             "${PROJECT_SOURCE_DIR}/tests/runtime/native_text.py" "$<TARGET_FILE:ps5_native_text>")
         add_test(NAME runtime.native_libraries COMMAND "${Python3_EXECUTABLE}" -B
-            "${PROJECT_SOURCE_DIR}/tests/runtime/native_libraries.py" "$<TARGET_FILE:ps5_native_text>" --mapped)
+            "${PROJECT_SOURCE_DIR}/tests/runtime/native_libraries.py" "$<TARGET_FILE:ps5_native_text>")
         if(Python3_VERSION VERSION_GREATER_EQUAL 3.10)
             add_test(NAME runtime.analyze_eboot COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/runtime/test_analyze_eboot.py" "$<TARGET_FILE:ps5_native_text>")

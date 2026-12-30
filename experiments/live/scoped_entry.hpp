@@ -233,7 +233,7 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
             }
             check(!(start % page) && (s.flags == 1 || s.flags == 4 || s.flags == 5 || s.flags == 6),
                   "unsupported_scoped_permissions");
-            const auto end = scoped_detail::segment_end(module, s, tail);
+            const auto end = loader::segment_end(module, s, tail);
             check(end - start <= budget, "scoped_mapping_limit");
             budget -= end - start;
             reserve(start, end);

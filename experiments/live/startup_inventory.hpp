@@ -31,7 +31,7 @@ inline std::string_view startup_reason(std::string_view error) {
         "invalid_import_metadata", "conflicting_import_kind", "unresolved_symbol",
         "incompatible_data", "incompatible_callable", "insufficient_import_evidence",
         "native_tls_resolver_unverified", "invalid_scoped_tls", "invalid_scoped_tls_template",
-        "address_limit", "unsupported_scoped_tail", "overlapping_loads", "mapping_overlap",
+        "address_limit", "native_placement_exhausted", "unsupported_scoped_tail", "overlapping_loads", "mapping_overlap",
         "unsupported_relocation", "invalid_relocation_target", "unsupported_permissions",
         "metadata_limit", "dependency_limit", "invalid_scoped_image", "incomplete_scoped_plan"
     };

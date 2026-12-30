@@ -40,13 +40,6 @@ void dependencies(Mapping& image, std::span<const Mapping> startup) {
     }
 }
 
-uint64_t end_of(const Mapping& image) {
-    uint64_t end = image.bias;
-    for (const auto& s : image.module.segments)
-        end = std::max(end, image.bias + s.vaddr + s.memsz);
-    return (end + page - 1) & ~(page - 1);
-}
-
 // Only validated, file-backed exports are indexed. A provider with a valid
 // runtime replacement need not occupy any address space or start children.
 struct Trial {
@@ -62,10 +55,8 @@ void stage(Plan& plan, const LinkOptions& options, const Reader& read, BundledFi
     if (resident) dependencies(plan.modules.front(), startup);
     // The loader's dynamic arena lies between startup data and the worker
     // stacks. A plugin group shares its slot and leaves the last page for PLT stops.
-    uint64_t cursor = resident ? end_of(plan.modules.front()) : plugin_first;
+    const auto first_bias = resident ? plan.modules.front().bias : plugin_first;
     const auto limit = resident ? plan.modules.front().bias + plugin_stride - page : plugin_end;
-    if (!resident)
-        for (const auto& image : plan.modules) cursor = std::max(cursor, end_of(image));
     std::map<std::string, Trial> trials;
     size_t edges = 0, records = 0, relatives = 0;
     for (const auto& image : plan.modules) {
@@ -132,14 +123,10 @@ void stage(Plan& plan, const LinkOptions& options, const Reader& read, BundledFi
                 if (relatives > relocation_scan_limit) throw std::runtime_error("relocation_scan_limit");
                 records += m.symbols.size() + m.relocations.size();
                 if (records > 262144) throw std::runtime_error("metadata_limit");
-                uint64_t align = page;
-                for (const auto& s : m.segments) align = std::max(align, s.align);
-                if (align > limit) throw std::runtime_error("address_limit");
-                image.bias = (cursor + align - 1) & ~(align - 1);
+                image.bias = native_bias(m, plan.modules, options.native_reservations, first_bias, limit);
                 validate_mapping(image, plan.modules);
                 validate_mapping(image, startup);
-                cursor = end_of(image);
-                if (cursor > limit) throw std::runtime_error("address_limit");
+                // Trial exports are module offsets until a provider is selected.
                 for (auto& [name, value] : image.exports) value += image.bias;
                 validate_writes(image);
                 dependencies(image, resident ? startup : std::span<const Mapping>(plan.modules).first(count));

@@ -3,12 +3,33 @@
 #include "loader/native_image.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <set>
 #include <stdexcept>
 
 namespace ps5::loader {
 namespace {
 constexpr uint64_t limit = 1ull << 47;
+constexpr uint64_t page = 4096;
+
+// Writable bytes immediately before a no-access tail must not be rounded
+// into it. Each image may have at most one such partial writable page.
+uint64_t segment_end(const Module& m, uint64_t bias, const Segment& s, uint64_t& tail) {
+    if (bias >= limit || s.vaddr >= limit - bias || s.memsz > limit - bias - s.vaddr)
+        throw std::runtime_error("address_limit");
+    const auto end = bias + s.vaddr + s.memsz;
+    if (!s.flags) return end;
+    const auto rounded = (end + page - 1) & ~(page - 1);
+    if (rounded != end && std::ranges::any_of(m.segments, [&](const auto& other) {
+            return !other.flags && other.memsz && other.vaddr >= s.vaddr + s.memsz &&
+                   other.vaddr < rounded - bias;
+        })) {
+        if (tail || s.flags != 6 || end < page) throw std::runtime_error("unsupported_scoped_tail");
+        tail = end;
+        return end;
+    }
+    return rounded;
+}
 
 bool backed(const Module& m, const Symbol& sym) {
     return std::any_of(m.segments.begin(), m.segments.end(), [&](Segment s) {
@@ -31,6 +52,67 @@ bool native_marker(const Module& m, const Symbol& s) {
     return m.elf_type == 0xfe18 && s.section == 0xfff1 && s.info == 0x10 &&
            !s.visibility && !s.size;
 }
+}
+
+uint64_t segment_end(const Mapping& image, const Segment& s, uint64_t& tail) {
+    return segment_end(image.module, image.bias, s, tail);
+}
+
+uint64_t native_bias(const Module& m, std::span<const Mapping> resident,
+                     std::span<const AddressRange> reserved, uint64_t first, uint64_t ceiling) {
+    uint64_t alignment = page;
+    for (const auto& s : m.segments) {
+        if (s.align && !std::has_single_bit(s.align)) throw std::runtime_error("invalid_segment");
+        alignment = std::max(alignment, s.align);
+    }
+    if (alignment > limit || first >= limit || ceiling > limit)
+        throw std::runtime_error("address_limit");
+    auto align = [=](uint64_t value) { return (value + alignment - 1) & ~(alignment - 1); };
+
+    // Page-aligned moves preserve all rounded extents, including zero-fill.
+    first = align(first);
+    uint64_t preferred = first, tail = 0;
+    std::vector<AddressRange> loads, occupied;
+    for (const auto& s : m.segments)
+        if (s.memsz) loads.push_back({s.vaddr, segment_end(m, first, s, tail) - first});
+    for (auto r : reserved) {
+        if (r.start > r.end || r.end > limit) throw std::runtime_error("address_limit");
+        if (r.start != r.end) occupied.push_back(r);
+    }
+    for (const auto& image : resident) {
+        if (image.bias < ceiling) preferred = std::max(preferred, align(image.bias));
+        tail = 0;
+        for (const auto& s : image.module.segments) {
+            if (!s.memsz) continue;
+            const auto end = segment_end(image, s, tail);
+            occupied.push_back({image.bias + s.vaddr, end});
+        }
+    }
+
+    // A prefix maximum finds the furthest blocking end even for nested
+    // reservations. Skip directly past every collision at this bias.
+    std::ranges::sort(occupied, {}, &AddressRange::start);
+    for (size_t i = 1; i < occupied.size(); ++i)
+        occupied[i].end = std::max(occupied[i].end, occupied[i - 1].end);
+    auto search = [&](uint64_t bias, uint64_t stop) -> std::optional<uint64_t> {
+        while (bias < stop) {
+            auto next = bias;
+            for (auto load : loads) {
+                if (load.end > ceiling - bias) return {};
+                auto it = std::ranges::lower_bound(occupied, bias + load.end, {}, &AddressRange::start);
+                if (it != occupied.begin() && std::prev(it)->end > bias + load.start)
+                    next = std::max(next, std::prev(it)->end - load.start);
+            }
+            if (next == bias) return bias;
+            bias = align(next);
+        }
+        return {};
+    };
+    // Prefer discovery order. A large alignment or a sparse image can
+    // leave the only valid bias below a previously placed library.
+    if (auto bias = search(preferred, ceiling)) return *bias;
+    if (auto bias = search(first, std::min(preferred, ceiling))) return *bias;
+    throw std::runtime_error("native_placement_exhausted");
 }
 
 void index_exports(Mapping& image) {
@@ -137,8 +219,7 @@ std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader
                 c.elf_type = module.elf_type;
                 c.native_exports = module.native_exports;
                 c.dependencies = module.dependencies;
-                auto bias = 0x50000000ull + (plan.modules.size()-1) * 0x10000000ull;
-                Mapping image{path, std::move(module), bias, {}, {}, std::move(imports)};
+                Mapping image{path, std::move(module), 0, {}, {}, std::move(imports)};
                 const auto& m = image.module;
                 c.startup = CandidateStartup{m.tls, m.init, m.init_array, m.init_array_size,
                                              m.unsupported_preinit};
@@ -150,6 +231,9 @@ std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader
                 else if (m.abi != plan.modules.front().module.abi) c.reason = "abi_mismatch";
                 else if (alias || m.soname != dep) c.reason = "identity_mismatch";
                 if (c.reason.empty()) {
+                    image.bias = m.elf_type == 0xfe18
+                        ? native_bias(m, plan.modules, options.native_reservations, 0x50000000, plugin_first)
+                        : 0x50000000ull + (plan.modules.size() - 1) * 0x10000000ull;
                     index_exports(image);
                     c.exports = image.exports.size();
                     validate_mapping(image, plan.modules);
@@ -417,16 +501,18 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
 
 // Discovery uses the same checked mapping order as startup. It cannot
 // issue provider bindings or confer execution authority.
-std::vector<Mapping> inspect_application_mappings(std::string entry, const Reader& read) {
+std::vector<Mapping> inspect_application_mappings(std::string entry, const Reader& read,
+                                                  std::span<const AddressRange> reserved) {
     LinkOptions options;
     options.scoped_native = true;
+    options.native_reservations.assign(reserved.begin(), reserved.end());
     auto plan = build_plan(std::move(entry), read, options, {}, true);
     if (!plan.blockers.empty() || plan.modules.empty() ||
         plan.initialization.size() != plan.modules.size())
         throw std::runtime_error("invalid_application_mappings");
     for (const auto& image : plan.modules) {
         for (const auto& c : image.module.candidates) {
-            if (c.reason == "module_read_limit") throw std::runtime_error("module_read_limit");
+            if (c.reason == "module_read_limit" || placement_error(c)) throw std::runtime_error(c.reason);
             if (c.reason == "ambiguous_dependency" ||
                 (!c.reason.empty() && c.path.starts_with("Media/Modules/")))
                 throw std::runtime_error("unverified_application_library");

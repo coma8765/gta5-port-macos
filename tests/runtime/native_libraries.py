@@ -1,4 +1,4 @@
-"""Generated native extraction cases. Pass --mapped to require application path discovery."""
+"""Generated native extraction and application library discovery cases."""
 import hashlib
 import json
 import os
@@ -58,7 +58,7 @@ def library(init=True, *, module="guest", export="AEJdIVZTEmo", dependency="libc
     return raw
 
 
-def run(tool, root, mapped):
+def run(tool, root):
     folder = root / "app"
     (folder / "sce_sys").mkdir(parents=True)
     (folder / "sce_sys/param.json").write_text("{}")
@@ -72,12 +72,8 @@ def run(tool, root, mapped):
                                 capture_output=True, text=True, env=env, timeout=10)
         if error:
             assert result.returncode == 1 and not result.stdout and not image.exists(), result
-            if error == "unverified_application_library" and not mapped and (
-                    result.stderr.strip() == "native_text: application_discovery_unavailable"):
-                print("Application path unavailable in this loader. Extraction refused.")
-                return False
             assert error in result.stderr, result
-            return True
+            return
         assert result.returncode == 0 and image.read_bytes() == CODE, result
         assert result.stdout == f"{RX + 0x800000} {RX + 0x800001}\n"
         image.unlink()
@@ -92,19 +88,18 @@ def run(tool, root, mapped):
     guest = folder / "Media/Modules/guest.prx"
     guest.parent.mkdir(parents=True)
     guest.write_bytes(b"unverified")
-    discovered = invoke(root / "rejected", "unverified_application_library")
+    invoke(root / "rejected", "unverified_application_library")
     assert not (root / "rejected").exists()
-    if not discovered:
-        return
     for init in (True, False):
         guest.write_bytes(library(init))
         path = root / str(init)
-        base = 0x50000000 + RX
+        # The first RX page may abut the end of the primary arena.
+        base = 0x51000000
         assert invoke(path) == {"version": 1, "libraries": [
             {"index": 1, "base": base, "entry": base + (3 if init else 1),
              "sha256": hashlib.sha256(guest.read_bytes()).hexdigest()}]}
         assert (path / "1.image").read_bytes() == CODE
-        assert (path / "1.callbacks").read_text() == f"{0x50000000 + DATA + 1016} rcx\n"
+        assert (path / "1.callbacks").read_text() == f"{base - RX + DATA + 1016} rcx\n"
         assert not (path / "1.tables").read_bytes()
         assert "1 symbol" in (path / "1.seeds").read_text()
     invalid = library()
@@ -120,4 +115,4 @@ def run(tool, root, mapped):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        run(sys.argv[1], Path(tmp), "--mapped" in sys.argv)
+        run(sys.argv[1], Path(tmp))

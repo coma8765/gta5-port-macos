@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_layout.hpp"
+#include "loader/internal.hpp"
 
 #include <algorithm>
 #include <ostream>
@@ -22,17 +23,13 @@ struct Span {
 
 inline std::vector<Span> segments(const loader::Plan& plan) {
     std::vector<Span> spans;
-    constexpr uint64_t limit = 1ull << 47;
     for (size_t i = 0; i < plan.modules.size(); ++i) {
         const auto& image = plan.modules[i];
         uint64_t tail = 0;
         for (size_t j = 0; j < image.module.segments.size(); ++j) {
             const auto& s = image.module.segments[j];
             if (!s.memsz) continue;
-            if (image.bias >= limit || s.vaddr >= limit - image.bias ||
-                s.memsz > limit - image.bias - s.vaddr)
-                throw std::runtime_error("address_limit");
-            spans.push_back({image.bias + s.vaddr, scoped_detail::segment_end(image, s, tail), nullptr, i, j});
+            spans.push_back({image.bias + s.vaddr, loader::segment_end(image, s, tail), nullptr, i, j});
         }
     }
     return spans;
