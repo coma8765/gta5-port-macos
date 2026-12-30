@@ -141,10 +141,18 @@ class ShaderReportTests(unittest.TestCase):
             self.assertEqual((report["status"], report["session_stop"]), ("stopped_before_draw", reason))
             self.assertEqual(report["indexed_flips"], 0)
             self.assertIsNone(report["first_failure"])
-        indexed = dict(executed=True, graphics_submission="graphics", reason="deadline", indexed_flips=7)
+        # The final submission can be a release after earlier indexed work.
+        indexed = dict(executed=True, graphics_submission="release_only", reason="deadline", indexed_flips=7)
         report = summary([json.dumps(indexed), END])
         self.assertEqual(report["indexed_flips"], 7)
+        self.assertEqual(report["status"], "indexed_only")
+        self.assertFalse(report["before_first_draw"])
         self.assertIsNone(report["completed_draws"])
+        self.assertIsNone(report["first_draw_sequence"])
+        self.assertEqual(summary([MISS, json.dumps(indexed), END])["status"], "truncated")
+        self.assertEqual(summary([DRAW, json.dumps(indexed), END])["status"], "observed")
+        with self.assertRaises(ValueError):
+            summary([json.dumps(dict(indexed, executed=False))])
         self.assertIsNone(summary([DRAW, END])["indexed_flips"])
         for count in (-1, 1 << 64, True, "private"):
             with self.assertRaises(ValueError):

@@ -42,10 +42,11 @@ was readable. Inspect each run's `status` before comparing results.
   cancellation, matching queue statistics, no unrecovered failures and a
   renderer end marker. Earlier completed frames remain observable. Inspect
   each launch separately. Combining terminal session reports is invalid.
-* `indexed_flips` counts retired indexed surfaces separately. A session can
-  reach the indexed renderer while the shader report still says
-  `stopped_before_draw`. The latter describes the `RT_SHADER_FRAME` path
-  only. A missing counter stays null. Neither counter proves presentation.
+* `indexed_flips` counts retired indexed surfaces separately. `indexed_only`
+  means the guest retired indexed surfaces without a completed draw on the
+  `RT_SHADER_FRAME` path. This clears `before_first_draw` without inferring a
+  shader sequence, compilation, or draw count from the flips. A missing
+  counter stays null. Neither counter proves presentation.
   Before guest execution, `ambiguous_dependency` and `scoped_mapping_overlap`
   identify loader stops in `session_stop`.
 * Compare `completed_draws` and `frames` over matching workloads. A warm

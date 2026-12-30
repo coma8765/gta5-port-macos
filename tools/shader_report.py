@@ -158,6 +158,8 @@ def summary(log, requests=None):
                     if type(session["indexed_flips"]) is not int:
                         raise ValueError("invalid indexed flip count")
                     indexed_flips = number(str(session["indexed_flips"]))
+                    if indexed_flips and not session["executed"]:
+                        raise ValueError("indexed flips without guest execution")
             continue
         if line.startswith("RT_EXPORT_STARTUP "):
             row = fields(line.split()[1:])
@@ -286,10 +288,12 @@ def summary(log, requests=None):
         status = "failed"
     elif not ended and not (session_stop and not attempted):
         status = "truncated"
-    elif first_draw is None:
+    elif first_draw is None and not indexed_flips:
         status = "stopped_before_draw"
     elif unfinished or recovered != len(fallbacks):
         status = "truncated"
+    elif first_draw is None:
+        status = "indexed_only"
     else:
         status = "observed"
     presentation = None
@@ -297,7 +301,8 @@ def summary(log, requests=None):
         presentation = window or dict.fromkeys(WINDOW_COUNTS)
         presentation["first_presented"] = first_presented
         presentation["submitted"] = presentation.pop("frames")
-    return dict(status=status, ended=ended, session_stop=session_stop, before_first_draw=first_draw is None,
+    return dict(status=status, ended=ended, session_stop=session_stop,
+                before_first_draw=first_draw is None and not indexed_flips,
                 presentation=presentation, indexed_flips=indexed_flips, cancelled_publication=cancelled_publication,
                 first_draw_sequence=first_draw, first_failure=first_failure,
                 frames=n, completed_draws=sum(frames.values()) if n else None,
