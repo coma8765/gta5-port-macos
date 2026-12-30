@@ -34,8 +34,7 @@ Registers seed(unsigned id) {
             .rax=0xffffffff, .rdi=data, .r11=0xabc, .rdx=1, .rcx=rounds};
 }
 auto start() {
-    auto cpu = fexcore();
-    enable_native_instruction_guard(*cpu);
+    auto cpu = native_arm64();
     cpu->map(code,8192,5);
     cpu->write(code,image);
     cpu->map(data,16384,6);
@@ -70,8 +69,7 @@ void scoped_returns(const std::string& path) {
     constexpr auto stub = code + 0x20000;
     constexpr auto scratch = stub + 16384;
     auto setup = [&] {
-        auto cpu = fexcore();
-        enable_native_instruction_guard(*cpu);
+        auto cpu = native_arm64();
         cpu->map(code,8192,5);
         cpu->write(code,image);
         cpu->map(stub,4096,5);

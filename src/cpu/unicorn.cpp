@@ -563,7 +563,7 @@ class CheckedEngine : public Engine, private CheckedInstructionState {
 protected:
     bool checked_gpu_pages{};
 #ifdef PS5_ARM_OWNER
-    bool use_hosts{}, admitted{}, preparation_started{};
+    bool use_hosts{}, require_admission{}, admitted{}, preparation_started{};
 #ifdef PS5_ARM_NATIVE_FIXTURE
     bool worker_fences{};
 #else
@@ -2867,12 +2867,20 @@ public:
             deadline_expired(limit)) return false;
 #else
         if (!executor->prepare_arm_session(cancelled, limit)) return false;
+#ifdef PS5_NATIVE_RESIDENT_DISPATCH
+        // Only the static owner keeps registers across quanta at admission.
+        // The instruction guard and lazy FEX state still activate separately.
+        if (require_admission) resident_dispatch = true;
+#endif
 #endif
 #ifdef PS5_ARM_NATIVE_FIXTURE
         worker_fences = true;
 #endif
         admitted = true;
         return true;
+    }
+    bool resident_thread(unsigned thread) const {
+        return resident && thread < threads.size() && resident == threads[thread].saved.get();
     }
     bool arm_session_active() const {
         return admitted;
@@ -2928,8 +2936,7 @@ protected:
 #endif
 #if defined(PS5_ARM_SERVICE_PROBE) || defined(PS5_ARM_SERVICE_RESUME)
     bool resident_owner(unsigned thread) const {
-        return !gpu_failure && !fence_host && lazy && resident && thread < threads.size() &&
-               resident == threads[thread].saved.get();
+        return !gpu_failure && !fence_host && lazy && resident_thread(thread);
     }
 #endif
 #ifdef PS5_ARM_SERVICE_PROBE
@@ -3183,7 +3190,6 @@ class FexEngine final : private Backing, public CheckedEngine
 {
     FexExecutor native;
 #ifdef PS5_ARM_OWNER
-    const bool require_admission;
     bool paused_at_service{};
     unsigned first_child{UINT_MAX};
     std::map<unsigned, std::unique_ptr<arm_native::Worker>> hosts;
@@ -3261,9 +3267,6 @@ public:
     }
     enum class Mode { native, reference, reference_aot };
     explicit FexEngine(Mode mode) : CheckedEngine(pages), native(pages, mode == Mode::reference_aot)
-#ifdef PS5_ARM_OWNER
-        , require_admission(mode == Mode::native)
-#endif
     {
         executor = &native;
 #ifdef PS5_ARM_COLD_OWNER
@@ -3281,6 +3284,7 @@ public:
 #endif
 #endif
 #ifdef PS5_ARM_OWNER
+        require_admission = mode == Mode::native;
         if (require_admission && !use_hosts) throw std::runtime_error("arm_runtime_unavailable");
 #endif
 #if defined(PS5_ARM_NATIVE_HEADER) && !defined(PS5_ARM_NATIVE_FIXTURE)
@@ -3757,6 +3761,11 @@ bool prepare_arm_session(Engine& engine, Clock::time_point limit) {
 }
 
 #ifdef PS5_ARM_OWNER
+#ifdef PS5_ARM_NATIVE_FIXTURE
+bool resident_thread_for_test(const Engine& engine, unsigned thread) {
+    return dynamic_cast<const CheckedEngine&>(engine).resident_thread(thread);
+}
+#endif
 #ifdef PS5_ARM_NATIVE_READ_STATS
 uint64_t privileged_text_reads_for_test(const Engine& engine) {
     return dynamic_cast<const FexEngine&>(engine).text_read_hits();
