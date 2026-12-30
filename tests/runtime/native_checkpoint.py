@@ -42,7 +42,8 @@ def graphics(live, fixture, replay):
 
         def launch(*args, reason='unresolved_call'):
             command = [sys.executable, '-B', script, '--build-dir', live, '--source', root, '--launch']
-            p = run([*command, '--auto', '--validate-runtime', *args], 0 if reason == 'checkpoint_saved' else 1)
+            success = reason in ('checkpoint_saved', 'submission_ready')
+            p = run([*command, '--auto', '--validate-runtime', *args], 0 if success else 1)
             info = json.loads(p.stdout)
             assert info['reason'] == reason, (info, p.stderr[-1200:])
             assert 'CPU_BACKEND native-arm64' in p.stderr and 'CPU_BACKEND unicorn' not in p.stderr, p.stderr
@@ -58,6 +59,12 @@ def graphics(live, fixture, replay):
         # or the terminal unresolved import. Normal saves below still continue.
         sys.path.insert(0, str(script.parent))
         from reference_replay import observation
+        from analyze_gpu_submission import decode
+        packet = Path(tmp) / 'root.ps5s'
+        row, _ = launch('--capture-command-root', packet, reason='submission_ready')
+        meta, *_ = decode(packet.read_bytes())
+        assert meta['origin'] == 2 and meta['words'] == row['command_words'] > 0
+        assert row['capture_file'] == 'saved' and row['retired_submissions'] == meta['resources'] == 0
         for trigger, count in (('calls', 6), ('submission', 1)):
             folder = Path(tmp) / trigger
             folder.mkdir()

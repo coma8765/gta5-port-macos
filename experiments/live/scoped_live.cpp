@@ -1019,6 +1019,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 progress.command_words = capture.commands.words.size();
                 if (options.until_submission) {
                     progress.submission = compute ? "compute" : "graphics";
+                    // Snapshot the verified root before resource collection,
+                    // chain replacement, queue publication or GPU retirement.
+                    if (options.command_root) {
+                        gpu::save_capture(options.command_root, gpu::encode_submission(capture));
+                        progress.saved = true;
+                    }
                     // Report startup CPU coverage at the paused boundary.
                     // Sequence zero precedes all retired or presented frames.
                     if (validation) engine.profile_frame(0);
@@ -1231,6 +1237,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     progress.first_opcode = 0;
                     progress.submission = "auxiliary";
                     if (options.until_submission) {
+                        if (options.command_root) throw std::runtime_error("unsupported_multi_submit_capture");
                         if (validation) engine.profile_frame(0);
                         return;
                     }

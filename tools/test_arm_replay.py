@@ -41,12 +41,12 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(env['PS5_FEX_TIMING'], '1')
             self.assertEqual(command[0], self.worker)
             if self.args.first_packet:
-                self.assertIn('--capture-submission', command)
+                self.assertIn('--capture-command-root', command)
                 self.assertEqual(kwargs['input'], b'')
                 self.runs += 1
                 data = struct.pack('<4s4IQIQII', b'PS5S', 1, 2, 1, 1, 0x1000, 0, 0x2000, 1, 3) + bytes(24)
                 command[-1].write_bytes(data + struct.pack('<I', zlib.crc32(data)))
-                stdout.write(json.dumps(dict(reason='scoped_submission_pending_execution', executed=True,
+                stdout.write(json.dumps(dict(reason='submission_ready', executed=True, graphics_submission='graphics',
                                              worker_create_errors=0, source_unchanged=True, capture_file='saved',
                                              retired_submissions=0, suspend_points=0, guest_queue=0, command_words=1)).encode())
                 stats = dict(native_instructions=9, fallback_instructions=0, fallback_calls=0,
@@ -55,7 +55,7 @@ class ReplayTest(unittest.TestCase):
                         'ARM_CHECKED_SUMMARY owners=1 native_charges=9\n'
                         f'elapsed={self.runs}\nFEX_STATS {json.dumps(stats)}\n')
                 stderr.write(modify(data, self.runs).encode())
-                return SimpleNamespace(returncode=1)
+                return
             self.assertEqual(kwargs['input'], self.args.stimulus.read_bytes())
             self.assertEqual(len(kwargs['input']), 8)
             self.assertIn('--stop-after-checkpoint', command)

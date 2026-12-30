@@ -84,17 +84,17 @@ def capture(args):
         root.mkdir(mode=0o700)
 
         def run(command, *, data=b'', **kwargs):
-            return subprocess.run(command, env=env, input=data,
-                                  pass_fds=(lease.fileno(),), timeout=480, **kwargs)
+            subprocess.run(command, env=env, input=data, check=True,
+                           pass_fds=(lease.fileno(),), timeout=480, **kwargs)
 
         run(['/usr/bin/codesign', '--verify', '--strict', worker],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         # Directory inputs are bound by the exact loaded module snapshots in
         # the worker. Avoid traversing assets that were never opened.
         package = digest(source) if source.is_file() else None
         inputs = dict(package=package, worker=digest(worker), stimulus=sha256(seed).hexdigest(), runs=[])
         with (root / 'inspect.json').open('xb') as out:
-            run([args.ps5run, 'inspect', source, '--json'], stdout=out, stderr=subprocess.DEVNULL, check=True)
+            run([args.ps5run, 'inspect', source, '--json'], stdout=out, stderr=subprocess.DEVNULL)
         executable = selection(root / 'inspect.json')
         env.update(PS5_SELECTED_EXECUTABLE_SHA256=executable, PS5_FEX_TIMING='1',
                    PS5_EXPERIMENT_ARM_STATIC='1')
@@ -103,14 +103,12 @@ def capture(args):
             path.mkdir(mode=0o700)
             with (path / 'stdout.log').open('xb') as out, (path / 'stderr.log').open('xb') as err:
                 if args.first_packet:
-                    # The existing snapshot intentionally stops before GPU execution.
-                    result = run([worker, source, '--auto', '--capture-submission', path / 'submission.ps5s'],
-                                 stdout=out, stderr=err)
-                    require(result.returncode == 1, 'expected pending packet')
+                    run([worker, source, '--auto', '--capture-command-root', path / 'submission.ps5s'],
+                        stdout=out, stderr=err)
                 else:
                     run([worker, source, '--auto', '--native-checkpoint', '--stop-after-checkpoint',
                          '--checkpoint-save', path / 'guest.ps5state', '--checkpoint-after-' + trigger,
-                         str(count)], data=seed, stdout=out, stderr=err, check=True)
+                         str(count)], data=seed, stdout=out, stderr=err)
             require(digest(worker) == inputs['worker'], 'worker changed during capture')
             inputs['runs'].append(evidence(path, args.first_packet))
         require(not package or package == digest(source), 'package changed during capture')
@@ -167,14 +165,14 @@ def observation(path, inputs):
     require(summary['owners'] and summary['native_charges'], 'missing static execution')
     if inputs['trigger'] == 'packet':
         require(inputs['package'] and inputs['count'] == 1 and
-                info['reason'] == 'scoped_submission_pending_execution' and
+                info['reason'] == 'submission_ready' and info['graphics_submission'] in ('graphics', 'compute') and
                 info['capture_file'] == 'saved' and info['retired_submissions'] == 0,
                 'expected first packet before execution')
         check_backend(['CPU_BACKEND native-arm64', *lines], 'native-arm64')
         data = gpu.read_file(path / 'submission.ps5s', gpu.MAX_BYTES)
         packet, *_ = gpu.decode(data)
         sequence = 1 + (info['suspend_points'] if info['guest_queue'] == 0 else 0)
-        require(packet['origin'] == 2 and packet['queue'] == info['guest_queue'] + 1 and
+        require(packet['origin'] == 2 and packet['resources'] == 0 and packet['queue'] == info['guest_queue'] + 1 and
                 packet['sequence'] == sequence and packet['words'] == info['command_words'] > 0,
                 'inconsistent submission')
         return None, dict(admitted=True, packet=packet, submissions=0)

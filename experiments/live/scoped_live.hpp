@@ -12,7 +12,7 @@
 
 namespace ps5::runtime::live_profile {
 struct Checkpoints {
-    const char *load{}, *save{}, *capture{}, *gpu_directory{};
+    const char *load{}, *save{}, *capture{}, *gpu_directory{}, *command_root{};
     const char *shader_library{}, *shader_requests{}, *shader_exporter{}, *shader_store{};
     std::function<void(std::stop_token)> prepare_render;
     SessionRender render;
@@ -114,7 +114,10 @@ struct Checkpoints {
             else if (flag == "--checkpoint-load" && !load) load = argv[i];
             else if (flag == "--gpu-capture-dir" && !gpu_directory) gpu_directory = argv[i];
             else if (flag == "--capture-submission" && !capture) capture = argv[i];
-            else {
+            else if (flag == "--capture-command-root" && !until_submission && !arg.starts_with("--")) {
+                command_root = argv[i];
+                until_submission = true;
+            } else {
                 uint64_t value{};
                 auto end = arg.data() + arg.size();
                 auto result = std::from_chars(arg.data(), end, value);

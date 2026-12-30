@@ -50,6 +50,10 @@ void deadline_options() {
     parse({"--capture-submission", "packet"}, 360);
     parse({"--gpu-capture-dir", "output"}, 360);
     parse({"--stop-after-first-submission"}, 360);
+    parse({"--capture-command-root", "packet"}, 360);
+    parse({"--capture-command-root", "packet", "--capture-submission", "other"}, 0);
+    parse({"--stop-after-first-submission", "--capture-command-root", "packet"}, 0);
+    parse({"--capture-command-root", "packet", "--gpu-capture-dir", "dir"}, 0);
     parse({"--skip-draw-flips", "2"}, 360);
     parse({"--shader-library", "cache"}, 360, 360s);
     parse({"--shader-library", "cache", "--shader-requests", "new",

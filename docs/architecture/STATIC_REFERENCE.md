@@ -119,7 +119,7 @@ pair is inconclusive and returns 2. **Block runtime approval** until both
 controls reproduce and candidates match them. No static comparison or cold
 timing result can substitute for this check.
 
-### First submission snapshot
+### First submission command buffer
 
 For a packaged Animal Well input, run the following separately. Repeat with
 the candidate worker and a fresh directory, then use `verify` as above.
@@ -131,11 +131,12 @@ python3 -B tools/reference_replay.py capture --worker "$WORKER" \
 python3 -B tools/reference_replay.py freeze "$PRIVATE/packet"
 ```
 
-This uses the existing `--capture-submission` stop before GPU execution.
-It takes no checkpoint stimulus. Each launch must admit a static owner,
-retire native work, save a live PS5S packet and stop with
-`scoped_submission_pending_execution`. The checker validates the queue,
-sequence, lengths and CRC and compares the digest of the entire packet,
-including captured resources. Keep both files for offline replay. This test
-compares the submission only. It does not prove equal guest CPU state,
-retirement of a submission, rendering or pixel equality.
+This uses `--capture-command-root` at the first submission before resource
+collection, chain replacement or GPU execution. It takes no checkpoint
+stimulus. Each launch must admit a static owner, retire native work, save
+the live root buffer in PS5S format and stop with `submission_ready`. The
+checker validates the queue, sequence, lengths and CRC, then compares the
+digest of the entire saved packet, including the original command words.
+This keeps the full resource capture limits unchanged. Preserve both files
+for comparison. They omit referenced resources and cannot be used to claim
+equal CPU state, submission retirement, rendering or pixel equality.
