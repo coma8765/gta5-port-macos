@@ -45,7 +45,8 @@ int main() {
         catch (const std::runtime_error& e) { check(e.what()==reason); return; }
         check(false);
     };
-    static_assert(std::size(B::bindings)==36);
+    static_assert(std::size(B::bindings)==36+services::scoped_entitlement_nids.size()+
+                                             services::scoped_bandwidth_nids.size());
     for (const auto& row:B::bindings) {
         check(B::accepts(row.module,row.library,row.nid));
         check(!B::accepts("other.prx",row.library,row.nid));

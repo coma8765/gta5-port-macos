@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "services/scoped_system_extra.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,8 +12,8 @@
 
 namespace ps5::services {
 // ps5rs data/stubs/by_library/libSceGameUpdate.txt.
-inline constexpr std::array<std::string_view, 5> scoped_game_update_nids{
-    "YJtKLttI9fM", "NSH-C-OmoNI", "UvcvKaFvupA", "LYVV9z8+owM", "bcCyjHN5sn0"
+inline constexpr std::array<std::string_view, 6> scoped_game_update_nids{
+    "YJtKLttI9fM", "NSH-C-OmoNI", "UvcvKaFvupA", "LYVV9z8+owM", "bcCyjHN5sn0", "0g0+Oq9xcI0"
 };
 
 // AnyPS5 7251c7a8 libSceGameUpdate/Export.cpp and core/libs/SceTypes.hpp.
@@ -46,7 +47,7 @@ public:
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         static_assert(std::endian::native == std::endian::little);
-        const auto& [init, term, create, check, remove] = scoped_game_update_nids;
+        const auto& [init, term, create, check, remove, latest] = scoped_game_update_nids;
         if (nid == init) {
             if (initialized) return already_initialized;
             initialized = true;
@@ -59,6 +60,15 @@ public:
             return 0;
         }
         if (nid == create) return create_request();
+        if (nid == latest) {
+            if (!r.rsi || !r.rdx) return invalid;
+            if (!initialized) return not_initialized;
+            // GetAddcontLatestVersion leaves the version untouched when found is false.
+            std::array<uint8_t, 20> label{};
+            if (!scoped_io::get(memory, r.rsi, label) || r.rdx > UINT64_MAX - 8 ||
+                !scoped_io::put(memory, r.rdx + 8, uint8_t{})) return invalid;
+            return 0;
+        }
         if (nid != check && nid != remove) throw std::runtime_error("unsupported_game_update_call");
         const auto id = uint32_t(r.rdi);
         if (!id || id > INT32_MAX) return not_found;

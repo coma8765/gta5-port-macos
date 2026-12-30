@@ -10,7 +10,7 @@
 namespace {
 using scoped_fixture::Elf;
 
-enum class Plugin { guest, other, importer, support, platform, dialogs };
+enum class Plugin { guest, other, importer, support, platform, dialogs, network };
 constexpr uint32_t support_log = 0x4120;
 
 Elf plugin(Plugin kind = Plugin::guest) {
@@ -34,13 +34,14 @@ Elf plugin(Plugin kind = Plugin::guest) {
     elf.put(0x7420, 0x1100ull);
     elf.put(0x7800, 1u);
     elf.put(0x7804, 3u);
+    const bool network = kind == Plugin::network;
     const bool platform = kind == Plugin::platform, dialogs = kind == Plugin::dialogs;
     const std::string dependency = importer ? "inner" : platform ? "libSceRemoteplay" :
-                                   dialogs ? "libSceVrSetupDialog" : "libkernel";
+                                   dialogs ? "libSceVrSetupDialog" : network ? "libSceNet" : "libkernel";
     const auto module = text(dependency);
     const auto path = text(dependency + ".prx");
     elf.put(0x7430, text(importer ? "AccessInner#B#B" : platform ? "g3PNjYKWqnQ#B#B" :
-                         dialogs ? "KHfpjj9Pucg#B#B" : "BNowx2l588E#B#B"));
+                         dialogs ? "KHfpjj9Pucg#B#B" : network ? "Rbvt+5Y2iEw#B#B" : "BNowx2l588E#B#B"));
     elf.bytes[0x7434] = 0x12;
     elf.put(0x8800, std::array<uint64_t, 12>{
         0x4000, 8, 0x4010, 0x4030, 8, 0x1280, 0x4038, 8, 0x12a0, 0x4040, 8, 0x12c0});
@@ -99,6 +100,7 @@ Elf plugin(Plugin kind = Plugin::guest) {
     if (importer) emit({0x83, 0xf8, 14, 0x74, 1, 0xcc});
     // Remote Play was initialized in the caller. DT_INIT must observe
     // that same session and write disconnected (0) to the event log.
+    if (network) emit({0x3d, 0, 4, 0, 0, 0x74, 1, 0xcc}); // ntohs(4) during DT_INIT
     if (platform) emit({0x85, 0xc0, 0x74, 1, 0xcc});
     if (dialogs) emit({0x83, 0xf8, 3, 0x74, 1, 0xcc}); // same finished VR setup as the caller
     support_args();
@@ -302,6 +304,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto xtime = core ? import(12, "jfRI3snge3o") : 0;
     const auto divide = core ? import(13, "802pFCwC9w0") : 0;
     const bool platform = mode == "platform", offline = mode == "offline", dialogs = mode == "dialogs";
+    const bool network = mode == "net-plugin";
     auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
     const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
     const auto pread_file = archive ? import(6, "+r3rMFwItV4", true) : 0;
@@ -374,6 +377,15 @@ Elf app(uint32_t iterations, std::string_view mode) {
         plugin_load = import(++slots, "wzvqT4UqKX8", true);
         plugin_stop = import(++slots, "QKd0qM58Qes", true);
     }
+    constexpr std::array ctl_imports{
+        "UJ+Z7Q+4ck0#E#C", "iQw3iQPhvUQ#E#C", "JO4yuTuMoKI#E#C", "Z4wwCFiBELQ#E#C", "Rqm2OnZMCz0#E#C"};
+    std::array<uint64_t, ctl_imports.size()> ctl{};
+    if (network) {
+        modules({"libSceNetCtl"});
+        for (size_t i = 0; i < ctl.size(); ++i) ctl[i] = bind(++slots, ctl_imports[i]);
+        plugin_load = import(++slots, "wzvqT4UqKX8", true);
+        plugin_stop = import(++slots, "QKd0qM58Qes", true);
+    }
     elf.put(0x7804, slots + 1);
     if (core) tags.insert(tags.end(), {0x61000049, (0x40001ull << 32) + text("libScePosix")});
     if (dependencies) {
@@ -437,9 +449,44 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0x3d}); elf.put(pc, result); pc += 4; // cmp eax,imm32
         emit({0x74,1,0xcc});
     };
-    if (platform || offline || dialogs) {
+    if (platform || offline || dialogs || network) {
         emit({0xe9}); displacement(0x1500);
         pc = 0x1500;
+    }
+    if (network) {
+        const auto& [add, poll, nat, term, remove] = ctl;
+        constexpr uint64_t log = 0x4100, path = 0x4200, info = 0x4300, events = 0x4320, callback = 0x1a00;
+        constexpr char file[] = "/app0/Media/Plugins/guest.prx";
+        std::memcpy(elf.bytes.data()+path, file, sizeof(file));
+        elf.put(info, 16u);
+        elf.put(info+4, 42u);
+        auto arg = [&](uint64_t a) { emit({0x48,0x8d,0x3d}); displacement(a); };
+        auto subscribe = [&](uint8_t id) {
+            arg(callback);
+            emit({0x48,0xbe, id,0,0,0,1,0,0,0}); // opaque pointer above 4 GiB
+            emit({0x48,0x8d,0x15}); displacement(events+4);
+            expect(add, 0);
+        };
+        arg(path); plugin_args(log, log+4); expect(plugin_load, 1);
+        // No online service is needed to initialize. Ask for NAT only afterwards.
+        arg(info); expect(nat, 0x80412108);
+        subscribe(3); subscribe(5);
+        expect(poll, 0); expect(poll, 0);
+        subscribe(7); call(term);
+        expect(poll, 0);
+        emit({0x31,0xff}); expect(remove, 0x80412104);
+        emit({0xbf,1,0,0,0}); plugin_args(log, log+4); expect(plugin_stop, 0);
+        emit({0x8b,0x3d}); displacement(log);
+        emit({0x8b,0x35}); displacement(events);
+        emit({0x8b,0x15}); displacement(info+4);
+        call(missing);
+        pc = callback;
+        emit({0x83,0xff,1, 0x74,1,0xcc}); // disconnected
+        emit({0x48,0x89,0xf0, 0x48,0xc1,0xe8,32, 0x83,0xf8,1, 0x74,1,0xcc});
+        emit({0x6b,0x05}); elf.put(pc, int32_t(events-pc-5)); pc += 4;
+        emit({10, 0x01,0xf0, 0x89,0x05}); displacement(events); // append low digit
+        emit({0xc3});
+        return elf;
     }
     if (dialogs) {
         const auto& [start, stop, init, open, poll, result, close, term,
@@ -990,7 +1037,7 @@ int main(int argc, char** argv) try {
     if (overlap) mode = "dependencies";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
         mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled &&
-        mode != "core" && mode != "platform" && mode != "offline" && mode != "dialogs" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+        mode != "core" && mode != "platform" && mode != "offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();
@@ -1002,9 +1049,10 @@ int main(int argc, char** argv) try {
     std::filesystem::create_directory(root / "sce_sys");
     if (!(std::ofstream(root / "sce_sys/param.json") << "{}")) return 1;
     write_image(root / "sce_module/libc.prx", scoped_fixture::libc_image(true));
-    if (mode == "platform" || mode == "dialogs") {
+    if (mode == "platform" || mode == "dialogs" || mode == "net-plugin") {
         std::filesystem::create_directories(root / "Media/Plugins");
-        write_image(root / "Media/Plugins/guest.prx", plugin(mode == "dialogs" ? Plugin::dialogs : Plugin::platform));
+        write_image(root / "Media/Plugins/guest.prx", plugin(mode == "dialogs" ? Plugin::dialogs :
+              mode == "net-plugin" ? Plugin::network : Plugin::platform));
     }
     if (mode == "plugin" || bundled) {
         std::filesystem::create_directories(root / "Media/Plugins");

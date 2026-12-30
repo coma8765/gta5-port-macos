@@ -169,7 +169,8 @@ public:
         if (!status && !loaded()) properties.terminate_session(uds, events);
         return status;
     }
-    uint32_t dispatch(std::string_view nid, cpu::GuestMemory& mem, const cpu::Registers& r) {
+    uint32_t dispatch(std::string_view nid, cpu::GuestMemory& mem, const cpu::Registers& r,
+                      double real = 0) {
         if (!modules.uds_loaded()) throw std::runtime_error("uds_not_loaded");
         if (nid == services::uds_initialize_nid)
             return uds.initialize(mem, r.rdi, services::Uds::PoolPolicy::offline);
@@ -180,7 +181,7 @@ public:
         if (nid == services::uds_register_context_nid)
             return uds.register_context(uint32_t(r.rdi), uint32_t(r.rsi), r.rdx,
                                         services::Uds::ContextPolicy::scoped);
-        return properties.call(uds, events, nid, mem, r);
+        return properties.call(uds, events, nid, mem, r, real);
     }
 };
 
@@ -283,7 +284,8 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
                 pc += 2;
             }
         }
-        if (dep.dependency == services::uds_module && dep.library == "libSceNpUniversalDataSystem")
+        if (core && dep.dependency == services::uds_module && dep.module == dep.library &&
+            dep.library == "libSceNpUniversalDataSystem")
             install_group(services::scoped_uds_nids, 0x700);
         if (objects && dep.dependency == "libc.prx") {
             std::erase_if(dep.exports, [](const auto& e) { return e.kind == SymbolKind::data; });
@@ -372,10 +374,11 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             offline("libSceNpManager", services::scoped_np_manager_nids, 0x590);
             offline("libSceGameLiveStreaming", services::scoped_stream_nids, 0x5b0);
             offline("libSceNpSessionSignaling", services::scoped_signaling_nids, 0x5c0);
+            offline("libSceNpSessionSignaling", services::scoped_signaling_plugin_nids, 0x5c4);
             offline("libSceErrorDialog", services::scoped_error_nids, 0x5d0);
             offline("libSceNpTrophy2", services::scoped_trophy_nids, 0x5e0);
         }
-        if (dep.dependency == "libSceJson2.prx" && dep.module == "libSceJson" &&
+        if (standard && dep.dependency == "libSceJson2.prx" && dep.module == "libSceJson" &&
             dep.library == "libSceJson2" && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {
             dep.startup = NativeStartup::stateless;
             install_group(services::scoped_json_nids, 0x540);
@@ -445,9 +448,13 @@ inline void offer_extensions(loader::LinkOptions& options) {
     using namespace loader;
     extend_scoped_dependencies(options);
     for (auto& dep : options.native_dependencies) {
-        // RUDP is declared by the scoped loader only. Keep the narrower
-        // offline catalog and all nonmatching revisions unimplemented.
-        if (dep.library == "libSceRudp") {
+        if (dep.library == "libSceJson2" &&
+            (dep.module != "libSceJson" || dep.module_bits != 0x101 || dep.abi != 0x209 ||
+             dep.library_bits != 1 || dep.startup != NativeStartup::stateless || dep.exports.empty())) continue;
+        // These extend an admitted session provider with the base calls already installed.
+        if ((dep.library == "libSceNpTrophy2" || dep.library == "libSceNpUniversalDataSystem") &&
+            (!web_identity(dep) || dep.startup != NativeStartup::stateless || dep.exports.empty())) continue;
+        if (dep.library == "libSceRudp" || dep.library == "libSceNetCtl" || dep.library == "libSceNpAuth") {
             if (!web_identity(dep) || dep.startup != NativeStartup::offline_lazy) continue;
         } else if (std::ranges::count(web_modules, dep.dependency) &&
                    (!web_identity(dep) || dep.startup != NativeStartup::stateless)) continue;

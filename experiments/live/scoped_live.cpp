@@ -85,7 +85,7 @@ void native_identity(checkpoint::Hash& hash, const Checkpoints& options) {
     for (uint32_t i = 0; i < header->ncmds; ++i) {
         if (command->cmd == LC_UUID) {
             const auto& id = reinterpret_cast<const uuid_command*>(command)->uuid;
-            hash.string("PS5STATE/5/scoped-abi2/services47-save-dialogs/arm64-checked-fex-v2/x86_64");
+            hash.string("PS5STATE/5/scoped-abi2/services48-network-plugins/arm64-checked-fex-v2/x86_64");
             hash.add(id, sizeof(id));
             hash.scalar(options.automatic_direct);
             hash.scalar(options.automatic_allocations);
@@ -801,15 +801,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             }
             return result;
         };
-        auto deliver_np = [&](bool resume, uint64_t caller) {
+        auto deliver_np = [&](bool resume, uint64_t caller, services::Batch3* netctl = nullptr) {
             return notifications.advance(manager, engine, thread, regs, caller, context.worker.bottom,
                                          context.worker.top, np_stub, resume, [&](uint64_t target) {
-                return ScopedThreadExit::executable(image, target);
-            });
+                return plugins.executable(target) || std::ranges::any_of(plan.modules, [&](const auto& owner) {
+                    return ScopedThreadExit::executable(owner, target);
+                });
+            }, netctl);
         };
         if (pc == ScopedNotification::stop(np_stub)) {
-            progress.nid = services::scoped_np_manager_nids.front();
-            ServiceTimer timer(progress.nid, "libSceNpManager.prx", progress.calls, progress.indexed_flips + progress.chain_flips);
+            const bool netctl = notifications.network_poll(thread);
+            progress.nid = netctl ? services::Batch3::check_callback_nid : services::scoped_np_manager_nids.front();
+            ServiceTimer timer(progress.nid, netctl ? "libSceNetCtl.prx" : "libSceNpManager.prx",
+                               progress.calls, progress.indexed_flips + progress.chain_flips);
             if (deliver_np(true, 0)) continue;
             engine.set_rax(thread, 0);
             session.waits.wake();
@@ -1241,6 +1245,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = *status;
             } else if (pc >= batch_first && pc < batch_end) {
                 const auto& module = *b.required.module;
+                if (module == "libSceNpUtility.prx") check(np.count(0x19), "extended_module_not_loaded");
+                if (module == "libSceNpEntitlementAccess.prx") check(modules.loaded(0x113), "extended_module_not_loaded");
                 if (module == "libSceNpAuth.prx") check(np.count(0x9d), "extended_module_not_loaded");
                 if (module == "libSceNpTrophy2.prx") check(modules.loaded(0x110), "trophy_module_not_loaded");
                 if (module == "libSceSigninDialog.prx") check(modules.loaded(0xe4), "dialog_module_not_loaded");
@@ -1271,6 +1277,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             if (nid == services::Batch2::thread_exit_nid) return context.exits.add(image, r);
                             return h.dispatch_live(nid, engine, thread, r, &files, context.error_slot);
                         } else if constexpr (std::is_same_v<Provider, services::Batch3>) {
+                            if (nid == services::Batch3::check_callback_nid && deliver_np(false, progress.caller, &h))
+                                return std::nullopt;
                             if (nid == services::json_legacy_nid)
                                 return json_init.begin(engine, thread, r, progress.caller, context.worker.bottom,
                                     context.worker.top, json_stub, image, json, nid, process.compiled_sdk);
@@ -1298,7 +1306,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                             return h.session6(nid, memory, r, manager, offline);
                     });
                 if (!dispatched) {
-                    if (nid == services::json_legacy_nid && json_init.active(thread)) continue;
+                    if (nid == services::Batch3::check_callback_nid ||
+                        (nid == services::json_legacy_nid && json_init.active(thread))) continue;
                     session.waits.sleep_until_ready(event, progress.caller,
                         std::get<services::Batch1>(batches.handlers).deadline(regs.fs));
                     continue;
@@ -1317,7 +1326,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 case ExtendedService::optional:
                     value = optional.dispatch(nid, memory, regs);
                     break;
+                case ExtendedService::plugin_trophy:
+                    value = trophy.dispatch(nid, memory, regs);
+                    break;
+                case ExtendedService::plugin_uds:
+                    value = uds.dispatch(nid, memory, regs, services::ScopedUdsProperties::real_arg(nid, engine, thread));
+                    break;
                 case ExtendedService::network:
+                    if (nid == services::network_ctl_nids[1])
+                        std::get<services::Batch3>(batches.handlers).reset_callbacks();
                     if (nid == services::network_posix_nids[3] && files.owns_fd(uint32_t(regs.rdi)))
                         value = files.dispatch(services::fallback_file_nids[4], memory, regs);
                     else value = network.dispatch(nid, memory, regs, context.error_slot, web);
@@ -1449,6 +1466,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         if (regs.rdi == 0xe4) std::get<services::Batch5>(batches.handlers).reset_signin();
                         guest_dialogs.reset(uint32_t(regs.rdi));
                         if (regs.rdi == 0x110) trophy = {};
+                        if (regs.rdi == 0x113) std::get<services::Batch6>(batches.handlers).reset_entitlement();
                     }
                 }
             } else if (b.required.module == "libSceNpTrophy2.prx") {
@@ -1484,7 +1502,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libSceSaveData.native.prx" && std::ranges::count(services::scoped_save_nids, nid))
                 value = offline.save(nid);
             else if (b.required.module == "libSceNpUniversalDataSystem.prx")
-                value = uds.dispatch(nid, engine.memory(), regs);
+                value = uds.dispatch(nid, engine.memory(), regs, services::ScopedUdsProperties::real_arg(nid, engine, thread));
             else if (b.required.module == "libSceAvPlayer.native.prx") {
                 check(modules.loaded(0xa5), "av_module_not_loaded");
                 value = av.dispatch(nid, engine.memory(), regs);
@@ -2018,7 +2036,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
             if (options.native_checkpoint) native_identity(hash, options);
-            else hash.string("PS5STATE/4/scoped-abi2/services47-save-dialogs/unicorn-2.1.4/x86_64");
+            else hash.string("PS5STATE/4/scoped-abi2/services48-network-plugins/unicorn-2.1.4/x86_64");
             if (options.render) hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
             if (!options.native_checkpoint && indexed_tools) {

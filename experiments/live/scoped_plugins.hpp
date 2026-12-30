@@ -39,6 +39,7 @@ public:
 
     ScopedPlugins(cpu::Engine&, const content::Tree&, const loader::Plan&, const PreparedStartup&,
                   const services::NativeObjects&, ServiceRegistry&, std::vector<Trap>&);
+    Dispatch* executable(uint64_t pc);
     Dispatch* caller(unsigned thread, const cpu::Registers&, uint64_t pc);
     std::optional<uint32_t> request(std::string_view nid, unsigned thread, const cpu::Registers&,
                                     uint64_t caller, uint64_t bottom, uint64_t top, uint64_t event);

@@ -23,6 +23,8 @@ inline constexpr std::array<std::string_view, 10> scoped_voice_extra_nids{
     "kLU6hhXsa2A", "lvNClhNHzxI", "iqQQW2cBmWU", "kE0kdvcHTiY", "H4zqFaDhHW4",
     "j9Xt85krooc", "eZu2RP0Ma3w", "PWokFqab5q4", "F7wS7FbfumQ", "SpxLratrO1Q"
 };
+inline constexpr std::array<std::string_view, 3> scoped_signaling_plugin_nids{
+    "r8mVMwlafF8", "9r7dM3puxMk", "OTilStjd9L8"}; // RequestPrepare, ActivateUser, GetLocalNetInfo
 inline constexpr std::array<std::string_view, 6> scoped_signaling_extra_nids{
     "r4XacqHvkn4", "cQkBH-pXhF0", "Z9Q9LzQDXf0", "yJw2m6UWDYU", "n1fn2KFeLDA", "aBuX0PX-T7I"
 };
@@ -88,6 +90,9 @@ class ScopedOptional {
                 return 0;
             }
             if (!pool_size) return 0x80553301;
+            const auto& [prepare, activate_user, local] = scoped_signaling_plugin_nids;
+            if (nid == local) return r.rsi ? 0x80552d06 : invalid;
+            if ((nid == prepare && !r.rsi) || (nid == activate_user && (!r.rsi || !r.rdx))) return invalid;
             if (nid == term) {
                 *this = {};
                 return 0;
@@ -111,6 +116,7 @@ class ScopedOptional {
             const auto index = id % contexts.size();
             auto& slot = contexts[index];
             if (!slot.active || slot.id != id) return missing;
+            if (nid == prepare || nid == activate_user) return 0x80552d06;
             if (nid == destroy) {
                 const auto next = id + contexts.size();
                 slot = {uint32_t(next <= 100000 ? next : 1000 + index)};
@@ -273,7 +279,8 @@ public:
             return write(inactive);
         }
         if (std::ranges::count(scoped_rudp_nids, nid)) return rudp.dispatch(nid, r);
-        if (std::ranges::count(scoped_signaling_nids, nid) || std::ranges::count(scoped_signaling_extra_nids, nid))
+        if (std::ranges::count(scoped_signaling_nids, nid) || std::ranges::count(scoped_signaling_extra_nids, nid) ||
+            std::ranges::count(scoped_signaling_plugin_nids, nid))
             return signaling.dispatch(nid, memory, r);
         // libSceErrorDialog/Export.cpp. No host modal is presented, so
         // UpdateStatus finishes an open notification on the first poll.

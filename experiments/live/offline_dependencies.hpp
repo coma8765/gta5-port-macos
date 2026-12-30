@@ -59,7 +59,9 @@ inline void extend_scoped_dependencies(loader::LinkOptions& options) {
     for (auto name : {"libSceVoice", "libSceContentDelete", "libSceSigninDialog", "libSceSharePlay",
                       "libSceNpEntitlementAccess", "libSceTextToSpeech2", "libSceRemoteplay", "libSceRudp"})
         add(name, name, name);
-    for (auto name : {"libSceRazorCpu", "libSceNpUtility", "libSceAudio3d"})
+    add("libSceNpUtility", "libSceNpUtility", "libSceNpUtility");
+    options.native_dependencies.back().allow_unused = true;
+    for (auto name : {"libSceRazorCpu", "libSceAudio3d"})
         add(name, name, name, 0x101, NativeStartup::offline_unused);
 }
 }

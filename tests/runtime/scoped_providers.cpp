@@ -251,10 +251,10 @@ void np_manager_lifecycle(cpu::Engine& engine) {
 }
 
 void game_update_lifecycle(cpu::Engine& engine) {
-    constexpr std::array<std::string_view, 5> expected{
-        "YJtKLttI9fM", "NSH-C-OmoNI", "UvcvKaFvupA", "LYVV9z8+owM", "bcCyjHN5sn0"};
+    constexpr std::array<std::string_view, 6> expected{
+        "YJtKLttI9fM", "NSH-C-OmoNI", "UvcvKaFvupA", "LYVV9z8+owM", "bcCyjHN5sn0", "0g0+Oq9xcI0"};
     check(services::scoped_game_update_nids == expected, "GameUpdate export identity");
-    const auto& [init, term, create, query, remove] = expected;
+    const auto& [init, term, create, query, remove, latest] = expected;
     constexpr uint32_t first = 0x20000000, inactive = 0x80412801, invalid = 0x80412803,
                        bad_size = 0x80412804, missing = 0x80412805;
     constexpr uint64_t params = slots + 0xb00, result = params + 64;
@@ -275,6 +275,11 @@ void game_update_lifecycle(cpu::Engine& engine) {
           "GameUpdate request validation order");
     check(!call(init) && call(init) == 0x80412802 && call(create) == first &&
           independent.dispatch(create, engine.memory(), {}) == inactive, "GameUpdate session state");
+    auto no_update = reply;
+    no_update[8] = 0;
+    check(call(latest) == invalid && !call(latest, 0, params, result) &&
+          load<Block>(engine, result) == no_update, "GameUpdate offline add-on query");
+    engine.write(result, reply);
     stops("unsupported_game_update_call", [&] { call("d1CNGEOaK28", first); });
     check(call(query, first, params) == invalid && call(query, first, slots + 4088, result) == invalid &&
           call(query, first, params, slots + 4088) == invalid, "GameUpdate incomplete buffers");
@@ -765,6 +770,20 @@ int main() try {
     offline_offer("libSceSsl", services::scoped_ssl_nids.front(), 0x201);
     offline_offer("libSceHttp2", services::scoped_http2_nids.front());
     offline_offer("libSceRudp", services::scoped_rudp_nids.front());
+    offline_offer("libSceNetCtl", services::network_ctl_nids.back());
+    offline_offer("libSceNpAuth", services::media_auth_nids.back());
+    offline_offer("libSceNpCommerce", services::guest_commerce_nids.back());
+    offline_offer("libSceGameUpdate", services::scoped_game_update_nids.back());
+    offline_offer("libSceNpSessionSignaling", services::scoped_signaling_plugin_nids.front());
+    offline_offer("libSceNpTrophy2", services::scoped_plugin_trophy_nids.back());
+    core_offer({"libSceJson2.prx", "libSceJson", "libSceJson2", 0x101, 1, 0x209, NativeStartup::offline_lazy, {}},
+               services::json_value_nids.back());
+    core_offer({"libSceNpUniversalDataSystem.prx", "libSceNpUniversalDataSystem", "libSceNpUniversalDataSystem",
+                0x101, 1, 0x209, NativeStartup::stateless, {}}, services::scoped_plugin_uds_nids.back());
+    core_offer({"libSceNpUtility.prx", "libSceNpUtility", "libSceNpUtility", 0x101, 1, 0x209,
+                NativeStartup::offline_lazy, {}}, services::scoped_bandwidth_nids.front(), true);
+    core_offer({"libSceNpEntitlementAccess.prx", "libSceNpEntitlementAccess", "libSceNpEntitlementAccess",
+                0x101, 1, 0x209, NativeStartup::offline_lazy, {}}, services::scoped_entitlement_nids.front(), true);
     offline_offer("libSceNpManager", services::scoped_np_manager_nids.back());
     offline_offer("libSceNpSessionSignaling", services::scoped_signaling_extra_nids.back());
     offline_offer("libSceNpWebApi2", services::media_web_nids.back());
@@ -897,6 +916,7 @@ int main() try {
     };
     check_optional_exports("libSceVoiceQoS.prx", services::scoped_voice_extra_nids, 0x780);
     check_optional_exports("libSceNpSessionSignaling.prx", services::scoped_signaling_extra_nids, 0x798);
+    check_optional_exports("libSceNpSessionSignaling.prx", services::scoped_signaling_plugin_nids, 0x5c4);
     check_optional_exports("libSceErrorDialog.prx", services::scoped_error_extra_nids, 0x7a8);
     check_optional_exports("libSceVrSetupDialog.prx", services::guest_vr_setup_nids, 0x7e4);
     check_optional_exports("libSceWebBrowserDialog.prx", services::browser_cookie_nids, 0x7f0);

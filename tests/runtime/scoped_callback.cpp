@@ -135,8 +135,8 @@ void np_notifications() {
         const auto call = run(pc);
         check(call.rdi == services::ScopedUser::initial_user && call.rsi == (pc == outer) &&
               call.rdx == user + (pc == reach) && call.rsp == start.rsp - 32, "NP callback ABI");
-        check(notifications.accepts(thread, call, trampoline + 19) &&
-              !notifications.accepts(thread + 1, call, trampoline + 19), "NP callback ownership");
+        check(notifications.accepts(thread, call, ScopedNotification::callback_link(trampoline)) &&
+              !notifications.accepts(thread + 1, call, ScopedNotification::callback_link(trampoline)), "NP callback ownership");
         auto result = run(stop);
         auto stale = result;
         ++stale.fs;

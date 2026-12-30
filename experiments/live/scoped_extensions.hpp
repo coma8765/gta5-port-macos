@@ -7,9 +7,12 @@
 #include "services/extra_save.hpp"
 #include "services/scoped_network.hpp"
 #include "services/scoped_optional.hpp"
+#include "services/scoped_trophy.hpp"
+#include "services/scoped_uds_properties.hpp"
 
 namespace ps5::runtime::live_profile {
-enum class ExtendedService { network, media, json, fiber, kernel, libc, web, optional, save, save_dialog, message };
+enum class ExtendedService { network, media, json, fiber, kernel, libc, web, optional, save, save_dialog, message,
+                             plugin_trophy, plugin_uds };
 struct ExtendedImport {
     std::string_view module, library, nid;
     ExtendedService service;
@@ -18,7 +21,7 @@ struct ExtendedImport {
 inline constexpr auto extended_imports = [] {
     using namespace services;
     using enum ExtendedService;
-    std::array<ExtendedImport, 224> calls{};
+    std::array<ExtendedImport, 253> calls{};
     size_t i = 0;
     auto add = [&](std::string_view module, std::string_view library, const auto& ids,
                    ExtendedService service, uint32_t gate = 0) {
@@ -49,6 +52,8 @@ inline constexpr auto extended_imports = [] {
     add("libSceSaveDataDialog.native.prx","libSceSaveDataDialog.native",scoped_save_dialog_extra_nids,
         save_dialog,ScopedDialogs::save_module_id);
     add("libSceMsgDialog.native.prx","libSceMsgDialog.native",scoped_msg_extra_nids,message);
+    add("libSceNpTrophy2.prx","libSceNpTrophy2",scoped_plugin_trophy_nids,plugin_trophy,0x110);
+    add("libSceNpUniversalDataSystem.prx","libSceNpUniversalDataSystem",scoped_plugin_uds_nids,plugin_uds);
     if (i != calls.size()) throw "incomplete scoped catalog";
     return calls;
 }();

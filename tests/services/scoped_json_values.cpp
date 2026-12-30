@@ -1,4 +1,6 @@
+#include "checkpoint/archive.hpp"
 #include "services/scoped_json_values.hpp"
+#include <unistd.h>
 
 namespace {
 using namespace ps5;
@@ -48,8 +50,94 @@ struct Fixture : cpu::GuestMemory {
         check(false);
     }
 };
+void object_iterators() {
+    constexpr auto obj=base,key=base+8,it=base+16,end=base+24,saved=base+32,
+        text=base+40,parsed=base+64;
+    Fixture f;
+    f.call(5,obj);
+    check(!f.call(14,obj));
+    f.reject([&]{f.call(15,obj,obj);},"json_target_alias");
+    f.locked=it;
+    const auto usage=f.heap.in_use();
+    f.reject([&]{f.call(15,it,obj);},"invalid_json_write");
+    check(f.heap.in_use()==usage);
+    f.locked=0;
+    check(f.call(16,end,obj)==end && f.call(15,it,obj)==it && !f.call(17,it,end));
+    f.reject([&]{f.call(18,it);},"json_iterator_end");
+    f.call(21,it);
+    const auto all=f.heap.malloc(Heap::capacity-f.heap.in_use());
+    check(all && f.call(15,it,obj)==it && !f.word(it));
+    check(!f.call(17,it,end) && f.call(20,it)==it);
+    f.call(21,it);
+    f.heap.free(all);
+    auto insert=[&](char ch) {
+        f.data[text-base]=ch;
+        f.call(9,key,text);
+        const auto p=f.call(7,obj,key);
+        f.call(10,key);
+        return p;
+    };
+    const auto z=insert('z'),a=insert('a');
+    check(f.call(14,obj)==2 && f.call(15,it,obj)==it && f.call(17,it,end));
+    const auto pair=f.call(18,it);
+    check(pair==f.word(f.word(it))+48 && pair+16==a);
+    f.data[pair-base]^=1;
+    f.reject([&]{f.call(19,saved,pair);},"invalid_json_child");
+    f.data[pair-base]^=1;
+    f.call(19,saved,pair);
+    check(f.call(13,saved)!=f.call(13,pair) && f.call(7,obj,saved)==a);
+    f.reject([&]{f.call(19,pair,saved);},"json_target_alias");
+    check(!f.parse(pair+16,R"("live")") && f.equals(a,"live"));
+    f.locked=f.word(it);
+    f.reject([&]{f.call(20,it);},"invalid_json_write");
+    f.locked=0;
+    check(f.call(18,it)==pair);
+    const auto middle=insert('m');
+    check(f.call(20,it)==it && f.call(18,it)+16==middle);
+
+    char path[]="json-state-XXXXXX";
+    const int fd=mkstemp(path);
+    check(fd>=0 && !close(fd) && !unlink(path));
+    auto visit=[&](auto& ar){ar(f.json);};
+    checkpoint::Archive{}.save(path,{},visit);
+    f.json={};
+    checkpoint::Archive{}.load(path,{},visit);
+    check(!unlink(path));
+    check(f.call(18,it)+16==middle && f.call(20,it)==it && f.call(18,it)+16==z);
+    f.data[f.word(it)-base]^=1;
+    f.reject([&]{f.call(18,it);},"stale_json_iterator");
+    f.data[f.word(it)-base]^=1;
+    check(f.call(20,it)==it && !f.call(17,it,end));
+    f.reject([&]{f.call(20,it);},"json_iterator_end");
+    f.locked=end;
+    f.reject([&]{f.call(21,end);},"invalid_json_write");
+    f.locked=0;
+    f.call(21,end);
+    check(!f.word(end));
+    f.call(6,obj);
+    f.call(5,obj);
+    f.reject([&]{f.call(18,it);},"stale_json_iterator");
+    f.call(6,obj);
+    check(f.data[f.call(13,saved)-base]=='a');
+    f.call(10,saved);
+    check(!f.json.empty());
+    f.call(21,it);
+    check(f.json.empty() && f.heap.in_use()==2048);
+
+    f.call(1,parsed);
+    check(!f.parse(parsed,R"({"z":1,"a":2})"));
+    const auto borrowed=f.word(parsed+16);
+    check(f.call(14,borrowed)==2 && f.call(15,it,borrowed)==it);
+    check(f.word(f.call(18,it)+32)==2);
+    check(!f.parse(parsed,"false"));
+    f.reject([&]{f.call(20,it);},"stale_json_iterator");
+    f.call(21,it);
+    f.call(2,parsed);
+    check(f.json.empty() && f.heap.in_use()==2048);
+}
 }
 int main() {
+    object_iterators();
     constexpr auto str=base, key=base+64, source=base+128, target=base+160,
         obj=base+192, copy=base+208;
     Fixture f;

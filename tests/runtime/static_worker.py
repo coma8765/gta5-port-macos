@@ -99,6 +99,14 @@ def check(build, fixture, folder):
     current, _, _ = run(worker, dialogs, 21)
     assert current['nid'] == 'BBBBBBBBBBB' and current['args'][:4] == [1, 13, 1, 42], current
 
+    # NetCtl returns disconnected after plugin init and delivers both callbacks
+    # once in slot order. Term drops the third registration before its poll.
+    network = folder / 'net-plugin'
+    subprocess.run([fixture, network, '1', 'net-plugin'], check=True)
+    worker, _ = prepare(network)
+    current, _, _ = run(worker, network, 12)
+    assert current['nid'] == 'BBBBBBBBBBB' and current['args'][:3] == [13, 35, 42], current
+
     expected = {game: run(build / 'ps5_live', game, count, reference=True)
                 for game, count in games.items()}
     with ThreadPoolExecutor(max_workers=2) as pool:
