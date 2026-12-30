@@ -43,30 +43,35 @@ missing. A passing report identifies `source` as `generated` and `executed`
 as false. Verifying input in an original application requires a separate live
 run.
 
-## Experimental source selection
+## Source selection
 
-Set `PS5_EXPERIMENT_ARM_COLD=1` when starting the launcher. **Open…** uses
-the same `ps5run inspect SOURCE --json` worker as the CLI. Cancelling the
-panel preserves an existing selection. Inspect and Check accept packages and
-extracted folders. In a live-enabled build, a validated selection enables
+**Open…** uses the same `ps5run inspect SOURCE --json` worker as the CLI.
+Cancelling the panel preserves an existing selection. Inspect and Check
+accept packages and extracted folders. In a live-enabled build, a validated selection enables
 **Prepare** and **Launch**. Both source types use the common session (#888).
 Folders select Automatic and disable staged modes. Prepare runs
 `ps5_live SOURCE --prepare-session`. Automatic launch runs
 `ps5_live --window SOURCE --auto`.
 
-With this opt-in, inspection validates the entry module under the normal
-read budget and adds `executable_sha256` to its local report. The app passes
-this digest to that launch worker alone. Before using a module the worker
-checks the bytes it actually loaded. Changing the executable under the same
-path requires a new selection. This check neither grants execution nor
-selects a backend. The whole-image and provider checks still apply.
+By default, inspection validates the entry module under the normal read
+budget and adds `executable_sha256` to its local report. The picker passes
+this digest to the selected worker. The worker checks the bytes it loaded
+before guest execution. Replacing a folder’s `eboot.bin` or changing the
+executable in a package reports `selected_executable_changed` and requires
+a new selection. Whole-image and provider checks still apply.
+
+Explicit first-touch (`PS5_EXPERIMENT_ARM_COLD=1`) and static
+(`PS5_EXPERIMENT_ARM_STATIC=1`) launches use the same check.
+With static selection off, `PS5_EXPERIMENT_ARM_COLD=0` omits the digest
+from the inspection report. A first-touch worker rejects this setting
+for guest execution.
 
 **Stop** cancels the worker and revokes updates for that generation.
 If you stop, close the session window or encounter a launch failure,
 the picker waits for process exit and for outstanding Metal work to
-finish. **Return to Picker** clears an idle selection. Details preserve the original failure reason. Compiler jobs and
-guest mappings must stay with the worker that owns the launch. This change
-does not supply a cold compiler or a persistent native cache.
+finish. **Return to Picker** clears an idle selection. Details preserve the
+original failure reason. Compiler jobs and guest mappings stay with the
+worker that owns the launch.
 
 Run the generated tests with
 

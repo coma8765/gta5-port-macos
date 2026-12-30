@@ -42,7 +42,11 @@ python3 -B tools/compatibility_pair.py --baseline "$BASE" --candidate "$BUILD" \
   --animal "$AW" --pathless "$TP" --library "$LIB" --exporter "$EXPORTER" --output "$PRIVATE_OUT"
 ```
 
-Both builds must contain ps5_inventory_probe and ps5_live. Both builds must report ARM64 admission. The comparison checks the two startup inventories and runs The Pathless through its first graphics submission. Animal Well runs with native ARM64 and Metal for 1,940 frames. The comparison uses the stable frame fields defined in tools/fex_bench.py and SHA-256 hashes of the saved RGBA samples. It excludes elapsed times and checks that the last 120 frames have nonblack pixels. These bounded checks do not cover full gameplay.
+Both builds must contain `ps5_inventory_probe` and `ps5_live`. For each build, the tool checks ARM64 admission as soon as The Pathless reaches its first submission. Both startup inventories and the submission reports must agree before either Animal Well capture starts.
+
+The candidate must report `CPU_BACKEND native-arm64` and one admitted ARM64 owner. To use the older baseline at `9deb03ff`, configure that checkout with `PS5_ARM_STATIC_LAUNCH=ON` and keep its source tree available. The tool runs each build's own `tools/arm_prebuild.py` for static launches. Only a generated baseline worker may report `CPU_BACKEND fexcore`. Its final engine must report `ARM_STATIC_OWNER admitted=1` and positive `ARM_OWNER` runs and `ARM_NATIVE` execution counters at The Pathless submission zero and Animal Well frame 1,940.
+
+Animal Well runs with native ARM64 and Metal for 1,940 frames. The comparison uses the stable frame fields defined in `tools/fex_bench.py` and SHA-256 hashes of the saved RGBA samples. It excludes elapsed times and checks that the last 120 frames have nonblack pixels. These bounded checks do not cover full gameplay.
 
 ## Check menu restarts on the common session path
 

@@ -141,6 +141,9 @@ diagnostics without a display.
 ### Inspect and launch
 
 **Open** selects a local directory or image and runs read-only inspection.
+The picker records the entry executable’s SHA-256 by default. If the loaded
+bytes have changed, the worker stops before guest execution and the picker
+asks you to open the source again.
 Try `build/fixtures/A` and press **Check** to see the static launch blockers.
 With the CPU and tests enabled, **Automatic** accepts a package or directory.
 **Prepare** validates session startup without guest dispatch. **Launch** opens

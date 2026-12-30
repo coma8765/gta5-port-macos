@@ -13,7 +13,9 @@ from parity import pack
 
 def run(test, probe, fixtures, folder):
     args = [test, probe, str(fixtures / "A"), str(fixtures / "bad")]
-    control = {**os.environ, "PS5_EXPERIMENT_ARM_COLD": "0"}
+    default = {k: v for k, v in os.environ.items() if k not in
+               ("PS5_EXPERIMENT_ARM_COLD", "PS5_EXPERIMENT_ARM_STATIC", "PS5_SELECTED_EXECUTABLE_SHA256")}
+    control = {**default, "PS5_EXPERIMENT_ARM_COLD": "0"}
     cold = {**control, "PS5_EXPERIMENT_ARM_COLD": "1"}
     static = {**control, "PS5_EXPERIMENT_ARM_STATIC": "1"}
     for name in ("A", "B"):
@@ -22,15 +24,17 @@ def run(test, probe, fixtures, folder):
         digest = hashlib.sha256((fixtures / name / "eboot.bin").read_bytes()).hexdigest()
         cli = [probe, "inspect", image, "--json"]
         before = json.loads(subprocess.check_output(cli, env=control))
-        after = json.loads(subprocess.check_output(cli, env=cold))
-        if json.loads(subprocess.check_output(cli, env=static)) != after:
-            raise ValueError("static selection identity differs")
-        if "executable_sha256" in before or after != {**before, "executable_sha256": digest}:
-            raise ValueError("CLI identity or control changed")
+        if "executable_sha256" in before:
+            raise ValueError("cold-off inspection control changed")
+        for env in (default, cold, static):
+            after = json.loads(subprocess.check_output(cli, env=env))
+            if after != {**before, "executable_sha256": digest}:
+                raise ValueError("inspection did not pin the selected entry")
         args.extend([str(image), digest])
     # A stale inherited assertion must not leak into inspections or a new launch.
-    cold["PS5_SELECTED_EXECUTABLE_SHA256"] = "stale"
-    subprocess.run(args, env=cold, check=True, timeout=20)
+    for env in (default, cold):
+        subprocess.run(args, env={**env, "PS5_SELECTED_EXECUTABLE_SHA256": "stale"},
+                       check=True, timeout=20)
 
 
 if __name__ == "__main__":
