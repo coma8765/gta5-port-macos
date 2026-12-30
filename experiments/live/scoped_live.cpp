@@ -59,6 +59,7 @@
 #include "services/guest_clock.hpp"
 #include "runtime/agc_acquire.hpp"
 #include "runtime/module_read.hpp"
+#include "runtime/service_index.hpp"
 #include "runtime/service_registry.hpp"
 #include "runtime/session.hpp"
 #include "services/init_env.hpp"
@@ -331,65 +332,68 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     heap.enable_secondary_arena(secondary_bytes(layout.arenas));
     services::AllocationTrace allocation_trace(secondary_bytes(layout.arenas), options.load != nullptr);
     services::NativeLibc libc;
-    std::vector<Trap> allowed{{callbacks, callbacks + 1}, {callbacks + 1, callbacks + 2}};
-    allowed.push_back({json_pure_virtual, json_pure_virtual + 1});
+    ServiceIndex allowed;
+    auto allow = [&](uint64_t pc) { allowed.insert({pc, pc + 1}); };
+    allow(callbacks);
+    allow(callbacks + 1);
+    allow(json_pure_virtual);
     ScopedCallbacks initial;
     uint64_t init_trap{};
     for (const auto& [pc, binding] : startup.targets) {
-        allowed.push_back({pc, pc + 1});
+        allow(pc);
         if (binding->deferred || binding->required.module != "libc.prx") continue;
         const auto nid = std::string_view(binding->symbol).substr(0, 11);
         if (const auto target = process.replacement(nid)) {
             initial.install(engine, pc, target, nid == services::posix_memalign_nid ||
                                               nid == services::reallocalign_nid);
-            allowed.push_back({pc + 14, pc + 15});
+            allow(pc + 14);
             if (nid == "bzQExy189ZI") init_trap = pc;
         }
     }
-    for (const auto& [pc, object] : objects.traps()) allowed.push_back({pc, pc + 1});
+    for (const auto& [pc, object] : objects.traps()) allow(pc);
     ScopedWorkers workers(engine, plan.modules);
-    allowed.push_back({ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1});
-    allowed.push_back({ScopedThreadExit::stop, ScopedThreadExit::stop + 1});
+    allow(ScopedWorkers::return_trap);
+    allow(ScopedThreadExit::stop);
     constexpr auto growth_stub = callbacks + 0x100;
     constexpr auto growth_stop = ScopedGrowth::stop(growth_stub);
     ScopedGrowth::install(engine, growth_stub);
-    allowed.push_back({growth_stop, growth_stop + 1});
+    allow(growth_stop);
     ScopedBsearch searches;
     constexpr auto search_stub = callbacks + 0x140;
     static_assert(search_stub > growth_stop + 1 && ScopedBsearch::stop(search_stub) + 1 < callbacks + page);
     ScopedBsearch::install(engine, search_stub);
-    allowed.push_back({ScopedBsearch::stop(search_stub), ScopedBsearch::stop(search_stub) + 1});
+    allow(ScopedBsearch::stop(search_stub));
     ScopedQsort sorts(options.qsort_limit());
     constexpr auto sort_stub = callbacks + 0x180;
     static_assert(sort_stub > ScopedBsearch::stop(search_stub) + 1 && ScopedQsort::stop(sort_stub) + 1 < callbacks + page);
     ScopedQsort::install(engine, sort_stub);
-    allowed.push_back({ScopedQsort::stop(sort_stub), ScopedQsort::stop(sort_stub) + 1});
+    allow(ScopedQsort::stop(sort_stub));
     ScopedJsonInit json_init(posix);
     constexpr auto json_stub = callbacks + 0x1c0;
     static_assert(json_stub > ScopedQsort::stop(sort_stub) + 1 && ScopedJsonInit::stop(json_stub) + 2 < callbacks + page);
     ScopedJsonInit::install(engine, json_stub);
-    allowed.push_back({ScopedJsonInit::stop(json_stub), ScopedJsonInit::stop(json_stub) + 1});
+    allow(ScopedJsonInit::stop(json_stub));
     ScopedNpCallbacks notifications;
     constexpr auto np_stub = callbacks + 0x200;
     static_assert(np_stub > ScopedJsonInit::stop(json_stub) + 1 && ScopedNotification::stop(np_stub) + 1 < callbacks + page);
     ScopedNotification::install(engine, np_stub);
-    allowed.push_back({ScopedNotification::stop(np_stub), ScopedNotification::stop(np_stub) + 1});
+    allow(ScopedNotification::stop(np_stub));
     ScopedFinalize finalize;
     constexpr auto finalize_stub = callbacks + 0x240;
     static_assert(finalize_stub > ScopedNotification::stop(np_stub) + 1 &&
                   ScopedFinalize::stop(finalize_stub) + 1 < callbacks + page);
     ScopedFinalize::install(engine, finalize_stub);
-    allowed.push_back({ScopedFinalize::stop(finalize_stub), ScopedFinalize::stop(finalize_stub) + 1});
+    allow(ScopedFinalize::stop(finalize_stub));
     static_assert(ScopedInitializers::stub > ScopedFinalize::stop(finalize_stub) + 1);
     ScopedInitializers initializers(startup);
-    if (initializers.pending()) allowed.push_back({ScopedInitializers::stop, ScopedInitializers::stop + 1});
+    if (initializers.pending()) allow(ScopedInitializers::stop);
     static_assert(ScopedPlugins::stub >= ScopedInitializers::stub + 64);
     ScopedPlugins plugins(engine, tree, plan, startup, objects, base_registry, allowed);
     ScopedOnce once;
     constexpr auto once_stub = callbacks + 0x340;
     static_assert(once_stub > ScopedPlugins::finished + 1 && ScopedOnce::stop(once_stub) + 1 < callbacks + page);
     ScopedOnce::install(engine, once_stub);
-    allowed.push_back({ScopedOnce::stop(once_stub), ScopedOnce::stop(once_stub) + 1});
+    allow(ScopedOnce::stop(once_stub));
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;

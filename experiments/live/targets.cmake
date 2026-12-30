@@ -244,6 +244,13 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_link_libraries(live_session PRIVATE live_indexed_metal feedback_metal "-framework Foundation" "-framework Metal")
     target_link_libraries(live_session PUBLIC ps5_runtime PRIVATE ps5_content)
     target_include_directories(live_session PUBLIC experiments/live)
+    add_executable(scoped_plugins_test tests/runtime/scoped_plugins.cpp)
+    target_link_libraries(scoped_plugins_test PRIVATE live_session)
+    ps5_sign_cpu(scoped_plugins_test)
+    add_test(NAME runtime.scoped_plugins COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_plugins.py"
+        "$<TARGET_FILE:scoped_validation_fixture>" "$<TARGET_FILE:scoped_plugins_test>")
+    set_tests_properties(runtime.scoped_plugins PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     target_compile_definitions(scoped_indexed_draw_test PRIVATE INDEXED_TEST_PYTHON="${Python3_EXECUTABLE}"
         INDEXED_TEST_EXPORTER="${PROJECT_SOURCE_DIR}/tests/live/indexed_compiler_fixture.py")
     target_sources(scoped_indexed_draw_test PRIVATE tests/runtime/scoped_mixed_retained.mm)

@@ -1,11 +1,12 @@
 #pragma once
 #include "runtime/dynamic_import.hpp"
-#include "runtime/session.hpp"
 #include "runtime/service_profile.hpp"
+#include "runtime/thread_waits.hpp"
+#include <unordered_map>
 
 namespace ps5::runtime {
-// The immutable allowlist and import table share the dispatch lifetime.
-// Cache only the binding decision. Slot, CALL, stub and return checks stay live.
+// Scoped sessions index trap membership only. Dynamic dispatch can also
+// borrow bindings from its immutable import table. All call checks stay live.
 class ServiceIndex {
     struct Entry {
         Trap trap;
@@ -14,6 +15,7 @@ class ServiceIndex {
     std::unordered_map<uint64_t, Entry> entries;
     const DynamicImport* selected{};
 public:
+    ServiceIndex() = default;
     ServiceIndex(std::span<const Trap> traps, const std::unordered_map<uint64_t, DynamicImport>& imports) {
         entries.reserve(traps.size());
         for (const auto trap : traps) {
@@ -22,6 +24,13 @@ public:
             // Match the linear scan's first entry even for malformed duplicates.
             entries.try_emplace(trap.pc, Entry{trap, ordinary});
         }
+    }
+    void insert(Trap trap) {
+        entries.try_emplace(trap.pc, Entry{trap, nullptr});
+    }
+    void erase(uint64_t pc) {
+        entries.erase(pc);
+        selected = nullptr;
     }
     const Trap* find(uint64_t pc) {
         const auto it = entries.find(pc);
