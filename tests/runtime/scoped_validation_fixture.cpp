@@ -288,10 +288,11 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto sleep = clock ? import(6, "1jfXLRVzisc", true) : 0;
     const bool reject = mode == "graphics-reject";
     const bool graphics = mode == "graphics" || reject;
-    const auto allocate = graphics ? import(5, "B+vc2AO2Zrc", true) : 0;
-    const auto reserve = graphics ? import(6, "7oxv3PPCumo", true) : 0;
-    const auto map = graphics ? import(7, "L-Q3LEjIbgA", true) : 0;
-    const auto agc_init = graphics ? bind(8, "23LRUSvYu1M#E#C") : 0;
+    const bool multi = mode == "agc-multi", agc_session = graphics || multi;
+    const auto allocate = agc_session ? import(5, "B+vc2AO2Zrc", true) : 0;
+    const auto reserve = agc_session ? import(6, "7oxv3PPCumo", true) : 0;
+    const auto map = agc_session ? import(7, "L-Q3LEjIbgA", true) : 0;
+    const auto agc_init = agc_session ? bind(8, "23LRUSvYu1M#E#C") : 0;
     const auto shader = graphics ? bind(9, "f3dg2CSgRKY#E#C") : 0;
     const auto submit = graphics ? bind(10, "UglJIZjGssM#F#D") : 0;
     const bool continuation = reject || (graphics && iterations == 2);
@@ -309,6 +310,13 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const bool platform = mode == "platform", offline = mode == "offline", dialogs = mode == "dialogs";
     const bool network = mode == "net-plugin";
     auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
+    std::array<uint64_t, 6> auxiliary{};
+    if (multi) {
+        slots = 8;
+        auxiliary = {bind(++slots, "6nths4DHNrs#E#C"), bind(++slots, "AAeX-U5-P3M#E#C"),
+                     bind(++slots, "vieBRwlh1Lw#E#C"), bind(++slots, "6UzEidRZwkg#F#D"),
+                     bind(++slots, "+T8Xo6LtFJI#F#D"), bind(++slots, "HF3YllT3mXU#F#D")};
+    }
     const auto fatal = mode == "lookup-required" ? import(++slots, "L1SBTkC+Cvw") : 0;
     const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
     const auto pread_file = archive ? import(6, "+r3rMFwItV4", true) : 0;
@@ -406,7 +414,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
         elf.put(0x8808, 16ull); // R_X86_64_DTPMOD64 supplies the module ID
         tags.insert(tags.end(), {7, 0x8800, 8, 24, 9, 24});
     }
-    if (graphics) {
+    if (agc_session) {
         const auto agc = text("libSceAgc"), driver = text("libSceAgcDriver");
         tags.insert(tags.end(), {
             1, text("libSceAgc.prx"), 0x61000045, (0x20101ull << 32) + agc, 0x61000049, (0x40001ull << 32) + agc,
@@ -815,7 +823,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
         return elf;
     }
 
-    if (graphics) {
+    if (agc_session) {
         // Add a separate data segment. The guest copies its own programs and
         // packet to one explicitly reserved, shared direct-memory page.
         elf.bytes.resize(0x10000);
@@ -840,7 +848,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
         auto edi = [&](uint32_t n) { emit({0xbf}); elf.put(pc,n); pc += 4; };
         auto esi = [&](uint32_t n) { emit({0xbe}); elf.put(pc,n); pc += 4; };
         auto arg = [&](uint64_t at) { emit({0x48,0x8d,0x3d}); displacement(at); };
-        edi(0); esi(7);
+        edi(0); esi(multi ? 13 : 7);
         checked_call(agc_init);
         edi(page); esi(page);
         emit({0x31,0xd2,0x48,0x8d,0x0d}); displacement(physical); // type 0, rcx=&physical
@@ -855,6 +863,55 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0x48,0x8b,0x3d}); displacement(packet);
         emit({0x48,0x8d,0x35}); displacement(data);
         emit({0xb9,0xc0,0,0,0,0xf3,0xa5}); // copy 0x300 bytes with rep movsd
+        if (multi) {
+            const auto& [memset_cb, defaults, update, dcbs, agr, acbs] = auxiliary;
+            constexpr uint64_t dcb = 0xc040, pattern = 0xc080, cx = 0xc090, interp = 0xc098;
+            constexpr uint64_t addresses = 0xc0a0, lengths = 0xc0b0;
+            auto rsi = [&](uint64_t at) { emit({0x48,0x8d,0x35}); displacement(at); };
+            auto rdx = [&](uint64_t at) { emit({0x48,0x8d,0x15}); displacement(at); };
+            elf.put(data + 20, 99u); // the second buffer releases over the first two pattern words
+            elf.put(dcb, std::array<uint64_t, 7>{base+32, base+64, base+32, base+64});
+            elf.put(pattern, std::array<uint32_t, 4>{1,2,3,4});
+            elf.put(addresses, std::array<uint64_t, 2>{base+32, base});
+            elf.put(lengths, std::array<uint32_t, 2>{8,8});
+            arg(dcb);
+            emit({0x48,0xbe}); elf.put(pc, base+0x800); pc += 8;
+            rdx(pattern); emit({0xb9,16,0,0,0});
+            call(memset_cb);
+            emit({0x48,0x3b,0x05}); displacement(dcb); require_equal(); // returned packet address
+            arg(cx); esi(1); emit({0xba,2,0,0,0,0x31,0xc9});
+            checked_call(defaults);
+
+            // Match a high-half input to output channel 3 in the mapped producer.
+            elf.put(data+0x100+56, base+0x160);
+            elf.put(data+0x100+86, uint16_t{1});
+            elf.put(data+0x160, 0x00200305u);
+            elf.put(data+0x200+48, base+0x260);
+            elf.put(data+0x200+80, 1u);
+            elf.put(data+0x260, 0x80200005u);
+            arg(interp);
+            emit({0x48,0xbe}); elf.put(pc, base+0x100); pc += 8;
+            emit({0x48,0xba}); elf.put(pc, base+0x200); pc += 8;
+            checked_call(update);
+            for (auto target : {dcbs, agr, acbs}) {
+                if (target == acbs) {
+                    edi(0x20); rsi(addresses); rdx(lengths); emit({0xb9,2,0,0,0});
+                } else {
+                    arg(addresses); rsi(lengths); emit({0xba,2,0,0,0});
+                }
+                checked_call(target);
+                emit({0x48,0x8b,0x05}); displacement(packet);
+                emit({0x8b,0x90,0,8,0,0, 0x83,0xfa,99}); require_equal();
+                emit({0x8b,0x88,12,8,0,0, 0x83,0xf9,4}); require_equal();
+                // Clear both checked words so a subsequent no-op cannot pass.
+                emit({0x31,0xff, 0x89,0xb8,0,8,0,0, 0x89,0xb8,12,8,0,0});
+            }
+            emit({0x8b,0x3d}); displacement(cx);
+            emit({0x8b,0x35}); displacement(interp+4);
+            call(missing);
+            emit({0xcc}); // No fallthrough into the padding before the failure trap.
+            return elf;
+        }
         for (uint32_t i = 0; i < 2; ++i) {
             const auto header = 0xc100 + i * 0x100, offset = 0x100 + i * 0x100;
             const auto reg = i ? 8u : 0x20cu; // pixel and compute program pairs
@@ -1092,7 +1149,7 @@ int main(int argc, char** argv) try {
     if (overlap) mode = "dependencies";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
         mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled && !lookup_mode(mode) &&
-        mode != "core" && mode != "platform" && mode != "offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+        mode != "core" && mode != "platform" && mode != "offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

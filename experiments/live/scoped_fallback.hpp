@@ -144,12 +144,14 @@ inline constexpr std::string_view acb_acquire_nid = "KT-hTp-Ch14", acb_write_nid
 inline constexpr std::array scoped_record_nids{acb_acquire_nid, acb_write_nid, acb_dma_nid,
     acb_wait_nid, context_state_nid, instances_nid};
 inline constexpr std::string_view acb_flip_nid = "ebixW91gpPw";
+inline constexpr auto multi_submit_nids = std::span(services::auxiliary_submit_nids).subspan<2>();
 inline constexpr auto fallback_offers = [] {
     using namespace services;
     std::array<FallbackOffer, fallback_libc_nids.size() + fallback_kernel_nids.size() + fallback_file_nids.size() + readonly_mutation_nids.size() + fallback_math_nids.size() + fallback_rtc_nids.size() + fallback_stdio_nids.size() + locale_nids.size() + scoped_fd_meta_nids.size() + scoped_position_nids.size() +
         scoped_console_nids.size() + scoped_numbers_nids.size() + scoped_kernel_attr_nids.size() + scoped_aio_nids.size() + scoped_apr_nids.size() + scoped_apr_submit_nids.size() + scoped_system_nids.size() + scoped_equeue_nids.size() + scoped_split_nids.size() + scoped_math_nids.size() + scoped_atomic_nids.size() + scoped_time_nids.size() + scoped_integer_nids.size() + scoped_double_nids.size() + scoped_dma_nids.size() + scoped_record_nids.size() +
         scoped_index_nids.size() + std::span(scoped_register_nids).subspan(1).size() + scoped_copy_nids.size() + scoped_flow_nids.size() + scoped_agc_atomic_nids.size() + scoped_info_nids.size() +
-        scoped_driver_nids.size() + scoped_interp_nids.size() + scoped_target_nids.size() + scoped_resolver_nids.size() + 14> out{};
+        scoped_driver_nids.size() + scoped_interp_nids.size() + scoped_target_nids.size() + scoped_resolver_nids.size() +
+        multi_submit_nids.size() + agc_state_nids.size() + 14> out{};
     size_t i = 0;
     for (auto nid : fallback_libc_nids) out[i++] = {"libc.prx", "libc", nid};
     for (auto nid : fallback_kernel_nids) out[i++] = {"libkernel.prx", "libkernel", nid};
@@ -202,6 +204,8 @@ inline constexpr auto fallback_offers = [] {
     for (auto nid : scoped_target_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
     for (auto nid : scoped_resolver_nids) out[i++] = {"libSceNet.prx", "libSceNet", nid};
     for (auto nid : std::span(scoped_math_nids).subspan(12)) out[i++] = {"libc.prx", "libc", nid};
+    for (auto nid : agc_state_nids) out[i++] = {"libSceAgc.prx", "libSceAgc", nid};
+    for (auto nid : multi_submit_nids) out[i++] = {"libSceAgcDriver.prx", "libSceAgcDriver", nid};
     return out;
 }();
 inline constexpr uint64_t submit_acb_trap = fallback_base + 2 *

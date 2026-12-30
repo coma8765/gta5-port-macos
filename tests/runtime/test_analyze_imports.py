@@ -75,6 +75,19 @@ def run(build, fixture, root):
     assert missing["missing_required_file"] == "sce_module/libc.prx"
     assert not missing["inventory_complete"] and "totals" not in missing
 
+    app = root / "agc-multi"
+    subprocess.run([fixture, app, "1", "agc-multi"], check=True)
+    graphics = report("agc-report")
+    assert not graphics["blockers"] and graphics["totals"]["deferred_identities"] == 1  # end marker
+    for provider, ids in [
+        ("libSceAgc", {"6nths4DHNrs", "AAeX-U5-P3M", "vieBRwlh1Lw"}),
+        ("libSceAgcDriver", {"6UzEidRZwkg", "+T8Xo6LtFJI", "HF3YllT3mXU"}),
+    ]:
+        offers = [r for r in graphics["imports"] if r["nid"] in ids]
+        assert {r["nid"] for r in offers} == ids and len(offers) == 3
+        assert all(r["dependency"] == provider + ".prx" and r["module"] == r["library"] == provider
+                   and r["provider"] == r["status"] == "runtime" for r in offers)
+
     app = root / "tls"
     subprocess.run([fixture, app, "1", "tls"], check=True)
     tls = report("tls-report")

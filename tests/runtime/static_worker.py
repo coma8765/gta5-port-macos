@@ -107,6 +107,21 @@ def check(build, fixture, folder):
     current, _, _ = run(worker, network, 12)
     assert current['nid'] == 'BBBBBBBBBBB' and current['args'][:3] == [13, 35, 42], current
 
+    # Each multi-submit must replay both buffers in order. The guest clears
+    # the destination between calls and checks the release and the pattern.
+    multi = folder / 'agc-multi'
+    subprocess.run([fixture, multi, '1', 'agc-multi'], check=True)
+    worker, _ = prepare(multi)
+    paused = subprocess.run([worker, multi, '--execute-session', '--native-arm64', '--stop-after-first-submission'],
+                            env=env, capture_output=True, check=True, timeout=60)
+    boundary = json.loads(paused.stdout)
+    assert boundary['reason'] == 'submission_ready'
+    assert boundary['retired_submissions'] == boundary['retired_releases'] == 0
+    current, history, _ = run(worker, multi, 10)
+    assert current['nid'] == 'BBBBBBBBBBB' and current['args'][:4] == [0x11000100, 0x02480203, 99, 4], current
+    assert [e['nid'] for e in history[-6:]] == [
+        '6nths4DHNrs', 'AAeX-U5-P3M', 'vieBRwlh1Lw', '6UzEidRZwkg', '+T8Xo6LtFJI', 'HF3YllT3mXU']
+
     expected = {game: run(build / 'ps5_live', game, count, reference=True)
                 for game, count in games.items()}
     with ThreadPoolExecutor(max_workers=2) as pool:

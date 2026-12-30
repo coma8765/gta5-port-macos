@@ -14,13 +14,17 @@ namespace ps5::services {
 // addresses below refer to the guest. No pointers into host storage escape.
 class ScopedAgc {
 public:
-    template<class A> void checkpoint(A& ar) { ar(original, initialized7); }
+    template<class A> void checkpoint(A& ar) {
+        ar(original, slot7);
+        if (slot7 > 2 || (slot7 == 2 && !original.initialized()))
+            throw std::runtime_error("invalid_agc_checkpoint");
+    }
 
     static constexpr uint64_t public_base = 0x51400000, internal_base = 0x51600000;
 private:
     static constexpr uint64_t page = 0x4000;
     Agc original;
-    bool initialized7{};
+    uint8_t slot7{}; // One-based CX slot, zero until v7 is initialized.
     struct Header {
         std::array<uint64_t, 4> tables{};
         std::array<uint32_t, 4> counts{};
@@ -87,14 +91,14 @@ public:
     uint32_t initialize(cpu::GuestMemory&, uint64_t, uint64_t version) {
         // The 0090 ABI ignores RDI. Keep the exact v13 version check.
         if (uint32_t(version) != 7) return original.initialize_legacy(version);
-        initialized7 = true;
+        if (!slot7) slot7 = original.initialized() ? 2 : 1;
         return 0;
     }
 
     uint64_t get(cpu::Engine& engine, uint64_t version, bool internal) const {
         if (uint32_t(version) == 7) version = 7;
         if (version != 7 && version != 13) throw std::runtime_error("unsupported_agc_version");
-        if (!(version == 7 ? initialized7 : original.initialized())) throw std::runtime_error("invalid_agc_setup");
+        if (!(version == 7 ? slot7 != 0 : original.initialized())) throw std::runtime_error("invalid_agc_setup");
         if (version == 13) return Defaults::get(engine, version, internal);
         visit(internal, [&](uint64_t start, std::span<const uint8_t> data) {
             std::array<uint8_t, page> actual;
@@ -105,10 +109,17 @@ public:
         return internal ? internal_base : public_base;
     }
 
-    bool initialized() const { return initialized7 || original.initialized(); }
+    bool initialized() const { return slot7 || original.initialized(); }
+
+    // InitializeDefaultCxState assigns the first free instance once per version.
+    std::array<uint32_t, 2> cx_versions() const {
+        if (slot7 == 2) return {13, 7};
+        if (slot7) return {7, original.initialized() ? 13u : 0u};
+        return {original.initialized() ? 13u : 0u, 0};
+    }
 
     uint32_t trinity(cpu::GuestMemory& memory, uint64_t output) const {
-        if (!initialized7) return original.trinity(memory, output);
+        if (!slot7) return original.trinity(memory, output);
         if (!output || memory.write(output, std::array<uint8_t, 1>{}) != cpu::CopyResult::ok)
             throw std::runtime_error("agc_mode_unwritable");
         return 0;
