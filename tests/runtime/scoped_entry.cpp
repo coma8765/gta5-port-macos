@@ -318,6 +318,13 @@ void mapping_options() {
     parse({"--checkpoint-save", "next", "--checkpoint-after-init"}, false);
     parse({"--native-checkpoint", "--checkpoint-load", "previous", flag}, false);
     parse({"--native-checkpoint", "--checkpoint-save", "next", "--checkpoint-after-init"}, true);
+    constexpr auto stop = "--stop-after-checkpoint";
+    parse({"--native-checkpoint", "--checkpoint-save", "next", "--checkpoint-after-calls", "5", stop}, true);
+    parse({stop}, false);
+    parse({"--native-checkpoint", "--checkpoint-load", "previous", stop}, false);
+    parse({"--native-checkpoint", "--checkpoint-save", "next", "--checkpoint-after-init", stop, stop}, false);
+    parse({"--native-checkpoint", "--checkpoint-save", "next", "--checkpoint-after-init",
+           "--checkpoint-observe-from", "1", stop}, false);
     parse({"--native-checkpoint", "--checkpoint-load", "previous", "--checkpoint-save", "next",
            "--checkpoint-after-submission", "7"}, true);
     for (auto trigger : {"--checkpoint-on-varied-flip", "--checkpoint-before-failure"})

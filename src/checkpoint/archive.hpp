@@ -183,6 +183,7 @@ public:
     Archive(const Archive&) = delete;
     Archive& operator=(const Archive&) = delete;
     bool loading() const { return !out; }
+    uint64_t bytes_written() const { return written; }
     void resume_clock() { if (loading()) epoch = Clock::now(); }
     template<class... T> void operator()(T&... values) { (item(values), ...); }
     // Borrow from the already verified private image until the visitor returns.

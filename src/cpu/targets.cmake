@@ -683,6 +683,10 @@ if(PS5_FEXCORE)
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_decode.py")
             add_test(NAME cpu.native_static_resume COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_resume.py")
+            foreach(suite IN ITEMS reference_static reference_graph reference_resume replay)
+                add_test(NAME cpu.arm_${suite} COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tools/test_arm_${suite}.py")
+            endforeach()
             add_test(NAME cpu.native_static_schedule COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_compile_schedule.py")
             add_test(NAME cpu.native_graph_plan COMMAND "${Python3_EXECUTABLE}" -B

@@ -41,7 +41,7 @@ def graphics(live, fixture, replay):
 
         def launch(*args, reason='unresolved_call'):
             command = [sys.executable, '-B', script, '--build-dir', live, '--source', root, '--launch']
-            p = run([*command, '--auto', '--validate-runtime', *args], 1)
+            p = run([*command, '--auto', '--validate-runtime', *args], 0 if reason == 'checkpoint_saved' else 1)
             info = json.loads(p.stdout)
             assert info['reason'] == reason, (info, p.stderr[-1200:])
             assert 'CPU_BACKEND native-arm64' in p.stderr and 'CPU_BACKEND unicorn' not in p.stderr, p.stderr
@@ -53,6 +53,19 @@ def graphics(live, fixture, replay):
         assert cold['retired_submissions'] == cold['retired_releases'] == 2 and cold['shader_calls'] == 2
         assert cold['workers_started'] == cold['workers_exited'] == 1 and cold['worker_calls'] >= 3, cold
         assert cold['nid'] == 'BBBBBBBBBBB' and cold['mapped_bytes'] == 16384
+        # The opt-in diagnostic ends on the trigger, before a second submission
+        # or the terminal unresolved import. Normal saves below still continue.
+        sys.path.insert(0, str(script.parent))
+        from reference_replay import observation
+        for trigger, count in (('calls', 6), ('submission', 1)):
+            folder = Path(tmp) / trigger
+            folder.mkdir()
+            row, log = launch('--native-checkpoint', '--checkpoint-save', folder / 'guest.ps5state',
+                              '--checkpoint-after-' + trigger, str(count), '--stop-after-checkpoint',
+                              reason='checkpoint_saved')
+            (folder / 'stdout.log').write_text(json.dumps(row))
+            (folder / 'stderr.log').write_text(log)
+            observation(folder, dict(package=None, trigger=trigger, count=count))
         saved_run, log = launch('--native-checkpoint', '--checkpoint-save', saved,
                                 '--checkpoint-after-submission', '1')
         assert log.count('checkpoint_save_ms=') == 1 and saved.stat().st_mode & 0o077 == 0
