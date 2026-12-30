@@ -76,6 +76,14 @@ int main(int argc, char** argv) {
         tools.spirv_val = "/fixture/val";
     }
     check(!fs::exists(pack.parent_path()));
+    {
+        // Exercise the separate link file and digest sent to the exporter.
+        // Packet and physical range checks belong to the first_draw tests.
+        tools.first_draw = "/fixture/linked";
+        const uint32_t link[]{0xc00c3f00,1,0,0,0,0,0,0,0x3000,0,6,0,0,0};
+        IndexedCompilerJob job(tools,capture,draws,{},link);
+        check(job.pins().size() == 2);
+    }
     for (auto mode : {"stale", "version", "count"})
         reject(mode, "indexed_compiler_capture_mismatch");
     for (auto mode : {"ordinal", "offset"})

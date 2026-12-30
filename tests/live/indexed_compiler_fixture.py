@@ -17,11 +17,19 @@ parser.add_argument("--first-draw", type=Path, required=True)
 parser.add_argument("--spirv-val", required=True)
 parser.add_argument("--translate-stage", required=True)
 parser.add_argument("--receipt-fd", type=int, required=True)
+parser.add_argument("--terminal", type=Path)
+parser.add_argument("--terminal-sha256")
 parser.add_argument("--window", type=Path)
 parser.add_argument("--window-sha256")
 parser.add_argument("--window-count", type=int, default=1)
 args = parser.parse_args()
 mode = args.first_draw.name
+if args.terminal:
+    link = args.terminal.read_bytes()
+    if args.window or len(link) != 56 or hashlib.sha256(link).hexdigest() != args.terminal_sha256:
+        raise ValueError("wrong link input")
+elif mode == "linked":
+    raise ValueError("missing link input")
 capture = hashlib.sha256(args.capture.read_bytes())
 if args.sha256 != capture.hexdigest():
     raise ValueError("wrong compiler input digest")

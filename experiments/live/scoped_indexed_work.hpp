@@ -155,9 +155,7 @@ inline ScopedIndexedWork prepare_indexed_work(const gpu::SubmissionCapture& capt
         if (kind==ScopedExtraKernel::volume && state.resource2==0xba0) {
             // Full tables and an immediate direct bank must have been
             // proved by the shared planner and register reducer.
-            if (program->record.type || pair[3]>255 || state.offset<23 ||
-                leading_grid(std::span(capture.commands.words).subspan(state.offset-23))!=23 ||
-                bytes.size()-offset<sizeof(prefix))
+            if (program->record.type || pair[3]>255 || !state.leading_grid || bytes.size()-offset<sizeof(prefix))
                 throw gpu::Error{"invalid_r16_upload_program",state.offset};
             state.code=prefix;
             work.launches.push_back({state,{},{},true});

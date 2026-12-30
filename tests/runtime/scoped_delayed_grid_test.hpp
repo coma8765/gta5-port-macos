@@ -112,6 +112,7 @@ static void delayed_grid_tests(std::span<const uint32_t> scratch) {
     check(plan_scoped_indexed(c).dispatches==launches);
     const auto leading=fold();
     check(leading.size()==2 && leading[0].code[0]==22 && leading[1].code[0]==11);
+    check(leading[0].leading_grid && !leading[1].leading_grid);
     passes.clear();
     check(scoped_indexed_draws(c,0,0,0,0,0,nullptr,launches,nullptr,&passes).empty());
     check(passes.size()==1);

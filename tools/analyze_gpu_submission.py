@@ -176,31 +176,62 @@ def ordered_events(stream, at):
     return all(stream.get(at + i * 2) == (EVENT, e) for i, e in enumerate(EVENTS))
 
 
-def dispatch_shape(stream, at):
-    """Recognize the forms in scoped_indexed_plan.hpp and scoped_delayed_grid.hpp."""
+def barrier_shapes(stream):
+    """Map an event group to its complete restore and synchronization boundaries."""
+    shapes = {}
+    for start, p in stream.items():
+        if p != (EVENT, EVENTS[0]) or not ordered_events(stream, start):
+            continue
+        pos = start + 2*len(EVENTS)
+        if stream.get(pos) == (SH, 0, 0, 0x80000000, 0):
+            pos += len(stream[pos])
+        while in_bank(stream.get(pos, ())):
+            pos += len(stream[pos])
+        scratch = pos
+        for header in (SCRATCH, 0xc0055000, RELEASE, 0xc0027904, 0xc0053c00, 0xc0017904, ACQUIRE):
+            if stream.get(pos, ())[:1] != (header,):
+                break
+            pos += len(stream[pos])
+        else:
+            shapes[start] = (scratch, pos)
+    return shapes
+
+
+def dispatch_shapes(stream, barriers):
+    """Match forward from real SH bindings, including an optional bank after acquire."""
+    shapes = {}
+    delayed = set()
+
     def packet(pos):
         return stream.get(pos, ())
 
-    def delayed(pos):
-        bank = packet(pos + 5)
-        if packet(pos)[:1] != (SH,) or bank[:2] not in ((0xc00e7600, 0x240), (0xc0107600, 0x240)):
-            return False
-        start = pos + 5 + len(bank)
-        return (ordered_events(stream, start) and packet(start + 8)[:1] == (SCRATCH,)
-                and packet(start + 55)[:1] == (GRID,))
+    for at, table in stream.items():
+        if table[0] != SH or not u64(table, 1) or table[3] != 0x80000000 or not table[4]:
+            continue
+        bank = packet(at + len(table))
+        if bank[:2] not in ((0xc00e7600, 0x240), (0xc0107600, 0x240)):
+            continue
+        events = at + len(table) + len(bank)
+        if events not in barriers:
+            continue
+        _, grid = barriers[events]
+        if packet(grid)[:2] == bank[:2]:
+            grid += len(bank)
+        if packet(grid)[:1] == (GRID,):
+            shapes[grid] = f"delayed_{len(bank)-2}"
+            delayed.add(at)
 
-    if packet(at - 10)[:2] == (0xc0087600, 0x240) and packet(at - 15)[:1] == (SH,):
-        return "direct_8"
-    if packet(at - 14)[:2] == (0xc00c7600, 0x240):
-        return "direct_12"
-    if (packet(at - 18)[:2] == (0xc0107600, 0x240)
-            and packet(at - 23)[:1] == (SH,) and delayed(at + 5)):
-        return "leading_16"
-    for slots in (14, 16):
-        pos = at - 55 - slots - 7
-        if delayed(pos) and len(packet(pos + 5)) == slots + 2:
-            return f"delayed_{slots}"
-    return "unmatched"
+    for at, p in stream.items():
+        if p[0] != GRID:
+            continue
+        if packet(at - 10)[:2] == (0xc0087600, 0x240) and packet(at - 15)[:1] == (SH,):
+            shapes[at] = "direct_8"
+        elif packet(at - 14)[:2] == (0xc00c7600, 0x240):
+            shapes[at] = "direct_12"
+        elif (packet(at - 18)[:2] == (0xc0107600, 0x240)
+              and packet(at - 23)[:1] == (SH,) and at + len(p) in delayed):
+            shapes[at] = "leading_16"
+    return shapes
 
 
 def analyze(data, root_words=None, link=None, *, require_draw=False):
@@ -210,6 +241,8 @@ def analyze(data, root_words=None, link=None, *, require_draw=False):
         check(any(p[0] in DRAW for p in stream.values()),
               "No indexed draw found. This analyzer requires an indexed GPU submission.")
     cut, child = boundary(base, len(w), stream, root_words, link)
+    layouts = barrier_shapes(stream)
+    launches = dispatch_shapes(stream, layouts)
     findings, rows = [], []
     restores, last = {}, {}
     grids, draws, scratch, barriers = [], [], [], []
@@ -257,11 +290,13 @@ def analyze(data, root_words=None, link=None, *, require_draw=False):
             canonical = not addr and p[3:] == (0x80000000, 0)
             if canonical and h == CX and at == 0:
                 table_coverage["empty_prefix"] += 1
+            elif canonical and h == SH and at - 2*len(EVENTS) in layouts:
+                table_coverage["empty_restore"] += 1
             elif not (addr and addr % 4 == 0 and p[3] == 0x80000000 and
                       0 < n <= 0x3fff and addr + n * 8 <= 1 << 48):
                 table_coverage["invalid"] += 1
                 if canonical:
-                    note(at, "empty_table", f"Zero-address, zero-pair {TABLES[h]} table. Only a leading empty CX is exempt.")
+                    note(at, "empty_table", f"Empty {TABLES[h]} table outside a supported restore boundary.")
                 else:
                     note(at, "invalid_table", f"Bad {TABLES[h]} address, control word or pair count.")
             else:
@@ -292,7 +327,7 @@ def analyze(data, root_words=None, link=None, *, require_draw=False):
             if len(draws) == 4097:
                 note(at, "draw_limit", "More than 4,096 indexed draws.")
         if h == GRID:
-            shape = dispatch_shape(stream, at)
+            shape = launches.get(at, "unmatched")
             if shape == "direct_8" and p[2:4] != (1, 1):
                 note(at, "buffer_grid", "A direct eight-slot store must be one-dimensional.")
             if shape == "unmatched":
@@ -351,7 +386,7 @@ def analyze(data, root_words=None, link=None, *, require_draw=False):
                      "linked" if child else "root hint")
             scratch.append(dict(word=at, errors=errors, flat_match=flat, physical_match=physical))
 
-    check_barriers(result, stream, restores, paired, candidates, child, note)
+    check_barriers(result, stream, layouts, restores, paired, candidates, child, note)
     counts.update(draws=len(draws), dispatches=len(grids), barriers=len(barriers),
                   immediate_scratch=sum(b["scratch"] == b["after_events"] for b in barriers),
                   scratch=len(scratch), bad_scratch_fields=sum(bool(s["errors"]) for s in scratch),
@@ -362,7 +397,7 @@ def analyze(data, root_words=None, link=None, *, require_draw=False):
     return result, rows
 
 
-def check_barriers(result, stream, restores, paired, candidates, child, note):
+def check_barriers(result, stream, layouts, restores, paired, candidates, child, note):
     cut = result["boundary"]["word"]
     size = result["capture"]["words"]
     draws, grids = result["draws"], result["dispatches"]
@@ -373,26 +408,21 @@ def check_barriers(result, stream, restores, paired, candidates, child, note):
     def op(at):
         return stream[at][0] if at in stream else None
 
-    # Check the independent route separately. Even a structurally clean
-    # barrier may still leave work that cannot be passed to compiler_tail.
-    terminal = False
     if cut:
-        pos = cut
-        while in_bank(pkt(pos)):
-            pos += len(pkt(pos))
-        terminal = (ordered_events(stream, cut-8) and pos > cut and pos + 63 == size and
-                    op(pos) == SCRATCH and op(pos+47) == op(pos+55) == RELEASE and
-                    all(p[0] != JUMP for p in stream.values()))
+        layout = layouts.get(cut - 2*len(EVENTS))
+        linked = layout is not None and all(p[0] != JUMP for p in stream.values())
+        terminal = (linked and layout[1] + 16 == size and
+                    op(layout[1]) == op(layout[1] + 8) == RELEASE)
         b = result["boundary"]
         b.update(root_words=cut+14, continuation_words=size-cut,
                  continuation_draws=sum(a >= cut for a in draws),
                  continuation_dispatches=sum(g["word"] >= cut for g in grids),
                  continuation_scratch=sum(s["word"] >= cut for s in result["scratch"]),
-                 terminal_restore_shape=terminal,
+                 terminal_restore_shape=terminal, independent_route_shape=linked,
                  common_child_base_candidates=len(candidates) if candidates is not None else None)
-        if not terminal and not result["counts"]["display_wait"]:
+        if not linked and not result["counts"]["display_wait"]:
             note(cut, "independent_route",
-                 "The independent two-segment route requires only bounded user writes, scratch and two final releases after the split.",
+                 "Expected a split after four ordered events, then an optional bounded restore and complete scratch.",
                  "linked" if child else "root hint")
         if candidates == set() and not child:
             note(cut, "segment_layout", "No single physical continuation base explains all scratch labels. Check for additional segments or invalid labels.", "follow-on")
@@ -404,33 +434,23 @@ def check_barriers(result, stream, restores, paired, candidates, child, note):
             gap.append(restores.get(pos, dict(word=pos, kind=TABLES.get(op(pos), "other_write"))))
             pos += len(pkt(pos))
         found = op(pos) == SCRATCH
-        accepted = found and (not gap or (terminal and start+8 == cut))
-        barrier.update(gap=gap, gap_words=pos-(start+8), scratch=pos if found else None,
-                       terminal_exception=bool(gap and accepted))
+        barrier.update(gap=gap, gap_words=pos-barrier["after_events"], scratch=pos if found else None,
+                       restore_shape=start in layouts)
         if not found:
             note(start+8, "missing_scratch", "No scratch after these events and any intervening tables or writes.", "pattern")
-        elif gap and not accepted:
-            note(start+8, "barrier_gap", f"Events at {start} precede {pos-start-8} extra words before scratch at {pos}. The terminal restore exception does not apply.",
-                 "structural" if cut or paired == start else "pattern")
-        if start != paired or not found:
+        elif gap and start not in layouts:
+            note(start+8, "barrier_gap", "Expected at most one leading empty SH, bounded user writes and complete scratch.")
+        if start != paired or start not in layouts:
             continue
-        expected, end = start+55, pos+47
+        _, end = layouts[start]
         actual = end
-        while is_write(pkt(actual)) or op(actual) in TABLES:
-            actual += len(pkt(actual))
+        if pkt(end)[:2] == (0xc00e7600, 0x240):
+            actual += len(pkt(end))
         actual = actual if op(actual) == GRID else None
-        containing = next((a for a, p in stream.items() if a <= expected < a+len(p)), None)
-        result["first_pair"] = dict(draw=draws[0], events=start, expected_dispatch=expected,
-                                    containing_packet=containing, scratch_end_exclusive=end,
+        result["first_pair"] = dict(draw=draws[0], events=start, scratch_end_exclusive=end,
                                     reload=restores.get(end), dispatch=actual)
-        if actual != expected:
-            where = f"inside the packet starting at word {containing}" if containing is not None and containing != expected else "without a matching grid"
-            next_text = f"Dispatch follows at {actual}." if actual is not None else "No adjacent dispatch was found."
-            note(expected, "paired_offset", f"Adding 55 to the event start lands {where}. {next_text}", "follow-on")
-        if actual is not None and actual > end and end in restores:
-            same = restores[end]["identical"]
-            state = "changed" if same is False else "repeated" if same else "new"
-            note(end, "post_scratch_rebind", f"A {state} register write precedes dispatch {actual}. Preserve its order and verify which program owns it.", "follow-on")
+        if actual is None:
+            note(end, "paired_grid", "Expected a grid after scratch and an optional matching bank.")
     if paired is not None and not ordered_events(stream, paired):
         note(paired, "paired_barrier", "The first paired draw requires four ordered events here.")
 
@@ -523,7 +543,7 @@ def report(r):
                 "| Continuation draws | Dispatches | Scratch units |", "|---:|---:|---:|",
                 f"| {b['continuation_draws']} | {b['continuation_dispatches']} | {b['continuation_scratch']} |", ""]
     else:
-        out += ["No segment boundary was supplied. Terminal restore eligibility is unresolved.", ""]
+        out += ["No segment boundary was supplied. Physical ownership is unresolved.", ""]
     for x in r["barriers"]:
         if not x["gap"]:
             continue

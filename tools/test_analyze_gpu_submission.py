@@ -112,11 +112,10 @@ class PacketTests(unittest.TestCase):
 
     def test_each_blocker_in_isolation(self):
         for gap, more, expected in [
-                (EMPTY+RESTORE, False, {"empty_table", "barrier_gap", "independent_route"}),
+                (EMPTY+RESTORE, False, set()), (RESTORE, True, set()), ([], True, set()), ([], False, set()),
                 (VALID+RESTORE, False, {"barrier_gap", "independent_route"}),
-                (RESTORE, True, {"barrier_gap", "independent_route"}),
-                ([], True, {"independent_route"}),
-                ([], False, {"independent_route"})]:
+                (RESTORE+EMPTY, True, {"empty_table", "barrier_gap", "independent_route"}),
+                (EMPTY+EMPTY, False, {"empty_table", "barrier_gap", "independent_route"})]:
             with self.subTest(empty=(gap[:5] == EMPTY), more=more, size=len(gap)):
                 w, cut = terminal(gap, more)
                 self.assertEqual(codes(inspect(w, cut)), expected)
@@ -128,8 +127,9 @@ class PacketTests(unittest.TestCase):
         self.assertTrue(all(item["identical"] for item in r["barriers"][0]["gap"][1:]))
         self.assertFalse(r["first_pair"]["reload"]["identical"])
         self.assertEqual(r["first_pair"]["dispatch"], cut+126)
-        self.assertEqual(r["first_pair"]["expected_dispatch"], cut+47)
-        self.assertIn("dispatch_binding", codes(r))
+        self.assertEqual(r["dispatch_shapes"], {"delayed_14": 1})
+        self.assertFalse(codes(r))
+        self.assertIn("dispatch_binding", codes(inspect(paired(EMPTY, [0xc0107600, 0x240]+[1]*16)[0])))
         self.assertEqual(codes(inspect(paired()[0])), set())
 
     def test_fragment(self):
@@ -138,12 +138,14 @@ class PacketTests(unittest.TestCase):
         r = inspect(w, cut)
         self.assertEqual(r["counts"]["dispatches"], 1)
         pair = r["first_pair"]
-        self.assertEqual((pair["expected_dispatch"], pair["containing_packet"], pair["dispatch"]), (91, 65, 170))
+        self.assertEqual((pair["scratch_end_exclusive"], pair["dispatch"]), (154, 170))
         update = pair["reload"]
         self.assertEqual(update["changed_slots"], [8, 9, 10, 11])
         self.assertFalse(update["previous_copy_constants_shape"])
         self.assertTrue(update["copy_constants_shape"])
-        self.assertEqual({f["word"] for f in r["findings"]}, {44, 91, 154, 170})
+        self.assertFalse(codes(r))
+        self.assertEqual(r["table_coverage"]["empty_restore"], 1)
+        self.assertTrue(r["boundary"]["independent_route_shape"])
         self.assertIn("changes slots 8, 9, 10, 11", ag.report(r))
 
     def test_clean_delayed_and_leading_grids(self):
@@ -222,6 +224,7 @@ class PacketTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             w, cut = paired(EMPTY + BANK + GFX, OTHER, True)
             src, out = Path(tmp)/"fixture.ps5s", Path(tmp)/"report"
+            w[cut+3] ^= 1
             src.write_bytes(encode(w))
             args = [str(src), "--root-words", str(cut+14), "--out", str(out), "--strict"]
             self.assertEqual(ag.main(args), 1)
@@ -229,7 +232,7 @@ class PacketTests(unittest.TestCase):
             with (out/"packets.csv").open() as f:
                 rows = list(csv.DictReader(f))
             self.assertEqual(len(rows), result["counts"]["packets"])
-            self.assertIn("paired_offset@", (out/"packets.csv").read_text())
+            self.assertIn("invalid_table", (out/"packets.csv").read_text())
             self.assertIn("barrier_gap", (out/"report.md").read_text())
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
                 ag.main(args)
@@ -241,14 +244,17 @@ class PacketTests(unittest.TestCase):
 class PlannerTests(unittest.TestCase):
     def test_fragment_preflight(self):
         w, cut = interrupted_pair()
+        # The child label cannot be justified by the flat projection.
         row = ag.run_probe(Path(PROBE), encode(w))[0]
-        self.assertEqual((row["reason"], row["word"], row["operation"]),
-                         ("unsupported_scoped_indexed_submission", cut, "0xc0036300"))
-        # Removing the empty packet alone exposes the following restore.
-        row = ag.run_probe(Path(PROBE), encode(w[:cut] + w[cut+5:]))[0]
-        self.assertEqual((row["word"], row["operation"]), (cut, "0xc00e7600"))
+        self.assertEqual((row["status"], row["word"]), ("rejected", 107))
+        runs = ag.run_probe(Path(PROBE), encode(w), link(w, cut))
+        self.assertEqual([x["status"] for x in runs], ["ok"]*3)
+        for at in (cut+1, cut+2, cut+3, cut+4):
+            bad = w.copy()
+            bad[at] ^= 1
+            self.assertEqual(ag.run_probe(Path(PROBE), encode(bad), link(bad, cut))[0]["status"], "rejected")
 
-    def test_generated_cli_failure(self):
+    def test_generated_cli(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             folder, out = Path(tmp)/"fixture", Path(tmp)/"results"
             write_synthetic(folder)
@@ -256,11 +262,11 @@ class PlannerTests(unittest.TestCase):
                 write_synthetic(folder)
             rc = ag.main([str(folder/"frame.ps5s"), "--strict", "--link", str(folder/"link.bin"),
                           "--probe", PROBE, "--out", str(out)])
-            self.assertEqual(rc, 1)
-            runs = json.loads((out/"analysis.json").read_text())["native"]
-            self.assertEqual([(r["mode"], r["reason"], r["word"]) for r in runs],
-                             [("compiler_tail", "unsupported_indexed_segment_route", 44),
-                              ("joined_preliminary", "unsupported_scoped_indexed_submission", 44)])
+            self.assertEqual(rc, 0)
+            report = json.loads((out/"analysis.json").read_text())
+            self.assertEqual([x["status"] for x in report["native"]], ["ok"]*3)
+            self.assertEqual(report["dispatches"][0]["word"], 170)
+            self.assertFalse(report["findings"])
 
     def test_cli_with_physical_link(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
@@ -276,8 +282,9 @@ class PlannerTests(unittest.TestCase):
                              ["compiler_tail", "linked_preliminary", "linked_resource_scan"])
 
     def test_link_checks(self):
-        for gap, more, ok in [(RESTORE, False, True), (EMPTY+RESTORE, False, False),
-                              (RESTORE, True, False), ([], True, False)]:
+        for gap, more, ok in [(RESTORE, False, True), (EMPTY+RESTORE, False, True),
+                              (RESTORE, True, True), ([], True, True), (RESTORE+EMPTY, True, False),
+                              (VALID, False, False), (EMPTY+EMPTY, True, False)]:
             w, cut = terminal(gap, more)
             checks = ag.run_probe(Path(PROBE), encode(w), link(w, cut))
             self.assertEqual(checks[0]["mode"], "compiler_tail")
@@ -291,12 +298,7 @@ class PlannerTests(unittest.TestCase):
         for gap, reload in [([], []), (EMPTY+BANK+GFX, OTHER), (BANK+GFX, OTHER), ([], OTHER)]:
             w, cut = paired(gap, reload)
             row = ag.run_probe(Path(PROBE), encode(w))[0]
-            if gap:
-                self.assertEqual(row["word"], cut)
-            elif reload:
-                self.assertEqual(row["word"], cut+47+16)
-            else:
-                self.assertEqual(row["status"], "ok")
+            self.assertEqual(row["status"], "ok")
 
 
 if __name__ == "__main__":

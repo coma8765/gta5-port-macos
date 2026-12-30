@@ -19,6 +19,20 @@ fixture = compiler = translator = validator = None
 
 
 class WindowReceipt(unittest.TestCase):
+    def test_stale_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = b"frame"
+            link = bytes(56)
+            args = SimpleNamespace(capture=root/"frame", output=root/"result",
+                                   terminal=root/"link", sha256=exporter.sha(data),
+                                   terminal_sha256=exporter.sha(link))
+            args.capture.write_bytes(data)
+            args.terminal.write_bytes(link[:-1]+b"x")
+            with self.assertRaisesRegex(ValueError, "invalid_indexed_compiler_tail"):
+                exporter.pack(args)
+            self.assertFalse(args.output.exists())
+
     def test_global_selection(self):
         words = [0xc0042700, 3, 0x12000, 0, 3, 0]*257 + [0xc0021018, 1, 0, 0]
         data = struct.pack("<4sIIII12xQI", b"PS5S", 1, 2, 1, 5, 0x4000, len(words))
@@ -104,6 +118,98 @@ class IndexedPack(unittest.TestCase):
                                    terminal=tail, sha256=exporter.sha(data))
             pin = exporter.build_pair(args, self.frame, self.root / "pair", self.draws[1])
             self.assertEqual(len(pin), 32)
+
+    def test_resumed_barrier(self):
+        # Keep the generated graphics stages and their inputs. Insert a
+        # delayed launch between the original two indexed draws.
+        base, count = struct.unpack_from("<QI", self.data, 32)
+        original = list(struct.unpack_from(f"<{count}I", self.data, 44))
+        first, second = [d["packet_word_offset"] for d in self.draws]
+        table = [0x20c, 0x140, 0x20d, 0, 0x212, 9, 0x213, 0xb9c, 0x207, 8,
+                 0x208, 8, 0x209, 1, 0x204, 0, 0x205, 0, 0x206, 0]
+        bank = [0xc00e7600, 0x240] + [1]*8 + [0, 0, 0xc0031500, 0, 0x13000, 0]
+        events = original[first+5:first+13]
+        scratch = original[first+13:second]
+        words = original[:first+5] + [0xc0036300, 0x10000, 0, 0x80000000, 10] + bank + events
+        cut = len(words)
+        words += [0xc0036300, 0, 0, 0x80000000, 0] + bank
+        words += [0xc01e7600, 0xc, 33, 44] + [0xc0033500]*28
+        words += [0xc0087600, 0x8c, 0x6000, 0, 0x8000, 0] + [0xc00c3f00]*4
+        nop = len(words)
+        words += scratch + bank[:10] + [0x12000, 16 << 16, 3, 0x4dfac] + bank[14:]
+        grid = len(words)
+        words += [0xc0031500, 16, 16, 1, 0x41]
+        later = len(words)
+        words += original[second:]
+        self.assertEqual(grid - cut, 126)
+        child = 0x1000000
+        tail = self.root / "link.bin"
+        link = [0xc00c3f00, 1, 0, 0, 0, 0, 0, 0, child, 0, len(words)-cut, 0, 0, 0]
+
+        def frame(linked, registers=table, mutate=None, alias=False):
+            w = words.copy()
+            for at in (nop, later+13):
+                label = child + 4*(at-cut+1) if linked else base + 4*(at+1)
+                for j in (14, 20, 28, 31):
+                    w[at+j] = label
+            if mutate:
+                w[mutate[0]] = mutate[1]
+            data = bytearray(self.data[:40])
+            resources, = struct.unpack_from("<I", data, 28)
+            struct.pack_into("<I", data, 28, resources + 3 + alias)
+            data += struct.pack(f"<I{len(w)}I", len(w), *w) + self.data[44+count*4:-4]
+            data += struct.pack("<QI20I", 0x10000, 80, *registers)
+            data += struct.pack("<QI48xQI32x", 0x12000, 48, 0x13000, 32)
+            if alias:
+                data += struct.pack("<QII", child+8, 4, 0)
+            data += struct.pack("<I", zlib.crc32(data))
+            self.frame.write_bytes(data)
+            return data
+
+        def compile_linked(ordinal, name, valid, jump=link):
+            tail.write_bytes(struct.pack("<14I", *jump))
+            out = self.root / name
+            result = subprocess.run([compiler, "--indexed-tail", self.frame, str(ordinal), out, tail],
+                                    env=self.env, capture_output=True)
+            self.assertEqual(result.returncode == 0, valid, result.stderr)
+            self.assertEqual(out.exists(), valid)
+            return out
+
+        control = frame(False)
+        pairs = [self.compile_pair(i, f"control{i}") for i in range(2)]
+        data = frame(True)
+        draws = exporter.identities(data)
+        self.assertEqual(draws, exporter.identities(control))
+        self.assertEqual([d["packet_word_offset"] for d in draws], [first, later])
+        for i, draw in enumerate(draws):
+            out = compile_linked(i, f"child{i}", True)
+            for stage in exporter.STAGES:
+                spv = (out / (stage + ".spv")).read_bytes()
+                self.assertEqual(spv, (pairs[i] / (stage + ".spv")).read_bytes())
+                module = json.loads((out / (stage + ".json")).read_text())
+                exporter.check_module(module, stage, draw, exporter.sha(data), spv)
+        if translator and validator:
+            args = SimpleNamespace(capture=self.frame, output=self.root/"pack", first_draw=compiler,
+                                   translate_stage=translator, spirv_val=validator, sha256=exporter.sha(data),
+                                   terminal=tail, terminal_sha256=exporter.sha(tail.read_bytes()))
+            receipt = exporter.pack(args)
+            self.assertEqual([struct.unpack_from("<II", receipt, j) for j in (40, 80)],
+                             [(0, first), (1, later)])
+
+        # Fail even when selecting the parent. No compiler output may escape.
+        for at, value in [(cut+3, 0), (cut+22, 0x2b), (grid-4, 2), (grid-6, 0),
+                          (later+13+14, base + 4*(later+14)), (grid+4, 0)]:
+            frame(True, mutate=(at, value))
+            compile_linked(0, "rejected", False)
+        frame(True, registers=[0x20a, 0, 0x20b, 0] + table[4:])
+        compile_linked(0, "missing-program", False)
+        frame(True, alias=True)
+        compile_linked(0, "alias", False)
+        frame(True)
+        for at, value in [(1, 0), (8, child+128), (10, len(words)-nop-10)]:
+            bad = link.copy()
+            bad[at] = value
+            compile_linked(0, "wrong-link", False, bad)
 
     def test_window_export(self):
         if not translator or not validator:

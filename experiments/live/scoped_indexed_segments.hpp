@@ -2,7 +2,7 @@
 #include "runtime/agc_submission.hpp"
 #include "services/scoped_map.hpp"
 #include <cstring>
-#include "scoped_graphics_user.hpp"
+#include "scoped_delayed_grid.hpp"
 #include <optional>
 #include <span>
 #include <vector>
@@ -55,33 +55,36 @@ public:
     }
     const gpu::WordBuffer& commands() const { return logical; }
     const gpu::WordBuffer& root() const { return segments.front().physical; }
-    // Independent compilation consumes the original root draw offsets.
-    // The child can finish an existing barrier but cannot introduce a
-    // draw, dispatch, second jump or change the address of a stage input.
-    size_t restore_words(size_t at) const {
-        if (segments.size()!=2 || segments.back().first!=at || at<8) return 0;
-        size_t pos=at-8;
-        for (auto event : {0x407u,0x410u,0x2eu,0x2cu}) {
-            if (logical.words[pos]!=0xc0004600 || logical.words[pos+1]!=event) return 0;
-            pos+=2;
-        }
-        const auto tail=std::span(segments.back().physical.words);
-        size_t i=0;
-        while (i<tail.size()) {
-            const auto n=2+((tail[i]>>16)&0x3fffu);
-            if (n>tail.size()-i || !scoped_queue_user_write(tail.subspan(i,n))) break;
-            i+=n;
-        }
-        // The planner validates all scratch fields and both final releases.
-        if (!i || tail.size()-i!=47+16 || tail[i]!=0xc0081000 ||
-            tail[i+47]!=0xc0064900 || tail[i+55]!=0xc0064900) return 0;
-        return i;
+    // PS5S validates disjoint ranges against the logical buffer. Check the
+    // physical segments as well, including the jump omitted from PS5S.
+    void validate_inputs(const gpu::SubmissionCapture& capture) const {
+        if (capture.commands != logical)
+            throw gpu::Error{"invalid_indexed_segment_root",0};
+        auto check = [&](uint64_t address, size_t bytes) {
+            if (bytes && overlaps(address,bytes))
+                throw gpu::Error{"indexed_segment_input_alias",0,address,bytes,"resource"};
+        };
+        for (const auto* stage : {&capture.vertex,&capture.fragment})
+            check(stage->address,stage->words.size()*4);
+        for (const auto& resource : capture.resources)
+            check(resource.address,resource.bytes.size());
     }
+
+    // The link must join a packet-aligned event group to its own complete
+    // restore and scratch. The indexed planner validates all later work,
+    // including physical scratch labels and the final release.
     std::span<const uint32_t> independent_link() const {
-        const size_t at=segments.front().count;
-        if (!restore_words(at))
-            throw gpu::Error{"unsupported_indexed_segment_route",at};
-        return std::span(root().words).subspan(at,14);
+        const size_t split=segments.front().count;
+        if (segments.size()==2) {
+            const auto words=std::span(logical.words);
+            // Both segments have already passed terminal() independently.
+            for (size_t i=0; i<split; i+=2+((words[i]>>16)&0x3fff)) {
+                const auto barrier=scoped_detail::indexed_barrier(words.subspan(i));
+                if (barrier.end && i+barrier.restore==split)
+                    return std::span(root().words).subspan(split,14);
+            }
+        }
+        throw gpu::Error{"unsupported_indexed_segment_route",split};
     }
 
     // Compiler-only view. Keep the original terminal packet separate from

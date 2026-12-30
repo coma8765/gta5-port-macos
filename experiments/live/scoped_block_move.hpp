@@ -156,8 +156,7 @@ struct BlockMove {
     size_t bytes;
 };
 
-inline BlockMove bind_block_move(std::span<const uint32_t> words, const auto& state,
-                                 std::span<const uint8_t> code) {
+inline BlockMove block_move_layout(std::span<const uint32_t> words, const auto& state) {
     const size_t at = state.offset;
     auto check = [&](bool valid) {
         if (!valid) throw gpu::Error{"invalid_block_move_layout",at,0,0,"resource"};
@@ -167,7 +166,6 @@ inline BlockMove bind_block_move(std::span<const uint32_t> words, const auto& st
           words[at+3]==1 && words[at+4]==0x41 && state.resource2==block_move_resource2 &&
           state.threads==std::array<uint32_t,3>{64,1,1} &&
           std::ranges::all_of(state.present,[](bool present){return present;}));
-    verify_block_move(code,4*(1+(state.resource1&63)),at);
     BlockMove move{{},words[at+1]*64,0};
     for (size_t i=0;i<4;++i) {
         const auto* d=state.user.data()+4*i;
@@ -186,6 +184,13 @@ inline BlockMove bind_block_move(std::span<const uint32_t> words, const auto& st
         move.buffers[i]={address,size_t(bytes)};
         move.bytes+=bytes;
     }
+    return move;
+}
+
+inline BlockMove bind_block_move(std::span<const uint32_t> words, const auto& state,
+                                 std::span<const uint8_t> code) {
+    const auto move = block_move_layout(words,state);
+    verify_block_move(code,4*(1+(state.resource1&63)),state.offset);
     return move;
 }
 

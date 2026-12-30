@@ -574,10 +574,17 @@ unset to keep the compiler disabled. A partial configuration cannot compile
 a draw. The compiler receives private capture data, so use local tools from
 the verified build only.
 
-Independent draws share one compiler job per segment. The graphics queue
-checks the exact preceding serial and the parent stream before starting the
-job. The importer checks each manifest against the digest returned on the
-private pipe. The temporary pack is removed after synchronous staging.
+Independent draws share one compiler job per submission. For a split
+graphics barrier, the host supplies the joined PS5S and the original 14-word
+jump via `--terminal LINK --terminal-sha256 DIGEST`. The exporter checks
+that digest and passes the same private copy to every `first_draw --indexed-tail`
+invocation. Draw offsets refer to the joined stream. Scratch addresses must
+belong to the physical segment containing the NOP.
+
+The graphics queue checks the exact preceding serial and command segments
+before starting the job. The importer checks each manifest against the
+digest returned on the private pipe. The temporary pack is removed after
+synchronous staging.
 A missing context after checkpoint restore, unresolved child or unsupported
 queue history blocks this route until a successful graphics suspend. A
 compiler, import or Metal error aborts publication without a renderer retry.

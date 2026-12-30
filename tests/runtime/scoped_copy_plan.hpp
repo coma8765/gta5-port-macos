@@ -2,10 +2,12 @@
 #include "../../experiments/live/scoped_queue.hpp"
 
 namespace ps5::runtime::live_profile {
-inline void append_copy_barrier(std::vector<uint32_t>& w, uint32_t base, uint32_t high) {
-    const auto scratch = base + uint32_t(w.size() + 9) * 4;
+inline void append_copy_barrier(std::vector<uint32_t>& w, uint32_t base, uint32_t high,
+                                std::span<const uint32_t> restores = {}, size_t segment_start = 0) {
+    w.insert(w.end(),{0xc0004600,0x407,0xc0004600,0x410,0xc0004600,0x2e,0xc0004600,0x2c});
+    w.insert(w.end(),restores.begin(),restores.end());
+    const auto scratch = base + uint32_t(w.size() - segment_start + 1) * 4;
     w.insert(w.end(), {
-        0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x2e, 0xc0004600, 0x2c,
         0xc0081000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0xc0055000, 0xc0000000, 0, 0, scratch, high, 4,
         0xc0064900, 0x6000514, 0x20000000, scratch, high, 1, 0, 0,

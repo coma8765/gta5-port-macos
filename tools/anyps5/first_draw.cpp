@@ -2,6 +2,7 @@
 #include "indexed_literal_sampler.hpp"
 #include "indexed_vertex_launch.hpp"
 #include "../../experiments/live/scoped_indexed_context_wire.hpp"
+#include "../../experiments/live/scoped_indexed_compute.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "Optimization/RequestMemoryView.hpp"
 #include <charconv>
@@ -698,6 +699,28 @@ int run_indexed(const char* path, std::string_view selector, const std::filesyst
                                 : plan_scoped_indexed(capture);
         if (plan.handle || plan.offscreen_draw || ordinal >= plan.draws.size())
             throw std::runtime_error("unsupported_indexed_selection");
+        // Even draw zero must use a valid continuation. Reproduce launch
+        // bindings from the same register tables, without fetching compute
+        // payloads that can be retained exclusively in the live inventory.
+        if (!plan.dispatches.empty()) {
+            auto evidence = [&](auto pair) {
+                const auto entry = (Address(pair[3] & 255) << 40) | (Address(pair[1]) << 8);
+                if (!entry || pair[3] > 255 || (chain && chain->overlaps(entry,4)))
+                    throw std::runtime_error("invalid_indexed_compute_program");
+                return std::array<Word,scoped_extra_words>{};
+            };
+            for (const auto& state : capture_indexed_compute(capture,plan.dispatches,evidence)) {
+                auto check = [&](const auto& operands) {
+                    for (const auto& range : operands)
+                        if (chain && chain->overlaps(range.address,range.bytes))
+                            throw Error{"indexed_segment_input_alias",state.offset};
+                };
+                if (state.resource2 == copy_resource2)
+                    check(scoped_detail::indexed_copy_operands(state));
+                else if (state.resource2 == block_move_resource2)
+                    check(block_move_layout(capture.commands.words,state).buffers);
+            }
+        }
         std::vector<IndexedPassBindings> passes;
         scoped_indexed_draws(capture, 0, 0, 0, 0, 0, nullptr, plan.dispatches, nullptr, &passes);
         if (!std::ranges::equal(plan.draws, passes, {}, std::identity{}, &IndexedPassBindings::draw))
@@ -802,7 +825,7 @@ int main(int argc, char** argv) {
     const bool compile_mode = pair_mode || (argc >= 3 && argc <= 5) && std::string_view(argv[1]) == "--compile";
     const char* path = window || indexed || compile_mode || frame_mode ? argv[2] : argc == 2 ? argv[1] : nullptr;
     if (path == nullptr) {
-        std::fprintf(stderr, "usage: first_draw --indexed-window CAPTURE.ps5s ORDINAL NEW_DIRECTORY CONTEXT | first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --indexed-pair CAPTURE.ps5s ORDINAL NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
+        std::fprintf(stderr, "usage: first_draw --indexed-tail CAPTURE.ps5s ORDINAL NEW_DIRECTORY LINK | first_draw --indexed-window CAPTURE.ps5s ORDINAL NEW_DIRECTORY CONTEXT | first_draw CAPTURE.ps5s | first_draw --compile CAPTURE.ps5s [OUTPUT.spv [METADATA.json]] | first_draw --pair CAPTURE.ps5s NEW_DIRECTORY | first_draw --indexed-pair CAPTURE.ps5s ORDINAL NEW_DIRECTORY | first_draw --frame CAPTURE.ps5s NEW_DIRECTORY\n");
         return 2;
     }
     try {

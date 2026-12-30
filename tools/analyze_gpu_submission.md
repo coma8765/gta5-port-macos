@@ -13,9 +13,15 @@ python3 -B tools/analyze_gpu_submission.py "$tmp/case/frame.ps5s" \
   --link "$tmp/case/link.bin" --repo . --out "$tmp/report"
 ```
 
-The fixture splits after four events. An empty SH table and three user-register writes precede scratch synchronization. A changed compute bank follows it. The current independent compiler route and joined preliminary scan both reject word 44 for different reasons. The fixed dispatch offset lands at word 91 inside a register write. The actual dispatch is at word 170. The register comparison shows which slots would be lost by ignoring the update.
+The fixture splits at word 44 after four events. All three native checks should pass with the original link. The 47-word scratch sequence starts at word 107. A new compute bank at word 154 changes slots 8 through 11 before the dispatch at word 170. Omitting the link leaves the native probe with only a flat projection, which fails the scratch ownership check.
 
-The generated data reproduces the packet layout only. It supplies no shader binaries or live resource mappings.
+The generated data reproduces packet ordering. It supplies no shader binaries or live resource mappings. The separate `runtime.scoped_indexed_compute` and `indexed.compile` tests supply generated resources for execution and graphics compilation.
+
+## Supported restores
+
+The indexed route accepts one zero-address, zero-pair SH list in pair mode `0x80000000` immediately after the ordered events `0x407`, `0x410`, `0x2e`, `0x2c`. Zero or more direct writes within individual user-register banks may follow. A complete scratch sequence must come next. The empty list leaves all bindings unchanged and never supplies a program. The existing empty CX exception applies only at word zero.
+
+A delayed dispatch needs a nonempty SH table and a complete 14- or 16-slot compute bank before the events. A replacement bank after scratch must have the same width. The independent two-segment compiler accepts a jump immediately after the event group. Later draws and dispatches retain their original logical offsets.
 
 ## Check a local capture
 
@@ -35,7 +41,7 @@ The optional probe checks `IndexedCommandChain::compiler_tail` when given the ph
 
 The Python scan continues past a planner rejection to check barriers, scratch units, restores, draw limits and launch patterns. It compares only direct writes to identical register ranges. An apparent constants descriptor match is a shape check. Confirm the effective program, its resources and actual launch order separately. Missing snapshots and flat address mismatches do not establish a live fault.
 
-CSV offsets count 32-bit words from zero. A check such as `paired_offset@91` belongs to the packet containing that word. JSON includes the dispatch list and evidence for each finding. Static predictions track the supported patterns in `scoped_indexed_plan.hpp`, `scoped_indexed_segments.hpp` and `scoped_delayed_grid.hpp`. Update these expectations as the shared implementation evolves.
+CSV offsets count 32-bit words from zero. The checks column identifies findings on each packet. JSON includes the dispatch list and evidence for each finding. Static predictions track the supported patterns in `scoped_indexed_plan.hpp`, `scoped_indexed_segments.hpp` and `scoped_delayed_grid.hpp`.
 
 ## Tests
 

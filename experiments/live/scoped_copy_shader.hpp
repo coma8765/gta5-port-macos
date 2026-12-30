@@ -35,8 +35,8 @@ inline ScopedCopyShader bind_scoped_copy(const gpu::SubmissionCapture& capture,
     auto require = [](bool valid) {
         if (!valid) throw std::runtime_error("invalid_scoped_copy_state");
     };
-    require(state.threads == copy_local_threads && state.resource2 == copy_resource2 &&
-            state.present[12] && state.present[13] && pair[3] <= 255);
+    require(pair[3] <= 255);
+    const auto [constants, target] = scoped_detail::indexed_copy_operands(state);
     ScopedCopyShader result;
     result.dispatch_offset = state.offset;
     result.entry = (uint64_t(pair[3]) << 40) | (uint64_t(pair[1]) << 8);
@@ -58,11 +58,8 @@ inline ScopedCopyShader bind_scoped_copy(const gpu::SubmissionCapture& capture,
     std::copy_n(state.user.begin(), result.user.size(), result.user.begin());
     // S_BUFFER_LOAD_DWORDX8 at 0 and DWORDX4 at 32 span all 48 bytes,
     // including the final unused lane. S_LOAD_DWORDX8 reads the output T#.
-    const gpu::Float4Buffer constants(std::span(state.user).subspan(8,4), 3);
-    result.constants = constants.address();
-    result.destination = state.user[12] | (uint64_t(state.user[13]) << 32);
-    require(result.destination && !(result.destination & 3));
-    gpu::check_resource_range(result.destination, 32);
+    result.constants = constants.address;
+    result.destination = target.address;
     return result;
 }
 

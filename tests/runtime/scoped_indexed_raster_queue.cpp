@@ -534,6 +534,13 @@ int main() try {
     invalid({0xc0039f00,0x20000,0,0x80000000,3},"missing_range");
     invalid({0xc0039f00,0x20000,0,0,1},"unsupported_table");
     invalid({0xc0039f00,0x20000,0,0x80000000,0},"unsupported_table");
+    // Empty SH is an indexed barrier restore only. A register payload
+    // resembling the four events cannot turn it into an allowed table.
+    invalid({0xc0036300,0,0,0x80000000,0},unsupported);
+    invalid({0xc0087600,0x8c,0xc0004600,0x407,0xc0004600,0x410,
+             0xc0004600,0x2e,0xc0004600,0x2c,0xc0036300,0,0,0x80000000,0},unsupported);
+    const std::array<uint32_t,5> empty_sh{0xc0036300,0,0,0x80000000,0};
+    reject("unsupported_table",[&] { (void)gpu::inspect({empty_sh,{}}); });
     invalid({0xc0026900,0x3ff,0,1},unsupported);
     invalid({0xc0016900,0x205,0x240,0xc0039f00},"truncated_packet");
     invalid({0xc0055000,0x40000000,0,0,0x20000,0,4},unsupported);

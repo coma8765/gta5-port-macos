@@ -39,6 +39,7 @@ struct ScopedDispatchState {
     std::array<uint32_t, 3> threads;
     uint32_t resource2;
     uint32_t resource1{};
+    bool leading_grid{}; // Direct launch preceding a separately bound delayed grid.
 };
 
 // Failure diagnostics may inspect the first direct dispatch only. Never

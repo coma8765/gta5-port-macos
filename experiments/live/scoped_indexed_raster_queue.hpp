@@ -3,6 +3,7 @@
 #include "scoped_child_draw.hpp"
 #include "scoped_compute.hpp"
 #include "scoped_context.hpp"
+#include "scoped_delayed_grid.hpp"
 #include "scoped_graphics_plan.hpp"
 #include "scoped_graphics_sync.hpp"
 #include "scoped_indirect.hpp"
@@ -246,13 +247,14 @@ private:
         const auto start = empty_context_prefix(words);
         std::vector<gpu::Packet> packets;
         try {
-            packets = gpu::inspect({words.subspan(start),memory});
+            packets = gpu::inspect({words.subspan(start),memory}, gpu::RegisterTables::defer_empty_sh);
         } catch (gpu::Error& e) {
             if (e.stage && std::string_view(e.stage) == "packet") e.offset += start;
             throw;
         }
         auto next = *this;
         next.serial = capture.sequence;
+        scoped_detail::IndexedRestores restores;
         for (size_t i = 0; i < packets.size(); ++i) {
             const auto& p = packets[i];
             const auto at = start + p.offset;
@@ -260,6 +262,11 @@ private:
             auto require = [&](bool ok) {
                 if (!ok) throw gpu::Error{"unsupported_indexed_raster_history",at};
             };
+            const bool restoring = restores.contains(at,words.subspan(at));
+            if (header == 0xc0036300 && p.pairs.empty()) {
+                require(restoring && scoped_detail::empty_sh_restore(words.subspan(at)));
+                continue;
+            }
             auto write = [&](uint32_t reg, uint32_t value) {
                 require(reg < 0x400);
                 // Only the tracked CX subset can be inherited. Attachments,

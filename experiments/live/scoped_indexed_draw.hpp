@@ -203,19 +203,24 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
         return (A(c(hi)) << 40) | (A(c(lo)) << 8);
     };
     std::vector<ScopedIndexedDraw> draws;
+    std::vector<IndexedPassBindings> staged;
     const std::span<const W> words = capture.commands.words;
     gpu::DrawState index_state{.instances = 0}; // Unknown until NUM_INSTANCES.
     size_t indices_left = gpu::generic_vertex_budget, pairs_left = gpu::max_submission_bytes / 8;
     bool waited = false, flipped = false, child = false;
     size_t delayed = SIZE_MAX;
+    scoped_detail::IndexedRestores restores;
     for (size_t i = empty_context_prefix(words); i < words.size();) {
         const W op = words[i];
         size_t n = 2 + ((op >> 16) & 0x3fff);
         require(n <= words.size() - i);
         const auto p = words.subspan(i, n);
-        if (flipped ? scoped_queue_user_write(p) : scoped_graphics_user_write(p)) {
-            require(flipped || !child);
-            for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
+        const bool restoring = restores.contains(i,words.subspan(i));
+        if (restoring || (flipped ? scoped_queue_user_write(p) : scoped_graphics_user_write(p))) {
+            require(restoring ? !child && !flipped : flipped || !child);
+            // A verified null SH list has no register values or memory reads.
+            if (op != 0xc0036300)
+                for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
             i += n;
             continue;
         }
@@ -239,16 +244,14 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
             }
             break;
         }
-        case 0xc0087600: case 0xc00e7600: case 0xc00c7600:
-            // Only cross compute packets matched by the structural plan.
-            // The caller validates and stages each corresponding dispatch.
-            require(!waited && p[1] == 0x240);
+        case 0xc0087600: case 0xc00c7600: case 0xc00e7600: case 0xc0107600:
+            require(!flipped && !child && (!waited || op == 0xc0107600) && p[1] == 0x240);
             for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
-            if (words.size() - i == n || words[i+n] != 0xc0031500) break;
-            require(!dispatches.empty() && dispatches.front() == i + n && words.size() - i >= n + 5 &&
-                    words[i+n+1] && words[i+n+2] && words[i+n+3] && words[i+n+4] == 0x41);
-            dispatches = dispatches.subspan(1);
-            n += 5;
+            // Only the direct 8/12-slot forms can supply their own grid.
+            // A post-acquire bank updates values for the already bound grid.
+            if ((op == 0xc0087600 || op == 0xc00c7600) &&
+                i+n < words.size() && words[i+n] == 0xc0031500)
+                delayed = i+n;
             break;
         case 0xc0031500:
             require(!waited && !child && !flipped && p[1] && p[2] && p[3] && p[4] == 0x41);
@@ -259,10 +262,6 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
                 dispatches = dispatches.subspan(1);
             }
             delayed = SIZE_MAX;
-            break;
-        case 0xc0107600:
-            require(!flipped && !child && p[1] == 0x240);
-            for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
             break;
         case 0xc0017900:
             require(!flipped && !child && p[1] == 0x24a);
@@ -325,8 +324,8 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
                 }
             }
             if (passes) {
-                require(!waited && passes->size() < gpu::max_submission_resources);
-                passes->push_back({i, packet, cx, sh, uc});
+                require(!waited && staged.size() < gpu::max_submission_resources);
+                staged.push_back({i, packet, cx, sh, uc});
                 break;
             }
             if (offscreen && i == offscreen->draw) {
@@ -473,6 +472,7 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
     require(flipped == bool(handle) && dispatches.empty());
     for (const auto& [reg,value] : initial_scissors) require(c(reg) == value);
     if (final_sh) *final_sh = std::move(sh);
+    if (passes) *passes = std::move(staged);
     return draws;
 }
 } // namespace indexed_detail
