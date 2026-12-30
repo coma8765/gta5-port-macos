@@ -16,6 +16,6 @@ if(TARGET scoped_validation_fixture AND TARGET ps5_live)
     add_test(NAME runtime.scoped_recycle_live COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_recycle_live.py"
         "$<TARGET_FILE:ps5_live>" "$<TARGET_FILE:scoped_validation_fixture>"
-        "$<$<AND:$<BOOL:${PS5_FEXCORE}>,$<BOOL:${frontend}>>:fex>")
+        "$<IF:$<BOOL:${PS5_ARM_STATIC_LAUNCH}>,native,$<$<AND:$<BOOL:${PS5_FEXCORE}>,$<BOOL:${frontend}>>:fex>>")
     set_tests_properties(runtime.scoped_recycle_live PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 720)
 endif()

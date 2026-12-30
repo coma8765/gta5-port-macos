@@ -3,6 +3,7 @@
 #include "ps5/cpu.hpp"
 #include <algorithm>
 #include <bit>
+#include <optional>
 #include <sstream>
 #include <string_view>
 
@@ -14,14 +15,26 @@ struct TerminalImport {
     std::string_view module, nid, reason;
     TerminalArgument argument{};
 };
+inline constexpr TerminalImport assert_failure{"libc.prx", "-QgqOT5u2Vk", "guest_assert_failed"};
+inline constexpr TerminalImport cpp_error{"libc.prx", "W0j6vCxh9Pc", "guest_throw_cpp_error", TerminalArgument::error};
 inline constexpr TerminalImport terminal_imports[]{
     {"libkernel.prx", "Ou3iL1abvng", "guest_stack_check_failed"},
-    {"libc.prx", "-QgqOT5u2Vk", "guest_assert_failed"},
-    {"libc.prx", "W0j6vCxh9Pc", "guest_throw_cpp_error", TerminalArgument::error},
+    assert_failure, cpp_error,
     {"libc.prx", "qYhnoevd9bI", "guest_libc_terminate"},
     {"libc.prx", "bRujIheWlB0", "guest_throw_c_error", TerminalArgument::error},
     {"libc.prx", "XKRegsFpEpk", "guest_libc_return_from_main", TerminalArgument::status},
     {"libc.prx", "uMei1W9uyNo", "guest_libc_exit", TerminalArgument::status},
+};
+
+// Keep the human-readable interactive diagnostic and a stable reason
+// for the structured session report, without parsing exception text.
+struct GuestTerminalFailure final : std::runtime_error {
+    std::string_view reason;
+    std::optional<int32_t> error;
+    GuestTerminalFailure(const TerminalImport& entry, const std::string& detail, int32_t value)
+        : std::runtime_error(detail), reason(entry.reason) {
+        if (entry.argument == TerminalArgument::error) error = value;
+    }
 };
 
 struct GuestProcessExit final : std::runtime_error {
@@ -45,6 +58,6 @@ struct GuestProcessExit final : std::runtime_error {
         throw GuestProcessExit(detail.str());
     }
     if (entry->argument == TerminalArgument::error) detail << " error=" << int32_t(r.rdi);
-    throw std::runtime_error(detail.str());
+    throw GuestTerminalFailure(*entry, detail.str(), int32_t(r.rdi));
 }
 }

@@ -6,6 +6,7 @@
 #include "scoped_extensions.hpp"
 #include "scoped_batches.hpp"
 #include "scoped_video.hpp"
+#include "scoped_schedule.hpp"
 #include "services/scoped_event_flag.hpp"
 #include "offline_dependencies.hpp"
 #include "services/scoped_app_content.hpp"
@@ -115,7 +116,7 @@ inline constexpr auto scoped_calls = [] {
     std::array<ScopedCall, native_libc_nids.size() + native_libc_terminals.size() +
                            native_web_nids.size() + scoped_app_content_nids.size() + scoped_playgo_nids.size() + scoped_msg_nids.size() + scoped_ampr_nids.size() +
                            scoped_ampr_marker_nids.size() + ampr_sync_nids.size() + ampr_gather_nids.size() +
-                           libc_stop_nids.size() + libc_extra_nids.size() + 1> calls{};
+                           libc_stop_nids.size() + libc_extra_nids.size() + 4> calls{};
     static_assert(2 * calls.size() <= 0x100); // Next range starts at the VM traps.
     size_t i = 0;
     auto add = [&](std::string_view dep, std::string_view nid, bool terminal) {
@@ -135,6 +136,9 @@ inline constexpr auto scoped_calls = [] {
     for (auto nid : ampr_gather_nids) add("libSceAmpr.prx", nid, false);
     for (auto nid : libc_stop_nids) add("libc.prx", nid, true);
     for (auto nid : libc_extra_nids) add("libc.prx", nid, false);
+    add("libc.prx", worker_nids.back(), false);
+    add(assert_failure.module, assert_failure.nid, true);
+    add(cpp_error.module, cpp_error.nid, true);
     return calls;
 }();
 
@@ -437,6 +441,7 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             dep.exports.push_back({std::string(services::munmap_nid),
                                    SymbolKind::function, scoped_services + 0x102});
         }
+        if (dep.dependency == "libc.prx" && (!core || dep.module != "libc" || dep.library != "libc")) continue;
         for (auto call : scoped_calls)
             if (dep.dependency == call.dependency)
                 dep.exports.push_back({std::string(call.nid), SymbolKind::function, call.pc});
@@ -558,7 +563,8 @@ inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
                                 services::GuestFiles* files = nullptr,
                                 services::ScopedAppContent* app = nullptr,
                                 services::ScopedPlayGo* playgo = nullptr,
-                                services::ScopedDialogs* dialogs = nullptr) {
+                                services::ScopedDialogs* dialogs = nullptr,
+                                ScopedSchedule* schedule = nullptr) {
     using namespace loader;
     constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
     if (b.decision != BindingDecision::bound || b.deferred || !b.selected ||
@@ -580,6 +586,12 @@ inline uint64_t dispatch_scoped(cpu::Engine& engine, services::NativeLibc& libc,
             b.required.abi != id.abi || b.required.version != id.version || b.required.kind != id.kind)
             break;
         if (call.dependency == "libc.prx") {
+            if (call.nid == services::worker_nids.back()) {
+                if (!schedule) throw std::runtime_error("missing_scoped_schedule");
+                return services::thrd_detach_result(schedule->detach(regs.rdi));
+            }
+            if (call.nid == services::assert_failure.nid || call.nid == services::cpp_error.nid)
+                services::terminal_call(call.nid, engine.memory(), regs);
             if (std::ranges::count(services::libc_stop_nids, call.nid) ||
                 std::ranges::count(services::libc_extra_nids, call.nid))
                 return services::scoped_libc_extra(call.nid, engine.memory(), regs);
