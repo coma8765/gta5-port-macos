@@ -305,10 +305,11 @@ with tempfile.TemporaryDirectory() as scratch:
         address, = struct.unpack_from("<Q", large, offset)
         struct.pack_into("<Q", large, offset, address + (16 << 20))
 
-    def check_libraries(loads, agc=None, *, eager=False, bundled=False, tls=(None, None)):
+    def check_libraries(loads, service=None, *, dependency="libSceAgc", eager=False,
+                        bundled=False, tls=(None, None)):
         inner = (libc if bundled else guest).with_name("inner.prx")
         guest.write_bytes(with_segments(large.copy(), loads, primary, tls[0]))
-        request = dict(dependency="libSceAgc", request=agc, eager=eager) if agc else {}
+        request = dict(dependency=dependency, request=service, eager=eager) if service else {}
         image = native_library(module="inner", export=public, **request)
         inner.write_bytes(with_segments(image, (), 0, tls[1]))
         layout = clean_layout(3, 6 + len(loads))
@@ -329,7 +330,7 @@ with tempfile.TemporaryDirectory() as scratch:
             assert len(images) == (1 if bundled else 2)
             assert providers[:len(images)] == [lib["base"] + 1 for lib in images]
             assert all(lib["entry"] == lib["base"] + 3 and lib["base"] - RX >= bias for lib in images)
-            if not agc:
+            if not service:
                 assert (libs / "2.callbacks").read_text() == f"{images[1]['base'] - RX + DATA + 1016} rcx\n"
         inner.unlink()
         return bias
@@ -348,6 +349,12 @@ with tempfile.TemporaryDirectory() as scratch:
     # fills the gap after the first bank's final guard.
     assert check_libraries([(primary, spacing, 6)], init) == bank
     assert check_libraries([(primary, spacing - extent, 6)], public) == bank + extent
+
+    # When the second PRX requests locale tables, the first PRX must clear
+    # both the locale page and the adjacent errno page.
+    locale = [(0x61002000, page, 6)]
+    assert check_libraries(locale) == primary
+    assert check_libraries(locale, "sUP1hBaouOw", dependency="libc", eager=True) == primary + 2 * page
 
     # A sparse LOAD in the first PRX may end at FS with no TLS payload.
     # The control page itself is reserved even in that case.
