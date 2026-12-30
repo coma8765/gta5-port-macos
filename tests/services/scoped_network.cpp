@@ -1,4 +1,5 @@
 #include "services/scoped_network.hpp"
+#include "checkpoint/archive.hpp"
 
 #include <cstring>
 
@@ -16,6 +17,7 @@ struct Memory final : cpu::GuestMemory {
         return cpu::CopyResult::ok;
     }
     cpu::CopyResult write(uint64_t p, std::span<const uint8_t> in) override {
+        if (p == 7000) return cpu::CopyResult::protected_access;
         if (p > data.size() || in.size() > data.size() - p) return cpu::CopyResult::unmapped;
         std::memcpy(data.data() + p, in.data(), in.size());
         return cpu::CopyResult::ok;
@@ -53,6 +55,12 @@ int main() {
     check(call(n[2],128)==0x4000 && call(n[1],0x4000,3,7)==0x80410109);
     check(!call(n[4],0x4000,512,1) && !call(n[3],0x4000) && call(n[3],0x4000)==0x80410109);
     check(call(n[13],128,2,2)==0x80410132 && word(32)==50);
+    const auto& [getopt, accept, connect, name, listen, stats] = scoped_net_extra_nids;
+    for (auto nid : {getopt, accept, connect, name, listen})
+        check(call(nid,1,128,256)==0x80410109 && word(32)==9);
+    check(call(accept,1,0,UINT64_MAX)==0x80410109);
+    for (auto ptr : std::array<uint64_t,4>{0,7000,8189,UINT64_MAX})
+        check(call(accept,1,128,ptr)==0x8041010e && word(32)==14);
     for (int i : {0,10,11,12}) check(call(n[i],99)==0x80410109);
     for (int i : {0,1,3,4,5,6,8,9,11,19,20}) check(call(p[i],99)==UINT32_MAX && word(32)==9);
     m.data[64] = 8; // select on an unavailable descriptor
@@ -71,6 +79,12 @@ int main() {
         return web.dispatch(w[i],m,r);
     };
     check(setup(0,128,32)==1 && setup(2,16,0)==1 && setup(4,1,1)==1 && setup(6,1,128)==2);
+    check(call(stats,2)==0x80410109 && call(stats,1)==0x80410116);
+    std::fill(m.data.end()-25, m.data.end(), 0xa5);
+    check(call(stats,1,8169)==0x8041010e && m.data.back()==0xa5);
+    check(!call(stats,1,8168) && m.data[8167]==0xa5 && word(8168)==32 && !word(8176) && !word(8184));
+    check(setup(0,128,8192)==2 && !call(stats,2,8168) && word(8168)==8192);
+    check(!setup(1,2,0) && call(stats,2,8168)==0x80410109 && word(8168)==8192);
     check(call(h[2],2)==3 && call(h[4],3)==4 && call(h[5],3)==5);
     check(call(h[3],1,8191)==0x804311fe && !call(h[3],1,800));
     auto token = word(800);
@@ -83,4 +97,64 @@ int main() {
     check(call(h[12],4096,2000,1,2048,255)==0x80431022 && !word(4096));
     check(!call(h[12],4096,2000,256,2048,255) && !std::strcmp(str(4096),str(128)));
     check(call(h[13],2048,UINT64_MAX,3072,0,256)==0x80433060);
+
+    // Async lookup failures complete immediately, once per registered poll.
+    const auto& [create, destroy, forward, records, status, reverse, abort] = scoped_resolver_nids;
+    auto resolve = [&](std::string_view nid, cpu::Registers r) {
+        return net.resolver.dispatch(nid, m, r, 32);
+    };
+    std::strcpy(str(128),"test.invalid");
+    const auto id = resolve(create, {});
+    const auto a = call(n[2],128), b = call(n[2],128);
+    constexpr uint64_t event=512, out=560, data=0xaabbccddeeff1122;
+    auto registration = [&](uint32_t mask) {
+        const std::array<uint64_t,3> fields{(9ull<<32)|mask, 99, data};
+        std::memcpy(&m.data[event], fields.data(), sizeof(fields));
+    };
+    registration(1);
+    check(call(n[1],a,2,id,event)==0x80410102);
+    check(call(n[1],a,1,id,8184)==0x80410116); // mask is zero
+    m.data[8184]=1;
+    check(call(n[1],a,1,id,8184)==0x8041010e); // truncated event
+    check(!call(n[1],a,1,id,event) && call(n[1],a,1,id,event)==0x80410130);
+    registration(2);
+    check(!call(n[1],b,1,id,event));
+    check(resolve(forward, {.rdi=id,.rsi=128,.rdx=256})==0x804101e1);
+    check(!call(n[4],a,out,1)); // synchronous lookup publishes no readiness
+    const cpu::Registers async{.rdi=id,.rsi=128,.rdx=256,.r9=1};
+    check(!resolve(forward,async) && word(32)==2);
+    check(!resolve(status,{.rdi=id,.rsi=640}) && word(640)==0x804101e1);
+    check(call(n[4],a,8170,1)==0x8041010e);
+    check(call(n[4],a,out,1)==1 && word(out)==0x10001 && word(out+8)==id && word(out+16)==data);
+    check(!call(n[4],a,out,1) && !call(n[4],b,out,1));
+    registration(1);
+    check(!call(n[1],b,2,id,event) && call(n[4],b,out,1)==1 && !call(n[4],b,out,1));
+    check(!resolve(abort,{.rdi=id,.rsi=1}) && !resolve(forward,async));
+    check(!resolve(status,{.rdi=id,.rsi=640}) && word(640)==0x80410104);
+    char path[] = "net-state-XXXXXX";
+    const auto fd = mkstemp(path);
+    check(fd >= 0 && !close(fd) && !unlink(path));
+    auto state = [&](auto& ar) { ar(net); };
+    checkpoint::Archive{}.save(path, {}, state);
+    net = {};
+    checkpoint::Archive{}.load(path, {}, state);
+    check(!unlink(path));
+    check(call(n[4],a,out,1)==1 && word(out)==0x10011); // interrupted lookup adds HUP
+    check(!call(n[1],b,3,id) && call(n[1],b,3,id)==0x80410102 && !call(n[4],b,out,1));
+    check(!resolve(forward,async) && !resolve(forward,async)); // coalesce unread results
+    check(call(n[4],a,out,1)==1 && word(out)==0x10001 && !call(n[4],a,out,1));
+    // A short output fits only the first record. The second registration
+    // must still be ready, without duplicating the first one on retry.
+    const auto second = resolve(create, {});
+    check(second > id && !call(n[1],a,1,second,event));
+    auto another = async;
+    another.rdi = second;
+    check(!resolve(forward,another) && !resolve(forward,async));
+    check(call(n[4],a,8168,2)==1 && word(8176)==id);
+    check(call(n[4],a,out,2)==1 && word(out+8)==second && !call(n[4],a,out,2));
+    check(!resolve(destroy,{.rdi=second}));
+    check(!resolve(forward,async) && !resolve(destroy,{.rdi=id}) && resolve(create,{})==id);
+    check(!resolve(forward,async) && !call(n[4],a,out,1)); // no stale registration on reuse
+    check(!call(n[1],a,1,id,event) && !call(n[3],a) && call(n[4],a,out,1)==0x80410109);
+    check(!call(n[3],b) && !resolve(destroy,{.rdi=id}));
 }

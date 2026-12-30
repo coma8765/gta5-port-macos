@@ -1,5 +1,6 @@
 #pragma once
 #include "services/scoped_clock.hpp"
+#include "services/scoped_resolver.hpp"
 #include "services/scoped_web.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -69,6 +70,14 @@ inline constexpr std::array<std::string_view, 14> network_net_nids{
     "2mKX2Spso7I", // sceNetSetsockopt
     "Q4qBuN-c0ZM", // sceNetSocket
 };
+inline constexpr std::array<std::string_view, 6> scoped_net_extra_nids{
+    "xphrZusl78E", // sceNetGetsockopt
+    "PIWqhn9oSxc", // sceNetAccept
+    "OXXX4mUk3uk", // sceNetConnect
+    "hoOAofhhRvE", // sceNetGetsockname
+    "kOj1HiAGE54", // sceNetListen
+    "rMyh97BU5pY", // sceNetGetMemoryPoolStats
+};
 inline constexpr std::array<std::string_view, 2> network_ctl_nids{
     "obuxdTiwkF8", // sceNetCtlGetInfo
     "Z4wwCFiBELQ", // sceNetCtlTerm
@@ -80,6 +89,10 @@ class ScopedNetwork {
     uint32_t next_poll = 0x4000;
     uint64_t next_http_poll = 0x710000000ull;
     std::set<uint32_t> polls;
+    // SceTypes.hpp NetEpollEvent. Only the guest's opaque data survives
+    // registration. The resolver supplies the identity and readiness mask.
+    struct Event { uint32_t events, reserved; uint64_t ident, data; };
+    static_assert(sizeof(Event) == 24);
     std::map<uint64_t, uint32_t> http_polls;
     struct Child { uint32_t context; bool request; };
     std::map<uint32_t, Child> children;
@@ -228,8 +241,13 @@ class ScopedNetwork {
     }
 
 public:
+    ScopedResolver resolver;
+
     template<class A> void checkpoint(A& ar) {
-        ar(next_poll, next_http_poll, polls, http_polls, children);
+        ar(next_poll, next_http_poll, polls, http_polls, children, resolver);
+        for (const auto& [_, lookup] : resolver.active)
+            for (const auto& [eid, watch] : lookup.watches)
+                if (!polls.contains(eid)) throw std::runtime_error("unknown_resolver_poll");
     }
     uint64_t dispatch(std::string_view nid, Mem& m, const Reg& r, uint64_t error_slot, ScopedWeb& web) {
         if (nid == network_ctl_nids[1]) return r.rax; // void, no callbacks
@@ -240,7 +258,7 @@ public:
         // The Net and POSIX tables are disjoint. A known Net call does
         // not need to walk either the HTTP or POSIX table.
         const auto n = index(network_net_nids);
-        const bool net = n < network_net_nids.size();
+        const bool net = n < network_net_nids.size() || std::ranges::count(scoped_net_extra_nids, nid);
         auto p = network_posix_nids.size();
         if (!net) {
             const auto h = index(network_http_nids);
@@ -253,6 +271,20 @@ public:
             if (net) return n == 8 ? 0u : 0x80410100u | code;
             return p >= 14 && p <= 18 && p != 16 ? UINT64_MAX : UINT32_MAX;
         };
+        if (net && n == network_net_nids.size()) {
+            if (nid == scoped_net_extra_nids[5]) {
+                const auto pool = web.pools.find(id);
+                if (pool == web.pools.end()) return fail(9);
+                if (!r.rsi) return fail(22);
+                // The offline pool reserves a size but has no traffic buffers.
+                return put(m, r.rsi, std::array<uint64_t, 3>{pool->second}) ? 0 : fail(14);
+            }
+            // Accept preflights addrlen before looking up its listener.
+            if (nid == scoped_net_extra_nids[1] && r.rsi && !scoped_io::writable<uint32_t>(m, r.rdx))
+                return fail(14);
+            // Socket creation reports ENETDOWN, so no descriptor is a socket.
+            return fail(9);
+        }
         if (n == 7) return htons(uint16_t(id));
         if (n == 5) {
             if (!r.rdi || uint32_t(r.rsi)) return fail(22);
@@ -320,20 +352,53 @@ public:
             polls.insert(next_poll);
             return next_poll++;
         }
-        if (n == 3) return polls.erase(id) ? 0 : fail(9);
+        if (n == 3) {
+            if (!polls.erase(id)) return fail(9);
+            for (auto& [_, lookup] : resolver.active) lookup.watches.erase(id);
+            return 0;
+        }
         if (n == 4) {
             if (!r.rsi || int32_t(r.rdx)<=0) return fail(22);
-            return polls.contains(id) ? 0 : fail(9);
+            if (!polls.contains(id)) return fail(9);
+            // Each poll observes a completion once. A failed output copy
+            // leaves that event pending for retry, even after a partial batch.
+            uint32_t count = 0;
+            for (auto& [rid, lookup] : resolver.active) {
+                auto it = lookup.watches.find(id);
+                if (it == lookup.watches.end()) continue;
+                auto& watch = it->second;
+                if (!(watch.mask & 1) || watch.reported == lookup.completions) continue;
+                const auto offset = sizeof(Event) * count;
+                const uint32_t flags = 0x10001u | (lookup.hangup ? 0x10u : 0); // DESCID | IN | optional HUP
+                if (r.rsi > UINT64_MAX - offset || !put(m, r.rsi + offset, Event{flags, 0, rid, watch.data}))
+                    return count ? count : fail(14);
+                watch.reported = lookup.completions;
+                if (++count == uint32_t(r.rdx)) break;
+            }
+            return count;
         }
         if (n == 1) {
-            if (uint32_t(r.rsi)-1 >= 3) return fail(22);
-            if (uint32_t(r.rsi)!=3) {
+            const auto op = uint32_t(r.rsi);
+            if (op-1 >= 3) return fail(22);
+            if (op != 3) {
                 if (!r.rcx) return fail(22);
-                std::array<uint8_t,4> mask{};
-                if (!read(m,r.rcx,mask)) return fail(14);
-                if (!std::bit_cast<uint32_t>(mask)) return fail(22);
+                uint32_t mask{};
+                if (!scoped_io::get(m, r.rcx, mask)) return fail(14);
+                if (!mask) return fail(22);
             }
-            return fail(9); // no sockets to register
+            const auto target = resolver.active.find(uint32_t(r.rdx));
+            if (!polls.contains(id) || target == resolver.active.end()) return fail(9);
+            auto& watches = target->second.watches;
+            if (op == 3) return watches.erase(id) ? 0 : fail(2);
+            const bool exists = watches.contains(id);
+            if (op == 1 && exists) return fail(48);
+            if (op == 2 && !exists) return fail(2);
+            Event event{};
+            if (!scoped_io::get(m, r.rcx, event)) return fail(14);
+            auto& watch = watches[id];
+            watch.mask = event.events;
+            watch.data = event.data;
+            return 0;
         }
         if (n == 13 || p == 21) {
             const uint32_t family = net ? uint32_t(r.rsi) : id;

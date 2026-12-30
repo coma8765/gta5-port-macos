@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "services/scoped_system_extra.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,7 +11,7 @@
 #include <string_view>
 
 namespace ps5::services {
-// ps5rs data/stubs/by_library/libSce{GameLiveStreaming,NpSessionSignaling,ErrorDialog}.txt.
+// ps5rs data/stubs/by_library/libSce{GameLiveStreaming,NpSessionSignaling,ErrorDialog,Rudp}.txt.
 inline constexpr std::array<std::string_view, 2> scoped_voice_nids{"U8IfNl6-Css", "ATRGkmbolVM"};
 inline constexpr std::array<std::string_view, 4> scoped_stream_nids{
     "kvYEw2lBndk", "9yK6Fk8mKOQ", "OIIm19xu+NM", "lK8dLBNp9OE"
@@ -22,9 +23,10 @@ inline constexpr std::array<std::string_view, 10> scoped_voice_extra_nids{
     "kLU6hhXsa2A", "lvNClhNHzxI", "iqQQW2cBmWU", "kE0kdvcHTiY", "H4zqFaDhHW4",
     "j9Xt85krooc", "eZu2RP0Ma3w", "PWokFqab5q4", "F7wS7FbfumQ", "SpxLratrO1Q"
 };
-inline constexpr std::array<std::string_view, 5> scoped_signaling_extra_nids{
-    "r4XacqHvkn4", "cQkBH-pXhF0", "Z9Q9LzQDXf0", "yJw2m6UWDYU", "n1fn2KFeLDA"
+inline constexpr std::array<std::string_view, 6> scoped_signaling_extra_nids{
+    "r4XacqHvkn4", "cQkBH-pXhF0", "Z9Q9LzQDXf0", "yJw2m6UWDYU", "n1fn2KFeLDA", "aBuX0PX-T7I"
 };
+inline constexpr std::array<std::string_view, 3> scoped_rudp_nids{"amuBfI-AQc4", "SUEVes8gvmw", "3hBvwqEwqj8"};
 inline constexpr std::array<std::string_view, 1> scoped_error_extra_nids{"M2ZF-ClLhgY"};
 
 // AnyPS5 7251c7a8, the corresponding Export.cpp and include/Api.hpp files.
@@ -32,9 +34,94 @@ inline constexpr std::array<std::string_view, 1> scoped_error_extra_nids{"M2ZF-C
 // caller gates module availability and calls reset on the final unload.
 class ScopedOptional {
     bool stream_ready{}, error_ready{}, voice_ready{};
-    uint64_t signaling_pool{}; // A successfully initialized pool is always nonzero.
     static constexpr uint32_t invalid_stream = 0x80a00002, stream_duplicate = 0x80a00003,
                               stream_uninitialized = 0x80a00004;
+
+    // libSceRudp/Export.cpp:342-357,393-415,455-465. The pool is never
+    // accessed and an offline session never dispatches a guest event.
+    struct Rudp {
+        uint32_t pool_size{};
+        uint64_t handler{}, argument{};
+
+        uint32_t dispatch(std::string_view nid, const cpu::Registers& r) {
+            const auto& [init, set_handler, end] = scoped_rudp_nids;
+            if (nid == init) {
+                if (pool_size) return 0x80770002;
+                const auto size = int32_t(r.rsi);
+                if (!r.rdi || size <= 0 || r.rdi > UINT64_MAX - (size - 1)) return 0x80770004;
+                if (size < 0xc58 || r.rdi % 8) return 0x80770007;
+                pool_size = uint32_t(size);
+                return 0;
+            }
+            if (!pool_size) return 0x80770001;
+            if (nid == set_handler) {
+                if (!r.rdi) return 0x80770022;
+                handler = r.rdi;
+                argument = r.rsi;
+            } else if (nid == end) *this = {};
+            return 0;
+        }
+    } rudp;
+
+    // libSceNpSessionSignaling/Export.cpp:103-224. Ten local contexts,
+    // one per user. Only their generation IDs survive destruction.
+    struct Signaling {
+        struct Context {
+            uint32_t id{}, user{};
+            bool active{};
+        };
+        uint64_t pool_size{};
+        std::array<Context, 10> contexts{};
+
+        uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+            constexpr uint32_t invalid = 0x80553303, full = 0x80553307, missing = 0x80553308;
+            const auto& [init, term] = scoped_signaling_nids;
+            const auto& [activate, deactivate, destroy, info, status, create] = scoped_signaling_extra_nids;
+            if (nid == init) {
+                if (pool_size) return 0x80553302;
+                std::array<uint64_t, 5> params{};
+                if (!scoped_io::get(memory, r.rdi, params) || !params[1]) return invalid;
+                pool_size = params[1];
+                for (uint32_t i = 0; i < contexts.size(); ++i) contexts[i].id = 1000 + i;
+                return 0;
+            }
+            if (!pool_size) return 0x80553301;
+            if (nid == term) {
+                *this = {};
+                return 0;
+            }
+            if (nid == create) {
+                std::array<uint32_t, 14> params{};
+                if (!r.rsi || !scoped_io::get(memory, r.rdi, params)) return invalid;
+                for (const auto& c : contexts)
+                    if (c.active && c.user == params[0]) return full;
+                auto slot = std::ranges::find(contexts, false, &Context::active);
+                if (slot == contexts.end()) return full;
+                if (!scoped_io::put(memory, r.rsi, slot->id)) return invalid;
+                slot->user = params[0];
+                slot->active = true;
+                return 0;
+            }
+            std::array<uint32_t, 2> session{};
+            if (nid == activate && (!r.rsi || !r.r8 || !scoped_io::get(memory, r.rcx, session))) return invalid;
+            if ((nid == info && !r.rcx) || (nid == status && !r.rdx)) return invalid;
+            const auto id = uint32_t(r.rdi);
+            const auto index = id % contexts.size();
+            auto& slot = contexts[index];
+            if (!slot.active || slot.id != id) return missing;
+            if (nid == destroy) {
+                const auto next = id + contexts.size();
+                slot = {uint32_t(next <= 100000 ? next : 1000 + index)};
+                return 0;
+            }
+            if (nid == activate) {
+                const auto [mode, option] = session;
+                if ((mode == 1 && option) || (mode == 2 && !option)) return invalid;
+                return 0x80552d06; // No remote session is available.
+            }
+            return nid == deactivate ? 0x8055330a : 0x8055330c; // No group or connection.
+        }
+    } signaling;
 
     bool error_open{};
     struct Voice {
@@ -125,19 +212,19 @@ class ScopedOptional {
     } voice;
 
 public:
-    template<class A> void checkpoint(A& ar) { ar(stream_ready, error_ready, voice_ready, signaling_pool, voice, error_open); }
+    template<class A> void checkpoint(A& ar) { ar(stream_ready, error_ready, voice_ready, signaling, voice, error_open, rudp); }
 
     void reset(uint64_t module_id) {
         if (module_id == 0x1b) { voice_ready = false; voice = {}; }
         if (module_id == 0x81) stream_ready = false;
-        if (module_id == 0x112) signaling_pool = 0;
+        if (module_id == 0x21) rudp = {};
+        if (module_id == 0x112) signaling = {};
         if (module_id == 0xac) error_ready = error_open = false;
     }
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         static_assert(std::endian::native == std::endian::little);
         const auto& [stream_init, stream_term, program_info, status2] = scoped_stream_nids;
-        const auto& [signaling_init, signaling_term] = scoped_signaling_nids;
         // AnyPS5 7251c7a8 libSceVoiceQoS/Export.cpp:141–395. Guest handles only.
         if (nid == scoped_voice_nids[0]) {
             if (voice_ready) return 0x804e0905;
@@ -184,33 +271,9 @@ public:
             static constexpr std::array<uint8_t, 72> inactive{0xff, 0xff, 0xff, 0xff};
             return write(inactive);
         }
-        if (nid == signaling_init) {
-            if (signaling_pool) return 0x80553302;
-            std::array<uint8_t, 40> param{};
-            if (!r.rdi || r.rdi > UINT64_MAX - (param.size() - 1) ||
-                memory.read(r.rdi, param) != cpu::CopyResult::ok) return 0x80553303;
-            const auto pool_size = std::bit_cast<std::array<uint64_t, 5>>(param)[1];
-            if (!pool_size) return 0x80553303;
-            signaling_pool = pool_size;
-            return 0;
-        }
-        if (nid == signaling_term) {
-            if (!signaling_pool) return 0x80553301;
-            signaling_pool = 0;
-            return 0;
-        }
-        if (std::ranges::count(scoped_signaling_extra_nids, nid)) {
-            if (!signaling_pool) return 0x80553301;
-            if (nid == scoped_signaling_extra_nids[0]) {
-                std::array<uint8_t, 8> params{};
-                if (!r.rsi || !r.rcx || !r.r8 || r.rcx > UINT64_MAX - 7 ||
-                    memory.read(r.rcx, params) != cpu::CopyResult::ok) return 0x80553303;
-            }
-            if ((nid == scoped_signaling_extra_nids[3] && !r.rcx) ||
-                (nid == scoped_signaling_extra_nids[4] && !r.rdx)) return 0x80553303;
-            // No context creation import is bound in this offline provider.
-            return 0x80553308;
-        }
+        if (std::ranges::count(scoped_rudp_nids, nid)) return rudp.dispatch(nid, r);
+        if (std::ranges::count(scoped_signaling_nids, nid) || std::ranges::count(scoped_signaling_extra_nids, nid))
+            return signaling.dispatch(nid, memory, r);
         if (nid == scoped_error_extra_nids[0]) {
             if (!error_ready || error_open) return 0x80ed0005;
             std::array<uint8_t, 16> param{};

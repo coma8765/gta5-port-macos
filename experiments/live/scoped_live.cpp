@@ -85,7 +85,7 @@ void native_identity(checkpoint::Hash& hash, const Checkpoints& options) {
     for (uint32_t i = 0; i < header->ncmds; ++i) {
         if (command->cmd == LC_UUID) {
             const auto& id = reinterpret_cast<const uuid_command*>(command)->uuid;
-            hash.string("PS5STATE/5/scoped-abi2/services45-platform/arm64-checked-fex-v2/x86_64");
+            hash.string("PS5STATE/5/scoped-abi2/services46-offline/arm64-checked-fex-v2/x86_64");
             hash.add(id, sizeof(id));
             hash.scalar(options.automatic_direct);
             hash.scalar(options.automatic_allocations);
@@ -273,7 +273,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     services::ScopedSystemExtra system_extra;
     services::ScopedOffline offline;
     AdditionalServices additional;
-    services::ScopedResolver resolver;
     services::ScopedNp np;
     services::GameIntent intent;
     services::ScopedJson json;
@@ -596,7 +595,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
            cxx, vm);
         if (options.native_checkpoint) address_space.checkpoint_automatic(ar);
         else ar(direct, mappings);
-        ar(video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, resolver, np, intent, json, json_init,
+        ar(video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, np, intent, json, json_init,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches, libc_core);
         heap.checkpoint_usage(ar);
@@ -1305,12 +1304,18 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
                 value = *dispatched;
                 if (b.required.module == "libSceVideoOut.prx") session.waits.notify_queues(queues);
-            } else if (pc >= web_model_end && pc < extended_end) {
+            } else if (pc >= extended_first && pc < extended_end) {
                 const auto& ext = extended_import(pc, b.required.module.value_or(""), nid);
                 if (ext.gate) check(np.supports(ext.gate) ? np.count(ext.gate) != 0 : modules.loaded(ext.gate),
                                     "extended_module_not_loaded");
                 auto& memory = engine.memory();
                 switch (ext.service) {
+                case ExtendedService::web:
+                    value = web.dispatch(nid, memory, regs, context.error_slot);
+                    break;
+                case ExtendedService::optional:
+                    value = optional.dispatch(nid, memory, regs);
+                    break;
                 case ExtendedService::network:
                     if (nid == services::network_posix_nids[3] && files.owns_fd(uint32_t(regs.rdi)))
                         value = files.dispatch(services::fallback_file_nids[4], memory, regs);
@@ -1728,7 +1733,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             } else if (pc >= fallback_base && pc < fallback_end) {
                 if (std::ranges::find(services::scoped_resolver_nids, nid) != services::scoped_resolver_nids.end()) {
                     checked_fallback_offer(pc, b);
-                    value = resolver.dispatch(nid, engine.memory(), regs, context.error_slot);
+                    value = network.resolver.dispatch(nid, engine.memory(), regs, context.error_slot);
                 } else if (nid == scoped_setjmp_nid) {
                     checked_fallback_offer(pc, b);
                     value = scoped_setjmp(engine, thread, regs, progress.caller);
@@ -2002,7 +2007,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
             if (options.native_checkpoint) native_identity(hash, options);
-            else hash.string("PS5STATE/4/scoped-abi2/services45-platform/unicorn-2.1.4/x86_64");
+            else hash.string("PS5STATE/4/scoped-abi2/services46-offline/unicorn-2.1.4/x86_64");
             if (options.render) hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
             if (!options.native_checkpoint && indexed_tools) {

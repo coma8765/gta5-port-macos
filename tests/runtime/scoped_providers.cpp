@@ -188,11 +188,11 @@ void json_lifecycle(cpu::Engine& engine) {
 }
 
 void np_manager_lifecycle(cpu::Engine& engine) {
-    constexpr std::array<std::string_view, 12> expected{
+    constexpr std::array<std::string_view, 13> expected{
         "3Zl8BePTh9Y", "GpLQDNKICac", "KfGZg2y73oM", "O80NrhUOPGY", "Oad3rvY-NJQ",
-        "P6piso307SE", "S7QTn72PrDw", "VgYczPGB5ss", "XDncXQIJUSk", "rbknaUjpqWo", "qQJfO8HAiaY", "cRILAEvn+9M"};
+        "P6piso307SE", "S7QTn72PrDw", "VgYczPGB5ss", "XDncXQIJUSk", "rbknaUjpqWo", "qQJfO8HAiaY", "cRILAEvn+9M", "e-ZuhGEoeC4"};
     check(services::scoped_np_manager_nids == expected, "NP Manager export identity");
-    const auto& [poll, create, reach, premium, signup, notify, remove, user, online, account, registration, remove_reach] = expected;
+    const auto& [poll, create, reach, premium, signup, notify, remove, user, online, account, registration, remove_reach, state] = expected;
     constexpr uint32_t invalid = 0x80550003, offline = 0x80550006, missing = 0x80550014;
     constexpr uint32_t first = 0x20000001;
     constexpr uint64_t params = slots + 0xb00, result = params + 64;
@@ -201,6 +201,7 @@ void np_manager_lifecycle(cpu::Engine& engine) {
     auto call = [&](std::string_view nid, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
         return manager.dispatch(nid, engine.memory(), {.rdi = a, .rsi = b, .rdx = c});
     };
+    check(call(state, 1) == invalid && !call(state, 1, result) && !load<uint32_t>(engine, result), "NP offline state");
     check(call(registration) == invalid && call(registration, text) == 1 &&
           call(remove_reach) == 0x80550009, "offline callback slots");
     stops("unsupported_np_manager_call", [&] { call("unknown", text); });
@@ -718,10 +719,14 @@ int main() try {
     auto core_offer = [&](NativeDependency prototype, std::string_view nid, bool batch = false) {
         auto offered = [&](auto mutate) {
             LinkOptions catalog;
+            catalog.scoped_native = true;
             catalog.native_dependencies.push_back(prototype);
             mutate(catalog.native_dependencies.front());
             if (batch) ScopedBatches::offer(catalog);
-            else offer_session_services(catalog, nullptr);
+            else {
+                offer_session_services(catalog, nullptr);
+                offer_extensions(catalog);
+            }
             auto& exports = catalog.native_dependencies.front().exports;
             return std::ranges::count(exports, nid, &NativeExport::nid);
         };
@@ -732,7 +737,7 @@ int main() try {
               !offered([](auto& d) { d.module = "other"; }) &&
               !offered([](auto& d) { d.library = "libkernel_unity"; }) &&
               !offered([&](auto& d) {
-                  if (batch) d.startup = NativeStartup::offline_unused;
+                  if (batch || std::ranges::count(web_modules, d.dependency)) d.startup = NativeStartup::offline_unused;
                   else d.startup = d.startup == NativeStartup::stateless ? NativeStartup::offline_lazy : NativeStartup::stateless;
               }), "unqualified core offer");
     };
@@ -752,6 +757,17 @@ int main() try {
                services::scoped_audio_nids.back());
     core_offer({"libSceAudioIn.prx", "libSceAudioIn", "libSceAudioIn", 0x101, 1, 0x209, NativeStartup::offline_lazy, {}},
                services::audio_in_nids.back());
+    auto offline_offer = [&](std::string lib, std::string_view nid, uint16_t version = 0x101) {
+        core_offer({lib + ".prx", lib, lib, version, 1, 0x209, NativeStartup::offline_lazy, {}}, nid);
+    };
+    offline_offer("libSceNet", services::scoped_net_extra_nids.back());
+    offline_offer("libSceNet", services::scoped_resolver_nids[4]);
+    offline_offer("libSceSsl", services::scoped_ssl_nids.front(), 0x201);
+    offline_offer("libSceHttp2", services::scoped_http2_nids.front());
+    offline_offer("libSceRudp", services::scoped_rudp_nids.front());
+    offline_offer("libSceNpManager", services::scoped_np_manager_nids.back());
+    offline_offer("libSceNpSessionSignaling", services::scoped_signaling_extra_nids.back());
+    offline_offer("libSceNpWebApi2", services::media_web_nids.back());
     core_offer({"libSceAjm.native.prx", "libSceAjm", "libSceAjm", 0x101, 1, 0x209, NativeStartup::offline_lazy, {}},
                services::scoped_ajm_nids.back());
     core_offer({"libSceAvPlayer.native.prx", "libSceAvPlayer", "libSceAvPlayer", 0x100, 1, 0x209, NativeStartup::offline_lazy, {}},
@@ -839,7 +855,7 @@ int main() try {
     size_t extended_stops = 0;
     for (size_t i=0; i<extended_imports.size(); ++i) {
         const auto& ext = extended_imports[i];
-        const auto pc = web_model_end + 2*i;
+        const auto pc = extended_first + 2*i;
         if (extended_terminal(pc)) {
             ++extended_stops;
             check(ext.service == ExtendedService::libc && !extended_terminal(pc+1), "terminal identity");

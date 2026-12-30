@@ -138,7 +138,7 @@ inline constexpr auto scoped_calls = [] {
     return calls;
 }();
 
-// Offline handle management only. No connections or request operations.
+// Primary handles are shared with the request operations in extended_imports.
 inline constexpr std::array<std::string_view, services::scoped_web_nids.size()> web_modules{
     "libSceNet.prx", "libSceNet.prx", "libSceSsl.prx", "libSceSsl.prx",
     "libSceHttp.prx", "libSceHttp.prx", "libSceHttp.prx", "libSceHttp.prx",
@@ -214,6 +214,11 @@ inline bool scoped_web_call(uint64_t pc, std::string_view module, std::string_vi
     if (pc < web_first || (pc - web_first) % 2) return false;
     const auto index = (pc - web_first) / 2;
     return index < web_modules.size() && module == web_modules[index] && nid == services::scoped_web_nids[index];
+}
+
+inline bool web_identity(const loader::NativeDependency& dep) {
+    return dep.abi == 0x209 && dep.library_bits == 1 && dep.module == dep.library &&
+           dep.dependency == dep.module + ".prx" && dep.module_bits == (dep.library == "libSceSsl" ? 0x201 : 0x101);
 }
 
 inline void offer_session_services(loader::LinkOptions& options, const services::NativeObjects* objects) {
@@ -330,7 +335,7 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             install_group(services::scoped_platform_nids, 0x650);
         if (dep.dependency == "libSceSysmodule.prx" && dep.library == "libSceSysmodule")
             install_group(std::array{ScopedUpdateModule::unload_nid, ScopedUpdateModule::query_nid}, 0x580);
-        if (dep.startup == NativeStartup::offline_lazy && dep.exports.empty() &&
+        if (standard && dep.startup == NativeStartup::offline_lazy && dep.exports.empty() &&
             dep.module == dep.library && dep.dependency == dep.module + ".prx") {
             auto offline = [&](std::string_view library, const auto& nids, uint64_t offset) {
                 if (dep.library != library) return;
@@ -344,7 +349,7 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             offline("libSceNpCommerce", services::guest_commerce_nids, 0x760);
             offline("libScePlayerInvitationDialog", services::guest_invitation_nids, 0x770);
             offline("libSceMouse", services::mouse_nids, 0x720);
-            if (standard) offline("libSceAudioIn", services::audio_in_nids, 0x730);
+            offline("libSceAudioIn", services::audio_in_nids, 0x730);
             offline("libSceWebBrowserDialog", services::browser_nids, 0x740);
             offline("libSceVoiceQoS", services::scoped_voice_nids, 0x5f0);
             offline("libSceGameUpdate", services::scoped_game_update_nids, 0x560);
@@ -373,8 +378,7 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
                     dep.exports.push_back({std::string(nid), SymbolKind::function, scoped_services + 0x4b0 + 2 * i});
             }
         }
-        if (dep.startup == NativeStartup::offline_lazy && dep.module == dep.library &&
-            dep.dependency == dep.module + ".prx" && dep.exports.empty()) {
+        if (dep.startup == NativeStartup::offline_lazy && web_identity(dep) && dep.exports.empty()) {
             for (size_t i = 0; i < web_modules.size(); ++i) {
                 if (dep.dependency != web_modules[i]) continue;
                 dep.startup = NativeStartup::stateless;
@@ -423,8 +427,15 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
 
 inline void offer_extensions(loader::LinkOptions& options) {
     using namespace loader;
+    extend_scoped_dependencies(options);
     for (auto& dep : options.native_dependencies) {
-        uint64_t address = web_model_end;
+        // RUDP is declared by the scoped loader only. Keep the narrower
+        // offline catalog and all nonmatching revisions unimplemented.
+        if (dep.library == "libSceRudp") {
+            if (!web_identity(dep) || dep.startup != NativeStartup::offline_lazy) continue;
+        } else if (std::ranges::count(web_modules, dep.dependency) &&
+                   (!web_identity(dep) || dep.startup != NativeStartup::stateless)) continue;
+        uint64_t address = extended_first;
         for (const auto& ext : extended_imports) {
             if (dep.dependency == ext.module && dep.library == ext.library &&
                 std::ranges::none_of(dep.exports, [&](const auto& item) { return item.nid == ext.nid; })) {
@@ -434,7 +445,6 @@ inline void offer_extensions(loader::LinkOptions& options) {
             address += 2;
         }
     }
-    extend_scoped_dependencies(options);
     ScopedBatches::offer(options);
 }
 
