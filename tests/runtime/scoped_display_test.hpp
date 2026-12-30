@@ -2,7 +2,7 @@
 
 // Generated RDNA only. The optional cross-build run uses the pinned
 // first_draw and translate_stage binaries through the production queue.
-void display_window(bool execute) {
+void display_window(bool execute, bool mixed_mask = false) {
     Fixture f;
     auto backend = cpu::unicorn();
     auto& engine = *backend;
@@ -87,7 +87,30 @@ void display_window(bool execute) {
     try { (void)project(); check(false); }
     catch (const gpu::Error& e) { check(e.reason==std::string_view("incomplete_indexed_compiler_fetch")); }
     write(table+8,3u);
-    if (!execute) return;
+    if (!execute) {
+        // Exercise the translated load rule without the external compiler. A two-pixel
+        // surface leaves padding at the end of the journal's 64 KiB capture.
+        const auto surface=gpu::rgba_tiles(target,2,1);
+        auto load=[&] {
+            ScopedWriteSet journal(engine,mappings,root,descriptor,&vm);
+            const auto original=journal.capture_chain_surface(target,surface.size);
+            return indexed_detail::with_translated_display_load(journal,surface,original,mask,4096,
+                [](auto initial) { return initial.has_value(); });
+        };
+        write(mask,0xf0ff00a7u);
+        check(!load());
+        write(target+surface.size-1,uint8_t{1});
+        try { (void)load(); check(false); }
+        catch (const std::runtime_error& e) {
+            check(e.what()==std::string_view("unverified_indexed_color_load"));
+        }
+        // Resolved masks still select clear or preserve even with nonzero backing.
+        write(mask,0u);
+        check(!load());
+        engine.write(mask,std::vector<uint8_t>(4096,0xff));
+        check(load());
+        return;
+    }
     ScopedVideo video;
     const Word stack=output+64, attr=output+96, entries=output+192;
     check(video.dispatch(engine,mappings,services::video_out_open_nid,{.rdi=255})==1);
@@ -101,11 +124,37 @@ void display_window(bool execute) {
     IndexedDispatchAudit audit;
     IndexedLiveQueue queue(indexed_live_tools(),false,{});
     check(queue.has_compiler());
-    execute_scoped_indexed(engine,mappings,registry,video,registers,root,descriptor,
-        []{return 23ull;},owned,[]{return 29ull;},nullptr,vm,completion,&audit,queue);
+    auto submit=[&] {
+        execute_scoped_indexed(engine,mappings,registry,video,registers,root,descriptor,
+            []{return 23ull;},owned,[]{return 29ull;},nullptr,vm,completion,&audit,queue);
+    };
+    if (mixed_mask) {
+        write(mask,0xf0ff00a7u);
+        // Even a single nonzero alpha byte prevents the zero-load proof.
+        write(target+3,uint8_t{1});
+        try { submit(); check(false); }
+        catch (const std::runtime_error& e) {
+            check(e.what()==std::string_view("unverified_indexed_color_load"));
+        }
+        std::array<uint8_t,4> data{};
+        engine.read(target,data);
+        check((data==std::array<uint8_t,4>{0,0,0,1}));
+        engine.read(mask,data);
+        check(std::bit_cast<Word>(data)==0xf0ff00a7u);
+        engine.read(label,data);
+        check(std::bit_cast<Word>(data)==0u);
+        check(!audit.translated_display_draws && !audit.shared_flips && !video.retired_surface_sequence(slot));
+        write(target+3,uint8_t{0});
+    }
+    submit();
     std::array<uint8_t,4> pixel{};
     engine.read(target,pixel);
     check((pixel==std::array<uint8_t,4>{0,0,255,255}));
+    std::array<uint8_t,4> data{};
+    engine.read(mask,data);
+    check(std::bit_cast<Word>(data)==UINT32_MAX);
+    engine.read(label,data);
+    check(std::bit_cast<Word>(data)==42u);
     check(audit.translated_display_draws==2 && audit.shared_flips==1 &&
           video.retired_surface_sequence(slot)==1 && completion.reserve(slot).slot_ticket==2);
 }

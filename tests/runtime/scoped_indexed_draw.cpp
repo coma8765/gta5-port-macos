@@ -1092,6 +1092,7 @@ int main(int argc, char** argv) try {
     }
     if (argc == 2 && std::string_view(argv[1]) == "--display") {
         display_window(true);
+        display_window(true,true);
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--retained") {
