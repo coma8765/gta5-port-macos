@@ -417,6 +417,10 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/runtime/static_worker.py" "${CMAKE_BINARY_DIR}"
             "$<TARGET_FILE:scoped_validation_fixture>")
         set_tests_properties(runtime.static_worker PROPERTIES RUN_SERIAL TRUE TIMEOUT 540)
+        add_test(NAME runtime.cold_preparation COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/runtime/cold_preparation.py" "${CMAKE_BINARY_DIR}"
+            "$<TARGET_FILE:scoped_validation_fixture>")
+        set_tests_properties(runtime.cold_preparation PROPERTIES RUN_SERIAL TRUE TIMEOUT 180 SKIP_RETURN_CODE 75)
         add_test(NAME runtime.lookup_evidence COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/lookup_evidence.py" "${CMAKE_BINARY_DIR}"
             "$<TARGET_FILE:scoped_validation_fixture>")

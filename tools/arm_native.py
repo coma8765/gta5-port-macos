@@ -350,7 +350,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
          stack=False, offsets=None, call_events=False,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
          flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, bridges=(),
-         arm_runtime=False, image=None, units=None, resume_all=False):
+         arm_runtime=False, image=None, units=None, resume_all=False, mark=lambda stage: None):
+    mark('data')
     if state_transfer and (offsets is None or regions):
         raise ValueError('state transfer requires graph offsets without regions')
     if data_offsets and offsets is None:
@@ -439,6 +440,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             return native_region.tail(f'b{target}', dispatch_stats)
         return 'return;'
 
+    mark('planning')
     shortcuts = continuations(blocks)
     # Dispatcher::validate checks these executable spans byte-for-byte.
     # Every shortcut must be covered by that proof, including the target
@@ -450,6 +452,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             raise ValueError('unvalidated return continuation')
     # More than four candidates would otherwise miss the direct ladder.
     predicted = {ret for options in shortcuts.values() if len(options) > 4 for ret in options}
+    mark('executable')
     regions = regions or {}
     for pc, path in regions.items():
         if not 4 <= len(path) <= 16 or pc != path[0]:
@@ -482,6 +485,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                                           data_offsets=data_offsets, state_transfer=state_transfer)
     if units:
         units.stream = units.shared
+    mark('planning')
     pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
     if arm_runtime:
         pages = native_graph_emit.ordinary_pages(pages, graphs, blocks, offsets or {})
@@ -493,6 +497,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         yield '#include "../shared.hpp"'
     else:
         yield from page_plan(pages, 'inline' if units else 'static')
+    mark('executable')
     # Compile bridges with the ordinary guard, precise refusal and charge.
     # Keep them out of every original table, shortcut and direct edge. Only
     # separately validated native owners may resolve a miss to a bridge.
@@ -603,6 +608,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         if split:
             yield f'{linkage}PS5_ARM_BLOCK void {ordinary}(Machine& m) {{ [[clang::musttail]] return code{pc}<false>(m); }}'
             yield f'{linkage}PS5_ARM_BLOCK void r{pc}(Machine& m) {{ [[clang::musttail]] return code{pc}<true>(m); }}'
+    mark('data')
     if units:
         units.stream = units.owner
     if combined:
@@ -618,7 +624,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         units.stream = units.image('resumes.hpp')
         units.parts.insert(0, units.stream)
         yield from Resumes(blocks, shortcuts, pages, predicted, dispatch_stats, lower, verified_ret,
-                           compact=compact).emit(shared_resume, directory=units.table_directory)
+                           compact=compact).emit(shared_resume, directory=units.table_directory, mark=mark)
         units.stream = units.owner
     if bridges:
         yield '#define PS5_ARM_PAGE_BRIDGES 1'
@@ -636,6 +642,11 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
 
 
 def main(*, seeds=(), providers=(), units=None, timings=None):
+    def mark(stage):
+        if timings and (clock := timings.get('_clock')):
+            clock.mark(stage)
+
+    mark('discovery')
     cli = argparse.ArgumentParser(description=__doc__)
     source = cli.add_mutually_exclusive_group(required=True)
     source.add_argument('--profile', type=Path)
@@ -765,6 +776,7 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
                                    seeds=seeds, providers=providers, instructions=instructions)
         if timings is not None:
             timings['discovery_ms'] = (time.monotonic_ns() - start) / 1e6
+        mark('planning')
     elif args.raw:
         rows = [dict(pc=args.base, hex=args.raw.read_bytes().hex(), retired=1)]
     else:
@@ -897,7 +909,7 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
                          flag_flow=args.graph_flag_flow, frame_offsets=args.graph_frame_offsets,
                          data_offsets=args.graph_data_offsets, state_transfer=args.graph_state_transfer,
                          bridges=bridges, arm_runtime=args.arm_runtime, units=units,
-                         resume_all=bool(args.static),
+                         resume_all=bool(args.static), mark=mark,
                          image=(text.base, text.data) if text else None):
             (units.stream if units else f).write(line + '\n')
     print('native blocks', len(blocks), 'instruction sites', sum(map(len, blocks.values())),

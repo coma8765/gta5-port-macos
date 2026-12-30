@@ -534,6 +534,10 @@ jobs:
           name: checks
       - name: Build both signed owners without PGO
         run: bash .github/static-build.sh fixture
+      - name: Check the cold clock and artifact audit on generated inputs
+        run: |
+          python3 -B -m unittest discover -s tools -p 'test_cold_*.py'
+          python3 -B .github/test_cold_benchmark.py
       - name: Require native retirement and a mismatched-image rejection
         run: |
           codesign --verify --strict build/native_static_test

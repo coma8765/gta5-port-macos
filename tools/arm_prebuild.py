@@ -44,8 +44,12 @@ def private(path, *, directory=True):
 
 
 def capture(command, cwd):
+    # A compiler can outlive a cancelled helper. Keep the project lease
+    # until its final audited child has exited.
+    lease = os.environ.get('PS5_COLD_LEASE')
     return subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                          pass_fds=(int(lease),) if lease else (),
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
 def run(command, cwd, reason):
@@ -333,6 +337,8 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timing
         if stats:
             sys.argv.append('--dispatch-stats')
         with contextlib.redirect_stdout(sys.stderr):
+            if timings and (clock := timings.get('_clock')):
+                clock.mark('discovery')
             providers = static_providers(callbacks, tables, frames)
             with contextlib.ExitStack() as files:
                 units = ImageUnits(files, pages, library,
@@ -482,26 +488,37 @@ def compile_headers(headers, compile_unit, result):
     return times
 
 
-def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames, libraries):
+def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames, libraries, audit=None):
     compile_args, link, macro = args
     header, worker = stage / 'program.hpp', stage / 'ps5_live'
     start = time.monotonic_ns()
     headers = generate_images(header, rx, base, entry, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
                               seeds, result, libraries, frames=frames)
+    if audit:
+        audit.clock.mark('executable')
+        audit.generated(headers)
     result['emit_ms'] = elapsed(start)
     # Keep the original wall total. Generation includes setup and file closure.
     result['generation_ms'] = result['emit_ms'] - result['discovery_ms']
     start = time.monotonic_ns()
+    def compile_source(command, cwd):
+        if audit:
+            audit.compile(command, cwd)
+        else:
+            run(command, cwd, 'static_compile_failed')
+
     def compile_unit(path):
         command = compile_args.copy()
         command[command.index(macro)] = f'-DPS5_ARM_NATIVE_HEADER="{path}"'
         command[command.index('-o') + 1] = str(path.with_suffix('.o'))
         begin = time.monotonic_ns()
-        run(command, build, 'static_compile_failed')
+        compile_source(command, build)
         return elapsed(begin)
 
     owner, *times = compile_headers(headers, compile_unit, result)
     objects = [path.with_suffix('.o') for path in headers]
+    if audit:
+        audit.clock.mark('data')
     # Assemble serially after the C++ jobs release their memory. Resolve
     # .incbin relative to each private image directory, including libraries.
     for path in headers:
@@ -512,7 +529,7 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
         command[command.index(macro)] = '-Qunused-arguments'
         command[command.index(str(ROOT / 'src/cpu/arm_native.cpp'))] = 'resume_data.s'
         command[command.index('-o') + 1] = str(obj)
-        run(command, path.parent, 'static_compile_failed')
+        compile_source(command, path.parent)
         objects.append(obj)
     images = [t for t, path in zip(times, headers[1:]) if path.name != 'resumes.hpp']
     resumes = [t for t, path in zip(times, headers[1:]) if path.name == 'resumes.hpp']
@@ -520,23 +537,32 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
                   image_units=len(images), slowest_image_ms=max(images))
     result['compile_ms'] = elapsed(start)
     start = time.monotonic_ns()
+    if audit:
+        audit.clock.mark('publish')
     link = link.copy()
     link[link.index('-o') + 1] = str(worker)
     index = link.index('-o')
     link[index:index] = list(map(str, objects))
-    run(link, build, 'static_link_failed')
+    if audit:
+        audit.link(link, build)
+    else:
+        run(link, build, 'static_link_failed')
     result['link_ms'] = elapsed(start)
     start = time.monotonic_ns()
     worker.chmod(0o700)
+    if audit:
+        audit.before_sign(worker)
     run([CODESIGN, '--force', '--sign', '-', '--options', 'runtime', '--entitlements',
          ROOT / 'experiments/cpu/entitlements.plist', worker], build, 'static_sign_failed')
     run([CODESIGN, '--verify', '--strict', worker], build, 'static_signature_failed')
+    if audit:
+        audit.signed = digest(worker)
     result['sign_ms'] = elapsed(start)
     return worker
 
 
 # https://github.com/coma8765/gta5-port-macos/blob/master/docs/architecture/STATIC_COMPILATION_ARCHITECTURE.md#worker-cache
-def prepare(build, source, result):
+def prepare(build, source, result, *, audit=None):
     args = recipe(build)
     directory = build / '.arm-static'
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -554,9 +580,13 @@ def prepare(build, source, result):
         libraries = read_libraries(stage / 'libraries', base, rx.stat().st_size)
         frames = []
         seeds, result['metadata'] = read_seeds(metadata, frames=frames)
+        if audit:
+            audit.extracted(stage, args)
         result['extract_ms'] = elapsed(start)
         start = time.monotonic_ns()
         identity = fingerprint(build, args)
+        if audit and identity != os.environ.pop('PS5_COLD_IDENTITY'):
+            raise Failure('static_build_changed')
         inputs = [identity, base, entry, digest(rx), digest(callbacks), digest(tables), digest(metadata)]
         if libraries:
             inputs.append([image.identity() for image in libraries])
@@ -568,9 +598,11 @@ def prepare(build, source, result):
             start = time.monotonic_ns()
             result['cache_hit'] = valid(slot, key)
             result['verify_ms'] = elapsed(start)
+            if audit and result['cache_hit'] != (audit.phase == 'warm'):
+                raise Failure('unexpected_cache_state')
             if not result['cache_hit']:
                 worker = compile_worker(build, args, rx, base, entry, stage, result,
-                                        seeds=seeds, frames=frames, libraries=libraries)
+                                        seeds=seeds, frames=frames, libraries=libraries, audit=audit)
                 if fingerprint(build, recipe(build)) != identity:
                     raise Failure('static_build_changed')
                 publish = stage / 'publish'
@@ -582,6 +614,8 @@ def prepare(build, source, result):
                 elif slot.exists():
                     shutil.rmtree(slot)
                 publish.rename(slot)
+            elif audit:
+                audit.warm_hit()
             return slot / 'ps5_live'
 
 
@@ -594,11 +628,16 @@ def main():
     mode.add_argument('--standby', action='store_true', help='preload once and await a picker request')
     cli.add_argument('--launch', nargs=argparse.REMAINDER,
                      help='exec the selected worker with these live arguments (default --auto)')
+    cli.add_argument('--audit', choices=('cold', 'warm'), help='private path-only benchmark receipt')
     opts = cli.parse_args()
+    if opts.audit and (opts.standby or opts.launch is not None):
+        cli.error('--audit requires path-only preparation')
     detail = {}
     if opts.standby and opts.launch is not None:
         cli.error('--launch requires --source')
     os.umask(0o077)
+    if not opts.audit:
+        os.environ.pop('PS5_COLD_LEASE', None)
     os.environ.pop('PS5_FEX_CHECKED_PLAN', None)
     os.environ.pop('PS5_EXPERIMENT_ARM_COLD', None)
     os.environ['PS5_EXPERIMENT_ARM_STATIC'] = '1'
@@ -655,7 +694,15 @@ def main():
                 detail = inspect_failure(inspected)
                 raise Failure('static_inspect_failed')
             os.environ['PS5_SELECTED_EXECUTABLE_SHA256'] = json.loads(inspected.stdout)['executable_sha256']
-        worker = prepare(build, source, result)
+        audit = None
+        if opts.audit:
+            from cold_audit import Audit
+            audit = Audit(build, opts.audit)
+            result['_clock'] = audit.clock
+        worker = prepare(build, source, result, audit=audit)
+        if audit:
+            del result['_clock']
+            audit.finish(worker)
         prepared = time.monotonic_ns()
         result['total_ms'] = (prepared - start) / 1e6
         if timing:
