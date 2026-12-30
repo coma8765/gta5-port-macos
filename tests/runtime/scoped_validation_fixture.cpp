@@ -984,6 +984,9 @@ Elf app(uint32_t iterations, std::string_view mode) {
             auto rsi = [&](uint64_t at) { emit({0x48,0x8d,0x35}); displacement(at); };
             auto rdx = [&](uint64_t at) { emit({0x48,0x8d,0x15}); displacement(at); };
             elf.put(data + 20, 99u); // the second buffer releases over the first two pattern words
+            // The negative control replaces only the second buffer with
+            // DRAW_INDEX_AUTO. The first write must not retire on its own.
+            if (iterations == 2) elf.put(data, std::array<uint32_t, 3>{0xc0012d00, 3, 2});
             elf.put(dcb, std::array<uint64_t, 7>{base+32, base+64, base+32, base+64});
             elf.put(pattern, std::array<uint32_t, 4>{1,2,3,4});
             elf.put(addresses, std::array<uint64_t, 2>{base+32, base});

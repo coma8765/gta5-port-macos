@@ -137,12 +137,29 @@ int main() {
                           false, false, &web));
     uint64_t request{};
     check(scoped_io::get(memory, output, request) && request);
-    check(scoped_io::put(memory, 16, uint32_t{'A'}) && !query(0, request, 16, 16));
+    check(scoped_io::put(memory, 16, uint32_t{'A'}) && scoped_io::put(memory, 24, uint32_t{'B'}));
+    check(!query(0, request, 16, 24)); // Request header A: B
+    check(scoped_io::put(memory, end-8, uint64_t{2}));
     const auto original = bytes;
-    for (size_t i : {5, 6}) {
-        check(query(i, request, 16, output) == 0x80553406 && bytes == original);
-        check(query(i, UINT64_MAX) == 0x80553406 && bytes == original);
+    // A request header is never a response. Exercise exact capacity for
+    // "B\0", a missing field and short or out-of-bounds destinations.
+    constexpr uint32_t unavailable = 0x80553406;
+    auto header = [&](uint64_t field, uint64_t at, uint64_t capacity) {
+        const auto result = media.dispatch("hksbskNToEA", memory,
+            {.rdi=request, .rsi=field, .rdx=at, .rcx=capacity}, false, false, &web);
+        check(result == unavailable && bytes == original);
+    };
+    check(media_web_nids[6] == "HwP3aM+c85c");
+    for (uint64_t field : {16u, 24u}) {
+        for (uint64_t at : std::array<uint64_t,4>{end-8, end-7, 0, UINT64_MAX})
+            check(query(6, request, field, at) == unavailable && bytes == original);
+        header(field, end-2, 2);
+        header(field, end-1, 1);
+        header(field, end-1, 2);
+        header(field, 0, 0);
+        header(field, UINT64_MAX, UINT64_MAX);
     }
+    for (size_t i : {5, 6}) check(query(i, UINT64_MAX) == unavailable && bytes == original);
     check(!web.dispatch(scoped_web_nids[11], memory, {.rdi=library}));
     check(query(7, library, output) == 0x80553404 && bytes == original);
     check(query(2, request) == 0x80553404);

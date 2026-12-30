@@ -11,17 +11,47 @@ import tempfile
 from native_text import CODE, DATA, PIN, RX, callback_image
 
 
-def library(init=True):
-    raw = callback_image()
+def importer(dependency, names, *, eager=False):
+    """Generate lazy JUMP_SLOT imports or eager GLOB_DAT relocations."""
+    raw = callback_image(dependency, dependency, names, relocation=6 if eager else 7)
+    if eager:
+        # Replace DT_JMPREL/PLTRELSZ/PLTREL with DT_RELA/RELASZ/RELAENT.
+        struct.pack_into("<6Q", raw, 768 + 8 * 16, 7, DATA + 792, 8, 24 * len(names), 9, 24)
+    return raw
+
+
+def plugin_with_support(dependency, request):
+    """Import the shared symbol directly and AccessInner via inner.prx."""
+    raw = importer(dependency, (request, "AccessInner"))
+    struct.pack_into("<H", raw, 16, 0xfe18)
+    # Move the string table past the five extra dynamic tags. The second
+    # symbol uses library ID 4 and module ID 3, independent of the first.
+    size = struct.unpack_from("<Q", raw, 768 + 4 * 16 + 8)[0]
+    names = raw[1024:1024 + size].replace(b"AccessInner#D#C", b"AccessInner#E#D")
+    names += b"inner\0inner.prx\0guest\0"
+    assert len(names) <= 192
+    raw[1088:1088 + len(names)] = names
+    struct.pack_into("<4Q", raw, 768 + 3 * 16, 5, DATA + 320, 10, len(names))
+    struct.pack_into("<QQ", raw, 64 + 112 + 32, 17 * 16, 17 * 16)
+    struct.pack_into("<12Q", raw, 768 + 11 * 16, 1, size + 6,
+                     0x61000045, 3 << 48 | 0x101 << 32 | size, 0x61000049, 4 << 48 | 1 << 32 | size,
+                     0x61000043, 0x101 << 32 | (size + 16), 0x61000047, 5 << 48 | 1 << 32 | (size + 16), 0, 0)
+    return raw
+
+
+def library(init=True, *, module="guest", export="AEJdIVZTEmo", dependency="libc",
+            request="AEJdIVZTEmo", eager=False, version=0x101, info=0x12):
+    raw = importer(dependency, (request,), eager=eager)
     struct.pack_into("<H", raw, 16, 0xfe18)
     struct.pack_into("<QQ", raw, 64 + 112 + 32, 240, 240)
-    # A still-imported libc callback and a defined function in library ID 5.
-    names = b"guest\0AEJdIVZTEmo#F#A\0"
+    # Keep the imported callback and define a second symbol in library ID 5.
+    names = f"{module}\0{export}#F#A\0".encode("ascii")
+    assert struct.unpack_from("<Q", raw, 768 + 4 * 16 + 8)[0] <= 128 and len(names) <= 128
     raw[1152:1152 + len(names)] = names
     struct.pack_into("<Q", raw, 768 + 4 * 16 + 8, 128 + len(names))
     struct.pack_into("<I", raw, 768 + 704 + 4, 3)
-    struct.pack_into("<IBBHQQ", raw, 768 + 512 + 48, 134, 0x12, 0, 1, RX + 1, 1)
-    struct.pack_into("<4Q", raw, 768 + 11 * 16, 0x61000043, 0x101 << 32 | 128,
+    struct.pack_into("<IBBHQQ", raw, 768 + 512 + 48, 129 + len(module), info, 0, 1, RX + 1, 1)
+    struct.pack_into("<4Q", raw, 768 + 11 * 16, 0x61000043, version << 32 | 128,
                      0x61000047, 5 << 48 | 1 << 32 | 128)
     if init:
         struct.pack_into("<QQ", raw, 768 + 13 * 16, 12, RX + 3)

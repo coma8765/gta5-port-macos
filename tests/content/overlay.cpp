@@ -32,8 +32,9 @@ void paired(const fs::path& root) {
     write(root/"eboot.bin", "loose");
     write(root/"report/log", "outside");
     write(app/"sce_sys/param.json", R"({"titleId":"PPSA12345","contentVersion":"01"})");
-    write(app/"eboot.bin", "base");
-    write(app/"sce_module/libc.prx", "old");
+    // Equal sizes make a stale executable or libc indistinguishable by stat.
+    write(app/"eboot.bin", "before");
+    write(app/"sce_module/libc.prx", "lib-old");
     write(app/"assets/nested/a", "a");
     write(app/"assets/nested/b", "b");
     write(app/"assets/hidden/child", "child");
@@ -46,7 +47,16 @@ void paired(const fs::path& root) {
     write(patch/"assets/hidden", "h");
     write(patch/"assets/replaced/child", "c");
 
-    check(open_tree(app)->read("eboot.bin", 0, 1) == Bytes{'b'});
+    // Selecting the patch alone must not inherit metadata from a sibling.
+    expect("missing_metadata", [&] { describe(*open_tree(patch)); });
+    const auto base = open_source(app), update = open_source(patch), merged = open_source(root);
+    check(!update("sce_sys/param.json") && merged("sce_sys/param.json") == base("sce_sys/param.json"));
+    check(merged("eboot.bin") == Bytes({'u','p','d','a','t','e'}));
+    for (auto path : {"eboot.bin", "sce_module/libc.prx"}) {
+        const auto original = base(path), replacement = update(path);
+        check(original && replacement && original->size() == replacement->size());
+        check(original != replacement && merged(path) == replacement);
+    }
     for (auto tree : {open_directory(root), open_tree(root)}) {
         auto info = describe(*tree);
         check(info.title_id == "PPSA12345" && info.version == "01");
@@ -64,7 +74,6 @@ void paired(const fs::path& root) {
         expect("invalid_name", [&] { tree->stat("assets/../report"); });
         expect("file_range", [&] { tree->read("assets/nested/b", 0, 2); });
     }
-    check(open_source(root)("eboot.bin") == Bytes({'u','p','d','a','t','e'}));
     auto tree = open_tree(root);
     auto run = detail::open_directory_run(*tree, "sce_module/libc.prx", 7);
     check(run && run->read(0, 1) == Bytes{'u'});

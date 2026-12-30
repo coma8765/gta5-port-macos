@@ -120,6 +120,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     target_include_directories(progression_batch_test PRIVATE experiments/live)
     target_link_libraries(progression_batch_test PRIVATE ps5_runtime)
     ps5_sign_cpu(progression_batch_test)
+    add_test(NAME runtime.paired_imports COMMAND progression_batch_test paired)
     foreach(batch RANGE 0 12)
         add_test(NAME runtime.progression_batch_${batch} COMMAND progression_batch_test ${batch})
     endforeach()
@@ -447,7 +448,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/runtime/lookup_evidence.py" "${CMAKE_BINARY_DIR}"
             "$<TARGET_FILE:scoped_validation_fixture>")
         set_tests_properties(runtime.lookup_evidence PROPERTIES RUN_SERIAL TRUE TIMEOUT 360)
-        foreach(name IN ITEMS scoped_libc_live scoped_http_live)
+        foreach(name IN ITEMS scoped_libc_live scoped_http_live scoped_imports_live)
             add_test(NAME runtime.${name} COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/runtime/${name}.py" "${CMAKE_BINARY_DIR}"
                 "$<TARGET_FILE:scoped_validation_fixture>")

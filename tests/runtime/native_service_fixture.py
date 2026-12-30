@@ -7,12 +7,12 @@ import sys
 import tempfile
 
 
-def run_guest(build, fixture, mode, reason="unresolved_call", nid="BBBBBBBBBBB"):
+def run_guest(build, fixture, mode, reason="unresolved_call", nid="BBBBBBBBBBB", *, iterations=1):
     script = Path(__file__).resolve().parents[2] / "tools/arm_prebuild.py"
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PS5_", "DYLD_"))}
     with tempfile.TemporaryDirectory() as folder:
         app = Path(folder) / mode
-        subprocess.run([fixture, app, "1", mode], check=True)
+        subprocess.run([fixture, app, str(iterations), mode], check=True)
         process = subprocess.run(
             [sys.executable, "-B", script, "--build-dir", build, "--source", app,
              "--launch", "--execute-session", "--native-arm64", "--validate-runtime", "--scoped-seconds", "20"],

@@ -1,0 +1,50 @@
+"""Shared generated guest invariants, independent of the launcher."""
+import sys
+from native_service_fixture import run_guest
+
+
+def check_plugin(report, *, bundled=False):
+    # Init=1, function=2, fini=3. Calls to the same symbol on two live
+    # handles return 14 and 24. A failed start must leave no dirty state.
+    assert report["current"]["args"][:3] == [1122233123, 3 * 14 + 24, 0xffffffff], report
+
+    def results(nid):
+        return [row["result"] for row in report["history"] if row["nid"] == nid]
+
+    missing, traversal, invalid, failed, first, duplicate, other, second = results("wzvqT4UqKX8")
+    assert missing == traversal == 0x80020002 and invalid == failed == 0x80020008, report
+    handles = {first, other, second}
+    assert first == duplicate and len(handles) == 3 and all(0 < h < 2**31 for h in handles), report
+    absent = 0x80020003
+    # Invalid handle, name, optional hook, bare NID, stale before and after
+    # reload, and finally the same name with the fresh handle.
+    assert results("LwG8g3niqwA") == [absent, 0, absent, 0, 0, absent, absent, 0], report
+    assert results("QKd0qM58Qes") == [0, 0, absent, 0, 0], report
+    assert results("BNowx2l588E") == [1596300209] * 4, report
+    if bundled:
+        # Support PRX init, call and fini run once even on failed startup.
+        assert report["current"]["args"][3] == 123123123, report
+
+
+def check(build, fixture):
+    info, report = run_guest(build, fixture, "agc-multi")
+    assert info["retired_submissions"] == info["retired_releases"] == 3
+    assert report["current"]["args"][:4] == [0x11000100, 0x02480203, 99, 4]
+    assert [event["nid"] for event in report["history"][-6:]] == [
+        "6nths4DHNrs", "AAeX-U5-P3M", "vieBRwlh1Lw", "6UzEidRZwkg", "+T8Xo6LtFJI", "HF3YllT3mXU"]
+    rejected, _ = run_guest(build, fixture, "agc-multi", "unsupported_submit_packet", "6UzEidRZwkg", iterations=2)
+    assert rejected["retired_submissions"] == rejected["retired_releases"] == 0
+
+    # Initializers and the executable must resolve their own module's TLS.
+    _, linked = run_guest(build, fixture, "dependencies")
+    assert linked["current"]["args"][:4] == [12, 77, 19, 0]
+    init, main, outer = [row for row in linked["history"] if row.get("service") == "__tls_get_addr"]
+    assert init["result"] == outer["result"] != main["result"]
+    assert init["trap_pc"] == outer["trap_pc"] == main["trap_pc"]
+
+    _, plugin = run_guest(build, fixture, "plugin-bundled")
+    check_plugin(plugin, bundled=True)
+
+
+if __name__ == "__main__":
+    check(sys.argv[1], sys.argv[2])

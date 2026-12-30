@@ -131,9 +131,33 @@ using any additional totals.
   Matches in another library require independent qualification. Keep these
   counts separate from relocation totals. Raw identifiers are preserved in JSON.
 
-Run the generated regression without game files.
+## Generated regression checks
+
+The CPU-disabled build above can check the merged overlay and the full
+import report using generated files. The graphs include a missing TLS
+resolver, a mapping collision after resolution, and a bundled provider
+whose eager dependency is missing. The duplicate and optional imports
+check that a repeated symbol contributes once to its identity group.
 
 ```sh
-cmake --build build-imports --target ps5_import_probe scoped_validation_fixture
-ctest --test-dir build-imports -R '^runtime\.analyze_imports$' --output-on-failure
+cmake --build build-imports --target ps5_import_probe scoped_validation_fixture content_overlay_test
+ctest --test-dir build-imports --output-on-failure --no-tests=error \
+  -R '^(content\.overlay|runtime\.(analyze_imports|inventory|import_lookups))$'
 ```
+
+In a Release build configured for static ARM64 launch, compare the interactive
+and scoped catalogs and exercise generated guests. These checks cover successful
+dispatch, rejected graphics packets, terminal calls, offline HTTP, module
+initialization and rollback. They use no external accounts or game files.
+
+```sh
+cmake --build "$BUILD" --target ps5_live scoped_validation_fixture progression_batch_test \
+  scoped_network_platform_test scoped_network_test
+ctest --test-dir "$BUILD" --output-on-failure --no-tests=error \
+  -R '^(runtime\.(paired_imports|scoped_(libc|http|imports)_live)|services\.scoped_network(_platform)?)$'
+```
+
+For local comparisons, record the checkout, selected layout, and first
+observed runtime result separately from the import report. Historical title
+counts are useful for comparison. A reduction in deferred calls is expected
+when a new provider qualifies. A failed scan has no complete count to compare.
