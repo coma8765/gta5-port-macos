@@ -14,6 +14,8 @@ prepare shaders by default. Use `--no-shader-prep` for the previous path.
 
 See [offline GPU replay](docs/legacy/offline-gpu-replay.md) to capture submissions after a guest checkpoint, inspect dependencies and export Metal readbacks.
 
+Use the [indexed GPU submission analyzer](tools/analyze_gpu_submission.md) to replay a saved planner rejection and inspect later packets without running a game.
+
 See the [live shader report](tools/shader_report.md) to compare a cold launch, warm restart and prepared control. Use [offline shader analysis](tools/analyze_shaders.md) to inventory embedded GPU programs, check direct Metal translation and compare against saved draws.
 
 ## Build and test
