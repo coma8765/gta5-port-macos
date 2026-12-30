@@ -16,6 +16,7 @@ STAGES = ("setup", "lookup", "restore", "queue", "project", "export", "import",
           "publish", "bind", "pipeline", "replay")
 REASONS = {
     "invalid_shader_game_path",
+    "invalid_scoped_image_input", "unverified_indexed_color_load",
     *(f"{problem}_shader_tool_{name}" for problem in ("missing", "invalid", "untrusted")
       for name in ("root", "worker", "python", "first_draw", "translate_stage", "spirv-val", "spirv-as",
                    "spirv-dis", "metal_bin", "metal", "metallib", "metal-nm", "air-validate")),

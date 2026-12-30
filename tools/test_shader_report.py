@@ -28,6 +28,12 @@ class ShaderReportTests(unittest.TestCase):
         self.assertIsNone(summary_row["lookups"])
         self.assertTrue(summary_row["before_first_draw"])
         self.assertIsNone(summary([DRAW, END])["indexed_translations"])
+        for reason in ("invalid_scoped_image_input", "unverified_indexed_color_load", "other_private"):
+            stop = json.dumps(dict(executed=True, reason=reason, graphics_submission="graphics",
+                                   indexed_flips=1))
+            report = summary(["INDEXED_TRANSLATIONS hits=1 misses=1", stop, END])
+            self.assertEqual(report["session_stop"], "redacted" if reason == "other_private" else reason)
+            self.assertIsNone(report["lookups"])
         for invalid in ("hits=1", "hits=1 hits=2 misses=1", "hits=1 misses=2 reason=private"):
             with self.assertRaises(ValueError):
                 summary(["INDEXED_TRANSLATIONS " + invalid])
