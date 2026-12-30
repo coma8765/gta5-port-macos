@@ -153,14 +153,19 @@ with tempfile.TemporaryDirectory() as scratch:
     control = startup()
     assert control["deferred_slots"] == 1 and control["startup_issues"] == 0
 
-    def with_segments(raw, segments, bias):
+    def with_segments(raw, segments, bias, tls=None):
         # Move the program header table past the fixture so any appended
         # zero-fill PT_LOADs leave the file-backed segments intact.
         struct.pack_into("<Q", raw, 32, len(raw))
         raw.extend(raw[64:64 + 3 * 56])
-        struct.pack_into("<H", raw, 56, 3 + len(segments))
+        struct.pack_into("<H", raw, 56, 3 + len(segments) + bool(tls))
         for address, size, flags in segments:
             raw.extend(struct.pack("<IIQQQQQQ", 1, flags, 0, address - bias, 0, 0, size, 1))
+        if tls:
+            # Back the first eight template bytes with the writable LOAD.
+            offset, address = struct.unpack_from("<QQ", raw, 64 + 56 + 8)
+            size, align = tls
+            raw.extend(struct.pack("<IIQQQQQQ", 7, 4, offset, address, 0, 8, size, align))
         return raw
 
     def added_segments(*segments, agc=False):
@@ -200,11 +205,12 @@ with tempfile.TemporaryDirectory() as scratch:
 
     # The TLS control page is always reserved. Graphics defaults depend
     # on whether the corresponding runtime service was selected.
+    fs = 0x60000000
     bank, spacing, extent = 0x51000000, 2 << 20, 12 * 0x4000
     banks = ("defaults_public", "defaults_internal", "agc_public", "agc_internal")
     span = (len(banks) - 1) * spacing + extent
     for agc in (False, True):
-        added_segments((bank, span, 6), (0x60000000, page, 6), agc=agc)
+        added_segments((bank, span, 6), (fs, page, 6), agc=agc)
         layout = startup("mappings", "scoped_mapping_overlap", mappings=True)["mappings"]
         expected = dict.fromkeys(banks, extent) if agc else {}
         expected["main_tls"] = page
@@ -299,11 +305,12 @@ with tempfile.TemporaryDirectory() as scratch:
         address, = struct.unpack_from("<Q", large, offset)
         struct.pack_into("<Q", large, offset, address + (16 << 20))
 
-    def check_libraries(loads, agc=None, *, eager=False, bundled=False):
+    def check_libraries(loads, agc=None, *, eager=False, bundled=False, tls=(None, None)):
         inner = (libc if bundled else guest).with_name("inner.prx")
-        guest.write_bytes(with_segments(large.copy(), loads, primary))
+        guest.write_bytes(with_segments(large.copy(), loads, primary, tls[0]))
         request = dict(dependency="libSceAgc", request=agc, eager=eager) if agc else {}
-        inner.write_bytes(native_library(module="inner", export=public, **request))
+        image = native_library(module="inner", export=public, **request)
+        inner.write_bytes(with_segments(image, (), 0, tls[1]))
         layout = clean_layout(3, 6 + len(loads))
         # Both libraries export a function at RX + 1 and initialize at RX + 3.
         # Compare static addresses with the actual scoped providers, in import order.
@@ -341,6 +348,35 @@ with tempfile.TemporaryDirectory() as scratch:
     # fills the gap after the first bank's final guard.
     assert check_libraries([(primary, spacing, 6)], init) == bank
     assert check_libraries([(primary, spacing - extent, 6)], public) == bank + extent
+
+    # A sparse LOAD in the first PRX may end at FS with no TLS payload.
+    # The control page itself is reserved even in that case.
+    assert check_libraries([(fs - page, page, 6)]) == primary
+    assert check_libraries([(fs, page, 6)]) == primary + page
+    # The two templates total one page before alignment. Packing the first
+    # 17 bytes into 32 forces the second template onto another page.
+    templates = ((17, 16), (page - 17, 256))
+    adjacent = [(fs - 2 * page, page, 6)]
+    assert check_libraries(adjacent, tls=(templates[0], None)) == primary
+    assert check_libraries(adjacent, tls=templates) == primary + 3 * page
+    assert check_libraries([(fs - 3 * page, page, 6)], tls=templates) == primary
+    # Moving past the graphics banks would put a second LOAD on the lowest
+    # TLS page when the bundled provider contributes its own template.
+    after_banks = bank + span
+    combined = covering + [(primary + fs - after_banks - 2 * page, page, 6)]
+    assert check_libraries(combined, public, bundled=True, tls=templates) == after_banks + 3 * page
+
+    # A write-only LOAD cannot supply the initial TLS bytes.
+    invalid = native_library()
+    struct.pack_into("<I", invalid, 64 + 56 + 4, 2)
+    guest.write_bytes(with_segments(invalid, (), 0, templates[0]))
+    assert startup("typed_plan", "invalid_scoped_tls_template", 1, mappings=True)["mappings"] is None
+    if extractor:
+        rejected = subprocess.run([*extractor, source, root / "invalid", "--libraries", root / "libs"],
+                                  capture_output=True, timeout=15)
+        assert rejected.returncode == 1 and b"invalid_scoped_tls_template" in rejected.stderr
+        assert not (root / "invalid").exists() and not (root / "libs").exists()
+
     # Even the lowest possible bias leaves this LOAD outside the application arena.
     guest.write_bytes(with_segments(native_library(), [(1 << 32, page, 6)], primary))
     assert startup("typed_plan", "native_placement_exhausted", mappings=True)["mappings"] is None

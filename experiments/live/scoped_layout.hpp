@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_providers.hpp"
+#include "runtime/scoped_reservations.hpp"
 #include "services/scoped_agc.hpp"
 
 #include <algorithm>
@@ -40,6 +41,10 @@ inline void reserve_defaults(auto reserve) {
 
 inline std::vector<loader::AddressRange> selected_reservations(const loader::Plan& plan) {
     std::vector<loader::AddressRange> ranges;
+    // Discovery already protects the control page at FS. A later dependency
+    // can grow the aligned templates below FS into an earlier PRX.
+    const auto tls = loader::native_tls_layout(plan.modules, scoped_fs);
+    if (tls.pages) ranges.push_back(main_tls_templates(tls.pages));
     if (needs_defaults(plan))
         reserve_defaults([&](uint64_t start, uint64_t end, const char*) { ranges.push_back({start, end}); });
     return ranges;

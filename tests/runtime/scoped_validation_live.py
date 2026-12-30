@@ -165,8 +165,9 @@ with tempfile.TemporaryDirectory() as tmp:
     early, main, outer = [r for r in report["history"] if r.get("service") == "__tls_get_addr"]
     assert early == report["history"][0] and early["result"] == outer["result"]
     assert main["result"] != outer["result"] and main["trap_pc"] == outer["trap_pc"]
-    # The caller's RX page follows the public defaults bank and its last guard.
-    assert outer["return_pc"] & ~0xfff == 0x51030000, outer
+    # After the defaults bank, advance two more pages so the sparse BSS
+    # clears both the aligned TLS templates and the control page.
+    assert outer["return_pc"] & ~0xfff == 0x51032000, outer
     assert outer["return_pc"] // 4096 == exits[2]["return_pc"] // 4096 != main["return_pc"] // 4096
 
     # The same graph under sce_module must reach guest code, including
