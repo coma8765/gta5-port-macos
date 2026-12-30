@@ -2,10 +2,12 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zlib
 
 import reference_replay as replay
 
@@ -19,7 +21,7 @@ class ReplayTest(unittest.TestCase):
         self.worker.write_bytes(b'worker')
         self.source.mkdir()
         self.args = SimpleNamespace(worker=self.worker, source=self.source, ps5run='inspect',
-                                    wait=0, calls=5, submissions=None, revision='a' * 40,
+                                    wait=0, calls=5, submissions=None, first_packet=False, revision='a' * 40,
                                     stimulus=self.root / 'input',
                                     control=self.root / 'control', candidate=self.root / 'candidate')
         self.runs = 0
@@ -38,6 +40,20 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(env['PS5_SELECTED_EXECUTABLE_SHA256'], 'e' * 64)
             self.assertEqual(env['PS5_FEX_TIMING'], '1')
             self.assertEqual(command[0], self.worker)
+            if self.args.first_packet:
+                self.assertIn('--capture-submission', command)
+                self.assertEqual(kwargs['input'], b'')
+                self.runs += 1
+                data = struct.pack('<4s4IQIQII', b'PS5S', 1, 2, 1, 1, 0x1000, 0, 0x2000, 1, 3) + bytes(24)
+                command[-1].write_bytes(data + struct.pack('<I', zlib.crc32(data)))
+                stdout.write(json.dumps(dict(reason='scoped_submission_pending_execution', executed=True,
+                                             worker_create_errors=0, source_unchanged=True, capture_file='saved',
+                                             retired_submissions=0, guest_queue=0, command_words=1)).encode())
+                stats = dict(native_instructions=9, fallback_instructions=0, fallback_calls=0,
+                             fallback_ns=0, dispatches=1)
+                stderr.write((f'CPU_BACKEND native-arm64\nARM_STATIC_OWNER admitted=1\n'
+                              f'elapsed={self.runs}\nFEX_STATS {json.dumps(stats)}\n').encode())
+                return SimpleNamespace(returncode=1)
             self.assertEqual(kwargs['input'], self.args.stimulus.read_bytes())
             self.assertEqual(len(kwargs['input']), 8)
             self.assertIn('--stop-after-checkpoint', command)
@@ -99,6 +115,19 @@ class ReplayTest(unittest.TestCase):
         self.args.stimulus.write_bytes(b'')
         with self.assertRaisesRegex(replay.Inconclusive, 'private replay input'):
             self.capture(self.root / 'bad')
+
+    def test_packet_pair_does_not_imply_retirement(self):
+        self.args.first_packet, self.args.calls, self.args.stimulus = True, None, None
+        self.args.source = self.root / 'package'
+        self.args.source.write_bytes(b'package')
+        self.capture(self.args.control)
+        result = replay.freeze(self.args)
+        self.assertEqual((result['packet_words'], result['submissions']), (1, 0))
+        self.capture(self.args.candidate)
+        self.assertEqual(replay.verify(self.args)['status'], 'matched')
+        (self.args.candidate / '1/submission.ps5s').write_bytes(b'broken')
+        with self.assertRaisesRegex(replay.Inconclusive, 'changed or duplicate'):
+            replay.verify(self.args)
 
     def test_changed_command_and_zero_submissions(self):
         self.args.calls, self.args.submissions = None, 1
