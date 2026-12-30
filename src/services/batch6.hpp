@@ -14,6 +14,26 @@ namespace ps5::services {
 // NIDs: ps5rs 6122a08e by_library. ABI references: AnyPS5 7251c7a8
 // core/libs/{SceTypes.hpp,prx/<library>/Export.cpp} unless noted below.
 // Serialized guest session. No device, network or account backend.
+inline constexpr std::array<std::string_view,11> scoped_entitlement_nids{
+    "lPDO62PpJIA", // sceNpEntitlementAccessGetSkuFlag
+    "5LiMEPuW0DQ", // sceNpEntitlementAccessGetEntitlementKey
+    "jautSRs4OdQ", // sceNpEntitlementAccessRequestUnifiedEntitlementInfo
+    "M4XlLFnzQaQ", // sceNpEntitlementAccessPollUnifiedEntitlementInfo
+    "uCZf2L27th8", // sceNpEntitlementAccessRequestUnifiedEntitlementInfoList
+    "nAEqawEZG5s", // sceNpEntitlementAccessPollUnifiedEntitlementInfoList
+    "M8icY9OwkKs", // sceNpEntitlementAccessRequestServiceEntitlementInfo
+    "ShGBFuoSSsQ", // sceNpEntitlementAccessPollServiceEntitlementInfo
+    "brbRxzr7qyI", // sceNpEntitlementAccessRequestServiceEntitlementInfoList
+    "aFv8qms6XTM", // sceNpEntitlementAccessPollServiceEntitlementInfoList
+    "Aqae0TjLvQU", // sceNpEntitlementAccessRequestConsumeServiceEntitlement
+};
+inline constexpr std::array<std::string_view,4> scoped_bandwidth_nids{
+    "hqzi1IHdQQQ", // sceNpBandwidthTestInitStartDownload
+    "mA0zsbqm+kA", // sceNpBandwidthTestInitStartUpload
+    "BYIZGKm6bO4", // sceNpBandwidthTestGetStatus
+    "pLr1fEQS1z8", // sceNpBandwidthTestShutdown
+};
+
 struct Batch6 {
     using Id = std::string_view;
     using Memory = cpu::GuestMemory;
@@ -31,23 +51,30 @@ struct Batch6 {
         voice_delete, voice_start, bidi, close_font, addons, trials, addon, bitrate,
         share_register, share_remove, screenshot, ent_init, country, state, create,
         age, poll, premium_register, premium_remove, play_init, play_term,
-        reachability, abort_request, transaction, consume, poll_consume,
-        abort_consume, delete_consume, state_remove, tts, unknown
+        reachability, abort_request, transaction, sku, key, np_signed_out,
+        abort_consume, delete_consume, bandwidth_status, bandwidth_shutdown,
+        state_remove, tts, unknown
     };
     struct Binding { Id module,library,nid; Call call; };
+    static constexpr auto entitlement=[](Id nid,Call op) {
+        return Binding{"libSceNpEntitlementAccess.prx","libSceNpEntitlementAccess",nid,op};
+    };
+    static constexpr auto bandwidth=[](Id nid,Call op) {
+        return Binding{"libSceNpUtility.prx","libSceNpUtility",nid,op};
+    };
     static constexpr Binding bindings[] = {
         {"libSceVoice.prx","libSceVoice","b7kJI+nx2hg",Call::voice_delete},
         {"libSceVoice.prx","libSceVoice","54phPH2LZls",Call::voice_start},
         {"libSceFont-module.prx","libSceFont","6DFUkCwQLa8",Call::bidi},
         {"libSceFont-module.prx","libSceFont","vzHs3C8lWJk",Call::close_font},
-        {"libSceNpEntitlementAccess.prx","libSceNpEntitlementAccess","TFyU+KFBv54",Call::addons},
-        {"libSceNpEntitlementAccess.prx","libSceNpEntitlementAccess","y7JD1gfwyfA",Call::trials},
-        {"libSceNpEntitlementAccess.prx","libSceNpEntitlementAccess","xddD23+8TfQ",Call::addon},
+        entitlement("TFyU+KFBv54",Call::addons),
+        entitlement("y7JD1gfwyfA",Call::trials),
+        entitlement("xddD23+8TfQ",Call::addon),
         {"libSceVoice.prx","libSceVoice","cJLufzou6bc",Call::bitrate},
         {"libSceShare.prx","libSceShare","Sygnk9dr5WQ",Call::share_register},
         {"libSceShare.prx","libSceShare","KnsfHKmZqFA",Call::share_remove},
         {"libSceShare.prx","libSceShare","ErH6tKS7fzE",Call::screenshot},
-        {"libSceNpEntitlementAccess.prx","libSceNpEntitlementAccess","jO8DM8oyego",Call::ent_init},
+        entitlement("jO8DM8oyego",Call::ent_init),
         {"libSceNpManager.prx","libSceNpManager","JT+t00a3TxA",Call::country},
         {"libSceNpManager.prx","libSceNpManager","eQH7nWPcAgc",Call::state},
         {"libSceNpManager.prx","libSceNpManager","eiqMCt9UshI",Call::create},
@@ -59,11 +86,26 @@ struct Batch6 {
         {"libSceSharePlay.prx","libSceSharePlay","UaLjloJinow",Call::play_term},
         {"libSceNpManager.prx","libSceNpManager","hw5KNqAAels",Call::reachability},
         {"libSceNpManager.prx","libSceNpManager","OzKvTvg3ZYU",Call::abort_request},
-        {"libSceNpEntitlementAccess.prx","libSceNpEntitlementAccess","IQtb-TaIjSM",Call::transaction},
-        {"libSceNpEntitlementAccess.prx","libSceNpEntitlementAccess","eOxGbG3sPb0",Call::consume},
-        {"libSceNpEntitlementAccess.prx","libSceNpEntitlementAccess","69u+XqsoNd0",Call::poll_consume},
-        {"libSceNpEntitlementAccess.prx","libSceNpEntitlementAccess","HFcQl9TMcFQ",Call::abort_consume},
-        {"libSceNpEntitlementAccess.prx","libSceNpEntitlementAccess","Z0eQj8m7XA8",Call::delete_consume},
+        entitlement("IQtb-TaIjSM",Call::transaction),
+        entitlement("eOxGbG3sPb0",Call::np_signed_out),
+        entitlement("69u+XqsoNd0",Call::np_signed_out),
+        entitlement("HFcQl9TMcFQ",Call::abort_consume),
+        entitlement("Z0eQj8m7XA8",Call::delete_consume),
+        entitlement(scoped_entitlement_nids[0],Call::sku),
+        entitlement(scoped_entitlement_nids[1],Call::key),
+        entitlement(scoped_entitlement_nids[2],Call::np_signed_out),
+        entitlement(scoped_entitlement_nids[3],Call::np_signed_out),
+        entitlement(scoped_entitlement_nids[4],Call::np_signed_out),
+        entitlement(scoped_entitlement_nids[5],Call::np_signed_out),
+        entitlement(scoped_entitlement_nids[6],Call::np_signed_out),
+        entitlement(scoped_entitlement_nids[7],Call::np_signed_out),
+        entitlement(scoped_entitlement_nids[8],Call::np_signed_out),
+        entitlement(scoped_entitlement_nids[9],Call::np_signed_out),
+        entitlement(scoped_entitlement_nids[10],Call::np_signed_out),
+        bandwidth(scoped_bandwidth_nids[0],Call::np_signed_out),
+        bandwidth(scoped_bandwidth_nids[1],Call::np_signed_out),
+        bandwidth(scoped_bandwidth_nids[2],Call::bandwidth_status),
+        bandwidth(scoped_bandwidth_nids[3],Call::bandwidth_shutdown),
         {"libSceNpManager.prx","libSceNpManager","M3wFXbYQtAA",Call::state_remove},
         {"libSceTextToSpeech2.prx","libSceTextToSpeech2","UOjiprYwVNw",Call::tts},
         {"libSceTextToSpeech2.prx","libSceTextToSpeech2","SoWHuVW0gpU",Call::tts},
@@ -160,6 +202,7 @@ struct Batch6 {
     }
 
     void reset_share() { share_callback = share_userdata = 0; }
+    void reset_entitlement() { ent_ready=false; }
     uint64_t session6(Id nid,Memory& m,const Regs& r,ScopedNpManager& np,ScopedOffline& offline) {
         return handle(nid,m,r,&np,&offline);
     }
@@ -210,7 +253,20 @@ struct Batch6 {
             // play from an empty local entitlement list.
             throw std::runtime_error("unsupported_entitlement_trial_state");
         case Call::transaction: return r.rdi ? signed_out : ent_parameter;
-        case Call::consume: case Call::poll_consume: return signed_out;
+        case Call::sku: {
+            // Without verified ownership there is no SKU to report. Leave
+            // the flag untouched, just as for an absent local add-on.
+            std::array<uint8_t,4> flag;
+            return read(m,r.rdi,flag) ? 0x80558007 : ent_parameter;
+        }
+        case Call::key: return r.rsi && r.rdx ? 0x817d0007 : 0x817d0002;
+        // No request ID or bandwidth context is issued while signed out.
+        // Requests, polls and consumption all leave guest outputs alone.
+        case Call::np_signed_out: return signed_out;
+        case Call::bandwidth_status:
+            if (r.rsi) put(m,r.rsi,0);
+            return invalid;
+        case Call::bandwidth_shutdown: return invalid;
         case Call::abort_consume:
             throw std::runtime_error("no_entitlement_request_to_abort");
         case Call::delete_consume:

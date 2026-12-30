@@ -54,7 +54,7 @@ inline constexpr std::array<std::string_view, 15> network_http_nids{
     "IWalAn-guFs", // sceHttpUriParse
     "qISjDHrxONc", // sceHttpWaitRequest
 };
-inline constexpr std::array<std::string_view, 14> network_net_nids{
+inline constexpr std::array<std::string_view, 16> network_net_nids{
     "bErx49PgxyY", // sceNetBind
     "ZVw46bsasAk", // sceNetEpollControl
     "SF47kB2MNTo", // sceNetEpollCreate
@@ -69,6 +69,8 @@ inline constexpr std::array<std::string_view, 14> network_net_nids{
     "gvD1greCu0A", // sceNetSendto
     "2mKX2Spso7I", // sceNetSetsockopt
     "Q4qBuN-c0ZM", // sceNetSocket
+    "Rbvt+5Y2iEw", // sceNetNtohs
+    "zJGf8xjFnQE", // sceNetSocketAbort
 };
 inline constexpr std::array<std::string_view, 6> scoped_net_extra_nids{
     "xphrZusl78E", // sceNetGetsockopt
@@ -78,9 +80,10 @@ inline constexpr std::array<std::string_view, 6> scoped_net_extra_nids{
     "kOj1HiAGE54", // sceNetListen
     "rMyh97BU5pY", // sceNetGetMemoryPoolStats
 };
-inline constexpr std::array<std::string_view, 2> network_ctl_nids{
+inline constexpr std::array<std::string_view, 3> network_ctl_nids{
     "obuxdTiwkF8", // sceNetCtlGetInfo
     "Z4wwCFiBELQ", // sceNetCtlTerm
+    "JO4yuTuMoKI", // sceNetCtlGetNatInfo
 };
 
 class ScopedNetwork {
@@ -250,7 +253,12 @@ public:
                 if (!polls.contains(eid)) throw std::runtime_error("unknown_resolver_poll");
     }
     uint64_t dispatch(std::string_view nid, Mem& m, const Reg& r, uint64_t error_slot, ScopedWeb& web) {
-        if (nid == network_ctl_nids[1]) return r.rax; // void, no callbacks
+        if (nid == network_ctl_nids[1]) return r.rax; // void, live session clears registrations
+        if (nid == network_ctl_nids[2]) {
+            uint32_t size{};
+            if (!scoped_io::get(m, r.rdi, size)) return 0x80412107;
+            return size == 16 ? 0x80412108 : 0x80412111;
+        }
         const uint32_t id = uint32_t(r.rdi);
         if (nid == network_ctl_nids[0])
             return !r.rsi ? 0x80412107 : (id < 1 || id > 21) ? 0x80412106 : 0x80412108;
@@ -286,6 +294,8 @@ public:
             return fail(9);
         }
         if (n == 7) return htons(uint16_t(id));
+        if (n == 14) return ntohs(uint16_t(id));
+        if (n == 15) return fail(9); // no socket could have been opened offline
         if (n == 5) {
             if (!r.rdi || uint32_t(r.rsi)) return fail(22);
             constexpr std::array<uint8_t,6> mac{2,0x50,0x53,0x35,0,1};

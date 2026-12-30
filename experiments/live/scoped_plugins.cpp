@@ -88,6 +88,10 @@ ScopedPlugins::Dispatch* ScopedPlugins::caller(unsigned thread, const cpu::Regis
     // A tail call from the initializer returns to the checked callback stub.
     if (pending(thread) && r.fs == frame->fs && r.rsp == frame->sp - 32 && pc == link(stub))
         return &images.at(frame->handle).dispatch.at(frame->calls.front().owner);
+    return executable(pc);
+}
+
+ScopedPlugins::Dispatch* ScopedPlugins::executable(uint64_t pc) {
     if (pc < loader::plugin_first || pc >= loader::plugin_end) return nullptr;
     for (auto& [handle, image] : images) {
         if (pc < image.module().bias || pc - image.module().bias >= loader::plugin_stride) continue;

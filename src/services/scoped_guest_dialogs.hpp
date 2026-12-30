@@ -6,8 +6,9 @@ namespace ps5::services {
 // ps5rs libSceImeDialog, libSceNpCommerce and libScePlayerInvitationDialog.
 inline constexpr std::array<std::string_view, 6> guest_ime_nids{
     "NUeBrN7hzf0", "oBmw4xrmfKs", "IADmD4tScBY", "x01jxu+vxlc", "gyTyVn+bXMw", "CRD+jSErEJQ"};
-inline constexpr std::array<std::string_view, 7> guest_commerce_nids{
-    "0aR2aWmQal4", "DfSCDRA3EjY", "LR5cwFMMCVE", "r42bWcQbtZY", "m-I92Ab50W8", "dsqCVsNM0Zg", "DHmwsa6S8Tc"};
+inline constexpr std::array<std::string_view, 8> guest_commerce_nids{
+    "0aR2aWmQal4", "DfSCDRA3EjY", "LR5cwFMMCVE", "r42bWcQbtZY", "m-I92Ab50W8", "dsqCVsNM0Zg", "DHmwsa6S8Tc",
+    "uKTDW8hk-ts"};
 inline constexpr std::array<std::string_view, 5> guest_invitation_nids{
     "JDwx3Bl4bB4", "rKPTlHwGa4k", "kFhuwHrIUqs", "gDm5a6GSE94", "AhqlQ8cngrk"};
 // tools/import_trace.py nid() applied to the AnyPS5 libSceVrSetupDialog exports.
@@ -145,9 +146,10 @@ public:
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& m, const cpu::Registers& r) {
         static_assert(std::endian::native == std::endian::little);
         const auto& [init, abort, status, result, term, size] = guest_ime_nids;
-        const auto& [ci, co, cu, cr, ct, hide, show] = guest_commerce_nids;
+        const auto& [ci, co, cu, cr, ct, hide, show, layout] = guest_commerce_nids;
         const auto& [ii, io, iu, it, ir] = guest_invitation_nids;
         if (std::ranges::count(guest_vr_setup_nids, nid)) return vr_setup(nid, m, r.rdi);
+        if (nid == layout) return 0; // Layout is ignored by the headless store icon.
         if (nid == size) return panel(m, r.rdx, r.rcx);
         if (nid == init) return ime_open(m, r.rdi, r.rsi);
         if (nid == abort) {

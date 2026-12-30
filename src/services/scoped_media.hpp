@@ -52,10 +52,11 @@ inline constexpr std::array<std::string_view, 2> media_savedialog_nids{
     "yEiJ-qqr6Cg", // sceSaveDataDialogGetResult
     "YuH2FA7azqQ", // sceSaveDataDialogTerminate
 };
-inline constexpr std::array<std::string_view, 3> media_auth_nids{
+inline constexpr std::array<std::string_view, 4> media_auth_nids{
     "N+mr7GjTvr8", // sceNpAuthCreateAsyncRequest
     "KI4dHLlTNl0", // sceNpAuthGetAuthorizationCodeV3
     "gjSyfzSsDcE", // sceNpAuthPollAsync
+    "SK-S7daqJSE", // sceNpAuthWaitAsync
 };
 inline constexpr std::array<std::string_view, 8> media_web_nids{
     "egOOvrnF6mI", // sceNpWebApi2AddHttpRequestHeader
@@ -206,7 +207,8 @@ class ScopedMedia {
         }
     }
 
-    // libSceNpAuth/Export.cpp:72,110,155. Exactly one running poll.
+    // libSceNpAuth/Export.cpp:72,110,155,193. Poll reports running once.
+    // Wait publishes the same local completion immediately.
     uint32_t auth(size_t i, Memory& m, const Regs& r) {
         constexpr uint32_t invalid = 0x80550301;
         if (i == 0) {
@@ -225,7 +227,7 @@ class ScopedMedia {
             return 0;
         }
         if (!state) return 0x80550307;
-        if (state == 1) { state=2; return 1; }
+        if (i == 2 && state == 1) { state=2; return 1; }
         if (!write(m,r.rsi,0x80550006u)) return invalid;
         state = 6;
         return 0;

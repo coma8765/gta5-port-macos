@@ -18,12 +18,13 @@ struct Batch3 {
     using Regs = cpu::Registers;
     using Pair = std::array<uint64_t,2>;
     struct Entry { std::string_view library, nid; unsigned symbol; };
+    static constexpr std::string_view check_callback_nid = "iQw3iQPhvUQ";
     static constexpr Entry entries[] = {
         {"libSceNet", "beRjXBn-z+o", 213},
         {"libSceNet", "HQOwnfMGipQ", 214},
         {"libSceNet", "9wO9XrMsNhc", 215},
         {"libSceNet", "45ggEzakPJQ", 217},
-        {"libSceNetCtl", "iQw3iQPhvUQ", 362},
+        {"libSceNetCtl", check_callback_nid, 362},
         {"libSceNetCtl", "uBPlr0lbuiI", 363},
         {"libSceNetCtl", "UJ+Z7Q+4ck0", 364},
         {"libSceNetCtl", "0cBgduPRR+M", 365},
@@ -66,8 +67,24 @@ struct Batch3 {
         return false;
     }
 
-    std::array<Pair,8> callbacks{};
-    template<class A> void checkpoint(A& ar) { ar(callbacks); }
+    struct Callback {
+        uint64_t target{}, user{};
+        bool pending{};
+    };
+    std::array<Callback,8> callbacks{};
+    template<class A> void checkpoint(A& ar) {
+        for (auto& cb : callbacks) ar(cb.target, cb.user, cb.pending);
+    }
+    void reset_callbacks() { callbacks = {}; }
+    // Claim in slot order before entering the guest. Changes made during
+    // a callback affect the next poll, including a nested one.
+    void collect_disconnected(auto take) {
+        for (auto& cb : callbacks) {
+            if (!cb.pending) continue;
+            cb.pending = false;
+            take(cb.target, cb.user);
+        }
+    }
 
 private:
     template<class T> static bool put(Memory& m, uint64_t p, const T& v) {
@@ -100,15 +117,15 @@ private:
         switch (op) {
         case 362:
             for (const auto& cb : callbacks)
-                if (cb[0]) throw std::runtime_error("netctl_disconnected_callback_requires_guest_dispatch");
+                if (cb.pending) throw std::runtime_error("netctl_disconnected_callback_requires_guest_dispatch");
             return 0;
         case 363: return put(m,r.rdi,0u) ? 0 : bad;
         case 364:
             if (!r.rdi || !r.rdx) return bad;
             for (uint32_t i=0; i<callbacks.size(); ++i) {
-                if (callbacks[i][0]) continue;
+                if (callbacks[i].target) continue;
                 if (!put(m,r.rdx,i)) return bad;
-                callbacks[i] = {r.rdi,r.rsi};
+                callbacks[i] = {r.rdi,r.rsi,true};
                 return 0;
             }
             return 0x80412103;
@@ -119,7 +136,7 @@ private:
             return put(m,r.rsi,0u) ? 0 : bad;
         case 366:
             if (id >= callbacks.size()) return 0x80412105;
-            if (!callbacks[id][0]) return 0x80412104;
+            if (!callbacks[id].target) return 0x80412104;
             callbacks[id] = {};
             return 0;
         default: throw std::runtime_error("unsupported_netctl_operation");
