@@ -12,6 +12,10 @@
 #include <string_view>
 #include <tuple>
 
+namespace ps5::cpu {
+bool resident_thread_for_test(const Engine&, unsigned);
+}
+
 using namespace ps5::cpu;
 namespace {
 #include PS5_TEST_OWNER_IMAGE
@@ -97,6 +101,43 @@ void budget_cuts(Engine& cpu) {
         check_loop(compare(4*rounds+1-cut),code);
         check(banks(*ref) == banks(cpu), "budget resume bank mismatch");
     }
+
+    // The loop ends in consecutive INT3s. Change service results on the
+    // worker, rotate to the owner and back, then recycle that worker slot.
+    const auto child = seed(code+10, 1);
+    for (auto* engine : {ref.get(), &cpu})
+        check(engine->create(child) == 1, "worker slot");
+    auto resume = [&](unsigned id, Reason reason) {
+        const auto a = ref->run(id, 1, unlimited);
+        const auto b = cpu.run(id, 1, unlimited);
+        check(a.reason == reason && observe(a) == observe(b) &&
+              ref->double_arg(id) == cpu.double_arg(id), "worker continuation");
+#if __has_include(<unicorn/x86-resident-dispatch.h>)
+        check(resident_thread_for_test(cpu, id), "admitted thread not resident");
+#else
+        check(!resident_thread_for_test(cpu, id), "unsupported resident dispatch");
+#endif
+        check(!resident_thread_for_test(cpu, 1-id) && !resident_thread_for_test(*ref, id),
+              "wrong register owner");
+    };
+    resume(1, Reason::service);
+    for (auto* engine : {ref.get(), &cpu}) {
+        engine->set_rax(1, 29);
+        engine->set_r11(1, 17);
+        engine->set_double_result(1, -2.25);
+    }
+    resume(1, Reason::service);
+    resume(0, Reason::service);
+    resume(1, Reason::service);
+    for (auto* engine : {ref.get(), &cpu}) {
+        release_guest_host(*engine, 1);
+        engine->reset_thread(1, child);
+    }
+    check(!resident_thread_for_test(cpu, 1), "recycled worker retained registers");
+    resume(1, Reason::service);
+    ref->cancel();
+    cpu.cancel();
+    resume(1, Reason::cancelled);
 }
 
 void guest_control(Engine& cpu, Engine& ref) {
@@ -301,8 +342,9 @@ void benchmark(Engine& cpu) {
 
 int main(int argc, char** argv) try {
     auto cpu = native_arm64();
-    enable_native_instruction_guard(*cpu);
     const std::string_view mode = argc == 2 ? argv[1] : "";
+    // Only the bounded runtime enables the guard after its first submission.
+    if (mode == "--benchmark" || mode == "--guarded") enable_native_instruction_guard(*cpu);
     const bool split = mode == "--split", wrong = mode == "--wrong-image";
     const bool patched = mode == "--patch-before-start", retry = mode == "--reprepare";
     if (loop_only && split) return 2;
@@ -333,7 +375,7 @@ int main(int argc, char** argv) try {
     }
     if (mode == "--benchmark") benchmark(*cpu);
     else if (mode == "--cuts") budget_cuts(*cpu);
-    else if (argc == 1) verify(*cpu);
+    else if (argc == 1 || mode == "--guarded") verify(*cpu);
     else return 2;
 } catch (const std::exception& e) {
     std::fprintf(stderr,"native_owner %s\n",e.what());

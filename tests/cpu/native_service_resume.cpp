@@ -161,6 +161,10 @@ auto state(const Exit& e) {
 }
 
 #ifdef PS5_ARM_SERVICE_RESUME
+namespace ps5::cpu {
+bool resident_thread_for_test(const Engine&, unsigned);
+}
+
 namespace ps5::cpu::compiled_service {
 enum class Return { normal, refill, changed, invalid, unmapped, opcode, pending, limited, stopped, cancelled, worker, resident };
 
@@ -194,6 +198,9 @@ auto scoped(Engine& cpu, Return test, bool offer) {
     const auto trap = cpu.run(id, 64, forever);
     check(trap.reason == Reason::service && trap.trap_pc == service && trap.state.rsp == sp-8,
           "missing scoped service");
+    // Explicit image admission must leave unguarded reference execution alone.
+    if (!offer && test != Return::resident)
+        check(!resident_thread_for_test(cpu, id), "resident reference service");
     Word link{};
     check(cpu.memory().read(sp-8, link) == CopyResult::ok && std::bit_cast<uint64_t>(link) == caller,
           "scoped caller");
@@ -252,7 +259,7 @@ void compare_scoped() {
                       Return::pending, Return::limited, Return::stopped, Return::cancelled, Return::worker, Return::resident}) {
         std::fprintf(stderr, "scoped case=%d\n", int(test));
         const auto reference = scoped(*fexcore(), test, false);
-        check(reference == scoped(*fexcore(), test, true), "scoped return changed guest state");
+        check(reference == scoped(*native_arm64(), test, true), "scoped return changed guest state");
         if (test == Return::normal)
             check(reference == scoped(*unicorn(), test, false), "scoped reference changed guest state");
     }

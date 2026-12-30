@@ -169,7 +169,7 @@ def check_transitions(log, fex, require):
                     not counts['reentry'], 'checked-only loop')
 
 
-def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts=False):
+def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts=False, guarded=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_MULTIBLOCK='1',
                PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE='1',
@@ -181,6 +181,8 @@ def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts
         cmd.append(reject)
     if cuts:
         cmd.append('--cuts')
+    if guarded:
+        cmd.append('--guarded')
     proc = subprocess.run(cmd, env=env, stderr=subprocess.PIPE, text=True)
     if proc.returncode:
         sys.stderr.write(proc.stderr)
@@ -312,6 +314,7 @@ if __name__ == '__main__':
     else:
         static = sys.argv[2:] == ['--static']
         control = run(sys.argv[1], static=static)
+        run(sys.argv[1], static=static, guarded=True)
         run(sys.argv[1], static=static, cuts=True)
         if not static:
             if run(sys.argv[1], transitions=True) != control:
