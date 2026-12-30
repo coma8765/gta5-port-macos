@@ -12,6 +12,9 @@ using scoped_fixture::Elf;
 
 enum class Plugin { guest, other, importer, support, platform, dialogs, network };
 constexpr uint32_t support_log = 0x4120;
+bool lookup_mode(std::string_view mode) {
+    return mode == "lookup-optional" || mode == "lookup-required";
+}
 
 Elf plugin(Plugin kind = Plugin::guest) {
     Elf elf(0xfe18);
@@ -269,7 +272,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto on_exit = import(indirect ? 1 : 2, "8G2LB+A3rzg");
     const auto missing = import(3, "BBBBBBBBBBB");
     const auto create = import(4, "6UgtwV+0zb4", true);
-    const bool plugins = mode == "plugin" || mode == "plugin-bundled";
+    const bool plugins = mode == "plugin" || mode == "plugin-bundled" || lookup_mode(mode);
     const auto load = plugins ? import(5, "wzvqT4UqKX8", true) : 0;
     const auto symbol = plugins ? import(6, "LwG8g3niqwA", true) : 0;
     const auto stop = plugins ? import(7, "QKd0qM58Qes", true) : 0;
@@ -306,6 +309,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const bool platform = mode == "platform", offline = mode == "offline", dialogs = mode == "dialogs";
     const bool network = mode == "net-plugin";
     auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
+    const auto fatal = mode == "lookup-required" ? import(++slots, "L1SBTkC+Cvw") : 0;
     const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
     const auto pread_file = archive ? import(6, "+r3rMFwItV4", true) : 0;
     elf.put(0x7800, 1u);
@@ -696,7 +700,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
         string_at(nid, "ck9e4jAO4aQ");
         if (mode == "plugin-bundled") string_at(optional, "AccessInner");
         else string_at(optional, "optionalHook");
-        elf.put(log, -1);
+        if (!lookup_mode(mode)) elf.put(log, -1);
         emit({0xe9}); displacement(0x1600);
         pc = 0x1600;
         auto start = [&](uint64_t file) {
@@ -716,6 +720,57 @@ Elf app(uint32_t iterations, std::string_view mode) {
             emit({0xff, 0x15}); displacement(output);
             emit({0x41, 0x01, 0xc6}); // accumulate guest results in r14d
         };
+        if (lookup_mode(mode)) {
+            constexpr uint64_t absent = 0x4240, other = 0x42c0, required = 0x43c0;
+            string_at(required, "/app0/Media/Plugins/required.prx");
+            string_at(0x4400, "kernel32.dll");
+            string_at(0x4420, "GetTickCount");
+            // Emit the same two pointer-length fields recognized by import_trace.py.
+            // The actual calls use the path in RDI or the symbol in RSI.
+            auto candidate = [&](uint64_t file, uint64_t key, bool loading) {
+                auto length = [&](uint64_t at) {
+                    return uint8_t(std::strlen(reinterpret_cast<const char*>(elf.bytes.data()+at)));
+                };
+                if (loading) plugin_args(log, result);
+                else { emit({0x48,0x8d,0x15}); displacement(output); }
+                emit({0x48,0x8d,0x3d}); displacement(file);
+                emit({0x48,0x8d,0x35}); displacement(key);
+                emit({0x48,0x89,0x3c,0x24, 0x48,0xc7,0x44,0x24,8,length(file),0,0,0});
+                emit({0x48,0x89,0x74,0x24,16, 0x48,0xc7,0x44,0x24,24,length(key),0,0,0});
+                if (loading) emit({0xbe,4,0,0,0}); // restore size after constructing the descriptor
+                else handle();
+                emit({0xc6,0x44,0x24,32,0});
+                call(loading ? load : symbol);
+            };
+            auto check_result = [&](uint32_t expected) {
+                emit({0x3d}); elf.put(pc, expected); pc += 4;
+                emit({0x74,1,0xcc});
+            };
+            emit({0x48,0x83,0xec,48, 0x45,0x31,0xf6});
+            candidate(absent, name_key, true); check_result(0x80020002);
+            candidate(path, name_key, true); check_result(1);
+            emit({0x41,0x89,0xc4, 0x41,0x89,0xc5}); // keep the first handle in r13d
+            candidate(path, optional, false); check_result(0x80020003);
+            candidate(path, name_key, false); check_result(0); invoke();
+            candidate(other, name_key, true); check_result(2);
+            emit({0x41,0x89,0xc4});
+            candidate(other, name_key, false); check_result(0); invoke();
+            unload(); check_result(0);
+            emit({0x45,0x89,0xec}); // restore the first handle
+            unload(); check_result(0);
+            if (fatal) {
+                candidate(required, name_key, true);
+                emit({0x3d,2,0,2,0x80, 0x75,5}); // only ENOENT selects the guest's fatal branch
+                call(fatal);
+            }
+            emit({0x8b,0x3d}); displacement(log);
+            emit({0x44,0x89,0xf6}); // guest results = 14 + 24
+            call(missing);
+            pc = 0x1c00; // uncalled cross-platform code in the executable segment
+            candidate(0x4400, 0x4420, true);
+            emit({0xc3});
+            return elf;
+        }
         emit({0x45, 0x31, 0xf6, 0x41, 0xbc, 0xff, 0xff, 0xff, 0xff});
         lookup(name_key); // invalid handle
         start(0x4240);
@@ -1036,7 +1091,7 @@ int main(int argc, char** argv) try {
     const bool bundled = mode == "plugin-bundled";
     if (overlap) mode = "dependencies";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled &&
+        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled && !lookup_mode(mode) &&
         mode != "core" && mode != "platform" && mode != "offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
@@ -1054,14 +1109,16 @@ int main(int argc, char** argv) try {
         write_image(root / "Media/Plugins/guest.prx", plugin(mode == "dialogs" ? Plugin::dialogs :
               mode == "net-plugin" ? Plugin::network : Plugin::platform));
     }
-    if (mode == "plugin" || bundled) {
+    if (mode == "plugin" || bundled || lookup_mode(mode)) {
         std::filesystem::create_directories(root / "Media/Plugins");
         if (bundled) write_image(root / "sce_module/inner.prx", plugin(Plugin::support));
         auto guest = plugin(bundled ? Plugin::importer : Plugin::guest);
         write_image(root / "Media/Plugins/guest.prx", guest);
         write_image(root / "Media/Plugins/other.prx", plugin(Plugin::other));
-        guest.put(0x8840, 0x4010ull); // finalizer points to writable storage
-        write_image(root / "Media/Plugins/invalid.prx", guest);
+        if (!lookup_mode(mode)) {
+            guest.put(0x8840, 0x4010ull); // finalizer points to writable storage
+            write_image(root / "Media/Plugins/invalid.prx", guest);
+        }
     }
     if (mode == "dependencies") {
         const auto modules = root / "Media/Modules";
