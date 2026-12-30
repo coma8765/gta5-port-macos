@@ -16,9 +16,57 @@ IMPORT = "RT_SHADER_IMPORT 1 projected=1 us=65 ok=1"
 PREP = "RT_SHADER_PREP 1 exported=2 total=4 us=1800 queue_us=35 export_us=1500 import_us=65 dedup=1 projected=1"
 DRAW = "RT_SHADER_FRAME 1 draws=4 wait_us=17 blocked=1"
 END = "RT_SHADER_END"
+WINDOW = ("WINDOW fps=31.60 encode_wait_p95_us=210 frames=5 shown=2 completed=3 "
+          "dropped=1 failed=1 enqueue_us=3.00")
 
 
 class ShaderReportTests(unittest.TestCase):
+    def test_window_drop_causes_are_complete_or_absent(self):
+        counts = ("dropped_closed=1 dropped_backpressure=2 dropped_occluded=3 "
+                  "dropped_no_drawable=4")
+        row = "WINDOW fps=0.00 frames=10 shown=0 completed=0 dropped=10 failed=0"
+        self.assertNotIn("dropped_closed", summary([row])["presentation"])
+        current = summary([row + " " + counts + " dropped_private=/private"])["presentation"]
+        self.assertEqual(current["dropped_occluded"], 3)
+        self.assertEqual(current["dropped_no_drawable"], 4)
+        self.assertNotIn("dropped_private", current)
+        for invalid in ("dropped_closed=10", counts.replace("=4", "=5"), counts + " dropped_closed=1"):
+            with self.assertRaises(ValueError):
+                summary([row + " " + invalid])
+
+    def test_window_evidence_is_separate_from_shader_completion(self):
+        session = json.dumps(dict(executed=True, reason="cancelled", graphics_submission="graphics"))
+        report = summary([DRAW, "WINDOW first_presented=1\n", session, END, WINDOW + " path=/private"])
+        self.assertEqual(report["presentation"], dict(first_presented=True, submitted=5, shown=2,
+                                                       completed=3, dropped=1, failed=1))
+        self.assertEqual((report["status"], report["frames"], report["session_stop"]),
+                         ("observed", 1, "cancelled"))
+        self.assertNotIn("private", json.dumps(report))
+        failed = summary(["RT_SHADER_FAILURE 1 stage=import reason=missing_range", END, WINDOW])
+        self.assertEqual(failed["first_failure"]["stage"], "import")
+        self.assertIsNone(failed["presentation"]["first_presented"])
+
+    def test_window_records_can_be_absent_or_partial(self):
+        self.assertIsNone(summary([DRAW, END])["presentation"])
+        for marker in ("0", "10", "1 /private"):
+            self.assertIsNone(summary(["WINDOW first_presented=" + marker])["presentation"])
+        marker = summary(["WINDOW first_presented=1"])["presentation"]
+        self.assertIs(marker["first_presented"], True)
+        self.assertIsNone(marker["shown"])
+        self.assertIsNone(marker["submitted"])
+        hidden = summary(["WINDOW fps=0.00 frames=1 shown=0 completed=0 dropped=1 failed=0"])
+        self.assertEqual(hidden["presentation"], dict(first_presented=None, submitted=1, shown=0,
+                                                       completed=0, dropped=1, failed=0))
+        pending = WINDOW.replace("shown=2", "shown=0")
+        late = summary([pending, "WINDOW first_presented=1"])["presentation"]
+        self.assertEqual((late["shown"], late["first_presented"]), (0, True))
+        with self.assertRaises(ValueError):
+            summary(["WINDOW first_presented=1", pending])
+        with self.assertRaises(ValueError):
+            summary([pending.replace("completed=3", "completed=0"), "WINDOW first_presented=1"])
+        with self.assertRaises(ValueError):
+            summary(["WINDOW first_presented=1"] * 2)
+
     def test_fresh_request_join_and_cache_hits(self):
         report = summary([
             MISS, QUEUE, PROJECT, IMPORT, PREP, "RT_SHADER_WAIT 1 us=17",
@@ -84,6 +132,16 @@ class ShaderReportTests(unittest.TestCase):
         self.assertIsNone(report["completed_draws"])
         self.assertNotIn("private", json.dumps(report))
         self.assertEqual(summary([DRAW, session])["status"], "truncated")
+
+    def test_window_startup_deadline_precedes_shader_work(self):
+        session = json.dumps(dict(executed=True, graphics_submission="not_reached", reason="deadline"))
+        report = summary(["RT_SHADER_STATS unique=0 dedup=0 completed=0 failed=0", END, session,
+                          "WINDOW fps=0.00 frames=0 shown=0 completed=0 dropped=0 failed=0"])
+        self.assertEqual((report["status"], report["session_stop"]), ("stopped_before_draw", "deadline"))
+        self.assertIsNone(report["first_failure"])
+        self.assertIsNone(report["lookups"])
+        self.assertEqual(report["presentation"]["submitted"], 0)
+        self.assertIsNone(report["presentation"]["first_presented"])
 
     def test_compiler_refusal_and_pipeline_failure(self):
         report = summary([MISS, QUEUE, "RT_SHADER_EXPORT 1 projected=0 us=701 ok=0",
@@ -184,7 +242,11 @@ class ShaderReportTests(unittest.TestCase):
             for row in ("RT_SHADER_QUEUE 1 new=1 joined=0", "RT_SHADER_IMPORT 1 projected=0 us=-1 ok=1",
                         DRAW + " draws=2", DRAW + "\n" + DRAW, DRAW.replace("blocked=1", "blocked=2"),
                         "RT_SHADER_STATS unique=2 dedup=0 completed=1 failed=0",
-                        END + "\n" + MISS, "RT_SHADER_WAIT 2 us=/private/guest"):
+                        END + "\n" + MISS, "RT_SHADER_WAIT 2 us=/private/guest",
+                        WINDOW + "\n" + WINDOW, WINDOW + " shown=3", WINDOW.replace(" shown=2", ""),
+                        WINDOW.replace("shown=2", "shown=4"), WINDOW.replace("frames=5", "frames=4"),
+                        WINDOW.replace("dropped=1", "dropped=-1"), WINDOW.replace("failed=1", "failed=/private"),
+                        WINDOW.replace("frames=5", "frames=18446744073709551616")):
                 path.write_text(row + "\n")
                 with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
                     main(["--warm", str(path)])

@@ -205,7 +205,7 @@ large profile. It looks for prepared shaders in
 `optimized/` beside the build directory unless given `--shader-library DIR`.
 Checkpoint runs retain their explicit mapping and shader settings.
 
-In the picker's Automatic window, the guest has six minutes to complete
+In the picker's Automatic window, the guest has fifteen minutes to complete
 its first frame. Each completed surface flip starts a fresh six-minute
 interval, even when the window is hidden. Close the window to end play.
 For a fixed wall-clock limit, run

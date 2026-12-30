@@ -41,6 +41,16 @@ was readable. Inspect each run's `status` before comparing results.
   first compiled in this process. All three retain their origin on repeat
   binds. `missing` counts draws still needing a shader. Several misses may
   share one new job. Check `jobs.new` and `jobs.joined` separately.
+* `presentation.first_presented` is true only for an explicit
+  `WINDOW first_presented=1` from Metal. The final `WINDOW fps=...` record
+  supplies `submitted` (window `frames`), `shown`, `completed`, `dropped` and
+  `failed`. A late callback during shutdown can confirm presentation after
+  the window reported zero shown frames. Missing evidence stays `null`,
+  including the entire `presentation` object for headless logs.
+  Newer logs split `dropped` into `dropped_occluded`
+  (hidden preview), `dropped_closed`, `dropped_backpressure` (all presentation
+  slots busy) and `dropped_no_drawable`. The four fields are absent in older
+  logs. Verify menu visibility and manual input separately.
 * `first_failure` gives the sequence, stage, reason and zero-based draw
   when known. Sequence zero denotes setup. A batch error names the first
   dependent draw unless the importer identifies a particular packet.

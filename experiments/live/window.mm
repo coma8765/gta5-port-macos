@@ -42,7 +42,8 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
     dispatch_queue_t encoder = dispatch_queue_create("live.display", DISPATCH_QUEUE_SERIAL);
     static constexpr int capacity = 2;
     dispatch_semaphore_t slots = dispatch_semaphore_create(capacity);
-    std::atomic<uint64_t> submitted{}, dropped{}, failed{}, completed{};
+    std::atomic<uint64_t> submitted{}, failed{}, completed{};
+    std::atomic<uint64_t> dropped_occluded{}, dropped_closed{}, dropped_backpressure{}, dropped_no_drawable{};
     std::atomic<uint64_t> runtime_us{UINT64_MAX};
     std::atomic<uint64_t> cpu_us{}, gpu_us{}, enqueue_ns{}, encode_ns{}, wait_ns{}, blit_ns{}, hud_ns{};
     std::atomic<uint64_t> over_budget{}, sampled{}, gpu_samples{}, gpu_over{};
@@ -80,8 +81,9 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
         runtime_us = runtime.value_or(UINT64_MAX);
         cpu_us = cpu;
         gpu_us = gpu;
-        if (!visible || closed || dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW)) {
-            ++dropped;
+        if (!can_encode()) return;
+        if (dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW)) {
+            ++dropped_backpressure;
             return;
         }
         auto owner = shared_from_this();
@@ -93,6 +95,12 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
         enqueue_ns += ns() - begin;
     }
 
+    bool can_encode() {
+        if (closed) { ++dropped_closed; return false; }
+        if (!visible) { ++dropped_occluded; return false; }
+        return true;
+    }
+
     bool encode(const DisplayFrame& frame) {
         const auto begin = ns();
         auto buffer = (__bridge id<MTLBuffer>)frame.buffer.get();
@@ -100,12 +108,13 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
             frame.offset > buffer.length || frame.width > (buffer.length - frame.offset) / frame.height / 4) {
             ++failed; return false;
         }
-        if (closed || !visible) { ++dropped; return false; }
+        if (!can_encode()) return false;
         const auto start = ns();
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         auto waited = ns() - start;
         wait_ns += waited;
-        if (!drawable || closed || !visible) { ++dropped; return false; }
+        if (!drawable) { ++dropped_no_drawable; return false; }
+        if (!can_encode()) return false;
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
         pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -154,6 +163,8 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
     }
 
     void report() {
+        // Both the producer and encoder have drained. Each drop has one cause.
+        const auto dropped = dropped_occluded + dropped_closed + dropped_backpressure + dropped_no_drawable;
         const auto count = std::max<uint64_t>(1, sampled);
         uint64_t accum = 0;
         size_t p95 = 0;
@@ -163,12 +174,14 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
         }
         std::fprintf(stderr, "WINDOW fps=%.2f encode_wait_p95_us=%zu frames=%llu shown=%llu completed=%llu dropped=%llu failed=%llu "
                      "enqueue_us=%.2f encode_us=%.2f drawable_wait_us=%.2f hud_us=%.2f "
-                     "display_gpu_us=%.2f display_gpu_ge_2ms=%llu encode_with_wait_ge_2ms=%llu shader_stalls=%llu stall_ms=%.2f\n",
+                     "display_gpu_us=%.2f display_gpu_ge_2ms=%llu encode_with_wait_ge_2ms=%llu shader_stalls=%llu stall_ms=%.2f "
+                     "dropped_occluded=%llu dropped_closed=%llu dropped_backpressure=%llu dropped_no_drawable=%llu\n",
                      first_ns ? shown*1e9/(ns()-first_ns) : 0., p95*10,
-                     submitted.load(), shown.load(), completed.load(), dropped.load(), failed.load(),
+                     submitted.load(), shown.load(), completed.load(), dropped, failed.load(),
                      enqueue_ns / (1000. * count), encode_ns / (1000. * count), wait_ns / (1000. * count),
                      hud_ns / (1000. * count), blit_ns / (1000. * std::max<uint64_t>(1, gpu_samples)), gpu_over.load(),
-                     over_budget.load(), stalls.load(), stall_us / 1000.);
+                     over_budget.load(), stalls.load(), stall_us / 1000.,
+                     dropped_occluded.load(), dropped_closed.load(), dropped_backpressure.load(), dropped_no_drawable.load());
     }
 };
 
