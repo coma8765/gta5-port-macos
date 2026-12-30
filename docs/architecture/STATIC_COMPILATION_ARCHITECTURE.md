@@ -138,6 +138,8 @@ compare compiler changes separately from timed worker preparation.
    recognizer uses at most 1,024 slots per table and 16,384 additional slot
    reads per image across all rounds, including rejected reads. The jump
    remains dynamic. Without validated lengths, only the original providers run.
+   The [discovery plan](STATIC_DISCOVERY_PLAN.md) tracks remaining switch,
+   metadata and reporting work with its regression checks.
 
 2. **Lower and group.** [`inventory`][inventory] checks instruction
    boundaries and calls the [instruction lowerers][lower]. Supported
