@@ -1,4 +1,5 @@
 #include "scoped_schedule.hpp"
+#include "services/progression.hpp"
 #include "services/scoped_equeue.hpp"
 #include "services/guest_clock.hpp"
 #include "scoped_thread_exit.hpp"
@@ -363,6 +364,9 @@ int main() try {
     r.r8 = UINT64_MAX;
     constexpr auto result = data + 400;
     auto join = [&] { return schedule.join(memory, parent_fs, third.fs, result); };
+    auto thrd_detach = [&](uint64_t fs) {
+        return services::thrd_detach_result(schedule.detach(fs));
+    };
     auto kernel_join = [&](uint64_t target) {
         return scoped_worker_result("onNY9Byn-W8", schedule.join(memory, parent_fs, target, result));
     };
@@ -374,6 +378,9 @@ int main() try {
     expect(join, "scoped_join_wait");
     check(schedule.detach(0) == 22 && schedule.detach(UINT64_MAX) == 3 &&
           schedule.detach(third.fs) == 22, "detach stole a pending join");
+    check(thrd_detach(0) == 4 && thrd_detach(UINT64_MAX) == 4 && thrd_detach(third.fs) == 4 &&
+          schedule.live_worker(third.fs) && !schedule.live_worker(third.fs)->detached && !read(result),
+          "libc detach stole a pending join");
     session.waits.sleep_until_ready(pending, 42);
     ScopedWorkers::Worker fourth{};
     const auto child_arg = r.rcx;
@@ -406,7 +413,8 @@ int main() try {
     session.waits.validate(42);
     check(!kernel_join(third.fs) && read(result) == child_arg && join() == 3 &&
           kernel_join(third.fs) == 0x80020003u, "join publication");
-    check(schedule.detach(third.fs) == 3, "detach accepted joined thread");
+    check(schedule.detach(third.fs) == 3 && thrd_detach(third.fs) == 4 && read(result) == child_arg,
+          "detach accepted joined thread or changed join result");
     engine->set_rax(parent, 0);
     const auto other = session.waits.next(traps);
     check(other.thread == fourth.thread && other.exit.trap_pc == ScopedWorkers::return_trap &&
@@ -434,15 +442,19 @@ int main() try {
         check(!workers.create(attrs, r, false, target), "detach worker creation");
         schedule.start(target, bridge, data + 320);
         check(schedule.live_stack(target.bottom) && !schedule.live_stack(target.top), "live stack bounds");
-        if (live) check(!schedule.detach(target.fs) && schedule.live_worker(target.fs)->detached,
+        const auto* owner = schedule.live_worker(target.fs);
+        check(owner && thrd_detach(uint32_t(target.fs)) == 4 && !owner->detached,
+              "truncated guest handle detached a worker");
+        if (live) check(!thrd_detach(target.fs) && thrd_detach(target.fs) == 4 && owner->detached,
                         "detach live thread");
         const auto returned = session.waits.next(traps);
         check(returned.thread == target.thread && returned.exit.trap_pc == ScopedWorkers::return_trap,
               "detach changed worker execution");
         schedule.finish(target.thread, returned.exit.state.rax);
         check(!schedule.live_stack(target.bottom), "retired stack stayed live");
-        if (!live) check(!schedule.detach(target.fs), "detach exited thread");
-        check(schedule.detach(target.fs) == 22 && schedule.join(memory, parent_fs, target.fs, result) == 22,
+        if (!live) check(!thrd_detach(target.fs), "detach exited thread");
+        check(thrd_detach(target.fs) == 4 && schedule.detach(target.fs) == 22 &&
+              schedule.join(memory, parent_fs, target.fs, result) == 22 && read(result) == child_arg,
               "detached thread accepted a second owner");
     }
     session.waits.notify_sleepers([&](uint64_t fs) { return conditions.condition_signalled(fs); });

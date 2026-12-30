@@ -88,6 +88,15 @@ def run(build, fixture, root):
         assert all(r["dependency"] == provider + ".prx" and r["module"] == r["library"] == provider
                    and r["provider"] == r["status"] == "runtime" for r in offers)
 
+    app = root / "libc-detach"
+    subprocess.run([fixture, app, "1", "libc-detach"], check=True)
+    libc = report("libc-report")
+    assert not libc["blockers"] and libc["totals"]["terminal"] == 2
+    for nid, status in [("L7f7zYwBvZA", "runtime"), ("-QgqOT5u2Vk", "terminal"), ("W0j6vCxh9Pc", "terminal")]:
+        row, = [r for r in libc["imports"] if r["nid"] == nid]
+        assert row["provider"] == "runtime" and row["status"] == status
+        assert row["dependency"] == "libc.prx" and row["module"] == row["library"] == "libc"
+
     app = root / "tls"
     subprocess.run([fixture, app, "1", "tls"], check=True)
     tls = report("tls-report")

@@ -748,6 +748,8 @@ int main() try {
     };
     core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}},
                services::udivti3_nid);
+    for (auto nid : {services::worker_nids.back(), services::assert_failure.nid, services::cpp_error.nid})
+        core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}}, nid);
     core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},
                services::scoped_clock_gettime_nid);
     core_offer({"libkernel.prx", "libkernel", "libScePosix", 0x101, 1, 0x209, NativeStartup::stateless, {}},
@@ -1847,6 +1849,10 @@ int main() try {
     terminal("tyHd3P7oDrU", "unsupported_libc_exception_doraise");
     terminal("XwLA5cTHjt4", "unsupported_libc_gxx_personality_v0");
     terminal("lKEN2IebgJ0", "unsupported_libc_longjmp");
+    terminal("-QgqOT5u2Vk", "guest_assert_failed return_pc=unavailable");
+    terminal("W0j6vCxh9Pc", "guest_throw_cpp_error return_pc=unavailable error=" + std::to_string(int32_t(output)));
+    stops("missing_scoped_schedule", [&] { call("L7f7zYwBvZA", read); });
+    unchanged();
 
     const auto& valid = binding("lbB+UlZqVG0");
     auto reject = [&](auto change) {

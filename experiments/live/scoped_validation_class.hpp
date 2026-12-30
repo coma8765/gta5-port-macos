@@ -41,7 +41,8 @@ constexpr std::string_view validation_category(std::string_view reason) {
         reason == "invalid_acb_queue" || reason == "invalid_scoped_packet" ||
         reason == "invalid_scoped_graphics_stream" || reason == "invalid_scoped_surface_flip" ||
         reason == "gpu_retirement_failed" || reason == "scoped_submission_pending_execution") return "gpu";
-    if (reason == "guest_libc_abort" || reason == "guest_libc_terminate" || reason == "guest_throw_c_error")
+    if (reason == "guest_libc_abort" || reason == "guest_libc_terminate" || reason == "guest_throw_c_error" ||
+        reason == "guest_assert_failed" || reason == "guest_throw_cpp_error")
         return "guest_termination";
     if (reason == "guest_libc_exit" || reason == "guest_libc_immediate_exit" ||
         reason == "guest_libc_quick_exit" || reason == "guest_libc_return_from_main" ||
@@ -76,6 +77,9 @@ constexpr std::string_view validation_service(std::string_view nid) {
     if (nid == "8zTFvBIAIN8") return "memset";
     if (nid == "8G2LB+A3rzg") return "atexit";
     if (nid == "L1SBTkC+Cvw") return "abort";
+    if (nid == "L7f7zYwBvZA") return "_Thrd_detach";
+    if (nid == "-QgqOT5u2Vk") return "_Assert";
+    if (nid == "W0j6vCxh9Pc") return "_ZSt16_Throw_Cpp_errori";
     if (nid == "C4UgDHHPvdw") return "sceNetResolverCreate";
     if (nid == "kJlYH5uMAWI") return "sceNetResolverDestroy";
     // runtime/agc_submit.hpp and scoped_submit.hpp

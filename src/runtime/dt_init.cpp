@@ -502,8 +502,7 @@ uint64_t Session::worker_call(std::string_view nid, const Event& event) {
         return args.rax; // void
     }
     if (nid != services::worker_nids.back()) throw std::runtime_error("invalid_worker_service");
-    // AnyPS5 7251c7a8 Threads.cpp: _Thrd_detach takes one handle, returns _Thrd_error on failure.
-    return schedule_worker(event) ? 0 : 4;
+    return services::thrd_detach_result(!schedule_worker(event));
 }
 
 void Session::join_worker(const Event& event) {

@@ -15,6 +15,9 @@ constexpr uint32_t support_log = 0x4120;
 bool lookup_mode(std::string_view mode) {
     return mode == "lookup-optional" || mode == "lookup-required";
 }
+bool libc_mode(std::string_view mode) {
+    return mode == "libc-detach" || mode == "libc-assert" || mode == "libc-throw";
+}
 
 Elf plugin(Plugin kind = Plugin::guest) {
     Elf elf(0xfe18);
@@ -318,6 +321,11 @@ Elf app(uint32_t iterations, std::string_view mode) {
                      bind(++slots, "+T8Xo6LtFJI#F#D"), bind(++slots, "HF3YllT3mXU#F#D")};
     }
     const auto fatal = mode == "lookup-required" ? import(++slots, "L1SBTkC+Cvw") : 0;
+    std::array<uint64_t, 4> libc_threads{};
+    if (libc_mode(mode)) {
+        libc_threads = {import(++slots, "L7f7zYwBvZA"), import(++slots, "-QgqOT5u2Vk"),
+                        import(++slots, "W0j6vCxh9Pc"), import(++slots, "onNY9Byn-W8", true)};
+    }
     const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
     const auto pread_file = archive ? import(6, "+r3rMFwItV4", true) : 0;
     elf.put(0x7800, 1u);
@@ -461,9 +469,48 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0x3d}); elf.put(pc, result); pc += 4; // cmp eax,imm32
         emit({0x74,1,0xcc});
     };
-    if (platform || offline || dialogs || network) {
+    if (platform || offline || dialogs || network || libc_mode(mode)) {
         emit({0xe9}); displacement(0x1500);
         pc = 0x1500;
+    }
+    if (libc_mode(mode)) {
+        const auto& [detach, assertion, cpp_error, wait] = libc_threads;
+        constexpr uint64_t handle = 0x4200, sentinel = 0x4208, result = 0x4210, child = 0x1900;
+        elf.put(sentinel, 85ull);
+        auto start = [&] {
+            emit({0x48,0x8d,0x3d}); displacement(handle);
+            emit({0x31,0xf6, 0x48,0x8d,0x15}); displacement(child);
+            emit({0xb9,42,0,0,0, 0x45,0x31,0xc0}); // worker argument and null name
+            expect(create, 0);
+        };
+        auto target = [&] { emit({0x48,0x8b,0x3d}); displacement(handle); };
+        auto consume = [&](uint64_t out, uint32_t status) {
+            target();
+            emit({0x48,0x8d,0x35}); displacement(out);
+            expect(wait, status);
+        };
+        start();
+        target(); expect(detach, 0);
+        target(); expect(detach, 4); // already detached
+        consume(sentinel, 0x80020016);
+        emit({0x31,0xff}); expect(detach, 4);
+        emit({0xbf,1,0,0,0}); expect(detach, 4);
+        start();
+        consume(result, 0); // a different worker remains joinable
+        target(); expect(detach, 4); // consumed join
+        emit({0x89,0xc2, 0x48,0x8b,0x3d}); displacement(sentinel);
+        emit({0x48,0x8b,0x35}); displacement(result);
+        if (mode == "libc-detach") call(missing);
+        else {
+            emit({0xe9}); displacement(0x1800);
+            pc = 0x1800;
+            emit({0xbf,0xfe,0xff,0xff,0xff}); // signed error -2, unusable assertion string
+            call(mode == "libc-assert" ? assertion : cpp_error);
+        }
+        emit({0xcc}); // a terminal handler must never return
+        pc = child;
+        emit({0x48,0x89,0xf8,0xc3}); // return the argument
+        return elf;
     }
     if (network) {
         const auto& [add, poll, nat, term, remove] = ctl;
@@ -1148,7 +1195,7 @@ int main(int argc, char** argv) try {
     const bool bundled = mode == "plugin-bundled";
     if (overlap) mode = "dependencies";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled && !lookup_mode(mode) &&
+        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
         mode != "core" && mode != "platform" && mode != "offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];

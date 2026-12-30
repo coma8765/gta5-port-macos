@@ -17,6 +17,8 @@ static_assert(validation_category("memcpy_read_denied") == "memory_access");
 static_assert(validation_category("invalid_scoped_memory_range") == "invalid_guest_argument");
 static_assert(validation_category("changed_scoped_return") == "guest_control_flow");
 static_assert(validation_category("invalid_instruction") == "cpu_instruction");
+static_assert(validation_category("guest_assert_failed") == "guest_termination");
+static_assert(validation_category("guest_throw_cpp_error") == "guest_termination");
 static_assert(validation_category("guest_libc_abort") == "guest_termination");
 static_assert(validation_category("guest_libc_exit") == "guest_exit");
 static_assert(validation_category("checkpoint_worker_limit") == "checkpoint");

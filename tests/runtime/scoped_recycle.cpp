@@ -1,4 +1,5 @@
 #include "scoped_schedule.hpp"
+#include "services/progression.hpp"
 
 #include <chrono>
 #include <iostream>
@@ -97,6 +98,9 @@ void exercise(cpu::Engine& engine) {
     auto join = [&](uint64_t fs, uint64_t address = result) {
         return schedule.join(memory, parent_fs, fs, address);
     };
+    auto thrd_detach = [&](uint64_t fs) {
+        return services::thrd_detach_result(schedule.detach(fs));
+    };
 
     std::array<uint64_t, ScopedWorkers::max_workers> handles{};
     for (unsigned i = 0; i < handles.size(); ++i) handles[i] = create(i + 1);
@@ -120,15 +124,23 @@ void exercise(cpu::Engine& engine) {
     auto old = handles[0];
     for (unsigned i = 65; i <= 160; ++i) {
         const bool detached = i % 2;
+        // Rotate between detached at creation, detached while running,
+        // and detached after exit. All three release the same slot.
+        const bool born_detached = i % 4 == 1, detach_live = i % 8 == 3, detach_exited = i % 8 == 7;
         const uint64_t size = detached ? 32768 : 16384;
-        set(10, detached);
+        set(10, born_detached);
         set(2, size);
         const auto next = create(i);
+        const auto* owner = schedule.live_worker(next);
         Word word{};
-        check(memory.read(old, word) == cpu::CopyResult::unmapped && join(old) == 3,
+        check(memory.read(old, word) == cpu::CopyResult::unmapped && join(old) == 3 &&
+              thrd_detach(old) == 4 && owner && owner->detached == born_detached,
               "old identity aliased new worker");
+        if (detach_live) check(!thrd_detach(next), "live detach failed");
+        create(i + 1, 35); // Detach alone cannot free an executing worker.
         check(finish(i, next, size) == bottom, "slot not reused");
-        if (detached) check(join(next) == 22, "detached join");
+        if (detach_exited) check(!thrd_detach(next), "exited detach failed");
+        if (detached) check(thrd_detach(next) == 4 && join(next) == 22, "detached join");
         else if (i == 66) check(join(next, text) == 14 && join(next) == 3, "failed join copyout");
         else check(!join(next) && read(result) == seed + i, "wrong join value");
         old = next;

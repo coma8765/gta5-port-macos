@@ -36,6 +36,10 @@ struct ProgressionImport {
     }
 };
 inline constexpr std::array<std::string_view, 2> worker_nids{"5Lf51jvohTQ", "L7f7zYwBvZA"};
+// AnyPS5 7251c7a8 Threads.cpp. The C11 interface collapses all
+// scheduler errors to _Thrd_error, unlike the POSIX entry point.
+inline constexpr uint32_t thrd_detach_result(uint32_t status) { return status ? 4u : 0u; }
+
 // Existing reuse slots are part of the trap layout. Append only the file
 // imports without a slot, leaving every pre-existing PC unchanged.
 constexpr void additional_file_imports(auto emit) {

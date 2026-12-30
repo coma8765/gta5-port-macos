@@ -131,6 +131,7 @@ struct Progress {
     uint64_t release_packets{}, acquire_packets{};
     uint64_t command_words{}, agc_version{}, defaults_queries{}, shader_calls{};
     std::string nid;
+    std::optional<int32_t> terminal_error;
     bool executed{};
     std::optional<bool> source_unchanged;
     uint64_t busiest_return{}, busiest_count{}, window_end{};
@@ -173,6 +174,7 @@ struct Progress {
         if (validation && reason != "checkpoint_saved")
             validation->report(std::cerr, reason, events, calls, gpu_error);
         std::cout << "{";
+        if (terminal_error) std::cout << R"("terminal_error":)" << *terminal_error << ',';
         if (platform.music_disabled) std::cout << R"("music_player_disabled":true,)";
         if (platform.abnormal_reports)
             std::cout << R"("abnormal_termination_reports":)" << platform.abnormal_reports << ',';
@@ -1934,7 +1936,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = sound->invoke(ngs2, modules.loaded(0x0b), engine.memory(), regs,
                     mappings, sound->service == Service::pan_init ? engine.scalar_args(thread)[0] : 0);
             else if (std::ranges::any_of(scoped_calls, [&](auto c) { return c.pc == pc; }))
-                value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs);
+                value = dispatch_scoped(engine, libc, b, pc, regs, &files, &app, &playgo, &dialogs, &schedule);
             else throw std::runtime_error("unsupported_scoped_service");
         } catch (const std::runtime_error& error) {
             const std::string_view reason(error.what());
@@ -2111,6 +2113,9 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         if (options.skip_draw_flips) engine->profile_frame(options.skip_draw_flips);
     } catch (const gpu::Error& error) {
         graphics_error = error;
+        failure = error.reason;
+    } catch (const services::GuestTerminalFailure& error) {
+        progress.terminal_error = error.error;
         failure = error.reason;
     } catch (const services::AprReadBudgetError& error) {
         if (progress.validation) progress.validation->apr_read_budget = error;
