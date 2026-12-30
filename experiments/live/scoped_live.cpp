@@ -141,11 +141,12 @@ struct Progress {
     checkpoint::Hash sequence, commands;
     uint64_t observed{}, buffers{};
 
+    static void print_digest(checkpoint::Digest digest) {
+        static constexpr char hex[] = "0123456789abcdef";
+        for (auto b : digest) std::cerr << hex[b >> 4] << hex[b & 15];
+    }
+
     void report_trace() {
-        auto print_digest = [](checkpoint::Digest digest) {
-            static constexpr char hex[] = "0123456789abcdef";
-            for (auto b : digest) std::cerr << hex[b >> 4] << hex[b & 15];
-        };
         std::cerr << "checkpoint_observed=" << observed << " sequence_sha256=";
         print_digest(sequence.finish());
         std::cerr << " submissions=" << buffers << " commands_sha256=";
@@ -589,6 +590,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     };
     auto state = [&](checkpoint::Archive& ar) {
         const auto slots = cpu::checkpoint_native(engine, ar);
+        // The comparable guest image ends here. Provider state includes host clocks.
+        if (options.stop_after_checkpoint) std::cerr << "checkpoint_cpu_end=" << ar.bytes_written() << '\n';
         // Preserve the reserved pending-dispatch and replay fields in the
         // native archive. Saving is only allowed between complete dispatches.
         std::optional<Event> pending;
@@ -700,6 +703,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             (options.submissions && progress.retired_submissions == options.submissions) ||
             (options.initialized && initialized))) {
             transfer(false);
+            if (options.stop_after_checkpoint) {
+                engine.profile_frame(progress.retired_submissions);
+                return;
+            }
             save_pending = false;
             // Continue this iteration, before incrementing events or selecting
             // a thread. No provider, retirement or wakeup runs a second time.
@@ -716,7 +723,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (pending_compute) resume_compute();
         if (parked) resume_graphics();
         if (menu.complete() || (options.skip_draw_flips && skipped == options.skip_draw_flips)) return;
-        if (options.observe && progress.calls >= options.observe) {
+        if (options.observing(progress.calls)) {
             ++progress.observed;
             progress.sequence.scalar(event.thread);
             progress.sequence.scalar(event.exit.trap_pc);
@@ -1012,6 +1019,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 progress.command_words = capture.commands.words.size();
                 if (options.until_submission) {
                     progress.submission = compute ? "compute" : "graphics";
+                    // Snapshot the verified root before resource collection,
+                    // chain replacement, queue publication or GPU retirement.
+                    if (options.command_root) {
+                        gpu::save_capture(options.command_root, gpu::encode_submission(capture));
+                        progress.saved = true;
+                    }
                     // Report startup CPU coverage at the paused boundary.
                     // Sequence zero precedes all retired or presented frames.
                     if (validation) engine.profile_frame(0);
@@ -1052,7 +1065,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 // A chain may replace the root command span during execution.
                 // Stage the root digest now, commit it only on acceptance.
                 std::optional<checkpoint::Hash> observed;
-                if (options.observe && progress.calls >= options.observe) {
+                if (options.observing(progress.calls)) {
                     observed.emplace(progress.commands);
                     observed->scalar(progress.guest_queue);
                     observed->scalar(progress.command_words);
@@ -1224,6 +1237,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     progress.first_opcode = 0;
                     progress.submission = "auxiliary";
                     if (options.until_submission) {
+                        if (options.command_root) throw std::runtime_error("unsupported_multi_submit_capture");
                         if (validation) engine.profile_frame(0);
                         return;
                     }
@@ -2023,7 +2037,23 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
                 return dependencies.emplace(name, std::move(*data)).first->second;
             return data;
         }, session_catalog(&objects));
+        std::array<uint8_t, 8> replay_guard;
         if (options.native_checkpoint) {
+            if (options.stop_after_checkpoint) {
+                // A fresh, private input for the comparison, shared by the
+                // launches. Never accept a diagnostic save on a normal load.
+                if (!std::cin.read(reinterpret_cast<char*>(replay_guard.data()), replay_guard.size()) ||
+                    std::cin.peek() != EOF)
+                    throw std::runtime_error("checkpoint_replay_input");
+                hash.string("headless-replay-v1");
+                hash.add(replay_guard.data(), replay_guard.size());
+                // Pin the loaded snapshots before adding the build-specific UUID.
+                auto inputs = hash;
+                for (auto value : application.user_defined_params) inputs.scalar(value);
+                std::cerr << "checkpoint_inputs_sha256=";
+                Progress::print_digest(inputs.finish());
+                std::cerr << '\n';
+            }
             native_identity(hash, options);
             hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
@@ -2046,7 +2076,8 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         engine = options.prepare_only ? cpu::preparation_engine() : cpu::native_arm64();
         if (!options.prepare_only) cpu::enable_scoped_vdivss(*engine);
         const auto layout = session_heap(options.extended_mappings, hash);
-        const auto startup = prepare_scoped_entry(*engine, plan, *image, objects, layout.arenas, &dependencies);
+        const auto startup = prepare_scoped_entry(*engine, plan, *image, objects, layout.arenas, &dependencies,
+                                                  options.stop_after_checkpoint ? &replay_guard : nullptr);
         dependencies.clear();
         services::ScopedProcess process;
         try {
@@ -2100,9 +2131,10 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             return 1;
         }
     }
-    if (options.observe) progress.report_trace();
+    if (options.observe || options.stop_after_checkpoint) progress.report_trace();
     if (!failure) {
         progress.print(options.prepare_only ? "prepared" :
+                       options.stop_after_checkpoint ? "checkpoint_saved" :
                        options.skip_draw_flips ? "skip_draw_complete" :
                        progress.menu.complete() ? "menu_probe_complete" : "submission_ready");
         return 0;

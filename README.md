@@ -223,7 +223,9 @@ large profile. It looks for prepared shaders in
 To save or restore a checkpoint, use a matching static worker with
 `--auto --native-checkpoint` and either `--checkpoint-load FILE` or
 `--checkpoint-save NEW_FILE --checkpoint-after-calls COUNT`. Saving
-continues the running session. Legacy reference-engine archives are unsupported.
+continues the running session by default. The [offline replay tool](docs/architecture/STATIC_REFERENCE.md)
+supplies a private diagnostic input and stops after a fresh headless save.
+Legacy reference-engine archives are unsupported.
 
 In the picker's Automatic window, the guest has fifteen minutes to complete
 its first frame. Each completed surface flip starts a fresh six-minute

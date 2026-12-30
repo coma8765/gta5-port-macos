@@ -117,6 +117,9 @@ local inputs. Keep generated workers out of source control.
 
 ## From guest instructions to ARM64
 
+Use the [offline reference and replay checks](STATIC_REFERENCE.md) to
+compare compiler changes separately from timed worker preparation.
+
 1. **Discover reachable instructions.** [`discover`][discover] starts at
    the entry, follows direct branch targets and keeps known continuations,
    including the return PC of an indirect call. It then considers metadata

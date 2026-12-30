@@ -187,7 +187,8 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
                                            std::span<const uint8_t> elf,
                                            const services::NativeObjects& objects,
                                            StartupHeap arenas = StartupHeap::extended,
-                                           const NativeDependencies* dependencies = nullptr) {
+                                           const NativeDependencies* dependencies = nullptr,
+                                           const std::array<uint8_t, 8>* replay_guard = nullptr) {
     using scoped_detail::check;
     const auto process = verify_native_process(plan, elf, {
         .indirect_environment = true, .eager_environment = true,
@@ -261,7 +262,8 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     engine.map(scoped_errno_address, page, 6);
     engine.write(scoped_errno_address, std::array<uint8_t, 4>{});
     std::array<uint8_t, 8> canary;
-    arc4random_buf(canary.data(), canary.size());
+    if (replay_guard) canary = *replay_guard;
+    else arc4random_buf(canary.data(), canary.size());
     engine.map(guard, page, 4);
     engine.write(guard, canary);
     PreparedStartup startup;

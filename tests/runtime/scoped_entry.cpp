@@ -50,6 +50,10 @@ void deadline_options() {
     parse({"--capture-submission", "packet"}, 360);
     parse({"--gpu-capture-dir", "output"}, 360);
     parse({"--stop-after-first-submission"}, 360);
+    parse({"--capture-command-root", "packet"}, 360);
+    parse({"--capture-command-root", "packet", "--capture-submission", "other"}, 0);
+    parse({"--stop-after-first-submission", "--capture-command-root", "packet"}, 0);
+    parse({"--capture-command-root", "packet", "--gpu-capture-dir", "dir"}, 0);
     parse({"--skip-draw-flips", "2"}, 360);
     parse({"--shader-library", "cache"}, 360, 360s);
     parse({"--shader-library", "cache", "--shader-requests", "new",
@@ -318,6 +322,13 @@ void mapping_options() {
     parse({"--checkpoint-save", "next", "--checkpoint-after-init"}, false);
     parse({"--native-checkpoint", "--checkpoint-load", "previous", flag}, false);
     parse({"--native-checkpoint", "--checkpoint-save", "next", "--checkpoint-after-init"}, true);
+    constexpr auto stop = "--stop-after-checkpoint";
+    parse({"--native-checkpoint", "--checkpoint-save", "next", "--checkpoint-after-calls", "5", stop}, true);
+    parse({stop}, false);
+    parse({"--native-checkpoint", "--checkpoint-load", "previous", stop}, false);
+    parse({"--native-checkpoint", "--checkpoint-save", "next", "--checkpoint-after-init", stop, stop}, false);
+    parse({"--native-checkpoint", "--checkpoint-save", "next", "--checkpoint-after-init",
+           "--checkpoint-observe-from", "1", stop}, false);
     parse({"--native-checkpoint", "--checkpoint-load", "previous", "--checkpoint-save", "next",
            "--checkpoint-after-submission", "7"}, true);
     for (auto trigger : {"--checkpoint-on-varied-flip", "--checkpoint-before-failure"})

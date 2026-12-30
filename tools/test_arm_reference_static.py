@@ -1,0 +1,131 @@
+"""End-to-end private record format using an entirely synthetic image."""
+import gzip
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import arm_native
+import arm_prebuild as pre
+import reference_static as ref
+
+
+class StaticReference(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.build = self.root / 'build'
+        self.build.mkdir()
+        (self.build / 'ps5_native_text').touch()
+        self.left, self.right = self.root / 'left', self.root / 'right'
+        self.options = SimpleNamespace(reference=self.left, candidate=self.right, control=None)
+        # Both arms target exact instruction boundaries. The final trap is
+        # discovered but must never appear in an executable span.
+        base = 0x101000000
+        files = [self.root / name for name in ('image', 'callbacks', 'tables', 'seeds')]
+        self.image = pre.Library(base, base, 'a' * 64, *files)
+        self.image.image.write_bytes(bytes.fromhex('48 83 c0 01 75 fa 0f 0b'))
+        self.image.seeds.write_text('test none\n')
+        self.image.callbacks.touch()
+        self.image.tables.touch()
+
+    def record(self, output, retained=None):
+        args = SimpleNamespace(output=output, retained=retained, wait=0, source=self.image.image,
+                               build_dir=self.build)
+        with patch.object(ref, 'host_lock', return_value=tempfile.TemporaryFile()), \
+                patch.object(ref.subprocess, 'check_output', return_value='a' * 40), \
+                patch.object(ref, 'extract', return_value=([self.image], 'fixture')):
+            return ref.capture(args)['counts'][0]
+
+    def test_equivalent_revision_and_retained_control(self):
+        pre.generate_images(self.root / 'program.hpp', self.image.image, self.image.base,
+                            self.image.entry, False, (), {}, [])
+        counts = self.record(self.left, self.root)
+        self.assertEqual([counts[k] for k in ('decoded', 'lowered', 'checked', 'ud2', 'sites')],
+                         [3, 2, 1, 1, 2])
+        self.record(self.right)
+        doc = ref.read(self.right)
+        doc['revision'] = 'f' * 40
+        (self.right / 'manifest.json').write_text(json.dumps(doc))
+        self.assertEqual(ref.compare(self.options)['status'], 'match')
+        with self.assertRaises(FileExistsError):
+            self.record(self.left)
+        owner = self.root / 'program.hpp'
+        owner.write_text(owner.read_text().replace('  {0x', '  {0y', 1))
+        with self.assertRaisesRegex(ref.Difference, 'retained owner'):
+            self.record(self.root / 'corrupt', self.root)
+
+    def test_first_difference_even_with_equal_counts(self):
+        self.record(self.left)
+        self.record(self.right)
+        for name, index, field, replacement in (
+                ('decode', 0, 3, []),                  # operands
+                ('decode', 1, 12, 'reverse'),         # branch arms
+                ('decode', 2, 8, 'int3'),             # checked exit kind
+                ('decode', 2, 0, self.image.base+7),   # checked exit PC
+                ('variants', 0, 1, 'absent-variant'),
+                ('resumes', 0, 1, 1)):                 # short-budget guard
+            with self.subTest(stream=name, index=index, field=field):
+                with gzip.open(self.left / '0' / (name + '.gz')) as file:
+                    rows = list(map(json.loads, file))
+                row = rows[index]
+                row[field] = row[field][::-1] if replacement == 'reverse' else replacement
+                path = self.right / '0' / (name + '.gz')
+                path.unlink()
+                metadata = ref.write_stream(self.right / '0', name, rows)
+                doc = ref.read(self.right)
+                doc['images'][0]['streams'][name] = metadata
+                (self.right / 'manifest.json').write_text(json.dumps(doc))
+                with self.assertRaisesRegex(ref.Difference, f'image 0, {name} record {index+1} differs'):
+                    ref.compare(self.options)
+                path.write_bytes((self.left / '0' / path.name).read_bytes())
+                (self.right / 'manifest.json').write_bytes((self.left / 'manifest.json').read_bytes())
+
+    def test_head_storage_order_is_incidental(self):
+        self.image.image.write_bytes(bytes.fromhex('75 02 eb 02 eb 00 ff e0'))
+        inventory = arm_native.inventory
+
+        def reversed_heads(*args, **kwargs):
+            blocks, spans, seen = inventory(*args, **kwargs)
+            self.assertGreater(len(blocks), 1)
+            return dict(reversed(blocks.items())), spans, seen
+
+        self.record(self.left)
+        with patch.object(arm_native, 'inventory', reversed_heads):
+            self.record(self.right)
+        self.assertEqual(ref.compare(self.options)['status'], 'match')
+
+    def test_no_cutoffs_or_changed_controls(self):
+        counts = self.record(self.left)
+        for key in ('invalid', 'skipped', 'capped', 'unsupported'):
+            with self.assertRaisesRegex(ref.Difference, key):
+                ref.validate(dict(counts, **{key: 1}))
+        for name in ref.PINS:
+            with self.assertRaisesRegex(ref.Difference, 'control changed'):
+                ref.validate(counts, name)
+        with self.assertRaisesRegex(ref.Difference, 'duplicate'):
+            ref.write_stream(self.root, 'variants', [(1, 'bridge'), (1, 'bridge')])
+
+    def test_damaged_or_partial_capture(self):
+        with self.assertRaisesRegex(ref.Difference, 'outside the build'):
+            self.record(self.build / 'private')
+        self.record(self.left)
+        self.record(self.right)
+        manifest = self.right / 'manifest.json'
+        doc = ref.read(self.right)
+        manifest.write_text(json.dumps(dict(doc, compiler={})))
+        with self.assertRaisesRegex(ref.Difference, 'provenance'):
+            ref.compare(self.options)
+        manifest.write_text(json.dumps(doc))
+        stream = self.right / '0/resumes.gz'
+        with gzip.open(stream, 'wb') as f:
+            f.write(b'')
+        with self.assertRaisesRegex(ref.Difference, 'resumes record 1'):
+            ref.compare(self.options)
+
+
+if __name__ == '__main__':
+    unittest.main()

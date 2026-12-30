@@ -12,12 +12,12 @@
 
 namespace ps5::runtime::live_profile {
 struct Checkpoints {
-    const char *load{}, *save{}, *capture{}, *gpu_directory{};
+    const char *load{}, *save{}, *capture{}, *gpu_directory{}, *command_root{};
     const char *shader_library{}, *shader_requests{}, *shader_exporter{}, *shader_store{};
     std::function<void(std::stop_token)> prepare_render;
     SessionRender render;
     uint64_t calls{}, submissions{};
-    bool native_checkpoint{}, initialized{}, until_submission{};
+    bool native_checkpoint{}, initialized{}, until_submission{}, stop_after_checkpoint{};
     uint64_t observe{};
     bool prepare_only{}, extended_mappings{}, validate_runtime{}, large_mappings{};
     MenuProbe menu;
@@ -43,6 +43,9 @@ struct Checkpoints {
     }
 
     bool enabled() const { return load || save || observe; }
+    bool observing(uint64_t completed) const {
+        return stop_after_checkpoint || (observe && completed >= observe);
+    }
     bool headless_only() const { return until_submission || skip_draw_flips || menu.enabled(); }
     int save_triggers() const {
         return initialized + !!calls + !!submissions;
@@ -94,6 +97,10 @@ struct Checkpoints {
                 continue;
             }
             if (flag == "--native-checkpoint" && !native_checkpoint) { native_checkpoint = true; continue; }
+            if (flag == "--stop-after-checkpoint" && !stop_after_checkpoint) {
+                stop_after_checkpoint = true;
+                continue;
+            }
             if (flag == "--checkpoint-after-init" && !initialized) { initialized = true; continue; }
             if (++i >= argc || !*argv[i]) return false;
             std::string_view arg(argv[i]);
@@ -107,7 +114,10 @@ struct Checkpoints {
             else if (flag == "--checkpoint-load" && !load) load = argv[i];
             else if (flag == "--gpu-capture-dir" && !gpu_directory) gpu_directory = argv[i];
             else if (flag == "--capture-submission" && !capture) capture = argv[i];
-            else {
+            else if (flag == "--capture-command-root" && !until_submission && !arg.starts_with("--")) {
+                command_root = argv[i];
+                until_submission = true;
+            } else {
                 uint64_t value{};
                 auto end = arg.data() + arg.size();
                 auto result = std::from_chars(arg.data(), end, value);
@@ -141,6 +151,8 @@ struct Checkpoints {
         if (large_mappings && (extended_mappings || enabled())) return false;
         // Native saves are one-shot, after a completed dispatcher iteration.
         if (native_checkpoint != bool(load || save)) return false;
+        // A replay observation covers the whole prefix of one fresh execution.
+        if (stop_after_checkpoint && (!save || load || observe)) return false;
         if (native_checkpoint && (explicit_native || extended_mappings || large_mappings ||
                                   capture || shader_library)) return false;
         // Checkpoint deadlines are relative to the unscaled host clock.
