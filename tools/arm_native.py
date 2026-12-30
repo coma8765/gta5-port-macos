@@ -618,7 +618,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         units.stream = units.image('resumes.hpp')
         units.parts.insert(0, units.stream)
         yield from Resumes(blocks, shortcuts, pages, predicted, dispatch_stats, lower, verified_ret,
-                           compact=compact).emit(shared_resume)
+                           compact=compact).emit(shared_resume, directory=units.table_directory)
         units.stream = units.owner
     if bridges:
         yield '#define PS5_ARM_PAGE_BRIDGES 1'

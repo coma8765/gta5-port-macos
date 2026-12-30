@@ -358,6 +358,15 @@ class LibraryInputs(unittest.TestCase):
             changed, = self.parse([dict(self.row, **field)])
             self.assertNotEqual(original, changed.identity())
 
+    def test_single_image_emits_resume_data(self):
+        for name in ('callbacks', 'tables'):
+            self.write(name, b'')
+        self.write('image', bytes.fromhex('90 eb 00 c3'))
+        arm_prebuild.generate_images(self.root / 'program.hpp', self.root / 'image',
+                                     BASE, BASE, False, (), {}, [])
+        self.assertTrue((self.root / 'sites.bin').read_bytes())
+        self.assertIn(f'_ps5_r{BASE}_sites:', (self.root / 'resume_data.s').read_text())
+
     def test_continuations_are_local_to_each_image(self):
         for name in ('callbacks', 'tables', '1.callbacks', '1.tables'):
             self.write(name, b'')
@@ -372,7 +381,14 @@ class LibraryInputs(unittest.TestCase):
             self.assertIn(directory / 'resumes.hpp', parts)
             self.assertIn(f'void r{base}(Machine&);', (directory / 'shared.hpp').read_text())
             self.assertIn(f', r{base}}}', (directory / 'entries.inc').read_text())
-            self.assertIn(f'void r{base}(Machine& m)', (directory / 'resumes.hpp').read_text())
+            resumes = (directory / 'resumes.hpp').read_text()
+            assembly = (directory / 'resume_data.s').read_text()
+            self.assertIn(f'void r{base}(Machine& m)', resumes)
+            for table in ('sites', 'values', 'pages', 'chunks'):
+                self.assertTrue((directory / f'{table}.bin').is_file())
+                symbol = f'ps5_r{base}_{table}'
+                self.assertIn(symbol, resumes)
+                self.assertIn(f'_{symbol}:', assembly)
 
     def test_checked_only_library_retains_identity(self):
         # UD2 has no native lowering. Only the main image must yield a graph.
@@ -386,6 +402,9 @@ class LibraryInputs(unittest.TestCase):
         header = self.root / 'program.hpp'
         arm_prebuild.generate_images(header, self.root / 'image', BASE, BASE, False, (), {}, images)
         self.assertTrue((self.root / '0/entries.inc').read_text())
+        self.assertFalse((self.root / '1/resumes.hpp').exists())
+        self.assertFalse((self.root / '1/resume_data.s').exists())
+        self.assertEqual(list((self.root / '1').glob('*.bin')), [])
         for name in ('entries.inc', 'spans.inc'):
             self.assertEqual((self.root / '1' / name).read_bytes(), b'')
         self.assertIn(f"library_{images[0].base},", header.read_text())

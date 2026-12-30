@@ -260,10 +260,11 @@ def compact_heads(blocks, graphs):
 class ImageUnits:
     """Route complete graph and block definitions to private C++ units."""
 
-    def __init__(self, files, pages=None, library=False):
+    def __init__(self, files, pages=None, library=False, *, table_directory=None):
         self.files = files
         self.pages = pages
         self.library = library
+        self.table_directory = table_directory
 
     def start(self, owner, blocks, graphs):
         self.owner = owner
@@ -319,7 +320,7 @@ def static_providers(callbacks, tables, frames):
 
 
 def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timings, frames=(),
-             pages=None, library=False):
+             pages=None, library=False, binary_tables=False):
     import arm_native
     original = sys.argv
     # The request-local instruction inventory is acyclic. Repeatedly scanning
@@ -334,7 +335,8 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timing
         with contextlib.redirect_stdout(sys.stderr):
             providers = static_providers(callbacks, tables, frames)
             with contextlib.ExitStack() as files:
-                units = ImageUnits(files, pages, library)
+                units = ImageUnits(files, pages, library,
+                                   table_directory=header.parent if binary_tables else None)
                 arm_native.main(seeds=seeds, providers=providers, units=units, timings=timings)
                 return [header, *(Path(out.name) for out in units.parts)]
     except (SystemExit, ValueError) as exc:
@@ -350,7 +352,7 @@ def generate_images(header, rx, base, entry, stats, seeds, timings, libraries, *
     stage = header.parent
     if not libraries:
         return generate(rx, base, entry, header, stats, stage / 'callbacks', stage / 'tables',
-                        seeds=seeds, timings=timings, frames=frames)
+                        seeds=seeds, timings=timings, frames=frames, binary_tables=True)
     pages, headers, ranges = [], [header], []
     discovery = 0
     with header.open('x') as owner:
@@ -365,7 +367,8 @@ def generate_images(header, rx, base, entry, stats, seeds, timings, libraries, *
             else:
                 callbacks, tables = stage / 'callbacks', stage / 'tables'
             parts = generate(rx, base, entry, directory / 'program.hpp', stats, callbacks,
-                             tables, seeds=seeds, timings=timings, frames=frames, pages=pages, library=bool(image))
+                             tables, seeds=seeds, timings=timings, frames=frames, pages=pages,
+                             library=bool(image), binary_tables=True)
             discovery += timings['discovery_ms']
             headers.extend(parts[1:])
             ranges.append((base, index))
@@ -498,6 +501,19 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
         return elapsed(begin)
 
     owner, *times = compile_headers(headers, compile_unit, result)
+    objects = [path.with_suffix('.o') for path in headers]
+    # Assemble serially after the C++ jobs release their memory. Resolve
+    # .incbin relative to each private image directory, including libraries.
+    for path in headers:
+        if path.name != 'resumes.hpp':
+            continue
+        obj = path.with_name('resume_data.o')
+        command = compile_args.copy()
+        command[command.index(macro)] = '-Qunused-arguments'
+        command[command.index(str(ROOT / 'src/cpu/arm_native.cpp'))] = 'resume_data.s'
+        command[command.index('-o') + 1] = str(obj)
+        run(command, path.parent, 'static_compile_failed')
+        objects.append(obj)
     images = [t for t, path in zip(times, headers[1:]) if path.name != 'resumes.hpp']
     resumes = [t for t, path in zip(times, headers[1:]) if path.name == 'resumes.hpp']
     result.update(owner_ms=owner, slowest_resume_ms=max(resumes, default=0),
@@ -507,7 +523,7 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
     link = link.copy()
     link[link.index('-o') + 1] = str(worker)
     index = link.index('-o')
-    link[index:index] = [str(path.with_suffix('.o')) for path in headers]
+    link[index:index] = list(map(str, objects))
     run(link, build, 'static_link_failed')
     result['link_ms'] = elapsed(start)
     start = time.monotonic_ns()
