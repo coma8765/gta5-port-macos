@@ -30,6 +30,9 @@ flowchart TD
     F -->|Progress| D
 ```
 
+For isolated preparation measurements and warm-hit checks, use the
+[cold-build audit](COLD_BUILD_AUDIT.md).
+
 ## Selection and launch
 
 [Static launch is opt-in][config]. Use a clean macOS arm64 Release build

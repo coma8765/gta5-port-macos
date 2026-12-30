@@ -1,0 +1,167 @@
+"""Private provenance for a single path-only arm_prebuild child."""
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import arm_prebuild as prebuild
+import cold_commands
+from cold_stages import Clock
+
+
+def require(condition):
+    if not condition:
+        raise ValueError('invalid cold provenance')
+
+
+def files(directory):
+    """Never follow links or admit shared objects through hard links."""
+    for path in directory.rglob('*'):
+        if path.is_dir():
+            prebuild.private(path)
+        else:
+            prebuild.private(path, directory=False)
+            yield path
+
+
+class Audit:
+    def __init__(self, build, phase):
+        self.build, self.phase = build, phase
+        self.clock = Clock()
+        self.artifacts = {}
+        self.invocations = []
+        self.spawned = []
+        self.signed = None
+        # Check actual subprocess launches too, including on the warm path.
+        sys.addaudithook(self.observe)
+
+    def observe(self, event, args):
+        if event == 'subprocess.Popen':
+            self.spawned.append(list(map(str, args[1])))
+
+    def extracted(self, stage, recipe):
+        self.stage = stage
+        self.recipe = recipe
+        self.record('extract', files(stage))
+        require(all(name in ('image', 'callbacks', 'tables', 'seeds') or
+                    name.startswith('libraries/') for name in self.artifacts))
+
+    def record(self, origin, paths):
+        for path in paths:
+            name = str(path.relative_to(self.stage))
+            require(name not in self.artifacts)
+            self.artifacts[name] = dict(origin=origin, sha256=prebuild.digest(path))
+
+    def generated(self, headers):
+        require(self.phase == 'cold')
+        # Derive the link inventory before a single compile has run. Resume
+        # tables are assembled separately from their executable handlers.
+        inputs = [p for p in files(self.stage) if str(p.relative_to(self.stage)) not in self.artifacts]
+        require(all(p.suffix in ('.hpp', '.inc', '.bin', '.s') for p in inputs))
+        self.record('generate', inputs)
+        sources = [*headers, *(h.with_name('resume_data.s') for h in headers if h.name == 'resumes.hpp')]
+        self.units = {p.with_suffix('.o'): p for p in sources}
+        require(len(sources) == len(self.units) and set(sources) <= set(inputs))
+        require({p for p in inputs if p.name.startswith('image') or p.name in
+                 ('resumes.hpp', 'resume_data.s')} == set(sources[1:]))
+
+    def compile(self, command, cwd):
+        obj = Path(command[command.index('-o') + 1])
+        source = self.units[obj]
+        require(cwd == (source.parent if source.suffix == '.s' else self.build))
+        effective = cold_commands.check_compile(self.recipe, command, source)
+        require(not os.path.lexists(obj))
+        prebuild.run(effective, cwd, 'static_compile_failed')
+        prebuild.private(obj, directory=False)
+        require(obj.stat().st_size > 0)
+        self.record('assemble' if source.suffix == '.s' else 'compile', [obj])
+        self.invocations.append(effective)
+
+    def link(self, command, cwd):
+        require(cwd == self.build and not os.path.lexists(self.stage / 'ps5_live'))
+        effective = cold_commands.check_link(self.recipe, command, list(self.units), self.stage / 'ps5_live')
+        # A miss is insufficient. Every object must have a producer in this
+        # attempt, and its bytes must still match at the point of consumption.
+        for obj in self.units:
+            require(self.artifacts[str(obj.relative_to(self.stage))]['origin'] in ('compile', 'assemble'))
+        for name, row in self.artifacts.items():
+            path = self.stage / name
+            prebuild.private(path, directory=False)
+            require(row['sha256'] == prebuild.digest(path))
+        prebuild.run(effective, cwd, 'static_link_failed')
+        self.invocations.append(effective)
+        self.record('link', [self.stage / 'ps5_live'])
+
+    def before_sign(self, worker):
+        prebuild.private(worker, directory=False)
+        require(worker == self.stage / 'ps5_live'
+                and self.artifacts['ps5_live']['sha256'] == prebuild.digest(worker))
+
+    def warm_hit(self):
+        require(not self.clock.events)
+        require({str(p.relative_to(self.stage)) for p in files(self.stage)} == self.artifacts.keys())
+
+    def finish(self, worker):
+        warm = self.phase == 'warm'
+        require(warm == (self.signed is None) == (not self.invocations))
+        inspect, = [cmd for cmd in self.spawned if cmd[0] == str(self.build / 'ps5_native_text')]
+        expected = [inspect, [prebuild.CODESIGN, '--verify', '--strict',
+                              str(worker if warm else self.stage / 'ps5_live')]]
+        if not warm:
+            require(self.artifacts['ps5_live']['origin'] == 'link'
+                    and len(self.invocations) == len(self.units) + 1)
+            expected.extend([['/usr/bin/vm_stat'], *self.invocations,
+                             [prebuild.CODESIGN, '--force', '--sign', '-', '--options', 'runtime',
+                              '--entitlements', str(prebuild.ROOT / 'experiments/cpu/entitlements.plist'),
+                              str(self.stage / 'ps5_live')]])
+        require(Counter(map(tuple, expected)) == Counter(map(tuple, self.spawned)))
+        receipt = dict(events=self.clock.finish(), inputs=self.artifacts, commands=self.spawned,
+                       signed_sha256=self.signed)
+        with (self.build / (self.phase + '.json')).open('x') as stream:
+            json.dump(receipt, stream)
+
+
+def expected_key(build, source, env, lease, identity, receipt):
+    """Re-extract into an unrelated empty directory without consulting the cache."""
+    with tempfile.TemporaryDirectory(dir=build.parent) as tmp:
+        stage = Path(tmp)
+        image = stage / 'image'
+        run = subprocess.run([build / 'ps5_native_text', source, image,
+                              '--callbacks', stage / 'callbacks', '--tables', stage / 'tables',
+                              '--seeds', stage / 'seeds', '--libraries', stage / 'libraries'],
+                             cwd=build, env=env, pass_fds=(lease.fileno(),), capture_output=True, check=True)
+        base, entry = map(int, run.stdout.split())
+        libraries = prebuild.read_libraries(stage / 'libraries', base, image.stat().st_size)
+        extracted = {str(p.relative_to(stage)): prebuild.digest(p) for p in files(stage)}
+        require(extracted == {name: row['sha256'] for name, row in receipt['inputs'].items()
+                              if row['origin'] == 'extract'})
+        inputs = [identity, base, entry, *(extracted[k] for k in ('image', 'callbacks', 'tables', 'seeds'))]
+        if libraries:
+            inputs.append([image.identity() for image in libraries])
+        return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+
+
+def verify(build, key, stdout, signed):
+    """Prove publication and strict signature independently of prebuild.valid()."""
+    cache = build / '.arm-static'
+    slot = cache / key
+    worker, manifest = slot / 'ps5_live', slot / 'manifest.json'
+    require(stdout == str(worker) + '\n')
+    for path in (build, cache, slot):
+        prebuild.private(path)
+    require(set(cache.iterdir()) == {slot, cache / (key + '.lock')})
+    require(set(slot.iterdir()) == {worker, manifest})
+    for path in (worker, manifest, cache / (key + '.lock')):
+        prebuild.private(path, directory=False)
+    info = worker.stat()
+    require(info.st_mode & 0o7777 == 0o700 and info.st_size > 0)
+    require(manifest.stat().st_size <= 512 and manifest.stat().st_mode & 0o7777 == 0o600)
+    require(manifest.read_bytes() == json.dumps(dict(key=key, sha256=signed)).encode())
+    require(signed == prebuild.digest(worker))
+    prebuild.run([prebuild.CODESIGN, '--verify', '--strict', worker], slot, 'invalid signature')
+    return dict(key=key, path=str(worker), sha256=signed, device=info.st_dev, inode=info.st_ino,
+                mtime_ns=info.st_mtime_ns, ctime_ns=info.st_ctime_ns)

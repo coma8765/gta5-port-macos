@@ -143,8 +143,10 @@ class Resumes:
                 sites.extend(_SITE.pack(i.address - base, end - i.address, *cache[code]))
         return base, sites, values, functions
 
-    def emit(self, name, *, directory=None):
+    def emit(self, name, *, directory=None, mark=lambda stage: None):
+        mark('planning')
         base, sites, values, functions = self._plan()
+        mark('data')
         if not sites:
             return
 
@@ -160,6 +162,7 @@ class Resumes:
         yield f'static constexpr unsigned rank_size = {_RANK.size};'
         yield f'static constexpr uint64_t base = {literal(base)};'
         yield f'static constexpr unsigned count = {len(sites) // _SITE.size};'
+        mark('executable')
         yield """
 static_assert(std::endian::native == std::endian::little);
 struct Site { uint32_t offset, bytes, body, args; };
@@ -187,10 +190,12 @@ static Block advance(Machine&, unsigned);
                 yield '  auto* const regs = m.r;'
             yield '  ' + body.strip().replace('\n', '\n  ')
             yield '}'
+        mark('data')
         yield 'static constexpr Block (*steps[])(Machine&, unsigned) = {'
         for number in functions.values():
             yield f'  step{number},'
         yield '};'
+        mark('executable')
         yield """
 // A linear successor is linked only within the same admitted block.
 static Block advance(Machine& m, unsigned pos) {
@@ -233,3 +238,4 @@ static Block start(Machine& m) {
 """
         yield '        ' + native_region.tail('next', self.dispatch_stats)
         yield '    }\n}'
+        mark('data')
