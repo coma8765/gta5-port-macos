@@ -78,6 +78,7 @@ Extraction and scoped startup use the same aligned placement for each PRX.
 The loader accounts for zero-fill, page rounding and no-access segments before
 assigning export addresses. It leaves room for the larger secondary heap so a
 worker can run with either heap size. The session maps only its selected size.
+The loader reserves the 4 KiB locale page only when a binding needs it.
 The main thread's 4 KiB control page at FS is always reserved. Once the
 loader knows the full module list, it packs the TLS templates below FS in
 module order and reserves the resulting page-rounded extent. A binding to

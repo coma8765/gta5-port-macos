@@ -25,6 +25,8 @@ inline constexpr uint64_t secondary_bytes(StartupHeap arenas) {
 }
 
 namespace scoped_detail {
+inline constexpr loader::AddressRange locale_page{locale_base, locale_base + page};
+
 inline constexpr loader::AddressRange main_tls_templates(uint64_t pages) {
     return {scoped_fs - pages, scoped_fs};
 }
@@ -35,7 +37,7 @@ inline void reserve_runtime(StartupHeap arenas, uint64_t tls_pages, bool locale,
     const auto tls = main_tls_templates(tls_pages);
     reserve(tls.start, tls.end + loader::NativeTls::page, "main_tls");
     reserve(guard, guard + page, "guard");
-    if (locale) reserve(locale_base, locale_base + page, "locale");
+    if (locale) reserve(locale_page.start, locale_page.end, "locale");
     reserve(scoped_errno_address, scoped_errno_address + page, "errno");
     reserve(object_base, object_base + services::NativeObjects::extent, "native_objects");
     reserve(traps, traps + 4 * page, "service_traps");

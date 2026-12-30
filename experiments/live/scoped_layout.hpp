@@ -45,6 +45,7 @@ inline std::vector<loader::AddressRange> selected_reservations(const loader::Pla
     // can grow the aligned templates below FS into an earlier PRX.
     const auto tls = loader::native_tls_layout(plan.modules, scoped_fs);
     if (tls.pages) ranges.push_back(main_tls_templates(tls.pages));
+    if (needs_locale(plan)) ranges.push_back(locale_page);
     if (needs_defaults(plan))
         reserve_defaults([&](uint64_t start, uint64_t end, const char*) { ranges.push_back({start, end}); });
     return ranges;
