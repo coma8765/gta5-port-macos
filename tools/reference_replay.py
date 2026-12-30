@@ -46,10 +46,22 @@ def selection(path):
     return fingerprint(report['executable_sha256'])
 
 
+def stimulus(path):
+    """Create once per comparison, separately from all evidence and workers."""
+    if not path.exists():
+        with open(path, 'xb', opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
+            out.write(os.urandom(8))
+    require(not path.is_symlink() and path.is_file() and path.stat().st_uid == os.getuid()
+            and not path.stat().st_mode & 0o077 and path.stat().st_size == 8,
+            'expected a private replay input')
+    return path.read_bytes()
+
+
 def capture(args):
     root = args.output.resolve()
-    require(not root.is_relative_to(Path(__file__).resolve().parents[1]) and
-            not root.is_relative_to(args.source.resolve()), 'choose private output outside the source trees')
+    for path in (root, args.stimulus.resolve()):
+        require(not path.is_relative_to(Path(__file__).resolve().parents[1]) and
+                not path.is_relative_to(args.source.resolve()), 'choose private output outside the source trees')
     trigger = 'calls' if args.calls is not None else 'submission'
     count = args.calls if trigger == 'calls' else args.submissions
     require(0 < count < 2**64 and re.fullmatch(r'[a-f0-9]{40}(?:[a-f0-9]{24})?', args.revision),
@@ -57,10 +69,11 @@ def capture(args):
     env = {k: v for k, v in os.environ.items() if not k.startswith(('PS5_', 'DYLD_'))}
     worker, source = args.worker.resolve(strict=True), args.source.resolve(strict=True)
     with host_lock(wait=args.wait) as lease:
+        seed = stimulus(args.stimulus)
         root.mkdir(mode=0o700)
 
-        def run(command, **kwargs):
-            subprocess.run(command, env=env, stdin=subprocess.DEVNULL,
+        def run(command, *, data=b'', **kwargs):
+            subprocess.run(command, env=env, input=data,
                            pass_fds=(lease.fileno(),), timeout=480, check=True, **kwargs)
 
         run(['/usr/bin/codesign', '--verify', '--strict', worker],
@@ -68,7 +81,7 @@ def capture(args):
         # Directory inputs are bound by the exact loaded module snapshots in
         # the worker. Avoid traversing assets that were never opened.
         package = digest(source) if source.is_file() else None
-        inputs = dict(package=package, worker=digest(worker), runs=[])
+        inputs = dict(package=package, worker=digest(worker), stimulus=sha256(seed).hexdigest(), runs=[])
         with (root / 'inspect.json').open('xb') as out:
             run([args.ps5run, 'inspect', source, '--json'], stdout=out, stderr=subprocess.DEVNULL)
         executable = selection(root / 'inspect.json')
@@ -80,7 +93,7 @@ def capture(args):
             with (path / 'stdout.log').open('xb') as out, (path / 'stderr.log').open('xb') as err:
                 run([worker, source, '--auto', '--native-checkpoint', '--stop-after-checkpoint',
                      '--checkpoint-save', path / 'guest.ps5state', '--checkpoint-after-' + trigger,
-                     str(count)], stdout=out, stderr=err)
+                     str(count)], data=seed, stdout=out, stderr=err)
             require(digest(worker) == inputs['worker'], 'worker changed during capture')
             inputs['runs'].append(evidence(path))
         require(not package or package == digest(source), 'package changed during capture')
@@ -187,6 +200,7 @@ def read_pair(root):
             re.fullmatch(r'[a-f0-9]{40}(?:[a-f0-9]{24})?', inputs['revision']) and
             type(inputs['count']) is int and 0 < inputs['count'] < 2**64, 'invalid capture identity')
     fingerprint(inputs['worker'])
+    fingerprint(inputs['stimulus'])
     if inputs['package'] is not None:
         fingerprint(inputs['package'])
     first, second = root / '1', root / '2'
@@ -220,7 +234,7 @@ def verify(args):
     candidate = read_pair(args.candidate)
     require(len({r['stderr'] for p in (control, candidate) for r in p['inputs']['runs']}) == 4,
             'reused observation')
-    for key in ('package', 'executable', 'inspection', 'trigger', 'count'):
+    for key in ('package', 'executable', 'inspection', 'stimulus', 'trigger', 'count'):
         require(control['inputs'][key] == candidate['inputs'][key], 'unmatched ' + key)
     for key, value in control['observation'].items():
         if value != candidate['observation'][key]:
@@ -234,7 +248,7 @@ def main(argv=None):
     modes = parser.add_subparsers(required=True)
     record = modes.add_parser('capture', help='run one signed worker twice under the benchmark lock')
     record.set_defaults(action=capture)
-    for flag in ('worker', 'source', 'output', 'ps5run'):
+    for flag in ('worker', 'source', 'output', 'ps5run', 'stimulus'):
         record.add_argument('--' + flag, type=Path, required=True)
     record.add_argument('--revision', required=True)
     record.add_argument('--wait', type=float, default=0, help='maximum lock wait in seconds')

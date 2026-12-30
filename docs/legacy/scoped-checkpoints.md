@@ -82,7 +82,11 @@ The window accepts only a load. Keep saves, observation and GPU capture
 headless. Input starts after owner admission and full archive validation,
 as described above. A failed controller reset aborts the continuation.
 
-A native save publishes once and **continues**. Check stderr for
+A native save publishes once and **continues** by default. A fresh headless
+save through [the replay tool](../architecture/STATIC_REFERENCE.md)
+uses `--stop-after-checkpoint` with eight private input bytes on stdin.
+It observes the whole prefix and exits immediately after saving. It cannot
+also load state or select a later observation boundary. Check stderr for
 `checkpoint_save_ms` and the absolute call and event counts. The final
 status describes the actual run, including a later failure. A requested
 boundary must be after initialization, a service count, or a synchronous

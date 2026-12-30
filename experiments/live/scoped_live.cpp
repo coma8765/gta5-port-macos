@@ -2030,8 +2030,16 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
                 return dependencies.emplace(name, std::move(*data)).first->second;
             return data;
         }, session_catalog(&objects));
+        std::array<uint8_t, 8> replay_guard;
         if (options.native_checkpoint) {
             if (options.stop_after_checkpoint) {
+                // A fresh, private input for the comparison, shared by the
+                // launches. Never accept a diagnostic save on a normal load.
+                if (!std::cin.read(reinterpret_cast<char*>(replay_guard.data()), replay_guard.size()) ||
+                    std::cin.peek() != EOF)
+                    throw std::runtime_error("checkpoint_replay_input");
+                hash.string("headless-replay-v1");
+                hash.add(replay_guard.data(), replay_guard.size());
                 // Pin the loaded snapshots before adding the build-specific UUID.
                 auto inputs = hash;
                 for (auto value : application.user_defined_params) inputs.scalar(value);
@@ -2061,7 +2069,8 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         engine = options.prepare_only ? cpu::preparation_engine() : cpu::native_arm64();
         if (!options.prepare_only) cpu::enable_scoped_vdivss(*engine);
         const auto layout = session_heap(options.extended_mappings, hash);
-        const auto startup = prepare_scoped_entry(*engine, plan, *image, objects, layout.arenas, &dependencies);
+        const auto startup = prepare_scoped_entry(*engine, plan, *image, objects, layout.arenas, &dependencies,
+                                                  options.stop_after_checkpoint ? &replay_guard : nullptr);
         dependencies.clear();
         services::ScopedProcess process;
         try {

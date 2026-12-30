@@ -26,8 +26,8 @@ PINS = {
     'pathless': dict(decoded=23225320, lowered=23168942, heads=4744917, continuations=3200985,
                      spans=410649, sites=22971244, checked=56378, ud2=52549, int3=3803, cpuid=15, int=11,
                      bodies=71153),
-    'animal-well': dict(decoded=509855, lowered=508085, continuations=52244,
-                        checked=1770, ud2=1769, cpuid=1),
+    'animal-well': dict(decoded=509855, lowered=508085, heads=79219, continuations=52244,
+                        spans=7208, sites=502999, checked=1770, ud2=1769, cpuid=1, bodies=2295),
 }
 
 

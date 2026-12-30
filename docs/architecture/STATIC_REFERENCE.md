@@ -84,14 +84,22 @@ start fresh with the same selection and no saved state. Capture takes the
 exclusive project benchmark lease. The normal checkpoint save continues
 execution unless the diagnostic stop is explicitly selected.
 
+Use a new private `--stimulus` file per comparison. The capture tool creates
+it once, then passes the same eight random bytes to each diagnostic launch
+on standard input. This fixes the guest stack guard as an input, preserving
+byte comparisons even when the guest copies it. Keep this file separately
+from the records and reuse it for the candidate. The worker never opens a
+reference. Ordinary launches always generate a fresh guard and cannot load
+these diagnostic archives.
+
 ```sh
 python3 -B tools/reference_replay.py capture --worker "$WORKER" \
   --ps5run "$BUILD/ps5run" --source "$SOURCE" --revision "$REVISION" \
-  --calls 32 --output "$PRIVATE/replay" --wait 600
+  --stimulus "$PRIVATE/input" --calls 32 --output "$PRIVATE/replay" --wait 600
 python3 -B tools/reference_replay.py freeze "$PRIVATE/replay"
 python3 -B tools/reference_replay.py capture --worker "$CANDIDATE" \
   --ps5run "$OTHER_BUILD/ps5run" --source "$SOURCE" --revision "$OTHER_REVISION" \
-  --calls 32 --output "$PRIVATE/repeat" --wait 600
+  --stimulus "$PRIVATE/input" --calls 32 --output "$PRIVATE/repeat" --wait 600
 python3 -B tools/reference_replay.py verify "$PRIVATE/replay" "$PRIVATE/repeat"
 ```
 

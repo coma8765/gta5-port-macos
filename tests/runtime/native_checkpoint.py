@@ -10,7 +10,8 @@ import tempfile
 def run(command, status, **settings):
     env = {k: v for k, v in os.environ.items() if not k.startswith(('PS5_', 'DYLD_'))}
     env.update(PS5_FEX_TIMING='1', **settings)
-    p = subprocess.run(command, env=env, text=True, capture_output=True, timeout=180)
+    stimulus = 'testonly' if '--stop-after-checkpoint' in command else None
+    p = subprocess.run(command, env=env, text=True, input=stimulus, capture_output=True, timeout=180)
     assert p.returncode == status, (p.returncode, p.stderr[-1600:], p.stdout[-600:])
     return p
 

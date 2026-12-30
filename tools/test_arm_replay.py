@@ -20,6 +20,7 @@ class ReplayTest(unittest.TestCase):
         self.source.mkdir()
         self.args = SimpleNamespace(worker=self.worker, source=self.source, ps5run='inspect',
                                     wait=0, calls=5, submissions=None, revision='a' * 40,
+                                    stimulus=self.root / 'input',
                                     control=self.root / 'control', candidate=self.root / 'candidate')
         self.runs = 0
 
@@ -37,6 +38,8 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(env['PS5_SELECTED_EXECUTABLE_SHA256'], 'e' * 64)
             self.assertEqual(env['PS5_FEX_TIMING'], '1')
             self.assertEqual(command[0], self.worker)
+            self.assertEqual(kwargs['input'], self.args.stimulus.read_bytes())
+            self.assertEqual(len(kwargs['input']), 8)
             self.assertIn('--stop-after-checkpoint', command)
             self.runs += 1
             seq = self.args.submissions or 0
@@ -85,6 +88,17 @@ class ReplayTest(unittest.TestCase):
         self.args.candidate = self.args.control
         with self.assertRaisesRegex(replay.Inconclusive, 'reused'):
             replay.verify(self.args)
+
+    def test_changed_stimulus(self):
+        self.capture(self.args.control)
+        replay.freeze(self.args)
+        self.args.stimulus = self.root / 'other-input'
+        self.capture(self.args.candidate)
+        with self.assertRaisesRegex(replay.Inconclusive, 'unmatched stimulus'):
+            replay.verify(self.args)
+        self.args.stimulus.write_bytes(b'')
+        with self.assertRaisesRegex(replay.Inconclusive, 'private replay input'):
+            self.capture(self.root / 'bad')
 
     def test_changed_command_and_zero_submissions(self):
         self.args.calls, self.args.submissions = None, 1

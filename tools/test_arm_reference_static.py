@@ -33,6 +33,7 @@ class StaticReference(unittest.TestCase):
                                build_dir=self.root)
         (self.root / 'ps5_native_text').touch()
         with patch.object(ref, 'host_lock', return_value=tempfile.TemporaryFile()), \
+                patch.object(ref.subprocess, 'check_output', return_value='a' * 40), \
                 patch.object(ref, 'extract', return_value=([self.image], 'fixture')):
             return ref.capture(args)['counts'][0]
 
