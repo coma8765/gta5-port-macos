@@ -18,6 +18,7 @@ inline constexpr std::array<std::string_view, 4> audio_in_nids{
 inline constexpr std::array<std::string_view, 8> browser_nids{
     "jqb7HntFQFc", "FraP7debcdg", "O7dIZQrwVFY", "h1dR-t5ISgg",
     "PSK+Eik919Q", "vCaW0fgVQmc", "Cya+jvTtPqg", "ocHtyBwHfys"};
+inline constexpr std::array<std::string_view, 1> browser_cookie_nids{"TZnDVkP91Rg"};
 
 class ScopedPeripherals {
     bool initialized{}, opened{}, pending{};
@@ -38,9 +39,9 @@ class ScopedPeripherals {
     static bool clear(std::span<const uint8_t> bytes) {
         return std::ranges::all_of(bytes, [](uint8_t b){ return b==0; });
     }
-    static bool address_string(cpu::GuestMemory& m, uint64_t address) {
+    static bool nonempty_text(cpu::GuestMemory& m, uint64_t address, size_t limit) {
         std::array<uint8_t,1> ch{};
-        for (unsigned i=0; i<256 && i<=UINT64_MAX-address; ++i) {
+        for (size_t i=0; i<limit && i<=UINT64_MAX-address; ++i) {
             if (!read(m,address+i,ch)) return false;
             if (!ch[0]) return i!=0;
         }
@@ -132,6 +133,16 @@ class ScopedPeripherals {
         if (!status) return uninitialized;
         if (nid==terminate) { status=0; dialog_open=false; return 0; }
         if (nid==close) { dialog_open=false; return 0x80b8000b; }
+        if (nid==browser_cookie_nids.front()) {
+            // The offline dialog checks cookie arguments but retains no text.
+            if (dialog_open) return 0x80b80006;
+            std::array<uint8_t,280> param{};
+            if (!read(m,r.rdi,param)) return fault;
+            if (field(param,0)!=param.size() || !clear(std::span(param).subspan(24)) ||
+                !nonempty_text(m,field(param,8),2048) || !nonempty_text(m,field(param,16),4096))
+                return invalid;
+            return 0;
+        }
         if (nid==reset) {
             if (!r.rdi) return fault;
             if (dialog_open) return 0x80b80006;
@@ -146,7 +157,7 @@ class ScopedPeripherals {
             bool found=false;
             for (unsigned i=0;i<20;++i) {
                 if (auto address=field(list,8+8*i)) {
-                    if (!address_string(m,address)) return invalid;
+                    if (!nonempty_text(m,address,256)) return invalid;
                     found=true;
                 }
             }
@@ -168,7 +179,7 @@ public:
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& mem, const cpu::Registers& r) {
         if (std::ranges::count(mouse_nids,nid)) return mouse(nid,mem,r);
         if (std::ranges::count(audio_in_nids,nid)) return audio(nid,mem,r);
-        if (std::ranges::count(browser_nids,nid)) return browser(nid,mem,r);
+        if (std::ranges::count(browser_nids,nid) || nid==browser_cookie_nids.front()) return browser(nid,mem,r);
         throw std::runtime_error("unsupported_scoped_peripheral");
     }
 };

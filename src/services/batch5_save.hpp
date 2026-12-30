@@ -22,11 +22,11 @@ template<class T> bool write(Memory& m, uint64_t p, const T& v) {
     return valid(p,sizeof(v)) && m.write(p,{reinterpret_cast<const uint8_t*>(&v),sizeof(v)}) == cpu::CopyResult::ok;
 }
 
-// Stage at most three disjoint outputs. A protected later output must not
+// Stage at most four disjoint outputs. A protected later output must not
 // leave a partial transfer in an earlier one. The guest is paused throughout.
 class Outputs {
     struct Part { uint64_t at{}; std::span<const uint8_t> data; Bytes old; };
-    std::array<Part,3> parts{};
+    std::array<Part,4> parts{};
     size_t count{};
     Memory& memory;
 public:
@@ -160,7 +160,6 @@ public:
     }
     uint32_t dispatch(unsigned op,Memory& m,const Regs& r,bool ready) {
         Request q{};
-        if (op==222) return r.rsi ? missing : invalid;
         if (!r.rdi) return invalid;
         if (op==229) {
             // Sync takes only (user, slot). Set writes through to this

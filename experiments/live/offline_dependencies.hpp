@@ -21,7 +21,7 @@ inline void add_offline_dependencies(loader::LinkOptions& options) {
                       "libSceNet", "libSceNetCtl", "libSceNpAuth", "libSceNpCommerce",
                       "libSceNpManager", "libSceNpSessionSignaling", "libSceNpTrophy2",
                       "libSceNpWebApi2", "libScePlayerInvitationDialog", "libSceShare",
-                      "libSceVoiceQoS", "libSceWebBrowserDialog"})
+                      "libSceVoiceQoS", "libSceVrSetupDialog", "libSceWebBrowserDialog"})
         add(name, name, name);
     add("libSceAjm.native", "libSceAjm", "libSceAjm");
     add("libSceAvPlayer.native", "libSceAvPlayer", "libSceAvPlayer", 0x100);
@@ -37,7 +37,10 @@ inline void add_offline_dependencies(loader::LinkOptions& options) {
 inline void extend_scoped_dependencies(loader::LinkOptions& options) {
     using loader::NativeStartup;
     for (auto& dep : options.native_dependencies) {
-        if (dep.dependency == "libSceMouse.prx" || dep.dependency == "libSceRtc.prx")
+        // Plugins may declare a library without referencing it. The loader
+        // still verifies both namespace IDs, their versions and the ABI.
+        if (dep.dependency == "libSceMouse.prx" || dep.dependency == "libSceRtc.prx" ||
+            dep.dependency == "libSceUserService.prx" || dep.dependency == "libSceCommonDialog.prx")
             dep.allow_unused = true;
         if (dep.startup == NativeStartup::offline_unused &&
             (dep.module == "libSceIme" || dep.module == "libSceRandom" || dep.module == "libSceContentExport")) {

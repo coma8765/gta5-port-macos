@@ -27,13 +27,15 @@ inline constexpr std::array<std::string_view, 6> scoped_signaling_extra_nids{
     "r4XacqHvkn4", "cQkBH-pXhF0", "Z9Q9LzQDXf0", "yJw2m6UWDYU", "n1fn2KFeLDA", "aBuX0PX-T7I"
 };
 inline constexpr std::array<std::string_view, 3> scoped_rudp_nids{"amuBfI-AQc4", "SUEVes8gvmw", "3hBvwqEwqj8"};
-inline constexpr std::array<std::string_view, 1> scoped_error_extra_nids{"M2ZF-ClLhgY"};
+inline constexpr std::array<std::string_view, 3> scoped_error_extra_nids{
+    "M2ZF-ClLhgY", "WWiGuh9XfgQ", "9XAxK2PMwk8"};
 
 // AnyPS5 7251c7a8, the corresponding Export.cpp and include/Api.hpp files.
 // No network, microphone, UI, or host device access. The
 // caller gates module availability and calls reset on the final unload.
 class ScopedOptional {
-    bool stream_ready{}, error_ready{}, voice_ready{};
+    bool stream_ready{}, voice_ready{};
+    uint32_t error_status{};
     static constexpr uint32_t invalid_stream = 0x80a00002, stream_duplicate = 0x80a00003,
                               stream_uninitialized = 0x80a00004;
 
@@ -123,7 +125,6 @@ class ScopedOptional {
         }
     } signaling;
 
-    bool error_open{};
     struct Voice {
         uint32_t limit{};
         bool local{};
@@ -212,14 +213,14 @@ class ScopedOptional {
     } voice;
 
 public:
-    template<class A> void checkpoint(A& ar) { ar(stream_ready, error_ready, voice_ready, signaling, voice, error_open, rudp); }
+    template<class A> void checkpoint(A& ar) { ar(stream_ready, voice_ready, error_status, signaling, voice, rudp); }
 
     void reset(uint64_t module_id) {
         if (module_id == 0x1b) { voice_ready = false; voice = {}; }
         if (module_id == 0x81) stream_ready = false;
         if (module_id == 0x21) rudp = {};
         if (module_id == 0x112) signaling = {};
-        if (module_id == 0xac) error_ready = error_open = false;
+        if (module_id == 0xac) error_status = 0;
     }
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
@@ -274,17 +275,28 @@ public:
         if (std::ranges::count(scoped_rudp_nids, nid)) return rudp.dispatch(nid, r);
         if (std::ranges::count(scoped_signaling_nids, nid) || std::ranges::count(scoped_signaling_extra_nids, nid))
             return signaling.dispatch(nid, memory, r);
-        if (nid == scoped_error_extra_nids[0]) {
-            if (!error_ready || error_open) return 0x80ed0005;
-            std::array<uint8_t, 16> param{};
-            if (!r.rdi || r.rdi > UINT64_MAX - 15 || memory.read(r.rdi, param) != cpu::CopyResult::ok ||
-                std::bit_cast<std::array<uint32_t, 4>>(param)[0] != param.size()) return 0x80ed0003;
-            error_open = true;
+        // libSceErrorDialog/Export.cpp. No host modal is presented, so
+        // UpdateStatus finishes an open notification on the first poll.
+        const auto& [open, update, term] = scoped_error_extra_nids;
+        if (nid == scoped_error_nids[0]) {
+            if (error_status) return 0x80ed0002;
+            error_status = 1;
             return 0;
         }
-        if (nid == scoped_error_nids[0]) {
-            if (error_ready) return 0x80ed0002;
-            error_ready = true;
+        if (nid == open) {
+            if (error_status != 1 && error_status != 3) return 0x80ed0005;
+            std::array<uint32_t,4> param{};
+            if (!scoped_io::get(memory, r.rdi, param) || param[0] != sizeof(param)) return 0x80ed0003;
+            error_status = 2;
+            return 0;
+        }
+        if (nid == update) {
+            if (error_status == 2) error_status = 3;
+            return error_status;
+        }
+        if (nid == term) {
+            if (!error_status) return 0x80ed0001;
+            error_status = 0;
             return 0;
         }
         throw std::runtime_error("unsupported_optional_call");

@@ -17,6 +17,7 @@ struct Batch5 {
     using Regs=cpu::Registers;
     struct Entry { std::string_view module,library,nid; unsigned symbol; };
     static constexpr std::string_view format_nid="a5N7lAG0y2Q", sync_nid="wiT9jeC7xPw";
+    static constexpr std::string_view signin_result_nid="nqG7rqnYw1U";
     static constexpr Entry entries[]={
         {"libScePlayGo.prx", "libScePlayGo", "73fF1MFU8hA", 63},
         {"libScePlayGo.prx", "libScePlayGo", "gUPGiOQ1tmQ", 68},
@@ -51,6 +52,7 @@ struct Batch5 {
         {"libSceAppContent.prx", "libSceAppContent", "99b82IKXpH4", 257},
         {"libSceUserService.prx", "libSceUserService", "woNpu+45RLk", 386},
         {"libSceSigninDialog.prx", "libSceSigninDialog", "Bw31liTFT3A", 400},
+        {"libSceSigninDialog.prx", "libSceSigninDialog", signin_result_nid, 401},
         {"libSceSigninDialog.prx", "libSceSigninDialog", "mlYGfmqE3fQ", 405},
         {"libSceSigninDialog.prx", "libSceSigninDialog", "LXlmS6PvJdU", 410},
         {"libSceSigninDialog.prx", "libSceSigninDialog", "JlpJVoRWv7U", 418},
@@ -159,13 +161,17 @@ private:
             if (keyboards.empty()) return 0x80bc0002;
             return r.rdi ? 0 : 0x80bc0022; // no keyboard events in this profile
         case 400: return signin;
+        case 401:
+            if (!signin) return 0x80b80003;
+            if (signin!=3) return 0x80b80005;
+            return write(m,r.rdi,std::array<uint32_t,4>{1}) ? 0 : 0x80b8000d;
         case 405:
             if (signin) return 0x80b80004;
             signin=1;
             return 0;
         case 410:
             if (!signin) return 0x80b80003;
-            signin=0;
+            reset_signin();
             return 0;
         case 418: {
             if (!signin) return 0x80b80003;
@@ -213,7 +219,7 @@ private:
     }
 
     uint64_t run(std::string_view nid,Memory& m,const Regs& r,const ScopedPlayGo* playgo,
-                 const ScopedAppContent* app,const ScopedPad* pad,const ExtraSave* save) {
+                 const ScopedAppContent* app,const ScopedPad* pad,ExtraSave* save) {
         static_assert(std::endian::native==std::endian::little);
         unsigned op{};
         for (const auto& e:entries) if (e.nid==nid) { op=e.symbol; break; }
@@ -232,6 +238,7 @@ private:
             const uint32_t value=op==115 || op==116 || op==118;
             return batch5_detail::write(m,r.rsi,value) ? 0 : 0x80960005;
         }
+        if (op==222) return save ? save->event(m,r.rsi) : (r.rsi ? 0x809f0008 : 0x809f0000);
         if (op>=221 && op<=229) return saves.dispatch(op,m,r,save && save->is_initialized());
         if (op==230 || op==231) return scoped_keyboard(nid,m,r,keyboards);
         if (op>=538 && op<=540) return remoteplay.dispatch(nid,m,r);
@@ -247,9 +254,10 @@ private:
         return lifecycle(op,m,r);
     }
 public:
+    void reset_signin() { signin=0; }
     template<class A> void checkpoint(A& ar) { ar(saves,keyboards,signin,exporting,searching,deleting,remoteplay); }
     uint64_t dispatch(std::string_view nid,Memory& m,Regs& r,const ScopedPlayGo& playgo,
-                      const ScopedAppContent& app,const ScopedPad& pad,const ExtraSave& save) {
+                      const ScopedAppContent& app,const ScopedPad& pad,ExtraSave& save) {
         return run(nid,m,r,&playgo,&app,&pad,&save);
     }
     uint64_t dispatch(std::string_view nid,Memory& m,Regs& r) {

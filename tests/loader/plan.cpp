@@ -1094,7 +1094,8 @@ static void check_offline(const fs::path& root) {
         if (dep.startup == NativeStartup::offline_unused) unused.insert(dep.dependency);
         else check(dep.startup == NativeStartup::offline_lazy);
     }
-    check(names.size() == 29 && !names.contains("libSceAmpr.prx") && !names.contains("libSceMsgDialog.native.prx") &&
+    check(names.size() == 30 && names.contains("libSceVrSetupDialog.prx") &&
+           !names.contains("libSceAmpr.prx") && !names.contains("libSceMsgDialog.native.prx") &&
            !names.contains("libSceAppContent.prx") && !names.contains("libScePlayGo.prx"));
     check(unused == std::set<std::string>{"libSceIme.prx", "libSceRandom.prx", "libSceContentExport.prx"});
     Files files{{"eboot.bin", load(root / "offline")}};

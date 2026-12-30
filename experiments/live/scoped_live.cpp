@@ -85,7 +85,7 @@ void native_identity(checkpoint::Hash& hash, const Checkpoints& options) {
     for (uint32_t i = 0; i < header->ncmds; ++i) {
         if (command->cmd == LC_UUID) {
             const auto& id = reinterpret_cast<const uuid_command*>(command)->uuid;
-            hash.string("PS5STATE/5/scoped-abi2/services46-offline/arm64-checked-fex-v2/x86_64");
+            hash.string("PS5STATE/5/scoped-abi2/services47-save-dialogs/arm64-checked-fex-v2/x86_64");
             hash.add(id, sizeof(id));
             hash.scalar(options.automatic_direct);
             hash.scalar(options.automatic_allocations);
@@ -1243,6 +1243,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 const auto& module = *b.required.module;
                 if (module == "libSceNpAuth.prx") check(np.count(0x9d), "extended_module_not_loaded");
                 if (module == "libSceNpTrophy2.prx") check(modules.loaded(0x110), "trophy_module_not_loaded");
+                if (module == "libSceSigninDialog.prx") check(modules.loaded(0xe4), "dialog_module_not_loaded");
                 if (module == "libSceJson2.prx") check(np.json_loaded(), "json_module_not_loaded");
                 if (module == services::uds_module) check(uds.loaded(), "uds_not_loaded");
                 const auto dispatched = batches.dispatch<std::optional<uint64_t>>(pc, module, nid, regs,
@@ -1321,13 +1322,18 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         value = files.dispatch(services::fallback_file_nids[4], memory, regs);
                     else value = network.dispatch(nid, memory, regs, context.error_slot, web);
                     break;
+                case ExtendedService::save:
+                    value = offline.extra_save.call(nid, memory, regs);
+                    break;
+                case ExtendedService::save_dialog:
+                    value = dialogs.save(nid, true, memory, regs); // module gate checked above
+                    break;
+                case ExtendedService::message:
+                    value = dialogs.dispatch(nid, memory, regs.rdi, regs.rsi);
+                    break;
                 case ExtendedService::media:
-                    if (nid == services::media_savedialog_nids[1]) {
-                        value = dialogs.save(nid, modules.loaded(services::ScopedDialogs::save_module_id));
-                        break;
-                    }
                     value = media.dispatch(nid, memory, regs, intent.is_initialized(),
-                                           ajm.valid_context(uint32_t(regs.rdi)), offline.extra_save.is_initialized(), &web);
+                                           ajm.valid_context(uint32_t(regs.rdi)), &web);
                     break;
                 case ExtendedService::json:
                     check(np.json_loaded(), "json_module_not_loaded");
@@ -1389,8 +1395,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     for (const auto& [id, pending] : growing)
                         check(id == thread || pending.op.dcb != regs.rdi, "concurrent_agc_growth");
                 }
-                value = additional.call(entry, engine, thread, regs, !video.validate_wait_vblank(regs.rsi),
-                                        intent, offline.extra_save, false, dialogs.save_initialized(), stdout_address);
+                if (entry.group == services::ProviderGroup::save && nid == services::extra_dialog_nids.front())
+                    value = dialogs.save(nid, modules.loaded(services::ScopedDialogs::save_module_id), engine.memory(), regs);
+                else
+                    value = additional.call(entry, engine, thread, regs, !video.validate_wait_vblank(regs.rsi),
+                                            intent, offline.extra_save, false, dialogs.save_initialized(), stdout_address);
             } else if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
                 primary_scalar(engine, thread, pc, nid, regs, context.error_slot))
                 value = regs.rax;
@@ -1437,6 +1446,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         if (regs.rdi == services::ScopedDialogs::save_module_id) dialogs.reset_save();
                         peripherals.reset(regs.rdi);
                         if (regs.rdi == 0xa5) av.reset();
+                        if (regs.rdi == 0xe4) std::get<services::Batch5>(batches.handlers).reset_signin();
                         guest_dialogs.reset(uint32_t(regs.rdi));
                         if (regs.rdi == 0x110) trophy = {};
                     }
@@ -1480,9 +1490,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = av.dispatch(nid, engine.memory(), regs);
             }
             else if (b.required.module == "libSceImeDialog.prx" || b.required.module == "libSceNpCommerce.prx" ||
-                     b.required.module == "libScePlayerInvitationDialog.prx") {
+                       b.required.module == "libScePlayerInvitationDialog.prx" || b.required.module == "libSceVrSetupDialog.prx") {
                 const auto id = b.required.module == "libSceImeDialog.prx" ? 0x96 :
-                                b.required.module == "libSceNpCommerce.prx" ? 0xa8 : 0x10d;
+                                b.required.module == "libSceNpCommerce.prx" ? 0xa8 :
+                                b.required.module == "libSceVrSetupDialog.prx" ? 0x130 : 0x10d;
                 check(modules.loaded(id), "dialog_module_not_loaded");
                 value = guest_dialogs.dispatch(nid, engine.memory(), regs);
             } else if (b.required.module == "libSceMouse.prx" || b.required.module == "libSceAudioIn.prx" ||
@@ -2007,7 +2018,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
             if (options.native_checkpoint) native_identity(hash, options);
-            else hash.string("PS5STATE/4/scoped-abi2/services46-offline/unicorn-2.1.4/x86_64");
+            else hash.string("PS5STATE/4/scoped-abi2/services47-save-dialogs/unicorn-2.1.4/x86_64");
             if (options.render) hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
             if (!options.native_checkpoint && indexed_tools) {

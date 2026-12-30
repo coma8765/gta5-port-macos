@@ -41,7 +41,7 @@ int main() {
     check(!call(init, 8, 0xc58) && call(init) == 0x80770002);
     check(!call(handler, 32, 21) && !call(handler, 88, 42) && call(handler) == 0x80770022);
     auto registration = [&](uint64_t target, uint64_t arg) {
-        auto inspect = [&](bool, bool, bool, const auto&, const auto&, bool, const auto& rudp) {
+        auto inspect = [&](bool, bool, uint32_t, const auto&, const auto&, const auto& rudp) {
             check(rudp.handler == target && rudp.argument == arg);
         };
         optional.checkpoint(inspect);
@@ -70,7 +70,7 @@ int main() {
     ScopedWeb web;
     ScopedMedia media;
     auto query = [&](size_t index, uint64_t id, uint64_t a=0, uint64_t b=0) {
-        return media.dispatch(media_web_nids[index], memory, {.rdi=id, .rsi=a, .rdx=b}, false, false, false, &web);
+        return media.dispatch(media_web_nids[index], memory, {.rdi=id, .rsi=a, .rdx=b}, false, false, &web);
     };
     constexpr uint64_t pool = (1ull << 34) + 55;
     check(query(7, 1) == 0x80553404);
@@ -122,7 +122,7 @@ int main() {
     check(scoped_io::get(memory, end-32, stats) && stats == std::array<uint64_t,4>{pool});
     const auto user = web.dispatch(scoped_web_nids[12], memory, {.rdi=library, .rsi=17});
     check(!media.dispatch(media_web_nids[1], memory, {.rdi=user, .rsi=16, .rdx=24, .rcx=32, .r9=output},
-                          false, false, false, &web));
+                          false, false, &web));
     uint64_t request{};
     check(scoped_io::get(memory, output, request) && request);
     check(scoped_io::put(memory, 16, uint32_t{'A'}) && !query(0, request, 16, 16));

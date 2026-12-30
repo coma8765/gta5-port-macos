@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cstring>
 #include <stdexcept>
 #include <string_view>
 
@@ -42,60 +41,11 @@ public:
             if (nid == id) return 0; // No capture device, sharing or host UI.
         throw std::runtime_error("unsupported_share_call");
     }
-    // libSceSaveData.native/Export.cpp. Empty session with no mounts,
-    // event handlers, pending publication or persistent save storage.
-    // AnyPS5 7251c7a8 mount3 (Export.cpp:1702) checks a non-null result
-    // but leaves it untouched for an absent directory. Unlike mount2 it
-    // does not gate opens on initialization, user identity or block count.
-    uint32_t mount(cpu::GuestMemory& memory, const cpu::Registers& r) const {
-        constexpr uint32_t parameter = 0x809f0000, not_found = 0x809f0008;
-        std::array<uint8_t, 80> request{};
-        std::array<uint8_t, 32> name{};
-        auto read = [&](uint64_t at, auto& bytes) {
-            return at && at <= UINT64_MAX - (bytes.size() - 1) &&
-                   memory.read(at, bytes) == cpu::CopyResult::ok;
-        };
-        if (!r.rsi || !read(r.rdi, request)) return parameter;
-        uint64_t directory{};
-        uint32_t mode{};
-        std::memcpy(&directory, request.data() + 8, sizeof(directory));
-        std::memcpy(&mode, request.data() + 32, sizeof(mode));
-        if (!read(directory, name) || !std::memchr(name.data(), 0, name.size())) return parameter;
-        const std::string_view path(reinterpret_cast<const char*>(name.data()));
-        if (path.empty() || path == "." || path == ".." ||
-            path.find_first_of("/\\:") != std::string_view::npos) return parameter;
-        if (mode & 0x24) {
-            // AnyPS5 mount3, Export.cpp:1743-1752. This offline store
-            // has zero writable blocks. Report the entire shortfall and
-            // leave the mount point empty, without probing the host disk.
-            constexpr uint64_t max_blocks = 16384;
-            constexpr uint32_t no_space_fs = 0x809f000a;
-            uint64_t blocks{};
-            std::memcpy(&blocks, request.data() + 16, sizeof(blocks));
-            const auto required = blocks ? std::min(blocks, max_blocks) : max_blocks;
-            std::array<uint8_t, 64> result{};
-            std::memcpy(result.data() + 16, &required, sizeof(required));
-            if (r.rsi > UINT64_MAX - (result.size() - 1) ||
-                memory.write(r.rsi, result) != cpu::CopyResult::ok) return parameter;
-            return no_space_fs;
-        }
-        if (!(mode & 3)) throw std::runtime_error("unsupported_save_mount_mode");
-        return not_found;
+    uint32_t mount(cpu::GuestMemory& memory, const cpu::Registers& r) {
+        return extra_save.mount(memory, r);
     }
-
-    // AnyPS5 SaveData.hpp:29-31 and Export.cpp:2279,2335. Umount2
-    // checks mode and mount point even before initialization. The scoped
-    // zero-capacity store cannot have an active mount.
-    uint32_t unmount(cpu::GuestMemory& memory, const cpu::Registers& r) const {
-        constexpr uint32_t backup = 0x10000, force = 1, invalidate = 2;
-        const auto mode = uint32_t(r.rdi);
-        if (mode != invalidate && (mode & ~(backup | force)))
-            throw std::runtime_error("unsupported_save_unmount");
-        std::array<uint8_t, 16> point{};
-        if (!r.rsi || r.rsi > UINT64_MAX - (point.size() - 1) ||
-            memory.read(r.rsi, point) != cpu::CopyResult::ok ||
-            !std::memchr(point.data(), 0, point.size())) return 0x809f0000;
-        return 0x809f0004;
+    uint32_t unmount(cpu::GuestMemory& memory, const cpu::Registers& r) {
+        return extra_save.unmount(memory, r);
     }
 
     uint32_t save(std::string_view nid) {
