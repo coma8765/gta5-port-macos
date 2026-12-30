@@ -221,6 +221,18 @@ inline bool web_identity(const loader::NativeDependency& dep) {
            dep.dependency == dep.module + ".prx" && dep.module_bits == (dep.library == "libSceSsl" ? 0x201 : 0x101);
 }
 
+inline bool compatible_save_provider(const loader::NativeDependency& dep) {
+    if (dep.dependency != "libSceSaveData.native.prx" && dep.dependency != "libSceSaveDataDialog.native.prx" &&
+        dep.dependency != "libSceMsgDialog.native.prx") return true;
+    if (dep.startup != loader::NativeStartup::stateless || dep.abi != 0x209 ||
+        dep.module_bits != 0x101 || dep.library_bits != 1) return false;
+    if (dep.dependency == "libSceSaveData.native.prx")
+        return dep.module == "libSceSaveData_native" && dep.library == dep.module;
+    if (dep.dependency == "libSceSaveDataDialog.native.prx")
+        return dep.module == "libSceSaveDataDialog" && dep.library == "libSceSaveDataDialog.native";
+    return dep.module == "libSceMsgDialog" && dep.library == "libSceMsgDialog.native";
+}
+
 inline void offer_session_services(loader::LinkOptions& options, const services::NativeObjects* objects) {
     using namespace loader;
     add_offline_dependencies(options);
@@ -240,6 +252,7 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
     catalog.push_back({"libSceAudioOut.prx", "libSceAudioOut", "libSceAudioOut2",
                        0x101, 1, 0x209, NativeStartup::stateless, {}});
     for (auto& dep : catalog) {
+        if (!compatible_save_provider(dep)) continue;
         auto install_group = [&](const auto& nids, uint64_t offset) {
             for (auto nid : nids) {
                 std::erase_if(dep.exports, [&](const auto& e) { return e.nid == nid; });
@@ -351,6 +364,9 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             offline("libSceMouse", services::mouse_nids, 0x720);
             offline("libSceAudioIn", services::audio_in_nids, 0x730);
             offline("libSceWebBrowserDialog", services::browser_nids, 0x740);
+            static_assert(0x7b0 + 2 * services::scoped_av_nids.size() <= 0x7e4);
+            offline("libSceVrSetupDialog", services::guest_vr_setup_nids, 0x7e4);
+            offline("libSceWebBrowserDialog", services::browser_cookie_nids, 0x7f0);
             offline("libSceVoiceQoS", services::scoped_voice_nids, 0x5f0);
             offline("libSceGameUpdate", services::scoped_game_update_nids, 0x560);
             offline("libSceNpManager", services::scoped_np_manager_nids, 0x590);
@@ -435,6 +451,7 @@ inline void offer_extensions(loader::LinkOptions& options) {
             if (!web_identity(dep) || dep.startup != NativeStartup::offline_lazy) continue;
         } else if (std::ranges::count(web_modules, dep.dependency) &&
                    (!web_identity(dep) || dep.startup != NativeStartup::stateless)) continue;
+        if (!compatible_save_provider(dep)) continue;
         uint64_t address = extended_first;
         for (const auto& ext : extended_imports) {
             if (dep.dependency == ext.module && dep.library == ext.library &&

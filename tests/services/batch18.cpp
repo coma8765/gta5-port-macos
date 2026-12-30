@@ -110,11 +110,9 @@ void saves() {
     using namespace services;
     Memory m;
     check(scoped_system_param(m,1,UINT64_MAX)==0x80a10003);
-    ScopedMedia media;
     ScopedOffline offline;
-    ScopedWeb web;
     auto search=[&] {
-        return media.dispatch(media_save_nids[0],m,{.rdi=64,.rsi=256},false,false,offline.extra_save.is_initialized(),&web);
+        return offline.extra_save.call(media_save_nids[0], m, {.rdi=64,.rsi=256});
     };
     check(search()==0x809f0001);
     check(!offline.save("TywrFKCoLGY") && !offline.save("TywrFKCoLGY"));
@@ -129,9 +127,9 @@ void saves() {
     check(!save(save_dialog_update_nid) && !save(save_dialog_initialize_nid));
     check(save(save_dialog_update_nid)==1 && save(save_dialog_initialize_nid)==0x80b80004);
     auto open=[&](uint64_t at) {
-        return offline.extra_save.call(extra_dialog_nids.front(),m,{.rdi=at},false,dialogs.save_initialized());
+        return dialogs.save(extra_dialog_nids.front(),modules.loaded(dialogs.save_module_id),m,{.rdi=at});
     };
-    check(open(4095)==0x80b8000d && open(64)==0x80b80006);
+    check(open(4095)==0x80b8000d && open(64)==0x80b80001);
     check(!save("YuH2FA7azqQ") && !save(save_dialog_update_nid));
     check(save("YuH2FA7azqQ")==0x80b80003);
 }

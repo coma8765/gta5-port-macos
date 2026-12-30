@@ -8,14 +8,17 @@ inline constexpr std::array<std::string_view, 6> guest_ime_nids{
     "NUeBrN7hzf0", "oBmw4xrmfKs", "IADmD4tScBY", "x01jxu+vxlc", "gyTyVn+bXMw", "CRD+jSErEJQ"};
 inline constexpr std::array<std::string_view, 7> guest_commerce_nids{
     "0aR2aWmQal4", "DfSCDRA3EjY", "LR5cwFMMCVE", "r42bWcQbtZY", "m-I92Ab50W8", "dsqCVsNM0Zg", "DHmwsa6S8Tc"};
-inline constexpr std::array<std::string_view, 4> guest_invitation_nids{
-    "JDwx3Bl4bB4", "rKPTlHwGa4k", "kFhuwHrIUqs", "gDm5a6GSE94"};
+inline constexpr std::array<std::string_view, 5> guest_invitation_nids{
+    "JDwx3Bl4bB4", "rKPTlHwGa4k", "kFhuwHrIUqs", "gDm5a6GSE94", "AhqlQ8cngrk"};
+// tools/import_trace.py nid() applied to the AnyPS5 libSceVrSetupDialog exports.
+inline constexpr std::array<std::string_view, 6> guest_vr_setup_nids{
+    "sTFqbfXJGG4", "loE6cNuCUtk", "KHfpjj9Pucg", "-umGRHNUiZU", "ZeYpKhsLfG0", "zdgiIPRqET4"};
 
 // AnyPS5 7251c7a8 libSceCommonDialog/CommonDialog.hpp and
 // libSceNpCommerce/Export.cpp:24-46,85-174. Modern SDK, single offline
 // user. No store authorization, messages, text input or host UI.
 class ScopedGuestDialogs {
-    uint32_t ime{}, end_status{}, commerce{}, invitation{};
+    uint32_t ime{}, end_status{}, commerce{}, invitation{}, vr{};
     uint64_t user_data{};
     // Headless store overlay request. Preserve the signed guest position
     // verbatim. No purchase, store connection or host UI is implied.
@@ -32,6 +35,37 @@ class ScopedGuestDialogs {
     static bool write(cpu::GuestMemory& m, uint64_t p, const auto& value) {
         return p && p <= UINT64_MAX - (sizeof(value) - 1) &&
             m.write(p, {reinterpret_cast<const uint8_t*>(&value), sizeof(value)}) == cpu::CopyResult::ok;
+    }
+
+    // libSceVrSetupDialog/Export.cpp. With no headset, valid requests
+    // finish immediately with the cancellation result, never a device setup.
+    uint32_t vr_setup(std::string_view nid, cpu::GuestMemory& m, uint64_t p) {
+        constexpr uint32_t inactive = 0x8a7c0001, bad = 0x8a7c0003, busy = 0x8a7c0005;
+        const auto& [init, open, update, result, close, term] = guest_vr_setup_nids;
+        if (nid == init) {
+            if (vr) return 0x8a7c0002;
+            vr = 1;
+            return 0;
+        }
+        if (nid == update) return vr;
+        if (nid == open) {
+            struct Param { uint64_t size; uint8_t reserved[2], data[46]; } param{};
+            static_assert(sizeof(Param) == 56);
+            if (!read(m, p, param) || param.size != sizeof(param) || param.reserved[0] || param.reserved[1])
+                return bad;
+            if (!vr) return inactive;
+            vr = 3;
+            return 0;
+        }
+        if (nid == result && !p) return bad;
+        if (!vr) return inactive;
+        if (nid == result) {
+            // Even a premature query writes the canceled result before BUSY.
+            if (!write(m, p, uint32_t{1})) return bad;
+            return vr == 3 ? 0 : busy;
+        }
+        if (nid == term) vr = 0;
+        return 0; // Close preserves the status of a finished setup.
     }
 
     uint32_t store_open(cpu::GuestMemory& m, uint64_t p) {
@@ -95,11 +129,12 @@ public:
     bool store_icon_visible() const { return icon_visible; }
     int32_t store_icon_position() const { return icon_position; }
     template<class A> void checkpoint(A& ar) {
-        ar(ime, end_status, commerce, invitation, user_data, icon_position, icon_visible);
+        ar(ime, end_status, commerce, invitation, vr, user_data, icon_position, icon_visible);
     }
     void reset(uint32_t id) {
         if (id == 0x96) ime = end_status = 0;
         if (id == 0x10d) invitation = 0;
+        if (id == 0x130) vr = 0;
         if (id == 0xa8) {
             commerce = 0;
             user_data = 0;
@@ -111,7 +146,8 @@ public:
         static_assert(std::endian::native == std::endian::little);
         const auto& [init, abort, status, result, term, size] = guest_ime_nids;
         const auto& [ci, co, cu, cr, ct, hide, show] = guest_commerce_nids;
-        const auto& [ii, io, iu, it] = guest_invitation_nids;
+        const auto& [ii, io, iu, it, ir] = guest_invitation_nids;
+        if (std::ranges::count(guest_vr_setup_nids, nid)) return vr_setup(nid, m, r.rdi);
         if (nid == size) return panel(m, r.rdx, r.rcx);
         if (nid == init) return ime_open(m, r.rdi, r.rsi);
         if (nid == abort) {
@@ -172,6 +208,13 @@ public:
         if (nid == iu) {
             if (invitation == 2) invitation = 3;
             return invitation;
+        }
+        if (nid == ir) {
+            if (!invitation) return uninitialized;
+            if (!r.rdi) return missing;
+            if (invitation != 3) return unfinished;
+            // A 40-byte result with no error, user canceled and zero reserved bytes.
+            return write(m, r.rdi, std::array<uint32_t,10>{0, 1}) ? 0 : missing;
         }
         if (nid == ct || nid == it) {
             auto& state = nid == ct ? commerce : invitation;

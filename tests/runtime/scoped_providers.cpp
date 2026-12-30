@@ -768,6 +768,18 @@ int main() try {
     offline_offer("libSceNpManager", services::scoped_np_manager_nids.back());
     offline_offer("libSceNpSessionSignaling", services::scoped_signaling_extra_nids.back());
     offline_offer("libSceNpWebApi2", services::media_web_nids.back());
+    offline_offer("libSceVrSetupDialog", services::guest_vr_setup_nids.front());
+    offline_offer("libSceWebBrowserDialog", services::browser_cookie_nids.front());
+    offline_offer("libScePlayerInvitationDialog", services::guest_invitation_nids.back());
+    offline_offer("libSceErrorDialog", services::scoped_error_extra_nids.back());
+    core_offer({"libSceSigninDialog.prx", "libSceSigninDialog", "libSceSigninDialog", 0x101, 1, 0x209, NativeStartup::offline_lazy, {}},
+               services::Batch5::signin_result_nid, true);
+    core_offer({"libSceSaveData.native.prx", "libSceSaveData_native", "libSceSaveData_native", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               services::scoped_save_plugin_nids.front());
+    core_offer({"libSceSaveDataDialog.native.prx", "libSceSaveDataDialog", "libSceSaveDataDialog.native", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               services::scoped_save_dialog_extra_nids.front());
+    core_offer({"libSceMsgDialog.native.prx", "libSceMsgDialog", "libSceMsgDialog.native", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               services::scoped_msg_extra_nids.front());
     core_offer({"libSceAjm.native.prx", "libSceAjm", "libSceAjm", 0x101, 1, 0x209, NativeStartup::offline_lazy, {}},
                services::scoped_ajm_nids.back());
     core_offer({"libSceAvPlayer.native.prx", "libSceAvPlayer", "libSceAvPlayer", 0x100, 1, 0x209, NativeStartup::offline_lazy, {}},
@@ -866,7 +878,7 @@ int main() try {
         check(dep != actual.native_dependencies.end() && dep->startup != NativeStartup::offline_lazy,
               "missing extended dependency");
         const auto e = std::ranges::find(dep->exports, ext.nid, &NativeExport::nid);
-        check(e != dep->exports.end() && e->address == pc &&
+        check(e != dep->exports.end() && e->address == pc && std::ranges::count(dep->exports, ext.nid, &NativeExport::nid) == 1 &&
               &extended_import(pc, ext.module, ext.nid) == &ext, "extended export identity");
         stops("invalid_extended_slot", [&] { extended_import(pc+1, ext.module, ext.nid); });
         stops("invalid_extended_binding", [&] { extended_import(pc, "other", ext.nid); });
@@ -886,6 +898,8 @@ int main() try {
     check_optional_exports("libSceVoiceQoS.prx", services::scoped_voice_extra_nids, 0x780);
     check_optional_exports("libSceNpSessionSignaling.prx", services::scoped_signaling_extra_nids, 0x798);
     check_optional_exports("libSceErrorDialog.prx", services::scoped_error_extra_nids, 0x7a8);
+    check_optional_exports("libSceVrSetupDialog.prx", services::guest_vr_setup_nids, 0x7e4);
+    check_optional_exports("libSceWebBrowserDialog.prx", services::browser_cookie_nids, 0x7f0);
     check_optional_exports("libSceAvPlayer.native.prx", services::scoped_av_nids, 0x7b0);
     check_optional_exports("libSceAudioIn.prx", services::audio_in_nids, 0x730);
     check_optional_exports("libSceSystemService.prx", services::scoped_platform_nids, 0x650);

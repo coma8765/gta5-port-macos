@@ -39,8 +39,7 @@ void requests() {
     };
     auto request = [&](size_t i, uint64_t id, uint64_t content = 0) {
         return media.dispatch(media_web_nids[i], m,
-                              {.rdi = id, .rsi = 8, .rdx = 16, .rcx = 24, .r8 = content, .r9 = 64}, false, false,
-                              false, &session);
+                              {.rdi = id, .rsi = 8, .rdx = 16, .rcx = 24, .r8 = content, .r9 = 64}, false, false, &session);
     };
     constexpr uint32_t bad = 0x80553402, lib_missing = 0x80553404, user_missing = 0x80553405,
                        request_missing = 0x80553406;

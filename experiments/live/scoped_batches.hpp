@@ -253,6 +253,7 @@ inline constexpr BatchImport batch_imports[] = {
     {5, "libSceRemoteplay.prx", "libSceRemoteplay", services::scoped_remoteplay_nids[0], 257},
     {5, "libSceRemoteplay.prx", "libSceRemoteplay", services::scoped_remoteplay_nids[1], 257},
     {5, "libSceRemoteplay.prx", "libSceRemoteplay", services::scoped_remoteplay_nids[2], 257},
+    {5, "libSceSigninDialog.prx", "libSceSigninDialog", services::Batch5::signin_result_nid, 257},
 };
 // Reserve the tail of the RX trampoline page. The catalog checks the
 // end of its 16-byte callback slots before installing any of these pairs.
@@ -284,7 +285,7 @@ struct ScopedBatches {
             if (dep.abi != 0x209 || dep.library_bits != 1) continue;
             if (dep.library == "libSceAppContent" && dep.module != "libSceAppContentUtil") continue;
             if ((dep.library == "libSceIme" || dep.library == "libSceSaveData_native" ||
-                 dep.library == "libSceRemoteplay") && dep.module != dep.library) continue;
+                 dep.library == "libSceRemoteplay" || dep.library == "libSceSigninDialog") && dep.module != dep.library) continue;
             for (const auto& item : batch_imports) {
                 if (dep.dependency != item.module || dep.library != item.library ||
                     dep.module_bits != item.module_version ||

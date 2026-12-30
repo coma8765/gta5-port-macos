@@ -3,11 +3,13 @@
 #include "services/scoped_json_values.hpp"
 #include "services/scoped_libc_runtime.hpp"
 #include "services/scoped_media.hpp"
+#include "services/scoped_dialogs.hpp"
+#include "services/extra_save.hpp"
 #include "services/scoped_network.hpp"
 #include "services/scoped_optional.hpp"
 
 namespace ps5::runtime::live_profile {
-enum class ExtendedService { network, media, json, fiber, kernel, libc, web, optional };
+enum class ExtendedService { network, media, json, fiber, kernel, libc, web, optional, save, save_dialog, message };
 struct ExtendedImport {
     std::string_view module, library, nid;
     ExtendedService service;
@@ -16,7 +18,7 @@ struct ExtendedImport {
 inline constexpr auto extended_imports = [] {
     using namespace services;
     using enum ExtendedService;
-    std::array<ExtendedImport, 209> calls{};
+    std::array<ExtendedImport, 224> calls{};
     size_t i = 0;
     auto add = [&](std::string_view module, std::string_view library, const auto& ids,
                    ExtendedService service, uint32_t gate = 0) {
@@ -33,8 +35,8 @@ inline constexpr auto extended_imports = [] {
     add("libSceAcm.prx","libSceAcm",media_acm_nids,media,0x10b);
     add("libSceAjm.native.prx","libSceAjm",media_ajm_nids,media);
     add("libSceNgs2.prx","libSceNgs2",media_ngs_nids,media,0x0b);
-    add("libSceSaveDataDialog.native.prx","libSceSaveDataDialog.native",media_savedialog_nids,media,0xa0);
-    add("libSceSaveData.native.prx","libSceSaveData_native",media_save_nids,media);
+    add("libSceSaveDataDialog.native.prx","libSceSaveDataDialog.native",media_savedialog_nids,save_dialog,ScopedDialogs::save_module_id);
+    add("libSceSaveData.native.prx","libSceSaveData_native",media_save_nids,save);
     add("libSceNpAuth.prx","libSceNpAuth",media_auth_nids,media,0x9d);
     add("libSceNpWebApi2.prx","libSceNpWebApi2",media_web_nids,media);
     add("libSceNpTrophy2.prx","libSceNpTrophy2",media_trophy_nids,media,0x110);
@@ -43,6 +45,10 @@ inline constexpr auto extended_imports = [] {
     add("libSceHttp2.prx","libSceHttp2",scoped_http2_nids,web);
     add("libSceSsl.prx","libSceSsl",scoped_ssl_nids,web);
     add("libSceRudp.prx","libSceRudp",scoped_rudp_nids,optional,0x21);
+    add("libSceSaveData.native.prx","libSceSaveData_native",scoped_save_plugin_nids,save);
+    add("libSceSaveDataDialog.native.prx","libSceSaveDataDialog.native",scoped_save_dialog_extra_nids,
+        save_dialog,ScopedDialogs::save_module_id);
+    add("libSceMsgDialog.native.prx","libSceMsgDialog.native",scoped_msg_extra_nids,message);
     if (i != calls.size()) throw "incomplete scoped catalog";
     return calls;
 }();

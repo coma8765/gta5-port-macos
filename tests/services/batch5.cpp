@@ -39,7 +39,7 @@ struct Tree final : content::Tree {
 };
 }
 int main(int argc,char**) {
-    static_assert(std::size(Batch5::entries)==45);
+    static_assert(std::size(Batch5::entries)==46);
     Batch5 batch;
     Memory m;
     Tree tree;
@@ -134,9 +134,16 @@ int main(int argc,char**) {
     CHECK(!call(239,{.rdi=1,.rsi=384}) && m.get(384)==UINT64_MAX-255);
     CHECK(!call(245,{.rdi=1,.rsi=384}) && !m.get(384));
     CHECK(call(245,{.rdi=1,.rsi=4000})==0x80920001);
-    CHECK(!call(400) && call(418)==0x80b80003 && !call(405) && call(400)==1);
-    CHECK(call(405)==0x80b80004 && call(418)==0x80b8000d);
-    CHECK(!call(418,{.rdi=420}) && call(400)==3 && !call(410) && call(410)==0x80b80003);
+    CHECK(!call(400) && call(401)==0x80b80003 && call(418)==0x80b80003 && !call(405) && call(400)==1);
+    CHECK(call(401)==0x80b80005 && call(405)==0x80b80004 && call(418)==0x80b8000d);
+    CHECK(!call(418,{.rdi=420}) && call(400)==3);
+    for (auto p:std::array<uint64_t,4>{0,4000,8177,UINT64_MAX})
+        CHECK(call(401,{.rdi=p})==0x80b8000d);
+    m.set(420,UINT64_MAX); m.set(428,UINT64_MAX); m.set(436,UINT64_MAX);
+    CHECK(!call(401,{.rdi=420}) && m.get(420)==1 && !m.get(428) && m.get(436)==UINT64_MAX);
+    CHECK(!call(410) && call(410)==0x80b80003 && !call(405));
+    batch.reset_signin();
+    CHECK(!call(400) && call(401)==0x80b80003);
     stop(532,{.rdi=448},"invalid_content_export_init");
     m.set(448,16384); m.set(456,16384);
     CHECK(!call(532,{.rdi=448}));

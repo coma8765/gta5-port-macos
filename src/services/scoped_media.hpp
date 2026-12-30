@@ -52,11 +52,6 @@ inline constexpr std::array<std::string_view, 2> media_savedialog_nids{
     "yEiJ-qqr6Cg", // sceSaveDataDialogGetResult
     "YuH2FA7azqQ", // sceSaveDataDialogTerminate
 };
-inline constexpr std::array<std::string_view, 3> media_save_nids{
-    "dyIhnXq-0SM", // sceSaveDataDirNameSearch
-    "c88Yy54Mx0w", // sceSaveDataSaveIcon
-    "85zul--eGXs", // sceSaveDataSetParam
-};
 inline constexpr std::array<std::string_view, 3> media_auth_nids{
     "N+mr7GjTvr8", // sceNpAuthCreateAsyncRequest
     "KI4dHLlTNl0", // sceNpAuthGetAuthorizationCodeV3
@@ -298,31 +293,6 @@ class ScopedMedia {
         return 0;
     }
 
-    // libSceSaveData.native/Export.cpp. The store has no mounts and no
-    // directories. Preserve pointer, capacity and reserved fields on search.
-    static uint32_t save(size_t i, Memory& m, const Regs& r, bool ready) {
-        constexpr uint32_t invalid = 0x809f0000;
-        if (!ready) return 0x809f0001;
-        if (i == 0) {
-            std::array<uint64_t,8> cond{};
-            std::array<uint32_t,14> result{};
-            std::array<uint8_t,32> name{};
-            std::array<uint8_t,12> title{};
-            if (!read(m,r.rdi,cond) || !read(m,r.rsi,result)) return invalid;
-            const auto key = uint32_t(cond[3]);
-            if ((key > 3 && key != 5) || (cond[3]>>32)>1) return invalid;
-            if (cond[1] && !read(m,cond[1],title)) return invalid;
-            if (cond[2] && (!read(m,cond[2],name) || !std::memchr(name.data(),0,name.size()))) return invalid;
-            result[0] = result[5] = 0;
-            return write(m,r.rsi,result) ? 0 : invalid;
-        }
-        std::array<uint8_t,16> point{};
-        if (!read(m,r.rdi,point) || !std::memchr(point.data(),0,point.size())) return invalid;
-        std::array<uint64_t,7> icon{};
-        if (i == 1 ? !read(m,r.rsi,icon) || !icon[0] : !r.rdx) return invalid;
-        return 0x809f0004;
-    }
-
     // libSceNpTrophy2/src/{GameInfo,TrophyInfo}.cpp. No package, so
     // expose one placeholder bronze record and zero unlocks. Restore
     // earlier outputs on a late fault. Argument seven follows the return PC.
@@ -373,7 +343,7 @@ public:
         }
     }
     uint64_t dispatch(std::string_view nid, Memory& m, const Regs& r,
-                      bool intent_ready=false, bool ajm_ready=false, bool save_ready=false, ScopedWeb* session=nullptr) {
+                      bool intent_ready=false, bool ajm_ready=false, ScopedWeb* session=nullptr) {
         static_assert(std::endian::native == std::endian::little);
         const auto index = [&](const auto& ids) { return size_t(std::ranges::find(ids,nid)-ids.begin()); };
         if (auto i=index(media_acm_nids); i<media_acm_nids.size()) return acm(i,m,r);
@@ -381,11 +351,7 @@ public:
         if (auto i=index(media_ngs_nids); i<media_ngs_nids.size()) return ngs(i,m,r);
         if (auto i=index(media_auth_nids); i<media_auth_nids.size()) return auth(i,m,r);
         if (auto i=index(media_web_nids); i<media_web_nids.size()) return web(i,m,r,session);
-        if (auto i=index(media_save_nids); i<media_save_nids.size()) return save(i,m,r,save_ready);
         if (auto i=index(media_trophy_nids); i<media_trophy_nids.size()) return trophy(i!=0,m,r);
-        // ExtraSave::call never opens the dialog in scoped sessions.
-        if (nid == media_savedialog_nids[0]) return 0x80b80005;
-        if (nid == media_savedialog_nids[1]) return 0x80b80003;
         if (nid == media_intent_nids[0]) {
             if (!intent_ready) return 0x80553802;
             uint8_t ch{};

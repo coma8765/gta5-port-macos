@@ -46,7 +46,7 @@ int main() {
     ScopedMedia media;
     auto ctx=[&](std::string_view nid,cpu::Registers r){return ajm.dispatch(nid,m,r);};
     auto job=[&](std::string_view nid,cpu::Registers r){
-        return media.dispatch(nid,m,r,false,ajm.valid_context(uint32_t(r.rdi)),false);
+        return media.dispatch(nid,m,r,false,ajm.valid_context(uint32_t(r.rdi)));
     };
     constexpr uint32_t invalid=0x80930005, full=0x80930007, bad=0x80930002;
     check(ctx("Q3dyFuwGn64",{.rdi=1})==bad);

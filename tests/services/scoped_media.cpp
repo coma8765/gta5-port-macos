@@ -32,7 +32,7 @@ int main() {
     ScopedMedia media;
     Memory m;
     auto call = [&](std::string_view id, cpu::Registers r={}) {
-        return media.dispatch(id,m,r,true,true,true);
+        return media.dispatch(id,m,r,true,true);
     };
     auto stops = [&](std::string_view id, cpu::Registers r, std::string_view reason) {
         const auto saved=m.data;
@@ -106,15 +106,6 @@ int main() {
     check(call(media_intent_nids[0],{.rdi=8,.rsi=80,.rdx=90,.rcx=8})==0x80553807 && !m.data[90]);
 
     m.data.fill(0);
-    const auto& s=media_save_nids;
-    check(media.dispatch(s[0],m,{})==0x809f0001);
-    m.data[128]=m.data[144]=m.data[148]=5;
-    check(!call(s[0],{.rdi=32,.rsi=128}) && !m.word(128) && !m.word(148) && m.word(144)==5);
-    m.data[192]=1;
-    check(call(s[1],{.rdi=32,.rsi=192})==0x809f0004);
-    check(call(s[2],{.rdi=32,.rdx=192})==0x809f0004);
-    check(call(media_savedialog_nids[0])==0x80b80005 && call(media_savedialog_nids[1])==0x80b80003);
-
     const auto& t=media_trophy_nids;
     check(!call(t[0],{.rdx=256,.rcx=440}) && m.word(256)==1 && m.word(276)==1);
     m.data[16]=64;
