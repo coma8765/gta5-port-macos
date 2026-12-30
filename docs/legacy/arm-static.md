@@ -192,8 +192,9 @@ filesystem or compiler module caches.
 - `emit_ms` includes `discovery_ms` inside the static discover call and
   `generation_ms` for the remaining generator work, including setup and
   closing the split headers. All three are zero on a cache hit.
-- `compile_ms` is wall time. On misses, `owner_ms`, `slowest_image_ms`
-  and `slowest_resume_ms` can overlap. `image_units` counts ordinary
+- `compile_ms` is wall time, including serial assembly of the packed
+  resume data after the C++ jobs. On misses, the C++ timings `owner_ms`,
+  `slowest_image_ms` and `slowest_resume_ms` can overlap. `image_units` counts ordinary
   units only. `compile_workers` reports peak concurrent compilers and
   `compile_batches` reports how many started at each admission. Each
   completion frees a slot subject to the CPU and memory limits. Unknown

@@ -36,11 +36,32 @@ def _index(sites):
 
 
 def _blob(name, data):
-    # Clang parses a byte string much faster than millions of initializers.
+    # Self-contained fixture headers have no separate assembly step.
     yield f'static constexpr char {name}[] ='
     for start in range(0, len(data), 8192):
         yield r'"\x' + data[start:start+8192].hex(' ').replace(' ', r'\x') + '"'
     yield '"";'
+
+
+def _tables(name, directory, **tables):
+    if directory is None:
+        for key, data in tables.items():
+            yield from _blob(key, data)
+        return
+
+    # Keep packed bytes out of Clang's per-translation-unit source offsets.
+    # The image base in name distinguishes libraries in the same worker.
+    with (directory / 'resume_data.s').open('x') as out:
+        print('.section __DATA_CONST,__const', file=out)
+        for key, data in tables.items():
+            symbol = f'ps5_{name}_{key}'
+            with (directory / f'{key}.bin').open('xb') as payload:
+                payload.write(data)
+            print(f'.p2align 3\n.private_extern _{symbol}\n_{symbol}:', file=out)
+            # Preserve the N+1 array extent, even for an empty operand table.
+            print(f'.incbin "{key}.bin"\n.byte 0', file=out)
+            yield f'extern "C" const char {symbol}[{len(data) + 1}];'
+            yield f'static constexpr auto& {key} = {symbol};'
 
 
 class Resumes:
@@ -122,7 +143,7 @@ class Resumes:
                 sites.extend(_SITE.pack(i.address - base, end - i.address, *cache[code]))
         return base, sites, values, functions
 
-    def emit(self, name):
+    def emit(self, name, *, directory=None):
         base, sites, values, functions = self._plan()
         if not sites:
             return
@@ -134,11 +155,8 @@ class Resumes:
         for pc in self.ordinals:
             yield f'  b{pc},'
         yield '};'
-        yield from _blob('sites', sites)
-        yield from _blob('values', values)
         pages, chunks = _index(sites)
-        yield from _blob('pages', pages)
-        yield from _blob('chunks', chunks)
+        yield from _tables(name, directory, sites=sites, values=values, pages=pages, chunks=chunks)
         yield f'static constexpr unsigned rank_size = {_RANK.size};'
         yield f'static constexpr uint64_t base = {literal(base)};'
         yield f'static constexpr unsigned count = {len(sites) // _SITE.size};'

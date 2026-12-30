@@ -2,6 +2,7 @@
 from pathlib import Path
 import struct
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
@@ -30,7 +31,44 @@ class StaticResumes(unittest.TestCase):
         self.assertEqual(compact_heads(plan.blocks, ()), {BASE})
 
     def test_no_interior(self):
-        self.assertEqual(list(compiled('c3').emit('resume')), [])
+        plan = compiled('c3')
+        self.assertEqual(list(plan.emit('resume')), [])
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.assertEqual(list(plan.emit('r123', directory=root)), [])
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_binary_tables_match_inline_payloads(self):
+        plan = compiled('b8 ff ff ff ff ba 07 00 00 00 90 9f 90 75 fd c3')
+        _, sites, values, _ = plan._plan()
+        pages, chunks = _index(sites)
+        inline = '\n'.join(plan.emit('r123'))
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = '\n'.join(plan.emit('r123', directory=root))
+            assembly = (root / 'resume_data.s').read_text()
+            self.assertNotIn(r'\x', source)
+            for name, data in dict(sites=sites, values=values, pages=pages, chunks=chunks).items():
+                with self.subTest(name=name):
+                    self.assertEqual((root / f'{name}.bin').read_bytes(), data)
+                    self.assertIn(f'char {name}[]', inline)
+                    self.assertIn(''.join(f'\\x{b:02x}' for b in data), inline)
+                    self.assertIn(f'ps5_r123_{name}', source)
+                    self.assertIn(f'{name}[{len(data) + 1}]', source)
+                    self.assertRegex(assembly, rf'_ps5_r123_{name}:\s*\.incbin\s+"{name}\.bin"\s*\.byte\s+0\b')
+
+    def test_empty_argument_table_keeps_terminator(self):
+        # Five callers share a RET. Its prediction path has no literal operands.
+        calls = b''.join(b'\xe8' + struct.pack('<i', disp) for disp in (21, 16, 11, 6, 1))
+        plan = compiled((calls + b'\xc3\xc3').hex(), compact={BASE + len(calls) + 1})
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = '\n'.join(plan.emit('r123', directory=root))
+            self.assertIn('m.recall(', source)
+            self.assertEqual((root / 'values.bin').read_bytes(), b'')
+            self.assertIn('values[1]', source)
+            assembly = (root / 'resume_data.s').read_text()
+            self.assertRegex(assembly, r'_ps5_r123_values:\s*\.incbin\s+"values\.bin"\s*\.byte\s+0\b')
 
     def test_compact_singleton(self):
         plan = compiled('eb 00 c3', compact={BASE + 2})

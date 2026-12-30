@@ -101,14 +101,18 @@ def check(build, fixture, folder):
     (app / 'eboot.bin').write_bytes(main)
     prx = app / 'Media/Modules/guest.prx'
     prx.parent.mkdir(parents=True)
-    prx.write_bytes(library())
+    # Two NOPs before the library's RET require independent resume data
+    # in the same signed worker as the main image. Leave byte 512 a gap.
+    guest = library()
+    guest[513:515] = b'\x90\x90'
+    prx.write_bytes(guest)
     original, _ = prepare(app)
     assert prepare(app) == (original, True)
-    changed = library()
+    changed = guest.copy()
     changed[512] ^= 1  # An uncompiled gap is also part of the library identity.
     prx.write_bytes(changed)
     assert prepare(app)[0] != original
-    prx.write_bytes(library())
+    prx.write_bytes(guest)
     assert prepare(app) == (original, True)
 
     digest = hashlib.sha256((a / 'eboot.bin').read_bytes()).hexdigest()

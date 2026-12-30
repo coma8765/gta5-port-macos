@@ -140,7 +140,10 @@ local inputs. Keep generated workers out of source control.
    establishes instruction equivalence. Other heads use [compiled bodies][resume]
    in the [resume unit][resume-unit] with their own operands and exact
    instruction boundaries. These bodies also handle short budgets and
-   interior entries.
+   interior entries. The worker generator writes [packed resume tables][tables]
+   for sites, operands, pages and chunks as raw binary files. This keeps
+   their hexadecimal expansion out of Clang's source-location space.
+   Each image has distinct symbols derived from its validated base address.
    The [emitter][units] targets 18,432 dedicated instructions per ordinary
    compilation unit, with 2 to 24 units per image. It rotates groups of up
    to 128 adjacent blocks across units and keeps graph wrappers together.
@@ -148,7 +151,10 @@ local inputs. Keep generated workers out of source control.
    descriptors into a single program.
 4. **Build the worker.** [`compile_worker`][compile] reuses the CMake
    compile command for `arm_native.cpp`, substituting each generated
-   header for `PS5_ARM_NATIVE_HEADER`. It links the resulting objects
+   header for `PS5_ARM_NATIVE_HEADER`. After the C++ jobs finish, it
+   assembles one Mach-O data object per image with resume tables. Each
+   `.incbin` reads a file in that image's private staging directory.
+   The helper links the resulting objects
    ahead of the unbound archive member, applies an ad hoc signature with
    the project entitlements and verifies the signature.
 
@@ -253,14 +259,14 @@ An Automatic session may never reach a profiling report. Setting
 [ci]: ../../.github/static-build.sh#L7-L20
 [local]: ../../apps/macos/CMakeLists.txt#L23-L34
 [unbound]: ../../src/cpu/static_unbound.hpp#L1-L8
-[main]: ../../tools/arm_prebuild.py#L572-L656
+[main]: ../../tools/arm_prebuild.py#L588-L672
 [inspect]: ../../apps/macos/SourceSession.mm#L47-L64
 [standby]: ../../apps/macos/Runner.mm#L74-L99
 [request]: ../../apps/macos/Runner.mm#L150-L172
 [pin]: ../../src/runtime/selected_executable.hpp#L35-L50
 [extract-error]: ../../tools/arm_prebuild.py#L46-L55
 [verify]: ../../experiments/live/scoped_live.cpp#L1828-L1836
-[prepare]: ../../tools/arm_prebuild.py#L523-L569
+[prepare]: ../../tools/arm_prebuild.py#L539-L585
 [extract]: ../../src/cli/native_text.cpp#L88-L107
 [ranges]: ../../src/runtime/native_text.hpp#L23-L102
 [seeds]: ../../src/runtime/native_seeds.hpp#L12-L69
@@ -268,9 +274,9 @@ An Automatic session may never reach a profiling report. Setting
 [manifest]: ../../tools/arm_prebuild.py#L151-L189
 [fingerprint]: ../../tools/arm_prebuild.py#L75-L108
 [library-id]: ../../tools/arm_prebuild.py#L136-L148
-[valid]: ../../tools/arm_prebuild.py#L395-L407
+[valid]: ../../tools/arm_prebuild.py#L398-L410
 [discover]: ../../tools/arm_static.py#L67-L238
-[providers]: ../../tools/arm_prebuild.py#L306-L318
+[providers]: ../../tools/arm_prebuild.py#L307-L319
 [switches]: ../../tools/arm_switches.py
 [inventory]: ../../tools/arm_native.py#L144-L209
 [lower]: ../../tools/arm_native.py#L32-L54
@@ -278,12 +284,13 @@ An Automatic session may never reach a profiling report. Setting
 [required]: ../../tools/arm_native.py#L855-L865
 [library-rule]: ../../tools/arm_native.py#L794-L803
 [compact]: ../../tools/arm_prebuild.py#L193-L257
-[units]: ../../tools/arm_prebuild.py#L260-L303
+[units]: ../../tools/arm_prebuild.py#L260-L304
 [entries]: ../../tools/arm_native.py#L388-L399
 [resume-unit]: ../../tools/arm_native.py#L611-L622
-[resume]: ../../tools/arm_resume.py#L125-L207
-[combined]: ../../tools/arm_prebuild.py#L348-L392
-[compile]: ../../tools/arm_prebuild.py#L482-L519
+[resume]: ../../tools/arm_resume.py#L146-L225
+[tables]: ../../tools/arm_resume.py#L46-L64
+[combined]: ../../tools/arm_prebuild.py#L350-L395
+[compile]: ../../tools/arm_prebuild.py#L485-L535
 [launch]: ../../experiments/live/main.cpp#L442-L477
 [admission]: ../../experiments/live/scoped_live.cpp#L627-L639
 [validation]: ../../src/cpu/arm_native.cpp#L888-L958
@@ -293,7 +300,7 @@ An Automatic session may never reach a profiling report. Setting
 [dispatch]: ../../src/cpu/arm_native.cpp#L981-L1068
 [step]: ../../src/cpu/fexcore.cpp#L3187-L3234
 [reference]: ../../src/cpu/unicorn.cpp#L2441-L2534
-[test]: ../../tests/runtime/static_worker.py#L15-L135
+[test]: ../../tests/runtime/static_worker.py#L15-L139
 [fixture]: ../../tests/runtime/scoped_validation_fixture.cpp#L355-L372
 [submission]: ../../experiments/live/scoped_live.cpp#L948-L956
 [counters]: ../../src/cpu/fexcore.cpp#L2699-L2736
