@@ -3,15 +3,23 @@
 #include <cstdlib>
 
 namespace ps5::runtime::live_profile {
-std::optional<IndexedCompilerTools> indexed_live_tools() {
+std::optional<IndexedCompilerTools> indexed_live_tools(
+        const std::filesystem::path& window_exporter, const std::filesystem::path& window_store) {
     const auto path = [](const char* name) {
         const auto* value = std::getenv(name);
         return std::filesystem::path(value ? value : "");
     };
     IndexedCompilerTools tools{LIVE_INDEXED_PYTHON,LIVE_INDEXED_PACK,
         path("PS5_INDEXED_FIRST_DRAW"),path("PS5_INDEXED_SPIRV_VAL"),path("PS5_INDEXED_TRANSLATE_STAGE")};
-    if (tools.first_draw.empty() && tools.spirv_val.empty() && tools.translate_stage.empty()) return {};
-    // IndexedCompilerJob rejects partial or relative paths before spawn.
+    // An explicit override is a single set. Never complete a partial set
+    // from the installation. The job rejects missing or relative paths.
+    if (!tools.first_draw.empty() || !tools.spirv_val.empty() || !tools.translate_stage.empty())
+        return tools;
+    if (window_exporter.empty()) return {};
+    tools.first_draw = window_exporter / "compiler-x86-build/first_draw";
+    tools.spirv_val = window_exporter / "spirv-tools-build/tools/spirv-val";
+    tools.translate_stage = window_exporter / "metal-build/translate_stage";
+    if (!window_store.empty()) tools.translation_cache = window_store / "indexed";
     return tools;
 }
 

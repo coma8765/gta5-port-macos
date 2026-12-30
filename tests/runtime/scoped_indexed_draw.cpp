@@ -6,6 +6,7 @@
 #include "scoped_write_set.hpp"
 #include "indexed_fragment_cases.hpp"
 
+#include <cstdlib>
 #include <iostream>
 #include <fstream>
 #include <string>
@@ -1090,14 +1091,30 @@ int main(int argc, char** argv) try {
         }
         return 0;
     }
-    if (argc == 2 && std::string_view(argv[1]) == "--display") {
-        display_window(true);
+    if (argc >= 2 && argc <= 4 && std::string_view(argv[1]) == "--display") {
+        const std::filesystem::path root = argc >= 3 ? argv[2] : "";
+        const std::filesystem::path store = argc == 4 ? argv[3] : "";
+        display_window(true,false,root,store);
+        display_window(true,true,root,store);
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--retained") {
         mixed_bindings(true,true);
         return 0;
     }
+    for (auto name : {"PS5_INDEXED_FIRST_DRAW","PS5_INDEXED_SPIRV_VAL","PS5_INDEXED_TRANSLATE_STAGE"})
+        check(!unsetenv(name));
+    check(!indexed_live_tools());
+    const auto automatic = indexed_live_tools("/tools","/store");
+    check(automatic && automatic->first_draw == "/tools/compiler-x86-build/first_draw" &&
+          automatic->spirv_val == "/tools/spirv-tools-build/tools/spirv-val" &&
+          automatic->translate_stage == "/tools/metal-build/translate_stage" &&
+          automatic->translation_cache == "/store/indexed");
+    check(!setenv("PS5_INDEXED_FIRST_DRAW","/override",1));
+    const auto partial = indexed_live_tools("/tools","/store");
+    check(partial && partial->first_draw == "/override" && partial->spirv_val.empty() &&
+          partial->translate_stage.empty() && partial->translation_cache.empty());
+    check(!unsetenv("PS5_INDEXED_FIRST_DRAW"));
     display_window(false);
     check_array_texture();
     mixed_bindings(true);

@@ -9,7 +9,8 @@
 #include "gpu/metal/ordered_runs.hpp"
 
 namespace ps5::runtime::live_profile {
-std::optional<IndexedCompilerTools> indexed_live_tools();
+std::optional<IndexedCompilerTools> indexed_live_tools(
+    const std::filesystem::path& window_exporter = {}, const std::filesystem::path& window_store = {});
 IndexedMetalProvider live_indexed_provider(const IndexedCompilerJob&, const IndexedRasterQueue&);
 
 // Only the exact last dispatch can hand its private image to the prefix.

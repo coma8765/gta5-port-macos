@@ -167,8 +167,12 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
     auto display = [&](auto original) {
         if (!translated) return prepare_indexed_display(journal,surface,original,mask,mask_size,inputs);
         return with_display_load(journal,surface,original,mask,mask_size,[&](auto initial,bool overwrite) {
-            // A translated shader provides no static opaque-coverage proof.
-            if (overwrite) throw std::runtime_error("unverified_indexed_color_load");
+            // For this validated single-sample BGRA8 view each CMASK tile
+            // either loads its backing or clears to transparent black. Both
+            // agree if the entire journal snapshot (including alpha) is zero.
+            // Translated shaders provide no independent coverage proof.
+            if (overwrite && !std::ranges::all_of(original, [](uint8_t b) { return b == 0; }))
+                throw std::runtime_error("unverified_indexed_color_load");
             return indexed_queue.display(*inventory,*mixed,journal,surface,initial,project);
         });
     };
