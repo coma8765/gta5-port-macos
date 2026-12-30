@@ -69,7 +69,10 @@ def capture(args):
         require(args.stimulus, 'checkpoint capture requires --stimulus')
         trigger = 'calls' if args.calls is not None else 'submission'
         count = args.calls if trigger == 'calls' else args.submissions
-    for path in (root, args.stimulus.resolve() if args.stimulus else root):
+    for path in (root, args.stimulus):
+        if path is None:
+            continue
+        path = path.resolve()
         require(not path.is_relative_to(Path(__file__).resolve().parents[1]) and
                 not path.is_relative_to(args.source.resolve()), 'choose private output outside the source trees')
     require(0 < count < 2**64 and re.fullmatch(r'[a-f0-9]{40}(?:[a-f0-9]{24})?', args.revision),
@@ -160,6 +163,8 @@ def observation(path, inputs):
             not any(s.startswith(('ARM_OFFLINE ', 'checkpoint_load_ms=')) for s in lines),
             'expected fresh static execution')
     lines = lines[lines.index('ARM_STATIC_OWNER admitted=1') + 1:]
+    summary = {k: uint(v) for k, v in fields(one(lines, 'ARM_CHECKED_SUMMARY ')).items()}
+    require(summary['owners'] and summary['native_charges'], 'missing static execution')
     if inputs['trigger'] == 'packet':
         require(inputs['package'] and inputs['count'] == 1 and
                 info['reason'] == 'scoped_submission_pending_execution' and
@@ -168,8 +173,10 @@ def observation(path, inputs):
         check_backend(['CPU_BACKEND native-arm64', *lines], 'native-arm64')
         data = gpu.read_file(path / 'submission.ps5s', gpu.MAX_BYTES)
         packet, *_ = gpu.decode(data)
+        sequence = 1 + (info['suspend_points'] if info['guest_queue'] == 0 else 0)
         require(packet['origin'] == 2 and packet['queue'] == info['guest_queue'] + 1 and
-                packet['words'] == info['command_words'] > 0, 'inconsistent submission')
+                packet['sequence'] == sequence and packet['words'] == info['command_words'] > 0,
+                'inconsistent submission')
         return None, dict(admitted=True, packet=packet, submissions=0)
     require(info['reason'] == 'checkpoint_saved', 'unsuccessful checkpoint stop')
     modules = fingerprint(one(log.splitlines(), 'checkpoint_inputs_sha256='))
@@ -196,7 +203,6 @@ def observation(path, inputs):
             arm['owner_runs'] and arm['precompiled'] and not arm['rejected'], 'invalid CPU coverage')
     stats = check_backend(live, 'native-arm64')
     frame = tuple(map(uint, one(lines, 'FEX_FRAME ').split()))
-    summary = {k: uint(v) for k, v in fields(one(lines, 'ARM_CHECKED_SUMMARY ')).items()}
     owner = tuple(map(uint, one(lines, 'ARM_OWNER ').split()))
     require((summary['native_charges'], summary['checked_retired'], summary['owners'], summary['requests']) ==
             (arm['precompiled'], arm['fex'], arm['owner_runs'], owner[3]) and

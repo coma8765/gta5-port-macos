@@ -103,11 +103,11 @@ python3 -B tools/reference_replay.py capture --worker "$CANDIDATE" \
 python3 -B tools/reference_replay.py verify "$PRIVATE/replay" "$PRIVATE/repeat"
 ```
 
-Supply full commit IDs. For Animal Well use `--submissions 1` in place of
-`--calls 32` on both sides. The submission digest covers the queue, word
-count and root command words of accepted submissions. It cannot establish
-pixel equality. A pre-graphics Pathless stop requires zero submissions.
+Supply full commit IDs. The pre-graphics Pathless stop requires zero submissions.
 The historical deadline with zero submissions provides no graphics evidence.
+For a full checkpoint after GPU retirement use `--submissions 1` in place of
+`--calls 32` on both sides. This requires a working renderer and compares the
+queue, word count and root command words of accepted submissions.
 
 The checker verifies the archive checksum and compares the serialized CPU
 slots and mapped guest memory, excluding the worker-specific header and
@@ -118,3 +118,24 @@ A mismatch returns 1. Missing evidence, a failed stop or an irreproducible
 pair is inconclusive and returns 2. **Block runtime approval** until both
 controls reproduce and candidates match them. No static comparison or cold
 timing result can substitute for this check.
+
+### First submission snapshot
+
+For a packaged Animal Well input, run the following separately. Repeat with
+the candidate worker and a fresh directory, then use `verify` as above.
+
+```sh
+python3 -B tools/reference_replay.py capture --worker "$WORKER" \
+  --ps5run "$BUILD/ps5run" --source "$PACKAGE" --revision "$REVISION" \
+  --first-packet --output "$PRIVATE/packet" --wait 600
+python3 -B tools/reference_replay.py freeze "$PRIVATE/packet"
+```
+
+This uses the existing `--capture-submission` stop before GPU execution.
+It takes no checkpoint stimulus. Each launch must admit a static owner,
+retire native work, save a live PS5S packet and stop with
+`scoped_submission_pending_execution`. The checker validates the queue,
+sequence, lengths and CRC and compares the digest of the entire packet,
+including captured resources. Keep both files for offline replay. This test
+compares the submission only. It does not prove equal guest CPU state,
+retirement of a submission, rendering or pixel equality.

@@ -52,9 +52,10 @@ def decode(rows, instructions, blocks, spans, stats):
     """Join discovery publications to lowered starts without losing checked gaps."""
     import arm_native
 
-    lowered = ((head, seq, j, site) for head, seq in blocks.items() for j, site in enumerate(seq))
+    lowered = ((head, blocks[head], j, site) for head in sorted(blocks)
+               for j, site in enumerate(blocks[head]))
     current = next(lowered, None)
-    span = iter(spans)
+    span = iter(sorted(spans, key=lambda pair: pair[0]))
     end = 0
     exits = Counter()
     for row in sorted(rows, key=lambda r: r['pc']):
@@ -212,8 +213,8 @@ def capture(args):
 
     root = args.output.resolve()
     check(not any(root.is_relative_to(path) for path in
-                  (pre.ROOT, Path(__file__).resolve().parents[1], args.source.resolve())),
-          'choose a private directory outside both source trees')
+                  (pre.ROOT, Path(__file__).resolve().parents[1], args.source.resolve(), args.build_dir.resolve())),
+          'choose a private directory outside the build and source trees')
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=pre.ROOT, text=True).strip()
     # Pin local research edits as well as the upstream commit.
     compiler = {path.name: pre.digest(path)
@@ -246,8 +247,16 @@ def read(root):
     doc = json.loads((root / 'manifest.json').read_bytes())
     check(doc['schema'] == 1 and doc['images'] and re.fullmatch('[a-f0-9]{40}(?:[a-f0-9]{24})?', doc['revision']),
           'invalid capture')
+    compiler = doc['compiler']
+    check(isinstance(doc['capstone'], str) and doc['capstone'] and
+          {'arm_prebuild.py', 'arm_native.py', 'arm_resume.py'} <= compiler.keys() and
+          all(re.fullmatch('[a-f0-9]{64}', h) for h in (doc['extractor'], *compiler.values())),
+          'invalid compiler provenance')
     for image in doc['images']:
         stats, streams = image['stats'], image['streams']
+        base, entry, *digests = image['inputs']
+        check(type(base) is int and type(entry) is int and len(digests) == 5 and
+              all(re.fullmatch('[a-f0-9]{64}', h) for h in digests), 'invalid image provenance')
         check(all(type(n) is int and n >= 0 for n in stats.values()) and
               set(streams) == set(STREAMS) and streams['decode']['rows'] == stats['decoded'] and
               streams['resumes']['rows'] == stats['sites'] and streams['variants']['rows'] >= stats['heads']
@@ -269,8 +278,9 @@ def compare_stream(left, right, name, a, b, image):
 def compare(args):
     reference, candidate = read(args.reference), read(args.candidate)
     check(reference['version'] == candidate['version'], 'input version changed')
-    if args.control == 'pathless':
-        check(reference['version'] == '02.000.000', 'unexpected control version')
+    if args.control:
+        version = {'pathless': '02.000.000', 'animal-well': '01.000.011'}[args.control]
+        check(reference['version'] == version, 'unexpected control version')
     for index, (a, b) in enumerate(zip_longest(reference['images'], candidate['images'])):
         check(a and b and a['inputs'] == b['inputs'], 'image input changed')
         validate(a['stats'], args.control if not index else None)
@@ -301,7 +311,7 @@ def main():
     gc.disable()  # As in generation, the per-image inventory is large and acyclic.
     try:
         print(json.dumps(args.action(args), sort_keys=True))
-    except (ValueError, KeyError, IndexError, TypeError, OSError, EOFError, RuntimeError,
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, OSError, EOFError, RuntimeError,
             pre.Failure, subprocess.SubprocessError) as error:
         reason = str(error) if isinstance(error, Difference) else 'incomplete or invalid capture'
         cli.exit(1, reason + '\n')

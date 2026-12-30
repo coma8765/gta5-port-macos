@@ -48,11 +48,13 @@ class ReplayTest(unittest.TestCase):
                 command[-1].write_bytes(data + struct.pack('<I', zlib.crc32(data)))
                 stdout.write(json.dumps(dict(reason='scoped_submission_pending_execution', executed=True,
                                              worker_create_errors=0, source_unchanged=True, capture_file='saved',
-                                             retired_submissions=0, guest_queue=0, command_words=1)).encode())
+                                             retired_submissions=0, suspend_points=0, guest_queue=0, command_words=1)).encode())
                 stats = dict(native_instructions=9, fallback_instructions=0, fallback_calls=0,
                              fallback_ns=0, dispatches=1)
-                stderr.write((f'CPU_BACKEND native-arm64\nARM_STATIC_OWNER admitted=1\n'
-                              f'elapsed={self.runs}\nFEX_STATS {json.dumps(stats)}\n').encode())
+                data = ('CPU_BACKEND native-arm64\nARM_STATIC_OWNER admitted=1\n'
+                        'ARM_CHECKED_SUMMARY owners=1 native_charges=9\n'
+                        f'elapsed={self.runs}\nFEX_STATS {json.dumps(stats)}\n')
+                stderr.write(modify(data, self.runs).encode())
                 return SimpleNamespace(returncode=1)
             self.assertEqual(kwargs['input'], self.args.stimulus.read_bytes())
             self.assertEqual(len(kwargs['input']), 8)
@@ -128,6 +130,9 @@ class ReplayTest(unittest.TestCase):
         (self.args.candidate / '1/submission.ps5s').write_bytes(b'broken')
         with self.assertRaisesRegex(replay.Inconclusive, 'changed or duplicate'):
             replay.verify(self.args)
+        self.capture(self.root / 'empty', lambda s, _: s.replace('native_charges=9', 'native_charges=0'))
+        with self.assertRaisesRegex(replay.Inconclusive, 'missing static execution'):
+            replay.read_pair(self.root / 'empty')
 
     def test_changed_command_and_zero_submissions(self):
         self.args.calls, self.args.submissions = None, 1

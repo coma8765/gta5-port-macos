@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import arm_native
 import arm_prebuild as pre
 import reference_static as ref
 
@@ -16,6 +17,9 @@ class StaticReference(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
+        self.build = self.root / 'build'
+        self.build.mkdir()
+        (self.build / 'ps5_native_text').touch()
         self.left, self.right = self.root / 'left', self.root / 'right'
         self.options = SimpleNamespace(reference=self.left, candidate=self.right, control=None)
         # Both arms target exact instruction boundaries. The final trap is
@@ -30,8 +34,7 @@ class StaticReference(unittest.TestCase):
 
     def record(self, output, retained=None):
         args = SimpleNamespace(output=output, retained=retained, wait=0, source=self.image.image,
-                               build_dir=self.root)
-        (self.root / 'ps5_native_text').touch()
+                               build_dir=self.build)
         with patch.object(ref, 'host_lock', return_value=tempfile.TemporaryFile()), \
                 patch.object(ref.subprocess, 'check_output', return_value='a' * 40), \
                 patch.object(ref, 'extract', return_value=([self.image], 'fixture')):
@@ -81,6 +84,20 @@ class StaticReference(unittest.TestCase):
                 path.write_bytes((self.left / '0' / path.name).read_bytes())
                 (self.right / 'manifest.json').write_bytes((self.left / 'manifest.json').read_bytes())
 
+    def test_head_storage_order_is_incidental(self):
+        self.image.image.write_bytes(bytes.fromhex('75 02 eb 02 eb 00 ff e0'))
+        inventory = arm_native.inventory
+
+        def reversed_heads(*args, **kwargs):
+            blocks, spans, seen = inventory(*args, **kwargs)
+            self.assertGreater(len(blocks), 1)
+            return dict(reversed(blocks.items())), spans, seen
+
+        self.record(self.left)
+        with patch.object(arm_native, 'inventory', reversed_heads):
+            self.record(self.right)
+        self.assertEqual(ref.compare(self.options)['status'], 'match')
+
     def test_no_cutoffs_or_changed_controls(self):
         counts = self.record(self.left)
         for key in ('invalid', 'skipped', 'capped', 'unsupported'):
@@ -93,8 +110,16 @@ class StaticReference(unittest.TestCase):
             ref.write_stream(self.root, 'variants', [(1, 'bridge'), (1, 'bridge')])
 
     def test_damaged_or_partial_capture(self):
+        with self.assertRaisesRegex(ref.Difference, 'outside the build'):
+            self.record(self.build / 'private')
         self.record(self.left)
         self.record(self.right)
+        manifest = self.right / 'manifest.json'
+        doc = ref.read(self.right)
+        manifest.write_text(json.dumps(dict(doc, compiler={})))
+        with self.assertRaisesRegex(ref.Difference, 'provenance'):
+            ref.compare(self.options)
+        manifest.write_text(json.dumps(doc))
         stream = self.right / '0/resumes.gz'
         with gzip.open(stream, 'wb') as f:
             f.write(b'')
