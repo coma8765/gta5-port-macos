@@ -10,13 +10,14 @@
 namespace ps5::services {
 // ps5rs 6122a08e libSceAvPlayer. AnyPS5 7251c7a8 libSceAvPlayer/
 // Export.cpp:98-336, include/AvPlayer.hpp and src/Player.cpp (no source).
-inline constexpr std::array<std::string_view, 22> scoped_av_nids{
+inline constexpr std::array<std::string_view, 26> scoped_av_nids{
     "aS66RI0gGgo", "o9eWRkSL+M4", "HD1YKVU26-M", "NkJwDzKmIlw",
     "KMcEa+rHsIo", "x8uvuFOPZhU", "wwM99gjFf1Y", "UbQoYawOsfY",
     "Wnp1OVcrZgk", "JdksQu8pNdQ", "d8FcbzfAdQw", "hdTyRzCXQeQ",
     "BOVKAzRmuTQ", "ODJK2sn9w4A", "XC9wM+xULz8", "9y5v+fGN4Wk",
     "w5moABNwnRY", "k-q+xOxdc3E", "OVths0xGfho", "av8Z++94rs0",
-    "ET4Gr-Uu07s", "ZC17w3vB5Lo"
+    "ET4Gr-Uu07s", "ZC17w3vB5Lo",
+    "buMCiJftcfw", "ctTAcF5DiKQ", "N6Oy-EjduiY", "eBTreZ84JFY"
 };
 
 // Fixed session budget. Tokens are opaque and never reused, even after
@@ -30,6 +31,9 @@ class ScopedAv {
     };
     std::array<Player, 16> slots{};
     uint64_t next = 0x415600000001ull;
+    // Export.cpp:73-88. Registration belongs to the module, not one player.
+    // No source is opened here, so no log delivery enters guest code.
+    std::array<uint64_t, 2> log_callback{};
     static constexpr uint32_t invalid = 0x806a0001, failed = 0x806a0002, full = 0x806a0003;
 
     static bool read(cpu::GuestMemory& m, uint64_t p, std::span<uint8_t> bytes) {
@@ -66,13 +70,18 @@ class ScopedAv {
     }
 
 public:
-    template<class A> void checkpoint(A& ar) { ar(slots, next); }
-    void reset() { slots = {}; }
+    template<class A> void checkpoint(A& ar) { ar(slots, next, log_callback); }
+    void reset() { slots = {}; log_callback = {}; }
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& m, const cpu::Registers& r) {
         static_assert(std::endian::native == std::endian::little);
         const auto& [init, init_ex, post, close, add, add_ex, time, active, audio, video, info, count,
-                     disable, enable, jump, pause, resume, sync, loop, trick, start, stop] = scoped_av_nids;
+                     disable, enable, jump, pause, resume, sync, loop, trick, start, stop,
+                     change, info_ex, bandwidth, set_log] = scoped_av_nids;
         if (nid == init || nid == init_ex) return create(m, r, nid == init_ex);
+        if (nid == set_log) {
+            log_callback = {r.rdi, r.rdi ? r.rsi : 0};
+            return 0;
+        }
         if (std::ranges::find(scoped_av_nids, nid) == scoped_av_nids.end())
             throw std::runtime_error("unsupported_av_call");
         if (nid == audio || nid == video || nid == active) return 0;
@@ -113,11 +122,15 @@ public:
                     return invalid;
             return failed;
         }
-        if (nid == info) {
-            std::array<uint8_t, 32> data{};
-            return read(m, r.rdx, data) ? failed : invalid;
+        if (nid == info || nid == info_ex) {
+            // Validate the entire input layout before the missing source
+            // fails the query. On failure the caller's bytes are untouched.
+            std::array<uint8_t, 104> data{};
+            return read(m, r.rdx, std::span(data).first(nid == info_ex ? 104 : 32)) ? failed : invalid;
         }
-        if (nid == count || nid == disable || nid == enable || nid == jump || nid == pause ||
+        // Player.cpp:392 accepts this hint only before a source is opened.
+        if (nid == bandwidth) return 0;
+        if (nid == count || nid == change || nid == disable || nid == enable || nid == jump || nid == pause ||
             nid == resume || nid == trick || nid == start || nid == stop) return failed;
         throw std::runtime_error("unsupported_av_call");
     }

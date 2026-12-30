@@ -15,6 +15,7 @@
 #include "services/ampr_gather.hpp"
 #include "services/scoped_uds_properties.hpp"
 #include "services/scoped_peripherals.hpp"
+#include "services/scoped_system.hpp"
 #include "services/scoped_libc_extra.hpp"
 #include "services/scoped_guest_dialogs.hpp"
 #include "services/scoped_av.hpp"
@@ -243,8 +244,8 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
         };
         // Keep the revision and library local to these offers. A kernel
         // or Unity export cannot borrow a POSIX errno wrapper.
-        const bool core = dep.abi == 0x209 && dep.module_bits == 0x101 && dep.library_bits == 1 &&
-                          dep.startup == NativeStartup::stateless;
+        const bool standard = dep.abi == 0x209 && dep.module_bits == 0x101 && dep.library_bits == 1;
+        const bool core = standard && dep.startup == NativeStartup::stateless;
         if (core && dep.dependency == "libkernel.prx" && dep.module == "libkernel") {
             if (dep.library == "libScePosix") {
                 install_group(std::array{posix_equal_nid, posix_detach_nid}, 0x2d4);
@@ -302,26 +303,31 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             }
             if (next > batch_first) throw std::runtime_error("scoped_callback_batch_collision");
         }
-        if (dep.dependency == "libSceAvPlayer.native.prx" && dep.module == "libSceAvPlayer" &&
+        if (dep.abi == 0x209 && dep.module_bits == 0x100 && dep.library_bits == 1 &&
+            dep.dependency == "libSceAvPlayer.native.prx" && dep.module == "libSceAvPlayer" &&
             dep.library == "libSceAvPlayer" && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {
             dep.startup = NativeStartup::stateless;
             install_group(services::scoped_av_nids, 0x7b0);
         }
-        if (dep.dependency == "libSceAjm.native.prx" && dep.module == "libSceAjm" &&
+        if (standard && dep.dependency == "libSceAjm.native.prx" && dep.module == "libSceAjm" &&
             dep.library == "libSceAjm" && dep.startup == NativeStartup::offline_lazy && dep.exports.empty()) {
             dep.startup = NativeStartup::stateless;
             install_group(services::scoped_ajm_nids, ajm_offset);
         }
-        if (dep.dependency == "libSceAudioOut.prx" && dep.module == "libSceAudioOut") {
+        if (core && dep.dependency == "libSceAudioOut.prx" && dep.module == "libSceAudioOut") {
             if (dep.library == "libSceAudioOut") install_group(services::scoped_audio_nids, audio_offset);
             if (dep.library == "libSceAudioOut2") install_group(services::scoped_audio2_nids, audio2_offset);
         }
-        if (dep.dependency == "libScePad.prx" && dep.module == "libScePad" &&
-            dep.library == "libScePad")
+        if (core && dep.dependency == "libScePad.prx" && dep.module == "libScePad" && dep.library == dep.module) {
             install_group(services::scoped_pad_nids, 0x620);
-        if (dep.dependency == "libSceVideoOut.prx" && dep.module == "libSceVideoOut" &&
-            dep.library == "libSceVideoOut")
+            install_group(services::scoped_pad_extra_nids, 0x630);
+        }
+        if (core && dep.dependency == "libSceVideoOut.prx" && dep.module == "libSceVideoOut" && dep.library == dep.module) {
             install_group(scoped_video_nids, 0x600);
+            install_group(scoped_video_extra_nids, scoped_video_extra_offset);
+        }
+        if (core && dep.dependency == "libSceSystemService.prx" && dep.module == "libSceSystemService" && dep.library == dep.module)
+            install_group(services::scoped_platform_nids, 0x650);
         if (dep.dependency == "libSceSysmodule.prx" && dep.library == "libSceSysmodule")
             install_group(std::array{ScopedUpdateModule::unload_nid, ScopedUpdateModule::query_nid}, 0x580);
         if (dep.startup == NativeStartup::offline_lazy && dep.exports.empty() &&
@@ -338,7 +344,7 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             offline("libSceNpCommerce", services::guest_commerce_nids, 0x760);
             offline("libScePlayerInvitationDialog", services::guest_invitation_nids, 0x770);
             offline("libSceMouse", services::mouse_nids, 0x720);
-            offline("libSceAudioIn", services::audio_in_nids, 0x730);
+            if (standard) offline("libSceAudioIn", services::audio_in_nids, 0x730);
             offline("libSceWebBrowserDialog", services::browser_nids, 0x740);
             offline("libSceVoiceQoS", services::scoped_voice_nids, 0x5f0);
             offline("libSceGameUpdate", services::scoped_game_update_nids, 0x560);

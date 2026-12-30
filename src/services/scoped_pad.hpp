@@ -1,6 +1,7 @@
 #pragma once
 
 #include "services/pad.hpp"
+#include "services/scoped_system_extra.hpp"
 #include "services/scoped_user.hpp"
 
 #include <algorithm>
@@ -15,6 +16,9 @@ namespace ps5::services {
 inline constexpr std::array<std::string_view, 5> scoped_pad_nids{
     "6ncge5+l5Qs", "YndgXqQVV7c", "rIZnR6eSpvk", "2JgFB2n9oUM", "W2G-yoyMF5U"
 };
+inline constexpr std::array<std::string_view, 5> scoped_pad_extra_nids{
+    "AcslpN1jHR8", "IHPqcbc0zCA", "r44mAxdSG+U", "clVvL4ZDntw", "vDLMoJLde8I"
+};
 
 // AnyPS5 7251c7a8 libScePad/{Export.cpp,src/PadState.cpp} and SceTypes.hpp.
 // One session-local standard controller, at rest unless a source is bound.
@@ -25,6 +29,9 @@ class ScopedPad {
     bool closed{};
     std::array<std::array<uint8_t, 56>, 2> triggers{};
     uint32_t vibration_mode{};
+    // Persist the port settings across close/reopen. The virtual controller
+    // supplies no inertial samples, so its rest pose is independent of them.
+    bool angular_deadband{}, motion_enabled{true}, tilt_correction{true};
 
     uint32_t read_state(cpu::GuestMemory& memory, uint32_t handle, uint64_t address) const {
         auto data = pad.sample_data(handle);
@@ -57,7 +64,9 @@ public:
     void bind(Pad::Source source) { pad.bind(std::move(source)); }
     bool initialized() const { return pad.initialized(); }
     bool known_handle(uint32_t handle) const { return pad.connected(handle); }
-    template<class A> void checkpoint(A& ar) { ar(pad, closed, triggers, vibration_mode); }
+    template<class A> void checkpoint(A& ar) {
+        ar(pad, closed, triggers, vibration_mode, angular_deadband, motion_enabled, tilt_correction);
+    }
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         const auto& [close, state, reset, trigger, mode] = scoped_pad_nids;
@@ -85,10 +94,26 @@ public:
             vibration_mode = value;
             return 0;
         }
-        if (nid != close && nid != reset && nid != trigger)
+        if (nid != close && nid != reset && nid != trigger && !std::ranges::count(scoped_pad_extra_nids, nid))
             throw std::runtime_error("unsupported_pad_call");
         if (!pad.connected(handle)) return invalid_handle;
         if (nid == trigger) return set_trigger(memory, r.rsi);
+        const auto& [extended, parse, deadband, motion, tilt] = scoped_pad_extra_nids;
+        // The standard class is zero. Only PadData.connected is consumed,
+        // before publishing the full, zero-initialized class result.
+        if (nid == extended)
+            return scoped_io::put(memory, r.rsi, std::array<uint8_t, 20>{}) ? 0 : invalid;
+        if (nid == parse) {
+            uint8_t connected{};
+            if (!r.rsi || !r.rdx || r.rsi > UINT64_MAX - 76 ||
+                !scoped_io::get(memory, r.rsi + 76, connected)) return invalid;
+            std::array<uint8_t, 24> data{};
+            data[4] = connected != 0;
+            return scoped_io::put(memory, r.rdx, data) ? 0 : invalid;
+        }
+        if (nid == deadband) angular_deadband = uint8_t(r.rsi) != 0;
+        if (nid == motion) motion_enabled = uint8_t(r.rsi) != 0;
+        if (nid == tilt) tilt_correction = uint8_t(r.rsi) != 0;
         // PortOf/KnownHandle use the ever-opened bit. Close permits another
         // open while the port stays known. At rest orientation is already identity.
         if (nid == close) closed = true;

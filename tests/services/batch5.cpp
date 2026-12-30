@@ -39,7 +39,7 @@ struct Tree final : content::Tree {
 };
 }
 int main(int argc,char**) {
-    static_assert(std::size(Batch5::entries)==38);
+    static_assert(std::size(Batch5::entries)==45);
     Batch5 batch;
     Memory m;
     Tree tree;
@@ -80,8 +80,10 @@ int main(int argc,char**) {
     CHECK(call(68,{.rdi=1,.rsi=UINT64_MAX,.rdx=1})==0x80b2000a);
 
     stop(71,{},"app_content_module_not_loaded");
+    stop(76,{},"app_content_module_not_loaded");
     stop(257,{.rdi=1,.rsi=272},"app_content_module_not_loaded");
     CHECK(!app.load(180) && call(71)==0x80d90001);
+    CHECK(call(76)==0x80d90001);
     CHECK(call(257,{.rdi=1,.rsi=272})==0x80d90001);
     CHECK(!app.dispatch(scoped_app_content_nids[0],m,{.rdi=64,.rsi=128}));
     for (unsigned id=71;id<=74;++id) {
@@ -91,8 +93,12 @@ int main(int argc,char**) {
         m.bytes[217]=0;
     }
     CHECK(call(75,{.rdi=240})==0x80d90005);
+    CHECK(call(76)==0x80d90002 && call(76,{.rdi=240})==0x80d90004);
     CHECK(call(205,{.rdi=240,.rsi=272})==0x80d90004);
     CHECK(!app.dispatch(scoped_app_content_nids[1],m,{.rsi=240}));
+    CHECK(call(76,{.rdi=241})==0x80d90004 && call(76,{.rdi=8177})==0x80d90002);
+    const auto mounted=m.bytes;
+    CHECK(!call(76,{.rdi=240}) && app.mounted() && m.bytes==mounted);
     m.set(272,UINT64_MAX);
     CHECK(call(204,{.rdi=240,.rsi=272})==0x80d90004);
     CHECK(!call(205,{.rdi=240,.rsi=272}) && !m.get(272));
@@ -145,7 +151,13 @@ int main(int argc,char**) {
     CHECK(call(221,{.rdi=512})==0x809f0008 && call(222,{.rsi=608})==0x809f0008);
     m.set(608,'/');
     CHECK(call(221,{.rdi=512})==0x809f0000 && call(222)==0x809f0000);
+    constexpr uint64_t sync_at=8184, sync_user_slot=(7ull<<32)|user;
+    m.set(sync_at,sync_user_slot);
+    for (auto ptr:std::array<uint64_t,3>{0,sync_at+1,UINT64_MAX})
+        CHECK(call(229,{.rdi=ptr})==0x809f0000);
+    CHECK(call(229,{.rdi=sync_at})==0x809f0001);
     CHECK(call(223,{.rdi=608})==0x809f0001 && !save.initialize());
+    CHECK(call(229,{.rdi=sync_at})==0x809f0012);
     CHECK(!call(223,{.rdi=608}) && !m.get(608));
     constexpr uint64_t setup=640, get=704, set=768, desc=832, data=960, dst=992;
     m.set(setup,(uint64_t(user)<<32)|1); m.set(setup+8,32); m.set(setup+24,1280); m.set(setup+40,7);
@@ -162,6 +174,12 @@ int main(int argc,char**) {
     CHECK(!call(227,{.rdi=get}) && !m.get(dst));
     m.set(desc,data); m.set(desc+64,data); m.set(desc+80,16);
     CHECK(!call(228,{.rdi=set}));
+    m.set(sync_at,sync_user_slot+1);
+    CHECK(call(229,{.rdi=sync_at})==0x809f0012);
+    m.set(sync_at,sync_user_slot+(1ull<<32));
+    CHECK(call(229,{.rdi=sync_at})==0x809f0012);
+    m.set(sync_at,sync_user_slot);
+    CHECK(!call(229,{.rdi=sync_at}) && m.get(sync_at)==sync_user_slot);
     m.set(setup+8,64);
     CHECK(!call(226,{.rdi=setup,.rsi=1024}) && m.get(1024)==32);
     m.set(desc,dst); m.set(get+16,4000); m.set(dst,UINT64_MAX);
@@ -176,7 +194,9 @@ int main(int argc,char**) {
     CHECK(call(227,{.rdi=get})==0x809f0000);
     m.set(desc+16,16);
     CHECK(!save.terminate() && call(227,{.rdi=get})==0x809f0001);
+    CHECK(call(229,{.rdi=sync_at})==0x809f0001);
     CHECK(!save.initialize() && !call(227,{.rdi=get}) && m.get(dst)==456);
+    CHECK(!call(229,{.rdi=sync_at}));
     m.set(get+24,4300); m.set(4300,123); m.set(4316,42);
     CHECK(!call(227,{.rdi=get}) && m.get(4300)==123 && !m.get(4316));
     m.set(get+24,0);

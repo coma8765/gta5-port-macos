@@ -162,6 +162,14 @@ public:
         Request q{};
         if (op==222) return r.rsi ? missing : invalid;
         if (!r.rdi) return invalid;
+        if (op==229) {
+            // Sync takes only (user, slot). Set writes through to this
+            // session's store, so there is no pending journal to flush.
+            std::array<uint32_t,2> sync{};
+            if (!read(m,r.rdi,sync)) return invalid;
+            if (!ready) return uninitialized;
+            return slots.contains(key(sync[0],sync[1])) ? 0 : not_ready;
+        }
         if (op==221) {
             std::array<char,32> name{};
             if (!read(m,r.rdi,q) || !read(m,q[1],name) || !std::memchr(name.data(),0,name.size())) return invalid;

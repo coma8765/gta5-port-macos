@@ -13,8 +13,8 @@ namespace ps5::services {
 // libSceAudioIn and libSceWebBrowserDialog. No host input, UI or cookies.
 inline constexpr std::array<std::string_view, 4> mouse_nids{
     "Qs0wWulgl7U", "RaqxZIf6DvE", "cAnT0Rw-IwU", "x8qnXqh-tiM"};
-inline constexpr std::array<std::string_view, 3> audio_in_nids{
-    "5NE8Sjc7VC8", "LozEOU8+anM", "Jh6WbHhnI68"};
+inline constexpr std::array<std::string_view, 4> audio_in_nids{
+    "5NE8Sjc7VC8", "LozEOU8+anM", "Jh6WbHhnI68", "BohEAQ7DlUE"};
 inline constexpr std::array<std::string_view, 8> browser_nids{
     "jqb7HntFQFc", "FraP7debcdg", "O7dIZQrwVFY", "h1dR-t5ISgg",
     "PSK+Eik919Q", "vCaW0fgVQmc", "Cya+jvTtPqg", "ocHtyBwHfys"};
@@ -75,7 +75,7 @@ class ScopedPeripherals {
     // AudioIn/Export.cpp formatOf, checkArguments, openPort and findPort.
     // The offline device returns one silent block without wall-clock pacing.
     uint32_t audio(std::string_view nid, cpu::GuestMemory& m, const cpu::Registers& r) {
-        const auto& [open, input, close] = audio_in_nids;
+        const auto& [open, input, close, silent] = audio_in_nids;
         constexpr uint32_t base=0x30000000;
         if (nid==open) {
             const uint32_t samples=r.rcx, rate=r.r8, channels=r.r9&15, encoding=r.r9&0xf0;
@@ -94,6 +94,7 @@ class ScopedPeripherals {
         if ((r.rdi&0x7f000000)!=base || slot>=ports.size()) return 0x80260101;
         auto& port=ports[slot];
         if (!port.samples) return 0x80260109;
+        if (nid==silent) return 1; // AUDIO_IN_SILENT_STATE_DEVICE_NONE on an open offline port.
         if (nid==close) { port={}; return 0; }
         if (!r.rsi) return 0;
         constexpr std::array<uint8_t,2048> silence{};

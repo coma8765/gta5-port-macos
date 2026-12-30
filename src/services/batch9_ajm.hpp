@@ -17,11 +17,13 @@ struct Record {
     uint32_t sideband_bytes, bytes;
 };
 static_assert(sizeof(Record)==32 && std::endian::native==std::endian::little);
-enum class Job { clear, initialize, decode, split };
+enum class Job { clear, initialize, decode, split, codec_info };
 inline uint32_t append(Job kind, cpu::GuestMemory& m, const cpu::Registers& r,
                        const std::array<uint64_t,3>& info) {
     constexpr uint32_t invalid=0x80930005, full=0x80930007;
     const auto [base,offset,capacity]=info;
+    if (kind==Job::codec_info && r.rcx>UINT32_MAX) return invalid;
+    if (offset>capacity) return full;
     if (base>UINT64_MAX-offset) return invalid;
     const auto dst=base+offset;
     auto copy_in=[&](uint64_t p,std::span<uint8_t> to) {
@@ -38,6 +40,12 @@ inline uint32_t append(Job kind, cpu::GuestMemory& m, const cpu::Registers& r,
         header.kind=1;
         header.sideband=r.r8;
         header.parameters=uint8_t(std::min<uint64_t>(16,r.rcx));
+    } else if (kind==Job::codec_info) {
+        // Ajm.cpp:2617. RUN_GET_CODEC_INFO has no input or PCM buffers.
+        header.kind=4;
+        header.flags=1ull<<11;
+        header.sideband=r.rdx;
+        header.sideband_bytes=uint32_t(r.rcx);
     } else {
         if (kind==Job::split && (r.rcx>255 || r.r9>255)) return invalid;
         std::array<uint8_t,8> result;
@@ -53,6 +61,10 @@ inline uint32_t append(Job kind, cpu::GuestMemory& m, const cpu::Registers& r,
     if (header.bytes>capacity-offset) return full;
     if (dst>UINT64_MAX-(header.bytes-1) ||
         (dst<=r.rdi ? r.rdi-dst<header.bytes : dst-r.rdi<sizeof(info))) return invalid;
+    // AppendLoaded requires write access to the entire batch descriptor,
+    // even when only its offset will change.
+    if (m.write(r.rdi,std::bit_cast<std::array<uint8_t,sizeof(info)>>(info))!=cpu::CopyResult::ok)
+        return invalid;
     // At most 510 descriptors of 16 bytes each. Copy guest lists before
     // publication, even if the caller stored them inside the output span.
     std::vector<uint8_t> record(header.bytes);

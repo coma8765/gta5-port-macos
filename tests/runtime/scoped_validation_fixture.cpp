@@ -10,7 +10,7 @@
 namespace {
 using scoped_fixture::Elf;
 
-enum class Plugin { guest, other, importer, support };
+enum class Plugin { guest, other, importer, support, platform };
 constexpr uint32_t support_log = 0x4120;
 
 Elf plugin(Plugin kind = Plugin::guest) {
@@ -34,9 +34,11 @@ Elf plugin(Plugin kind = Plugin::guest) {
     elf.put(0x7420, 0x1100ull);
     elf.put(0x7800, 1u);
     elf.put(0x7804, 3u);
-    const auto module = text(importer ? "inner" : "libkernel");
-    const auto path = text(importer ? "inner.prx" : "libkernel.prx");
-    elf.put(0x7430, text(importer ? "AccessInner#B#B" : "BNowx2l588E#B#B"));
+    const bool platform = kind == Plugin::platform;
+    const std::string dependency = importer ? "inner" : platform ? "libSceRemoteplay" : "libkernel";
+    const auto module = text(dependency);
+    const auto path = text(dependency + ".prx");
+    elf.put(0x7430, text(importer ? "AccessInner#B#B" : platform ? "g3PNjYKWqnQ#B#B" : "BNowx2l588E#B#B"));
     elf.bytes[0x7434] = 0x12;
     elf.put(0x8800, std::array<uint64_t, 12>{
         0x4000, 8, 0x4010, 0x4030, 8, 0x1280, 0x4038, 8, 0x12a0, 0x4040, 8, 0x12c0});
@@ -81,6 +83,9 @@ Elf plugin(Plugin kind = Plugin::guest) {
     emit({0x5e});
     // The relocated support function must observe both of its initializers.
     if (importer) emit({0x83, 0xf8, 14, 0x74, 1, 0xcc});
+    // Remote Play was initialized in the caller. DT_INIT must observe
+    // that same session and write disconnected (0) to the event log.
+    if (platform) emit({0x85, 0xc0, 0x74, 1, 0xcc});
     support_args();
     count();
     emit({0xff, 0x00, 0x8b, 0x06, 0x85, 0xc0, 0x79, 1, 0xc3}); // return a negative argument
@@ -281,11 +286,11 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto read = core ? bind(11, "AqBioC2vF3I#E#B") : 0;
     const auto xtime = core ? import(12, "jfRI3snge3o") : 0;
     const auto divide = core ? import(13, "802pFCwC9w0") : 0;
-    const auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
+    const bool platform = mode == "platform";
+    auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
     const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
     const auto pread_file = archive ? import(6, "+r3rMFwItV4", true) : 0;
     elf.put(0x7800, 1u);
-    elf.put(0x7804, slots + 1);
     const auto libc = text("libc");
     const auto kernel = text("libkernel");
     std::vector<uint64_t> tags{
@@ -293,6 +298,35 @@ Elf app(uint32_t iterations, std::string_view mode) {
         1, text("libkernel.prx"), 0x61000045, (0x10101ull << 32) + kernel, 0x61000049, (0x20001ull << 32) + kernel,
     };
     constexpr uint64_t tls_index = 0x4300;
+    uint64_t system_name{}, report{}, remote_init{}, status{}, terminate{}, plugin_load{}, plugin_stop{};
+    uint64_t video_open{}, pending{}, supported{}, close{}, keyboard{};
+    uint64_t audio_init{}, audio_open{}, audio_state{}, audio_close{};
+    if (platform) {
+        uint64_t module = 2;
+        for (std::string library : {"libSceSystemService", "libSceRemoteplay", "libSceVideoOut", "libSceIme", "libSceAudioOut"}) {
+            const auto id = text(library);
+            tags.insert(tags.end(), {1, text(library + ".prx"), 0x61000045, (module << 48) + (257ull << 32) + id,
+                                     0x61000049, ((module + 2) << 48) + (1ull << 32) + id});
+            ++module;
+        }
+        system_name = bind(++slots, "SsC-m-S9JTA#E#C");
+        report = bind(++slots, "3s8cHiCBKBE#E#C");
+        remote_init = bind(++slots, "k1SwgkMSOM8#F#D");
+        status = bind(++slots, "g3PNjYKWqnQ#F#D");
+        terminate = bind(++slots, "BOwybKVa3Do#F#D");
+        video_open = bind(++slots, "Up36PTk687E#G#E");
+        pending = bind(++slots, "zgXifHT9ErY#G#E");
+        supported = bind(++slots, "Nv8c-Kb+DUM#G#E");
+        close = bind(++slots, "uquVH4-Du78#G#E");
+        keyboard = bind(++slots, "dKadqZFgKKQ#H#F");
+        audio_init = bind(++slots, "JfEPXVxhFqA#I#G");
+        audio_open = bind(++slots, "ekNvsT22rsY#I#G");
+        audio_state = bind(++slots, "GrQ9s4IrNaQ#I#G");
+        audio_close = bind(++slots, "s1--uE9mBFw#I#G");
+        plugin_load = import(++slots, "wzvqT4UqKX8", true);
+        plugin_stop = import(++slots, "QKd0qM58Qes", true);
+    }
+    elf.put(0x7804, slots + 1);
     if (core) tags.insert(tags.end(), {0x61000049, (0x40001ull << 32) + text("libScePosix")});
     if (dependencies) {
         const auto outer = text("outer");
@@ -344,6 +378,72 @@ Elf app(uint32_t iterations, std::string_view mode) {
     call(on_exit);
     call(init);
     elf.bytes[init] = 0xc3;
+
+    auto plugin_args = [&](uint64_t log, uint64_t result) {
+        emit({0xbe,4,0,0,0, 0x48,0x8d,0x15}); displacement(log); // size and args
+        emit({0x31,0xc9, 0x45,0x31,0xc0, 0x4c,0x8d,0x0d}); displacement(result);
+    };
+    if (platform) {
+        // Trap before the final marker on any incorrect service return.
+        emit({0xe9}); displacement(0x1500);
+        pc = 0x1500;
+        auto expect = [&](uint64_t target, uint32_t result) {
+            call(target);
+            emit({0x3d}); elf.put(pc, result); pc += 4; // cmp eax,imm32
+            emit({0x74,1,0xcc});
+        };
+        constexpr uint64_t name_at = 0x4100, status_at = 0x4150;
+        elf.put(status_at, UINT32_MAX);
+        emit({0xbf,6,0,0,0, 0x48,0x8d,0x35}); displacement(name_at);
+        emit({0xba,65,0,0,0});
+        expect(system_name, 0);
+        emit({0x31,0xff});
+        expect(report, 0);
+        expect(keyboard, 0x80bc0002); // no open keyboard
+        expect(status, 0x80fc0004);
+        emit({0x31,0xff, 0x31,0xf6});
+        expect(remote_init, 0);
+        expect(remote_init, 0x80fc0003);
+        emit({0x48,0x8d,0x35}); displacement(status_at);
+        expect(status, 0);
+        // The plugin queries Remote Play during its initializer. The query
+        // overwrites the sentinel, then the initializer and finalizer append 1 and 3.
+        constexpr uint64_t log = 0x4160, path = 0x4200;
+        constexpr char file[] = "/app0/Media/Plugins/guest.prx";
+        std::memcpy(elf.bytes.data() + path, file, sizeof(file));
+        elf.put(log, 77u);
+        emit({0x48,0x8d,0x3d}); displacement(path);
+        plugin_args(log, log + 4);
+        expect(plugin_load, 1);
+        emit({0xbf,1,0,0,0});
+        plugin_args(log, log + 4);
+        expect(plugin_stop, 0);
+        expect(terminate, 0);
+        expect(status, 0x80fc0004);
+        emit({0xbf,255,0,0,0, 0x31,0xf6, 0x31,0xd2, 0x31,0xc9});
+        expect(video_open, 1);
+        emit({0xbf,1,0,0,0, 0xbe,1,0,0,0, 0x31,0xd2, 0x31,0xc9, 0x45,0x31,0xc0});
+        expect(supported, 1);
+        emit({0xbf,1,0,0,0});
+        expect(pending, 0);
+        expect(close, 0);
+        expect(pending, 0x8029000b);
+        // Open the muted main port with 256 stereo frames at 48 kHz.
+        constexpr uint64_t port = 0x4180;
+        expect(audio_init, 0);
+        emit({0xbf,255,0,0,0, 0x31,0xf6, 0x31,0xd2, 0xb9,0,1,0,0,
+              0x41,0xb8,0x80,0xbb,0,0, 0x41,0xb9,1,0,0,0});
+        expect(audio_open, 1);
+        emit({0xbf,1,0,0,0, 0x48,0x8d,0x35}); displacement(port);
+        expect(audio_state, 0);
+        expect(audio_close, 0);
+        emit({0x8b,0x3d}); displacement(name_at);
+        emit({0x8b,0x35}); displacement(status_at);
+        emit({0x8b,0x15}); displacement(log);
+        emit({0x8b,0x0d}); displacement(port);
+        call(missing);
+        return elf;
+    }
 
     if (core) {
         constexpr uint64_t flag = 0x4100, count = 0x4104, callback = 0x1800;
@@ -411,16 +511,12 @@ Elf app(uint32_t iterations, std::string_view mode) {
         elf.put(log, -1);
         emit({0xe9}); displacement(0x1600);
         pc = 0x1600;
-        auto args = [&] {
-            emit({0xbe, 4, 0, 0, 0, 0x48, 0x8d, 0x15}); displacement(log); // size and args
-            emit({0x31, 0xc9, 0x45, 0x31, 0xc0, 0x4c, 0x8d, 0x0d}); displacement(result);
-        };
         auto start = [&](uint64_t file) {
             emit({0x48, 0x8d, 0x3d}); displacement(file);
-            args(); call(load);
+            plugin_args(log, result); call(load);
         };
         auto handle = [&] { emit({0x44, 0x89, 0xe7}); }; // edi = r12d
-        auto unload = [&] { handle(); args(); call(stop); };
+        auto unload = [&] { handle(); plugin_args(log, result); call(stop); };
         auto lookup = [&](uint64_t key) {
             handle();
             emit({0x48, 0x8d, 0x35}); displacement(key);
@@ -753,7 +849,7 @@ int main(int argc, char** argv) try {
     if (overlap) mode = "dependencies";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
         mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled &&
-        mode != "core" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+        mode != "core" && mode != "platform" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();
@@ -765,6 +861,10 @@ int main(int argc, char** argv) try {
     std::filesystem::create_directory(root / "sce_sys");
     if (!(std::ofstream(root / "sce_sys/param.json") << "{}")) return 1;
     write_image(root / "sce_module/libc.prx", scoped_fixture::libc_image(true));
+    if (mode == "platform") {
+        std::filesystem::create_directories(root / "Media/Plugins");
+        write_image(root / "Media/Plugins/guest.prx", plugin(Plugin::platform));
+    }
     if (mode == "plugin" || bundled) {
         std::filesystem::create_directories(root / "Media/Plugins");
         if (bundled) write_image(root / "sce_module/inner.prx", plugin(Plugin::support));

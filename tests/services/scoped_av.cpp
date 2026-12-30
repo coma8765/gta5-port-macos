@@ -39,6 +39,17 @@ int main() {
     auto call = [&](std::string_view nid, uint64_t a, uint64_t b=0, uint64_t c=0) {
         return av.dispatch(nid, m, {.rdi=a, .rsi=b, .rdx=c});
     };
+    auto check_log = [&](uint64_t callback, uint64_t user) {
+        auto inspect = [&](const auto&, uint64_t, const auto& logger) {
+            check(logger == std::array<uint64_t,2>{callback, user});
+        };
+        av.checkpoint(inspect);
+    };
+    check(!call("eBTreZ84JFY", p+8, 91));
+    check_log(p+8, 91);
+    check(!call("eBTreZ84JFY", 0, 41));
+    check_log(0, 0);
+    check(!call("eBTreZ84JFY", p, 42));
     check(call("aS66RI0gGgo", 0) == 0 && call("aS66RI0gGgo", p+521) == 0);
     m.put(p+112, UINT64_MAX);
     check(call("aS66RI0gGgo", p) == 0);
@@ -70,11 +81,20 @@ int main() {
         check(!call(nid, handle, p) && !call(nid, 0, p));
     check(call("d8FcbzfAdQw", handle, 0, uri) == invalid);
     check(call("d8FcbzfAdQw", handle, 0, p) == failed);
+    check(call("ctTAcF5DiKQ", 0, 0, p) == invalid);
+    check(call("ctTAcF5DiKQ", handle, 0, p+536) == failed);
+    check(call("ctTAcF5DiKQ", handle, 0, p+537) == invalid);
+    check(call("ctTAcF5DiKQ", handle, 0, UINT64_MAX-102) == invalid);
+    check(call("N6Oy-EjduiY", 0) == invalid && !call("N6Oy-EjduiY", handle, 100, 200));
+    check(call("buMCiJftcfw", handle, 0, 1) == failed);
     for (auto nid : {"BOVKAzRmuTQ", "ODJK2sn9w4A", "XC9wM+xULz8", "9y5v+fGN4Wk",
                      "w5moABNwnRY", "av8Z++94rs0", "ET4Gr-Uu07s", "ZC17w3vB5Lo", "hdTyRzCXQeQ"})
         check(call(nid, handle) == failed && call(nid, 0) == invalid);
     check(m.data == saved);
     check(call("NkJwDzKmIlw", handle) == 0 && call("NkJwDzKmIlw", handle) == invalid);
+    check_log(p, 42); // Closing a player leaves the module callback registered.
+    for (auto nid : {"N6Oy-EjduiY", "buMCiJftcfw", "ctTAcF5DiKQ"})
+        check(call(nid, handle, 0, p) == invalid);
 
     m.data.fill(0);
     m.put(p, 0x230ull);
@@ -93,6 +113,7 @@ int main() {
     check(call("aS66RI0gGgo", p) == 0);
     check(call("o9eWRkSL+M4", p, out) == 0x806a0003 && m.token() == previous);
     av.reset();
+    check_log(0, 0);
     check(call("NkJwDzKmIlw", previous) == invalid);
     check(call("o9eWRkSL+M4", p, out) == 0 && m.token() != previous);
 }

@@ -713,14 +713,15 @@ int main() try {
     stops("unsupported_float_math_arguments", [] { services::fallback_math("ZE6RNL+eLbk", INFINITY); });
     stops("unsupported_float_math_result", [] { services::fallback_math("8zsu04XNsZ4", 1000.f); });
     const auto actual = provider_catalog(session_providers(nullptr));
-    // Each core library has its own ABI. A matching name alone cannot
+    // Each library has its own ABI. A matching name alone cannot
     // authorize a different module, version, startup policy or error ABI.
-    auto core_offer = [&](NativeDependency prototype, std::string_view nid) {
+    auto core_offer = [&](NativeDependency prototype, std::string_view nid, bool batch = false) {
         auto offered = [&](auto mutate) {
             LinkOptions catalog;
             catalog.native_dependencies.push_back(prototype);
             mutate(catalog.native_dependencies.front());
-            offer_session_services(catalog, nullptr);
+            if (batch) ScopedBatches::offer(catalog);
+            else offer_session_services(catalog, nullptr);
             auto& exports = catalog.native_dependencies.front().exports;
             return std::ranges::count(exports, nid, &NativeExport::nid);
         };
@@ -730,7 +731,10 @@ int main() try {
               !offered([](auto& d) { ++d.library_bits; }) &&
               !offered([](auto& d) { d.module = "other"; }) &&
               !offered([](auto& d) { d.library = "libkernel_unity"; }) &&
-              !offered([](auto& d) { d.startup = NativeStartup::offline_lazy; }), "unqualified core offer");
+              !offered([&](auto& d) {
+                  if (batch) d.startup = NativeStartup::offline_unused;
+                  else d.startup = d.startup == NativeStartup::stateless ? NativeStartup::offline_lazy : NativeStartup::stateless;
+              }), "unqualified core offer");
     };
     core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}},
                services::udivti3_nid);
@@ -738,6 +742,28 @@ int main() try {
                services::scoped_clock_gettime_nid);
     core_offer({"libkernel.prx", "libkernel", "libScePosix", 0x101, 1, 0x209, NativeStartup::stateless, {}},
                services::posix_io_nids[1]);
+    core_offer({"libSceSystemService.prx", "libSceSystemService", "libSceSystemService", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               services::scoped_platform_nids[0]);
+    core_offer({"libSceVideoOut.prx", "libSceVideoOut", "libSceVideoOut", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               scoped_video_extra_nids[2]);
+    core_offer({"libScePad.prx", "libScePad", "libScePad", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               services::scoped_pad_extra_nids[0]);
+    core_offer({"libSceAudioOut.prx", "libSceAudioOut", "libSceAudioOut", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               services::scoped_audio_nids.back());
+    core_offer({"libSceAudioIn.prx", "libSceAudioIn", "libSceAudioIn", 0x101, 1, 0x209, NativeStartup::offline_lazy, {}},
+               services::audio_in_nids.back());
+    core_offer({"libSceAjm.native.prx", "libSceAjm", "libSceAjm", 0x101, 1, 0x209, NativeStartup::offline_lazy, {}},
+               services::scoped_ajm_nids.back());
+    core_offer({"libSceAvPlayer.native.prx", "libSceAvPlayer", "libSceAvPlayer", 0x100, 1, 0x209, NativeStartup::offline_lazy, {}},
+               services::scoped_av_nids.back());
+    core_offer({"libSceAppContent.prx", "libSceAppContentUtil", "libSceAppContent", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               services::Batch5::format_nid, true);
+    core_offer({"libSceSaveData.native.prx", "libSceSaveData_native", "libSceSaveData_native", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               services::Batch5::sync_nid, true);
+    core_offer({"libSceIme.prx", "libSceIme", "libSceIme", 0x101, 1, 0x209, NativeStartup::offline_lazy, {}},
+               services::scoped_keyboard_nids[1], true);
+    core_offer({"libSceRemoteplay.prx", "libSceRemoteplay", "libSceRemoteplay", 0x101, 1, 0x209, NativeStartup::offline_lazy, {}},
+               services::scoped_remoteplay_nids[0], true);
     {
         const auto dep = std::ranges::find_if(actual.native_dependencies, [](const auto& item) {
             return item.library == "libkernel" && item.dependency == "libkernel.prx";
@@ -845,6 +871,16 @@ int main() try {
     check_optional_exports("libSceNpSessionSignaling.prx", services::scoped_signaling_extra_nids, 0x798);
     check_optional_exports("libSceErrorDialog.prx", services::scoped_error_extra_nids, 0x7a8);
     check_optional_exports("libSceAvPlayer.native.prx", services::scoped_av_nids, 0x7b0);
+    check_optional_exports("libSceAudioIn.prx", services::audio_in_nids, 0x730);
+    check_optional_exports("libSceSystemService.prx", services::scoped_platform_nids, 0x650);
+    check_optional_exports("libScePad.prx", services::scoped_pad_extra_nids, 0x630);
+    check_optional_exports("libSceVideoOut.prx", scoped_video_extra_nids, scoped_video_extra_offset);
+    // Challenges, tournaments and controller settings have no verified
+    // offline UI or unavailable result. Preserve their lazy failure.
+    for (const auto& dep : actual.native_dependencies)
+        if (dep.library == "libSceSystemService")
+            for (auto nid : {"sPuK5ic3GD4", "gELp9ue2ccQ", "w9wlKcHrmm8"})
+                check(!std::ranges::count(dep.exports, nid, &NativeExport::nid), "unmodeled system UI");
     {
         const auto ajm = std::ranges::find(actual.native_dependencies, "libSceAjm", &NativeDependency::library);
         check(ajm != actual.native_dependencies.end() && ajm->dependency == "libSceAjm.native.prx" &&
