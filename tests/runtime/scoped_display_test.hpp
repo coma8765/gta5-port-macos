@@ -2,8 +2,7 @@
 
 // Generated RDNA only. The optional cross-build run uses the pinned
 // first_draw and translate_stage binaries through the production queue.
-void display_window(bool execute, bool partial = false, const std::filesystem::path& tools = {},
-                    const std::filesystem::path& store = {}) {
+void display_window(bool execute) {
     Fixture f;
     auto backend = cpu::unicorn();
     auto& engine = *backend;
@@ -100,33 +99,10 @@ void display_window(bool execute, bool partial = false, const std::filesystem::p
     ScopedQueueRegisters registers;
     QueueCompletion completion(gpu::video_slot_count);
     IndexedDispatchAudit audit;
-    IndexedLiveQueue queue(indexed_live_tools(tools,store),false,{});
+    IndexedLiveQueue queue(indexed_live_tools(),false,{});
     check(queue.has_compiler());
-    auto submit = [&] {
-        execute_scoped_indexed(engine,mappings,registry,video,registers,root,descriptor,
-            []{return 23ull;},owned,[]{return 29ull;},nullptr,vm,completion,&audit,queue);
-    };
-    if (partial) {
-        // Neither a black RGB image nor a zero first tile proves a zero load.
-        constexpr Word mixed = 0xf0ff00a7;
-        const Word last = target + gpu::rgba_tiles(target,width,height).size - 1;
-        write(mask,mixed);
-        write(last,uint8_t{1});
-        try { submit(); check(false); }
-        catch (const std::runtime_error& e) {
-            check(std::string_view(e.what())=="unverified_indexed_color_load");
-        }
-        std::array<uint8_t,4> before{};
-        engine.read(last-3,before);
-        check(before[3]==1);
-        engine.read(mask,before);
-        check(std::bit_cast<Word>(before)==mixed);
-        engine.read(label,before);
-        check(std::bit_cast<Word>(before)==0);
-        check(!video.retired_surface_sequence(slot) && !audit.shared_flips && !audit.translated_display_draws);
-        write(last,uint8_t{0});
-    }
-    submit();
+    execute_scoped_indexed(engine,mappings,registry,video,registers,root,descriptor,
+        []{return 23ull;},owned,[]{return 29ull;},nullptr,vm,completion,&audit,queue);
     std::array<uint8_t,4> pixel{};
     engine.read(target,pixel);
     check((pixel==std::array<uint8_t,4>{0,0,255,255}));

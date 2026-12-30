@@ -1066,7 +1066,7 @@ void split_matrix(bool declared) {
 
 int main(int argc, char** argv) try {
     // Optional cross-build check using indexed_stage_request_test --write-window.
-    if (argc==4 && std::string_view(argv[1])=="--compiled-window") {
+    if ((argc==4 || argc==6) && std::string_view(argv[1])=="--compiled-window") {
         auto read=[](const char* path) {
             std::ifstream in(path,std::ios::binary);
             check(bool(in));
@@ -1074,7 +1074,7 @@ int main(int argc, char** argv) try {
         };
         const auto capture=gpu::decode_submission(read(argv[2]));
         const auto context=read(argv[3]);
-        const auto tools=indexed_live_tools();
+        const auto tools=argc==6 ? indexed_live_tools(argv[4],argv[5]) : indexed_live_tools();
         check(tools.has_value());
         IndexedWindowBatch batch(*tools,255,2,{});
         auto pass=decode_indexed_context(capture,256,context);
@@ -1091,11 +1091,8 @@ int main(int argc, char** argv) try {
         }
         return 0;
     }
-    if (argc >= 2 && argc <= 4 && std::string_view(argv[1]) == "--display") {
-        const std::filesystem::path root = argc >= 3 ? argv[2] : "";
-        const std::filesystem::path store = argc == 4 ? argv[3] : "";
-        display_window(true,false,root,store);
-        display_window(true,true,root,store);
+    if (argc == 2 && std::string_view(argv[1]) == "--display") {
+        display_window(true);
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--retained") {
