@@ -765,6 +765,12 @@ int main() try {
     auto offline_offer = [&](std::string lib, std::string_view nid, uint16_t version = 0x101) {
         core_offer({lib + ".prx", lib, lib, version, 1, 0x209, NativeStartup::offline_lazy, {}}, nid);
     };
+    for (auto nid : multi_submit_nids)
+        core_offer({"libSceAgcDriver.prx", "libSceAgcDriver", "libSceAgcDriver", 0x101, 1, 0x209,
+                    NativeStartup::stateless, {}}, nid);
+    for (auto nid : services::agc_state_nids)
+        core_offer({"libSceAgc.prx", "libSceAgc", "libSceAgc", 0x101, 1, 0x209,
+                    NativeStartup::stateless, {}}, nid);
     offline_offer("libSceNet", services::scoped_net_extra_nids.back());
     offline_offer("libSceNet", services::scoped_resolver_nids[4]);
     offline_offer("libSceSsl", services::scoped_ssl_nids.front(), 0x201);
@@ -1615,6 +1621,13 @@ int main() try {
         check(!accepts(), "missing driver relocation target");
         b = saved;
     };
+    for (auto nid : multi_submit_nids) {
+        auto b = driver_binding(nid);
+        check(checked_fallback_offer(b.value, b).nid == nid, "multi-submit binding");
+        local_indices(b, [&] { return scoped_driver_binding(b, b.value, nid); });
+        b.selected->identity.abi = 0x208;
+        stops("invalid_fallback_binding", [&] { checked_fallback_offer(b.value, b); });
+    }
     for (const auto& [nid, offset, error] : registrations) {
         auto b = driver_binding(nid);
         check(b.value == user_trap + offset, "AGC registration trap");
@@ -1671,6 +1684,7 @@ int main() try {
         binding.selected->identity.module = "libSceAgcDriver.prx";
         stops("invalid_fallback_binding", [&] { checked_fallback_offer(binding.value, binding); });
     };
+    for (auto nid : services::agc_state_nids) check_record_offer(nid);
     for (auto nid : scoped_dma_nids) check_record_offer(nid);
     for (auto nid : scoped_record_nids) check_record_offer(nid);
     for (auto nid : scoped_index_nids) check_record_offer(nid);

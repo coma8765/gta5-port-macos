@@ -2,17 +2,36 @@
 #include "runtime/agc_release.hpp"
 #include "runtime/agc_submit.hpp"
 #include "services/counter.hpp"
-#include "services/direct_memory.hpp"
 #include "services/extra_driver.hpp"
 #include <algorithm>
+#include <vector>
 
 namespace ps5::runtime {
-// AnyPS5 7251c7a8 libSceAgcDriver/Submit/src/{Acb,Dcb}.cpp. The interactive
-// frame path owns SubmitDcb. Auxiliary queues retire synchronously while the
-// guest is paused. Never report completion for arbitrary draws or dispatches.
-inline uint64_t submit_auxiliary(std::string_view nid, cpu::Engine& engine,
-                                 const services::DirectMemory& direct, services::Counter& counter,
-                                 const cpu::Registers& args, auto&& interrupt) {
+// Valid only while the same guest session is paused. A boundary-only
+// inspection discards the validated writes without advancing the counter.
+struct AuxiliarySubmission {
+    uint32_t queue{};
+    bool notify{};
+    std::vector<release::ReleaseWrite> writes;
+    size_t count{}, words{}, releases{};
+
+    uint64_t publish(cpu::Engine& engine, services::Counter& counter, auto&& interrupt) {
+        for (auto& write : writes)
+            if (write.timestamp) write.value = counter.read();
+        release::publish_releases(writes, [&](uint64_t address, const auto& data) {
+            return engine.memory().write(address, data);
+        });
+        if (notify) interrupt(queue);
+        return 0;
+    }
+};
+
+// AnyPS5 7251c7a8 libSceAgcDriver/Submit/src/{Acb,Dcb}.cpp. Both session
+// mapping owners check the view and current engine permissions. Auxiliary
+// queues retire synchronously while the guest is paused. The frame path
+// retains ownership of SubmitDcb, including draws and dispatches.
+inline AuxiliarySubmission prepare_auxiliary(std::string_view nid, cpu::Engine& engine,
+                                             const auto& mappings, const cpu::Registers& args) {
     const bool compute = nid == services::submit_acb || nid == services::submit_multi_acbs;
     const bool multi = nid != services::submit_acb && nid != services::submit_agr;
     if (!std::ranges::count(services::auxiliary_submit_nids, nid))
@@ -23,7 +42,10 @@ inline uint64_t submit_auxiliary(std::string_view nid, cpu::Engine& engine,
     const auto first = compute ? args.rsi : args.rdi;
     const auto sizes = compute ? args.rdx : args.rsi;
     const auto count = multi ? uint32_t(compute ? args.rcx : args.rdx) : 1u;
-    if (!count) return 0;
+    AuxiliarySubmission plan;
+    plan.queue = queue;
+    plan.count = count;
+    if (!count) return plan;
     if (count > gpu::max_submission_resources) throw std::runtime_error("invalid_submit_count");
     engine.finish_gpu_writes();
     auto& memory = engine.memory();
@@ -53,27 +75,24 @@ inline uint64_t submit_auxiliary(std::string_view nid, cpu::Engine& engine,
         for (size_t i = 0; i < count; ++i)
             commands.push_back({addresses[i], sizeof(uint32_t) * lengths[i]});
     }
-    size_t remaining = gpu::max_submission_words;
     for (auto [at, bytes] : commands) {
-        if (at % 4 || bytes / 4 > remaining || !direct.gpu_contains(at, bytes) || !engine.gpu_readable(at, bytes))
+        if (at % 4 || bytes / 4 > gpu::max_submission_words - plan.words || !mappings.gpu_readable(engine, at, bytes))
             throw std::runtime_error("invalid_submit_range");
-        remaining -= bytes / 4;
+        plan.words += bytes / 4;
         inputs.push_back({at, bytes});
     }
 
     // Validate the entire batch, including later targets, before publishing
     // any writes. Preserve repeated targets and reject self-modifying streams.
-    std::vector<release::ReleaseWrite> writes;
     auto stage = [&](uint64_t address, uint64_t value, bool timestamp, size_t alignment) {
         release::ReleaseWrite write{address, value, {}, timestamp};
-        if (address % alignment || !direct.gpu_contains(address, 8) || !engine.gpu_writable(address, 8) ||
+        if (address % alignment || !mappings.gpu_writable(engine, address, 8) ||
             std::ranges::any_of(inputs, [&](auto input) {
                 return address >= input.address ? address - input.address < input.bytes : input.address - address < 8;
             }) || memory.read(address, write.before) != cpu::CopyResult::ok)
             throw std::runtime_error("invalid_submit_target");
-        writes.push_back(write);
+        plan.writes.push_back(write);
     };
-    bool notify = false;
     for (auto [at, bytes] : commands) {
         std::vector<uint32_t> words(bytes / 4);
         if (memory.read(at, {reinterpret_cast<uint8_t*>(words.data()), bytes}) != cpu::CopyResult::ok)
@@ -85,26 +104,29 @@ inline uint64_t submit_auxiliary(std::string_view nid, cpu::Engine& engine,
             const auto opcode = p[0] & 0xc000ffffu;
             if (opcode == 0xc0003700 && n >= 8 && !(n % 4) && p[1] == 0x100200) {
                 const auto address = pair(2);
-                if (!direct.gpu_contains(address, (n - 4) * 4)) throw std::runtime_error("invalid_submit_target");
+                if (!mappings.owns_virtual(address, (n - 4) * 4)) throw std::runtime_error("invalid_submit_target");
                 for (size_t i = 4; i < n; i += 2) stage(address + (i - 4) * 4, pair(i), false, 4);
             } else if (p[0] == 0xc0064900) {
                 const bool eop = p[2] == 0x42000000u && (p[1] & ~0x06000000u) == 0x528 &&
                                  !p[7] && pair(3) && n == p.size();
                 if (!eop && !release::inline_release(p.data())) throw std::runtime_error("unsupported_submit_release");
-                if (pair(3)) stage(pair(3), pair(5), p[2] == 0x60000000u, 8);
-                notify |= eop;
+                if (pair(3)) {
+                    stage(pair(3), pair(5), p[2] == 0x60000000u, 8);
+                    ++plan.releases;
+                }
+                plan.notify |= eop;
             } else if (opcode != 0xc0001000) {
                 throw std::runtime_error("unsupported_submit_packet");
             }
             p = p.subspan(n);
         }
     }
-    for (auto& write : writes)
-        if (write.timestamp) write.value = counter.read();
-    release::publish_releases(writes, [&](uint64_t address, const auto& data) {
-        return memory.write(address, data);
-    });
-    if (notify) interrupt(queue);
-    return 0;
+    return plan;
+}
+
+inline uint64_t submit_auxiliary(std::string_view nid, cpu::Engine& engine,
+                                 const auto& mappings, services::Counter& counter,
+                                 const cpu::Registers& args, auto&& interrupt) {
+    return prepare_auxiliary(nid, engine, mappings, args).publish(engine, counter, interrupt);
 }
 }

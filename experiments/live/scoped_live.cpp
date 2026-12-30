@@ -11,6 +11,8 @@
 #include "runtime/additional_services.hpp"
 #include "scoped_stream.hpp"
 #include "scoped_submit.hpp"
+#include "runtime/auxiliary_submit.hpp"
+#include "live_reuse.hpp"
 #include "scoped_sync.hpp"
 #include "scoped_record.hpp"
 #include "scoped_growth.hpp"
@@ -85,7 +87,7 @@ void native_identity(checkpoint::Hash& hash, const Checkpoints& options) {
     for (uint32_t i = 0; i < header->ncmds; ++i) {
         if (command->cmd == LC_UUID) {
             const auto& id = reinterpret_cast<const uuid_command*>(command)->uuid;
-            hash.string("PS5STATE/5/scoped-abi2/services48-network-plugins/arm64-checked-fex-v2/x86_64");
+            hash.string("PS5STATE/5/scoped-abi2/services49-agc-state/arm64-checked-fex-v2/x86_64");
             hash.add(id, sizeof(id));
             hash.scalar(options.automatic_direct);
             hash.scalar(options.automatic_allocations);
@@ -1239,6 +1241,39 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     if (progress.stream) progress.stream->retire();
                 }
                 value = 0;
+            } else if (b.required.module == "libSceAgcDriver.prx" && std::ranges::count(multi_submit_nids, nid)) {
+                check(scoped_driver_binding(b, pc, nid) && checked_fallback_offer(pc, b).nid == nid,
+                      "invalid_auxiliary_submit_site");
+                check(agc.initialized(), "invalid_agc_setup");
+                check(!parked, "scoped_rewind_pending");
+                auto batch = prepare_auxiliary(nid, engine, mappings, regs);
+                value = 0;
+                if (batch.count) {
+                    if (pending_compute && pending_compute->queue() == batch.queue + 1)
+                        throw std::runtime_error("pending_scoped_compute_queue");
+                    progress.guest_queue = batch.queue;
+                    progress.command_words = batch.words;
+                    progress.first_opcode = 0;
+                    progress.submission = "auxiliary";
+                    if (options.until_submission) {
+                        if (validation) engine.profile_frame(0);
+                        return;
+                    }
+                    // Single-descriptor captures cannot describe the pointer and size arrays.
+                    if (progress.capture_path || progress.stream)
+                        throw std::runtime_error("unsupported_multi_submit_capture");
+                    auto ticket = completions.reserve();
+                    completions.publish(ticket, [&] {
+                        value = batch.publish(engine, counter, [&](uint32_t queue) {
+                            queues.trigger_graphics(queue, 0);
+                            session.waits.notify_queues(queues);
+                        });
+                    });
+                    ++progress.serials.at(batch.queue);
+                    ++progress.retired_submissions;
+                    progress.retired_releases += batch.releases;
+                }
+                ++progress.fallback_calls;
             } else if (b.required.module == "libSceAgcDriver.prx" && pc >= user_trap && pc <= user_trap + 216) {
                 const auto status = scoped_driver_registration(b, pc, engine.memory(), regs);
                 check(status.has_value(), "unsupported_scoped_service");
@@ -1567,33 +1602,17 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 };
                 if (pc >= fallback_base && pc < fallback_end) {
                     const auto& offer = checked_fallback_offer(pc, b);
-                    if (offer.nid == scoped_dma_nids[0]) value = scoped_dma_data(engine, regs, stack);
-                    else if (offer.nid == scoped_dma_nids[1]) value = scoped_patch_dma_dst(engine, regs);
-                    else if (offer.nid == scoped_dma_nids[2]) value = scoped_patch_dma_src(engine, regs);
-                    else if (offer.nid == acb_acquire_nid) {
-                        value = scoped_acb_acquire(engine, regs, stack);
-                        ++progress.acquire_packets;
-                    } else if (offer.nid == acb_write_nid) value = scoped_acb_write(engine, regs, stack);
-                    else if (offer.nid == acb_dma_nid) value = scoped_acb_dma(engine, regs, stack);
-                    else if (offer.nid == acb_wait_nid) value = scoped_acb_wait(engine, regs, stack);
-                    else if (std::ranges::count(scoped_index_nids, nid)) value = scoped_index(engine, nid, regs, stack);
-                    else if (std::ranges::count(std::span(scoped_register_nids).subspan(1), nid)) value = scoped_registers(engine, nid, regs, stack);
-                    else if (std::ranges::count(scoped_copy_nids, nid)) value = scoped_copy(engine, nid, regs, stack);
-                    else if ((nid == scoped_flow_nids[0] || nid == scoped_flow_nids[6]) && !growing.contains(thread)) {
+                    if ((nid == scoped_flow_nids[0] || nid == scoped_flow_nids[6]) && !growing.contains(thread)) {
                         if (!record(scoped_fixed_words(nid, regs).value(), true)) continue;
-                    } else if (std::ranges::count(scoped_flow_nids, nid)) value = scoped_flow(engine, nid, regs, stack);
-                    else if (std::ranges::count(scoped_agc_atomic_nids, nid)) value = scoped_agc_atomic(engine, nid, regs, stack);
-                    else if (std::ranges::count(scoped_info_nids, nid)) value = scoped_info(engine, nid, regs, stack);
-                    else if (std::ranges::count(scoped_interp_nids, nid)) value = scoped_interp(engine, nid, regs, stack);
-                    else if (std::ranges::count(scoped_target_nids, nid)) value = scoped_targets(engine, nid, regs, stack);
-                    else if (nid == scoped_prim_nids[1]) value = scoped_prim(engine, nid, regs, stack);
-                    else if (nid == acb_flip_nid) value = video.record_flip(engine, regs, stack);
+                    } else if (nid == acb_flip_nid) value = video.record_flip(engine, regs, stack);
                     else if (offer.nid == context_state_nid) {
                         if (!record(scoped_context_words(uint32_t(regs.rsi)), true)) continue;
                     } else if (offer.nid == instances_nid) {
                         if (!record(scoped_fixed_words(nid, regs).value(), true)) continue;
+                    } else {
+                        value = fixed_packet(nid, engine, regs, stack, false, agc.cx_versions());
+                        if (nid == acb_acquire_nid) ++progress.acquire_packets;
                     }
-                    else throw std::runtime_error("unsupported_scoped_service");
                     ++progress.fallback_calls;
                 } else if (const auto operation = scoped_record_operation(pc, nid)) {
                     if (const auto words = scoped_fixed_words(nid, regs)) {
@@ -2036,7 +2055,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
             if (options.native_checkpoint) native_identity(hash, options);
-            else hash.string("PS5STATE/4/scoped-abi2/services48-network-plugins/unicorn-2.1.4/x86_64");
+            else hash.string("PS5STATE/4/scoped-abi2/services49-agc-state/unicorn-2.1.4/x86_64");
             if (options.render) hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
             if (!options.native_checkpoint && indexed_tools) {

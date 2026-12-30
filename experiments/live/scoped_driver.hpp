@@ -1,6 +1,7 @@
 #pragma once
 
 #include "profile.hpp"
+#include "services/libc_binding.hpp"
 #include <optional>
 
 namespace ps5::runtime::live_profile {
@@ -8,20 +9,8 @@ namespace ps5::runtime::live_profile {
 // As for scoped_submit_packet, both importer-local indices use all 64
 // characters. Validate both full identities for eager and PLT references.
 inline bool scoped_driver_binding(const loader::Binding& b, uint64_t pc, std::string_view nid) {
-    using namespace loader;
-    constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
-    const auto matches = [&](const SymbolIdentity& id) {
-        return id.module == "libSceAgcDriver.prx" && id.abi == 0x209 && id.version == "257/1" &&
-               id.kind == SymbolKind::function && id.identifier == b.symbol;
-    };
-    return pc && pc != UINT64_MAX && b.target && !b.deferred && !b.addend &&
-           (b.type == 1 || b.type == 6 || b.type == 7) && b.value == pc &&
-           b.decision == BindingDecision::bound && b.selected &&
-           b.selected->source == ProviderSource::runtime && b.selected->address == pc &&
-           b.symbol.size() == 15 && nid.size() == 11 && b.symbol.starts_with(nid) &&
-           b.symbol[11] == '#' && b.symbol[13] == '#' &&
-           alphabet.find(b.symbol[12]) != alphabet.npos && alphabet.find(b.symbol[14]) != alphabet.npos &&
-           matches(b.required) && matches(b.selected->identity);
+    return pc && pc != UINT64_MAX && b.target &&
+           services::resolved_function_binding(b, pc, "libSceAgcDriver.prx", nid);
 }
 
 // Resource registration and other ExtraDriver calls use progression traps.

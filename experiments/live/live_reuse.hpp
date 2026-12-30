@@ -9,10 +9,10 @@
 #include "services/memory.hpp"
 
 namespace ps5::runtime::live_profile {
-// Same packet encoders as scoped launch. The live path uses fixed buffers
-// and rejects exhaustion instead of invoking a scoped growth callback.
-inline uint64_t live_packet(std::string_view nid, cpu::Engine& engine,
-                            const cpu::Registers& regs, ScopedStackBounds stack, bool port) {
+// Fixed-buffer encoders shared by both profiles. The scoped dispatcher
+// intercepts calls that need a growth callback or session-specific flip.
+inline uint64_t fixed_packet(std::string_view nid, cpu::Engine& engine, const cpu::Registers& regs,
+                             ScopedStackBounds stack, bool port, std::array<uint32_t, 2> versions) {
     if (nid == scoped_dma_nids[0]) return scoped_dma_data(engine, regs, stack);
     if (nid == scoped_dma_nids[1]) return scoped_patch_dma_dst(engine, regs);
     if (nid == scoped_dma_nids[2]) return scoped_patch_dma_src(engine, regs);
@@ -26,9 +26,10 @@ inline uint64_t live_packet(std::string_view nid, cpu::Engine& engine,
     if (std::ranges::count(scoped_flow_nids, nid)) return scoped_flow(engine, nid, regs, stack);
     if (std::ranges::count(scoped_agc_atomic_nids, nid)) return scoped_agc_atomic(engine, nid, regs, stack);
     if (std::ranges::count(scoped_info_nids, nid)) return scoped_info(engine, nid, regs, stack);
-    if (nid == "vieBRwlh1Lw") return scoped_interp(engine, nid, regs, stack);
-    if (nid == "6nths4DHNrs") return live_memset_exclusive(engine, regs, stack);
-    if (nid == "AAeX-U5-P3M") return live_default_cx(engine.memory(), regs);
+    const auto& [fill, defaults, update] = services::agc_state_nids;
+    if (nid == update || std::ranges::count(scoped_interp_nids, nid)) return scoped_interp(engine, nid, regs, stack);
+    if (nid == fill) return live_memset_exclusive(engine, regs, stack);
+    if (nid == defaults) return live_default_cx(engine.memory(), regs, versions);
     if (std::ranges::count(scoped_target_nids, nid)) return scoped_targets(engine, nid, regs, stack);
     if (nid == scoped_prim_nids[1]) return scoped_prim(engine, nid, regs, stack);
     if (nid == context_state_nid) return scoped_context_state(engine, regs);
@@ -52,7 +53,7 @@ public:
         auto& mem = engine.memory();
         if (entry.module == "libSceAgc.prx") {
             if (nid == "fd5Bp5tGTgo") return halves.fuse(engine, r);
-            return live_packet(nid, engine, r, stack, port);
+            return fixed_packet(nid, engine, r, stack, port, {13, 0});
         }
         if (entry.module == "libSceAgcDriver.prx" ||
             (entry.module == "libkernel.prx" && std::ranges::count(services::scoped_equeue_nids, nid)))

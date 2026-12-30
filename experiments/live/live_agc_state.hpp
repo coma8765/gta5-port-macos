@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_append.hpp"
+#include "services/agc7_data.hpp"
 #include "services/agc_measured.hpp"
 #include "services/scoped_fusion.hpp"
 
@@ -8,17 +9,25 @@ namespace ps5::runtime::live_profile {
 // AnyPS5 7251c7a8, Command/src/RegisterDefaults.cpp. The interactive
 // profile initializes v13 only. Internal bank zero overrides public CX.
 // Unmeasured entries use the same zero as gaps in the sparse table.
-inline uint32_t live_default_cx(cpu::GuestMemory& memory, const cpu::Registers& r) {
+inline uint32_t live_default_cx(cpu::GuestMemory& memory, const cpu::Registers& r,
+                                std::array<uint32_t, 2> versions = {13, 0}) {
     using namespace services::agc_measured;
-    static constexpr auto state = [] {
-        struct State { std::array<uint32_t, 1025> words{}; uint32_t last{}; } result;
+    struct State {
+        std::array<uint32_t, 1025> words{};
+        uint32_t last{};
+        constexpr void add(uint32_t offset, uint32_t value) {
+            words.at(offset) = value;
+            last = std::max(last, offset);
+        }
+    };
+    static constexpr auto v13 = [] {
+        State result;
         auto merge = [&](const auto& records) {
             for (const auto& record : records) {
                 if (record.location & 3) continue;
                 for (unsigned i = 0; i < record.known; ++i) {
                     const auto [offset, value] = pairs.at(record.first + i);
-                    result.words.at(offset) = value;
-                    result.last = std::max(result.last, offset);
+                    result.add(offset, value);
                 }
             }
         };
@@ -26,10 +35,20 @@ inline uint32_t live_default_cx(cpu::GuestMemory& memory, const cpu::Registers& 
         merge(internal_records);
         return result;
     }();
+    static constexpr auto v7 = [] {
+        State result;
+        for (auto bank : {services::agc7::public_banks[0], services::agc7::internal_banks[0]})
+            for (auto [offset, value] : bank.regs) result.add(offset, value);
+        return result;
+    }();
     constexpr uint32_t invalid = 0x80890001u;
     const uint32_t first = r.rsi, last = r.rdx, instance = r.rcx;
-    if (first >= last || instance == 1) return 0; // unused second instance
-    if (instance > 1 || !r.rdi) return invalid;
+    if (first >= last) return 0;
+    if (instance >= versions.size()) return invalid;
+    const auto version = versions[instance];
+    if (!version) return 0;
+    if (!r.rdi || (version != 7 && version != 13)) return invalid;
+    const auto& state = version == 7 ? v7 : v13;
     // Emit one final zero when the descriptor runs out. Leave the tail alone.
     const auto start = std::min(first, state.last + 1);
     const size_t bytes = 4 * std::min(last - first, state.last + 2 - start);

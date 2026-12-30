@@ -1,15 +1,21 @@
 #pragma once
+#include <array>
 #include <string_view>
 
 namespace ps5::services {
 // Already implemented by scoped providers. Restrict live reuse to audited
 // entry points. NIDs from ps5rs 6122a08e data/stubs/by_library.
+inline constexpr std::array<std::string_view, 3> agc_state_nids{
+    "6nths4DHNrs", // sceAgcCbMemsetExclusive
+    "AAeX-U5-P3M", // sceAgcGetDefaultCxStateFlat
+    "vieBRwlh1Lw"  // sceAgcUpdateInterpolantMapping
+};
 struct LocalOffer { std::string_view module, nid; };
 inline constexpr LocalOffer live_reuse[]{
-    {"libSceAgc.prx", "6nths4DHNrs"}, // sceAgcCbMemsetExclusive
+    {"libSceAgc.prx", agc_state_nids[0]}, // sceAgcCbMemsetExclusive
     {"libSceAgc.prx", "fd5Bp5tGTgo"}, // sceAgcFuseShaderHalves
-    {"libSceAgc.prx", "AAeX-U5-P3M"}, // sceAgcGetDefaultCxStateFlat
-    {"libSceAgc.prx", "vieBRwlh1Lw"}, // sceAgcUpdateInterpolantMapping
+    {"libSceAgc.prx", agc_state_nids[1]}, // sceAgcGetDefaultCxStateFlat
+    {"libSceAgc.prx", agc_state_nids[2]}, // sceAgcUpdateInterpolantMapping
     {"libSceAgc.prx", "KT-hTp-Ch14"}, // sceAgcAcbAcquireMem
     {"libSceAgc.prx", "gQkqkLttcpw"}, // sceAgcAcbAtomicGds
     {"libSceAgc.prx", "XKKuA6VkSRc"}, // sceAgcAcbAtomicMem
