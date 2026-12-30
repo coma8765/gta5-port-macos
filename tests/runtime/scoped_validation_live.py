@@ -178,9 +178,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert trace["current"]["args"][:4] == [12, 77, 19, 0], trace
     assert trace["history"][0]["service"] == "__tls_get_addr", trace
 
-    # A valid dependency graph can still collide with the scoped heap.
+    # A fixed entry segment overlapping the heap must still block the entire graph.
     conflict = root / "conflict"
-    subprocess.run([fixture, conflict, "1", "dependency-overlap"], check=True)
+    subprocess.run([fixture, conflict, "1", "entry-overlap"], check=True)
     (bad,), _ = run(conflict, prepare=True)
     assert bad["reason"] == "scoped_mapping_overlap" and not bad["executed"] and not bad["service_count"], bad
 

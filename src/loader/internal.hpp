@@ -13,7 +13,15 @@ std::string match_application_library(const Mapping&, const NativeImports&, std:
 std::string match_bundled_library(const Mapping&, const NativeImports&, std::string_view,
                                   const LinkOptions&, bool& needed);
 void index_exports(Mapping&);
-std::vector<Mapping> inspect_application_mappings(std::string, const Reader&);
+uint64_t segment_end(const Mapping&, const Segment&, uint64_t& tail);
+uint64_t native_bias(const Module&, std::span<const Mapping> resident,
+                     std::span<const AddressRange> reserved, uint64_t first, uint64_t limit);
+inline bool placement_error(const Candidate& c) {
+    return c.elf_type == 0xfe18 && (c.reason == "native_placement_exhausted" ||
+           c.reason == "address_limit" || c.reason == "unsupported_scoped_tail");
+}
+std::vector<Mapping> inspect_application_mappings(std::string, const Reader&,
+                                                  std::span<const AddressRange> reserved);
 void validate_writes(const Mapping&);
 // Native suffixes are private to an importing image. Only the qualifier
 // can construct guest offers, and only from a mapped dependency.

@@ -180,7 +180,7 @@ void ScopedPlugins::map(Image& image, const NativeDependencies& files) {
                   (!s.flags || (!(s.vaddr % page) &&
                    (s.flags == 1 || s.flags == 4 || s.flags == 5 || s.flags == 6))), "invalid_plugin_segment");
             const auto start = module.bias + s.vaddr;
-            const auto end = scoped_detail::segment_end(module, s, tail);
+            const auto end = loader::segment_end(module, s, tail);
             auto it = ranges.lower_bound(start);
             check((it == ranges.end() || it->first >= end) &&
                   (it == ranges.begin() || std::prev(it)->second <= start), "plugin_mapping_overlap");

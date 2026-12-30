@@ -4,6 +4,7 @@
 #include "cpu/native_program.hpp"
 #include "loader/internal.hpp"
 #include "runtime/module_read.hpp"
+#include "runtime/scoped_reservations.hpp"
 #include "runtime/selected_executable.hpp"
 
 namespace ps5::runtime {
@@ -117,7 +118,7 @@ inline void native_libraries(const content::Tree& tree, const NativeText& main, 
             auto data = read_planned_module(tree, path, remaining);
             if (data && path.starts_with("Media/Modules/")) files.emplace(path, *data);
             return data;
-        });
+        }, live_profile::native_reservations());
     if (files.empty()) throw std::runtime_error("application_discovery_unavailable");
     for (const auto& image : images)
         for (const auto& dep : image.module.dependencies)

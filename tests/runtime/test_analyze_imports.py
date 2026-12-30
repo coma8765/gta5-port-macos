@@ -162,7 +162,7 @@ def run(build, fixture, root):
         assert not probe["executed"] and not probe["prepared"] and probe["mappings"]["module_count"] == 3
         return probe
 
-    for mode in ("dependencies", "dependency-overlap"):
+    for mode in ("dependencies", "entry-overlap"):
         app = root / mode
         subprocess.run([fixture, app, "1", mode], check=True)
         linked = report(mode + "-report")
@@ -179,6 +179,9 @@ def run(build, fixture, root):
         placement = mappings()
         if mode == "dependencies":
             assert placement["admission"] == "no_static_blocker"
+            for profile in ("default", "extended_mappings"):
+                layout = placement["mappings"][profile]
+                assert not layout["truncated"] and layout["conflict_count"] == 0
             continue
         assert (placement["stage"], placement["reason"]) == ("mappings", "scoped_mapping_overlap")
         outer_file = app / outer

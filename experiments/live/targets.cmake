@@ -488,6 +488,10 @@ if(BUILD_TESTING)
             "$<TARGET_FILE:scoped_map_test>")
         set_tests_properties(services.allocation_trace PROPERTIES SKIP_RETURN_CODE 77)
     endif()
+    if(TARGET ps5_native_text)
+        set(inventory_extractor "$<TARGET_FILE:ps5_native_text>")
+    endif()
     add_test(NAME runtime.inventory_compare COMMAND "${Python3_EXECUTABLE}" -B
-        "${PROJECT_SOURCE_DIR}/tests/inventory_compare.py" "$<TARGET_FILE:ps5_inventory_probe>" "${FIXTURE_LLVM}")
+        "${PROJECT_SOURCE_DIR}/tests/inventory_compare.py" "$<TARGET_FILE:ps5_inventory_probe>" "${FIXTURE_LLVM}"
+        ${inventory_extractor})
 endif()

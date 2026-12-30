@@ -139,21 +139,14 @@ Elf plugin(Plugin kind = Plugin::guest) {
     return elf;
 }
 
-// A transitive chain, eboot -> outer -> inner. Keep the file small while
-// placing both libraries beyond the heap and control pages at their biases.
-Elf dependency(bool outer, bool overlap = false) {
+// The loader places both PRXs in this transitive eboot -> outer -> inner chain.
+Elf dependency(bool outer) {
     Elf elf(0xfe18);
-    const uint64_t va = overlap ? 0 : 0x1800000;
     constexpr uint64_t function = 0x1100, init = 0x1200, array_init = 0x1240;
     constexpr uint64_t state = 0x4100, array = 0x4200, index = 0x4300;
-    auto segment = [&](uint32_t kind, uint32_t flags, uint64_t at, uint64_t bytes, uint64_t memory) {
-        const auto ph = 64 + elf.bytes[56] * 56;
-        elf.segment(kind, flags, at, bytes, memory);
-        elf.put(ph + 16, va + at);
-    };
-    segment(1, 5, 0x1000, 4096, 4096);
-    segment(1, 6, 0x4000, 4096, 4096);
-    segment(1, 4, 0x7000, 0x4000, 0x4000);
+    elf.segment(1, 5, 0x1000, 4096, 4096);
+    elf.segment(1, 6, 0x4000, 4096, 4096);
+    elf.segment(1, 4, 0x7000, 0x4000, 0x4000);
     uint32_t length = 1;
     auto text = [&](std::string s) {
         const auto offset = length;
@@ -163,11 +156,11 @@ Elf dependency(bool outer, bool overlap = false) {
     };
     const auto name = text(outer ? "outer" : "inner");
     std::vector<uint64_t> tags{
-        0x61000043, (257ull << 32) + name, 0x61000047, (1ull << 32) + name, 12, va + init,
-        7, va + 0x8800, 8, 24, 9, 24};
+        0x61000043, (257ull << 32) + name, 0x61000047, (1ull << 32) + name, 12, init,
+        7, 0x8800, 8, 24, 9, 24};
     elf.put(0x7418, text(outer ? "AccessOuter#A#A" : "AccessInner#A#A"));
     elf.put(0x741c, 0x10012u); // defined global function
-    elf.put(0x7420, va + function);
+    elf.put(0x7420, function);
     elf.put(0x7800, 1u);
     elf.put(0x7804, outer ? 5u : 2u);
 
@@ -188,17 +181,17 @@ Elf dependency(bool outer, bool overlap = false) {
                                      0x61000049, (id << 48) + (1ull << 32) + offset});
             elf.put(0x7400 + (id + 1) * 24, text(symbol));
             elf.bytes[0x7404 + (id + 1) * 24] = 0x12;
-            elf.put(0x9000 + (id - 1) * 24, va + 0x4000 + (id - 1) * 8);
+            elf.put(0x9000 + (id - 1) * 24, 0x4000 + (id - 1) * 8);
             elf.put(0x9008 + (id - 1) * 24, ((id + 1) << 32) | 7);
         };
         request(1, "inner", "AccessInner#B#B");
         request(2, "libc", "8G2LB+A3rzg#C#C");
         request(3, "libkernel", "vNe1w4diLCs#D#D");
-        tags.insert(tags.end(), {23, va + 0x9000, 2, 72, 20, 7});
-        segment(7, 4, 0x4400, 8, 16);
+        tags.insert(tags.end(), {23, 0x9000, 2, 72, 20, 7});
+        elf.segment(7, 4, 0x4400, 8, 16);
         elf.put(0x4400, 19ull);
         elf.put(0x4408, 99ull); // outside the template
-        elf.put(0x8800, std::array<uint64_t, 3>{va + index, 16, 0});
+        elf.put(0x8800, std::array<uint64_t, 3>{index, 16, 0});
 
         // Snapshot inner's export during outer's DT_INIT, once.
         emit({0x53});
@@ -214,8 +207,8 @@ Elf dependency(bool outer, bool overlap = false) {
         rip({0xff, 0x15}, 0x4010); // __tls_get_addr
         emit({0x48, 0x8b, 0x10, 0x48, 0x8b, 0x48, 8, 0x5b}); // rdx=tdata, rcx=tbss
     } else {
-        tags.insert(tags.end(), {25, va + array, 27, 8});
-        elf.put(0x8800, std::array<uint64_t, 3>{va + array, 8, va + array_init});
+        tags.insert(tags.end(), {25, array, 27, 8});
+        elf.put(0x8800, std::array<uint64_t, 3>{array, 8, array_init});
         // Only DT_INIT followed by the relocated array entry produces 12.
         rip({0xff, 0x05}, state); // inc [state]
         emit({0x31, 0xc0, 0xc3});
@@ -228,10 +221,10 @@ Elf dependency(bool outer, bool overlap = false) {
     }
     rip({0x8b, 0x05}, state);
     emit({0xc3});
-    tags.insert(tags.end(), {5, va + 0x7000, 10, length, 6, va + 0x7400, 11, 24, 4, va + 0x7800, 0, 0});
+    tags.insert(tags.end(), {5, 0x7000, 10, length, 6, 0x7400, 11, 24, 4, 0x7800, 0, 0});
     const auto size = tags.size() * sizeof(uint64_t);
     std::memcpy(elf.bytes.data() + 0x8000, tags.data(), size);
-    segment(2, 0, 0x8000, size, size);
+    elf.segment(2, 0, 0x8000, size, size);
     return elf;
 }
 
@@ -1261,9 +1254,9 @@ void write_image(const std::filesystem::path& path, const Elf& image) {
 int main(int argc, char** argv) try {
     if (argc < 3 || argc > 4) return 2;
     std::string_view mode = argc == 4 ? argv[3] : "";
-    const bool overlap = mode == "dependency-overlap";
     const bool bundled = mode == "plugin-bundled";
-    if (overlap) mode = "dependencies";
+    const bool entry_overlap = mode == "entry-overlap";
+    if (entry_overlap) mode = "dependencies";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
         mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
         mode != "core" && mode != "platform" && mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
@@ -1297,10 +1290,17 @@ int main(int argc, char** argv) try {
     if (mode == "dependencies") {
         const auto modules = root / "Media/Modules";
         std::filesystem::create_directories(modules);
-        write_image(modules / "outer.prx", dependency(true, overlap));
+        write_image(modules / "outer.prx", dependency(true));
         write_image(modules / "inner.prx", dependency(false));
     }
-    write_image(root / "eboot.bin", app(iterations, mode));
+    auto main = app(iterations, mode);
+    if (entry_overlap) {
+        // The loader cannot move an entry LOAD out of the primary heap.
+        const auto ph = 64 + main.bytes[56] * 56;
+        main.segment(1, 6, 0, 0, 4096);
+        main.put(ph + 16, 0x50000000ull - 0x800000);
+    }
+    write_image(root / "eboot.bin", main);
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

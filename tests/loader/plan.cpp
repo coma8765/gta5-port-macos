@@ -677,6 +677,68 @@ static void check_native_profile(const fs::path& root) {
     check(build(files, options).blockers.at(0) == "ambiguous_native_tags");
 }
 
+static void check_native_placement(const fs::path& root) {
+    // At bias 0x4000 the single file byte grows to [0x6000, 0x7001)
+    // in memory and the writable mapping rounds up to 0x8000.
+    Module library;
+    library.segments.push_back({0x2000, 0x2000, 1, 0x1001, 6, 0x4000});
+    auto place = [&](AddressRange range) {
+        return native_bias(library, {}, {&range, 1}, 0x1000, 0xc000);
+    };
+    check(place({0x4000, 0x6000}) == 0x4000);
+    check(place({0x8000, 0x9000}) == 0x4000);
+    check(place({0x7000, 0x7001}) == 0x8000); // Zero-fill.
+    check(place({0x7001, 0x8000}) == 0x8000); // Page padding.
+    // Prefer the next aligned gap and wrap only if there is no room above.
+    const Mapping previous{"first", library, 0x8000};
+    check(native_bias(library, {&previous, 1}, {}, 0x1000, 0x10000) == 0xc000);
+    check(native_bias(library, {&previous, 1}, {}, 0x1000, 0xc000) == 0x4000);
+    library.segments.push_back({0, 0x3001, 0, 0xff, 0});
+    check(place({0x7100, 0x8000}) == 0x4000); // Exact end of no-access tail.
+    check(place({0x70ff, 0x7100}) == 0x8000);
+    auto rejects = [](std::string_view reason, auto operation) {
+        try { operation(); }
+        catch (const std::runtime_error& e) { return e.what() == reason; }
+        return false;
+    };
+    check(native_bias(library, {}, {}, 0x1000, 0x7100) == 0x4000);
+    check(rejects("native_placement_exhausted", [&] { native_bias(library, {}, {}, 0x1000, 0x70ff); }));
+    library.segments.back().vaddr = UINT64_MAX - 1;
+    check(rejects("address_limit", [&] { place({0x1000, 0x2000}); }));
+
+    // Use the eager chain as application PRXs. A second discovery for
+    // static extraction must reproduce the addresses used by the live linker.
+    Files files{{"eboot.bin", load(root / "bundle-main")},
+                {"Media/Modules/audio.prx", load(root / "bundle-audio")},
+                {"Media/Modules/time.prx", load(root / "bundle-time")}};
+    LinkOptions options;
+    options.scoped_native = true;
+    options.native_reservations = {{0x50000000, 0x51000000}};
+    const auto plan = build(files, options);
+    const auto memory = apply_plan(files, plan);
+    auto discover = [&] {
+        return inspect_application_mappings("eboot.bin", reader(files), options.native_reservations);
+    };
+    const auto images = discover();
+    check(images.size() == 3 && plan.modules.size() == 3 && plan.bindings.size() == 3);
+    check(images[0].bias == 0x800000 && images[1].bias == 0x51000000 && images[2].bias == 0x51002000);
+    for (size_t i = 0; i < images.size(); ++i)
+        check(images[i].name == plan.modules[i].name && images[i].bias == plan.modules[i].bias);
+    for (const auto& b : plan.bindings) {
+        const size_t caller = b.module == "eboot.bin" ? 0 : 1;
+        const auto address = images[caller + 1].callable(b.symbol.substr(0, 11) + "#D#A");
+        check(b.selected && b.selected->source == ProviderSource::guest &&
+              b.selected->address == address && b.value == address);
+        check_word(memory, images[caller].bias + b.offset, *address);
+    }
+
+    options.native_reservations.front().end = plugin_first;
+    const auto failed = build(files, options);
+    check(failed.modules.size() == 1 && !failed.blockers.empty() &&
+          failed.blockers.front().find("native_placement_exhausted") != std::string::npos);
+    check(rejects("native_placement_exhausted", discover));
+}
+
 static void check_application_library(const fs::path& root) {
     LinkOptions options;
     options.scoped_native = true;
@@ -1388,6 +1450,7 @@ int main(int argc, char** argv) {
     check_typed_calls(extra);
     check_typed_data(extra);
     check_native_profile(extra);
+    check_native_placement(extra);
     check_application_library(extra);
     check_scoped_native(extra);
     check_bundled(extra);

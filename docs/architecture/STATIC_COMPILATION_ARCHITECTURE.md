@@ -71,6 +71,13 @@ start, the loader keeps the starts and omits the lengths for that image.
 
 For a supported main executable with packaged dependencies, the loader
 [follows application libraries][libs] under `Media/Modules/`.
+Extraction and scoped startup use the same aligned placement for each PRX.
+The loader accounts for zero-fill, page rounding and no-access segments before
+assigning export addresses. It leaves room for the larger secondary heap so a
+worker can run with either heap size. The session maps only its selected size.
+If no bias fits before the plugin arena, placement fails with
+`native_placement_exhausted`.
+
 The [manifest reader][manifest] checks the ordered indices,
 entry bounds and disjoint executable ranges. Each image gets its own
 discovery budget. All images share one worker.

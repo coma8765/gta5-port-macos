@@ -1,5 +1,6 @@
 #pragma once
 #include "modes.hpp"
+#include "runtime/scoped_reservations.hpp"
 #include "runtime/agc_submit.hpp"
 #include "runtime/agc_flip.hpp"
 #include "runtime/agc_event.hpp"
@@ -51,9 +52,6 @@
 #include "services/compare.hpp"
 
 namespace ps5::runtime::live_profile {
-inline constexpr uint64_t page = 4096, object = 0x61000000, guard = object + page;
-inline constexpr uint64_t traps = 0x70000000, first = traps + 3, callbacks = traps + page, top = 0x7fff0000;
-
 inline constexpr uint64_t exit_trap = traps + 16;
 
 // No guest library initialization or TLS. Registration state belongs to Session.
