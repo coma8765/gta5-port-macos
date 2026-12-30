@@ -7,6 +7,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
@@ -32,10 +33,113 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def static_plan(self, blocks, spans, entry, policy='structural'):
+        returns = arm.continuations(blocks)
+        with patch('native_region.trace_words', side_effect=AssertionError('static trace access')):
+            graphs = native_graph.select_static(blocks, spans, returns, entry, policy=policy)
+            backwards = dict(reversed(blocks.items()))
+            self.assertEqual(graphs, native_graph.select_static(
+                backwards, spans, arm.continuations(backwards), entry, policy=policy))
+        self.assertLessEqual(len(graphs), 12)
+        self.assertIn(entry, [graphs[0].nodes[k].pc for k in graphs[0].roots])
+        starts = [pc for pc, _ in spans]
+        seen = set()
+        for graph in graphs:
+            native_graph.validate(graph, blocks, spans, starts, returns)
+            self.assertIsNotNone(native_graph.distances(graph))
+            members = {n.pc for n in graph.nodes}
+            self.assertTrue(seen.isdisjoint(members))
+            seen.update(members)
+        return graphs
+
+    def test_static_cycle_budget(self):
+        # Repeat past the proposal cutoff with the cycle first and last.
+        # Connectivity alone ranks all chains above the independent loop.
+        for count in (12, 60):
+            for cycle in (0, (count+1)*32):
+                with self.subTest(count=count, cycle=cycle):
+                    images = [(k*32, 'eb00'*8 + 'ffe0') for k in range(1, count+1)]
+                    blocks, spans = inventory(images + [(cycle, 'eb0e'), (cycle+16, 'ebee')])
+                    graphs = self.static_plan(blocks, spans, BASE+count*32)
+                    self.assertEqual(len(graphs), 12)
+                    self.assertEqual(len(graphs[0].nodes), 9)
+                    loop, = [g for g in graphs if g.nodes[0].pc == BASE+cycle]
+                    self.assertEqual([(n.pc-BASE, n.successors) for n in loop.nodes],
+                                     [(cycle, (1,)), (cycle+16, (0,))])
+
+    def test_static_pruning_before_cutoff(self):
+        # Seventeen independent jumps compete for eight roots. After
+        # dropping unreachable predecessors every nine-edge chain wins.
+        images = [(k*32, 'eb00'*9 + 'ffe0') for k in range(12)]
+        images += [(k, 'e9' + struct.pack('<i', 768-k-5).hex()) for k in range(512, 648, 8)]
+        blocks, spans = inventory(images + [(768, 'ffe0')])
+        graphs = self.static_plan(blocks, spans, BASE, 'pruned')
+        self.assertEqual({n.pc for g in graphs for n in g.nodes},
+                         {pc for pc in blocks if pc < BASE+512})
+
+    def test_static_register_reuse(self):
+        # Same size and topology. Only the last chain consumes the EAX
+        # produced by its predecessor, instead of the incoming EDX.
+        images = [(k*16, '89f8 eb00 89d1 eb00 41ffe2') for k in range(12)]
+        blocks, spans = inventory(images + [(192, '89f8 eb00 89c1 eb00 41ffe2')])
+        pruned = self.static_plan(blocks, spans, BASE, 'pruned')
+        ranked = self.static_plan(blocks, spans, BASE)
+        self.assertNotIn(BASE+192, [g.nodes[0].pc for g in pruned])
+        self.assertIn(BASE+192, [g.nodes[0].pc for g in ranked])
+
+    def test_static_cycle_edges_and_gaps(self):
+        from native_graph_fixture import static_cycles
+        blocks, spans = inventory(static_cycles())
+        graphs = self.static_plan(blocks, spans, BASE+160)
+        self.assertEqual({n.pc-BASE: tuple(g.nodes[k].pc-BASE for k in n.successors)
+                          for g in graphs for n in g.nodes},
+                         {160: (164, 168), 164: (168,), 168: (164,),
+                          192: (196,), 196: (196, 200), 200: (192,)})
+        # Reject a forged fallthrough that skips the checked gap.
+        i, body, _, cc = blocks[BASE+168][-1]
+        blocks[BASE+168][-1] = i, body, [BASE+164, BASE+192], cc
+        with self.assertRaisesRegex(ValueError, 'inconsistent graph terminator'):
+            native_graph.select_static(blocks, spans, {}, BASE+160, policy='structural')
+
+    def test_static_cut_return_ingress(self):
+        # The first continuation jumps to the fifth. The latter survives
+        # pruning but its cut RET edge must still count as external ingress.
+        images = [(128, 'c3')]
+        for pc in range(0, 80, 16):
+            tail = 'eb3e' if pc == 0 else 'ffe0'
+            images.append((pc, 'e8' + struct.pack('<i', 128-pc-5).hex() + tail))
+        blocks, spans = inventory(images)
+        for policy in ('pruned', 'structural'):
+            graph, = self.static_plan(blocks, spans, BASE, policy)
+            self.assertIn(BASE+69, [graph.nodes[k].pc for k in graph.roots])
+            ret, = [n for n in graph.nodes if n.kind == 'ret']
+            self.assertEqual([graph.nodes[k].pc-BASE for k in ret.successors], [5, 21, 37, 53])
+
+    def test_static_dispatch_after_pruning(self):
+        from native_graph_fixture import static_loop
+        blocks, spans = inventory(static_loop())
+
+        def entries(plans):
+            text = '\n'.join(arm.emit(blocks, spans, set(), graphs=plans, resume_all=True))
+            return text.split('static constexpr Entry entries[] = {')[1]
+
+        for policy in ('pruned', 'structural'):
+            graph, = self.static_plan(blocks, spans, BASE+101, policy)
+            self.assertEqual(len(graph.roots), 8)
+            self.assertIn(BASE+117, [graph.nodes[k].pc for k in graph.roots])
+            ret, = [n for n in graph.nodes if n.kind == 'ret']
+            self.assertEqual(len(ret.successors), 4)
+            self.assertLess(len(graph.nodes), len(blocks))
+            # Every discarded caller and continuation remains dispatchable.
+            self.assertEqual(entries([graph]), entries([]))
+            with self.assertRaisesRegex(ValueError, 'duplicate graph entry'):
+                entries([graph, graph])
+
     def test_static_self_loop(self):
         from native_owner import LOOP
         blocks, spans = inventory([(0, LOOP.hex())])
         graph, = native_graph.select_static(blocks, spans, arm.continuations(blocks), BASE)
+        self.assertEqual(self.static_plan(blocks, spans, BASE), [graph])
         self.assertEqual(graph, native_graph.Graph((0,), (
             native_graph.Block(BASE, 4, 10, 'branch', (0,)),)))
         text = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], offsets={},
@@ -103,6 +207,7 @@ class GraphTest(unittest.TestCase):
         blocks, spans = inventory([(0, ring)])
         entry = BASE+140
         graphs = native_graph.select_static(blocks, spans, {}, entry)
+        self.assertEqual(self.static_plan(blocks, spans, entry), graphs)
         self.assertEqual(len(graphs), 2)
         roots = [{g.nodes[k].pc for k in g.roots} for g in graphs]
         self.assertIn(entry, roots[0])
@@ -344,6 +449,22 @@ class GraphTest(unittest.TestCase):
             self.assertFalse(header.exists())
             subprocess.run(cmd + ['--graph-trace', trace], check=True, capture_output=True)
             self.assertIn('uint64_t credit = m.left, visits = 0;', header.read_text())
+
+    def test_static_policy_cli(self):
+        with TemporaryDirectory() as directory:
+            raw = Path(directory) / 'loop'
+            raw.write_bytes(bytes.fromhex('eb00ebfc'))
+            for policy in ('pruned', 'structural'):
+                header = raw.with_suffix('.' + policy)
+                cmd = [sys.executable, '-B', arm.__file__, '--base', hex(BASE),
+                       '--static-graph-policy', policy, '--output', header]
+                rejected = subprocess.run(cmd + ['--raw', raw], text=True, capture_output=True)
+                self.assertIn('--static-graph-policy requires --static', rejected.stderr)
+                self.assertFalse(header.exists())
+                subprocess.run(cmd + ['--static', raw, '--entry', hex(BASE)],
+                               check=True, capture_output=True)
+                self.assertIn(f'return graph{BASE}(m);', header.read_text())
+                self.assertNotIn('m.transfer(', header.read_text())
 
     def test_compiled_services(self):
         # A pending XMM0 crosses two jumps and a direct CALL. The PLT

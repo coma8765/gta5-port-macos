@@ -164,6 +164,8 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
     yield '    if (m.links && count) {'
     yield '      ++m.links->regions; m.links->region_blocks += count;'
     yield '      m.links->region_charges += m.left - left;'
+    if dispatch_stats:
+        yield '      ++m.links->transfers.graph_entries; m.links->transfers.graph_charges += m.left - left;'
     yield '    }'
     yield '    m.blocks += count;'
     yield '    if (fault) m.refuse(pc, left); else m.commit(pc, left);'
@@ -241,7 +243,7 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
         else:
             stmt = finish(stmt)
         if dispatch_stats and u is not None:
-            stmt = '{ if (m.links) ++m.links->local; ' + stmt + ' }'
+            stmt = '{ if (m.links) { ++m.links->local; ++m.links->transfers.graph_local; } ' + stmt + ' }'
         if bank:
             stmt = bank.edge(u, v, stmt)
         return plan_flags.edge(u, v, stmt) if plan_flags else stmt
@@ -284,7 +286,7 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
         def jump(target):
             if target in edges:
                 return ingress(k, edges[target])
-            link = tail(f'b{target}', dispatch_stats) if target in blocks else 'return;'
+            link = tail(f'b{target}' if target in blocks else None, dispatch_stats)
             stmt = finish(f'{save(literal(target), len(seq))} {link}')
             return plan_flags.edge(k, None, stmt) if plan_flags else stmt
 
@@ -448,7 +450,7 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
                         if (k, z) in carry:
                             dest = '{ '+dest+' }'
                         yield f'    if (target == {literal(t)}) {dest}'
-                    unknown = finish(indirect_exit(i, save('target', len(seq)), compiled_services))
+                    unknown = finish(indirect_exit(i, save('target', len(seq)), compiled_services, dispatch_stats))
                     yield '    ' + (flow.edge(k, None, unknown) if flow else unknown)
                 elif cc is not None:
                     test = recipe.condition(cc) if recipe else f'integer::cond(flags, {cc})'

@@ -335,7 +335,7 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats, *, tail=nati
     # executable mapping before committing anything, including RSP.
     yield f'if (!target || target >= (1ULL << 47) || !m.memory.text(target)) {refusal}'
     yield f'regs[4] += 8; m.commit(target, {remaining});'
-    yield 'return;'
+    yield native_region.tail(None, dispatch_stats)
 
 
 def page_plan(pages, storage):
@@ -436,9 +436,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             yield f'{linkage}PS5_ARM_BLOCK void b{pc}(Machine&);'
 
     def go(target):
-        if target in blocks:
-            return native_region.tail(f'b{target}', dispatch_stats)
-        return 'return;'
+        return native_region.tail(f'b{target}' if target in blocks else None, dispatch_stats)
 
     mark('planning')
     shortcuts = continuations(blocks)
@@ -590,6 +588,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 yield '    ' + native_region.call_event(edges)
             if not edges:  # RET, indirect JMP or indirect CALL.
                 yield f'    m.commit(target, budget - {j+1});'
+                if dispatch_stats:
+                    yield '    m.transfer(false);'
                 if compiled_services and (call := native_region.service_call(i)):
                     if arm_runtime:
                         call = 'if (m.owned) ' + call
@@ -654,6 +654,8 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
     source.add_argument('--static', type=Path, metavar='RX',
                         help='build an owner from a file-backed RX image without a profile')
     cli.add_argument('--entry', type=lambda x: int(x, 0), help='static guest entry address')
+    cli.add_argument('--static-graph-policy', choices=('pruned', 'structural'),
+                     help='compare offline static graph plans (default: baseline connectivity)')
     cli.add_argument('--base', type=lambda x: int(x, 0))
     cli.add_argument('--blocks', type=int, help='profile or raw row limit (default 1000)')
     cli.add_argument('--arm-runtime', action='store_true',
@@ -715,6 +717,8 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
         args.arm_runtime = True
     elif args.entry is not None:
         cli.error('--entry requires --static')
+    elif args.static_graph_policy:
+        cli.error('--static-graph-policy requires --static')
     if args.call_events and (args.static or not args.graph_trace or not args.startup_text or args.graph_stack_ranges):
         cli.error('--call-events requires a trained graph owner')
     if args.blocks is None:
@@ -870,7 +874,8 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
     if has_graph:
         import native_graph
         if args.static:
-            graphs = native_graph.select_static(blocks, spans, continuations(blocks), args.entry)
+            graphs = native_graph.select_static(blocks, spans, continuations(blocks), args.entry,
+                                                policy=args.static_graph_policy or 'baseline')
             if not graphs and not library:
                 cli.error('no reachable native graph in static image')
         else:

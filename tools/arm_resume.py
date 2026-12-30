@@ -86,7 +86,8 @@ class Resumes:
 
     def _edge(self, pc):
         target = self._target(pc) if pc in self.ordinals else 'nullptr'
-        return f'm.commit({literal(pc)}, m.left - 1); return {target};'
+        event = 'm.transfer(false); ' if self.dispatch_stats and pc not in self.ordinals else ''
+        return f'm.commit({literal(pc)}, m.left - 1); {event}return {target};'
 
     def _body(self, i, body, edges, cc, last):
         # As with operand<true>, resume grants cover only the actual access.
@@ -104,6 +105,8 @@ class Resumes:
             return text + '[[clang::musttail]] return advance(m, pos + 1);'
         if not edges:
             text += 'm.commit(target, m.left - 1);\n'
+            if self.dispatch_stats:
+                text += 'm.transfer(false);\n'
             if call := native_region.service_call(i):
                 text += 'if (m.owned) ' + call + '\n'
             return text + 'return nullptr;'
@@ -233,9 +236,15 @@ static Block start(Machine& m) {
 
 """
         yield f'PS5_ARM_BLOCK void {name}(Machine& m) {{'
-        yield """
-    if (auto next = continuations::start(m)) {
-"""
+        if self.dispatch_stats:
+            # A completed scalar service replaces the remaining quantum.
+            # As in execute_resolved, subtract replenishment on both sides.
+            yield '    const auto before = m.left - m.replenished;'
+            yield '    auto next = continuations::start(m);'
+            yield '    if (m.links) m.links->transfers.resume_steps += before - (m.left - m.replenished);'
+            yield '    if (next) {'
+        else:
+            yield '\n    if (auto next = continuations::start(m)) {\n'
         yield '        ' + native_region.tail('next', self.dispatch_stats)
         yield '    }\n}'
         mark('data')

@@ -130,7 +130,14 @@ class StaticResumes(unittest.TestCase):
         self.assertLess(text.index('m.read(regs[4]'), text.index('target =='))
         self.assertLess(text.index('target =='), text.index('m.memory.text(target)'))
         self.assertIn('m.refuse(m.pc, m.left)', text)
-        self.assertEqual('\n'.join(plan.emit('resume')).count('++m.links->tails'), 1)
+        self.assertEqual(text.count('m.transfer(false)'), 1)
+        self.assertGreater(text.index('m.transfer(false)'), text.index('m.memory.text(target)'))
+        source = '\n'.join(plan.emit('resume'))
+        self.assertEqual(source.count('m.transfer(true)'), 1)
+        self.assertEqual(source.count('resume_steps'), 1)
+        clean = '\n'.join(compiled('90 e8 02 00 00 00 90 c3 90 c3').emit('resume'))
+        self.assertNotIn('m.transfer(', clean)
+        self.assertNotIn('resume_steps', clean)
 
 
 if __name__ == '__main__':

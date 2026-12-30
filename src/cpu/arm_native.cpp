@@ -104,6 +104,22 @@ struct Machine {
 #endif
     }
 
+#ifdef PS5_ARM_DISPATCH_STATS
+    // Count the committed edge at its source. Looking up the destination
+    // afterwards can include guard retries and service continuations.
+    void transfer(bool linked) {
+        if (!links) return;
+        if (linked) ++links->tails; // Preserve the unfiltered ARM_DISPATCH total.
+        if (pc == stop || pc == service) return;
+        if (linked) {
+            ++links->transfers.tails; // A compiled head cannot be an INT3.
+        } else {
+            if (const auto* code = memory.text(pc); code && *code == 0xcc) return;
+            ++links->transfers.dynamic;
+        }
+    }
+#endif
+
     // Cold split entries can consume a short budget one instruction at
     // a time. The full stop, service and cancellation guards still apply.
     bool enter(uint64_t start, unsigned bytes, unsigned count) {
@@ -792,6 +808,11 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
                  dispatch.outer, dispatch.entries, checked, dispatch.retries, empty, dispatch.reference);
     std::fprintf(stderr, "ARM_DISPATCH_TRACE %llu %s\n", frame,
                  dispatch.events.empty() ? "-" : dispatch.events.c_str());
+    auto& t = links.transfers;
+    std::fprintf(stderr, "ARM_TRANSFERS %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+                 frame, t.graph_local, t.fused_local, t.tails, t.dynamic, t.budget, t.refusals,
+                 t.graph_entries, t.graph_charges, t.resume_steps);
+    t = {};
     links.local = links.tails = links.lookup_hits = links.lookup_misses = 0;
     dispatch.outer = dispatch.entries = dispatch.retries = dispatch.reference = 0;
     dispatch.events.clear();
@@ -1146,10 +1167,10 @@ uint64_t Dispatcher::execute_resolved(Block b, FexMemory& memory, uint64_t* regs
     if (m.links) {
         dispatch.entries += retired != 0;
         if (scalar && scalar->calls.pending_ret) exit = "stop";
-        else if (m.refused) exit = "refused";
+        else if (m.refused) { ++links.transfers.refusals; exit = "refused"; }
         else if (m.pc == stop) exit = "stop";
         else if (m.pc == service) exit = "service";
-        else if (!m.left) exit = "budget";
+        else if (!m.left) { ++links.transfers.budget; exit = "budget"; }
         else if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) exit = "cancel";
         else exit = b ? "guard" : "unknown";
     }

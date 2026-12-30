@@ -459,7 +459,7 @@ the complete data and stack image, retired work and the exit reason with
 a synthetic oracle. The adapter test compares with Unicorn and checks
 that a service after a fully generated run requires no checked fallback.
 
-Each detailed frame emits two records. `ARM_DISPATCH` contains the frame
+Each detailed frame emits three records. `ARM_DISPATCH` contains the frame
 number followed by counts for that frame in this order.
 
 | Fields | Meaning |
@@ -469,6 +469,22 @@ number followed by counts for that frame in this order.
 | `outer entries` | Checked adapter invocations and productive ARM entries. One adapter invocation can execute multiple entries. |
 | `checked retries empty` | All checked FEX calls, calls after a data or vector refill with no intervening work, and calls retiring zero instructions. The last two are overlapping subsets. |
 | `reference` | Reference-path fallbacks, including stream-store assists, corresponding to the fallback call count in `FEX_FRAME`. |
+
+`ARM_TRANSFERS` contains per-frame counts in this order.
+
+| Fields | Meaning |
+| --- | --- |
+| `frame graph_local fused_local` | Frame number and committed edges within graphs and fused call paths, counted separately. |
+| `tails dynamic` | Linked guest edges and unresolved transfers, including checked gaps. Sum these for transfers leaving generated functions. Stop targets, service targets, INT3, wrappers and guard retries are excluded. |
+| `budget refusals` | Native dispatches ending on exhausted budget or a refused instruction. These count outcomes separately from edges. |
+| `graph_entries graph_charges resume_steps` | Graph invocations admitting at least one block, instructions retired there, and instructions retired in shared continuations. A service refill adds no steps. |
+
+For two static workers run `tools/arm_qualification.py --static-pair`
+with the baseline and candidate timing directories followed by their
+diagnostic directories in the same order. The report divides outgoing
+transfers by total guest charges in the scored window and scales the
+result to one million charges. The graph-local percentage uses all
+counted edges as its denominator, including fused edges.
 
 `ARM_DISPATCH_TRACE` contains the frame number and one event string.
 `D` enters the adapter, `A` returns productive ARM work, and `U` selects

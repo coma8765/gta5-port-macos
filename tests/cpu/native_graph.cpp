@@ -146,8 +146,8 @@ void dispatch_paths() {
     put(done,done.r[6],done.r[8]);
     put(done,done.r[7],done.r[0]);
     // One lookup finds the indirect target, the other rechecks the stop.
-    verify(initial,{.stop=end},done,{"stop",12,2,2});
-    verify(initial,{.service=end},done,{"service",12,2,2});
+    verify(initial,{.stop=end},done,{"stop",12,2,2,0,1});
+    verify(initial,{.service=end},done,{"service",12,2,2,0,1});
 
     // Each live return now needs one lookup and an extra linked jump
     // to the DEC root. A stale shortcut would still finish the loop.
@@ -161,10 +161,11 @@ void dispatch_paths() {
     put(alternate,sp-8,changed.r[8]);
     alternate.retired += 3;
     alternate.blocks += 3;
-    verify(changed,{.stop=end},alternate,{"stop",9,5,5});
+    verify(changed,{.stop=end},alternate,{"stop",9,5,5,0,4});
 
     // Executable text with no generated entry. RET consumes the word
-    // and restores RSP before the lookup misses.
+    // and restores RSP before the lookup misses. The target is an INT3,
+    // so this service exit contributes no dynamic transfer.
     changed.r[8] = base+400;
     auto unknown = changed;
     put(unknown,sp-8,changed.r[8]);
@@ -1315,6 +1316,20 @@ int main(int argc, char** argv) try {
                 compare(selected,s,{.budget=budget});
                 compare(transfer,s,{.budget=budget,.cancel_at=4});
             }
+        }
+    }
+    // Both arms of the irreducible cycle and the nested loop. Compare
+    // every budget cut and cancellation against ordinary dispatch.
+    for (unsigned start : {160u, 192u}) {
+        for (unsigned edx : {0u, 1u}) {
+            auto s = seed(dispatch_slot+2);
+            s.pc += start;
+            s.r[2] = edx;
+            for (unsigned budget = 0; budget <= 52; ++budget)
+                compare(transfer,s,{.budget=budget});
+            for (unsigned n = 1; n <= 25; ++n)
+                compare(transfer,s,{.cancel_at=n});
+            compare(transfer,s,{.mutate=true});
         }
     }
     object_paths();
