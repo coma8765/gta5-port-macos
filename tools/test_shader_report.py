@@ -133,6 +133,33 @@ class ShaderReportTests(unittest.TestCase):
         self.assertNotIn("private", json.dumps(report))
         self.assertEqual(summary([DRAW, session])["status"], "truncated")
 
+    def test_startup_stops_and_indexed_flips_are_separate_from_shader_draws(self):
+        for reason in ("ambiguous_dependency", "scoped_mapping_overlap"):
+            session = json.dumps(dict(executed=False, graphics_submission="not_reached",
+                                      reason=reason, indexed_flips=0))
+            report = summary([session])
+            self.assertEqual((report["status"], report["session_stop"]), ("stopped_before_draw", reason))
+            self.assertEqual(report["indexed_flips"], 0)
+            self.assertIsNone(report["first_failure"])
+        # The final submission can be a release after earlier indexed work.
+        indexed = dict(executed=True, graphics_submission="release_only", reason="deadline", indexed_flips=7)
+        report = summary([json.dumps(indexed), END])
+        self.assertEqual(report["indexed_flips"], 7)
+        self.assertEqual(report["status"], "indexed_only")
+        self.assertFalse(report["before_first_draw"])
+        self.assertIsNone(report["completed_draws"])
+        self.assertIsNone(report["first_draw_sequence"])
+        self.assertEqual(summary([MISS, json.dumps(indexed), END])["status"], "truncated")
+        self.assertEqual(summary([DRAW, json.dumps(indexed), END])["status"], "observed")
+        with self.assertRaises(ValueError):
+            summary([json.dumps(dict(indexed, executed=False))])
+        self.assertIsNone(summary([DRAW, END])["indexed_flips"])
+        for count in (-1, 1 << 64, True, "private"):
+            with self.assertRaises(ValueError):
+                summary([json.dumps(dict(indexed, indexed_flips=count))])
+        with self.assertRaises(ValueError):
+            summary([session, json.dumps(indexed)])
+
     def test_window_startup_deadline_precedes_shader_work(self):
         session = json.dumps(dict(executed=True, graphics_submission="not_reached", reason="deadline"))
         report = summary(["RT_SHADER_STATS unique=0 dedup=0 completed=0 failed=0", END, session,
@@ -142,6 +169,59 @@ class ShaderReportTests(unittest.TestCase):
         self.assertIsNone(report["lookups"])
         self.assertEqual(report["presentation"]["submitted"], 0)
         self.assertIsNone(report["presentation"]["first_presented"])
+
+    def test_cancelled_final_publication_keeps_only_completed_draws(self):
+        lookup = "RT_SHADER_LOOKUP 3 prepared=0 memory=0 restored=2 missing=0 lookup_us=9"
+        cancel = "RT_SHADER_FAILURE 3 stage=publish reason=cancelled"
+        session = json.dumps(dict(executed=True, reason="cancelled", graphics_submission="graphics"))
+        stats = "RT_SHADER_STATS frames=2 unique=0 dedup=0 completed=0 failed=0"
+        report = summary([DRAW, lookup, cancel, session, stats, END])
+        self.assertEqual((report["status"], report["session_stop"]), ("observed", "cancelled"))
+        self.assertEqual(report["cancelled_publication"], 3)
+        self.assertIsNone(report["first_failure"])
+        self.assertEqual(report["lookups"]["restored"], 2)
+        self.assertEqual((report["frames"], report["completed_draws"]), (1, 4))
+        fallback = ["RT_SHADER_EXPORT 1 projected=1 us=3 ok=0", "RT_PROJECT_FALLBACK 1 private",
+                    "RT_SHADER_EXPORT 1 projected=0 us=4 ok=1", "RT_SHADER_IMPORT 1 projected=0 us=2 ok=1"]
+        recovered = summary([*fallback, DRAW, lookup, cancel, session, stats, END])
+        self.assertEqual((recovered["recovered"], recovered["cancelled_publication"]), (1, 3))
+
+        failure = "RT_SHADER_FAILURE 3 stage=publish reason=scoped_write_failed"
+        failed_jobs = "RT_SHADER_STATS frames=2 unique=1 dedup=0 completed=0 failed=1"
+        other = lookup.replace("LOOKUP 3", "LOOKUP 2")
+        for rows in (
+            [lookup, cancel, stats, END],
+            [lookup, cancel, session.replace("true", "false"), stats, END],
+            [lookup, cancel, session.replace("cancelled", "deadline"), stats, END],
+            [lookup, cancel, session.replace('"graphics"', '"not_reached"'), stats, END],
+            [lookup, cancel, json.dumps(dict(json.loads(session), source_unchanged=False)), stats, END],
+            [lookup, cancel, session, failed_jobs, END],
+            [lookup, cancel, session, stats.replace("frames=2", "frames=1"), END],
+            [lookup, "RT_SHADER_PIPELINE 3 draw=1 us=2 ok=0", cancel, session, stats, END],
+            [lookup, "RT_SHADER_IMPORT 3 projected=0 us=2 ok=0", cancel, session, stats, END],
+            [lookup, "RT_SHADER_EXPORT 3 projected=0 us=2 ok=0", cancel, session, stats, END],
+            [lookup, cancel, "RT_EXPORT_WORKER sequence=5 projected=0 reused=1 request_us=3 ok=0", session, stats, END],
+            [lookup, cancel, "RT_SHADER_READY 5", session, stats, END],
+            [session, lookup, cancel, stats, END],
+            [lookup, cancel, session, stats],
+            [lookup, cancel, session, END],
+            [cancel, session, stats, END],
+            [other, cancel, session, stats, END],
+            [other, lookup, cancel, session, stats, END],
+            [lookup, DRAW.replace("FRAME 1", "FRAME 3"), cancel, session, stats, END],
+            [lookup, cancel, DRAW.replace("FRAME 1", "FRAME 5"), session, stats, END],
+            [lookup, failure, session, stats, END],
+            [lookup, cancel, cancel, session, stats, END],
+            [lookup, failure, cancel, session, stats, END],
+            [lookup, cancel, failure, session, stats, END],
+            [lookup, cancel.replace("publish", "bind"), session, stats, END],
+            [lookup, cancel + " draw=0", session, stats, END],
+        ):
+            with self.subTest(rows=rows):
+                report = summary([DRAW, *rows])
+                self.assertEqual(report["status"], "failed")
+                self.assertIsNotNone(report["first_failure"])
+                self.assertIsNone(report["cancelled_publication"])
 
     def test_compiler_refusal_and_pipeline_failure(self):
         report = summary([MISS, QUEUE, "RT_SHADER_EXPORT 1 projected=0 us=701 ok=0",

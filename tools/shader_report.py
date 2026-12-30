@@ -29,7 +29,8 @@ REASONS = {
     "invalid_compiled_metadata", "ordered_pack_translation_unavailable", "metal_unavailable",
     "unsupported_realtime_shader_index", "invalid_realtime_shader_source", "realtime_shader_index_coverage",
     "shader_store_requires_private_directory", "invalid_window_shader_config", "metal_translation_hash_mismatch",
-    "backend_unqualified", "deadline", "menu_probe_complete", "unresolved_call", "submission_ready",
+    "backend_unqualified", "ambiguous_dependency", "scoped_mapping_overlap",
+    "deadline", "menu_probe_complete", "unresolved_call", "submission_ready",
     "realtime_export_refused", "realtime_export_exited", "realtime_export_protocol",
     "realtime_export_startup_timeout", "realtime_prewarm_identity_mismatch", "ordered_draw_artifact_unavailable",
     "ordered_frame_artifact_identity_mismatch", "ordered_metal_pack_capture_mismatch",
@@ -106,8 +107,10 @@ def summary(log, requests=None):
     times = {name: [] for name in TIMERS}
     lookups, jobs, exports, failures = Counter(), Counter(), Counter(), Counter()
     frames, fallbacks, full_imports = {}, set(), set()
-    seen, attempted = set(), set()
+    seen, attempted, failed_attempts = set(), set(), set()
     first_failure = stats = session_stop = None
+    cancelled_publication = indexed_flips = None
+    cancelled_graphics = False
     first_presented = window = None
     ended = False
     blocked = 0
@@ -144,16 +147,33 @@ def summary(log, requests=None):
             except ValueError:
                 continue
             if isinstance(session.get("executed"), bool) and isinstance(session.get("reason"), str):
+                if session_stop is not None:
+                    raise ValueError("duplicate Automatic session")
                 reason = session["reason"]
                 session_stop = reason if reason in REASONS else "redacted"
+                cancelled_graphics = (session["executed"] and reason == "cancelled" and
+                                      session.get("graphics_submission") == "graphics" and
+                                      session.get("source_unchanged", True) is True)
+                if "indexed_flips" in session:
+                    if type(session["indexed_flips"]) is not int:
+                        raise ValueError("invalid indexed flip count")
+                    indexed_flips = number(str(session["indexed_flips"]))
+                    if indexed_flips and not session["executed"]:
+                        raise ValueError("indexed flips without guest execution")
             continue
         if line.startswith("RT_EXPORT_STARTUP "):
             row = fields(line.split()[1:])
             times["worker_setup"].append(row["setup_us"])
             times["worker_spawn"].append(row["spawn_us"])
             continue
+        # A cancelled publication must be the final work in this session.
+        if line.startswith(("RT_EXPORT_WORKER ", "RT_SHADER_REQUEST ", "RT_SHADER_READY ",
+                            "RT_SHADER_RESTORE ", "RT_SHADER_RANGES ")):
+            cancelled_publication = None
         if line.startswith("RT_EXPORT_WORKER "):
             row = fields(line.split()[1:])
+            if row.get("ok") == 0:
+                failed_attempts.add((row.get("sequence"), row.get("projected")))
             if not row["reused"] and "spawn_us" in row:
                 times["worker_spawn"].append(row["spawn_us"])
             if "setup_wait_us" in row:
@@ -188,6 +208,7 @@ def summary(log, requests=None):
             stats = fields(parts)
             continue
         seq = number(parts[0])
+        cancelled_publication = None
         attempted.add(seq)
         if event == "RT_PROJECT_FALLBACK":
             # The remainder is an arbitrary private exception message.
@@ -212,6 +233,8 @@ def summary(log, requests=None):
         elif event in ("EXPORT", "IMPORT", "PIPELINE"):
             times["handoff" if event == "EXPORT" else event.lower()].append(row["us"])
             failures[event] += 1 - row["ok"]
+            if not row["ok"]:
+                failed_attempts.add((seq, row.get("projected")))
             if event == "EXPORT":
                 exports["projected" if row["projected"] else "full"] += 1
                 if requests is not None:
@@ -220,6 +243,9 @@ def summary(log, requests=None):
                 full_imports.add(seq)
         elif event == "FAILURE" and first_failure is None:
             stage, reason = row["stage"], row["reason"]
+            if (row == {"stage": "publish", "reason": "cancelled"} and
+                    ("LOOKUP", seq, None) in seen and session_stop is None and stats is None):
+                cancelled_publication = seq
             first_failure = dict(sequence=seq, draw=row.get("draw"),
                                  stage=stage if stage in STAGES else "other",
                                  reason=reason if reason in REASONS else "redacted")
@@ -247,14 +273,27 @@ def summary(log, requests=None):
     n = len(frames)
     first_draw = next((seq for seq, count in frames.items() if count), None)
     recovered = sum(bool(frames.get(seq)) for seq in fallbacks & full_imports)
+    unfinished = attempted - frames.keys()
+    # Close can interrupt the final commit after lookup. Keep those lookup
+    # attempts, but never count a frame that didn't reach RT_SHADER_FRAME.
+    if (cancelled_publication is not None and cancelled_graphics and ended and first_draw is not None and
+            stats and stats.get("frames") == n + 1 and not stats["failed"] and
+            unfinished == {cancelled_publication} and recovered == len(fallbacks) and
+            all(projected and seq in fallbacks for seq, projected in failed_attempts)):
+        first_failure = None
+        unfinished.clear()
+    else:
+        cancelled_publication = None
     if first_failure:
         status = "failed"
     elif not ended and not (session_stop and not attempted):
         status = "truncated"
-    elif first_draw is None:
+    elif first_draw is None and not indexed_flips:
         status = "stopped_before_draw"
-    elif attempted - frames.keys() or recovered != len(fallbacks):
+    elif unfinished or recovered != len(fallbacks):
         status = "truncated"
+    elif first_draw is None:
+        status = "indexed_only"
     else:
         status = "observed"
     presentation = None
@@ -262,8 +301,9 @@ def summary(log, requests=None):
         presentation = window or dict.fromkeys(WINDOW_COUNTS)
         presentation["first_presented"] = first_presented
         presentation["submitted"] = presentation.pop("frames")
-    return dict(status=status, ended=ended, session_stop=session_stop, before_first_draw=first_draw is None,
-                presentation=presentation,
+    return dict(status=status, ended=ended, session_stop=session_stop,
+                before_first_draw=first_draw is None and not indexed_flips,
+                presentation=presentation, indexed_flips=indexed_flips, cancelled_publication=cancelled_publication,
                 first_draw_sequence=first_draw, first_failure=first_failure,
                 frames=n, completed_draws=sum(frames.values()) if n else None,
                 wait_free_frames=n-blocked if n else None, wait_free_pct=100*(n-blocked)/n if n else None,
