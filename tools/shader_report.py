@@ -120,9 +120,6 @@ def summary(log, requests=None):
         if line in ("WINDOW first_presented=1", "WINDOW first_presented=1\n"):
             if first_presented:
                 raise ValueError("duplicate first presentation")
-            # A drawable can present after the final snapshot on close.
-            if window is not None and not window["completed"]:
-                raise ValueError("presentation without a completed command")
             first_presented = True
             continue
         if line.startswith("WINDOW fps="):
@@ -130,7 +127,6 @@ def summary(log, requests=None):
                 raise ValueError("duplicate window statistics")
             window = fields(t for t in line.split() if t.partition("=")[0] in WINDOW_COUNTS + DROP_COUNTS)
             if (not all(k in window for k in WINDOW_COUNTS) or window["shown"] > window["completed"] or
-                    (first_presented and not window["shown"]) or
                     window["completed"] + window["failed"] + window["dropped"] > window["frames"]):
                 raise ValueError("invalid window statistics")
             # Earlier builds provided the total only.
@@ -259,6 +255,10 @@ def summary(log, requests=None):
             times["draw_wait"].append(row["us"])
         elif event == "PREP":
             times["prepare"].append(row["us"])
+
+    # The marker can arrive after the window samples shown but before it prints the snapshot.
+    if first_presented and window is not None and not window["completed"]:
+        raise ValueError("presentation without a completed command")
 
     # Final queue counters also include requests cancelled before the worker began.
     if stats is not None:
