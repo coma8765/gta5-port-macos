@@ -85,7 +85,7 @@ void native_identity(checkpoint::Hash& hash, const Checkpoints& options) {
     for (uint32_t i = 0; i < header->ncmds; ++i) {
         if (command->cmd == LC_UUID) {
             const auto& id = reinterpret_cast<const uuid_command*>(command)->uuid;
-            hash.string("PS5STATE/5/scoped-abi2/services44-core/arm64-checked-fex-v2/x86_64");
+            hash.string("PS5STATE/5/scoped-abi2/services45-platform/arm64-checked-fex-v2/x86_64");
             hash.add(id, sizeof(id));
             hash.scalar(options.automatic_direct);
             hash.scalar(options.automatic_allocations);
@@ -132,6 +132,7 @@ struct Progress {
     bool executed{};
     std::optional<bool> source_unchanged;
     uint64_t busiest_return{}, busiest_count{}, window_end{};
+    services::ScopedPlatform platform;
 
     uint64_t events{}, prefix{}, previous_prefix{};
     checkpoint::Hash sequence, commands;
@@ -158,7 +159,7 @@ struct Progress {
            retired_submissions, retired_releases, retired_dma, retired_waits, retired_acquires, indexed_flips, chain_flips, synchronized, graphics,
            suspend_points, release_packets, acquire_packets,
            command_words, agc_version, defaults_queries, shader_calls, nid, busiest_return,
-           busiest_count, window_end, events);
+           busiest_count, window_end, events, platform);
         if (ar.loading()) submission = graphics ? "graphics" : synchronized ? "synchronization" : retired_submissions ? "release_only" : "not_reached";
     }
 
@@ -170,6 +171,9 @@ struct Progress {
         if (validation && reason != "checkpoint_saved")
             validation->report(std::cerr, reason, events, calls, gpu_error);
         std::cout << "{";
+        if (platform.music_disabled) std::cout << R"("music_player_disabled":true,)";
+        if (platform.abnormal_reports)
+            std::cout << R"("abnormal_termination_reports":)" << platform.abnormal_reports << ',';
         if (source_unchanged) std::cout << std::boolalpha << R"("source_unchanged":)" << *source_unchanged << ',';
         if (menu.enabled()) {
             menu.print_input(std::cout);
@@ -1612,7 +1616,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = audio.dispatch(nid, engine.memory(), regs);
                 }
             } else if (b.required.module == "libSceVideoOut.prx" && video.handles(pc, nid)) {
-                value = video.dispatch(engine, mappings, nid, regs);
+                value = video.dispatch(engine, mappings, nid, regs, completions.flip_pending());
                 if (!value && nid == scoped_video_nids[1])
                     std::get<services::Batch4>(batches.handlers).close_video(queues);
                 if (!value && nid == scoped_video_nids[4]) {
@@ -1853,6 +1857,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = regs.rax;
             } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs, context.error_slot))
                 value = regs.rax;
+            else if (b.required.module == "libSceSystemService.prx" && std::ranges::count(services::scoped_platform_nids, nid))
+                value = progress.platform.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceSystemService.prx" && nid == services::system_param_nid) {
                 value = scoped_system_param(engine.memory(), uint32_t(regs.rdi), regs.rsi);
             } else if (services::save_dialog_initialize_binding(b, pc) || services::save_dialog_update_binding(b, pc))
@@ -1996,7 +2002,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
             if (options.native_checkpoint) native_identity(hash, options);
-            else hash.string("PS5STATE/4/scoped-abi2/services44-core/unicorn-2.1.4/x86_64");
+            else hash.string("PS5STATE/4/scoped-abi2/services45-platform/unicorn-2.1.4/x86_64");
             if (options.render) hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
             if (!options.native_checkpoint && indexed_tools) {

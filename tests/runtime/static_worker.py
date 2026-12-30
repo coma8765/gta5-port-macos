@@ -1,4 +1,4 @@
-"""Exercise two locally generated owners and a checked refusal with no game files."""
+"""Exercise locally generated ARM64 owners and a checked refusal with no game files."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -41,7 +41,7 @@ def check(build, fixture, folder):
             assert 1 <= report['compile_workers'] <= report['compile_cpu_limit']
         return worker, report['cache_hit']
 
-    def run(worker, source, count, *, reference=False):
+    def run(worker, source, count, *, reference=False, reports=None):
         # Generated builds expose Unicorn through checkpoint diagnostics.
         flags = ['--unicorn', '--checkpoint-observe-from', '1'] if reference else ['--native-arm64']
         p = subprocess.run([worker, source, '--execute-session', *flags, '--validate-runtime'],
@@ -55,6 +55,8 @@ def check(build, fixture, folder):
             return
         assert p.stderr.count('ARM_STATIC_OWNER admitted=1') == int(not reference), p.stderr[-500:]
         assert info['reason'] == 'unresolved_call' and info['service_count'] == count + 3, info
+        if reports is not None:
+            assert info['abnormal_termination_reports'] == reports, info
         report, = [json.loads(line) for line in p.stderr.splitlines()
                    if line.startswith('{"type":"runtime_validation"')]
         assert report['service_count'] == info['service_count'] and report['worker_lifecycle']
@@ -69,6 +71,15 @@ def check(build, fixture, folder):
     worker, _ = prepare(core)
     current, _, _ = run(worker, core, 12)
     assert current['nid'] == 'BBBBBBBBBBB' and current['args'][:3] == [1, 2, (1 << 64) - 1], current
+
+    # Check platform lifecycle and polling at the actual guest ABI boundary.
+    platform = folder / 'platform'
+    subprocess.run([fixture, platform, '1', 'platform'], check=True)
+    worker, _ = prepare(platform)
+    current, _, _ = run(worker, platform, 21, reports=1)
+    # System name, disconnected status, plugin init/fini log and stereo route.
+    assert current['nid'] == 'BBBBBBBBBBB', current
+    assert current['args'][:4] == [int.from_bytes(b'PS5\0', 'little'), 0, 13, 0x20001], current
 
     expected = {game: run(build / 'ps5_live', game, count, reference=True)
                 for game, count in games.items()}

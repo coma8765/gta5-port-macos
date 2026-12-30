@@ -246,6 +246,13 @@ inline constexpr BatchImport batch_imports[] = {
     {6, "libSceTextToSpeech2.prx", "libSceTextToSpeech2", "8ntsRd07EQA", 257},
     {6, "libSceTextToSpeech2.prx", "libSceTextToSpeech2", "08JSg9p6bgQ", 257},
     {4, "libSceAgc.prx", "libSceAgc", services::Batch4::fusion_postfix, 257},
+    {5, "libSceAppContent.prx", "libSceAppContent", services::Batch5::format_nid, 257},
+    {5, "libSceSaveData.native.prx", "libSceSaveData_native", services::Batch5::sync_nid, 257},
+    {5, "libSceIme.prx", "libSceIme", services::scoped_keyboard_nids[0], 257},
+    {5, "libSceIme.prx", "libSceIme", services::scoped_keyboard_nids[1], 257},
+    {5, "libSceRemoteplay.prx", "libSceRemoteplay", services::scoped_remoteplay_nids[0], 257},
+    {5, "libSceRemoteplay.prx", "libSceRemoteplay", services::scoped_remoteplay_nids[1], 257},
+    {5, "libSceRemoteplay.prx", "libSceRemoteplay", services::scoped_remoteplay_nids[2], 257},
 };
 // Reserve the tail of the RX trampoline page. The catalog checks the
 // end of its 16-byte callback slots before installing any of these pairs.
@@ -275,6 +282,9 @@ struct ScopedBatches {
                 0x101, 1, 0x209, loader::NativeStartup::stateless, {}});
         for (auto& dep : options.native_dependencies) {
             if (dep.abi != 0x209 || dep.library_bits != 1) continue;
+            if (dep.library == "libSceAppContent" && dep.module != "libSceAppContentUtil") continue;
+            if ((dep.library == "libSceIme" || dep.library == "libSceSaveData_native" ||
+                 dep.library == "libSceRemoteplay") && dep.module != dep.library) continue;
             for (const auto& item : batch_imports) {
                 if (dep.dependency != item.module || dep.library != item.library ||
                     dep.module_bits != item.module_version ||

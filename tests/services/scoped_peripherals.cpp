@@ -64,11 +64,14 @@ int main() {
     check(call("5NE8Sjc7VC8",1,6,0,128,16000)==0x80260104);
     const auto handle=open();
     check(handle==0x30000007 && call("LozEOU8+anM",2,64)==0x80260101);
+    check(call("BohEAQ7DlUE", 2)==0x80260101 && call("BohEAQ7DlUE", handle+1)==0x80260101);
+    check(call("BohEAQ7DlUE",handle)==1 && call("BohEAQ7DlUE",handle-1)==0x80260109);
     check(!call("h1dR-t5ISgg") && call("FraP7debcdg",1)==0x80b80003);
     check(!call("jqb7HntFQFc") && call("jqb7HntFQFc")==0x80b80004);
     check(call("h1dR-t5ISgg")==1 && call("vCaW0fgVQmc",512)==0x80b80005);
     check(call("FraP7debcdg",4096)==0x80b8000d && !call("FraP7debcdg",1));
     roundtrip(state);
+    check(call("BohEAQ7DlUE",handle)==1);
 
     m.data.fill(0xcd);
     const auto before=m.data;
@@ -84,7 +87,9 @@ int main() {
     for (unsigned i=7;i-- > 0;) check(open(128,16000,0)==0x30000000+i);
     check(open()==0x80260107);
     check(!call("Jh6WbHhnI68",handle) && call("LozEOU8+anM",handle,128)==0x80260109);
+    check(call("BohEAQ7DlUE",handle)==0x80260109);
     check(open(128,16000,0)==handle && call("LozEOU8+anM",handle,3000)==128);
+    check(call("BohEAQ7DlUE",handle)==1);
     std::fill_n(expected.begin()+3000,256,0);
     check(m.data==expected);
 

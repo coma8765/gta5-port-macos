@@ -8,42 +8,53 @@
 using namespace ps5;
 
 namespace {
+constexpr uint64_t base = 0x9000000000, page = 0x4000, ro = base + page;
+struct Memory final : cpu::GuestMemory {
+    std::array<uint8_t, page*2> data{};
+    cpu::CopyResult read(uint64_t at, std::span<uint8_t> out) override {
+        if (at-base > data.size() || out.size() > data.size()-(at-base)) return cpu::CopyResult::unmapped;
+        std::copy_n(data.data()+(at-base), out.size(), out.begin());
+        return cpu::CopyResult::ok;
+    }
+    cpu::CopyResult write(uint64_t at, std::span<const uint8_t> in) override {
+        if (at-base > page || in.size() > page-(at-base)) return cpu::CopyResult::protected_access;
+        std::ranges::copy(in, data.data()+(at-base));
+        return cpu::CopyResult::ok;
+    }
+};
 void check(bool ok) {
     if (!ok) throw std::runtime_error("scoped_audio_test_failed");
 }
 }
 
-int main() try {
+int main() {
     // AnyPS5 7251c7a8 libSceAudioOut/src/AudioOut{,2Context,2User,2Port}.cpp
     // and SceTypes.hpp. Only the guest ABI is exercised. No audio device.
     constexpr std::array<std::string_view, 14> modern{
         "g2tViFIohHE", "t5YrizufpQc", "pDmme7Bgm6E", "0x6o1VVAYSY", "on6ZH7Abo10",
         "xywYcRB7nbQ", "IaZXJ9M79uo", "JK2wamZPzwM", "cd+Rtw+D1x8", "8XTArSPyWHk",
         "gatEUKG+Ea4", "aII9h5nli9U", "PE2zHMqLSHs", "R7d0F1g2qsU"};
-    constexpr std::array<std::string_view, 5> legacy{
-        "JfEPXVxhFqA", "ekNvsT22rsY", "s1--uE9mBFw", "QOQtbeDqsT4", "b+uAV89IlxE"};
+    constexpr std::array<std::string_view, 6> legacy{
+        "JfEPXVxhFqA", "ekNvsT22rsY", "s1--uE9mBFw", "QOQtbeDqsT4", "b+uAV89IlxE", "GrQ9s4IrNaQ"};
     static_assert(services::scoped_audio2_nids == modern && services::scoped_audio_nids == legacy);
     const auto& [init, reset, query, create, destroy, make_user, drop_user,
                  make_port, drop_port, attributes, state, push, advance, level] = modern;
-    const auto& [legacy_init, open, close, output, volume] = legacy;
+    const auto& [legacy_init, open, close, output, volume, legacy_state] = legacy;
     constexpr uint32_t invalid = 0x80260502, stale = 0x80260503;
-    constexpr uint64_t base = 0x9000000000, page = 0x4000, ro = base + page;
     constexpr auto params = base + 8, size = base + 96, ctx_slot = base + 112;
     constexpr auto user_slot = base + 128, port_slot = base + 144, levels = base + 160;
     constexpr auto port_params = base + 192, status = base + 272;
-    auto engine = cpu::unicorn();
-    engine->map(base, page, 6);
-    engine->map(ro, page, 4);
+    Memory memory;
     services::ScopedAudio audio;
     auto call = [&](std::string_view nid, cpu::Registers args = {}) {
-        return audio.dispatch(nid, engine->memory(), args);
+        return audio.dispatch(nid, memory, args);
     };
     auto store = [&](uint64_t address, auto value) {
-        engine->write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+        check(memory.write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value)) == cpu::CopyResult::ok);
     };
     auto load = [&]<class T>(uint64_t address, T) {
         std::array<uint8_t, sizeof(T)> bytes{};
-        engine->read(address, bytes);
+        check(memory.read(address, bytes) == cpu::CopyResult::ok);
         return std::bit_cast<T>(bytes);
     };
     using Block = std::array<uint32_t, 16>;
@@ -119,6 +130,8 @@ int main() try {
     check(call(push, {.rdi=ctx}) == stale && call(destroy, {.rdi=ctx}) == stale);
 
     check(!call(legacy_init) && call(legacy_init) == 0x8026000e);
+    check(call(legacy_state, {.rdi=1, .rsi=status}) == 0x80260003);
+    check(call(legacy_state, {.rdi=UINT32_MAX}) == 0x80260004);
     check(call(open, {.rdi=255, .r8=48000, .r9=1}) == 0x80260006);
     const auto handle = call(open, {.rdi=255, .rcx=256, .r8=48000, .r9=1});
     check(handle && handle < 0x80000000);
@@ -127,12 +140,27 @@ int main() try {
     check(call(output, {.rdi=handle, .rsi=base+1024}) == 256);
     check(!call(close, {.rdi=handle}));
     check(call(output, {.rdi=handle}) == 0x80260003);
+    check(call(legacy_state, {.rdi=handle, .rsi=status}) == 0x80260001);
+    // Query each legacy route with canaries. Its output is exactly 24 bytes,
+    // independent of queue state, channel gain and the newer 64-byte ABI.
+    struct Route { uint32_t type, format, expected; };
+    for (auto route : {Route{0,0,0x10001}, {0,2,0x20001}, {1,1,0x20001}, {126,2,0x20001},
+                       {2,1,0x10040}, {3,1,0x10040}, {4,1,0x10004}, {10,1,0x10004}, {127,2,0x80}}) {
+        const auto port = call(open, {.rdi=255, .rsi=route.type, .rcx=256, .r8=48000, .r9=route.format});
+        check(port == handle);
+        poison(status);
+        const auto prior = memory.data;
+        for (uint64_t pointer : std::array<uint64_t,4>{0, ro, ro-23, UINT64_MAX-22})
+            check(call(legacy_state, {.rdi=port, .rsi=pointer}) == 0x80260004 && memory.data == prior);
+        check(!call(legacy_state, {.rdi=port, .rsi=status}));
+        using LegacyState = std::array<uint32_t,6>;
+        check(load(status, LegacyState{}) == LegacyState{route.expected,127} &&
+              load(status-8,guard)==guard && load(status+24,guard)==guard);
+        check(!call(legacy_state, {.rdi=port, .rsi=ro-24}));
+        check(!call(close, {.rdi=port}));
+        check(call(legacy_state, {.rdi=port, .rsi=status}) == (route.type ? 0x80260003 : 0x80260001));
+    }
     services::ScopedAudio legacy_first;
-    check(!legacy_first.dispatch(legacy_init, engine->memory(), {}));
-    check(legacy_first.dispatch(init, engine->memory(), {}) == 0x80268004);
-    check(!engine->began_execution());
-    return 0;
-} catch (const std::runtime_error& error) {
-    if (std::string_view(error.what()) == "unicorn_host_cache_unavailable") return 77;
-    throw;
+    check(!legacy_first.dispatch(legacy_init, memory, {}));
+    check(legacy_first.dispatch(init, memory, {}) == 0x80268004);
 }

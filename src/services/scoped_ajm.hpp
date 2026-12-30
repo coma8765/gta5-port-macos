@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps5/cpu.hpp"
+#include "services/batch9_ajm.hpp"
 
 #include <array>
 #include <bit>
@@ -12,9 +13,9 @@
 
 namespace ps5::services {
 // ps5rs 6122a08e data/stubs/by_library/libSceAjm.txt
-inline constexpr std::array<std::string_view, 7> scoped_ajm_nids{
+inline constexpr std::array<std::string_view, 8> scoped_ajm_nids{
     "dl+4eHSzUu4", "MHur6qCsUus", "Q3dyFuwGn64", "Wi7DtlLV+KI",
-    "MmpF1XsQiHw", "bkRHEYG6lEM", "pIpGiaYkHkM"};
+    "MmpF1XsQiHw", "bkRHEYG6lEM", "pIpGiaYkHkM", "uSrXaxT+oPQ"};
 
 // AnyPS5 7251c7a8 core/libs/prx/libSceAjm.native/src/Ajm.cpp:42,219,2355-2384.
 // Only context, registration and batch descriptor setup. No decoder,
@@ -39,7 +40,7 @@ public:
 
     uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         const auto& [initialize, finalize, register_module, unregister_module,
-                     batch_init, register_memory, unregister_memory] = scoped_ajm_nids;
+                     batch_init, register_memory, unregister_memory, codec_info] = scoped_ajm_nids;
         if (nid == initialize) {
             // The first argument is ignored. A failed copyout consumes no ID.
             if (!r.rsi || r.rsi > UINT64_MAX - 3) return invalid_parameter;
@@ -63,6 +64,14 @@ public:
             const std::array<uint64_t, 3> info{r.rdi, 0, r.rsi};
             const auto bytes = std::bit_cast<std::array<uint8_t, 24>>(info);
             return memory.write(r.rdx, bytes) == cpu::CopyResult::ok ? 0 : invalid_parameter;
+        }
+        if (nid == codec_info) {
+            std::array<uint8_t, 24> bytes{};
+            if (!r.rdi || r.rdi > UINT64_MAX - 23 || memory.read(r.rdi, bytes) != cpu::CopyResult::ok)
+                return invalid_parameter;
+            const auto info = std::bit_cast<std::array<uint64_t, 3>>(bytes);
+            if (!info[0]) return invalid_parameter;
+            return ajm9::append(ajm9::Job::codec_info, memory, r, info);
         }
         const auto id = uint32_t(r.rdi);
         if (nid == finalize) {

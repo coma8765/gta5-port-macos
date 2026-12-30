@@ -21,6 +21,11 @@ class QueueCompletion {
     std::vector<uint64_t> retired;
 
 public:
+    [[nodiscard]] bool flip_pending() const {
+        auto pending = active.lock();
+        return pending && pending->slot.has_value();
+    }
+
     explicit QueueCompletion(std::size_t slots) : retired(slots) {}
     QueueCompletion(const QueueCompletion&) = delete;
     QueueCompletion& operator=(const QueueCompletion&) = delete;

@@ -12,14 +12,14 @@
 #include <vector>
 
 namespace ps5::services {
-// AnyPS5 7251c7a8 core/libs/SceTypes.hpp:521-562 and
+// AnyPS5 7251c7a8 core/libs/SceTypes.hpp:521-562,648-656 and
 // prx/libSceAudioOut/src/{AudioOut,AudioOut2Context,AudioOut2Port,AudioOut2User}.cpp.
 inline constexpr std::array<std::string_view, 14> scoped_audio2_nids{
     "g2tViFIohHE", "t5YrizufpQc", "pDmme7Bgm6E", "0x6o1VVAYSY", "on6ZH7Abo10",
     "xywYcRB7nbQ", "IaZXJ9M79uo", "JK2wamZPzwM", "cd+Rtw+D1x8", "8XTArSPyWHk",
     "gatEUKG+Ea4", "aII9h5nli9U", "PE2zHMqLSHs", "R7d0F1g2qsU"};
-inline constexpr std::array<std::string_view, 5> scoped_audio_nids{
-    "JfEPXVxhFqA", "ekNvsT22rsY", "s1--uE9mBFw", "QOQtbeDqsT4", "b+uAV89IlxE"};
+inline constexpr std::array<std::string_view, 6> scoped_audio_nids{
+    "JfEPXVxhFqA", "ekNvsT22rsY", "s1--uE9mBFw", "QOQtbeDqsT4", "b+uAV89IlxE", "GrQ9s4IrNaQ"};
 
 // Muted endpoint. Validate PCM while the guest is paused, then discard it.
 // Only guest-visible queue occupancy and port lifetimes survive a call.
@@ -141,7 +141,7 @@ public:
         };
         const auto& [init, reset, query, create, destroy, user_create, user_destroy, port_create,
                      port_destroy, attributes, state, push, advance, level] = scoped_audio2_nids;
-        const auto& [legacy_init, open, close, output, volume] = scoped_audio_nids;
+        const auto& [legacy_init, open, close, output, volume, port_state] = scoped_audio_nids;
         if (nid == init || nid == legacy_init) {
             if (nid == init && initialized) return 0x80268004u;
             if (nid == legacy_init && legacy_initialized) return 0x8026000eu;
@@ -258,12 +258,34 @@ public:
             *slot = {frames, rate, channels[format], bytes, type == 0, false, GuestClock::steady_now(), type};
             return uint64_t(slot - legacy.begin() + 1);
         }
-        if (nid != close && nid != output && nid != volume) throw std::runtime_error("unsupported_scoped_audio");
-        if (nid == volume && !r.rdx) return 0x80260004u;
+        if (nid != close && nid != output && nid != volume && nid != port_state)
+            throw std::runtime_error("unsupported_scoped_audio");
+        if ((nid == volume && !r.rdx) || (nid == port_state && !r.rsi)) return 0x80260004u;
         const auto index = uint32_t(r.rdi) - 1u;
         if (index >= legacy.size()) return 0x80260003u;
         auto& port = legacy[index];
-        if (!port.frames) return nid == volume && port.closed_main ? 0x80260001u : 0x80260003u;
+        if (!port.frames) return (nid == volume || nid == port_state) && port.closed_main ? 0x80260001u : 0x80260003u;
+        if (nid == port_state) {
+            // AudioOut.cpp:882-931. Legacy routes report at most stereo.
+            // The remaining bytes of AudioOutPortState are reserved or zero.
+            struct State {
+                uint16_t output;
+                uint8_t channel, reserved;
+                int16_t volume;
+                uint16_t reroutes;
+                uint64_t flag, active;
+            } info{};
+            static_assert(sizeof(State) == 24);
+            info.volume = 127;
+            switch (port.type) {
+            case 0: case 1: case 126: info.output = 1; info.channel = std::min(2u, port.channels); break;
+            case 2: case 3: info.output = 0x40; info.channel = 1; break;
+            case 4: case 10: info.output = 4; info.channel = 1; break;
+            case 127: info.output = 0x80; break;
+            default: throw std::runtime_error("invalid_audio_port_type");
+            }
+            return write(r.rsi, info) ? 0 : 0x80260004u;
+        }
         if (nid == close) {
             const auto main = port.main;
             port = {};

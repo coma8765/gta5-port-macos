@@ -3,6 +3,7 @@
 #include "services/batch5_save.hpp"
 #include "services/extra_save.hpp"
 #include "services/scoped_app_content.hpp"
+#include "services/scoped_input.hpp"
 #include "services/scoped_pad.hpp"
 #include "services/scoped_playgo.hpp"
 #include <bit>
@@ -15,6 +16,7 @@ struct Batch5 {
     using Memory=cpu::GuestMemory;
     using Regs=cpu::Registers;
     struct Entry { std::string_view module,library,nid; unsigned symbol; };
+    static constexpr std::string_view format_nid="a5N7lAG0y2Q", sync_nid="wiT9jeC7xPw";
     static constexpr Entry entries[]={
         {"libScePlayGo.prx", "libScePlayGo", "73fF1MFU8hA", 63},
         {"libScePlayGo.prx", "libScePlayGo", "gUPGiOQ1tmQ", 68},
@@ -23,6 +25,7 @@ struct Batch5 {
         {"libSceAppContent.prx", "libSceAppContent", "ZiATpP9gEkA", 73},
         {"libSceAppContent.prx", "libSceAppContent", "VANhIWcqYak", 74},
         {"libSceAppContent.prx", "libSceAppContent", "3rHWaV-1KC4", 75},
+        {"libSceAppContent.prx", "libSceAppContent", format_nid, 76},
         {"libSceUserService.prx", "libSceUserService", "rnEhHqG-4xo", 113},
         {"libSceUserService.prx", "libSceUserService", "ZKJtxdgvzwg", 114},
         {"libSceUserService.prx", "libSceUserService", "-3Y5GO+-i78", 115},
@@ -37,6 +40,9 @@ struct Batch5 {
         {"libSceSaveData.native.prx", "libSceSaveData_native", "oQySEUfgXRA", 226},
         {"libSceSaveData.native.prx", "libSceSaveData_native", "QwOO7vegnV8", 227},
         {"libSceSaveData.native.prx", "libSceSaveData_native", "cduy9v4YmT4", 228},
+        {"libSceSaveData.native.prx", "libSceSaveData_native", sync_nid, 229},
+        {"libSceIme.prx", "libSceIme", scoped_keyboard_nids[0], 230},
+        {"libSceIme.prx", "libSceIme", scoped_keyboard_nids[1], 231},
         {"libSceIme.prx", "libSceIme", "eaFXjfJv3xs", 232},
         {"libSceIme.prx", "libSceIme", "PMVehSlfZ94", 233},
         {"libSceIme.prx", "libSceIme", "-4GCfYdNF1s", 234},
@@ -54,6 +60,9 @@ struct Batch5 {
         {"libSceContentSearch.prx", "libSceContentSearch", "1xSZodB2geA", 535},
         {"libSceContentDelete.prx", "libSceContentDelete", "zoxb0wEChEM", 536},
         {"libSceContentDelete.prx", "libSceContentDelete", "5XLSih32qHA", 537},
+        {"libSceRemoteplay.prx", "libSceRemoteplay", scoped_remoteplay_nids[0], 538},
+        {"libSceRemoteplay.prx", "libSceRemoteplay", scoped_remoteplay_nids[1], 539},
+        {"libSceRemoteplay.prx", "libSceRemoteplay", scoped_remoteplay_nids[2], 540},
     };
     static bool accepts(std::string_view module,std::string_view library,std::string_view nid) noexcept {
         for (const auto& e:entries)
@@ -63,6 +72,7 @@ struct Batch5 {
 private:
     batch5_detail::SaveMemory saves;
     std::set<uint32_t> keyboards;
+    ScopedRemoteplay remoteplay;
     uint32_t signin{};
     bool exporting{},searching{},deleting{};
 
@@ -123,10 +133,13 @@ private:
         std::array<char,16> mount{};
         if (!read(m,r.rdi,mount)) return invalid;
         if (op==75) return missing;
+        const bool temporary=app.mounted() && !std::strncmp(mount.data(),"/temp0",16);
+        // Formatting preserves the mount. The scoped namespace is always
+        // empty and has no backing directory to clear on the host.
+        if (op==76) return temporary ? 0 : 0x80d90004;
         uint64_t probe{};
         if (!r.rsi || (op==205 && !read(m,r.rsi,probe))) return invalid;
-        if (op==204 || !app.mounted() || std::strncmp(mount.data(),"/temp0",16)) return 0x80d90004;
-        // /temp0 is an empty namespace with no backing store.
+        if (op==204 || !temporary) return 0x80d90004;
         return write(m,r.rsi,uint64_t{}) ? 0 : invalid;
     }
 
@@ -208,7 +221,7 @@ private:
             if (!playgo || !playgo->load_count()) throw std::runtime_error("playgo_module_not_loaded");
             return chunks(op,m,r,*playgo);
         }
-        if ((op>=71 && op<=75) || op==204 || op==205 || op==257) {
+        if ((op>=71 && op<=76) || op==204 || op==205 || op==257) {
             if (!app) throw std::runtime_error("missing_app_content_state");
             return application(op,m,r,*app);
         }
@@ -219,7 +232,9 @@ private:
             const uint32_t value=op==115 || op==116 || op==118;
             return batch5_detail::write(m,r.rsi,value) ? 0 : 0x80960005;
         }
-        if (op>=221 && op<=228) return saves.dispatch(op,m,r,save && save->is_initialized());
+        if (op>=221 && op<=229) return saves.dispatch(op,m,r,save && save->is_initialized());
+        if (op==230 || op==231) return scoped_keyboard(nid,m,r,keyboards);
+        if (op>=538 && op<=540) return remoteplay.dispatch(nid,m,r);
         if (op==239 || op==245) {
             if (!pad) throw std::runtime_error("missing_pad_state");
             if (op==245 && !pad->initialized()) return 0x80920005;
@@ -232,7 +247,7 @@ private:
         return lifecycle(op,m,r);
     }
 public:
-    template<class A> void checkpoint(A& ar) { ar(saves,keyboards,signin,exporting,searching,deleting); }
+    template<class A> void checkpoint(A& ar) { ar(saves,keyboards,signin,exporting,searching,deleting,remoteplay); }
     uint64_t dispatch(std::string_view nid,Memory& m,Regs& r,const ScopedPlayGo& playgo,
                       const ScopedAppContent& app,const ScopedPad& pad,const ExtraSave& save) {
         return run(nid,m,r,&playgo,&app,&pad,&save);
