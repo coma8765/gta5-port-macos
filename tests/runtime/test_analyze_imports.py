@@ -97,6 +97,22 @@ def run(build, fixture, root):
         assert row["provider"] == "runtime" and row["status"] == status
         assert row["dependency"] == "libc.prx" and row["module"] == row["library"] == "libc"
 
+    app = root / "pathless-offline"
+    subprocess.run([fixture, app, "1", app.name], check=True)
+    offline = report("pathless-report")
+    assert not offline["blockers"] and [r["nid"] for r in offline["unresolved"]] == ["BBBBBBBBBBB"]
+    # AnyPS5 7251c7a8, libSceHttp and libSceNpSessionSignaling Export.cpp.
+    for module, names in [
+        ("libSceHttp", ("SendRequest", "GetStatusCode", "GetResponseContentLength", "GetAllResponseHeaders", "ReadData")),
+        ("libSceNpSessionSignaling", ("CreateContext",)),
+    ]:
+        for name in names:
+            nid = trace.nid("sce" + module.removeprefix("libSce") + name)
+            row, = [r for r in offline["imports"] if r["nid"] == nid]
+            assert row["dependency"] == module + ".prx" and row["module"] == row["library"] == module
+            assert row["status"] == row["provider"] == "runtime" and row["kind"] == "function"
+            assert (row["abi"], row["module_version"], row["library_version"]) == ("521", "257", "1")
+
     app = root / "tls"
     subprocess.run([fixture, app, "1", "tls"], check=True)
     tls = report("tls-report")

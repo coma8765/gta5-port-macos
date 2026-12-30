@@ -4,6 +4,20 @@
 #include <vector>
 
 namespace ps5::services {
+// Both HTTP versions validate uploads without retaining their contents.
+inline bool http_body_readable(cpu::GuestMemory& m, uint64_t p, uint64_t size) {
+    if (!size) return true;
+    if (!p || size > (16u << 20) || p > UINT64_MAX-(size-1)) return false;
+    std::array<uint8_t, 4096> bytes;
+    while (size) {
+        const auto n = std::min<uint64_t>(size, bytes.size() - p % bytes.size());
+        if (m.read(p, std::span(bytes).first(n)) != cpu::CopyResult::ok) return false;
+        p += n;
+        size -= n;
+    }
+    return true;
+}
+
 // ps5rs 6122a08e libSceHttp2.txt. AnyPS5 7251c7a8 libSceHttp2/{Export,
 // Transport,Cookies}.cpp and tests/GuestHttp2.cpp (disconnected mode).
 inline constexpr std::array<std::string_view, 26> scoped_http2_nids{
@@ -65,18 +79,6 @@ class ScopedHttp2 {
             out.push_back(c);
         }
         return false;
-    }
-    static bool body(Memory& m, uint64_t p, uint64_t size) {
-        if (!size) return true;
-        if (!p || size > (16u << 20) || p > UINT64_MAX-(size-1)) return false;
-        std::array<uint8_t, 4096> bytes;
-        while (size) {
-            const auto n = std::min<uint64_t>(size, bytes.size() - p % bytes.size());
-            if (m.read(p, std::span(bytes).first(n)) != cpu::CopyResult::ok) return false;
-            p += n;
-            size -= n;
-        }
-        return true;
     }
     static uint32_t header(Handle* h, Memory& m, const Regs& r) {
         const auto mode = uint32_t(r.rcx);
@@ -166,7 +168,7 @@ public:
             if (nid == abort) { h->cancelled = true; return 0; }
             if (nid == send) {
                 if (h->result) return h->result;
-                if (!body(m, r.rsi, r.rdx)) return invalid;
+                if (!http_body_readable(m, r.rsi, r.rdx)) return invalid;
                 // Synchronous failure is terminal. A later abort cannot
                 // change a completed send, and retries never reread a body.
                 h->result = h->cancelled ? aborted : disconnected;

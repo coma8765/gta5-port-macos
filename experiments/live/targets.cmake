@@ -447,10 +447,12 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/runtime/lookup_evidence.py" "${CMAKE_BINARY_DIR}"
             "$<TARGET_FILE:scoped_validation_fixture>")
         set_tests_properties(runtime.lookup_evidence PROPERTIES RUN_SERIAL TRUE TIMEOUT 360)
-        add_test(NAME runtime.scoped_libc_live COMMAND "${Python3_EXECUTABLE}" -B
-            "${PROJECT_SOURCE_DIR}/tests/runtime/scoped_libc_live.py" "${CMAKE_BINARY_DIR}"
-            "$<TARGET_FILE:scoped_validation_fixture>")
-        set_tests_properties(runtime.scoped_libc_live PROPERTIES RUN_SERIAL TRUE TIMEOUT 360)
+        foreach(name IN ITEMS scoped_libc_live scoped_http_live)
+            add_test(NAME runtime.${name} COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/runtime/${name}.py" "${CMAKE_BINARY_DIR}"
+                "$<TARGET_FILE:scoped_validation_fixture>")
+            set_tests_properties(runtime.${name} PROPERTIES RUN_SERIAL TRUE TIMEOUT 360)
+        endforeach()
     endif()
     add_test(NAME runtime.live_gate COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/integration/live.py" "$<TARGET_FILE:ps5_live>")
