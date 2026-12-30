@@ -34,6 +34,21 @@ class ShaderReportTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 summary([row + " " + invalid])
 
+    def test_drained_window_accounts_for_every_submission(self):
+        causes = " dropped_occluded=0 dropped_closed=0 dropped_backpressure=0 dropped_no_drawable=0"
+        row = "WINDOW fps=0.00 frames=2 shown=0 completed=1 dropped=0 failed=0"
+        self.assertEqual(summary([row])["presentation"]["submitted"], 2)  # Legacy total only.
+        for invalid in (row, row.replace("shown=0", "shown=1"), row.replace("completed=1", "completed=3")):
+            with self.subTest(row=invalid), self.assertRaises(ValueError):
+                summary([DRAW, END, invalid + causes])
+
+        empty = "WINDOW fps=0.00 frames=0 shown=0 completed=0 dropped=0 failed=0"
+        self.assertEqual(summary([empty + causes])["presentation"]["submitted"], 0)
+        mixed = WINDOW + causes.replace("dropped_occluded=0", "dropped_occluded=1")
+        report = summary([DRAW, END, mixed])
+        self.assertEqual(report["presentation"]["submitted"], 5)
+        self.assertEqual((report["status"], report["frames"], report["completed_draws"]), ("observed", 1, 4))
+
     def test_window_evidence_is_separate_from_shader_completion(self):
         session = json.dumps(dict(executed=True, reason="cancelled", graphics_submission="graphics"))
         report = summary([DRAW, "WINDOW first_presented=1\n", session, END, WINDOW + " path=/private"])

@@ -65,8 +65,11 @@ was readable. Inspect each run's `status` before comparing results.
   for headless logs.
   Newer logs split `dropped` into `dropped_occluded`
   (hidden preview), `dropped_closed`, `dropped_backpressure` (all presentation
-  slots busy) and `dropped_no_drawable`. The four fields are absent in older
-  logs. Verify menu visibility and manual input separately.
+  slots busy) and `dropped_no_drawable`. These reports follow the command
+  drain and require `completed + failed + dropped == submitted`. The
+  `shown` count tracks display callbacks separately. Older logs without
+  the four causes may have fewer recorded outcomes than submissions.
+  Verify menu visibility and manual input separately.
 * `first_failure` gives the sequence, stage, reason and zero-based draw
   when known. Sequence zero denotes setup. A batch error names the first
   dependent draw unless the importer identifies a particular packet.

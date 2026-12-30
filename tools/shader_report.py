@@ -126,14 +126,16 @@ def summary(log, requests=None):
             if window is not None:
                 raise ValueError("duplicate window statistics")
             window = fields(t for t in line.split() if t.partition("=")[0] in WINDOW_COUNTS + DROP_COUNTS)
-            if (not all(k in window for k in WINDOW_COUNTS) or window["shown"] > window["completed"] or
-                    window["completed"] + window["failed"] + window["dropped"] > window["frames"]):
+            if not all(k in window for k in WINDOW_COUNTS) or window["shown"] > window["completed"]:
                 raise ValueError("invalid window statistics")
-            # Earlier builds provided the total only.
-            if any(k in window for k in DROP_COUNTS):
-                if (not all(k in window for k in DROP_COUNTS) or
-                        sum(window[k] for k in DROP_COUNTS) != window["dropped"]):
-                    raise ValueError("inconsistent dropped frames")
+            # Reports with drop causes are emitted after all commands drain.
+            has_causes = any(k in window for k in DROP_COUNTS)
+            outcomes = window["completed"] + window["failed"] + window["dropped"]
+            if outcomes > window["frames"] or (has_causes and outcomes < window["frames"]):
+                raise ValueError("inconsistent window frame count")
+            if has_causes and (not all(k in window for k in DROP_COUNTS) or
+                               sum(window[k] for k in DROP_COUNTS) != window["dropped"]):
+                raise ValueError("inconsistent dropped frames")
             continue
         # Automatic prints one terminal session object, even on a stop before
         # renderer creation. Its frames field is unrelated to Metal draws.
