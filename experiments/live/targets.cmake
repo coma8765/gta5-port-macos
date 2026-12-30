@@ -189,6 +189,15 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     add_test(NAME runtime.scoped_dcc_sample COMMAND scoped_dcc_sample_test)
     set_tests_properties(runtime.scoped_dcc_sample PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(scoped_image_trace_test tests/runtime/scoped_image_trace.cpp)
+    target_include_directories(scoped_image_trace_test PRIVATE experiments/live)
+    target_link_libraries(scoped_image_trace_test PRIVATE ps5_runtime)
+    ps5_sign_cpu(scoped_image_trace_test)
+    add_test(NAME runtime.scoped_image_trace COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tools/test_gpu_ownership.py" "$<TARGET_FILE:scoped_image_trace_test>")
+    set_tests_properties(runtime.scoped_image_trace PROPERTIES TIMEOUT 30
+        SKIP_REGULAR_EXPRESSION "unicorn_host_cache_unavailable")
+
     add_executable(live_backing_test tests/runtime/live_backing.cpp)
     target_include_directories(live_backing_test PRIVATE experiments/live)
     target_link_libraries(live_backing_test PRIVATE ps5_runtime)

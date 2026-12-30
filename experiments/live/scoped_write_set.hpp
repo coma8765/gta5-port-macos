@@ -1,6 +1,7 @@
 #pragma once
 #include "scoped_vertex_matrix.hpp"
 #include "scoped_capture.hpp"
+#include "scoped_image_trace.hpp"
 #include "scoped_sync_decode.hpp"
 #include "gpu/tiled.hpp"
 #include "scoped_resources.hpp"
@@ -166,11 +167,83 @@ class ScopedWriteSet {
         return n && m && (a >= b ? a - b < m : b - a < n);
     }
     const IndexedCommandChain* chain{};
+    std::unique_ptr<ScopedImageTrace> trace;
     size_t command_bytes() const {
         return (chain ? chain->root() : commands).words.size() * sizeof(uint32_t);
     }
     bool command_alias(uint64_t address,size_t bytes) const {
         return chain ? chain->overlaps(address,bytes) : overlaps(address,bytes,commands.address,command_bytes());
+    }
+
+    // Sample at the actual use, after earlier writes have been staged. Keep
+    // addresses private by assigning per-job numbers to exact range pairs.
+    void trace_range(const char* site, uint64_t address, size_t n, size_t alignment=0,
+                     const char* kind="IMAGE_RANGE") const noexcept try {
+        auto& t = *trace;
+        if (t.ordinal > 16384) { t.failed=true; return; }
+        const auto ref = t.references.try_emplace({address,n},t.references.size()+1).first->second;
+        const bool valid = address && n && address <= UINT64_MAX-n;
+        size_t readable=0, writable=0, misaligned=0;
+        std::vector<std::pair<uint64_t,uint64_t>> spans;
+        if (valid) {
+            for (const auto& m : mappings.query_mappings()) {
+                const auto lo=std::max(address,m.address), hi=std::min(address+n,m.address+m.size);
+                if (lo>=hi) continue;
+                spans.emplace_back(lo,hi);
+                readable += (m.protection&0x10) && engine.gpu_readable(lo,hi-lo);
+                writable += (m.protection&0x20) && engine.gpu_writable(lo,hi-lo);
+                misaligned += alignment && (lo%alignment || hi%alignment);
+            }
+        }
+        std::ranges::sort(spans);
+        bool gap=false;
+        auto cursor=address;
+        for (auto [lo,hi] : spans) {
+            gap |= lo!=cursor;
+            cursor=hi;
+        }
+        const bool tail=valid && cursor!=address+n;
+        const bool prior=valid && std::ranges::any_of(writes,[&](const auto& w) {
+            return overlaps(address,n,w.address,w.size);
+        });
+        t.records << kind << " site=" << site << " ordinal=" << t.ordinal << " ref=" << ref
+            << " bytes=" << n << " valid=" << valid << " owners=" << spans.size()
+            << " readable=" << readable << " writable=" << writable << " align=" << alignment
+            << " misaligned=" << misaligned << " gap=" << gap << " tail=" << tail
+            << " covered=" << (valid && !gap && !tail)
+            << " whole=" << (valid && mappings.owns_virtual(address,n))
+            << " gpu=" << (valid && engine.gpu_readable(address,n))
+            << " reserved=" << (valid && reservations && reservations->contains(address,n))
+            << " alias=" << (valid && command_alias(address,n)) << " closed=" << closed
+            << " writes=" << writes.size() << " prior=" << prior
+            << " tile=" << (valid && !(address%65536) && !(n%65536)) << '\n';
+    } catch (...) { trace->failed=true; }
+
+    void trace_input(const char* role, uint64_t address, size_t n) const noexcept {
+        ++trace->ordinal;
+        trace_range(role,address,n);
+    }
+
+    void trace_dcc(const gpu::DccSampleLayout& layout, bool target, bool valid) const noexcept try {
+        const auto& [color,keys,width,height]=layout;
+        const auto lo=std::min(color.address,keys.address);
+        const auto hi=std::max(color.address+color.bytes,keys.address+keys.bytes);
+        const char* role=target ? "dcc_target" : "dcc_sample";
+        if (++trace->ordinal > 16384) { trace->failed=true; return; }
+        trace->records << "IMAGE_PAIR site=" << role << " ordinal=" << trace->ordinal
+            << " layout=" << valid << " reserved="
+            << (valid && reservations && reservations->contains(lo,hi-lo)) << '\n';
+        trace_range(role,color.address,color.bytes,65536);
+        trace_range(role,keys.address,keys.bytes,4096);
+    } catch (...) { trace->failed=true; }
+
+    [[noreturn]] void reject_image(const char* guard, uint64_t address, size_t n,
+                                   bool target=false, size_t alignment=0) const {
+        if (trace) {
+            trace->rejected=true;
+            trace_range(guard,address,n,alignment,target ? "IMAGE_TARGET" : "IMAGE_GUARD");
+        }
+        throw std::runtime_error(target ? "invalid_scoped_write_target" : "invalid_scoped_image_input");
     }
 
     void check_dispatch_labels(uint64_t address, size_t n) const {
@@ -399,17 +472,26 @@ public:
     ScopedWriteSet(const ScopedWriteSet&) = delete;
     ScopedWriteSet& operator=(const ScopedWriteSet&) = delete;
 
+    void trace_inputs(const char* directory, const gpu::SubmissionCapture& capture,
+                      size_t draws, size_t dispatches, bool all) noexcept try {
+        trace=std::make_unique<ScopedImageTrace>(directory,capture,chain,draws,dispatches,all);
+    } catch (...) {} // Diagnostics are optional, even under memory pressure.
+
     // Large read-only images are consumed directly from paused shared
     // memory. Protect them before staging any sync or image outputs.
     void protect_image(uint64_t address, size_t bytes) {
+        if (trace) trace_input("draw_array",address,bytes);
         if (closed || !writes.empty() || !bytes || !mappings.gpu_readable(engine, address, bytes) ||
             command_alias(address,bytes))
-            throw std::runtime_error("invalid_scoped_image_input");
+            reject_image("protect",address,bytes);
         immutable.push_back({address, bytes});
     }
 
     void pin_array(const IndexedArrayUse& use, std::stop_token stop) try {
-        if (closed || !writes.empty()) throw std::runtime_error("invalid_scoped_image_input");
+        if (closed || !writes.empty()) {
+            if (trace) trace_input("draw_array",0,0);
+            reject_image("pin_array",0,0);
+        }
         if (!arrays) arrays=std::make_unique<IndexedArrayInputs>();
         verify_owners();
         arrays->pin(use,stop,[&](uint64_t address,size_t bytes) {
@@ -604,7 +686,7 @@ private:
             return std::span(pending).subspan(copy.pending_offset,n);
         }
         if (!checked_dcc && !mappings.owns_virtual(address,n))
-            throw std::runtime_error("invalid_scoped_image_input");
+            reject_image("ordered_source",address,n);
         for (auto it = writes.rbegin(); it != writes.rend(); ++it) {
             if (!overlaps(address, n, it->address, it->size)) continue;
             if (address != it->address || n != it->size)
@@ -620,9 +702,10 @@ private:
         const size_t n=data.size();
         verify_owners();
         exclude_agc_descriptor(submit_descriptor,address,n);
+        if (trace) trace_input(keys ? "dcc_copy_keys" : "dcc_copy_color",address,n);
         if (closed || !address || !n || address>UINT64_MAX-n || command_alias(address,n) ||
             !mappings.owns_virtual(address,n) || !engine.gpu_readable(address,n))
-            throw std::runtime_error("invalid_scoped_image_input");
+            reject_image("dcc_copy",address,n);
         if (keys) {
             // A scalar fill can initialize a larger metadata allocation.
             // Only its prefix is used, and only while it is the latest write.
@@ -659,13 +742,13 @@ private:
         verify_owners();
         const auto [color,keys,width,height] = layout;
         const auto expected = gpu::rgb10a2_dcc_layout(color.address,keys.address,width,height);
-        const auto invalid = target ? "invalid_scoped_write_target" : "invalid_scoped_image_input";
+        if (trace) trace_dcc(layout,target,color.bytes==expected.color.bytes && keys.bytes==expected.keys.bytes);
         if (closed || color.bytes != expected.color.bytes || keys.bytes != expected.keys.bytes)
-            throw std::runtime_error(invalid);
+            reject_image("dcc_layout",color.address,color.bytes,target);
         auto owners = [&](gpu::BufferRange plane, size_t alignment) {
             const auto [at,n] = plane;
             if (command_alias(at,n))
-                throw std::runtime_error(invalid);
+                reject_image("dcc_command_alias",at,n,target,alignment);
             std::vector<gpu::BufferRange> parts;
             for (const auto& m : mappings.query_mappings()) {
                 const auto lo = std::max(at,m.address), hi = std::min(at+n,m.address+m.size);
@@ -673,17 +756,17 @@ private:
                 if (lo % alignment || hi % alignment || !(m.protection & 0x10) ||
                     !engine.gpu_readable(lo,hi-lo) ||
                     (target && (!(m.protection & 0x20) || !engine.gpu_writable(lo,hi-lo))))
-                    throw std::runtime_error(invalid);
+                    reject_image("dcc_map_bounds",at,n,target,alignment);
                 parts.push_back({lo,hi-lo});
             }
             // Direct mappings can be installed in any order.
             std::ranges::sort(parts,{},&gpu::BufferRange::address);
             auto cursor = at;
             for (auto [address,bytes] : parts) {
-                if (cursor != address) throw std::runtime_error(invalid);
+                if (cursor != address) reject_image("dcc_gap",at,n,target,alignment);
                 cursor += bytes;
             }
-            if (cursor != at+n) throw std::runtime_error(invalid);
+            if (cursor != at+n) reject_image("dcc_incomplete",at,n,target,alignment);
             return parts;
         };
         DccOwners result{owners(color,65536),owners(keys,4096)};
@@ -691,7 +774,7 @@ private:
             const auto lo = std::min(color.address,keys.address);
             const auto hi = std::max(color.address+color.bytes,keys.address+keys.bytes);
             if (!reservations || !reservations->contains(lo,hi-lo))
-                throw std::runtime_error(invalid);
+                reject_image("dcc_reservation",color.address,color.bytes,target);
             dcc_reservations.push_back({lo,hi-lo});
         }
         return result;
@@ -799,9 +882,14 @@ public:
                             std::optional<size_t> copy_offset = {}) {
         const auto n = data.size();
         exclude_agc_descriptor(submit_descriptor,address,n);
+        if (trace) {
+            const bool vertex = indexed && indexed->inventory.operands().contains(
+                {address,n,IndexedOperand::Source::vertex_input});
+            trace_input(vertex ? "vertex_buffer" : "ordered_image",address,n);
+        }
         if (closed || !address || !n || address > UINT64_MAX - n ||
             !engine.gpu_readable(address, n) || command_alias(address,n))
-            throw std::runtime_error("invalid_scoped_image_input");
+            reject_image("ordered_read",address,n);
         if (auto bytes = ordered_source(address,n); !bytes.empty()) {
             std::memcpy(data.data(),bytes.data(),n);
             return;
@@ -837,9 +925,10 @@ public:
             })) return read_ordered_image(address,data,offset);
         verify_owners();
         exclude_agc_descriptor(submit_descriptor,address,n);
+        if (trace) trace_input("copy_slice",address,n);
         if (closed || !address || !n || n>(4u<<20) || address%tile || n%tile ||
             address>UINT64_MAX-n || command_alias(address,n))
-            throw std::runtime_error("invalid_scoped_image_input");
+            reject_image("copy_slice",address,n);
         if (!mappings.covers_virtual(address,n))
             throw gpu::Error{"scoped_copy_unmapped_range",offset,0,n,"source_slice"};
         if (!reservations || !reservations->contains(address,n))

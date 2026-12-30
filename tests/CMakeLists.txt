@@ -37,6 +37,9 @@ add_test(NAME gpu.analyze_submission COMMAND "${Python3_EXECUTABLE}" -B
 set_tests_properties(gpu.analyze_submission PROPERTIES
     ENVIRONMENT "INDEXED_PREFLIGHT=$<TARGET_FILE:indexed_preflight>" TIMEOUT 30)
 
+add_test(NAME gpu.analyze_ownership COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tools/test_gpu_ownership.py")
+
 add_test(NAME gpu.analyze_shaders COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tools/test_analyze_shaders.py")
 

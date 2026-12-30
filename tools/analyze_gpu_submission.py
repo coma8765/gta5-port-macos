@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+from functools import lru_cache
 import csv
 import hashlib
 import json
@@ -14,6 +16,11 @@ import subprocess
 import sys
 import tempfile
 import zlib
+
+if __package__:
+    from . import gpu_ownership as ownership
+else:
+    import gpu_ownership as ownership
 
 MAX_BYTES = 4 << 20
 MAX_WORDS = 65536
@@ -580,7 +587,7 @@ def report(r):
     out += ["", "## Evidence limits", "",
             f"The capture contains {m['resources']} resource snapshots. {r['table_coverage'].get('not_captured', 0)} structurally valid "
             "table references lack full snapshot coverage. This does not establish a live memory failure.",
-            "", "The scan cannot establish resource ownership, shader correctness, rendered output or gameplay progress.",
+            "", "Packet checks alone cannot establish resource ownership, shader correctness, rendered output or gameplay progress.",
             "", f"Capture SHA-256 {m['sha256']}", ""]
     return "\n".join(out)
 
@@ -589,6 +596,10 @@ def save(out, result, rows, md):
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     (out / "report.md").write_text(md, encoding="utf-8")
     (out / "analysis.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    if "ownership" in result:
+        ownership.save_tables(out, result["ownership"])
+    if not rows:
+        return
     marks = defaultdict(list)
     for issue in result["findings"]:
         marks[issue["word"]].append(issue["code"])
@@ -605,9 +616,140 @@ def save(out, result, rows, md):
             writer.writerow(dict(row, checks=" ".join(codes)))
 
 
+def session_inputs(root, override):
+    check(root.is_dir() and not root.is_symlink(), "Expected a session directory")
+    top = sorted(root.iterdir())
+
+    def regular(path):
+        return path.is_file() and not path.is_symlink()
+
+    def log(folder):
+        return next((folder / n for n in ("ownership.log", "live.log") if regular(folder / n)), None)
+
+    default = override or log(root)
+    found = []
+    for directory in [root] + [d for d in top if not d.is_symlink() and d.is_dir()]:
+        captures = sorted(p for p in directory.iterdir()
+                          if p.name.endswith((".ps5s", ".ps5s.preflight")) and regular(p))
+        local = log(directory)
+        for capture in captures:
+            # Only use a generic link when there is no ambiguity about the physical submission.
+            links = [capture.with_name(capture.name + ".link")]
+            if len(captures) == 1:
+                links.append(directory / "link.bin")
+            link = next((p for p in links if regular(p)), None)
+            found.append((capture, link, override or local or default))
+        if not captures and local and directory != root and not override:
+            found.append((None, None, local))
+    if default and not any(source[2] == default for source in found):
+        found.insert(0, (None, None, default))
+    check(found, "No PS5S submissions or diagnostic logs in the session")
+    return found
+
+
+def inspect_one(capture, link_path, trace, root_words, probe, revision, all_findings):
+    result = dict(findings=[], native=[])
+    rows, md, flagged, link = [], "# GPU ownership trace\n", False, None
+    if capture:
+        data = read_file(capture, MAX_BYTES)
+        link = read_file(link_path, 56) if link_path else None
+        result, rows = analyze(data, root_words, link, require_draw=trace is None)
+        # The indexed journal can also process a dispatch-only submission.
+        check(result["draws"] or result["dispatches"], "No indexed draw or dispatch found")
+        if probe:
+            result["native"] = run_probe(probe, data, link)
+            if revision:
+                result["revision"] = revision
+        # Never publish payload words as operations, even for native rejection offsets.
+        headers = {row["word"]: row["header"] for row in rows}
+        for native_check in result["native"]:
+            if native_check.get("operation") != headers.get(native_check.get("word")):
+                native_check["operation"] = None
+        md = report(result)
+        flagged = bool(result["findings"] or result["unclassified_headers"] or
+                       any(n["status"] != "ok" for n in result["native"]))
+    if trace is not None:
+        digest = hashlib.sha256(link).hexdigest() if link else None
+        evidence = ownership.summarize(trace, result.get("capture"), digest, all_findings)
+        result["ownership"] = evidence
+        md += "\n" + ownership.markdown(evidence)
+        flagged |= evidence["status"] != "matched" or bool(evidence["rejections"])
+    return result, rows, md, flagged
+
+
+def evaluate(args):
+    check(not (args.capture and args.session), "Choose a capture or --session")
+    check(args.session or args.capture or args.ownership_log, "Supply a capture, --session or --ownership-log")
+    check(args.capture or (args.link is None and args.root_words is None), "Split options require one capture")
+    check(not args.all_findings or args.ownership_log or args.session, "--all-findings requires ownership checks")
+    check(args.out is None or not args.out.exists(), "Report directory already exists")
+    sources = session_inputs(args.session, args.ownership_log) if args.session else [
+        (args.capture, args.link, args.ownership_log)]
+    check(not (args.repo or args.probe) or any(x[0] for x in sources), "Native checks require a capture")
+    flagged, entries = False, []
+    read_trace = lru_cache(maxsize=2)(ownership.read_trace)
+    with ExitStack() as stack:
+        probe, revision = args.probe, None
+        if args.repo:
+            tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="indexed-check-"))
+            probe = build_probe(args.repo, Path(tmp) / "indexed_preflight")
+            if (args.repo / ".git").exists():
+                rev = subprocess.run(["git", "-C", str(args.repo), "rev-parse", "HEAD"],
+                                     capture_output=True, text=True, timeout=5)
+                if rev.returncode == 0:
+                    revision = rev.stdout.strip()
+        dest = args.out
+        if args.session and args.out:
+            # Publish the directory only after every input has been validated.
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=args.out.parent))
+            dest = Path(tmp) / "report"
+        for i, (capture, link, log) in enumerate(sources, 1):
+            trace = read_trace(log) if log else None
+            if trace is None and args.session:
+                trace = ([], [])
+            r, rows, md, problem = inspect_one(capture, link, trace, args.root_words, probe, revision, args.all_findings)
+            flagged |= problem
+            if not args.session:
+                if dest:
+                    save(dest, r, rows, md)
+                print(md)
+                break
+            folder = f"submission-{i:04d}"
+            o = r["ownership"]
+            entries.append(dict(report=folder, capture=r.get("capture"), ownership=o["status"],
+                                observed=sum(h["evidence"] == "observed" for h in o["rejections"]),
+                                predicted=sum(h["evidence"] == "predicted" for h in o["rejections"]),
+                                unresolved=len(o["unresolved"]), flagged=problem))
+            if dest:
+                save(dest / folder, r, rows, md)
+            else:
+                print(md)
+        if args.session:
+            lines = ["# GPU session", "", "| Report | Queue / sequence | Ownership | Observed | Predicted | Unknown | Flagged |",
+                     "|---|---|---|---:|---:|---:|---|"]
+            for e in entries:
+                c = e["capture"]
+                name = e["report"]
+                identity = f"{c['queue']} / {c['sequence']}" if c else "Trace only"
+                lines.append(f"| [{name}]({name}/report.md) | {identity} | {e['ownership']} | {e['observed']} | "
+                             f"{e['predicted']} | {e['unresolved']} | {e['flagged']} |")
+            summary = "\n".join(lines) + "\n"
+            if dest:
+                (dest / "report.md").write_text(summary, encoding="utf-8")
+                (dest / "analysis.json").write_text(json.dumps(dict(submissions=entries), indent=2)+"\n", encoding="utf-8")
+                check(not args.out.exists(), "Report directory already exists")
+                dest.rename(args.out)
+            print(summary)
+    return int(args.strict and flagged)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("capture", type=Path, help="a PS5S v1 capture with the joined command words")
+    p.add_argument("capture", nargs="?", type=Path, help="a PS5S v1 capture with the joined command words")
+    p.add_argument("--session", type=Path, help="scan one session directory, including immediate job directories")
+    p.add_argument("--ownership-log", type=Path, help="check recorded ranges, with or without a PS5S capture")
+    p.add_argument("--all-findings", action="store_true", help="show every conditional prediction per job")
     split = p.add_mutually_exclusive_group()
     split.add_argument("--root-words", type=int, help="original root count including one 14-word terminal jump")
     split.add_argument("--link", type=Path, help="original terminal jump, exactly 56 bytes")
@@ -615,35 +757,10 @@ def main(argv=None):
     native.add_argument("--repo", type=Path, help="build the C++ planner probe using this trusted checkout")
     native.add_argument("--probe", type=Path, help="path to a previously built trusted indexed_preflight")
     p.add_argument("--out", type=Path, help="new report directory, must not exist")
-    p.add_argument("--strict", action="store_true", help="return 1 on a finding, unknown header or native rejection")
+    p.add_argument("--strict", action="store_true", help="return 1 for findings, unknown headers, native rejections or incomplete requested ownership checks")
     args = p.parse_args(argv)
     try:
-        check(args.out is None or not args.out.exists(), "Report directory already exists")
-        data = read_file(args.capture, MAX_BYTES)
-        link = read_file(args.link, 56) if args.link else None
-        result, rows = analyze(data, args.root_words, link, require_draw=True)
-        if args.repo:
-            with tempfile.TemporaryDirectory(prefix="indexed-check-") as tmp:
-                probe = build_probe(args.repo, Path(tmp) / "indexed_preflight")
-                result["native"] = run_probe(probe, data, link)
-            if (args.repo / ".git").exists():
-                rev = subprocess.run(["git", "-C", str(args.repo), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=5)
-                if rev.returncode == 0:
-                    result["revision"] = rev.stdout.strip()
-        elif args.probe:
-            result["native"] = run_probe(args.probe, data, link)
-        # Some error offsets point into payloads or resources. Never publish
-        # that word as an operation, even when the probe reports an integer.
-        headers = {row["word"]: row["header"] for row in rows}
-        for native_check in result["native"]:
-            if native_check.get("operation") != headers.get(native_check.get("word")):
-                native_check["operation"] = None
-        md = report(result)
-        if args.out:
-            save(args.out, result, rows, md)
-        print(md)
-        flagged = result["findings"] or result["unclassified_headers"] or any(n["status"] != "ok" for n in result["native"])
-        return int(args.strict and bool(flagged))
+        return evaluate(args)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         p.error(str(exc))
 

@@ -128,6 +128,10 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
         (void)pending.update(reg, std::span(&value, 1));
     auto journal = inventory ? ScopedWriteSet(engine,mappings,*inventory,descriptor,&vm,std::ref(owned))
                              : ScopedWriteSet(engine,mappings,capture,descriptor,&vm);
+    if (const auto* root=std::getenv("PS5_GPU_OWNERSHIP_DIR"); root && *root) {
+        const auto* all=std::getenv("PS5_GPU_OWNERSHIP_ALL");
+        journal.trace_inputs(root,capture,plan.draws.size(),plan.dispatches.size(),all && !std::strcmp(all,"1"));
+    }
     auto verify_image = [&](const IndexedArrayUse& use) {
         const auto pass=std::ranges::find(passes,use.draw,&IndexedPassBindings::draw);
         if (!independent || pass==passes.end() || use.slot>24 || use.slot%4)
