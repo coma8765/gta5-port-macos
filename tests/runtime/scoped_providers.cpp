@@ -776,6 +776,7 @@ int main() try {
     offline_offer("libSceNet", services::scoped_net_extra_nids.back());
     offline_offer("libSceNet", services::scoped_resolver_nids[4]);
     offline_offer("libSceSsl", services::scoped_ssl_nids.front(), 0x201);
+    for (auto nid : services::scoped_http_response_nids) offline_offer("libSceHttp", nid);
     offline_offer("libSceHttp2", services::scoped_http2_nids.front());
     offline_offer("libSceRudp", services::scoped_rudp_nids.front());
     offline_offer("libSceNetCtl", services::network_ctl_nids.back());
@@ -793,7 +794,8 @@ int main() try {
     core_offer({"libSceNpEntitlementAccess.prx", "libSceNpEntitlementAccess", "libSceNpEntitlementAccess",
                 0x101, 1, 0x209, NativeStartup::offline_lazy, {}}, services::scoped_entitlement_nids.front(), true);
     offline_offer("libSceNpManager", services::scoped_np_manager_nids.back());
-    offline_offer("libSceNpSessionSignaling", services::scoped_signaling_extra_nids.back());
+    for (auto nid : std::span(services::scoped_signaling_extra_nids).last<2>())
+        offline_offer("libSceNpSessionSignaling", nid);
     offline_offer("libSceNpWebApi2", services::media_web_nids.back());
     offline_offer("libSceVrSetupDialog", services::guest_vr_setup_nids.front());
     offline_offer("libSceWebBrowserDialog", services::browser_cookie_nids.front());
@@ -984,19 +986,31 @@ int main() try {
         check(d != actual.native_dependencies.end() && d->startup == NativeStartup::stateless &&
               d->exports.size() == batch_count(*d) + size_t(std::ranges::count(web_modules, web_modules[i])) +
                   std::ranges::count(extended_imports, web_modules[i], &ExtendedImport::module) +
-                  (web_modules[i] == "libSceNet.prx" ? services::scoped_resolver_nids.size() : 0), "offline web dependency");
+                  (web_modules[i] == "libSceNet.prx" ? services::scoped_resolver_nids.size() :
+                   web_modules[i] == "libSceHttp.prx" ? services::scoped_http_response_nids.size() : 0),
+              "offline web dependency");
         const auto nid = services::scoped_web_nids[i];
         const auto it = std::ranges::find_if(d->exports, [&](const auto& e) { return e.nid == nid; });
         check(it != d->exports.end() && scoped_web_call(it->address, d->dependency, nid) &&
               !scoped_web_call(it->address, "other.prx", nid) &&
               !scoped_web_call(it->address + 1, d->dependency, nid), "web export mismatch");
     }
-    for (auto nid : services::scoped_resolver_nids) {
-        const auto dep = std::ranges::find(actual.native_dependencies, "libSceNet.prx", &NativeDependency::dependency);
-        const auto it = std::ranges::find_if(dep->exports, [&](const auto& e) { return e.nid == nid; });
-        check(it != dep->exports.end() && it->address >= fallback_base && it->address < fallback_end &&
-              !scoped_web_call(it->address, dep->dependency, nid), "missing resolver fallback");
-    }
+    auto check_network = [&](std::string_view module, const auto& ids) {
+        const auto dep = std::ranges::find(actual.native_dependencies, module, &NativeDependency::dependency);
+        for (auto nid : ids) {
+            const auto it = std::ranges::find(dep->exports, nid, &NativeExport::nid);
+            check(it != dep->exports.end() && it->kind == SymbolKind::function &&
+                  it->address >= fallback_base && it->address < fallback_end &&
+                  !scoped_web_call(it->address, module, nid), "missing network fallback");
+            const auto& slot = fallback_offers[(it->address - fallback_base) / 2];
+            check(slot.dependency == module && slot.library == dep->library && slot.nid == nid, "wrong network slot");
+            for (auto& other : actual.native_dependencies)
+                if (&other != &*dep) check(!std::ranges::count(other.exports, nid, &NativeExport::nid),
+                                          "network export leaked across libraries");
+        }
+    };
+    check_network("libSceNet.prx", services::scoped_resolver_nids);
+    check_network("libSceHttp.prx", services::scoped_http_response_nids);
     services::ScopedOffline offline, other_offline;
     stops("share_not_loaded", [&] { offline.share("nBDD66kiFW8"); });
     check(!offline.load_share(), "load share");

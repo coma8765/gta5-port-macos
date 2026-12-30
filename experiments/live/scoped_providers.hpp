@@ -362,6 +362,7 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
                 install_group(nids, offset);
             };
             offline("libSceVoiceQoS", services::scoped_voice_extra_nids, 0x780);
+            static_assert(0x798 + 2 * services::scoped_signaling_extra_nids.size() <= 0x7a8);
             offline("libSceNpSessionSignaling", services::scoped_signaling_extra_nids, 0x798);
             offline("libSceErrorDialog", services::scoped_error_extra_nids, 0x7a8);
             offline("libSceImeDialog", services::guest_ime_nids, 0x750);

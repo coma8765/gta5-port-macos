@@ -25,8 +25,9 @@ inline constexpr std::array<std::string_view, 10> scoped_voice_extra_nids{
 };
 inline constexpr std::array<std::string_view, 3> scoped_signaling_plugin_nids{
     "r8mVMwlafF8", "9r7dM3puxMk", "OTilStjd9L8"}; // RequestPrepare, ActivateUser, GetLocalNetInfo
-inline constexpr std::array<std::string_view, 6> scoped_signaling_extra_nids{
-    "r4XacqHvkn4", "cQkBH-pXhF0", "Z9Q9LzQDXf0", "yJw2m6UWDYU", "n1fn2KFeLDA", "aBuX0PX-T7I"
+inline constexpr std::array<std::string_view, 7> scoped_signaling_extra_nids{
+    "r4XacqHvkn4", "cQkBH-pXhF0", "Z9Q9LzQDXf0", "yJw2m6UWDYU", "n1fn2KFeLDA",
+    "aBuX0PX-T7I", "GtuZGmN-tKw" // sceNpSessionSignalingCreateContext2, sceNpSessionSignalingCreateContext
 };
 inline constexpr std::array<std::string_view, 3> scoped_rudp_nids{"amuBfI-AQc4", "SUEVes8gvmw", "3hBvwqEwqj8"};
 inline constexpr std::array<std::string_view, 3> scoped_error_extra_nids{
@@ -80,7 +81,7 @@ class ScopedOptional {
         uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
             constexpr uint32_t invalid = 0x80553303, full = 0x80553307, missing = 0x80553308;
             const auto& [init, term] = scoped_signaling_nids;
-            const auto& [activate, deactivate, destroy, info, status, create] = scoped_signaling_extra_nids;
+            const auto& [activate, deactivate, destroy, info, status, create2, create] = scoped_signaling_extra_nids;
             if (nid == init) {
                 if (pool_size) return 0x80553302;
                 std::array<uint64_t, 5> params{};
@@ -97,7 +98,10 @@ class ScopedOptional {
                 *this = {};
                 return 0;
             }
-            if (nid == create) {
+            // AnyPS5 7251c7a8 libSceNpSessionSignaling/include/Api.hpp:53-71
+            // and Export.cpp:168-174. Both variants read 56 bytes and write
+            // a 32-bit ID. The connection callbacks differ and stay unused offline.
+            if (nid == create || nid == create2) {
                 std::array<uint32_t, 14> params{};
                 if (!r.rsi || !scoped_io::get(memory, r.rdi, params)) return invalid;
                 for (const auto& c : contexts)

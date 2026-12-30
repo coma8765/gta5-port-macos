@@ -87,7 +87,7 @@ void native_identity(checkpoint::Hash& hash, const Checkpoints& options) {
     for (uint32_t i = 0; i < header->ncmds; ++i) {
         if (command->cmd == LC_UUID) {
             const auto& id = reinterpret_cast<const uuid_command*>(command)->uuid;
-            hash.string("PS5STATE/5/scoped-abi2/services49-agc-state/arm64-checked-fex-v2/x86_64");
+            hash.string("PS5STATE/5/scoped-abi2/services50-http-requests/arm64-checked-fex-v2/x86_64");
             hash.add(id, sizeof(id));
             hash.scalar(options.automatic_direct);
             hash.scalar(options.automatic_allocations);
@@ -1784,6 +1784,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (std::ranges::find(services::scoped_resolver_nids, nid) != services::scoped_resolver_nids.end()) {
                     checked_fallback_offer(pc, b);
                     value = network.resolver.dispatch(nid, engine.memory(), regs, context.error_slot);
+                } else if (b.required.module == "libSceHttp.prx") {
+                    checked_fallback_offer(pc, b);
+                    value = network.dispatch(nid, engine.memory(), regs, context.error_slot, web);
                 } else if (nid == scoped_setjmp_nid) {
                     checked_fallback_offer(pc, b);
                     value = scoped_setjmp(engine, thread, regs, progress.caller);
@@ -2057,7 +2060,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             // These epochs are a compatibility contract. Bump the relevant
             // one for wire, guest ABI or past service semantics changes.
             if (options.native_checkpoint) native_identity(hash, options);
-            else hash.string("PS5STATE/4/scoped-abi2/services49-agc-state/unicorn-2.1.4/x86_64");
+            else hash.string("PS5STATE/4/scoped-abi2/services50-http-requests/unicorn-2.1.4/x86_64");
             if (options.render) hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
             if (!options.native_checkpoint && indexed_tools) {

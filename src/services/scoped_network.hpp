@@ -7,6 +7,7 @@
 #include <bit>
 #include <charconv>
 #include <ctime>
+#include <optional>
 #include <unistd.h>
 
 namespace ps5::services {
@@ -54,6 +55,15 @@ inline constexpr std::array<std::string_view, 15> network_http_nids{
     "IWalAn-guFs", // sceHttpUriParse
     "qISjDHrxONc", // sceHttpWaitRequest
 };
+// AnyPS5 7251c7a8 libSceHttp/{Export.cpp,src/HttpErrors.hpp}. Separate
+// offers keep the original HTTP slots stable.
+inline constexpr std::array<std::string_view, 5> scoped_http_response_nids{
+    "1e2BNwI-XzE", // sceHttpSendRequest
+    "0a2TBNfE3BU", // sceHttpGetStatusCode
+    "P5pdoykPYTk", // sceHttpReadData
+    "aCYPMSUIaP8", // sceHttpGetAllResponseHeaders
+    "yuO2H2Uvnos", // sceHttpGetResponseContentLength
+};
 inline constexpr std::array<std::string_view, 16> network_net_nids{
     "bErx49PgxyY", // sceNetBind
     "ZVw46bsasAk", // sceNetEpollControl
@@ -97,7 +107,23 @@ class ScopedNetwork {
     struct Event { uint32_t events, reserved; uint64_t ident, data; };
     static_assert(sizeof(Event) == 24);
     std::map<uint64_t, uint32_t> http_polls;
-    struct Child { uint32_t context; bool request; };
+    static constexpr uint32_t pending = 0x80431025, disconnected = 0x80431063, aborted = 0x80431080;
+    struct Reply {
+        uint32_t status;
+        uint64_t headers;
+        std::string body;
+        size_t offset{};
+        std::string block() const {
+            return "HTTP/1.1 " + std::to_string(status) + " \r\nContent-Length: " +
+                   std::to_string(body.size()) + "\r\n\r\n";
+        }
+    };
+    struct Child {
+        uint32_t context;
+        bool request;
+        uint32_t result = pending;
+        std::optional<Reply> reply{};
+    };
     std::map<uint32_t, Child> children;
 
     static bool read(Mem& m, uint64_t p, std::span<uint8_t> out) {
@@ -191,13 +217,54 @@ class ScopedNetwork {
         if (r.rdx <= url.size()) return short_buffer;
         return write(m, r.rdi, {reinterpret_cast<const uint8_t*>(url.c_str()), url.size()+1}) ? 0 : invalid;
     }
-    uint32_t http(size_t i, Mem& m, const Reg& r, ScopedWeb& web) {
+    static uint32_t response(Child& child, std::string_view nid, Mem& m, const Reg& r) {
+        constexpr uint32_t invalid = 0x804311fe;
+        const auto& [send, status, data, headers, length] = scoped_http_response_nids;
+        if (nid == network_http_nids[0]) {
+            if (child.result == pending) child.result = aborted;
+            return 0;
+        }
+        if (nid == send) {
+            if (child.result != pending) return child.result;
+            if (!http_body_readable(m, r.rsi, r.rdx)) return invalid;
+            return child.result = child.reply ? 0 : disconnected;
+        }
+        // Pending, cancelled and disconnected requests never publish data.
+        if (child.result) return child.result;
+        auto& reply = child.reply.value();
+        if (nid == status) return put(m, r.rsi, reply.status) ? 0 : invalid;
+        if (nid == data) {
+            const auto n = std::min<uint64_t>(r.rdx, reply.body.size() - reply.offset);
+            if (!n) return 0;
+            if (!write(m, r.rsi, {reinterpret_cast<const uint8_t*>(reply.body.data()+reply.offset), n}))
+                return invalid;
+            reply.offset += n;
+            return uint32_t(n);
+        }
+        auto pair = [&](auto first, uint64_t second) {
+            if (r.rsi <= r.rdx ? r.rdx-r.rsi < sizeof(first) : r.rsi-r.rdx < sizeof(second)) return invalid;
+            return scoped_io::writable<decltype(first)>(m, r.rsi) && scoped_io::writable<uint64_t>(m, r.rdx) &&
+                   put(m, r.rsi, first) && put(m, r.rdx, second) ? 0u : invalid;
+        };
+        if (nid == length) return pair(uint32_t{}, reply.body.size()); // known length, independent of cursor
+        if (nid == headers) {
+            std::string block;
+            if (!string(m, reply.headers, block, 128) || block != reply.block()) return invalid;
+            auto aliases = [&](uint64_t out) {
+                return out < reply.headers ? reply.headers-out < sizeof(uint64_t) : out-reply.headers <= block.size();
+            };
+            if (aliases(r.rsi) || aliases(r.rdx)) return invalid;
+            return pair(reply.headers, block.size()+1); // HTTP/1 includes the trailing NUL
+        }
+        throw std::runtime_error("unsupported_network_http");
+    }
+    uint32_t http(std::string_view nid, size_t i, Mem& m, const Reg& r, ScopedWeb& web) {
         constexpr uint32_t invalid = 0x804311fe, bad = 0x80431100, full = 0x80431022;
         const auto id = uint32_t(r.rdi);
         std::erase_if(children, [&](const auto& v){ return !web.contexts.contains(v.second.context); });
         std::erase_if(http_polls, [&](const auto& v){ return !web.contexts.contains(v.second); });
         switch (i) {
-        case 0: case 1: return 0; // abort/header, offline no-ops
+        case 1: return 0; // offline header no-op
         case 6: case 7:
             if (children.contains(id) && children.at(id).request == (i == 7)) children.erase(id);
             return 0;
@@ -206,6 +273,11 @@ class ScopedNetwork {
         }
         if (web.contexts.empty()) return 0x80431001;
         switch (i) {
+        case 0: case network_http_nids.size(): {
+            auto it = children.find(id);
+            if (it == children.end() || !it->second.request) return bad;
+            return response(it->second, nid, m, r);
+        }
         case 2: case 4: case 5: {
             uint32_t ctx{};
             if (i == 2) {
@@ -246,8 +318,30 @@ class ScopedNetwork {
 public:
     ScopedResolver resolver;
 
+    // Only a host fixture can supply a response and its guest header storage.
+    // Normal sessions have no transport and always complete sends offline.
+    bool supply_http_response(Mem& m, uint32_t id, uint32_t status, uint64_t headers, std::string_view body) {
+        auto it = children.find(id);
+        if (it == children.end() || !it->second.request || it->second.result != pending || it->second.reply ||
+            status < 100 || status > 599 || body.size() > (1u << 20)) return false;
+        Reply reply{status, headers, std::string(body)};
+        const auto block = reply.block();
+        if (!write(m, headers, {reinterpret_cast<const uint8_t*>(block.c_str()), block.size()+1})) return false;
+        it->second.reply = std::move(reply);
+        return true;
+    }
+
     template<class A> void checkpoint(A& ar) {
         ar(next_poll, next_http_poll, polls, http_polls, children, resolver);
+        for (const auto& [id, child] : children) {
+            const auto& reply = child.reply;
+            const bool valid_result = child.result == pending || child.result == aborted ||
+                                      (reply ? child.result == 0 : child.result == disconnected);
+            if (!id || !child.context || !valid_result || (!child.request && (reply || child.result != pending)) ||
+                (reply && (!reply->headers || reply->status < 100 || reply->status > 599 ||
+                           reply->body.size() > (1u << 20) || reply->offset > reply->body.size() ||
+                           (reply->offset && child.result)))) throw std::runtime_error("invalid_http_response");
+        }
         for (const auto& [_, lookup] : resolver.active)
             for (const auto& [eid, watch] : lookup.watches)
                 if (!polls.contains(eid)) throw std::runtime_error("unknown_resolver_poll");
@@ -270,7 +364,8 @@ public:
         auto p = network_posix_nids.size();
         if (!net) {
             const auto h = index(network_http_nids);
-            if (h < network_http_nids.size()) return http(h, m, r, web);
+            if (h < network_http_nids.size() || std::ranges::count(scoped_http_response_nids, nid))
+                return http(nid, h, m, r, web);
             p = index(network_posix_nids);
             if (p == network_posix_nids.size()) throw std::runtime_error("unsupported_scoped_network");
         }

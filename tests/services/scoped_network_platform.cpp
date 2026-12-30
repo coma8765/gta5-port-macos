@@ -49,23 +49,32 @@ int main() {
     registration(88, 42);
 
     const auto& [start, term] = scoped_signaling_nids;
-    const auto& [activate, deactivate, destroy, info, status, create] = scoped_signaling_extra_nids;
+    const auto& [activate, deactivate, destroy, info, status, create2, create] = scoped_signaling_extra_nids;
     constexpr uint32_t uninitialized = 0x80553301, bad = 0x80553303, full = 0x80553307, missing = 0x80553308;
-    check(call(create) == uninitialized && call(term) == uninitialized);
+    check(create == "GtuZGmN-tKw" && create2 == "aBuX0PX-T7I");
+    check(call(create) == uninitialized && call(create2) == uninitialized && call(term) == uninitialized);
     check(scoped_io::put(memory, init_at, std::array<uint64_t,5>{0, 4096}));
     check(!call(start, init_at) && call(start, init_at) == 0x80553302);
-    check(call(create, end-55, output) == bad && call(create, params, end-3) == bad);
-    auto open = [&](uint32_t user, uint32_t expected) {
+    const auto initial = bytes;
+    for (auto nid : {create, create2}) {
+        for (uint64_t at : std::array<uint64_t,3>{0, end-55, UINT64_MAX})
+            check(call(nid, at, output) == bad && bytes == initial);
+        for (uint64_t at : std::array<uint64_t,3>{0, end-3, UINT64_MAX})
+            check(call(nid, params, at) == bad && bytes == initial);
+    }
+    auto open = [&](std::string_view nid, uint32_t user, uint32_t expected) {
         check(scoped_io::put(memory, params, user));
-        check(!call(create, params, output) && scoped_io::get(memory, output, state) && state == expected);
+        check(!call(nid, params, output) && scoped_io::get(memory, output, state) && state == expected);
         check(bytes[output-1] == 0xaa && bytes[output+4] == 0xaa);
     };
-    open(0, 1000);
-    check(call(create, params, output) == full);
-    for (uint32_t i = 1; i < 10; ++i) open(i, 1000+i);
-    check(scoped_io::put(memory, params, 10u) && call(create, params, output) == full);
+    open(create, 0, 1000);
+    check(call(create2, params, output) == full);
+    for (uint32_t i = 1; i < 10; ++i) open(create2, i, 1000+i);
+    check(scoped_io::put(memory, params, 10u));
+    for (auto nid : {create, create2})
+        check(call(nid, params, output) == full && scoped_io::get(memory, output, state) && state == 1009);
     check(!call(destroy, 1002) && call(destroy, 1002) == missing);
-    open(10, 1012);
+    open(create, 10, 1012);
 
     ScopedWeb web;
     ScopedMedia media;
@@ -109,10 +118,13 @@ int main() {
     check(call(activate, 1012, params, 0, session, output) == 0x80552d06 && saved == bytes);
     check(!call(term) && call(destroy, 1012) == uninitialized);
     check(!call(start, init_at) && call(destroy, 1012) == missing);
-    open(10, 1000);
+    open(create, 10, 1000);
     optional.reset(0x112);
     check(call(destroy, 1000) == uninitialized && !call(start, init_at));
-    open(10, 1000);
+    open(create2, 10, 1000);
+    check(call(create, params, output) == full);
+    check(scoped_io::put(memory, end-56, 11u));
+    check(!call(create, end-56, output) && scoped_io::get(memory, output, state) && state == 1001);
 
     const auto before = bytes;
     for (uint64_t at : {end-31, UINT64_MAX})

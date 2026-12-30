@@ -30,6 +30,16 @@ int main() {
     Memory m;
     ScopedWeb web;
     ScopedNetwork net;
+    auto restore = [&] {
+        char path[] = "net-state-XXXXXX";
+        const auto fd = mkstemp(path);
+        check(fd >= 0 && !close(fd) && !unlink(path));
+        auto state = [&](auto& ar) { ar(net); };
+        checkpoint::Archive{}.save(path, {}, state);
+        net = {};
+        checkpoint::Archive{}.load(path, {}, state);
+        check(!unlink(path));
+    };
     auto call = [&](std::string_view nid, uint64_t a=0, uint64_t b=0, uint64_t c=0, uint64_t d=0, uint64_t e=0) {
         cpu::Registers r{};
         r.rdi=a; r.rsi=b; r.rdx=c; r.rcx=d; r.r8=e;
@@ -72,6 +82,7 @@ int main() {
     m.data[1152]=1;
     check(call(p[12],1152)==UINT32_MAX && word(32)==78);
     check(call(h[3],1,800)==0x80431001);
+    for (auto nid : scoped_http_response_nids) check(call(nid,4)==0x80431001);
     const auto& w = scoped_web_nids;
     auto setup = [&](int i, uint64_t a, uint64_t b) {
         cpu::Registers r{};
@@ -90,8 +101,50 @@ int main() {
     auto token = word(800);
     check(token && !call(h[10],4,token) && !call(h[11],4,1) && !call(h[14],token,512,1));
     check(!call(h[0],4) && !call(h[1],4) && !call(h[9],4,1152) && !word(1152));
+    {
+        const auto& [send, status, read, headers, length] = scoped_http_response_nids;
+        constexpr uint32_t invalid = 0x804311fe, disconnected = 0x80431063, aborted = 0x80431080;
+        constexpr uint64_t first = 1280, second = 1288, storage = 6400;
+        std::fill_n(m.data.begin()+first, 16, 0x5a);
+        const auto before = m.data;
+        for (auto nid : scoped_http_response_nids) {
+            for (auto id : {0,1,2,3,99}) check(call(nid,id,first,second)==0x80431100);
+            check(call(nid,4,first,second)==aborted);
+            if (nid != send) check(call(nid,5,first,second)==0x80431025);
+        }
+        check(call(send,5,0,1)==invalid && call(send,5,UINT64_MAX,2)==invalid);
+        check(call(send,5,8191,2)==invalid && call(send,5,128,UINT64_MAX)==invalid);
+        check(call(send,5,4094,4)==disconnected && !call(h[0],5));
+        for (auto nid : scoped_http_response_nids) check(call(nid,5,first,second)==disconnected);
+        check(m.data == before);
+
+        const auto id = call(h[4],3);
+        check(id == 6 && !net.supply_http_response(m,5,200,storage,"late"));
+        check(!net.supply_http_response(m,id,206,8191,"bad") &&
+              net.supply_http_response(m,id,200,storage,"abcdef"));
+        check(call(status,id,first)==0x80431025 && !call(send,id));
+        const auto supplied = m.data;
+        for (auto ptr : std::array<uint64_t,4>{0,7000,8190,UINT64_MAX}) {
+            check(call(read,id,ptr,3)==invalid && call(status,id,ptr)==invalid);
+            for (auto nid : {headers,length})
+                check(call(nid,id,ptr,second)==invalid && call(nid,id,first,ptr)==invalid);
+        }
+        for (auto nid : {headers,length}) check(call(nid,id,first,first+2)==invalid);
+        check(call(headers,id,storage-4,second)==invalid && call(headers,id,first,storage+5)==invalid);
+        check(call(headers,id,first,storage+std::strlen(str(storage)))==invalid);
+        check(m.data == supplied && !call(status,id,first) && word(first)==0x5a5a5a5a000000c8);
+        check(!call(headers,id,first,second) && word(first)==storage && word(second)==std::strlen(str(storage))+1);
+        check(std::string_view(str(storage))=="HTTP/1.1 200 \r\nContent-Length: 6\r\n\r\n");
+        check(!call(read,id,0,0) && call(read,id,first,2)==2 && !std::memcmp(str(first),"ab",2));
+        restore();
+        check(!call(send,id) && !call(length,id,first,second) && !uint32_t(word(first)) && word(second)==6);
+        check(call(read,id,first,7)==4 && !std::memcmp(str(first),"cdef",4));
+        check(!call(read,id,first,1) && !call(read,id,first,1) && !std::memcmp(str(first),"cdef",4));
+        check(!call(h[7],id) && call(read,id,first,1)==0x80431100);
+    }
     check(!call(h[7],4) && !call(h[6],3) && !call(h[8],1,token));
     check(call(h[10],5,token)==0x80431100 && !setup(5,1,0) && call(h[11],5)==0x80431001);
+    for (auto nid : scoped_http_response_nids) check(call(nid,5)==0x80431001);
     std::strcpy(str(128),"https://example.org:456/path?q=1#test");
     check(!call(h[13],2048,128,3072,2000,256) && word(2000)>10 && word(2112)==456);
     check(call(h[12],4096,2000,1,2048,255)==0x80431022 && !word(4096));
@@ -131,14 +184,7 @@ int main() {
     check(!call(n[1],b,2,id,event) && call(n[4],b,out,1)==1 && !call(n[4],b,out,1));
     check(!resolve(abort,{.rdi=id,.rsi=1}) && !resolve(forward,async));
     check(!resolve(status,{.rdi=id,.rsi=640}) && word(640)==0x80410104);
-    char path[] = "net-state-XXXXXX";
-    const auto fd = mkstemp(path);
-    check(fd >= 0 && !close(fd) && !unlink(path));
-    auto state = [&](auto& ar) { ar(net); };
-    checkpoint::Archive{}.save(path, {}, state);
-    net = {};
-    checkpoint::Archive{}.load(path, {}, state);
-    check(!unlink(path));
+    restore();
     check(call(n[4],a,out,1)==1 && word(out)==0x10011); // interrupted lookup adds HUP
     check(!call(n[1],b,3,id) && call(n[1],b,3,id)==0x80410102 && !call(n[4],b,out,1));
     check(!resolve(forward,async) && !resolve(forward,async)); // coalesce unread results

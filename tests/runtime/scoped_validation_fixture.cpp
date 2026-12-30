@@ -311,7 +311,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto xtime = core ? import(12, "jfRI3snge3o") : 0;
     const auto divide = core ? import(13, "802pFCwC9w0") : 0;
     const bool platform = mode == "platform", offline = mode == "offline", dialogs = mode == "dialogs";
-    const bool network = mode == "net-plugin";
+    const bool network = mode == "net-plugin", pathless = mode == "pathless-offline";
     auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
     std::array<uint64_t, 6> auxiliary{};
     if (multi) {
@@ -380,6 +380,18 @@ Elf app(uint32_t iterations, std::string_view mode) {
     if (offline) {
         modules({"libSceNet", "libSceSsl", "libSceHttp2", "libSceNpManager", "libSceSysmodule", "libSceRudp"});
         for (size_t i = 0; i < net.size(); ++i) net[i] = bind(++slots, network_imports[i]);
+    }
+    constexpr std::array pathless_imports{
+        "dgJBaeJnGpo#E#C", "K7RlrTkI-mw#E#C", "hdpVEUDFW3s#F#D", "0K1yQ6Lv-Yc#F#D",
+        "A9cVMUtEp4Y#G#E", "Ik-KpLTlf7Q#G#E", "0gYjPTR-6cY#G#E", "qgxDBjorUxs#G#E", "Aeu5wVKkF9w#G#E",
+        "1e2BNwI-XzE#G#E", "0a2TBNfE3BU#G#E", "yuO2H2Uvnos#G#E", "aCYPMSUIaP8#G#E", "P5pdoykPYTk#G#E",
+        "ysmw6J-P8Ak#H#F", "GtuZGmN-tKw#H#F", "r8mVMwlafF8#H#F", "Z9Q9LzQDXf0#H#F", "CqJuNXo5yiM#H#F",
+        "g8cM39EUZ6o#I#G", "eR2bZFAAU0Q#I#G"
+    };
+    std::array<uint64_t, pathless_imports.size()> pathless_calls{};
+    if (pathless) {
+        modules({"libSceNet", "libSceSsl", "libSceHttp", "libSceNpSessionSignaling", "libSceSysmodule"});
+        for (size_t i = 0; i < pathless_calls.size(); ++i) pathless_calls[i] = bind(++slots, pathless_imports[i]);
     }
     constexpr std::array dialog_imports{
         "g8cM39EUZ6o#E#C", "eR2bZFAAU0Q#E#C", "sTFqbfXJGG4#F#D", "loE6cNuCUtk#F#D",
@@ -469,7 +481,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0x3d}); elf.put(pc, result); pc += 4; // cmp eax,imm32
         emit({0x74,1,0xcc});
     };
-    if (platform || offline || dialogs || network || libc_mode(mode)) {
+    if (platform || offline || dialogs || network || pathless || libc_mode(mode)) {
         emit({0xe9}); displacement(0x1500);
         pc = 0x1500;
     }
@@ -584,6 +596,61 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0x8b,0x35}); displacement(log);
         emit({0x8b,0x15}); displacement(saved+4);
         emit({0x8b,0x0d}); displacement(saved+32);
+        call(missing);
+        return elf;
+    }
+    if (pathless) {
+        const auto& [pool, drop_pool, ssl, drop_ssl, http, term, tmpl, connect, request, send,
+                     response, length, headers, receive, initialize, context, prepare, destroy,
+                     end, load_module, unload_module] = pathless_calls;
+        constexpr uint64_t code = 0x4100, bytes = 0x4108, header = 0x4110, count = 0x4118, data = 0x4120;
+        constexpr uint64_t handle = 0x4128, agent = 0x4140, url = 0x4160, config = 0x4200, user = 0x4240;
+        elf.put(code, 85u);
+        elf.put(bytes, 42ull);
+        elf.put(header, 65ull);
+        elf.put(count, 99ull);
+        elf.put(data, 123ull);
+        constexpr char address[] = "https://example.invalid/";
+        std::memcpy(elf.bytes.data() + agent, "fixture", 8);
+        std::memcpy(elf.bytes.data() + url, address, sizeof(address));
+        elf.put(config + 8, 65536ull);
+        elf.put(user, 7u);
+        auto id = [&](uint32_t value) { emit({0xbf}); elf.put(pc, value); pc += 4; };
+        auto arg = [&](uint64_t at) { emit({0x48,0x8d,0x3d}); displacement(at); };
+        auto out = [&](uint64_t at) { emit({0x48,0x8d,0x35}); displacement(at); };
+        auto third = [&](uint64_t at) { emit({0x48,0x8d,0x15}); displacement(at); };
+        arg(agent); emit({0xbe,0,0x20,0,0}); expect(pool, 1);
+        id(65536); expect(ssl, 1);
+        id(1); emit({0xbe,1,0,0,0, 0xba,0,0,1,0}); expect(http, 1);
+        id(1); out(agent); emit({0xba,2,0,0,0, 0x31,0xc9}); expect(tmpl, 2);
+        id(2); out(url); emit({0x31,0xd2}); expect(connect, 3);
+        id(3); emit({0x31,0xf6}); third(url); emit({0x31,0xc9}); expect(request, 4);
+        // Only the offline send result selects the local fallback. All
+        // unavailable response queries must preserve the caller's buffers.
+        constexpr uint32_t disconnected = 0x80431063;
+        id(4); emit({0x31,0xf6, 0x31,0xd2}); expect(send, disconnected);
+        id(4); out(code); expect(response, disconnected);
+        id(4); out(code); third(bytes); expect(length, disconnected);
+        id(4); out(header); third(count); expect(headers, disconnected);
+        id(4); out(data); emit({0xba,8,0,0,0}); expect(receive, disconnected);
+        id(1); expect(term, 0);
+        id(1); expect(drop_ssl, 0);
+        id(1); expect(drop_pool, 0);
+        id(0x112); expect(load_module, 0);
+        arg(config); expect(initialize, 0);
+        arg(user); out(handle); expect(context, 0);
+        emit({0x8b,0x3d}); displacement(handle);
+        out(code); expect(prepare, 0x80552d06);
+        emit({0x8b,0x3d}); displacement(handle);
+        expect(destroy, 0);
+        expect(end, 0);
+        id(0x112); expect(unload_module, 0);
+        emit({0x8b,0x3d}); displacement(code);
+        emit({0x48,0x8b,0x35}); displacement(bytes);
+        emit({0x48,0x8b,0x15}); displacement(header);
+        emit({0x48,0x8b,0x0d}); displacement(count);
+        emit({0x4c,0x8b,0x05}); displacement(data);
+        emit({0x44,0x8b,0x0d}); displacement(handle);
         call(missing);
         return elf;
     }
@@ -1196,7 +1263,7 @@ int main(int argc, char** argv) try {
     if (overlap) mode = "dependencies";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
         mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
-        mode != "core" && mode != "platform" && mode != "offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+        mode != "core" && mode != "platform" && mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();
