@@ -1,5 +1,5 @@
 #pragma once
-#include "scoped_providers.hpp"
+#include "scoped_layout.hpp"
 
 namespace ps5::runtime::live_profile {
 // Describe the backing the caller can actually install. Neither the title
@@ -26,12 +26,19 @@ inline ProviderCapabilities session_providers(const services::NativeObjects* obj
 inline loader::LinkOptions provider_catalog(ProviderCapabilities caps = {}) {
     loader::LinkOptions options;
     options.scoped_native = caps.session_services;
-    if (caps.session_services) options.native_reservations = native_reservations();
     offer_primary(options, caps.through, caps.dynamic_agc, caps.progression, caps.headless_audio);
-    if (caps.session_services) offer_session_services(options, caps.objects);
+    if (caps.session_services) {
+        options.native_reservations = native_reservations();
+        options.selected_reservations = scoped_detail::selected_reservations;
+        offer_session_services(options, caps.objects);
+    }
     if (caps.progression && caps.dynamic_agc && caps.through == Through::launch)
         offer_progression(options, caps.session_services);
     if (caps.session_services) offer_extensions(options);
     return options;
+}
+
+inline loader::LinkOptions session_catalog(const services::NativeObjects* objects) {
+    return provider_catalog(session_providers(objects));
 }
 }

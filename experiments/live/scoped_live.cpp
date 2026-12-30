@@ -2022,7 +2022,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             if (data && (name.starts_with("Media/Modules/") || name.starts_with("sce_module/")))
                 return dependencies.emplace(name, std::move(*data)).first->second;
             return data;
-        }, provider_catalog(session_providers(&objects)));
+        }, session_catalog(&objects));
         if (options.native_checkpoint) {
             native_identity(hash, options);
             hash.string("ordered-draw-suspend-v1");

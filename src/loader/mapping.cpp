@@ -192,6 +192,11 @@ std::string match_application_library(const Mapping& image, const NativeImports&
 }
 
 namespace {
+uint64_t application_bias(const Module& module, std::span<const Mapping> prior,
+                          std::span<const AddressRange> reserved) {
+    return native_bias(module, prior, reserved, 0x50000000, plugin_first);
+}
+
 // Exact relative paths only. A .sprx with a similar stem is evidence for a
 // diagnostic, never a substitute. The reader reports absence with nullopt.
 std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader& read,
@@ -232,7 +237,7 @@ std::vector<Candidate> discover(Plan& plan, const std::string& dep, const Reader
                 else if (alias || m.soname != dep) c.reason = "identity_mismatch";
                 if (c.reason.empty()) {
                     image.bias = m.elf_type == 0xfe18
-                        ? native_bias(m, plan.modules, options.native_reservations, 0x50000000, plugin_first)
+                        ? application_bias(m, plan.modules, options.native_reservations)
                         : 0x50000000ull + (plan.modules.size() - 1) * 0x10000000ull;
                     index_exports(image);
                     c.exports = image.exports.size();
@@ -405,9 +410,8 @@ Mapping inspect_main(std::string entry, std::span<const uint8_t> file, NativeImp
     return image;
 }
 
-static Plan build_plan(std::string entry, const Reader& read, const LinkOptions& options,
-                       const LegacyServices& services, bool mapping_only = false) {
-    Plan result;
+static bool discover_plan(Plan& result, const std::string& entry, const Reader& read,
+                          const LinkOptions& options, BundledFiles& files) {
     NativeImports scoped;
     try {
         auto data = read(entry);
@@ -416,7 +420,7 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
         result.modules.push_back(main_mapping(entry, std::move(module)));
     } catch (const std::runtime_error& error) {
         result.blockers.push_back(entry + ":" + error.what());
-        return result;
+        return false;
     }
     auto& main = result.modules.front();
     main.native_imports = std::move(scoped);
@@ -433,8 +437,6 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
 
     // Read each dependency once in breadth-first DT_NEEDED order.
     std::map<std::string, std::vector<Candidate>> seen;
-    BundledFiles files;
-    const bool bundled = options.scoped_native && !mapping_only;
     std::map<std::string, size_t> native_children;
     size_t edges = 0, records = 0;
     size_t compact = main.module.compact_relative ? main.module.relative.size() : 0;
@@ -443,7 +445,7 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
         records += m.symbols.size() + m.relocations.size();
         if (records > 262144) {
             result.blockers.push_back(result.modules[i].name + ":metadata_limit");
-            return result;
+            return false;
         }
         auto deps = m.dependencies; // discover may grow modules
         std::set<std::string> processed;
@@ -451,11 +453,11 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
             if (!processed.insert(dep).second) continue;
             if (++edges > 4096 || (!seen.contains(dep) && seen.size() >= 127)) {
                 result.blockers.push_back(result.modules[i].name + ":dependency_limit");
-                return result;
+                return false;
             }
             if (!seen.contains(dep)) {
                 const auto before = result.modules.size();
-                seen.emplace(dep, discover(result, dep, read, i, options, bundled ? &files : nullptr));
+                seen.emplace(dep, discover(result, dep, read, i, options, options.scoped_native ? &files : nullptr));
                 // Charge at discovery, before a wide graph can accumulate
                 // large children waiting for breadth-first processing.
                 if (result.modules.size() != before) {
@@ -465,7 +467,7 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
                     if (compact > relocation_scan_limit) {
                         result.blockers.push_back(child.name + ":relocation_scan_limit");
                         result.modules.pop_back();
-                        return result;
+                        return false;
                     }
                 }
             } else if (auto child = native_children.find(dep); child != native_children.end()) {
@@ -474,7 +476,7 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
                                                         result.modules[i].native_imports, dep, options);
                 if (!reason.empty()) {
                     result.blockers.push_back(result.modules[i].name + ":" + reason + ":" + dep);
-                    return result;
+                    return false;
                 }
             }
             const auto& found = seen.at(dep);
@@ -484,31 +486,83 @@ static Plan build_plan(std::string entry, const Reader& read, const LinkOptions&
             }
             if (records > 262144) {
                 result.blockers.push_back(result.modules[i].name + ":metadata_limit");
-                return result;
+                return false;
             }
             auto& candidates = result.modules[i].module.candidates;
             candidates.insert(candidates.end(), found.begin(), found.end());
         }
     }
-    if (bundled && result.blockers.empty()) {
-        link_bundled(result, options, read, files);
+    return true;
+}
+
+static void link_scoped(Plan& plan, const LinkOptions& options, const Reader& read, BundledFiles& files) {
+    const auto count = plan.modules.size();
+    link_bundled(plan, options, read, files);
+    // Only the final graph, after bundled selection or rollback, determines
+    // which services own memory. The support arena starts at plugin_first.
+    if (count <= 1 || !options.selected_reservations) return;
+    const auto selected = options.selected_reservations(plan);
+    if (selected.empty()) return;
+    auto reserved = options.native_reservations;
+    reserved.insert(reserved.end(), selected.begin(), selected.end());
+    bool moved = false;
+    for (size_t i = 1; i < count; ++i) {
+        auto& image = plan.modules[i];
+        const auto prior = std::span<const Mapping>(plan.modules).first(i);
+        if (image.module.elf_type == 0xfe18) {
+            const auto bias = application_bias(image.module, prior, reserved);
+            if (bias != image.bias) {
+                image.bias = bias;
+                image.exports.clear();
+                image.functions.clear();
+                index_exports(image);
+                moved = true;
+            }
+        }
+        if (moved) validate_mapping(image, prior);
+    }
+    if (!moved) return;
+
+    // Recompute every write and provider address from the same snapshots.
+    // Selection must be stable after this single, bounded re-placement.
+    auto blockers = std::exchange(plan.blockers, {});
+    plan.bindings.clear();
+    plan.stateless_dependencies.clear();
+    link(plan, options, {}, plan.modules.front().native_imports);
+    if (!blockers.empty()) plan.blockers = std::move(blockers);
+    if (options.selected_reservations(plan) != selected)
+        throw std::runtime_error("unstable_native_placement");
+}
+
+static Plan build_plan(std::string entry, const Reader& read, const LinkOptions& options,
+                       const LegacyServices& services) {
+    BundledFiles files;
+    Plan result;
+    if (!discover_plan(result, entry, read, options, files)) return result;
+    if (options.scoped_native && result.blockers.empty()) {
+        try {
+            link_scoped(result, options, read, files);
+        } catch (const std::runtime_error& error) {
+            // Never expose a partially moved graph or provisional addresses.
+            return Plan{.blockers = {error.what()}};
+        }
         return result;
     }
-    if (!mapping_only) link(result, options, services, result.modules.front().native_imports);
+    link(result, options, services, result.modules.front().native_imports);
     initialize(result);
     return result;
 }
 
-// Discovery uses the same checked mapping order as startup. It cannot
-// issue provider bindings or confer execution authority.
+// Preserve structural checks even when static extraction lacks runtime
+// backing. Bindings select the layout but never leave this function.
 std::vector<Mapping> inspect_application_mappings(std::string entry, const Reader& read,
-                                                  std::span<const AddressRange> reserved) {
-    LinkOptions options;
-    options.scoped_native = true;
-    options.native_reservations.assign(reserved.begin(), reserved.end());
-    auto plan = build_plan(std::move(entry), read, options, {}, true);
-    if (!plan.blockers.empty() || plan.modules.empty() ||
-        plan.initialization.size() != plan.modules.size())
+                                                  const LinkOptions& options) {
+    BundledFiles files;
+    Plan plan;
+    if (!options.scoped_native || !discover_plan(plan, entry, read, options, files))
+        throw std::runtime_error("invalid_application_mappings");
+    initialize(plan);
+    if (!plan.blockers.empty() || plan.initialization.size() != plan.modules.size())
         throw std::runtime_error("invalid_application_mappings");
     for (const auto& image : plan.modules) {
         for (const auto& c : image.module.candidates) {
@@ -523,6 +577,12 @@ std::vector<Mapping> inspect_application_mappings(std::string entry, const Reade
                 throw std::runtime_error("unverified_application_library");
             validate_writes(image);
         }
+    }
+    if (options.selected_reservations && plan.modules.size() > 1) {
+        const auto count = plan.modules.size();
+        plan.initialization.clear();
+        link_scoped(plan, options, read, files);
+        plan.modules.resize(count);
     }
     return std::move(plan.modules);
 }

@@ -1,6 +1,7 @@
 #pragma once
 
-#include "scoped_layout.hpp"
+#include "provider_catalog.hpp"
+#include "startup_mapping.hpp"
 #include "loader/internal.hpp"
 #include "services/runtime_object.hpp"
 #include "services/protection.hpp"
@@ -153,7 +154,7 @@ inline bool service_fits(const auto& occupied, uint64_t pc, size_t size) {
 inline std::set<uint64_t> verified_traps(const loader::Plan& plan, const services::NativeObjects& objects,
                                          loader::PluginResidents resident = {}) {
     using namespace loader;
-    const auto catalog = provider_catalog(session_providers(&objects));
+    const auto catalog = session_catalog(&objects);
     std::set<uint64_t> result, writes;
     std::map<uint64_t, const NativeExport*> addresses;
     std::span<const Binding> remaining = plan.bindings;

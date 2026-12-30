@@ -182,7 +182,7 @@ int main(int argc, char** argv) {
         if (!libc) throw std::runtime_error("missing_native_libc");
         services::NativeObjects objects(*libc, object_base);
         stage = "typed_plan";
-        auto options = provider_catalog(session_providers(&objects));
+        auto options = session_catalog(&objects);
         auto plan = plan_typed(
             entry,
             [&](std::string_view name) -> std::optional<content::Bytes> {

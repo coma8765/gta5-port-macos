@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dynamic_risks.hpp"
+#include "provider_catalog.hpp"
 #include "runtime/module_read.hpp"
 #include "loader/relocation_inventory.hpp"
 #include "runtime/startup.hpp"
@@ -31,7 +32,8 @@ inline std::string_view startup_reason(std::string_view error) {
         "invalid_import_metadata", "conflicting_import_kind", "unresolved_symbol",
         "incompatible_data", "incompatible_callable", "insufficient_import_evidence",
         "native_tls_resolver_unverified", "invalid_scoped_tls", "invalid_scoped_tls_template",
-        "address_limit", "native_placement_exhausted", "unsupported_scoped_tail", "overlapping_loads", "mapping_overlap",
+        "address_limit", "native_placement_exhausted", "unstable_native_placement",
+        "unsupported_scoped_tail", "overlapping_loads", "mapping_overlap",
         "unsupported_relocation", "invalid_relocation_target", "unsupported_permissions",
         "metadata_limit", "dependency_limit", "invalid_scoped_image", "incomplete_scoped_plan"
     };
@@ -91,7 +93,7 @@ inline int inspect_startup(const char* source, StartupFinding& finding, Inventor
     }
     if (finding.reason.empty()) finding.stage = "typed_plan";
     const auto* objects = backing ? &*backing : nullptr;
-    const auto options = provider_catalog(session_providers(objects));
+    const auto options = session_catalog(objects);
     auto plan = plan_typed(entry, [&](std::string_view name) -> std::optional<content::Bytes> {
         if (name == entry) return std::move(image);
         if (name == path) return std::move(libc);

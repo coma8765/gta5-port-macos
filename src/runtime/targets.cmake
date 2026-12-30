@@ -14,6 +14,7 @@ if(APPLE)
     target_link_libraries(ps5_bounded PRIVATE ps5_runtime)
 
     add_executable(ps5_native_text src/cli/native_text.cpp)
+    target_include_directories(ps5_native_text PRIVATE experiments/live)
     target_link_libraries(ps5_native_text PRIVATE ps5_loader ps5_content)
     if(BUILD_TESTING)
         add_test(NAME runtime.native_text COMMAND "${Python3_EXECUTABLE}"

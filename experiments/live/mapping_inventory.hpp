@@ -70,11 +70,7 @@ inline size_t report(std::ostream& out, const loader::Plan& plan) {
     const auto spans = segments(plan);
     const auto tls = native_tls_layout(plan.modules, scoped_fs);
     const bool locale = scoped_detail::needs_locale(plan);
-    const bool defaults = std::ranges::any_of(plan.bindings, [](const auto& b) {
-        return b.selected && b.selected->source == loader::ProviderSource::runtime &&
-               b.selected->identity.kind == loader::SymbolKind::function &&
-               std::ranges::count(scoped_detail::defaults_traps, b.value);
-    });
+    const bool defaults = scoped_detail::needs_defaults(plan);
     out << R"({"module_count":)" << plan.modules.size() << R"(,"segment_count":)" << spans.size()
         << R"(,"default":)";
     const auto conflicts = layout(out, spans, StartupHeap::extended, tls.pages, locale, defaults);

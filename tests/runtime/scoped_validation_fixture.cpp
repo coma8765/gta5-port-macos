@@ -162,7 +162,7 @@ Elf dependency(bool outer) {
     elf.put(0x741c, 0x10012u); // defined global function
     elf.put(0x7420, function);
     elf.put(0x7800, 1u);
-    elf.put(0x7804, outer ? 5u : 2u);
+    elf.put(0x7804, outer ? 6u : 2u);
 
     auto pc = init;
     auto emit = [&](std::initializer_list<uint8_t> code) {
@@ -187,7 +187,9 @@ Elf dependency(bool outer) {
         request(1, "inner", "AccessInner#B#B");
         request(2, "libc", "8G2LB+A3rzg#C#C");
         request(3, "libkernel", "vNe1w4diLCs#D#D");
-        tags.insert(tags.end(), {23, 0x9000, 2, 72, 20, 7});
+        // A selected defaults service displaces outer's first RX page.
+        request(4, "libSceAgc", "2JtWUUiYBXs#E#E");
+        tags.insert(tags.end(), {23, 0x9000, 2, 96, 20, 7});
         elf.segment(7, 4, 0x4400, 8, 16);
         elf.put(0x4400, 19ull);
         elf.put(0x4408, 99ull); // outside the template

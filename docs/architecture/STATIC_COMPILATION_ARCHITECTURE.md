@@ -75,6 +75,10 @@ Extraction and scoped startup use the same aligned placement for each PRX.
 The loader accounts for zero-fill, page rounding and no-access segments before
 assigning export addresses. It leaves room for the larger secondary heap so a
 worker can run with either heap size. The session maps only its selected size.
+After provider selection, a binding to either runtime register-defaults
+function reserves all four graphics banks, including their gaps and guards.
+The loader repeats placement with those ranges and relinks any moved images
+from the same snapshots. Without that binding the banks remain available.
 If no bias fits before the plugin arena, placement fails with
 `native_placement_exhausted`.
 
@@ -277,7 +281,7 @@ An Automatic session may never reach a profiling report. Setting
 [extract]: ../../src/cli/native_text.cpp#L88-L107
 [ranges]: ../../src/runtime/native_text.hpp#L23-L102
 [seeds]: ../../src/runtime/native_seeds.hpp#L12-L69
-[libs]: ../../src/runtime/native_text.hpp#L106-L139
+[libs]: ../../src/runtime/native_text.hpp#L106-L148
 [manifest]: ../../tools/arm_prebuild.py#L151-L189
 [fingerprint]: ../../tools/arm_prebuild.py#L75-L108
 [library-id]: ../../tools/arm_prebuild.py#L136-L148

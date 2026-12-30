@@ -365,7 +365,7 @@ std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned th
                     return files.emplace(path, std::move(*data)).first->second;
                 };
                 auto plan = loader::plan_plugin(std::string(text), root, bias,
-                    provider_catalog(session_providers(&objects)), base.modules, read);
+                    session_catalog(&objects), base.modules, read);
                 if (!plan.blockers.empty()) {
                     const auto* report = std::getenv("PS5_IMPORT_REPORT");
                     if (report && std::string_view(report) == "providers") {

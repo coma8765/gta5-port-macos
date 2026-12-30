@@ -20,8 +20,7 @@ inline bool placement_error(const Candidate& c) {
     return c.elf_type == 0xfe18 && (c.reason == "native_placement_exhausted" ||
            c.reason == "address_limit" || c.reason == "unsupported_scoped_tail");
 }
-std::vector<Mapping> inspect_application_mappings(std::string, const Reader&,
-                                                  std::span<const AddressRange> reserved);
+std::vector<Mapping> inspect_application_mappings(std::string, const Reader&, const LinkOptions&);
 void validate_writes(const Mapping&);
 // Native suffixes are private to an importing image. Only the qualifier
 // can construct guest offers, and only from a mapped dependency.

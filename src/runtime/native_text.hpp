@@ -104,21 +104,28 @@ inline NativeText native_text(const content::Tree& tree, std::optional<std::stri
 
 // Hold only application snapshots alongside the main executable. The loader
 // and emitter must see identical bytes even if the source changes mid-read.
-inline void native_libraries(const content::Tree& tree, const NativeText& main, auto emit) {
+inline void native_libraries(const content::Tree& tree, const NativeText& main, auto catalog, auto emit) {
     if (main.image.module.elf_type != 0xfe10) return;
     auto requested = [&](const std::string& dep) {
         return dep.ends_with(".prx") && tree.stat("Media/Modules/" + dep).has_value();
     };
     if (std::ranges::none_of(main.image.module.dependencies, requested)) return;
     uint64_t remaining = module_read_budget - main.snapshot.size();
+    // Use the same backing as a scoped session when selecting providers.
+    // Standalone library inspection also supports trees without libc.
+    constexpr std::string_view libc_path = "sce_module/libc.prx";
+    auto libc = read_planned_module(tree, libc_path, remaining);
+    std::optional<services::NativeObjects> objects;
+    if (libc) objects.emplace(*libc, live_profile::object_base);
     std::map<std::string, content::Bytes, std::less<>> files;
     auto images = loader::inspect_application_mappings(main.image.name,
         [&](std::string_view path) -> std::optional<content::Bytes> {
             if (path == main.image.name) return main.snapshot;
+            if (path == libc_path) return std::move(libc);
             auto data = read_planned_module(tree, path, remaining);
             if (data && path.starts_with("Media/Modules/")) files.emplace(path, *data);
             return data;
-        }, live_profile::native_reservations());
+        }, catalog(objects ? &*objects : nullptr));
     if (files.empty()) throw std::runtime_error("application_discovery_unavailable");
     for (const auto& image : images)
         for (const auto& dep : image.module.dependencies)
