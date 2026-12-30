@@ -434,18 +434,29 @@ if(APPLE)
             target_link_libraries(ps5_live PRIVATE gpu_realtime_shaders)
         endif()
         if(BUILD_TESTING AND TARGET ps5_live)
-            add_executable(automatic_renderer_test ../../tests/live/automatic_renderer.cpp
-                ../live/realtime_launch.cpp ../live/progression.mm)
-            target_compile_definitions(automatic_renderer_test PRIVATE LIVE_BUILD="${CMAKE_BINARY_DIR}")
-            target_link_libraries(automatic_renderer_test PRIVATE live_session window_shader_tools
-                gpu_realtime_shaders ZLIB::ZLIB "-framework Foundation")
-            ps5_sign_cpu(automatic_renderer_test)
+            foreach(target IN ITEMS automatic_renderer automatic_sessions)
+                add_executable(${target}_test ../../tests/live/${target}.cpp
+                    ../live/realtime_launch.cpp ../live/progression.mm)
+                target_compile_definitions(${target}_test PRIVATE LIVE_BUILD="${CMAKE_BINARY_DIR}")
+                target_link_libraries(${target}_test PRIVATE live_session
+                    gpu_realtime_shaders ZLIB::ZLIB "-framework Foundation")
+                ps5_sign_cpu(${target}_test)
+            endforeach()
+            target_link_libraries(automatic_renderer_test PRIVATE window_shader_tools)
             foreach(suite IN ITEMS errors compiler)
                 add_test(NAME live.window.automatic_${suite} COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/live/automatic_renderer.py"
                     "$<TARGET_FILE:automatic_renderer_test>" ${suite})
                 set_tests_properties(live.window.automatic_${suite} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
             endforeach()
+            # Delay and redirect a real worker response only in the session test.
+            target_compile_definitions(automatic_sessions_test PRIVATE LIVE_PYTHON="${Python3_EXECUTABLE}"
+                LIVE_SHADER_ROOT="${PS5_WINDOW_SHADER_TOOLS}"
+                LIVE_SHADER_WORKER="${PROJECT_SOURCE_DIR}/tests/live/session_worker.py")
+            add_test(NAME live.window.automatic_sessions COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/live/automatic_sessions.py"
+                "$<TARGET_FILE:automatic_sessions_test>" "${PS5_WINDOW_SHADER_TOOLS}")
+            set_tests_properties(live.window.automatic_sessions PROPERTIES TIMEOUT 150 SKIP_RETURN_CODE 77)
         endif()
         if(BUILD_TESTING)
             add_executable(window_export_test ../../tests/live/window_export.cpp)

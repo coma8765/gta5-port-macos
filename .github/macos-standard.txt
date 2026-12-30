@@ -72,6 +72,7 @@ gpu.vertex_attributes
 gpu.vertex_views
 live.indexed.compiler
 live.shader.queue
+live.shader.session
 live.window.automatic_errors
 live.window.export
 live.window.shader_config
