@@ -68,8 +68,12 @@ private:
     std::map<uint32_t, Image> images;
     std::optional<Frame> frame;
     uint32_t next{1};
+    unsigned lookup_sequence{}; // zero when tracing is disabled
     std::map<uint64_t, size_t> extra_pages, extra_traps;
 
+    void record(std::string_view nid, unsigned thread, uint64_t caller, uint64_t event,
+                std::string_view module, uint32_t handle, std::string_view symbol,
+                uint32_t result, bool ambiguous = false);
     void map(Image&, const NativeDependencies&);
     void install_traps(Image&, const Targets&);
     void release(uint32_t handle);

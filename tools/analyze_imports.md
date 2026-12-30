@@ -40,12 +40,70 @@ loader the parent directory and check which images it selects.
   reuses earlier labels. Conflicting names remain blank. Neither option can
   authorize a binding.
 
+## Compare one bounded session with static descriptors
+
+Set `PS5_IMPORT_REPORT=lookups` on a local scoped worker to record completed
+loads, symbol requests and unloads on stderr. Keep the log, report and any
+lookup policy private. Use the same application tree and revision for both
+steps. For example, with an existing native ARM64 build and an authorized
+local application, run the following commands separately. A guest stop can
+produce a nonzero worker exit even when the log is usable.
+
+```sh
+umask 077
+scratch=$(mktemp -d)
+PS5_IMPORT_REPORT=lookups python3 -B tools/arm_prebuild.py \
+  --source "$APP" --build-dir "$BUILD" --launch --execute-session \
+  --native-arm64 --scoped-seconds 20 2>"$scratch/guest.log"
+python3 -B tools/analyze_imports.py "$APP" --build "$BUILD" \
+  --lookup-events "$scratch/guest.log" --out "$scratch/report"
+```
+
+`--lookup-events` implies `--trace`. Each `PLUGIN_LOOKUP` line records the
+request event, completion sequence, thread, caller image and return offset,
+module, handle, requested symbol, provider, outcome and guest result. A
+failed operation has no selected provider. The worker emits at most 4,096
+completions and a truncation marker. The reader accepts one log up to 64 MiB.
+Trace files are local observations. A run that stopped before the loader was
+called has no evidence about plugin requirements.
+
+`lookup_events.csv` records these calls. `lookup_observations.csv` links the
+candidate groups to completion numbers and summarizes the last matching
+resolve or load. Compare the importer and path exactly after removing
+`/app0/`. A short library name may match a unique observed basename or PRX
+stem. Multiple matches remain ambiguous. Loading a library provides no
+evidence that any particular export ran. A match in a different library
+never creates a provider alias.
+
+By default each requirement is unknown. If guest control flow establishes
+requirements or fallback order, pass `--lookup-policy FILE` with a local
+JSON array of rules, up to 1 MiB. The following rules describe generated
+fixtures used by `runtime.lookup_evidence`.
+
+```json
+[
+  {"importer":"eboot.bin","module":"Media/Plugins/missing.prx","required":false,
+   "fallback":["Media/Plugins/guest.prx"]},
+  {"importer":"eboot.bin","module":"Media/Plugins/guest.prx","symbol":"optionalHook","required":false},
+  {"importer":"eboot.bin","module":"Media/Plugins/required.prx","required":true}
+]
+```
+
+Omit `symbol` to classify a module load. A fallback must follow the listed
+order in consecutive operations on the same thread with the same importer,
+operation and symbol. A truncated sequence can leave recovery unknown.
+Unobserved descriptors, optional misses and recovered failures never block
+the report. A required failure without recovery returns exit code 1 and
+appears in `lookup_evidence.required_failures`. Policy only affects analysis.
+The guest controls whether a failed request stops execution.
+
 ## Read the results
 
 Start with `report.md`. In `report.json`, check `inventory_complete` before
 using startup counts. The startup probe records admission separately from the
-inventory. Exit code 0 means the requested inspection completed, even when
-startup is blocked. Incomplete scans return a nonzero status. If a plugin
+inventory. Exit code 0 means the requested inspection completed with no
+observed required lookup failure, even when startup is blocked. Incomplete
+scans return a nonzero status. If a plugin
 cannot be inspected, check `additional_complete` and `scan_warnings` before
 using any additional totals.
 

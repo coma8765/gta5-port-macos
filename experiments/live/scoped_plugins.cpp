@@ -60,12 +60,40 @@ void index_functions(ScopedPlugins::Image& image) {
     }
 }
 
-uint64_t lookup(const ScopedPlugins::Image& image, std::string_view key) {
-    if (key.empty()) return 0;
+std::optional<uint64_t> lookup(const ScopedPlugins::Image& image, std::string_view key) {
+    if (key.empty()) return std::nullopt;
     auto it = image.exports.find(key);
     if (it == image.exports.end() && key.find('#') == key.npos)
         it = image.exports.find(symbol_nid(key));
-    return it == image.exports.end() ? 0 : it->second;
+    if (it == image.exports.end()) return std::nullopt;
+    return it->second; // zero is an ambiguous alias, never a callable PC
+}
+
+// Guest bytes are untrusted. Keep each completion on exactly one JSON line.
+std::string quoted_bytes(std::string_view text) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::string out;
+    for (unsigned char c : text) {
+        if (c >= 32 && c < 127 && c != '"' && c != '\\') out += char(c);
+        else {
+            out += "\\u00";
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+    }
+    return out;
+}
+
+const char* outcome(uint32_t status) {
+    switch (status) {
+    case missing: return "missing";
+    case absent: return "absent";
+    case invalid_image: case 0x80020016: return "invalid";
+    case exhausted: return "exhausted";
+    case fault: return "fault";
+    case busy: return "busy";
+    default: return int32_t(status) < 0 ? "error" : "ok";
+    }
 }
 }
 
@@ -74,6 +102,8 @@ ScopedPlugins::ScopedPlugins(cpu::Engine& cpu, const content::Tree& files, const
                              ServiceRegistry& registry, std::vector<Trap>& traps)
     : engine(cpu), tree(files), base(plan), startup(prepared), objects(objects),
       providers(registry), allowed(traps) {
+    const auto* report = std::getenv("PS5_IMPORT_REPORT");
+    if (report && std::string_view(report) == "lookups") lookup_sequence = 1;
     if (std::ranges::none_of(startup.targets, [](const auto& entry) {
             const auto& b = *entry.second;
             return !b.deferred && b.required.module == "libkernel.prx" &&
@@ -82,6 +112,35 @@ ScopedPlugins::ScopedPlugins(cpu::Engine& cpu, const content::Tree& files, const
     static_assert(finished + 1 < callbacks + page);
     install(engine, stub, "invalid_plugin_stub");
     allowed.push_back({finished, finished + 1});
+}
+
+void ScopedPlugins::record(std::string_view nid, unsigned thread, uint64_t caller, uint64_t event,
+                           std::string_view module, uint32_t handle, std::string_view symbol,
+                           uint32_t result, bool ambiguous) {
+    if (!lookup_sequence) return;
+    if (lookup_sequence > 4096) {
+        std::fputs("PLUGIN_LOOKUP {\"truncated\":true}\n", stderr);
+        lookup_sequence = 0;
+        return;
+    }
+    // Report a guest-relative identity, independent of load bias or handle reuse.
+    const loader::Mapping* owner = nullptr;
+    if (const auto* plugin = executable(caller)) owner = &plugin->module();
+    else for (const auto& image : base.modules)
+        if (ScopedThreadExit::executable(image, caller)) { owner = &image; break; }
+    const bool load = nid == services::load_start_nid;
+    const auto op = load ? "load" : nid == services::dlsym_nid ? "resolve" : "unload";
+    const bool success = int32_t(result) >= 0;
+    const auto name = quoted_bytes(module);
+    std::fprintf(stderr,
+        "PLUGIN_LOOKUP {\"seq\":%u,\"event\":%llu,\"thread\":%u,\"importer\":\"%s\",\"offset\":%llu,"
+        "\"op\":\"%s\",\"module\":\"%s\",\"handle\":%u,\"symbol\":\"%s\",\"provider\":\"%s\","
+        "\"outcome\":\"%s\",\"result\":%u}\n",
+        lookup_sequence++, static_cast<unsigned long long>(event), thread,
+        owner ? quoted_bytes(owner->name).c_str() : "",
+        static_cast<unsigned long long>(owner ? caller - owner->bias : 0), op, name.c_str(),
+        load ? (success ? result : 0u) : handle, quoted_bytes(symbol).c_str(), success ? name.c_str() : "",
+        ambiguous ? "ambiguous" : outcome(result), result);
 }
 
 ScopedPlugins::Dispatch* ScopedPlugins::caller(unsigned thread, const cpu::Registers& r, uint64_t pc) {
@@ -256,20 +315,29 @@ void ScopedPlugins::release(uint32_t handle) {
 
 std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned thread, const cpu::Registers& r,
                                                uint64_t caller, uint64_t bottom, uint64_t top, uint64_t event) {
-    return services::ScopedSystemExtra::module_request(nid, engine.memory(), r,
+    std::string module, symbol;
+    bool ambiguous = false, finished_here = false;
+    if (lookup_sequence && nid != services::load_start_nid) {
+        const auto it = images.find(uint32_t(r.rdi));
+        if (it != images.end()) module = it->second.module().name;
+    }
+    const auto result = services::ScopedSystemExtra::module_request(nid, engine.memory(), r,
         [&](std::string_view text) -> std::optional<uint32_t> {
         auto handle = uint32_t(r.rdi);
         if (nid == services::dlsym_nid) {
+            if (lookup_sequence) symbol = text;
             auto it = images.find(handle);
             if (it == images.end() || !it->second.references) return absent;
             const auto address = lookup(it->second, text);
             if (!address) return absent;
-            return put(engine.memory(), r.rdx, address) ? 0 : fault;
+            if (!*address) { ambiguous = true; return absent; }
+            return put(engine.memory(), r.rdx, *address) ? 0 : fault;
         }
-        if (frame) return busy;
         const bool loading = nid == services::load_start_nid;
+        if (loading && text.starts_with("/app0/")) text.remove_prefix(6);
+        if (loading && lookup_sequence) module = text;
+        if (frame) return busy;
         if (loading) {
-            if (text.starts_with("/app0/")) text.remove_prefix(6);
             if (!loader::valid_plugin_path(text)) return missing;
             for (auto& [id, image] : images) {
                 if (image.module().name != text) continue;
@@ -338,12 +406,20 @@ std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned th
         const auto& image = images.at(handle);
         frame.emplace(Frame{handle, thread, event, r.rsp, r.fs, caller, r.rsi, r.rdx, r.r9, loading,
                             loading ? image.start : image.stop});
-        if (frame->calls.empty()) return finish().value;
+        // finish records the actual result after initialization or rollback,
+        // including the synchronous case with no guest entry points.
+        if (frame->calls.empty()) {
+            finished_here = true;
+            return finish().value;
+        }
         check(valid_stack(r.rsp, bottom, top) && read(engine.memory(), r.rsp, "invalid_plugin_stack") == caller,
               "invalid_plugin_stack");
         launch();
         return std::nullopt;
     });
+    if (lookup_sequence && result && !finished_here)
+        record(nid, thread, caller, event, module, uint32_t(r.rdi), symbol, *result, ambiguous);
+    return result;
 }
 
 void ScopedPlugins::launch() {
@@ -396,8 +472,12 @@ ScopedPlugins::Result ScopedPlugins::finish() {
     const bool written = !f.output || put(engine.memory(), f.output, f.status);
     const bool failed = !written || int32_t(f.status) < 0;
     const bool keep = f.loading ? !failed : f.retain;
+    const auto result = !written ? fault : failed ? invalid_image : f.loading ? f.handle : 0u;
+    if (lookup_sequence)
+        record(f.loading ? services::load_start_nid : services::stop_unload_nid, f.thread, f.caller,
+               f.event, images.at(f.handle).module().name, f.handle, {}, result);
     if (keep) images.at(f.handle).references = 1;
     else release(f.handle);
-    return {f.event, !written ? fault : failed ? invalid_image : f.loading ? f.handle : 0u, f.loading};
+    return {f.event, result, f.loading};
 }
 }

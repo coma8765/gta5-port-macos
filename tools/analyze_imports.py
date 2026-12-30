@@ -5,7 +5,8 @@ From a configured macOS checkout with the ps5_import_probe target built:
     python3 tools/analyze_imports.py /path/to/app --all --out /path/to/new-report
 The loader needs the entire application layout, even when eboot.bin is passed.
 No downloads, game execution, game code generation or checkout edits.
-An exit code of 0 means inventory completed. Inspect admission for startup status.
+An exit code of 0 means inventory completed with no observed required lookup failure.
+Inspect admission separately for startup status.
 The optional name files label NIDs and never supply provider decisions.
 """
 
@@ -373,7 +374,7 @@ def extra_summary(report):
             f"Found {sum(r['sites'] for r in report['lookups']):,} possible lookup sites "
             f"for {len({(r['library'], r['function']) for r in report['lookups']}):,} distinct library and function pairs.",
             "",
-            "Byte patterns and IL2CPP descriptors are hints. Execution and fallback paths are unverified.",
+            "Byte patterns and IL2CPP descriptors alone cannot establish execution or fallback.",
             "",
             "| Lookup library | Distinct names | Sites | Without a matching export |",
             "|---|---:|---:|---:|",
@@ -386,6 +387,22 @@ def extra_summary(report):
                 f"{sum(r['sites'] for r in rows)} | {len(missing)} |"
             )
         lines += ["", "See lookups.csv for dynamic names and references.csv for potential direct transfers."]
+    if "lookup_evidence" in report:
+        evidence = report["lookup_evidence"]
+        rows = evidence["candidates"]
+        lines += [
+            "",
+            "## Observed plugin calls",
+            "",
+            f"The supplied log contains {len(evidence['events'])} completed calls. "
+            f"{sum(bool(r['resolves']) for r in rows)} of {len(rows)} descriptor groups match a symbol request. "
+            f"{len(evidence['required_failures'])} required calls failed without a confirmed fallback.",
+            "",
+            "See lookup_events.csv for guest providers and outcomes. lookup_observations.csv links candidate "
+            "groups to completion numbers. A load alone cannot confirm that a symbol was requested.",
+        ]
+        if evidence["truncated"]:
+            lines += ["", "**The log reached the event limit.** Later requests and fallbacks are unknown."]
     return lines + [""]
 
 
@@ -544,7 +561,7 @@ def export(report, target):
     def cell(x):
         return "'" + x if isinstance(x, str) and x.lstrip().startswith(("+", "-", "@", "=")) else x
 
-    for name, label, fields in [
+    tables = [
         ("dependencies", "dependencies", DEPS),
         (
             "providers",
@@ -563,13 +580,20 @@ def export(report, target):
         ("additional_dependencies", "additional_dependencies", ["importer", "dependency", "candidate"]),
         ("references", "references", REFERENCES),
         ("lookups", "lookups", LOOKUP),
-    ]:
-        if label not in report:
-            continue
+    ]
+    outputs = [(name, report[label], fields) for name, label, fields in tables if label in report]
+    if "lookup_evidence" in report:
+        evidence = report["lookup_evidence"]
+        outputs += [
+            ("lookup_events", evidence["events"],
+             "seq event thread importer offset op module handle symbol provider outcome result requirement fallback_for recovered_by".split()),
+            ("lookup_observations", evidence["candidates"], LOOKUP + ["observation", "loads", "resolves"]),
+        ]
+    for name, rows, fields in outputs:
         with (target / (name + ".csv")).open("w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(fields)
-            for row in report[label]:
+            for row in rows:
                 w.writerow(cell(row[k]) for k in fields)
 
 
@@ -593,6 +617,12 @@ def main():
         "--trace",
         action="store_true",
         help="Also scan local ELF call patterns and IL2CPP lookup descriptors (implies --all, requires Capstone 5)",
+    )
+    parser.add_argument(
+        "--lookup-events", type=Path, help="Join one local PS5_IMPORT_REPORT=lookups log (implies --trace)"
+    )
+    parser.add_argument(
+        "--lookup-policy", type=Path, help="Local JSON of verified requirements and fallback sequences"
     )
     parser.add_argument(
         "--out", type=Path, default=Path("import-report"), help="A new directory for the report"
@@ -624,11 +654,24 @@ def main():
     if args.names:
         args.names = args.names.expanduser()
         check(args.names.is_file(), "The --names CSV does not exist.")
+    if args.lookup_policy:
+        check(args.lookup_events, "--lookup-policy needs --lookup-events")
+        args.lookup_policy = args.lookup_policy.expanduser()
+        check(args.lookup_policy.is_file(), "Missing lookup policy")
+    if args.lookup_events:
+        args.lookup_events = args.lookup_events.expanduser()
+        check(args.lookup_events.is_file(), "Missing lookup event log")
+        args.trace = True
     if args.trace:
         check(source.is_dir(), "--trace requires a single application directory with readable ELF files")
     include_all = args.all or args.trace
     control, rows = scoped(source, build, include_all)
     report = analyze(control, rows, root, args.stubs, args.names, include_all, source if args.trace else None)
+    if args.lookup_events and report["inventory_complete"]:
+        from import_lookups import correlate
+
+        report["lookup_evidence"] = correlate(report["lookups"], args.lookup_events, args.lookup_policy)
+    failures = report.get("lookup_evidence", {}).get("required_failures", [])
     # Optional descriptive fields never influence the actual loader decisions.
     if source.is_dir():
         try:
@@ -656,12 +699,13 @@ def main():
                 admission=control.get("admission"),
                 blockers=report["blockers"],
                 **report.get("totals", {}),
+                **({"required_lookup_failures": len(failures)} if args.lookup_events else {}),
                 **{k: report[k] for k in ("additional_totals", "scan_warnings") if k in report},
             ),
             indent=2,
         )
     )
-    return 0 if report["inventory_complete"] and not report.get("scan_warnings") else 1
+    return 0 if report["inventory_complete"] and not report.get("scan_warnings") and not failures else 1
 
 
 if __name__ == "__main__":

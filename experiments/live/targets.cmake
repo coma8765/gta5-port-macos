@@ -443,6 +443,10 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/runtime/static_worker.py" "${CMAKE_BINARY_DIR}"
             "$<TARGET_FILE:scoped_validation_fixture>")
         set_tests_properties(runtime.static_worker PROPERTIES RUN_SERIAL TRUE TIMEOUT 540)
+        add_test(NAME runtime.lookup_evidence COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/runtime/lookup_evidence.py" "${CMAKE_BINARY_DIR}"
+            "$<TARGET_FILE:scoped_validation_fixture>")
+        set_tests_properties(runtime.lookup_evidence PROPERTIES RUN_SERIAL TRUE TIMEOUT 360)
     endif()
     add_test(NAME runtime.live_gate COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/integration/live.py" "$<TARGET_FILE:ps5_live>")
@@ -478,6 +482,8 @@ if(TARGET scoped_validation_fixture)
     set_tests_properties(runtime.analyze_imports PROPERTIES TIMEOUT 60)
 endif()
 if(BUILD_TESTING)
+    add_test(NAME runtime.import_lookups COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/runtime/test_import_lookups.py")
     add_test(NAME runtime.inventory COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/inventory.py")
     add_test(NAME runtime.allocation_trace COMMAND "${Python3_EXECUTABLE}" -B
