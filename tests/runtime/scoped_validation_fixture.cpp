@@ -190,6 +190,11 @@ Elf dependency(bool outer) {
         // A selected defaults service displaces outer's first RX page.
         request(4, "libSceAgc", "2JtWUUiYBXs#E#E");
         tags.insert(tags.end(), {23, 0x9000, 2, 96, 20, 7});
+        // Placing RX just after the defaults bank would put this BSS page
+        // in the packed main and outer TLS templates immediately below FS.
+        const auto ph = 64 + elf.bytes[56] * 56;
+        elf.segment(1, 6, 0, 0, 4096);
+        elf.put(ph + 16, 0x5ffff000ull - (0x51030000 - 0x1000));
         elf.segment(7, 4, 0x4400, 8, 16);
         elf.put(0x4400, 19ull);
         elf.put(0x4408, 99ull); // outside the template

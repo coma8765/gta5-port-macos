@@ -182,13 +182,13 @@ def run(build, fixture, root):
             for profile in ("default", "extended_mappings"):
                 layout = placement["mappings"][profile]
                 assert not layout["truncated"] and layout["conflict_count"] == 0
-            continue
-        assert (placement["stage"], placement["reason"]) == ("mappings", "scoped_mapping_overlap")
+        else:
+            assert (placement["stage"], placement["reason"]) == ("mappings", "scoped_mapping_overlap")
         outer_file = app / outer
         image = outer_file.read_bytes()
         assert image.count(b"vNe1w4diLCs#D#D") == 1
         outer_file.write_bytes(image.replace(b"vNe1w4diLCs#D#D", b"NoResolverX#D#D"))
-        missing = report("missing-resolver")
+        missing = report(mode + "-missing-resolver")
         assert missing["inventory_complete"] and missing["blockers"] == ["native_tls_resolver_unverified"]
         assert {(r["importer"], r["nid"]) for r in missing["imports"] if r["status"] == "deferred"} == {
             ("eboot.bin", "BBBBBBBBBBB"), (outer, "NoResolverX"),

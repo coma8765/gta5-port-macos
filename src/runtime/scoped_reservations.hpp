@@ -25,10 +25,15 @@ inline constexpr uint64_t secondary_bytes(StartupHeap arenas) {
 }
 
 namespace scoped_detail {
+inline constexpr loader::AddressRange main_tls_templates(uint64_t pages) {
+    return {scoped_fs - pages, scoped_fs};
+}
+
 // Keep the probe and live entry on the same half-open reservation boundaries.
 inline void reserve_runtime(StartupHeap arenas, uint64_t tls_pages, bool locale, auto reserve) {
     reserve(services::ScopedVm::base, services::ScopedVm::end, "virtual_memory");
-    reserve(scoped_fs - tls_pages, scoped_fs + page, "main_tls");
+    const auto tls = main_tls_templates(tls_pages);
+    reserve(tls.start, tls.end + loader::NativeTls::page, "main_tls");
     reserve(guard, guard + page, "guard");
     if (locale) reserve(locale_base, locale_base + page, "locale");
     reserve(scoped_errno_address, scoped_errno_address + page, "errno");

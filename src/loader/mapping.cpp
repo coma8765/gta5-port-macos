@@ -499,7 +499,7 @@ static void link_scoped(Plan& plan, const LinkOptions& options, const Reader& re
     const auto count = plan.modules.size();
     link_bundled(plan, options, read, files);
     // Only the final graph, after bundled selection or rollback, determines
-    // which services own memory. The support arena starts at plugin_first.
+    // the TLS extent and active services. The support arena starts at plugin_first.
     if (count <= 1 || !options.selected_reservations) return;
     const auto selected = options.selected_reservations(plan);
     if (selected.empty()) return;

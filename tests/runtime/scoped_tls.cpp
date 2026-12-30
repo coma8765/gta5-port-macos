@@ -16,6 +16,8 @@ using namespace ps5::runtime::live_profile;
 namespace {
 constexpr uint64_t entry = 0x1000, data = 0x4000, descriptor = data + 0x100, slot = data + 0x200;
 constexpr std::array<uint64_t, 3> alignment{16, 64, 8192};
+constexpr uint64_t first_bias = services::Heap::base + services::Heap::capacity - entry;
+constexpr uint64_t sparse = main_thread_fs - 2 * page - first_bias;
 constexpr std::string_view resolver = "vNe1w4diLCs";
 
 void check(bool ok, const char* reason) {
@@ -66,6 +68,10 @@ auto image(unsigned i, bool import_resolver = false) {
         request("first", 1, "TlsAccessor#B#B");
         request("second", 2, "TlsAccessor#C#C");
     } else {
+        // The first PRX's zero-fill page initially ends at FS minus one page.
+        // The second PRX's 8 KiB TLS alignment grows the template into it.
+        elf.segment(1, 6, 0, 0, page);
+        elf.put(64 + 4 * 56 + 16, sparse);
         const auto name = text(i == 1 ? "first" : "second");
         tags = {0x61000043, (257ull << 32) + name, 0x61000047, (1ull << 32) + name};
         elf.put(0x7400 + symbols++ * 24, text("TlsAccessor#A#A"));
@@ -109,6 +115,7 @@ int main() try {
         return plan;
     };
     const auto plan = link(files);
+    check(plan.modules[1].bias + sparse == main_thread_fs + page, "first PRX did not clear main TLS");
     const std::vector<std::string> gate{"native_tls_resolver_unverified"};
     auto blocked = [&](const loader::Plan& bad) {
         check(startup_blockers(bad, scoped_tls_trap) == gate, "wrong TLS gate diagnostic");

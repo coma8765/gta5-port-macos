@@ -91,7 +91,7 @@ struct LinkOptions {
     bool scoped_native{};
     // Runtime-owned ranges that selected native libraries must avoid.
     std::vector<AddressRange> native_reservations;
-    // Additional ranges owned by bound services, independent of guest addresses.
+    // Additional ranges from the selected modules and services, independent of guest addresses.
     std::vector<AddressRange> (*selected_reservations)(const Plan&){};
 };
 
