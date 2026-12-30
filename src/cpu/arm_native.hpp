@@ -2,6 +2,7 @@
 #include "fex_memory.hpp"
 #include "arm_transitions.hpp"
 #include "native_program.hpp"
+#include <algorithm>
 #include <array>
 #include <span>
 #include <memory>
@@ -134,6 +135,42 @@ public:
     std::span<const uint64_t> warm_sites() const;
     bool validate_generation(FexMemory&);
     bool admit(FexMemory&);
+    // Limit reuse to proven data-only permission changes. Check each
+    // image and keep the observation interval local to this executor.
+    struct ImageWatch {
+        std::shared_ptr<const cold::Mutations> changes;
+        uint64_t serial{}, rights{}, epoch{};
+        void observe(FexMemory& memory) {
+            changes = memory.trace_mutations();
+            serial = changes->serial;
+            rights = changes->rights;
+            epoch = memory.text_epoch();
+        }
+    };
+    bool current(FexMemory& memory, ImageWatch& watch) {
+        if (owner_generation == memory.text_epoch()) return true;
+        if (!admitted) return false;
+        const auto& desc = admitted->descriptor;
+        auto unchanged = [&](const Image& image) {
+            return watch.changes->since(watch.serial, image.base, image.base + image.size)
+                == cold::Impact::disjoint;
+        };
+        if (owner_generation && owner_generation == generation && generation == watch.epoch &&
+            selected == admitted && candidates.size() == 1 && desc.ownership == Ownership::owner &&
+            watch.changes && watch.changes == memory.trace_mutations() &&
+            watch.changes->serial - watch.serial == watch.changes->rights - watch.rights &&
+            unchanged(desc.image) &&
+            std::ranges::all_of(admitted->libraries, unchanged)) {
+            // Discard every data grant even when the code remains valid.
+            windows = {};
+            owner_generation = generation = memory.text_epoch();
+            watch.observe(memory);
+            return true;
+        }
+        if (!admit(memory)) return false;
+        watch.observe(memory);
+        return true;
+    }
     bool current(FexMemory& memory) {
         return owner_generation == memory.text_epoch() || (admitted && admit(memory));
     }

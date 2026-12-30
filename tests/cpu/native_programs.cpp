@@ -255,6 +255,25 @@ void library_checks() {
     constexpr uint64_t stack = 0x300000;
     memory.map(stack, 4096, 6);
     check(d.admit(memory), "disjoint owner images rejected");
+    Dispatcher::ImageWatch watch;
+    watch.observe(memory);
+    const auto initial = d.validations;
+    memory.protect(stack, 4096, 4);
+    check(d.current(memory, watch) && d.validations == initial, "unrelated data reread the image");
+    check(!memory.lookup(stack, 1, 2), "write access survived protection");
+    memory.protect(stack, 4096, 6);
+    memory.protect(stack, 4096, 4);
+    memory.protect(stack, 4096, 6);
+    check(d.current(memory, watch) && d.validations == initial, "batched data changes reread the image");
+    for (unsigned i = 0; i <= watch.changes->ring.size(); ++i)
+        memory.protect(stack, 4096, 6);
+    check(d.current(memory, watch) && d.validations == initial+1, "lost history reused admission");
+    memory.unmap_data(stack, 4096, [] {});
+    memory.map(stack, 4096, 6);
+    check(d.current(memory, watch) && d.validations == initial+2, "unmap skipped validation");
+    memory.bump_text_epoch(cold::Mutation::protect, other + 4100, 1);
+    check(d.current(memory, watch) && d.validations == initial+3, "overlapping event reused admission");
+
     uint64_t regs[16]{};
     regs[4] = stack + 8;
     uint8_t lo[256]{}, hi[256]{}, cancel{};
@@ -263,14 +282,26 @@ void library_checks() {
                 [](void*, Bank&) { return false; }) == arm_native::Exit::stop &&
           !bank.left && regs[4] == stack + 8, "library CALL and RET");
 
+    // Repeat the same CALL after revoking its previously writable stack.
+    const auto validated = d.validations;
+    memory.protect(stack, 4096, 4);
+    check(d.current(memory, watch) && d.validations == validated, "stack change reread text");
+    bank.pc = other + 80;
+    bank.left = 2;
+    check(d.run(bank, memory, other + 85, 0, cancel, false, false, nullptr,
+                [](void*, Bank&) { return false; }) == arm_native::Exit::unsupported &&
+          bank.pc == other + 80 && bank.left == 2 && regs[4] == stack + 8,
+          "renewed owner kept a stale stack write grant");
+
     for (auto byte : {session.extra + 512, session.tail + 512}) {
         *byte ^= 1;
         memory.bump_text_epoch();
-        check(!d.current(memory) && !d.lookup(other) && !d.lookup(other + 8200),
+        memory.protect(stack, 4096, 6);
+        check(!d.current(memory, watch) && !d.lookup(other) && !d.lookup(other + 8200),
               "changed image gap retained owner");
         *byte ^= 1;
         memory.bump_text_epoch();
-        check(d.current(memory), "restored owner images rejected");
+        check(d.current(memory, watch), "restored owner images rejected");
     }
     // A checked-only library has no entries or compiled spans, but its entire
     // immutable image must still be revalidated on a mapping change.
@@ -283,9 +314,11 @@ void library_checks() {
     mixed.libraries = images;
     Dispatcher fallback(std::make_shared<Program>(mixed));
     check(fallback.admit(memory) && !fallback.lookup(checked_base), "checked-only library");
+    watch.observe(memory);
     checked[1] ^= 1;
     memory.bump_text_epoch();
-    check(!fallback.current(memory), "changed checked-only library admitted");
+    memory.protect(stack, 4096, 4);
+    check(!fallback.current(memory, watch), "changed checked-only library admitted");
 
     auto candidate = owner;
     const Image whole = Dispatcher::linked_programs().back().descriptor.image;

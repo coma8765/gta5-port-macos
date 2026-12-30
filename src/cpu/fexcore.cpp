@@ -764,6 +764,7 @@ struct FexExecutor::Impl {
     // Every primary instance creates this dispatcher. Only a reference
     // instance in a fixture build can lack one.
     std::unique_ptr<arm_native::Dispatcher> arm;
+    arm_native::Dispatcher::ImageWatch watch;
     uint64_t owner_runs{}, adapter_runs{}, fallback_requests{};
     uint64_t fex_retired{};
     uint64_t scoped_returns{}, empty_stub_returns{}, guarded_stub_returns{};
@@ -2790,6 +2791,7 @@ bool FexExecutor::prepare_arm_session(uint8_t& cancelled, std::chrono::steady_cl
     // existing one-shot preparation and check the validated generation.
     const bool matched = live() && prepare(cancelled, limit, &reads) && live() &&
                          impl->arm->admit(impl->memory) && live();
+    if (matched) impl->watch.observe(impl->memory);
     if (impl->detailed_timing)
         std::fprintf(stderr, "ARM_PREPARE_DUE reads=%llu matched=%d\n",
                      static_cast<unsigned long long>(reads), int(matched));
@@ -3091,7 +3093,7 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
     const bool bounded = r.deadline != std::chrono::steady_clock::time_point::max();
     if (bounded && (!x.deadline_500x || r.scalar || r.remaining <= 1 ||
                     r.remaining > Impl::deadline_interval)) return checked();
-    if (!x.arm->current(x.memory)) return checked();
+    if (!x.arm->current(x.memory, x.watch)) return checked();
     auto& cpu = x.thread->CurrentFrame->State;
     const auto start = x.detailed_timing ? now() : 0;
     if (x.detailed_timing) ++x.owner_runs;
