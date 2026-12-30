@@ -62,12 +62,15 @@ inline constexpr std::array<std::string_view, 3> media_auth_nids{
     "KI4dHLlTNl0", // sceNpAuthGetAuthorizationCodeV3
     "gjSyfzSsDcE", // sceNpAuthPollAsync
 };
-inline constexpr std::array<std::string_view, 5> media_web_nids{
+inline constexpr std::array<std::string_view, 8> media_web_nids{
     "egOOvrnF6mI", // sceNpWebApi2AddHttpRequestHeader
     "3EI-OSJ65Xc", // sceNpWebApi2CreateRequest
     "vvzWO-DvG1s", // sceNpWebApi2DeleteRequest
     "QafxeZM3WK4", // sceNpWebApi2PushEventDeletePushContext
     "TjAutbrkr60", // sceNpWebApi2SetRequestTimeout
+    "hksbskNToEA", // sceNpWebApi2GetHttpResponseHeaderValue
+    "HwP3aM+c85c", // sceNpWebApi2GetHttpResponseHeaderValueLength
+    "Xweb+naPZ8Y", // sceNpWebApi2GetMemoryPoolStats
 };
 inline constexpr std::array<std::string_view, 2> media_trophy_nids{
     "4IzqhhUQ3nk", // sceNpTrophy2GetGameInfo
@@ -233,11 +236,14 @@ class ScopedMedia {
         return 0;
     }
 
-    // AnyPS5 7251c7a8 libSceNpWebApi2/Export.cpp:193-290,320-379.
+    // AnyPS5 7251c7a8 libSceNpWebApi2/Export.cpp:193-290,320-419.
     // Only local request metadata is retained. No transport or push delivery.
     static uint32_t web(size_t i, Memory& m, const Regs& r, ScopedWeb* session) {
-        constexpr uint32_t invalid = 0x80553402;
+        constexpr uint32_t invalid = 0x80553402, invalid_context = 0x80553404;
         if (i == 3) return 0; // Reference push deletion is idempotent.
+        // No response exists, even if request headers have already been
+        // supplied. Both queries return unavailable without touching outputs.
+        if (i == 5 || i == 6) return 0x80553406;
         ScopedWeb::Header header;
         if (!i && (!string(m, r.rsi, &header.name) || !string(m, r.rdx, &header.value))) return invalid;
         if (i == 1) {
@@ -253,9 +259,15 @@ class ScopedMedia {
             if (!r.r9) return invalid;
         }
         const uint32_t user = i == 1 ? uint32_t(r.rdi) : uint32_t(r.rdi >> 32);
-        if (!session) return 0x80553404;
-        auto lib = session->libraries.find(user >> 16);
-        if (lib == session->libraries.end()) return 0x80553404;
+        if (!session) return invalid_context;
+        auto lib = session->libraries.find(i == 7 ? uint32_t(r.rdi) : user >> 16);
+        if (lib == session->libraries.end()) return invalid_context;
+        if (i == 7) {
+            // A null destination only probes the library ID. No pool bytes
+            // are allocated by the offline implementation.
+            const std::array<uint64_t, 4> stats{lib->second.pool_size};
+            return !r.rsi || write(m, r.rsi, stats) ? 0 : invalid;
+        }
         auto owner = lib->second.users.find(user);
         if (owner == lib->second.users.end()) return 0x80553405;
         auto& state = owner->second;

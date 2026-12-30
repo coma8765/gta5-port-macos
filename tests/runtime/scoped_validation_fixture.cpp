@@ -286,7 +286,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto read = core ? bind(11, "AqBioC2vF3I#E#B") : 0;
     const auto xtime = core ? import(12, "jfRI3snge3o") : 0;
     const auto divide = core ? import(13, "802pFCwC9w0") : 0;
-    const bool platform = mode == "platform";
+    const bool platform = mode == "platform", offline = mode == "offline";
     auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
     const auto open_file = archive ? import(5, "1G3lF1Gg1k8", true) : 0;
     const auto pread_file = archive ? import(6, "+r3rMFwItV4", true) : 0;
@@ -301,14 +301,18 @@ Elf app(uint32_t iterations, std::string_view mode) {
     uint64_t system_name{}, report{}, remote_init{}, status{}, terminate{}, plugin_load{}, plugin_stop{};
     uint64_t video_open{}, pending{}, supported{}, close{}, keyboard{};
     uint64_t audio_init{}, audio_open{}, audio_state{}, audio_close{};
-    if (platform) {
+    auto modules = [&](std::initializer_list<std::string> names) {
         uint64_t module = 2;
-        for (std::string library : {"libSceSystemService", "libSceRemoteplay", "libSceVideoOut", "libSceIme", "libSceAudioOut"}) {
+        for (const auto& library : names) {
             const auto id = text(library);
-            tags.insert(tags.end(), {1, text(library + ".prx"), 0x61000045, (module << 48) + (257ull << 32) + id,
+            const uint64_t version = library == "libSceSsl" ? 0x201 : 0x101;
+            tags.insert(tags.end(), {1, text(library + ".prx"), 0x61000045, (module << 48) + (version << 32) + id,
                                      0x61000049, ((module + 2) << 48) + (1ull << 32) + id});
             ++module;
         }
+    };
+    if (platform) {
+        modules({"libSceSystemService", "libSceRemoteplay", "libSceVideoOut", "libSceIme", "libSceAudioOut"});
         system_name = bind(++slots, "SsC-m-S9JTA#E#C");
         report = bind(++slots, "3s8cHiCBKBE#E#C");
         remote_init = bind(++slots, "k1SwgkMSOM8#F#D");
@@ -325,6 +329,19 @@ Elf app(uint32_t iterations, std::string_view mode) {
         audio_close = bind(++slots, "s1--uE9mBFw#I#G");
         plugin_load = import(++slots, "wzvqT4UqKX8", true);
         plugin_stop = import(++slots, "QKd0qM58Qes", true);
+    }
+    constexpr std::array network_imports{
+        "dgJBaeJnGpo#E#C", "K7RlrTkI-mw#E#C", "rMyh97BU5pY#E#C",
+        "hdpVEUDFW3s#F#D", "0K1yQ6Lv-Yc#F#D", "TDfQqO-gMbY#F#D",
+        "3JCe3lCbQ8A#G#E", "YiBUtz-pGkc#G#E", "+wCt7fCijgk#G#E", "mmyOCxQMVYQ#G#E",
+        "rbqZig38AT8#G#E", "IZ-qjhRqvjk#G#E", "9XYJwCf3lEA#G#E", "c8D9qIjo8EY#G#E",
+        "e-ZuhGEoeC4#H#F", "g8cM39EUZ6o#I#G", "eR2bZFAAU0Q#I#G",
+        "amuBfI-AQc4#J#H", "SUEVes8gvmw#J#H", "3hBvwqEwqj8#J#H"
+    };
+    std::array<uint64_t, network_imports.size()> net{};
+    if (offline) {
+        modules({"libSceNet", "libSceSsl", "libSceHttp2", "libSceNpManager", "libSceSysmodule", "libSceRudp"});
+        for (size_t i = 0; i < net.size(); ++i) net[i] = bind(++slots, network_imports[i]);
     }
     elf.put(0x7804, slots + 1);
     if (core) tags.insert(tags.end(), {0x61000049, (0x40001ull << 32) + text("libScePosix")});
@@ -383,15 +400,68 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0xbe,4,0,0,0, 0x48,0x8d,0x15}); displacement(log); // size and args
         emit({0x31,0xc9, 0x45,0x31,0xc0, 0x4c,0x8d,0x0d}); displacement(result);
     };
-    if (platform) {
-        // Trap before the final marker on any incorrect service return.
+    // Trap before the final marker on any incorrect service return.
+    auto expect = [&](uint64_t target, uint32_t result) {
+        call(target);
+        emit({0x3d}); elf.put(pc, result); pc += 4; // cmp eax,imm32
+        emit({0x74,1,0xcc});
+    };
+    if (platform || offline) {
         emit({0xe9}); displacement(0x1500);
         pc = 0x1500;
-        auto expect = [&](uint64_t target, uint32_t result) {
-            call(target);
-            emit({0x3d}); elf.put(pc, result); pc += 4; // cmp eax,imm32
-            emit({0x74,1,0xcc});
+    }
+    if (offline) {
+        const auto& [pool, drop_pool, stats, ssl, drop_ssl, authorities, http, term, tmpl, request, send,
+                     cancel, response, remove, reachable, load_module, unload_module, rudp, handler, end] = net;
+        constexpr uint64_t sizes = 0x4100, certs = 0x4120, code = 0x4140, reach = 0x4150;
+        for (auto at : {sizes, certs, code, reach}) elf.put(at, UINT32_MAX);
+        constexpr char url[] = "https://example.invalid/";
+        std::memcpy(elf.bytes.data()+0x4170, "GET", 4);
+        std::memcpy(elf.bytes.data()+0x4180, url, sizeof(url));
+        auto id = [&](uint8_t value) { emit({0xbf,value,0,0,0}); }; // mov edi,value
+        auto out = [&](uint64_t at) { emit({0x48,0x8d,0x35}); displacement(at); };
+        id(0); emit({0xbe,0,0x20,0,0}); expect(pool, 1);
+        id(1); out(sizes); expect(stats, 0);
+        emit({0xbf,0,0,1,0}); expect(ssl, 1);
+        id(1); out(certs); expect(authorities, 0x8095f004);
+        id(1); emit({0xbe,1,0,0,0, 0xba,0,0,1,0, 0xb9,4,0,0,0}); expect(http, 1);
+        id(1); emit({0x31,0xf6, 0xba,3,0,0,0, 0x31,0xc9}); expect(tmpl, 2);
+        auto open_request = [&](uint32_t handle) {
+            id(2); out(0x4170);
+            emit({0x48,0x8d,0x15}); displacement(0x4180);
+            emit({0x31,0xc9}); expect(request, handle);
         };
+        auto transmit = [&](uint8_t handle, uint32_t result) {
+            id(handle); emit({0x31,0xf6, 0x31,0xd2}); expect(send, result);
+        };
+        open_request(3);
+        transmit(3, 0x80431063); // disconnected, no HTTP response
+        id(3); out(code); expect(response, 0);
+        open_request(4);
+        id(4); expect(cancel, 0);
+        transmit(4, 0x817b1080);
+        id(4); expect(remove, 0);
+        id(1); expect(term, 0);
+        transmit(3, 0x817b1100); // the context retired its remaining request
+        id(1); expect(drop_ssl, 0);
+        id(1); expect(drop_pool, 0);
+        id(1); out(reach); expect(reachable, 0);
+        id(0x21); expect(load_module, 0);
+        emit({0x48,0x8d,0x3d}); displacement(0x4300);
+        emit({0xbe,0x58,0x0c,0,0}); expect(rudp, 0);
+        expect(rudp, 0x80770002);
+        id(0); expect(handler, 0x80770022);
+        expect(end, 0);
+        expect(end, 0x80770001);
+        id(0x21); expect(unload_module, 0);
+        emit({0x8b,0x3d}); displacement(sizes);
+        emit({0x8b,0x35}); displacement(certs);
+        emit({0x8b,0x15}); displacement(code);
+        emit({0x8b,0x0d}); displacement(reach);
+        call(missing);
+        return elf;
+    }
+    if (platform) {
         constexpr uint64_t name_at = 0x4100, status_at = 0x4150;
         elf.put(status_at, UINT32_MAX);
         emit({0xbf,6,0,0,0, 0x48,0x8d,0x35}); displacement(name_at);
@@ -849,7 +919,7 @@ int main(int argc, char** argv) try {
     if (overlap) mode = "dependencies";
     if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
         mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled &&
-        mode != "core" && mode != "platform" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+        mode != "core" && mode != "platform" && mode != "offline" && mode != "clock" && mode != "timeout" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

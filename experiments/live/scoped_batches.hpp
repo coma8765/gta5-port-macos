@@ -258,7 +258,7 @@ inline constexpr BatchImport batch_imports[] = {
 // end of its 16-byte callback slots before installing any of these pairs.
 inline constexpr auto batch_first = traps + 3 * page + 0xc00;
 inline constexpr auto batch_end = batch_first + 2 * std::size(batch_imports);
-static_assert(batch_end <= traps + 4 * page);
+static_assert(batch_end <= extended_first);
 
 struct ScopedBatches {
     std::tuple<services::Batch1, services::Batch2, services::Batch3,

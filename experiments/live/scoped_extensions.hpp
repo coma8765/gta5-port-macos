@@ -4,9 +4,10 @@
 #include "services/scoped_libc_runtime.hpp"
 #include "services/scoped_media.hpp"
 #include "services/scoped_network.hpp"
+#include "services/scoped_optional.hpp"
 
 namespace ps5::runtime::live_profile {
-enum class ExtendedService { network, media, json, fiber, kernel, libc };
+enum class ExtendedService { network, media, json, fiber, kernel, libc, web, optional };
 struct ExtendedImport {
     std::string_view module, library, nid;
     ExtendedService service;
@@ -15,7 +16,7 @@ struct ExtendedImport {
 inline constexpr auto extended_imports = [] {
     using namespace services;
     using enum ExtendedService;
-    std::array<ExtendedImport, 161> calls{};
+    std::array<ExtendedImport, 209> calls{};
     size_t i = 0;
     auto add = [&](std::string_view module, std::string_view library, const auto& ids,
                    ExtendedService service, uint32_t gate = 0) {
@@ -38,25 +39,32 @@ inline constexpr auto extended_imports = [] {
     add("libSceNpWebApi2.prx","libSceNpWebApi2",media_web_nids,media);
     add("libSceNpTrophy2.prx","libSceNpTrophy2",media_trophy_nids,media,0x110);
     add("libSceNpGameIntent.prx","libSceNpGameIntent",media_intent_nids,media);
+    add("libSceNet.prx","libSceNet",scoped_net_extra_nids,network);
+    add("libSceHttp2.prx","libSceHttp2",scoped_http2_nids,web);
+    add("libSceSsl.prx","libSceSsl",scoped_ssl_nids,web);
+    add("libSceRudp.prx","libSceRudp",scoped_rudp_nids,optional,0x21);
     if (i != calls.size()) throw "incomplete scoped catalog";
     return calls;
 }();
-inline constexpr auto extended_end = web_model_end + 2*extended_imports.size();
-static_assert(extended_end <= traps + 3*page);
+// Reserve the last 256 two-byte slots after the batched services. Both
+// tables have a compile-time bound, independent of the web model count.
+inline constexpr auto extended_first = traps + 3*page + 0xe00;
+inline constexpr auto extended_end = extended_first + 2*extended_imports.size();
+static_assert(extended_end <= traps + 4*page);
 // The scoped runtime cannot return guest vtables or enter the C++ unwinder.
 // Keep these diagnostics as non-returning traps even on a direct guest call.
 inline constexpr bool extended_terminal(uint64_t pc) {
-    if (pc < web_model_end || pc >= extended_end || (pc & 1)) return false;
-    const auto& call = extended_imports[(pc-web_model_end)/2];
+    if (pc < extended_first || pc >= extended_end || (pc & 1)) return false;
+    const auto& call = extended_imports[(pc-extended_first)/2];
     if (call.service != ExtendedService::libc) return false;
     constexpr std::array<std::string_view,5> stops{
         "hEQ2Yi4PJXA", "P8F2oavZXtY", "bRujIheWlB0", "V23qt24VPVs", "3cUUypQzMiI"};
     return std::ranges::count(stops, call.nid) != 0;
 }
 inline const ExtendedImport& extended_import(uint64_t pc, std::string_view module, std::string_view nid) {
-    if (pc < web_model_end || pc >= extended_end || (pc & 1))
+    if (pc < extended_first || pc >= extended_end || (pc & 1))
         throw std::runtime_error("invalid_extended_slot");
-    const auto& call = extended_imports[(pc-web_model_end)/2];
+    const auto& call = extended_imports[(pc-extended_first)/2];
     if (module != call.module || nid != call.nid) throw std::runtime_error("invalid_extended_binding");
     return call;
 }

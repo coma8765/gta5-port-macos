@@ -21,9 +21,52 @@ struct Memory final : cpu::GuestMemory {
         return cpu::CopyResult::ok;
     }
 };
+
+void ssl_queries() {
+    // No authorities, peer certificates or name tokens are issued offline.
+    Memory m;
+    services::ScopedWeb web;
+    const auto& [stats, ca, release, issuer, subject, free_name, count, entry, serial, pem] = services::scoped_ssl_nids;
+    const auto init = services::scoped_web_nids[2], term = services::scoped_web_nids[3];
+    constexpr uint32_t invalid = 0x8095f007, context = 0x8095f006, arg = 0x8095177a;
+    auto call = [&](std::string_view nid, uint64_t id, uint64_t token = 0) {
+        return web.dispatch(nid, m, {.rdi=id, .rsi=token, .rdx=64, .rcx=128});
+    };
+    constexpr uint64_t budget = 0x100002000ull, end = 8192, last = end - 32;
+    m.data.fill(0xaa);
+    check(call(stats, 1, last) == context && m.data[last-1] == 0xaa);
+    check(std::all_of(m.data.begin()+last, m.data.end(), [](auto b) { return !b; }));
+    check(call(ca, 1) == context && call(init, budget) == 1 && call(init, 4096) == 2);
+    check(!call(stats, 1, last));
+    std::array<uint64_t, 4> result{};
+    check(services::scoped_io::get(m, last, result) && result == std::array<uint64_t, 4>{budget});
+    check(!call(stats, 2, last));
+    check(services::scoped_io::get(m, last, result) && result == std::array<uint64_t, 4>{4096});
+    m.data.fill(0xaa);
+    const auto original = m.data;
+    for (auto p : std::array<uint64_t, 3>{0, end-23, UINT64_MAX}) {
+        check(call(ca, 1, p) == invalid && call(release, 1, p) == arg);
+        check(call(stats, 1, p) == invalid && call(stats, 99, p) == invalid);
+    }
+    check(call(stats, 1, last+1) == invalid);
+    for (auto nid : {subject, issuer}) check(!call(nid, 1) && !call(nid, 1, 123) && !call(nid, 99, 123));
+    for (auto nid : {count, entry, serial, pem}) {
+        check(call(nid, 1) == invalid && call(nid, 1, 123) == invalid && call(nid, 99, 123) == context);
+    }
+    check(call(free_name, 1) == invalid && !call(free_name, 1, 123) && m.data == original);
+    check(call(ca, 1, end-24) == 0x8095f004 && m.data[end-25] == 0xaa);
+    check(std::all_of(m.data.end()-24, m.data.end(), [](auto b) { return !b; }));
+    check(!call(release, 1, end-24) && !call(term, 1));
+    m.data.fill(0xaa);
+    check(call(ca, 1, 32) == context && call(free_name, 1, 123) == context && m.data == original);
+    check(!call(release, 1, 32) && m.data[31] == 0xaa && m.data[56] == 0xaa);
+    check(std::all_of(m.data.begin()+32, m.data.begin()+56, [](auto b) { return !b; }));
+    check(!call(stats, 2, last) && !call(term, 2) && call(init, budget) == 3);
+}
 }
 
 int main() {
+    ssl_queries();
     constexpr std::array<std::string_view, 24> imports{
         "dgJBaeJnGpo", "K7RlrTkI-mw", "hdpVEUDFW3s", "0K1yQ6Lv-Yc",
         "A9cVMUtEp4Y", "Ik-KpLTlf7Q", "0gYjPTR-6cY", "4I8vEpuEhZ8", "3JCe3lCbQ8A", "YiBUtz-pGkc",

@@ -5,14 +5,16 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 
 namespace ps5::services {
 // ps5rs data/stubs/by_library/libSceNpManager.txt
-inline constexpr std::array<std::string_view, 12> scoped_np_manager_nids{
+inline constexpr std::array<std::string_view, 13> scoped_np_manager_nids{
     "3Zl8BePTh9Y", "GpLQDNKICac", "KfGZg2y73oM", "O80NrhUOPGY", "Oad3rvY-NJQ",
-    "P6piso307SE", "S7QTn72PrDw", "VgYczPGB5ss", "XDncXQIJUSk", "rbknaUjpqWo", "qQJfO8HAiaY", "cRILAEvn+9M"
+    "P6piso307SE", "S7QTn72PrDw", "VgYczPGB5ss", "XDncXQIJUSk", "rbknaUjpqWo", "qQJfO8HAiaY", "cRILAEvn+9M",
+    "e-ZuhGEoeC4" // sceNpGetNpReachabilityState
 };
 
 // AnyPS5 7251c7a8 libSceNpManager/Export.cpp, signed-out synchronous
@@ -119,7 +121,8 @@ public:
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         const auto& [check_callback, create, reachable, check_premium, signed_up, notify,
-                     remove, user_by_account, online_id, account_id, register_callback, remove_reach] = scoped_np_manager_nids;
+                     remove, user_by_account, online_id, account_id, register_callback, remove_reach,
+                     reachability_state] = scoped_np_manager_nids;
         if (nid == register_callback) return register_state(r.rdi, r.rsi);
         if (nid == remove_reach) {
             if (!reachability.target) return absent;
@@ -128,9 +131,12 @@ public:
         }
         if (nid == check_callback) return 0; // Guest delivery runs in the live dispatcher.
         if (nid == notify) return premium(memory, r.rdi, true);
-        if (nid == signed_up) {
-            const std::array<uint8_t, 1> no{};
-            return r.rsi && memory.write(r.rsi, no) == cpu::CopyResult::ok ? 0 : invalid;
+        if (nid == signed_up || nid == reachability_state) {
+            // Export.cpp:1240. Unavailable is a 32-bit enum, signed-up is a byte.
+            const std::array<uint8_t, 4> zero{};
+            const auto size = nid == signed_up ? 1u : 4u;
+            return r.rsi && r.rsi <= UINT64_MAX - (size - 1) &&
+                   memory.write(r.rsi, std::span(zero).first(size)) == cpu::CopyResult::ok ? 0 : invalid;
         }
         if (nid == user_by_account) return r.rdi && r.rsi ? signed_out : invalid;
         const auto id = uint32_t(r.rdi);

@@ -81,6 +81,16 @@ def check(build, fixture, folder):
     assert current['nid'] == 'BBBBBBBBBBB', current
     assert current['args'][:4] == [int.from_bytes(b'PS5\0', 'little'), 0, 13, 0x20001], current
 
+    # The guest branches on disconnected, cancelled and stale sends before
+    # reporting the pool budget, absent authorities, HTTP status and reachability.
+    offline = folder / 'offline'
+    subprocess.run([fixture, offline, '1', 'offline'], check=True)
+    worker, _ = prepare(offline)
+    current, history, _ = run(worker, offline, 25)
+    assert current['nid'] == 'BBBBBBBBBBB' and current['args'][:4] == [8192, 0, 0, 0], current
+    assert [row['result'] for row in history if row['nid'] == 'rbqZig38AT8'] == [
+        0x80431063, 0x817b1080, 0x817b1100], history
+
     expected = {game: run(build / 'ps5_live', game, count, reference=True)
                 for game, count in games.items()}
     with ThreadPoolExecutor(max_workers=2) as pool:
