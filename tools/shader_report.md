@@ -35,6 +35,19 @@ was readable. Inspect each run's `status` before comparing results.
   `before_first_draw`. Check `session_stop` separately for a host stop such
   as a deadline. Legacy logs without the new completion records cannot prove
   a live draw. The analyzer's `--live-index` describes historical inputs only.
+* `cancelled_publication` identifies a final frame interrupted by session
+  cancellation. Its lookups count as attempts. It contributes no completed draws
+  or frame waits. This requires a single unfinished lookup sequence, a
+  terminal `publish` cancellation, an executed graphics session reporting
+  cancellation, matching queue statistics, no unrecovered failures and a
+  renderer end marker. Earlier completed frames remain observable. Inspect
+  each launch separately. Combining terminal session reports is invalid.
+* `indexed_flips` counts retired indexed surfaces separately. A session can
+  reach the indexed renderer while the shader report still says
+  `stopped_before_draw`. The latter describes the `RT_SHADER_FRAME` path
+  only. A missing counter stays null. Neither counter proves presentation.
+  Before guest execution, `ambiguous_dependency` and `scoped_mapping_overlap`
+  identify loader stops in `session_stop`.
 * Compare `completed_draws` and `frames` over matching workloads. A warm
   restart with `lookups.restored` used the store. `lookups.prepared`
   identifies the configured index. `lookups.memory` is reuse of entries
