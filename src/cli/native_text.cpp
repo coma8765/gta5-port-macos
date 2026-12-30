@@ -1,3 +1,4 @@
+#include "provider_catalog.hpp"
 #include "runtime/native_callbacks.hpp"
 #include "runtime/native_seeds.hpp"
 
@@ -54,7 +55,8 @@ void write_libraries(Outputs& out, const char* dir, const ps5::content::Tree& tr
     out.directory = dir;
     std::ostringstream manifest;
     manifest << R"({"version":1,"libraries":[)";
-    ps5::runtime::native_libraries(tree, main, [&](size_t index, const auto& text, const auto& tables) {
+    ps5::runtime::native_libraries(tree, main, ps5::runtime::live_profile::session_catalog,
+                                  [&](size_t index, const auto& text, const auto& tables) {
         const auto& range = text.single_range();
         const auto prefix = std::string(dir) + "/" + std::to_string(index);
         out.write(prefix + ".image", range.bytes);

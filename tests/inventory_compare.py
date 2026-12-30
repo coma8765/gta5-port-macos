@@ -200,12 +200,19 @@ with tempfile.TemporaryDirectory() as scratch:
 
     # The TLS control page is always reserved. Graphics defaults depend
     # on whether the corresponding runtime service was selected.
+    bank, spacing, extent = 0x51000000, 2 << 20, 12 * 0x4000
+    banks = ("defaults_public", "defaults_internal", "agc_public", "agc_internal")
+    span = (len(banks) - 1) * spacing + extent
     for agc in (False, True):
-        added_segments((0x51000000, page, 6), (0x60000000, page, 6), agc=agc)
+        added_segments((bank, span, 6), (0x60000000, page, 6), agc=agc)
         layout = startup("mappings", "scoped_mapping_overlap", mappings=True)["mappings"]
-        hits = layout["default"]["conflicts"]
-        labels = {s["reservation"] for h in hits for s in (h["left"], h["right"]) if "reservation" in s}
-        assert labels == ({"main_tls", "defaults_public"} if agc else {"main_tls"}), hits
+        expected = dict.fromkeys(banks, extent) if agc else {}
+        expected["main_tls"] = page
+        for profile in ("default", "extended_mappings"):
+            hits = layout[profile]["conflicts"]
+            assert len(hits) == len(expected)
+            assert {s["reservation"]: h["overlap_bytes"] for h in hits
+                    for s in (h["left"], h["right"]) if "reservation" in s} == expected, hits
 
     added_segments(*[(primary + i * page, page, 6) for i in range(65)])
     layout = startup("mappings", "scoped_mapping_overlap", mappings=True)["mappings"]
@@ -278,9 +285,12 @@ with tempfile.TemporaryDirectory() as scratch:
     assert names_report.stderr.splitlines() == [b"MODULE 0 eboot.bin", b"MODULE 1 Media/Modules/guest.prx"]
     assert b"guest.prx" not in names_report.stdout and json.loads(names_report.stdout)["mappings"] == layout
 
+    # Reuse the public defaults NID for an ordinary guest export. The name
+    # alone must not activate the service.
+    init, public, internal = "23LRUSvYu1M", "2JtWUUiYBXs", "wRbq6ZjNop4"
+    large = native_library(dependency="inner", request=public)
     # Shift the file-backed LOADs past the leading BSS. Update e_entry,
     # program headers, pointer tags, the export and the import slot together.
-    large = native_library(dependency="inner")
     addresses = [24, 64 + 16, 64 + 56 + 16, 64 + 112 + 16, 768 + 512 + 48 + 8, 768 + 792]
     for offset in range(768, 768 + 240, 16):
         if struct.unpack_from("<Q", large, offset)[0] in (4, 5, 6, 12, 23):
@@ -288,26 +298,49 @@ with tempfile.TemporaryDirectory() as scratch:
     for offset in addresses:
         address, = struct.unpack_from("<Q", large, offset)
         struct.pack_into("<Q", large, offset, address + (16 << 20))
-    guest.write_bytes(with_segments(large, heap_loads, primary))
-    inner = guest.with_name("inner.prx")
-    inner.write_bytes(native_library(module="inner"))
-    layout = clean_layout(3, 9)
-    if extractor:
+
+    def check_libraries(loads, agc=None, *, eager=False, bundled=False):
+        inner = (libc if bundled else guest).with_name("inner.prx")
+        guest.write_bytes(with_segments(large.copy(), loads, primary))
+        request = dict(dependency="libSceAgc", request=agc, eager=eager) if agc else {}
+        inner.write_bytes(native_library(module="inner", export=public, **request))
+        layout = clean_layout(3, 6 + len(loads))
         # Both libraries export a function at RX + 1 and initialize at RX + 3.
         # Compare static addresses with the actual scoped providers, in import order.
         report = subprocess.run([probe, "--mappings", source], check=True, capture_output=True,
                                 env=dict(os.environ, PS5_IMPORT_REPORT="providers"), timeout=15)
         assert json.loads(report.stdout)["mappings"] == layout
         providers = [int(line.split()[-1]) for line in report.stderr.splitlines()]
-        libs = root / "libraries"
-        subprocess.run([*extractor, source, root / "main", "--libraries", libs], capture_output=True,
-                       check=True, timeout=15)
-        first, second = json.loads((libs / "manifest.json").read_text())["libraries"]
-        assert second["base"] - RX >= first["base"] - RX - (16 << 20)
-        assert providers[:2] == [first["base"] + 1, second["base"] + 1]
-        assert all(lib["entry"] == lib["base"] + 3 for lib in (first, second))
-        assert (libs / "2.callbacks").read_text() == f"{second['base'] - RX + DATA + 1016} rcx\n"
-    inner.unlink()
+        bias = providers[0] - 1 - RX - (16 << 20)
+        assert (providers[1] >= 1 << 32) == bundled
+        if extractor:
+            dest = Path(tempfile.mkdtemp(dir=root))
+            libs = dest / "libraries"
+            subprocess.run([*extractor, source, dest / "main", "--libraries", libs], capture_output=True,
+                           check=True, timeout=15)
+            images = json.loads((libs / "manifest.json").read_text())["libraries"]
+            assert len(images) == (1 if bundled else 2)
+            assert providers[:len(images)] == [lib["base"] + 1 for lib in images]
+            assert all(lib["entry"] == lib["base"] + 3 and lib["base"] - RX >= bias for lib in images)
+            if not agc:
+                assert (libs / "2.callbacks").read_text() == f"{images[1]['base'] - RX + DATA + 1016} rcx\n"
+        inner.unlink()
+        return bias
+
+    check_libraries(heap_loads)
+    # Only the second library requests AGC. Its init service leaves all four
+    # banks available to the first library, while either defaults call moves it.
+    covering = [(primary, span, 6)]
+    assert check_libraries(covering, init) == bank
+    assert check_libraries(covering, public, eager=True) == bank + span
+    assert check_libraries(covering, internal) == bank + span
+    # A selected support library can activate the banks without becoming
+    # part of the static application manifest.
+    assert check_libraries(covering, internal, bundled=True) == bank + span
+    # End exactly at the second bank. With defaults active the segment
+    # fills the gap after the first bank's final guard.
+    assert check_libraries([(primary, spacing, 6)], init) == bank
+    assert check_libraries([(primary, spacing - extent, 6)], public) == bank + extent
     # Even the lowest possible bias leaves this LOAD outside the application arena.
     guest.write_bytes(with_segments(native_library(), [(1 << 32, page, 6)], primary))
     assert startup("typed_plan", "native_placement_exhausted", mappings=True)["mappings"] is None

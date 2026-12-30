@@ -1,7 +1,6 @@
 #pragma once
 
-#include "provider_catalog.hpp"
-#include "startup_mapping.hpp"
+#include "scoped_providers.hpp"
 #include "services/scoped_agc.hpp"
 
 #include <algorithm>
@@ -21,6 +20,14 @@ inline bool needs_locale(const loader::Plan& plan) {
 
 inline constexpr std::array defaults_traps{user_trap + 68, user_trap + 70};
 
+inline bool needs_defaults(const loader::Plan& plan) {
+    return std::ranges::any_of(plan.bindings, [](const auto& b) {
+        return b.decision == loader::BindingDecision::bound && !b.deferred &&
+               b.selected && b.selected->identity.kind == loader::SymbolKind::function &&
+               scoped_value(b, nullptr) && std::ranges::count(defaults_traps, b.value);
+    });
+}
+
 inline void reserve_defaults(auto reserve) {
     // Defaults::map uses a descriptor, gap and five data/guard pairs.
     constexpr uint64_t extent = 12 * 0x4000;
@@ -29,6 +36,13 @@ inline void reserve_defaults(auto reserve) {
     add(services::Defaults::internal_base, "defaults_internal");
     add(services::ScopedAgc::public_base, "agc_public");
     add(services::ScopedAgc::internal_base, "agc_internal");
+}
+
+inline std::vector<loader::AddressRange> selected_reservations(const loader::Plan& plan) {
+    std::vector<loader::AddressRange> ranges;
+    if (needs_defaults(plan))
+        reserve_defaults([&](uint64_t start, uint64_t end, const char*) { ranges.push_back({start, end}); });
+    return ranges;
 }
 }
 }

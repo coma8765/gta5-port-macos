@@ -714,24 +714,52 @@ static void check_native_placement(const fs::path& root) {
     LinkOptions options;
     options.scoped_native = true;
     options.native_reservations = {{0x50000000, 0x51000000}};
-    const auto plan = build(files, options);
-    const auto memory = apply_plan(files, plan);
     auto discover = [&] {
-        return inspect_application_mappings("eboot.bin", reader(files), options.native_reservations);
+        return inspect_application_mappings("eboot.bin", reader(files), options);
     };
-    const auto images = discover();
-    check(images.size() == 3 && plan.modules.size() == 3 && plan.bindings.size() == 3);
-    check(images[0].bias == 0x800000 && images[1].bias == 0x51000000 && images[2].bias == 0x51002000);
-    for (size_t i = 0; i < images.size(); ++i)
-        check(images[i].name == plan.modules[i].name && images[i].bias == plan.modules[i].bias);
-    for (const auto& b : plan.bindings) {
-        const size_t caller = b.module == "eboot.bin" ? 0 : 1;
-        const auto address = images[caller + 1].callable(b.symbol.substr(0, 11) + "#D#A");
-        check(b.selected && b.selected->source == ProviderSource::guest &&
-              b.selected->address == address && b.value == address);
-        check_word(memory, images[caller].bias + b.offset, *address);
-    }
+    auto check_placement = [&](uint64_t first) {
+        std::set<std::string> reads;
+        const auto plan = plan_typed("eboot.bin", [&](std::string_view path) {
+            check(reads.emplace(path).second);
+            return reader(files)(path);
+        }, options);
+        const auto memory = apply_plan(files, plan);
+        const auto images = discover();
+        check(images.size() == 3 && plan.modules.size() == 3 && plan.bindings.size() == 3);
+        check(images[0].bias == 0x800000 && images[1].bias == first && images[2].bias == first + 0x2000);
+        for (size_t i = 0; i < images.size(); ++i)
+            check(images[i].name == plan.modules[i].name && images[i].bias == plan.modules[i].bias);
+        for (const auto& b : plan.bindings) {
+            const size_t caller = b.module == "eboot.bin" ? 0 : 1;
+            const auto address = images[caller + 1].callable(b.symbol.substr(0, 11) + "#D#A");
+            check(b.selected && b.selected->source == ProviderSource::guest &&
+                  b.selected->address == address && b.value == address);
+            check_word(memory, images[caller].bias + b.offset, *address);
+        }
+    };
+    check_placement(0x51000000);
+    options.selected_reservations = [](const Plan& plan) {
+        check(plan.bindings.size() == 3 && plan.bindings.back().selected);
+        return std::vector<AddressRange>{{0x51000000, 0x51030000}};
+    };
+    check_placement(0x51030000);
 
+    // Invalid policies must never leak provisional addresses or loop.
+    auto blocked_layout = [&](const std::string& reason) {
+        const auto blocked = build(files, options);
+        check(blocked.modules.empty() && blocked.bindings.empty() && blocked.blockers == Names{reason});
+        check(rejects(reason, discover));
+    };
+    options.selected_reservations = [](const Plan& plan) {
+        return std::vector<AddressRange>{{plan.modules[1].bias, plan.modules[1].bias + 0x1000}};
+    };
+    blocked_layout("unstable_native_placement");
+    options.selected_reservations = [](const Plan&) {
+        return std::vector<AddressRange>{{0x51000000, plugin_first}};
+    };
+    blocked_layout("native_placement_exhausted");
+
+    options.selected_reservations = nullptr;
     options.native_reservations.front().end = plugin_first;
     const auto failed = build(files, options);
     check(failed.modules.size() == 1 && !failed.blockers.empty() &&
