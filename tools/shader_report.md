@@ -58,9 +58,11 @@ was readable. Inspect each run's `status` before comparing results.
 * `presentation.first_presented` is true only for an explicit
   `WINDOW first_presented=1` from Metal. The final `WINDOW fps=...` record
   supplies `submitted` (window `frames`), `shown`, `completed`, `dropped` and
-  `failed`. A late callback during shutdown can confirm presentation after
-  the window reported zero shown frames. Missing evidence stays `null`,
-  including the entire `presentation` object for headless logs.
+  `failed`. A late callback can log the marker before or after the window
+  prints a snapshot with `shown=0`. The report keeps both values in either
+  order. A duplicate marker or a marker paired with `completed=0` is invalid.
+  Missing evidence stays `null`, including the entire `presentation` object
+  for headless logs.
   Newer logs split `dropped` into `dropped_occluded`
   (hidden preview), `dropped_closed`, `dropped_backpressure` (all presentation
   slots busy) and `dropped_no_drawable`. The four fields are absent in older

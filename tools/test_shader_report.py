@@ -57,15 +57,23 @@ class ShaderReportTests(unittest.TestCase):
         hidden = summary(["WINDOW fps=0.00 frames=1 shown=0 completed=0 dropped=1 failed=0"])
         self.assertEqual(hidden["presentation"], dict(first_presented=None, submitted=1, shown=0,
                                                        completed=0, dropped=1, failed=0))
-        pending = WINDOW.replace("shown=2", "shown=0")
-        late = summary([pending, "WINDOW first_presented=1"])["presentation"]
-        self.assertEqual((late["shown"], late["first_presented"]), (0, True))
-        with self.assertRaises(ValueError):
-            summary(["WINDOW first_presented=1", pending])
-        with self.assertRaises(ValueError):
-            summary([pending.replace("completed=3", "completed=0"), "WINDOW first_presented=1"])
-        with self.assertRaises(ValueError):
-            summary(["WINDOW first_presented=1"] * 2)
+
+    def test_late_presentation_preserves_snapshot_and_renderer_in_either_order(self):
+        marker = "WINDOW first_presented=1"
+        snapshot = "WINDOW fps=0.00 frames=1 shown=0 completed=1 dropped=0 failed=0"
+        expected = summary([DRAW, END])
+        expected["presentation"] = dict(first_presented=True, submitted=1, shown=0,
+                                        completed=1, dropped=0, failed=0)
+        for rows in ((marker, snapshot), (snapshot, marker)):
+            with self.subTest(rows=rows):
+                self.assertEqual(summary([DRAW, END, *rows]), expected)
+
+    def test_reject_duplicate_marker_or_marker_with_zero_completions(self):
+        marker = "WINDOW first_presented=1"
+        dropped = "WINDOW fps=0.00 frames=1 shown=0 completed=0 dropped=1 failed=0"
+        for rows in ((marker, dropped), (dropped, marker), (marker, marker), (marker, WINDOW, marker)):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                summary([DRAW, END, *rows])
 
     def test_fresh_request_join_and_cache_hits(self):
         report = summary([
