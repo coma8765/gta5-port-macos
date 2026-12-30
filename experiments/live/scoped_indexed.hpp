@@ -11,8 +11,22 @@
 #include "../gpu/offline_display.hpp"
 #include "scoped_release.hpp"
 
+#include <algorithm>
+
 namespace ps5::runtime::live_profile {
 namespace indexed_detail {
+inline auto with_translated_display_load(ScopedWriteSet& journal, gpu::TiledSurface surface,
+        std::span<const uint8_t> original, uint64_t mask, size_t mask_size, auto&& prepare) {
+    return with_display_load(journal,surface,original,mask,mask_size,[&](auto initial,bool overwrite) {
+        // A translated draw cannot prove full coverage. For this validated single-sample
+        // BGRA8 target without DCC, both clear words are zero. Clearing and preserving
+        // any CMASK tile agree if the entire journal snapshot is zero.
+        if (overwrite && !std::ranges::all_of(original, [](uint8_t b) { return b == 0; }))
+            throw std::runtime_error("unverified_indexed_color_load");
+        return prepare(initial);
+    });
+}
+
 inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedVideo& video, ScopedQueueRegisters& registers,
         const gpu::SubmissionCapture& capture, uint64_t descriptor, auto&& clock_ticks,
@@ -166,9 +180,7 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
     };
     auto display = [&](auto original) {
         if (!translated) return prepare_indexed_display(journal,surface,original,mask,mask_size,inputs);
-        return with_display_load(journal,surface,original,mask,mask_size,[&](auto initial,bool overwrite) {
-            // A translated shader provides no static opaque-coverage proof.
-            if (overwrite) throw std::runtime_error("unverified_indexed_color_load");
+        return with_translated_display_load(journal,surface,original,mask,mask_size,[&](auto initial) {
             return indexed_queue.display(*inventory,*mixed,journal,surface,initial,project);
         });
     };
