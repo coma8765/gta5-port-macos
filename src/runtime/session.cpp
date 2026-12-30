@@ -269,7 +269,7 @@ Event ThreadWaits::resume_timer() {
     return std::move(pending.event);
 }
 
-Event ThreadWaits::next(std::span<const Trap> traps) {
+Event ThreadWaits::next_impl(std::span<const Trap> traps, ServiceIndex* index) {
     for (;;) {
         if (session.cancelled()) throw std::runtime_error("cancelled");
         if (timers.empty()) break;
@@ -287,7 +287,7 @@ Event ThreadWaits::next(std::span<const Trap> traps) {
     saved_caller.reset();
     if (!retries) {
         if (!session.has_runnable()) throw std::runtime_error("scoped_workers_blocked");
-        return session.dispatch_impl(traps, 0, nullptr, nullptr, nullptr, timers.empty() ? nullptr : this);
+        return session.dispatch_impl(traps, 0, nullptr, index, nullptr, timers.empty() ? nullptr : this);
     }
     --retries;
     auto pending = resume_front();

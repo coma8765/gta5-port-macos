@@ -99,7 +99,7 @@ const char* outcome(uint32_t status) {
 
 ScopedPlugins::ScopedPlugins(cpu::Engine& cpu, const content::Tree& files, const loader::Plan& plan,
                              const PreparedStartup& prepared, const services::NativeObjects& objects,
-                             ServiceRegistry& registry, std::vector<Trap>& traps)
+                             ServiceRegistry& registry, ServiceIndex& traps)
     : engine(cpu), tree(files), base(plan), startup(prepared), objects(objects),
       providers(registry), allowed(traps) {
     const auto* report = std::getenv("PS5_IMPORT_REPORT");
@@ -111,7 +111,7 @@ ScopedPlugins::ScopedPlugins(cpu::Engine& cpu, const content::Tree& files, const
         })) return;
     static_assert(finished + 1 < callbacks + page);
     install(engine, stub, "invalid_plugin_stub");
-    allowed.push_back({finished, finished + 1});
+    allowed.insert({finished, finished + 1});
 }
 
 void ScopedPlugins::record(std::string_view nid, unsigned thread, uint64_t caller, uint64_t event,
@@ -253,7 +253,6 @@ void ScopedPlugins::map(Image& image, const NativeDependencies& files) {
 void ScopedPlugins::install_traps(Image& image, const Targets& targets) {
     // Existing services keep their original callback bridges. Only new
     // qualified imports can extend the session's permitted trap set.
-    allowed.reserve(allowed.size() + targets.size());
     for (const auto& [pc, b] : targets) {
         bool publish = false;
         if (!b->deferred) {
@@ -285,9 +284,9 @@ void ScopedPlugins::install_traps(Image& image, const Targets& targets) {
                 publish = true;
             }
         }
-        if (!extra_traps[pc]++) allowed.push_back({pc, pc + 1});
         image.targets.emplace(pc, b);
-        // Account for this slot before writing so rollback can release it.
+        // Account for this slot before publication so rollback can release it.
+        if (!extra_traps[pc]++) allowed.insert({pc, pc + 1});
         if (publish) engine.write(pc, scoped_detail::service_stub(pc));
     }
 }
@@ -297,7 +296,7 @@ void ScopedPlugins::release(uint32_t handle) {
     for (const auto& [pc, b] : image.targets) {
         if (startup.targets.contains(pc) || --extra_traps.at(pc)) continue;
         extra_traps.erase(pc);
-        std::erase_if(allowed, [pc](Trap t) { return t.pc == pc; });
+        allowed.erase(pc);
         if (b->deferred) continue;
         const auto block = pc & ~(page - 1);
         if (extra_pages.contains(block) && !--extra_pages.at(block)) {

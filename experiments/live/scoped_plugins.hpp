@@ -2,7 +2,7 @@
 #include "profile.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/service_registry.hpp"
-#include "runtime/thread_waits.hpp"
+#include "runtime/service_index.hpp"
 #include "scoped_comparator.hpp"
 #include "services/native_objects.hpp"
 
@@ -38,7 +38,7 @@ public:
     struct Result { uint64_t event; uint32_t value; bool loading; };
 
     ScopedPlugins(cpu::Engine&, const content::Tree&, const loader::Plan&, const PreparedStartup&,
-                  const services::NativeObjects&, ServiceRegistry&, std::vector<Trap>&);
+                  const services::NativeObjects&, ServiceRegistry&, ServiceIndex&);
     Dispatch* executable(uint64_t pc);
     Dispatch* caller(unsigned thread, const cpu::Registers&, uint64_t pc);
     std::optional<uint32_t> request(std::string_view nid, unsigned thread, const cpu::Registers&,
@@ -64,7 +64,7 @@ private:
     const PreparedStartup& startup;
     const services::NativeObjects& objects;
     ServiceRegistry& providers;
-    std::vector<Trap>& allowed;
+    ServiceIndex& allowed;
     std::map<uint32_t, Image> images;
     std::optional<Frame> frame;
     uint32_t next{1};

@@ -1,4 +1,5 @@
 #include "scoped_schedule.hpp"
+#include "runtime/service_index.hpp"
 #include "services/progression.hpp"
 #include "services/scoped_equeue.hpp"
 #include "services/guest_clock.hpp"
@@ -275,9 +276,10 @@ int main() try {
     runtime::Session session(*engine, std::array{parent}, 64, 16,
                              std::chrono::steady_clock::now() + std::chrono::seconds(2));
     ScopedSchedule schedule(session, kernel, {parent, parent_fs, data, data + page}, bridge, data + 320);
-    const std::array traps{runtime::Trap{parent_pc, parent_pc + 1},
-                           runtime::Trap{parent_pc + 1, parent_pc + 2},
-                           runtime::Trap{ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1}};
+    runtime::ServiceIndex traps;
+    traps.insert({parent_pc, parent_pc + 1});
+    traps.insert({parent_pc + 1, parent_pc + 2});
+    traps.insert({ScopedWorkers::return_trap, ScopedWorkers::return_trap + 1});
     std::atomic_bool stop{};
     session.bind_cancellation(stop);
     auto expect_cancel = [&] {

@@ -23,15 +23,13 @@ static_assert(!std::is_copy_constructible_v<Session> && !std::is_copy_assignable
 using Clock = std::chrono::steady_clock;
 namespace cpu = ps5::cpu;
 
-struct LateEngine final : cpu::Engine {
-    explicit LateEngine(cpu::Reason result) : result(result) {}
-    cpu::Reason result;
-    bool cancelled{};
+struct ExitEngine final : cpu::Engine {
+    cpu::Exit result{};
+    bool late{}, cancelled{};
 
     cpu::Exit run(unsigned, uint64_t, Clock::time_point deadline, uint64_t) override {
-        std::this_thread::sleep_until(deadline);
-        return {result, {.rip = 0x401234, .rax = 42}, result == cpu::Reason::service ? "int3" : "",
-                0x401233};
+        if (late) std::this_thread::sleep_until(deadline);
+        return result;
     }
     bool began_execution() const override { return false; }
     void cancel() override { cancelled = true; }
@@ -47,13 +45,40 @@ struct LateEngine final : cpu::Engine {
 void late_exits() {
     constexpr Trap allowed[]{{0x401233, 0x401234}};
     for (auto reason : {cpu::Reason::service, cpu::Reason::stopped}) {
-        LateEngine engine(reason);
+        ExitEngine engine;
+        engine.late = true;
+        engine.result = {reason, {.rip = 0x401234, .rax = 42}, reason == cpu::Reason::service ? "int3" : "",
+                         0x401233};
         Session session(engine, std::array{7u, 8u}, 10, 2,
                         Clock::now() + std::chrono::milliseconds(30));
         auto [thread, exit] = session.dispatch(allowed, reason == cpu::Reason::stopped ? 0x401234 : 0);
         check(engine.cancelled && exit.reason == cpu::Reason::cancelled && exit.detail == "deadline" &&
               thread == 7 && exit.state.rip == 0x401234 && exit.state.rax == 42, "late exit");
     }
+}
+
+void indexed_wait_controls() {
+    using cpu::Reason;
+    constexpr uint64_t pc = 0x400000;
+    constexpr Trap traps[]{{pc, pc + 1}, {pc + 1, pc + 3}, {pc + 1, pc + 2}};
+    ServiceIndex index;
+    for (auto trap : traps) index.insert(trap);
+    auto verify = [&](uint64_t trap, uint64_t rip, const char* detail, Reason reason, std::string_view expected) {
+        for (bool indexed : {false, true}) {
+            ExitEngine engine;
+            engine.result = {Reason::service, {.rip = rip, .rax = 42}, detail, trap};
+            Session session(engine, std::array{7u}, 1, 4, Clock::now() + std::chrono::seconds(1));
+            const auto [thread, exit] = indexed ? session.waits.next(index) : session.waits.next(traps);
+            check(thread == 7 && session.ticks() == 1 && exit.reason == reason && exit.detail == expected &&
+                  exit.trap_pc == trap && exit.state.rip == rip && exit.state.rax == 42 &&
+                  engine.cancelled == (reason == Reason::fault), indexed ? "indexed wait" : "linear wait");
+        }
+    };
+    verify(pc, pc + 1, "int3", Reason::service, "int3");
+    verify(pc + 2, pc + 3, "int3", Reason::fault, "unknown_service");
+    verify(pc + 1, pc + 2, "int3", Reason::fault, "invalid_resume_pc"); // First duplicate wins.
+    verify(pc, pc + 2, "int3", Reason::fault, "invalid_resume_pc");
+    verify(pc, pc + 1, "int", Reason::fault, "unknown_service");
 }
 
 void scheduling_controls() {
@@ -262,6 +287,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     late_exits();
+    indexed_wait_controls();
     scheduling_controls();
     dispatch_controls();
     indexed_dispatch_controls();

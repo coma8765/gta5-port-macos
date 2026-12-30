@@ -20,6 +20,7 @@ struct Event {
 };
 
 class Session;
+class ServiceIndex;
 // A stopped import belongs to exactly one session. Serialized handoffs
 // resume it directly, cooperative waits retry it after notification.
 class ThreadWaits {
@@ -40,6 +41,7 @@ class ThreadWaits {
     }
     Pending resume_front();
     Event resume_timer();
+    Event next_impl(std::span<const Trap>, ServiceIndex*);
     std::span<const unsigned> runnable_threads() const;
 public:
     ThreadWaits(const ThreadWaits&) = delete;
@@ -66,7 +68,8 @@ public:
     }
 
     bool delay(const Event&, uint64_t caller, uint64_t micros);
-    Event next(std::span<const Trap>);
+    Event next(std::span<const Trap> traps) { return next_impl(traps, nullptr); }
+    Event next(ServiceIndex& index) { return next_impl({}, &index); }
     uint32_t serialized_wait(const Event& event, uint64_t caller, auto&& attempt) {
         // Directed handoffs keep the parent suspended. Only the current
         // import may resume here, never dispatch another guest recursively.
