@@ -907,37 +907,6 @@ std::optional<unsigned> launch(cpu::Engine& engine, const PreparedStartup& start
     dispatch(thread, 0);
     return {};
 }
-
-void attempt(Result& result, const loader::Reader& read, const loader::LinkOptions& options,
-             Limits limits, Clock::time_point deadline) {
-    auto interrupted = [&] {
-        if (limits.cancel.stop_requested()) result.reason = "cancelled";
-        else if (Clock::now() >= deadline) result.reason = "deadline";
-        else return false;
-        return true;
-    };
-    if (interrupted()) return;
-    // Snapshot each module once. Map exactly the bytes used for planning,
-    // even if the reader changes or a path reappears in the dependency graph.
-    GeneratedImages files;
-    auto plan = loader::plan_typed(result.module, [&](std::string_view name)
-                                  -> std::optional<std::vector<uint8_t>> {
-        if (interrupted()) return std::nullopt;
-        if (auto it = files.find(name); it != files.end()) return it->second;
-        auto file = read(name);
-        if (file) files.emplace(name, *file);
-        return file;
-    }, options);
-    if (interrupted()) return;
-    if (auto blockers = startup_blockers(plan); !blockers.empty()) {
-        result.reason = blockers.front();
-        return;
-    }
-    auto engine = cpu::unicorn();
-    result.stage = "mapping";
-    auto startup = prepare_generated(*engine, plan, files, std::array{result.module});
-    if (!interrupted()) run_prepared(*engine, startup, result, limits, deadline);
-}
 }
 
 void Result::snapshot_attempt(cpu::GuestMemory& memory, gpu::Origin origin, gpu::Address pc,
@@ -977,21 +946,5 @@ unsigned start_generated(cpu::Engine& engine, const GeneratedImages& files,
         return *id;
     throw std::runtime_error(result.in_initializer ? "initializer_failed:" + result.reason
                                                   : result.reason);
-}
-
-Result run_generated(std::string entry, const loader::Reader& read,
-                     const loader::LinkOptions& options, Limits limits) {
-    using namespace std::chrono;
-    auto start = Clock::now();
-    Result result;
-    result.module = std::move(entry);
-    try {
-        auto timeout = std::clamp(limits.timeout, milliseconds::zero(), milliseconds(5000));
-        attempt(result, read, options, limits, start + timeout);
-    } catch (const std::exception& error) {
-        result.reason = error.what();
-    }
-    result.elapsed_us = duration_cast<microseconds>(Clock::now() - start).count();
-    return result;
 }
 }

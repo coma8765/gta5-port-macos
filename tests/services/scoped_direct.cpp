@@ -69,9 +69,9 @@ void startup_allocations() {
     check(!selected(false, {}));
     check(!selected(true, {"--extended-mappings"}));
     check(!selected(true, {"--large-mappings"}));
-    check(!selected(true, {"--checkpoint-load", "previous"}));
-    check(!selected(true, {"--checkpoint-save", "next", "--checkpoint-after-init"}));
-    check(!selected(true, {"--checkpoint-observe-from", "1"}));
+    check(selected(true, {"--native-checkpoint", "--checkpoint-load", "previous"}));
+    check(selected(true, {"--native-checkpoint", "--checkpoint-save", "next", "--checkpoint-after-init"}));
+    check(selected(true, {"--checkpoint-observe-from", "1"}));
 }
 
 void large_allocations() {

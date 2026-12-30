@@ -44,7 +44,7 @@ void expect_rejected(auto&& operation, const char* label) {
 }
 
 void exercise_real_engine() {
-    auto engine = cpu::unicorn();
+    auto engine = cpu::preparation_engine();
     engine->map(base, 4 * 1024 * 1024, 6);
     engine->protect_data(base, 4 * 1024 * 1024, 6);
     put(*engine, dcb, std::array<uint64_t, 7>{base, top, cursor, top - 0x3000, 0, 0, 0});

@@ -29,8 +29,8 @@ def report(warm=False, blocks=5, charges=17, sequence=30):
     if warm:
         summary.update(qualification_cache="hit")
     # A qualification engine cannot prove guest execution.
-    return ("CPU_BACKEND fexcore\nARM_NATIVE 30 8 3 19 7 1 0 15 99\n" +
-            json.dumps(summary, indent=2) + "\nCPU_BACKEND fexcore\n" +
+    return ("CPU_BACKEND native-arm64\nARM_NATIVE 30 8 3 19 7 1 0 15 99\n" +
+            json.dumps(summary, indent=2) + "\nCPU_BACKEND native-arm64\n" +
             f"ARM_NATIVE {sequence} 8 3 {charges} {blocks} 1 0 27 98\n")
 
 

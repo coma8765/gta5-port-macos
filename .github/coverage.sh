@@ -23,7 +23,9 @@ if grep -Fxq cpu.cold_capability "$build/selected.txt"; then
   LLVM_PROFILE_FILE="$out/raw/%m.profraw" ctest --test-dir "$build" -V \
     -R '^cpu[.]cold_capability$' --no-tests=error | tee "$out/capability.log"
   if grep -Fq 'simulated=0 supported=0 native=unavailable checked_charges=15' "$out/capability.log"; then
-    grep -E '^(cpu[.]cold_|runtime[.]cold_waits$)' "$scripts/physical-tests.txt" > "$out/native-only.txt"
+    # Read the instrumented revision's manifest. Some older sessions used
+    # reference controls and still run on hosts without a native JIT.
+    grep -E '^(cpu[.]cold_|runtime[.](cold_waits$|session_|scoped_))' .github/physical-tests.txt > "$out/native-only.txt"
     grep -Fx -f "$out/native-only.txt" "$build/selected.txt" > "$out/excluded.txt" || true
     grep -Fxv -f "$out/native-only.txt" "$build/selected.txt" > "$build/instrumented.txt"
     mv "$build/instrumented.txt" "$build/selected.txt"

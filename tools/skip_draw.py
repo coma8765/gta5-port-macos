@@ -14,8 +14,8 @@ def require_native(log, sequence):
     from arm_runtime_criteria import coverage
     lines = log.splitlines()
     start = next((i for i in reversed(range(len(lines))) if lines[i].startswith("CPU_BACKEND ")), None)
-    if start is None or lines[start] != "CPU_BACKEND fexcore":
-        raise ValueError("Missing checked adapter")
+    if start is None or lines[start] != "CPU_BACKEND native-arm64":
+        raise ValueError("Missing native ARM64 backend")
     records = [s for s in lines[start:] if s.startswith(("ARM_NATIVE ", "ARM_OWNER ", "FEX_FRAME "))]
     expected = range(1, sequence + 1) if sequence else (0,)
     if sequence == 1 or len(records) != 3 * len(expected):

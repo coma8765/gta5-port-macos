@@ -37,7 +37,7 @@ def main(source, build, placement):
             p = subprocess.run(command + args, env=env, capture_output=True, text=True, timeout=180)
             wall = (perf_counter_ns() - start) / 1e6
             log = p.stderr
-            assert p.returncode == 1 and 'CPU_BACKEND fexcore' in log and 'CPU_BACKEND unicorn' not in log, log[-2000:]
+            assert p.returncode == 1 and 'CPU_BACKEND native-arm64' in log and 'CPU_BACKEND unicorn' not in log, log[-2000:]
             prebuild, = [json.loads(s.split(' ', 1)[1]) for s in log.splitlines() if s.startswith('ARM_PREBUILD ')]
             assert mode == 'warm' or prebuild['cache_hit'], prebuild
             info = json.loads(p.stdout)

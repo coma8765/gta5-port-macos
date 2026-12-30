@@ -391,6 +391,4 @@ public:
     }
 };
 
-// The caller must destroy the engine before its borrowed memory.
-std::unique_ptr<Engine> shared_unicorn(FexMemory&);
 }

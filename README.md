@@ -1,6 +1,12 @@
 # PS5 platform experiments for macOS
 
-The [platform plan](docs/legacy/plan/ps5-macos-platform/PLAN.md) now has a read-only application tree, a static process planner, a synthetic Unicorn runtime and generated Metal frames. The separate [5C Live experiment](docs/legacy/plan/ps5-macos-platform/STEP5C.md) also reaches the first libc call in the pinned ANIMAL WELL image.
+Live guest execution on Apple silicon starts in native ARM64 code.
+The standard Release build compiles code on first use. The optional
+[static build](docs/architecture/STATIC_COMPILATION_ARCHITECTURE.md)
+prepares a signed worker for a specific executable and its libraries.
+Both paths require an admitted ARM64 session before the first dispatch.
+Checked FEXCore and Unicorn handle fallback from that session. Standalone
+reference engines are reserved for synthetic controls and differential tests.
 
 See [interactive Metal playback](docs/legacy/live-window.md) for the window controls,
 trusted shader library setup and optional persistent store. Optimized windows
@@ -26,16 +32,24 @@ ctest --test-dir build --output-on-failure
 Fresh native Apple silicon Release builds include checked FEXCore by default.
 The first configure fetches the pinned FEX sources and builds them under
 `build/deps`. For offline configuration, pass `-DFEX_ROOT=/path/to/prefix`
-from `experiments/fex/build.sh`. Keep the Unicorn prerequisites below for
-fallback. Use `-DPS5_FEXCORE=OFF` for a legacy build. Existing CMake caches
-retain their previous choices. To upgrade one, pass `-DPS5_FEXCORE=ON
+from `experiments/fex/build.sh`. Live execution needs both checked FEXCore
+and Unicorn. A build without a usable ARM64 dispatcher can still prepare
+images and run independent controls. Existing CMake caches retain their previous choices. To upgrade one, pass `-DPS5_FEXCORE=ON
 -DPS5_FEX_CHECKED_IR=ON` and clear any stale prefix with `-DFEX_ROOT=`.
 
-The Python package supplies the independent synthetic startup test. On Apple silicon, the Release setup above builds the [checked Unicorn backend](experiments/jit-lock/README.md) from the pinned archive. It trains the ARM64 adapter on four generated CPU controls during the first build. Real-time execution selects native blocks, batching and the checked vector paths automatically. No extra runtime flags are required. Supply `-DPS5_UNICORN_ARCHIVE=/absolute/path/to/unicorn-2.1.4.tar.gz` for an existing archive. A build that only has prebuilt Unicorn headers and a library keeps using that external dependency.
+The Python package supplies the independent synthetic startup test. On Apple silicon, the Release setup above builds the [checked Unicorn backend](experiments/jit-lock/README.md) from the pinned archive. It trains the ARM64 adapter on four generated CPU controls during the first build. Supply `-DPS5_UNICORN_ARCHIVE=/absolute/path/to/unicorn-2.1.4.tar.gz` for an existing archive. A build that only has prebuilt Unicorn headers and a library keeps using that external dependency.
 
-On Apple Silicon, Automatic and `ps5_live IMAGE --execute-launch` use the [FEXCore ARM64 JIT](docs/legacy/fexcore.md) when the checked frontend is available. Unicorn handles fallback and remains available as a legacy backend.
+Automatic, scoped and staged launches all use native ARM64. A successful
+launch logs `CPU_BACKEND native-arm64` followed by `ARM_COLD_OWNER admitted=1`
+for first-touch compilation or `ARM_STATIC_OWNER admitted=1` for a generated
+program. Unavailable or mismatched programs stop before guest execution.
+Remove legacy CPU flags and environment overrides from launch scripts.
+The `--native-arm64` flag remains valid for scoped sessions.
 
-To disable automatic training use `-DPS5_CPU_AUTO_PGO=OFF`. To compare an externally installed Unicorn, use `-DPS5_OPTIMIZED_UNICORN=OFF -DUNICORN_ROOT=/path/to/prefix`. Check the selected library path in the CMake output. See [CPU profiling](docs/legacy/cpu-pgo.md) for manual training and [gameplay timing](docs/legacy/native-arm64-batching.md#gameplay-comparisons) for workload selection.
+To disable automatic training use `-DPS5_CPU_AUTO_PGO=OFF`. To supply
+an existing Unicorn library use `-DPS5_OPTIMIZED_UNICORN=OFF
+-DUNICORN_ROOT=/path/to/prefix`. Check the selected library path in the
+CMake output.
 
 After configuration, the default test suite needs no network, game files or public captures. For an existing wheel installation set `-DUNICORN_ROOT=/path/to/site-packages/unicorn`. Use `-DPS5_CPU=OFF` for static inspection and GPU tests alone. A missing Unicorn package omits its tests. Check the configure output and CTest test list before interpreting a run.
 
@@ -48,8 +62,6 @@ It does not enable playback. If FFmpeg is installed, CTest generates a stereo
 tone to exercise the optional decoder.
 
 See [5A and 5B evidence](docs/legacy/plan/ps5-macos-platform/STEP5AB.md) for the import correlations, remaining private blockers and generated CPU qualification. Run the serialized experiment without concurrent builds or tests.
-
-See the [SSH benchmark guide](docs/legacy/ssh-bench.md) to compare native Unicorn and the Rosetta helper on a dedicated Mac.
 
 ## Step 6 Live UI
 
@@ -129,6 +141,9 @@ diagnostics without a display.
 ### Inspect and launch
 
 **Open** selects a local directory or image and runs read-only inspection.
+The picker records the entry executable’s SHA-256 by default. If the loaded
+bytes have changed, the worker stops before guest execution and the picker
+asks you to open the source again.
 Try `build/fixtures/A` and press **Check** to see the static launch blockers.
 With the CPU and tests enabled, **Automatic** accepts a package or directory.
 **Prepare** validates session startup without guest dispatch. **Launch** opens
@@ -203,7 +218,10 @@ storage. Sparse views consume no backing. PRT undo stays capped at 256 MiB.
 Use `--extended-mappings` to retain the 3 GiB cap or `--large-mappings` for the full
 large profile. It looks for prepared shaders in
 `optimized/` beside the build directory unless given `--shader-library DIR`.
-Checkpoint runs retain their explicit mapping and shader settings.
+To save or restore a checkpoint, use a matching static worker with
+`--auto --native-checkpoint` and either `--checkpoint-load FILE` or
+`--checkpoint-save NEW_FILE --checkpoint-after-calls COUNT`. Saving
+continues the running session. Legacy reference-engine archives are unsupported.
 
 In the picker's Automatic window, the guest has fifteen minutes to complete
 its first frame. Each completed surface flip starts a fresh six-minute
@@ -255,8 +273,7 @@ For an interactive check, build `window_lifecycle_test` explicitly and run
 presentation before and after resize, close, and a second launch in the
 same process. The default CTest suite stays headless.
 
-For repeated debugging with `--execute-scoped`, see [saving and restoring
-guest checkpoints](docs/legacy/scoped-checkpoints.md). Add [runtime validation](docs/legacy/scoped-runtime-validation.md) to inspect failed imports, provider errors and the preceding 256 call attempts.
+Add [runtime validation](docs/legacy/scoped-runtime-validation.md) to inspect failed imports, provider errors and the preceding 256 call attempts.
 
 * **Fixtures** — `ctest --test-dir build -R fixture_digests -V` rebuilds in a fresh directory, checks ELF properties with llvm-readobj and compares every generated payload and manifest by SHA-256. See `build/fixtures/hashes.json`.
 * **Synthetic startup** — `ctest --test-dir build -R synthetic_startup -V` applies the C++ probe's segment plans and initial stack to fresh Unicorn instances in A → B → A order. A adds two integers. B uses a different load bias, a test wrapper, an initialized TLS word and a relocated pointer. INT3 marks a simulated import. B calls the resolved `fixture_error` export in `libfixture.so` and records the return value in the caller. The negative case replaces the export while leaving `service.bin` unchanged. Expected calls and register values are in [expected.json](tools/fixtures/expected.json). Test identifiers and the stack convention make no claim about the PS5 ABI.
@@ -268,10 +285,10 @@ guest checkpoints](docs/legacy/scoped-checkpoints.md). Add [runtime validation](
 
 On macOS, `build/ps5_bounded "$SOURCE" --json` keeps the original read-only
 baseline. It reports zero dispatches even when all imports are available.
-The separate Release experiment requires a complete build with tests, Unicorn
-and the exact image in the plan. Keep its reports local.
+The separate Release experiment requires a complete build with tests, the
+native ARM64 runtime and the exact image in the plan. Keep its reports local.
 
-For live rendering, `--execute-launch` defaults to real-time Metal. CPU selection is independent of the GPU protocol.
+For live rendering, `--execute-launch` defaults to real-time Metal. Both GPU protocols use the same native ARM64 dispatcher.
 Prepare the [shader library](docs/legacy/plan/animal-well-mvp/EXECUTION.md#default-metal-launch-and-legacy-verification)
 in `optimized/` beside the build directory or pass `--shader-library DIR`.
 The realtime Metal worker shares validated shader modules, reuses admitted
@@ -282,15 +299,6 @@ worker. This keeps frame lag, asynchronous GPU splitting and the CPU backend
 unchanged. Each `RT_FRAME` reports `worker_optimizations`.
 
 For the original verification flow use `--legacy-gpu-support`.
-For either GPU mode, put at most one CPU flag immediately after `--execute-launch`.
-Use `--unicorn` for the former default, or set `PS5_FEX_AUTO=0` before
-opening the app. Builds without the checked FEX frontend keep this path.
-In real time it uses [ARM64 batching](docs/legacy/native-arm64-batching.md)
-with instruction caching, register loops and string operations. Use
-`--experimental-arm64-batching` for the two checked byte loops alone,
-`--unset-experimental-arm64-batching` for the Unicorn control, or
-[`--experimental-rosetta`](docs/legacy/rosetta-cpu.md) for the isolated helper.
-All modes use Unicorn for other guest code.
 
 Real-time Metal defaults to asynchronous fills and blits plus one frame of
 CPU lead (`--experimental-frame-lag=1`, also spelled `--cross-frame`).
@@ -298,7 +306,6 @@ The guest can poll a virtual frame ticket before the GPU finishes. Access
 to pending data still waits. Use `--experimental-frame-lag=0` after the
 shader library arguments to wait for each frame while keeping asynchronous
 work within a frame. Use `--sync-gpu` to disable both optimizations.
-See the [SSH comparison instructions](docs/legacy/ssh-bench.md).
 
 ```sh
 build/ps5_live "$SOURCE" --prepare-launch

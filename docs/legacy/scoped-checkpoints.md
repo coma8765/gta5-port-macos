@@ -1,5 +1,8 @@
 # Scoped guest checkpoints
 
+> **Archived instructions**
+> The reference-engine archives and stop-on-save commands below are historical. Current checkpoints require a matching static worker and `--auto --native-checkpoint`. Saving continues execution. See the [current launcher instructions](../../README.md#reproduce-the-experiments).
+
 Use a local Release build of `ps5_live` with Unicorn 2.1.4 on Apple silicon.
 Use a fresh output path outside the repository. Treat the file as private game
 data. Anyone who can read it can read the guest's entire address space.

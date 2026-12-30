@@ -205,14 +205,10 @@ def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts
             raise RuntimeError(f'{why}\n{proc.stderr}')
 
     if reject:
-        arm, = rows('ARM_NATIVE')
-        fex, = rows('FEX_FRAME')
-        owner, = rows('ARM_OWNER')
-        require(arm[2:5] == [0, 0, 0] and arm[5] == arm[6] > 0 and arm[7] == 4*ROUNDS,
-                f'{reject} retired generated code or lost checked work')
-        require(owner[1] == 0 and owner[2] > 0 and fex[1:3] == [4*ROUNDS+1, 4*ROUNDS]
-                and fex[3] > 0 and not fex[19], f'{reject} did not use checked FEX')
-        require(rows('ARM_REGIONS') == [[1, 0, 0, 0]], f'{reject} executed a region')
+        stats, = [json.loads(line.removeprefix('FEX_STATS ')) for line in proc.stderr.splitlines()
+                  if line.startswith('FEX_STATS ')]
+        require(stats['dispatches'] == stats['native_instructions'] == stats['fallback_calls'] == 0,
+                f'{reject} dispatched without ARM admission')
         return
 
     def deltas(tag, count=11):
@@ -311,16 +307,15 @@ if __name__ == '__main__':
         if sys.argv[4:] not in ([], ['--dispatch-stats']):
             raise SystemExit('unexpected fixture generator flags')
         generators[sys.argv[1]](Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4:])
-    elif sys.argv[2:] == ['--static']:
-        run(sys.argv[1], static=True)
-        run(sys.argv[1], static=True, cuts=True)
-        run(sys.argv[1], reject='--wrong-image', static=True)
     elif sys.argv[2:] == ['--benchmark']:
         run(sys.argv[1], benchmark=True)
     else:
-        control = run(sys.argv[1])
-        run(sys.argv[1], cuts=True)
-        if run(sys.argv[1], transitions=True) != control:
-            raise RuntimeError('transition profiling changed guest work or dispatch')
-        run(sys.argv[1], reject='--split')
-        run(sys.argv[1], reject='--wrong-image')
+        static = sys.argv[2:] == ['--static']
+        control = run(sys.argv[1], static=static)
+        run(sys.argv[1], static=static, cuts=True)
+        if not static:
+            if run(sys.argv[1], transitions=True) != control:
+                raise RuntimeError('transition profiling changed guest work or dispatch')
+            run(sys.argv[1], reject='--split')
+        for case in ('--wrong-image', '--patch-before-start', '--reprepare'):
+            run(sys.argv[1], reject=case, static=static)

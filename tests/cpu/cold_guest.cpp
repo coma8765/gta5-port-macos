@@ -28,6 +28,16 @@ void verify(Engine& engine) {
     engine.map(base, 4096, 5);
     engine.write(base, image);
     auto thread = engine.create({.rip=base, .rdx=base+11, .rcx=5});
+    if (arm_native_active(engine)) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        try {
+            engine.run(thread, 128, limit);
+            throw std::runtime_error("unprepared first-touch owner dispatched");
+        } catch (const std::logic_error& error) {
+            if (std::string_view(error.what()) != "arm_program_not_admitted" || engine.began_execution()) throw;
+        }
+        if (!prepare_arm_session(engine, limit)) throw std::runtime_error("cold admission");
+    }
     for (unsigned trap : {12u, 16u}) {
         const auto result = engine.run(thread, 128, std::chrono::steady_clock::time_point::max());
         // SUB 1,1 sets ZF and PF. LAHF writes those bits and bit 1 to AH.
@@ -134,10 +144,11 @@ void exercise(Engine& cpu) {
 
 int main(int argc,char** argv) try {
     verify(*unicorn());
-    auto cpu=fexcore();
+    const bool exercise_native = argc==2 && std::string_view(argv[1])=="--exercise";
+    auto cpu = exercise_native ? native_arm64() : fexcore();
     verify(*cpu);
     cpu->profile_frame(1);
-    if (argc==2 && std::string_view(argv[1])=="--exercise") exercise(*cpu);
+    if (exercise_native) exercise(*cpu);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());

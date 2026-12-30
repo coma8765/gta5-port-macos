@@ -558,7 +558,24 @@ static void replace_translated_text() {
            next.state.rip == code + 3 && next.state.rax == 3, "stale_translation");
 }
 
+static void preparation_only() {
+    auto cpu = preparation_engine();
+    cpu->map(code, 4096, 5);
+    cpu->write(code, std::array<uint8_t, 1>{0xcc});
+    const auto id = cpu->create({.rip = code});
+    expect(!prepare_arm_session(*cpu, Clock::now() + 1s), "preparation engine admitted");
+    try {
+        cpu->run(id, 1, Clock::now() + 1s);
+    } catch (const std::logic_error& error) {
+        expect(std::string_view(error.what()) == "preparation_only" &&
+               !cpu->began_execution(), "preparation dispatch guard");
+        return;
+    }
+    throw std::runtime_error("preparation engine dispatched");
+}
+
 int main() try {
+    preparation_only();
     scoped_timestamps(*unicorn());
     if (fexcore_primary_available()) scoped_timestamps(*fexcore());
     clzero(*unicorn());

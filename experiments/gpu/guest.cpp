@@ -1,3 +1,4 @@
+#include "../../src/cpu/reference.hpp"
 #include "guest.hpp"
 
 #include <algorithm>

@@ -455,7 +455,7 @@ Report preflight(const std::filesystem::path& source, Request request, const loa
         descriptor(j, app);
         if (request == Request::inspect) {
 #ifdef __APPLE__
-            if (cold_selection_enabled() || static_selection_enabled()) {
+            if (pin_selected_executable()) {
                 const auto file = read_entry_snapshot(*tree, app.entry);
                 loader::inspect(file);
                 j << R"(,"executable_sha256":)";

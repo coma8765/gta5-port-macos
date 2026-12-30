@@ -41,7 +41,7 @@ def startup_coverage(log):
                 owner_runs=sample["owner_runs"], adapter_runs=sample["adapter_runs"])
 
 
-def score(report, log, returncode, *, warmup=False, require_coverage=False):
+def score(report, log, returncode, *, warmup=False, require_coverage=False, archived_baseline=None):
     if (returncode != 0 or report.get("executed") is not True or
             report.get("reason") != "submission_ready" or
             report.get("graphics_submission") != "graphics" or
@@ -55,17 +55,22 @@ def score(report, log, returncode, *, warmup=False, require_coverage=False):
         raise ValueError("missing or ambiguous qualification cache evidence")
     if not warmup and not re.search(r'^\s*"qualification_cache":\s*"hit"\s*,?$', log, re.M):
         raise ValueError("qualification cache miss")
-    if re.findall(r"^CPU_BACKEND (.+)$", log, re.M)[-1:] != ["fexcore"]:
-        raise ValueError("unexpected backend")
     counters = {}
     if require_coverage:
         counters = startup_coverage(log)
-        # Match coverage() and exclude engines used for CPU qualification.
-        log = log.rsplit("\nCPU_BACKEND ", 1)[-1]
-    line, = [s for s in log.splitlines() if s.startswith("ARM_NATIVE ")]
+    if archived_baseline is None:
+        lines = bench.native_log(log)
+    else:
+        # Only these offline archives predate the separate ARM64 owner marker.
+        # Their final engine must still prove it executed generated code.
+        _, marker, live = ("\n" + log).rpartition("\nCPU_BACKEND ")
+        if archived_baseline not in BASE_MODES or not marker or not live.startswith("fexcore\n"):
+            raise ValueError("unexpected archived baseline backend")
+        lines = live.splitlines()
+    line, = [s for s in lines if s.startswith("ARM_NATIVE ")]
     seq, probes, entries, charges, blocks, validations, rejected, fex, ticks = map(int, line.split()[1:])
-    if (seq or rejected or min(entries, blocks, validations) <= 0 or
-            min(probes, charges, fex, ticks) < 0):
+    if (seq or rejected or min(entries, charges, blocks, validations) <= 0 or
+            min(probes, fex, ticks) < 0):
         raise ValueError("invalid native execution evidence")
     return dict(command_words=report["command_words"], entries=entries, blocks=blocks,
                 fex_retired=fex, observed_packets=1, retired_submissions=0, rendered_frames=0,

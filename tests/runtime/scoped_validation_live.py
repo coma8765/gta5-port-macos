@@ -1,4 +1,4 @@
-"""Exercise the real scoped loader, providers and checkpoint retry with generated ELF files."""
+"""Exercise the real scoped loader, providers and native dispatch with generated ELF files."""
 import json
 import os
 from pathlib import Path
@@ -113,26 +113,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert all(row["thread"] == call["thread"] and row["nid"] == "8G2LB+A3rzg" and
                row["status"] == "returned" and row["result"] == 0 for row in history)
 
-    # A checked failure search emits one diagnostic. The second pass saves
-    # before the failing event and must not emit a duplicate or persist history.
-    state = root / "before.ps5state"
-    outputs, (discovered,) = run(guest, validate, "--checkpoint-before-failure",
-                                 "--checkpoint-save", state, status=0)
-    assert outputs[0] == baseline[0] and outputs[1]["reason"] == "checkpoint_saved"
-    assert discovered == report
-    restored, (again,) = run(guest, "--checkpoint-load", state, validate)
-    assert restored[0]["reason"] == "unresolved_call" and again["current"] == call
-    assert again["history"] == []
-    assert not report["sleep_progress"]["restored"] and again["sleep_progress"]["restored"]
-    assert again["sleep_progress"]["generations"] == []
-    unchecked, disabled = run(guest, "--checkpoint-load", state)
-    assert unchecked == restored and not disabled
-
-    pending = root / "pending.ps5state"
-    run(guest, "--checkpoint-before-import", "BBBBBBBBBBB", "--checkpoint-save", pending, status=0)
-    _, (replayed,) = run(guest, "--checkpoint-load", pending, validate)
-    saved, = replayed["worker_history"]
-    assert saved["gpr_source"] == "saved" and saved["gpr"] is None
+    # Observation must retain the native dispatcher and the same service history.
+    observed, (again,) = run(guest, validate, "--checkpoint-observe-from", "1")
+    assert observed == baseline and again["current"] == call and again["history"] == history
+    assert not again["sleep_progress"]["restored"]
 
     # Same guest layout, but call an implemented provider with a bad callback.
     invalid = root / "invalid"
@@ -156,17 +140,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert error["finding"] == "null_thread_output" and error["status"] == "provider_error"
     assert error["event"] < report["history"][0]["event"]
 
-    # Four startup calls, then 64 create/resolve/join triples. Save immediately
-    # after creating the first worker to reuse a retired CPU slot.
+    # Resolve TLS after retiring and reusing a worker CPU slot.
     tls = root / "tls"
-    state = root / "tls.ps5state"
     subprocess.run([fixture, tls, "65", "tls"], check=True)
-    (saved,), _ = run(tls, "--checkpoint-save", state, "--checkpoint-after-calls", "197", status=0)
-    assert saved["reason"] == "checkpoint_saved" and saved["workers_started"] == 65, saved
-    (done,), (report,) = run(tls, "--checkpoint-load", state, validate)
+    (done,), (report,) = run(tls, validate)
     assert done["reason"] == "unresolved_call" and done["workers_exited"] == 65, done
     assert report["current"]["nid"] == "BBBBBBBBBBB"
-    worker, main = [row for row in report["history"] if row.get("service") == "__tls_get_addr"]
+    worker, main = [row for row in report["history"] if row.get("service") == "__tls_get_addr"][-2:]
     assert worker["thread"] != main["thread"] and worker["result"] != main["result"]
     address = 0x60000000 - 24 + 8  # main FS minus TLS extent plus index offset
     assert main["result"] == address and report["current"]["args"][:4] == [address, address, 77, 0]
@@ -186,12 +166,6 @@ with tempfile.TemporaryDirectory() as tmp:
     assert early == report["history"][0] and early["result"] == outer["result"]
     assert main["result"] != outer["result"] and main["trap_pc"] == outer["trap_pc"]
     assert outer["return_pc"] // 4096 == exits[2]["return_pc"] // 4096 != main["return_pc"] // 4096
-
-    # Resume inside outer's initializer with inner already initialized.
-    state = root / "linked.ps5state"
-    run(linked, "--checkpoint-save", state, "--checkpoint-after-calls", "1", status=0)
-    (resumed,), (replayed,) = run(linked, "--checkpoint-load", state, validate)
-    assert resumed["reason"] == done["reason"] and replayed["current"]["args"] == report["current"]["args"]
 
     # The same graph under sce_module must reach guest code, including
     # inner's relocated init array and outer's independent TLS template.
@@ -273,15 +247,14 @@ with tempfile.TemporaryDirectory() as tmp:
         assert terminal["kind"] == "fault" and terminal["gpr"]["previous_event"] == last["event"]
         assert masks == {"zero": mirrored, "changed": 1023, "decrement": mirrored}, masks
 
-    # The selected backend and the eager checkpoint pass must agree on the countdown.
+    # Ordinary and observed native dispatch must agree on the countdown.
     preserved = root / "preserved"
     subprocess.run([fixture, preserved, "3", "preserved"], check=True)
     baseline, disabled = run(preserved)
     checked, (observed,) = run(preserved, validate)
     assert checked == baseline and not disabled and observed["fault_address"] == 0
     assert observed["preserved_order"] == ["rbx", "r12", "r13", "r14", "r15"]
-    _, (eager,) = run(preserved, validate, "--checkpoint-before-failure",
-                      "--checkpoint-save", root / "preserved.ps5state", status=0)
+    _, (eager,) = run(preserved, validate, "--checkpoint-observe-from", "1")
     for evidence in (observed, eager):
         first, continuing, last, terminal = evidence["worker_history"][-4:]
         assert terminal["kind"] == "fault"

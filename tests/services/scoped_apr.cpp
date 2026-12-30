@@ -205,7 +205,8 @@ services::AprReadBudget automatic_apr_reads() {
     options.apply_automatic_defaults();
     check(options.apr_read_budget() == AprReadBudget::automatic && !options.large_mappings);
     for (auto native : {Checkpoints{.load="previous", .native_checkpoint=true},
-                        Checkpoints{.save="next", .native_checkpoint=true, .initialized=true}}) {
+                        Checkpoints{.save="next", .native_checkpoint=true, .initialized=true},
+                        Checkpoints{.observe=1}}) {
         native.apply_automatic_defaults();
         check(native.apr_read_budget() == options.apr_read_budget());
     }
@@ -213,11 +214,6 @@ services::AprReadBudget automatic_apr_reads() {
     extended.apply_automatic_defaults();
     check(extended.apr_read_budget() == AprReadBudget::ordinary);
     check(Checkpoints{.large_mappings=true}.apr_read_budget() == AprReadBudget::large);
-    for (auto checkpoint : {Checkpoints{.load="previous"}, Checkpoints{.save="next", .initialized=true},
-                            Checkpoints{.observe=1}}) {
-        checkpoint.apply_automatic_defaults();
-        check(checkpoint.apr_read_budget() == AprReadBudget::ordinary);
-    }
     return options.apr_read_budget();
 }
 

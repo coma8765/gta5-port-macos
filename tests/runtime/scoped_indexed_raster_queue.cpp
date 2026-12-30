@@ -121,7 +121,7 @@ void mixed_history() {
     constexpr W base = 0x10000, slot = 0x100000, descriptor = base+0x8000, lists = base+0x9000;
     constexpr W indices = base+0xa000, cx = indices+64, sh = cx+16, uc = sh+16;
     constexpr W pred = uc+16, child = pred+16, label = child+32;
-    auto engine = cpu::unicorn();
+    auto engine = cpu::preparation_engine();
     auto store = [&](W address, auto value) {
         engine->write(address,std::bit_cast<std::array<uint8_t,sizeof(value)>>(value));
     };
@@ -209,7 +209,7 @@ void initial_graphics() {
     constexpr W predicate = base+0x400, skipped = base+0x410, child = base+0x500, other = base+0x600;
     constexpr W cx = base+0x700, scalar = base+0x800, label = base+0x810, output = base+0x900;
     constexpr W compute = base+0x1000, primitive = base+0x1200;
-    auto engine = cpu::unicorn();
+    auto engine = cpu::preparation_engine();
     auto store = [&](uint64_t address, auto value) {
         engine->write(address,std::bit_cast<std::array<uint8_t,sizeof(value)>>(value));
     };

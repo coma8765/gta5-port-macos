@@ -23,7 +23,7 @@
 #include "init.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
-#include "fex_defaults.hpp"
+#include "arm_launch.hpp"
 #include "ps5/content.hpp"
 #include "ps5/cpu.hpp"
 
@@ -229,7 +229,7 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
     const auto prefix = process.environment;
     require(plan.stateless_dependencies.size() == options.native_dependencies.size(), "incomplete_dependency_set");
     prep.check();
-    auto engine = make_engine(prep.limits.backend);
+    auto engine = preparation_only(mode) ? cpu::preparation_engine() : cpu::native_arm64();
     result.stage = "mapping";
     const auto storage = static_storage(plan.modules.front());
     map_main(*engine, plan.modules.front(), file, prep, storage);
@@ -1242,18 +1242,16 @@ void attempt(LiveReport& report, const content::Tree& tree, LiveMode mode,
         return;
     }
     const auto* clockless_mode = std::getenv("PS5_EXPERIMENT_ARM_CLOCKLESS");
-    bool clockless = clockless_mode &&
+    const bool clockless = clockless_mode &&
         clockless_live_launch(clockless_mode, mode, prep.limits, cpu::arm_native_active(*engine));
     // A native-capable engine may still decline the loaded text. Keep the
     // original preparation limit and cancellation through image validation.
-    const bool static_worker = static_selection_enabled();
-    if (clockless || static_worker) {
+    {
         std::stop_callback cancel(prep.limits.cancel, [&] { engine->cancel(); });
         launch_timing.prepare();
         const bool prepared = cpu::prepare_arm_session(*engine, prep.deadline);
         prep.check();
-        if (static_worker) require_static_owner(*engine, prepared);
-        clockless = clockless && prepared;
+        require_arm_owner(*engine, prepared);
     }
     run_prepared(*engine, startup, result, prep.limits, clockless ? Clock::time_point::max() : prep.deadline);
     if (through == Through::launch)

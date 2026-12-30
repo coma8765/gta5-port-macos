@@ -7,8 +7,12 @@ import re
 import subprocess
 import sys
 
+from ssh_bench import native_log
+
+
 def run(binary, args, env):
     return subprocess.run([binary, *args], capture_output=True, text=True, timeout=240, env=env)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -24,26 +28,23 @@ def main():
                                                      "unqualified_dependencies")):
         return 2
     results = []
-    for backend in ("--unicorn", "--experimental-fexcore", "--experimental-fexcore"):
-        p = run(options.build / "ps5_live", [options.game, "--execute-scoped", backend, "--validate-runtime"], env)
+    for _ in range(2):
+        p = run(options.build / "ps5_live", [options.game, "--execute-scoped", "--native-arm64", "--validate-runtime"], env)
         if p.returncode not in (0, 1) or not p.stdout:
             raise RuntimeError(f"launcher error {p.returncode}")
         report = json.loads(p.stdout)
         result = {k: report.get(k) for k in ("executed", "reason", "service_count", "nid", "return_pc")}
-        fex = backend == "--experimental-fexcore"
-        cpu = "fexcore" if fex else "unicorn"
-        result["backend"] = cpu
-        if not result["executed"] or "CPU_BACKEND " + cpu not in p.stderr.splitlines():
-            raise RuntimeError(f"no verified {cpu} execution: {result['reason']}")
-        if fex:
-            stats, = [json.loads(line.split(" ", 1)[1]) for line in p.stderr.splitlines()
-                      if line.startswith("FEX_STATS ")]
-            for key in ("native_instructions", "fallback_instructions"):
-                result[key] = stats[key]
-            if not result["native_instructions"]:
-                raise RuntimeError("no native instructions")
+        lines = native_log(p.stderr)
+        result["backend"] = "native-arm64"
+        if not result["executed"]:
+            raise RuntimeError(f"no verified execution: {result['reason']}")
+        stats, = [json.loads(line.split(" ", 1)[1]) for line in lines if line.startswith("FEX_STATS ")]
+        for key in ("native_instructions", "fallback_instructions"):
+            result[key] = stats[key]
+        if not result["native_instructions"]:
+            raise RuntimeError("no native instructions")
         event = re.search(r"^ARCHIVE_READ_VERIFIED offset=(\d+) bytes=([1-9]\d*) destination=(\d+)$",
-                          p.stderr, re.MULTILINE)
+                          "\n".join(lines), re.MULTILINE)
         if "ARCHIVE_READ_UNVERIFIED" in p.stderr:
             raise RuntimeError("guest readback failed")
         result["archive_read"] = list(map(int, event.groups())) if event else None

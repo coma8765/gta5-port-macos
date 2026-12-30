@@ -831,7 +831,7 @@ void bind_realtime(Limits& limits, const RealtimeOptions& options) {
 
     auto timing = std::make_shared<RunTiming>();
 #ifdef PS5_ARM_PC_SAMPLE
-    timing->pc_sample.emplace(options.frames, limits.backend == Backend::fex && cpu::generated_arm_available(true));
+    timing->pc_sample.emplace(options.frames, cpu::generated_arm_available(true));
 #endif
     timing->trace = trace;
     timing->window = options.window;

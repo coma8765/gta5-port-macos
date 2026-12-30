@@ -43,7 +43,7 @@ def frame(n, **changes):
 
 RESET = 'ARM_PROFILE_RESET 1\n'
 DUMP = 'ARM_PROFILE_DUMP 3 0\n'
-LOG = 'CPU_BACKEND fexcore\n' + ''.join(
+LOG = 'CPU_BACKEND native-arm64\n' + ''.join(
     f'FEX_FRAME {n} {15*n} {6*n} {3*n}\n'
     f'ARM_NATIVE {n} {4*n} {n} {4*n} {2*n} 1 0 {2*n} 0\n'
     + {1: RESET, 3: DUMP}.get(n, '') + frame(n)
@@ -66,7 +66,7 @@ class TrainingTests(unittest.TestCase):
         self.reference = self.root / 'reference.log'
         self.reference.write_text(''.join(frame(n, unicorn_us=99) for n in range(1, 5)))
         self.command = [str(live), '--execute-launch', '--experimental-realtime',
-                        '--experimental-fexcore', '--realtime-frames', '3']
+                        '--realtime-frames', '3']
         self.pid = 701
         self.log = LOG
         self.status = 0

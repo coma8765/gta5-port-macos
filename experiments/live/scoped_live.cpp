@@ -1,5 +1,5 @@
 #include "checkpoint/archive.hpp"
-#include "fex_defaults.hpp"
+#include "arm_launch.hpp"
 #include "scoped_live.hpp"
 #include "runtime/selected_executable.hpp"
 #include "service_timer.hpp"
@@ -137,7 +137,7 @@ struct Progress {
     uint64_t busiest_return{}, busiest_count{}, window_end{};
     services::ScopedPlatform platform;
 
-    uint64_t events{}, prefix{}, previous_prefix{};
+    uint64_t events{};
     checkpoint::Hash sequence, commands;
     uint64_t observed{}, buffers{};
 
@@ -170,9 +170,8 @@ struct Progress {
         constexpr std::string_view safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+-";
         if (reason.empty() || reason.size() > 96 || reason.find_first_not_of(safe) != reason.npos)
             reason = "scoped_execution_error";
-        if (semaphores && reason != "checkpoint_saved") semaphores->report(std::cerr);
-        if (validation && reason != "checkpoint_saved")
-            validation->report(std::cerr, reason, events, calls, gpu_error);
+        if (semaphores) semaphores->report(std::cerr);
+        if (validation) validation->report(std::cerr, reason, events, calls, gpu_error);
         std::cout << "{";
         if (terminal_error) std::cout << R"("terminal_error":)" << *terminal_error << ',';
         if (platform.music_disabled) std::cout << R"("music_player_disabled":true,)";
@@ -446,7 +445,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     // window. This bounds diagnostic storage regardless of session length.
     std::unordered_map<uint64_t, unsigned> recent;
     unsigned window = 0;
-    std::optional<Event> pending;
     bool initialized = false;
     // Only the loader and immutable callback targets are rebuilt. All mutable
     // scoped providers live here, including the file table.
@@ -590,45 +588,43 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         session.waits.wake();
     };
     auto state = [&](checkpoint::Archive& ar) {
-        std::vector<uint64_t> slots;
-        if (options.native_checkpoint) slots = cpu::checkpoint_native(engine, ar);
-        else engine.checkpoint_state(ar);
+        const auto slots = cpu::checkpoint_native(engine, ar);
+        // Preserve the reserved pending-dispatch and replay fields in the
+        // native archive. Saving is only allowed between complete dispatches.
+        std::optional<Event> pending;
+        uint64_t prefix{};
         ar.resume_clock();
         initializers.checkpoint(ar);
         ar(progress, pending, initialized, workers, schedule, recent, window,
            cxx, vm);
-        if (options.native_checkpoint) address_space.checkpoint_automatic(ar);
-        else ar(direct, mappings);
+        address_space.checkpoint_automatic(ar);
         ar(video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, np, intent, json, json_init,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches, libc_core);
         heap.checkpoint_usage(ar);
-        if (!options.native_checkpoint) indexed_queue.checkpoint(ar,progress.serials[0]);
-        if (options.render) ar(suspended_serial);
-        if (options.native_checkpoint) {
-            if (pending) throw std::runtime_error("checkpoint_pending_dispatch");
-            for (const auto& m : mappings.query_mappings()) {
-                const auto p = m.protection;
-                const unsigned flags = p == 0x30 ? 0 : p & 2 ? 6 : 4;
-                if ((m.flags != services::ScopedMap::prt_flag && mapper.overlaps_amm(m.address, m.size)) ||
-                    !cpu::native_checkpoint_view(engine, m.address, m.size, flags, p & 0x10, p & 0x20))
-                    throw std::runtime_error("checkpoint_view_identity");
-            }
-            schedule.validate_cpu_slots(slots);
-            schedule.validate_slots(workers, main_thread, scoped_errno_address,
-                                    progress.workers_started, progress.workers_exited);
-            uint64_t submitted{};
-            for (auto serial : progress.serials) submitted += serial;
-            if (progress.suspend_points > progress.serials[0] ||
-                submitted - progress.suspend_points != progress.retired_submissions ||
-                suspended_serial > progress.serials[0] || bool(suspended_serial) != bool(progress.suspend_points))
-                throw std::runtime_error("checkpoint_graphics_serial");
-            completions.checkpoint(ar, progress.serials[0] - progress.suspend_points);
-            indexed_queue.checkpoint(ar, progress.serials[0], suspended_serial);
-            bool registers = std::string_view(progress.submission) == "registers_and_releases";
-            ar(registers, progress.prefix);
-            if (registers) progress.submission = "registers_and_releases";
+        ar(suspended_serial);
+        if (pending) throw std::runtime_error("checkpoint_pending_dispatch");
+        for (const auto& m : mappings.query_mappings()) {
+            const auto p = m.protection;
+            const unsigned flags = p == 0x30 ? 0 : p & 2 ? 6 : 4;
+            if ((m.flags != services::ScopedMap::prt_flag && mapper.overlaps_amm(m.address, m.size)) ||
+                !cpu::native_checkpoint_view(engine, m.address, m.size, flags, p & 0x10, p & 0x20))
+                throw std::runtime_error("checkpoint_view_identity");
         }
+        schedule.validate_cpu_slots(slots);
+        schedule.validate_slots(workers, main_thread, scoped_errno_address,
+                                progress.workers_started, progress.workers_exited);
+        uint64_t submitted{};
+        for (auto serial : progress.serials) submitted += serial;
+        if (progress.suspend_points > progress.serials[0] ||
+            submitted - progress.suspend_points != progress.retired_submissions ||
+            suspended_serial > progress.serials[0] || bool(suspended_serial) != bool(progress.suspend_points))
+            throw std::runtime_error("checkpoint_graphics_serial");
+        completions.checkpoint(ar, progress.serials[0] - progress.suspend_points);
+        indexed_queue.checkpoint(ar, progress.serials[0], suspended_serial);
+        bool registers = std::string_view(progress.submission) == "registers_and_releases";
+        ar(registers, prefix);
+        if (registers) progress.submission = "registers_and_releases";
         video.validate_checkpoint(engine, mappings);
         if (mapper.amm_base && !vm.contains(mapper.amm_base, mapper.window))
             throw std::runtime_error("checkpoint_amm_window");
@@ -658,9 +654,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (searches.active()) throw std::runtime_error("checkpoint_pending_bsearch");
         if (!load && !growing.empty()) throw std::runtime_error("checkpoint_pending_agc_growth");
         auto start = std::chrono::steady_clock::now();
-        std::function<void()> poll;
-        if (options.native_checkpoint) poll = check_session;
-        checkpoint::Archive archive(options.extended_mappings, std::move(poll));
+        checkpoint::Archive archive(options.extended_mappings, check_session);
         if (load) archive.load(options.load, layout.identity, state);
         else archive.save(options.save, layout.identity, state);
         std::cerr << (load ? "checkpoint_load_ms=" : "checkpoint_save_ms=")
@@ -670,23 +664,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     };
     // Native admission examines the fresh loader image, before restoring
     // the execution marker or allowing any guest instruction.
-    const bool static_worker = static_selection_enabled();
     launch_timing.prepare();
-    const bool prepared = !options.legacy_checkpoint() && cpu::arm_native_active(engine) &&
-                          cpu::prepare_arm_session(engine, session.current_deadline());
-    const bool require_native = options.native_checkpoint || static_worker || options.request == CpuRequest::native_arm64;
-    if (require_native) {
-        check_session();
-        require_static_owner(engine, prepared);
-    }
+    const bool prepared = cpu::prepare_arm_session(engine, session.current_deadline());
+    check_session();
+    require_arm_owner(engine, prepared);
     if (options.load) {
         transfer(true);
-        if (!options.native_checkpoint)
-            schedule.validate_slots(workers, main_thread, scoped_errno_address,
-                                    progress.workers_started, progress.workers_exited);
         if ((options.calls && options.calls < progress.calls) ||
-            (options.submissions && options.submissions < progress.retired_submissions) ||
-            (options.before_event && options.before_event <= progress.events))
+            (options.submissions && options.submissions < progress.retired_submissions))
             throw std::runtime_error("checkpoint_trigger_passed");
         if (options.interactive_resume(host != nullptr)) pad.bind(host->resume_pad_source());
     }
@@ -695,10 +680,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         validation->restored = bool(options.load);
         schedule.observe(validation->lifecycle, validation->restored);
     }
-    bool varied_flip = false, save_pending = options.save != nullptr;
+    bool save_pending = options.save != nullptr;
     if (options.gpu_directory) {
         // A save continues with the same writer. A restore never imports a journal.
-        const bool gap = options.native_checkpoint && options.load &&
+        const bool gap = options.load &&
                          (progress.retired_submissions || progress.suspend_points);
         progress.stream.emplace(options.gpu_directory,
                                 options.native_checkpoint ? ScopedCapture::native_limit : SIZE_MAX, gap);
@@ -708,28 +693,22 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (pending_compute) resume_compute();
         if (parked) resume_graphics();
         if (menu.complete() || (options.skip_draw_flips && skipped == options.skip_draw_flips)) return;
-        if (save_pending && options.native_checkpoint && options.submissions &&
+        if (save_pending && options.submissions &&
             progress.retired_submissions > options.submissions)
             throw std::runtime_error("checkpoint_trigger_passed");
-        if (save_pending && !options.failure && (varied_flip || (options.calls && progress.calls == options.calls) ||
+        if (save_pending && ((options.calls && progress.calls == options.calls) ||
             (options.submissions && progress.retired_submissions == options.submissions) ||
-            (options.initialized && initialized) || options.before_event == progress.events + 1)) {
-            if (options.expected_prefix && options.expected_prefix != progress.prefix)
-                throw std::runtime_error("checkpoint_replay_diverged");
+            (options.initialized && initialized))) {
             transfer(false);
-            if (!options.native_checkpoint) return;
             save_pending = false;
             // Continue this iteration, before incrementing events or selecting
             // a thread. No provider, retirement or wakeup runs a second time.
         }
-        if (options.enabled() || validation) {
-            progress.previous_prefix = progress.prefix;
-            ++progress.events;
-        }
+        if (options.enabled() || validation) ++progress.events;
         if (validation) validation->lifecycle.boundary(progress.events);
         auto next = [&] { return session.waits.next(allowed); };
         const auto ticks_before = validation ? session.ticks() : 0;
-        auto event = pending ? std::move(*pending) : (timing ? timing->next(next) : next());
+        auto event = timing ? timing->next(next) : next();
         const bool dispatched = validation && ScopedValidation::dispatched(session, ticks_before, event.thread);
         const auto preserved = validation ? ScopedValidation::sample_preserved(
             engine, event.thread, event.exit, dispatched) : std::nullopt;
@@ -737,19 +716,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (pending_compute) resume_compute();
         if (parked) resume_graphics();
         if (menu.complete() || (options.skip_draw_flips && skipped == options.skip_draw_flips)) return;
-        pending.reset();
-        if (!options.nid.empty() && event.exit.reason == cpu::Reason::service) {
-            auto it = startup.targets.find(event.exit.trap_pc);
-            if (it != startup.targets.end() && it->second->symbol.starts_with(options.nid)) {
-                --progress.events;
-                pending = std::move(event);
-                transfer(false);
-                return;
-            }
-        }
-        if (options.failure || options.expected_prefix)
-            progress.prefix = (progress.prefix ^ event.exit.trap_pc ^ (uint64_t(event.thread) << 48)
-                               ^ event.exit.state.rsp) * 1099511628211ull;
         if (options.observe && progress.calls >= options.observe) {
             ++progress.observed;
             progress.sequence.scalar(event.thread);
@@ -1160,7 +1126,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     if (menu.enabled()) ++menu.automatic_dispatches;
                     const auto completed = execute_scoped_automatic(engine, mappings, shaders, video,
                         capture, descriptor, owned, flip_ticks, completions, suspended_serial, options.render,
-                        options.varied ? &varied_flip : nullptr, options.skip_draw_flips != 0, session_token);
+                        nullptr, options.skip_draw_flips != 0, session_token);
                     if (progress.stream) progress.stream->committed();
                     result = completed.sync;
                     if (options.skip_draw_flips) {
@@ -1169,7 +1135,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         ++skipped;
                         timing->skipped_flip();
                         // The ordinary completion path already reports the last flip.
-                        if (require_native && validation && skipped < options.skip_draw_flips)
+                        if (validation && skipped < options.skip_draw_flips)
                             engine.profile_frame(skipped);
                         break;
                     }
@@ -1180,7 +1146,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 case Work::indexed: {
                     const auto completed = execute_scoped_indexed(engine, mappings, shaders, video, queue_registers,
                         capture, descriptor, clock_ticks, owned, flip_ticks,
-                        options.varied ? &varied_flip : nullptr, vm, completions,
+                        nullptr, vm, completions,
                         menu.enabled() ? &progress.indexed_audit : nullptr, indexed_queue);
                     if (progress.stream) progress.stream->committed();
                     result = completed.sync;
@@ -1888,8 +1854,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                       "cross_reservation_copy");
                 value = mappings.copy(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
             } else if (b.required.module == "libc.prx" && std::ranges::count(services::transfer_nids, nid))
-                value = services::scoped_memory(nid, heap, engine.memory(), regs, options.large_mappings,
-                                                options.legacy_checkpoint() ? nullptr : &image);
+                value = services::scoped_memory(nid, heap, engine.memory(), regs, options.large_mappings, &image);
             else if (b.required.module == "libc.prx" && std::ranges::count(services::scoped_wide_nids, nid))
                 value = services::scoped_wide(nid, engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::memcmp_nid)
@@ -1970,7 +1935,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         complete_service();
         // Callbacks and parked imports can resume through their own stubs.
         // Offer only a normal image caller, after all service effects commit.
-        if (prepared && pc != scoped_divide_trap && !bridge.active() && caller != plan.modules.end())
+        if (pc != scoped_divide_trap && !bridge.active() && caller != plan.modules.end())
             cpu::offer_scoped_return(engine, thread, exit, progress.caller);
     }
     throw std::runtime_error("cancelled");
@@ -1978,7 +1943,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
 }
 
 int run_live_session(const char* source, const std::atomic_bool& interrupted, const Checkpoints& options,
-                    Backend backend, Window* host, std::string_view selected) {
+                    Window* host, std::string_view selected) {
     Progress progress;
     progress.capture_path = options.capture;
     progress.menu = options.menu;
@@ -2002,15 +1967,17 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         if (!options.valid_seconds())
             throw std::runtime_error("invalid_scoped_seconds");
         if ((options.large_mappings && (options.enabled() || options.extended_mappings)) ||
-            (options.automatic_direct && (options.legacy_checkpoint() || !options.extended_mappings)))
+            (options.automatic_direct && !options.extended_mappings))
             throw std::runtime_error("invalid_large_mapping_options");
+        if ((options.save || options.load) && !options.native_checkpoint)
+            throw std::runtime_error("checkpoint_requires_native");
         if (options.guest_clock_divisor != 1 && options.enabled())
             throw std::runtime_error("invalid_guest_clock_checkpoint");
         if (const auto* plan = std::getenv("PS5_FEX_CHECKED_PLAN"); options.native_checkpoint && plan && *plan)
             throw std::runtime_error("native_checkpoint_external_plan");
         if (options.native_checkpoint &&
             (!options.native_launch_allowed(options.automatic_direct, host != nullptr) ||
-             backend != Backend::fex || !options.render || !options.automatic_allocations ||
+             !options.render || !options.automatic_allocations ||
              !options.extended_mappings || !cpu::arm_runtime_available()))
             throw std::runtime_error("native_checkpoint_requires_arm_owner");
         const services::GuestClock guest_clock(options.guest_clock_divisor);
@@ -2035,7 +2002,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         const auto indexed_tools = indexed_live_tools();
         checkpoint::Hash hash;
         auto module = [&](std::string_view name, const auto& data) {
-            if (options.enabled() && data) {
+            if (options.native_checkpoint && data) {
                 hash.string(name);
                 hash.scalar(data->size());
                 hash.add(data->data(), data->size());
@@ -2056,19 +2023,10 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
                 return dependencies.emplace(name, std::move(*data)).first->second;
             return data;
         }, provider_catalog(session_providers(&objects)));
-        if (options.enabled()) {
-            // These epochs are a compatibility contract. Bump the relevant
-            // one for wire, guest ABI or past service semantics changes.
-            if (options.native_checkpoint) native_identity(hash, options);
-            else hash.string("PS5STATE/4/scoped-abi2/services50-http-requests/unicorn-2.1.4/x86_64");
-            if (options.render) hash.string("ordered-draw-suspend-v1");
+        if (options.native_checkpoint) {
+            native_identity(hash, options);
+            hash.string("ordered-draw-suspend-v1");
             hash.string("video-ranges-v1");
-            if (!options.native_checkpoint && indexed_tools) {
-                hash.string("indexed-raster-v2");
-                hash.string(indexed_tools->first_draw.string());
-                hash.string(indexed_tools->spirv_val.string());
-                hash.string(indexed_tools->translate_stage.string());
-            }
             for (auto value : application.user_defined_params) hash.scalar(value);
 #if defined(__arm64__)
             hash.string("arm64");
@@ -2085,10 +2043,9 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
                 hash.scalar(bool(b.selected));
             }
         }
-        engine = make_engine(backend);
-        if (backend != Backend::fex) std::cerr << "CPU_BACKEND unicorn\n";
-        cpu::enable_scoped_vdivss(*engine);
-        const auto layout = session_heap(options.extended_mappings, options.native_checkpoint ? nullptr : options.load, hash);
+        engine = options.prepare_only ? cpu::preparation_engine() : cpu::native_arm64();
+        if (!options.prepare_only) cpu::enable_scoped_vdivss(*engine);
+        const auto layout = session_heap(options.extended_mappings, hash);
         const auto startup = prepare_scoped_entry(*engine, plan, *image, objects, layout.arenas, &dependencies);
         dependencies.clear();
         services::ScopedProcess process;
@@ -2147,21 +2104,11 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
     if (!failure) {
         progress.print(options.prepare_only ? "prepared" :
                        options.skip_draw_flips ? "skip_draw_complete" :
-                       progress.menu.complete() ? "menu_probe_complete" :
-                       options.until_submission ? "submission_ready" : "checkpoint_saved");
+                       progress.menu.complete() ? "menu_probe_complete" : "submission_ready");
         return 0;
     }
     progress.print(*failure, graphics_error ? &*graphics_error : nullptr);
     if (host && host->closed && *failure == "cancelled") return 0;
-    if (options.failure && progress.executed && progress.events && !interrupted && !(host && host->closed)) {
-        // Never serialize a provider that may already have partially mutated state.
-        // Replay to the dispatch boundary preceding the observed failure.
-        auto retry = options;
-        retry.failure = false;
-        retry.before_event = progress.events;
-        retry.expected_prefix = progress.previous_prefix;
-        return run_live_session(source, interrupted, retry, backend, host, selected);
-    }
     if (options.enabled()) std::cerr << "checkpoint_failure_event=" << progress.events << '\n';
     return 1;
 }

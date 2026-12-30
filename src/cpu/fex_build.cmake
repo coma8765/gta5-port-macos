@@ -7,8 +7,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL 
    AND (NOT CMAKE_OSX_ARCHITECTURES OR CMAKE_OSX_ARCHITECTURES STREQUAL "arm64"))
     set(fex_supported ON)
 endif()
-# Keep dedicated SSH qualification builds on their explicit benchmark configuration.
-if(fex_supported AND NOT PS5_SSH_BENCH AND (CMAKE_BUILD_TYPE MATCHES "^[Rr][Ee][Ll][Ee][Aa][Ss][Ee]$" OR
+# Local and relocatable Release launchers need the same checked fallback.
+if(fex_supported AND (CMAKE_BUILD_TYPE MATCHES "^[Rr][Ee][Ll][Ee][Aa][Ss][Ee]$" OR
                       "Release" IN_LIST CMAKE_CONFIGURATION_TYPES))
     set(fex_default ON)
 endif()
@@ -73,7 +73,7 @@ function(ps5_prepare_fex)
         # A failed fetch may leave an incomplete Git checkout. Never reuse it.
         string(RANDOM LENGTH 12 suffix)
         set(prefix "${dir}/${suffix}")
-        message(STATUS "Fetching and building pinned FEXCore (offline: set FEX_ROOT, legacy: -DPS5_FEXCORE=OFF)")
+        message(STATUS "Building the pinned FEXCore fallback. Set FEX_ROOT to use an offline prefix.")
         # build.sh packages static archives from single-configuration paths.
         execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CMAKE_GENERATOR=Unix Makefiles"
             "PS5_FEX_BUILD_BLOCK_PROFILE=${block_profile}" bash "${recipe}/build.sh" "${prefix}" COMMAND_ERROR_IS_FATAL ANY)

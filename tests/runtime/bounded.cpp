@@ -1,9 +1,8 @@
-#include "runtime/bounded.hpp"
+#include "generated.hpp"
 #include "constructor_services.hpp"
 #include "services/game_intent.hpp"
 #include "services/video_out.hpp"
 #include "services/user_service.hpp"
-#include "runtime/generated_startup.hpp"
 #include "runtime/session.hpp"
 
 #include <bit>

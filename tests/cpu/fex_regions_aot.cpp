@@ -1,7 +1,7 @@
 #include "ps5/cpu.hpp"
 #ifdef PS5_TEST_NATIVE_LAUNCH
 #include "cpu/native_session.hpp"
-#include "fex_defaults.hpp"
+#include "arm_launch.hpp"
 #include <cstdlib>
 #endif
 #include <array>
@@ -34,16 +34,12 @@ int main(int argc, char** argv) {
         throw std::runtime_error("missing test image");
 #ifdef PS5_TEST_NATIVE_LAUNCH
     using namespace ps5::runtime::live_profile;
-    const auto caps = cpu_capabilities(std::getenv);
-    const auto plan = select_cpu(CpuRequest::automatic, caps, scoped_requirements(false));
-    if (plan.backend != ps5::runtime::Backend::fex || plan.arm_runtime != ArmRuntime::required ||
-        arm_runtime_conflict(plan, std::getenv) ||
-        !configure_arm_runtime(plan, std::getenv, [](const char* key, const char* value) {
+    if (arm_runtime_conflict(false, std::getenv) ||
+        !configure_arm_runtime(false, std::getenv, [](const char* key, const char* value) {
             return setenv(key, value, 0) == 0;
-        }) ||
-        !configure_primary_fex(plan, std::getenv, [](const char* key) { return setenv(key, "1", 0) == 0; }))
+        }))
         throw std::runtime_error("native launch configuration");
-    auto ref = unicorn(), trial = ps5::runtime::make_engine(plan.backend);
+    auto ref = unicorn(), trial = native_arm64();
     if (!arm_native_active(*trial)) throw std::runtime_error("missing generated dispatcher");
 #else
     auto ref = unicorn(), trial = fexcore();
@@ -69,14 +65,9 @@ int main(int argc, char** argv) {
             trial->began_execution())
             throw std::runtime_error("session preparation admission");
         if (test != "match") return 0;
-        // The live loader may patch text before the first guest exists.
-        trial->write(code, std::array<uint8_t,1>{0xcc});
+        // Additional data mappings leave the admitted image intact.
+        trial->map(code+8192,4096,6);
         const auto id = trial->create(initial);
-        const auto patch = trial->run(id,64,forever);
-        if (patch.reason != Reason::service || patch.trap_pc != code)
-            throw std::runtime_error("stale pre-creation text");
-        trial->write(code,image);
-        trial->reset_thread(id,initial);
         if (trial->run(id,64,{}).detail != "deadline" ||
             trial->run(id,64,forever).reason != Reason::service || prepare_arm_session(*trial,finite))
             throw std::runtime_error("session deadline scope");
@@ -85,6 +76,8 @@ int main(int argc, char** argv) {
             throw std::runtime_error("clockless session cancellation");
         return 0;
     }
+    if (!prepare_arm_session(*trial, std::chrono::steady_clock::now() + 3s))
+        throw std::runtime_error("native fixture not admitted");
 #endif
 
     unsigned cases=0, cut=0;

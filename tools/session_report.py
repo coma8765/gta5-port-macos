@@ -58,7 +58,8 @@ def archive(folder, slots="ab", *, baseline=False):
             directory = folder / f"{slot}-{n}"
             log = (directory / "stderr").read_text()
             evidence = startup.score(load(directory / "stdout"), log, row["exit_code"], warmup=n == 0,
-                                     require_coverage=slots == "a" and not baseline)
+                                     require_coverage=slots == "a" and not baseline,
+                                     archived_baseline=series["revision"] if baseline else None)
             require(row.keys() == evidence.keys() | {"exit_code", "peers", "elapsed_ms", "reason"} and
                     positive(row["elapsed_ms"]) and type(row["exit_code"]) is int and
                     type(row["peers"]) is int and all(type(row[k]) is type(v) and row[k] == v
@@ -173,7 +174,7 @@ def single_report(candidate, baseline=None):
 
 
 def audit(baseline, candidate, baseline_revision=BASE):
-    base, trial = archive(baseline), archive(candidate)
+    base, trial = archive(baseline, baseline=True), archive(candidate)
     require(baseline_revision in startup.BASE_MODES and base["revision"] == baseline_revision and
             base["binary"] != trial["binary"], "invalid build pair")
     changes = startup.compare(base, trial)

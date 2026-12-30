@@ -57,8 +57,8 @@ void deadline_options() {
     parse({"--shader-requests", "new"}, 0);
     parse({"--shader-library", "cache", "--shader-exporter", "tools"}, 0);
     parse({"--shader-library", "cache", "--shader-library", "other"}, 0);
-    parse({flag, "1", "--unicorn"}, 1);
-    parse({"--experimental-fexcore", "--large-mappings", flag, "1800"}, 1800);
+    parse({flag, "1", "--unicorn"}, 0);
+    parse({"--native-arm64", "--large-mappings", flag, "1800"}, 1800);
     constexpr auto menu = "--menu-probe-flips";
     constexpr auto skip = "--skip-draw-flips";
     parse({skip, "181", "--validate-runtime", "--extended-mappings"}, 360);
@@ -134,13 +134,13 @@ void guest_clock_options() {
     };
     constexpr auto flag = "--guest-clock-divisor";
     parse({}, 1);
-    parse({flag, "1", "--checkpoint-load", "state"}, 1);
-    parse({"--experimental-fexcore", flag, "32", "--large-mappings", "--scoped-seconds", "2"}, 32);
-    parse({flag, "4", "--unicorn"}, 4);
+    parse({flag, "1", "--native-checkpoint", "--checkpoint-load", "state"}, 1);
+    parse({"--native-arm64", flag, "32", "--large-mappings", "--scoped-seconds", "2"}, 32);
+    parse({flag, "4", "--unicorn"}, 0);
     parse({flag}, 0);
     parse({flag, "1", flag, "2"}, 0);
-    parse({flag, "2", "--checkpoint-save", "state", "--checkpoint-after-init"}, 0);
-    parse({"--checkpoint-load", "state", flag, "2"}, 0);
+    parse({flag, "2", "--native-checkpoint", "--checkpoint-save", "state", "--checkpoint-after-init"}, 0);
+    parse({"--native-checkpoint", "--checkpoint-load", "state", flag, "2"}, 0);
     parse({flag, "2", "--checkpoint-observe-from", "1"}, 0);
     for (const char* bad : {"", "0", "01", "33", "-1", "+2", " 3", "3 ", "3.0", "18446744073709551616"})
         parse({flag, bad}, 0);
@@ -162,15 +162,7 @@ void resumed_window_input() {
         return options.interactive_resume(true);
     };
     constexpr auto load = "--checkpoint-load";
-    check(!parse({}) && parse({load,"state"}) && parse({load,"state","--extended-mappings","--validate-runtime"}),
-          "wrong interactive continuation");
-    check(!parse({load,"state","--checkpoint-observe-from","1"}) &&
-          !parse({load,"state","--capture-submission","packet"}) &&
-          !parse({load,"state","--gpu-capture-dir","directory"}) &&
-          !parse({load,"state","--checkpoint-save","next","--checkpoint-after-submission","5"}) &&
-          !parse({load,"state","--checkpoint-save","next","--checkpoint-before-failure"}),
-          "deterministic replay accepted live input");
-
+    check(!parse({}), "unexpected interactive continuation");
     constexpr auto native = "--native-checkpoint";
     check(parse({native,load,"state","--validate-runtime"}) &&
           !parse({native,"--checkpoint-save","next","--checkpoint-after-init"}) &&
@@ -251,8 +243,8 @@ void heap_checkpoints() {
     using services::Heap;
     checkpoint::Hash hash;
     hash.string("fixture");
-    const auto legacy = session_heap(false, nullptr, hash);
-    const auto expanded = session_heap(true, nullptr, hash);
+    const auto legacy = session_heap(false, hash);
+    const auto expanded = session_heap(true, hash);
     auto original = hash;
     check(legacy.arenas == StartupHeap::extended && legacy.identity == original.finish() &&
           expanded.arenas == StartupHeap::expanded && expanded.identity != legacy.identity,
@@ -278,7 +270,7 @@ void heap_checkpoints() {
             ar(heap);
         });
         engine.reset();
-        const auto selected = session_heap(true, path, hash);
+        const auto selected = session_heap(layout.arenas == StartupHeap::expanded, hash);
         check(selected.identity == layout.identity && selected.arenas == layout.arenas,
               "extended resume changed heap profile");
         Heap restored;
@@ -299,7 +291,7 @@ void heap_checkpoints() {
         check(restored.malloc(bytes - 16) == Heap::secondary_base, "restored heap request limit");
         if (layout.arenas == StartupHeap::expanded) {
             try {
-                checkpoint::Archive{}.load(path, session_heap(false, path, hash).identity,
+                checkpoint::Archive{}.load(path, session_heap(false, hash).identity,
                                            [](auto&) { throw std::logic_error("wrong heap restored"); });
                 throw std::logic_error("expanded checkpoint accepted without extended mappings");
             } catch (const std::runtime_error& error) {
@@ -322,36 +314,18 @@ void mapping_options() {
     constexpr auto flag = "--extended-mappings";
     check(parse({}, true) == std::pair{false, false}, "extended mappings enabled by default");
     check(parse({flag}, true) == std::pair{true, false}, "mapping option enabled checkpoints");
-    check(parse({"--checkpoint-load", "previous", flag, "--checkpoint-save", "next",
-                 "--checkpoint-after-submission", "7"}, true) == std::pair{true, true},
-          "lost extended mappings on resume");
+    parse({"--checkpoint-load", "previous"}, false);
+    parse({"--checkpoint-save", "next", "--checkpoint-after-init"}, false);
+    parse({"--native-checkpoint", "--checkpoint-load", "previous", flag}, false);
+    parse({"--native-checkpoint", "--checkpoint-save", "next", "--checkpoint-after-init"}, true);
+    parse({"--native-checkpoint", "--checkpoint-load", "previous", "--checkpoint-save", "next",
+           "--checkpoint-after-submission", "7"}, true);
+    for (auto trigger : {"--checkpoint-on-varied-flip", "--checkpoint-before-failure"})
+        parse({"--native-checkpoint", "--checkpoint-save", "next", trigger}, false);
+    for (auto trigger : {"--checkpoint-before-event", "--checkpoint-before-import"})
+        parse({"--native-checkpoint", "--checkpoint-save", "next", trigger, "12345678901"}, false);
     parse({flag, flag}, false);
     parse({flag, "1"}, false);
-    parse({flag, "--checkpoint-save", "next"}, false);
-}
-
-void varied_flip_options() {
-    auto parse = [](std::vector<std::string> flags, bool valid) {
-        std::vector<char*> argv(3);
-        for (auto& flag : flags) argv.push_back(flag.data());
-        Checkpoints options;
-        check(options.parse(static_cast<int>(argv.size()), argv.data()) == valid,
-              "unexpected varied flip parse result");
-        if (valid)
-            check(options.enabled() && options.varied && options.save &&
-                  std::string_view(options.save) == "next", "lost varied flip trigger");
-    };
-    constexpr auto flip = "--checkpoint-on-varied-flip";
-    constexpr auto save = "--checkpoint-save";
-    parse({save, "next", flip}, true);
-    parse({"--checkpoint-load", "previous", flip, save, "next", "--gpu-capture-dir", "stream"}, true);
-    parse({flip}, false);
-    parse({flip, save, "next", flip}, false);
-    for (auto other : {"--checkpoint-after-init", "--checkpoint-before-failure"})
-        parse({flip, save, "next", other}, false);
-    for (auto other : {"--checkpoint-after-calls", "--checkpoint-after-submission", "--checkpoint-before-event"})
-        parse({other, "1", save, "next", flip}, false);
-    parse({flip, "--checkpoint-before-import", "abcdefghijk", save, "next"}, false);
 }
 
 void scoped_flip_interval() {
@@ -743,7 +717,6 @@ int main() try {
     mapping_options();
     resumed_window_input();
     heap_checkpoints();
-    varied_flip_options();
     scoped_flip_interval();
     scoped_defaults();
     const auto objects = backing();

@@ -60,6 +60,12 @@ elseif(PS5_CPU_PROFILE_USE)
 endif()
 
 function(ps5_sign_cpu target)
+    # Only the synthetic controls and differential tests need direct access
+    # to the reference engines. Live applications use the public CPU API.
+    get_target_property(sources ${target} SOURCES)
+    if(sources MATCHES "(^|/|;)tests/")
+        target_include_directories(${target} BEFORE PRIVATE "${PROJECT_SOURCE_DIR}/tests/reference")
+    endif()
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND codesign --force --sign - --options runtime --entitlements
             "${PROJECT_SOURCE_DIR}/experiments/cpu/entitlements.plist"
@@ -753,9 +759,12 @@ if(PS5_FEXCORE)
                 target_include_directories(${owner_target} PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}" "${CPU_INCLUDE}")
                 target_link_libraries(${owner_target} PRIVATE ps5_cpu)
                 ps5_sign_cpu(${owner_target})
-                add_test(NAME cpu.native_${program} COMMAND "${Python3_EXECUTABLE}" -B
-                    "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py" "$<TARGET_FILE:${owner_target}>" ${owner_mode})
-                set_tests_properties(cpu.native_${program} PROPERTIES TIMEOUT 30)
+                # The replay adapter is a reference probe with no live owner.
+                if(NOT PS5_FEX_REPLAY)
+                    add_test(NAME cpu.native_${program} COMMAND "${Python3_EXECUTABLE}" -B
+                        "${PROJECT_SOURCE_DIR}/tests/cpu/native_owner.py" "$<TARGET_FILE:${owner_target}>" ${owner_mode})
+                    set_tests_properties(cpu.native_${program} PROPERTIES TIMEOUT 30)
+                endif()
             endforeach()
             add_executable(arm_warm_test tests/cpu/arm_warm.cpp)
             target_link_libraries(arm_warm_test PRIVATE ps5_cpu)
@@ -781,8 +790,10 @@ if(PS5_FEXCORE)
             target_include_directories(arm_native_test PRIVATE experiments/live src)
             target_compile_definitions(arm_native_test PRIVATE PS5_TEST_NATIVE_LAUNCH)
             ps5_sign_cpu(arm_native_test)
-            add_test(NAME cpu.arm_native COMMAND "${Python3_EXECUTABLE}" -B
-                "${PROJECT_SOURCE_DIR}/tests/cpu/arm_native.py" "$<TARGET_FILE:arm_native_test>" ${dispatch_args})
+            if(NOT PS5_FEX_REPLAY)
+                add_test(NAME cpu.arm_native COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/cpu/arm_native.py" "$<TARGET_FILE:arm_native_test>" ${dispatch_args})
+            endif()
         endif()
         add_test(NAME cpu.fex_build COMMAND "${CMAKE_COMMAND}" "-DFEX_ROOT=${FEX_ROOT}"
             "-DPS5_FEX_BUILD_BLOCK_PROFILE=${PS5_FEX_BUILD_BLOCK_PROFILE}"
@@ -1234,9 +1245,11 @@ if(PS5_FEXCORE)
                     set_tests_properties(cpu.cold_${case}_oracle PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 ENVIRONMENT
                         "PS5_FEX_AOT_CACHE=;PS5_FEX_CONTINUOUS=1;PS5_FEX_PRIMARY=1;PS5_FEX_PREFIX_POLLS=1;PS5_EXPERIMENT_ARM_COLD=1")
                 endforeach()
-                ps5_cold_execution_test(cpu.cold_first_touch cold_guest_test tests/cpu/cold_guest.py
-                    "$<TARGET_FILE:fex_frontend_chain_test>")
-                set_tests_properties(cpu.cold_first_touch PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
+                if(NOT PS5_FEX_REPLAY)
+                    ps5_cold_execution_test(cpu.cold_first_touch cold_guest_test tests/cpu/cold_guest.py
+                        "$<TARGET_FILE:fex_frontend_chain_test>")
+                    set_tests_properties(cpu.cold_first_touch PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
+                endif()
             endif()
         endif()
     endif()

@@ -47,9 +47,9 @@ class FexWindow(unittest.TestCase):
         self.assertIn("-DPS5_FEXCORE:BOOL=ON", automatic)
         self.assertIn("-DPS5_FEX_CHECKED_IR:BOOL=ON", automatic)
         self.assertIn("-DFEX_ROOT:PATH=", automatic)
-        legacy = subprocess.check_output(cmd, env=dict(self.env, PS5_FEXCORE="OFF"), text=True).splitlines()
-        self.assertIn("-DPS5_FEXCORE:BOOL=OFF", legacy)
-        self.assertIn("-DPS5_FEX_CHECKED_IR:BOOL=OFF", legacy)
+        legacy = subprocess.run(cmd, env=dict(self.env, PS5_FEXCORE="OFF"), capture_output=True)
+        self.assertNotEqual(legacy.returncode, 0)
+        self.assertIn(b"requires checked FEX fallback", legacy.stderr)
         guard.write_text("#define UC_X86_PAIRED_STORES 1\n")
         self.assertNotEqual(subprocess.run(cmd, env=self.env, capture_output=True).returncode, 0)
         self.env.update(SUFFIX="_v3", PS5_SOURCE_SMEM_COLLECTOR="OFF")
@@ -60,8 +60,8 @@ class FexWindow(unittest.TestCase):
         self.assertIn(f"-DFEX_ROOT:PATH={deps}", args)
 
     def test_interactive(self):
-        self.executable("ps5_live", """[[ $PS5_FEX_PRIMARY$PS5_FEX_CONTINUOUS$PS5_FEX_GOAL30 == 111 ]]
-[[ $PS5_CAPTURE_REUSE$PS5_SERVICE_INDEX$PS5_FEX_ADMIT$PS5_FEX_TIMING == 1100 ]]
+        self.executable("ps5_live", """[[ $PS5_CAPTURE_REUSE$PS5_SERVICE_INDEX == 11 ]]
+[[ -z ${PS5_FEX_PRIMARY:-} && -z ${PS5_FEX_CONTINUOUS:-} ]]
 printf "%s\\n" "$@"
 """)
         image = self.root / "game image"
@@ -96,7 +96,7 @@ printf "%s\\n" "$@"
         for session in sessions:
             self.assertEqual(session.stat().st_mode & 0o077, 0)
             args = (session / "guest.json").read_text().splitlines()
-            self.assertEqual(args, ["--window", str(image), "--execute-launch", "--experimental-fexcore",
+            self.assertEqual(args, ["--window", str(image), "--execute-launch",
                                     "--shader-library", str(self.root), "--cross-frame",
                                     "--experimental-shader-prep", "--shader-requests", str(session / "requests"),
                                     "--shader-exporter", str(self.root), "--shader-store", str(state / "store")])

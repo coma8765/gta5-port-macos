@@ -1,4 +1,4 @@
-"""Exercise split content, scoped startup and guest pread on both CPUs."""
+"""Exercise split content, scoped startup and guest pread through the ARM64 owner."""
 import json
 import os
 from pathlib import Path
@@ -38,18 +38,17 @@ with tempfile.TemporaryDirectory() as tmp:
         archive.write_bytes(payload)
         expected = int.from_bytes(payload[37:41], "little")
         count = len(payload[37:41])
-        for backend in ("--unicorn", "--experimental-fexcore"):
-            result = subprocess.run([live, root, "--execute-scoped", backend, "--validate-runtime"],
-                                    capture_output=True, text=True, timeout=180, env=env)
-            assert result.returncode == 1, (backend, result.stdout, result.stderr[-500:])
-            assert result.stderr.count("ARCHIVE_READ_VERIFIED ") == int(verified), result.stdout
-            if verified:
-                assert "ARCHIVE_READ_VERIFIED offset=37 bytes=4 " in result.stderr
-            assert "ARCHIVE_READ_UNVERIFIED" not in result.stderr
-            report, = [json.loads(line) for line in result.stderr.splitlines()
-                       if line.startswith('{"type":"runtime_validation"')]
-            stop = report["current"]
-            assert report["reason"] == "unresolved_call" and stop["nid"] == "BBBBBBBBBBB", report["reason"]
-            assert [row["nid"] for row in report["history"][-2:]] == ["1G3lF1Gg1k8", "+r3rMFwItV4"]
-            assert stop["args"][:2] == [expected, count], (backend, "guest payload mismatch")
-            print(backend, "guest pread verified", count)
+        result = subprocess.run([live, root, "--execute-scoped", "--native-arm64", "--validate-runtime"],
+                                capture_output=True, text=True, timeout=180, env=env)
+        assert result.returncode == 1, (result.stdout, result.stderr[-500:])
+        assert result.stderr.count("ARCHIVE_READ_VERIFIED ") == int(verified), result.stdout
+        if verified:
+            assert "ARCHIVE_READ_VERIFIED offset=37 bytes=4 " in result.stderr
+        assert "ARCHIVE_READ_UNVERIFIED" not in result.stderr
+        report, = [json.loads(line) for line in result.stderr.splitlines()
+                   if line.startswith('{"type":"runtime_validation"')]
+        stop = report["current"]
+        assert report["reason"] == "unresolved_call" and stop["nid"] == "BBBBBBBBBBB", report["reason"]
+        assert [row["nid"] for row in report["history"][-2:]] == ["1G3lF1Gg1k8", "+r3rMFwItV4"]
+        assert stop["args"][:2] == [expected, count], "guest payload mismatch"
+        print("guest pread verified", count)

@@ -11,7 +11,7 @@ using namespace ps5::runtime;
 
 static int exercise_operation(const PostSamplerWriter& prototype,
                               const CommandAllocation& allocation) {
-    auto engine = ps5::cpu::unicorn();
+    auto engine = ps5::cpu::preparation_engine();
     constexpr uint64_t sp = 0x100008, base = 0x300000, dcb = 0x200000;
     constexpr uint64_t current = base + 56, top = base + 4 * 1024 * 1024;
     engine->map(sp - 8, 16384, 6);

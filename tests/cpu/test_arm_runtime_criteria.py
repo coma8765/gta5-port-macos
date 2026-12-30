@@ -84,7 +84,7 @@ def owned(last_entries=400):
 
 class CriteriaTests(unittest.TestCase):
     def test_precompiled_share(self):
-        sample = ['CPU_BACKEND fexcore', 'ARM_NATIVE 0 10 10 98 12 1 0 1 100',
+        sample = ['CPU_BACKEND native-arm64', 'ARM_NATIVE 0 10 10 98 12 1 0 1 100',
                   'ARM_OWNER 0 1 0 1', 'FEX_FRAME 0 100 99 1' + ' 0'*25]
         report = criteria.coverage(sample + sample)
         self.assertEqual(report['status'], 'pass')

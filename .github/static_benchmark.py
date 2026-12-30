@@ -53,7 +53,7 @@ def metrics(values, limit):
 
 def analyze(info, lines, flips, diagnostic):
     check(skip_draw.completed(info, flips) and info['source_unchanged'] is True)
-    check(lines.count('CPU_BACKEND fexcore') == lines.count('ARM_STATIC_OWNER admitted=1') == 1)
+    check(lines.count('CPU_BACKEND native-arm64') == lines.count('ARM_STATIC_OWNER admitted=1') == 1)
     check(not any(s.startswith('ARM_OFFLINE ') for s in lines))
     intervals = skip_draw.intervals('\n'.join(lines), flips)
     rows, marks = criteria.parse(lines, flips)

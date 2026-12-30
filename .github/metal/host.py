@@ -71,7 +71,7 @@ def capture(key, mode, deadline, work):
     sampling.write_text('\n'.join(lines) + '\n')
     count = 980 if video else 963
     with tempfile.TemporaryFile(mode='w+b') as output:
-        run([work/'ps5-cli/ps5_live', game/'input.ffpfsc', '--execute-launch', '--experimental-native-blocks',
+        run([work/'ps5-cli/ps5_live', game/'input.ffpfsc', '--execute-launch',
              '--shader-library', game/'shaders', '--headless-audio', '--realtime-frames',
              str(count), '--realtime-samples', 'frames'], work, deadline, output)
         output.seek(0)
@@ -145,7 +145,7 @@ def serve(key, mode, run_id, number, sha, expires):
                 stage = 'Animal Well launch or capture'
                 reply['file'] = capture(key, mode, deadline, work.parent/'preview')
                 frames = 'frames 963–980 at 12 fps' if mode == 'video' else 'frame 963'
-                reply['message'] += ' Animal Well · CI CLI · Unicorn with native ARM64 blocks · ' + frames + '.'
+                reply['message'] += ' Animal Well · CI CLI · native ARM64 · ' + frames + '.'
             reply['ok'] = True
             reply['message'] += f' Verified Metal artifact `{digest}`.'
     except Exception as exc:

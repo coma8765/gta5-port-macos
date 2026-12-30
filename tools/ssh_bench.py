@@ -69,6 +69,8 @@ def bundle(build, dest):
     cache = dict(re.findall(r"^(\w+):\w+=(.*)$", (build / "CMakeCache.txt").read_text(), re.M))
     require(cache["CMAKE_BUILD_TYPE"] == "Release" and cache.get("PS5_SSH_BENCH") == "ON"
             and Path(cache["CMAKE_HOME_DIRECTORY"]).resolve() == src, "need a local PS5_SSH_BENCH Release build")
+    require(all(cache.get(key) == "ON" for key in ("PS5_CPU", "PS5_FEXCORE", "PS5_FEX_CHECKED_IR"))
+            and cache.get("PS5_FEX_REPLAY") == "OFF", "need checked FEX fallback support with replay disabled")
     ndk = Path(cache["FIXTURE_LLVM"])
     ctest = Path(cache["CMAKE_CTEST_COMMAND"])
     dest.mkdir()
@@ -237,42 +239,29 @@ def window(frames, first, last, deadline):
                 phases=phases, **stats(ms))
 
 
-def score(run, mode, args, *, peak_peers=None):
+def native_log(log):
+    """Keep only the admitted live engine after any qualification subprocesses."""
+    _, marker, live = log.rpartition("CPU_BACKEND ")
+    require(marker and live.startswith("native-arm64\n"), "missing native ARM64 backend")
+    lines = live.splitlines()
+    owners = [s for s in lines if s.startswith(("ARM_STATIC_OWNER ", "ARM_COLD_OWNER "))]
+    require(owners in (["ARM_STATIC_OWNER admitted=1"], ["ARM_COLD_OWNER admitted=1"]),
+            "missing or ambiguous ARM64 owner")
+    return lines
+
+
+def score(run, args, *, peak_peers=None):
     terminal = json.loads((run / "stdout.log").read_text())
     require(terminal["executed"] is True and terminal["source_unchanged"] is True
             and terminal["submissions_returned"] == args.frames
             and terminal["reason"] == "live_frame_limit", "incomplete live execution")
-    frames, helpers, batches, blocks = [], [], [], []
-    for line in (run / "stderr.log").read_text().splitlines():
-        require(not line.startswith(("FEX_REPLAY ", "FEX_COVERAGE ")), "diagnostic execution is unscored")
+    frames = []
+    for line in native_log((run / "stderr.log").read_text()):
+        require(not line.startswith(("FEX_REPLAY ", "FEX_COVERAGE ", "ARM_PC_SAMPLE ")),
+                "diagnostic execution is unscored")
         if line.startswith("RT_FRAME "):
             frames.append(json.loads(line[9:]))
-        if line.startswith("arm64_batches="):
-            batches.append({k: int(v) for k, v in re.findall(r"(arm64_\w+)=(\d+)", line)})
-        if line.startswith("native_block_iterations="):
-            blocks.append({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)})
-        if line.startswith("rosetta_translated="):
-            helpers.append(dict((k, int(v)) for k, v in re.findall(r"(rosetta_\w+)=(\d+)", line)))
     require(len(frames) == args.frames, "wrong frame count")
-    if mode == "rosetta":
-        require(helpers and all(h["rosetta_translated"] == 1 and h["rosetta_failures"] == 0
-                                for h in helpers), "unverified Rosetta helper")
-    else:
-        require(not helpers, "unexpected Rosetta helper")
-    # A legacy native runner can predate batching counters. Explicit
-    # feature comparisons must prove which acceleration paths were enabled.
-    if blocks:
-        require(bool(batches), "native blocks without ARM64 batching")
-        required = {"native_block_iterations", "native_string_bytes", "plain_instruction_hits"}
-        require(all(required <= b.keys() for b in blocks), "incomplete native block counters")
-    if mode in ("unbatched", "rosetta"):
-        require(not batches and not blocks, "unexpected ARM64 acceleration")
-    if mode in ("batched", "blocks") or batches:
-        required = {"arm64_hits", "arm64_misses", "arm64_blocks", "arm64_bytes", "arm64_instructions"}
-        require(batches and all(b.get("arm64_batches") == 1 and required <= b.keys() for b in batches),
-                "missing ARM64 batching marker")
-        if mode != "native":
-            require(bool(blocks) == (mode == "blocks"), "wrong native block mode")
     synchronous = "--sync-gpu" in getattr(args, "custom_args", ())
     has_split_metrics = any("gpu_split" in f for f in frames)
     if synchronous or has_split_metrics:
@@ -322,8 +311,7 @@ def score(run, mode, args, *, peak_peers=None):
     windows = {"warm": window(frames, args.warmup + 1, len(frames), args.within_ms)}
     if len(frames) >= 965:
         windows["post_menu"] = window(frames, 965, len(frames), args.within_ms)
-    result = dict(mode=mode, frame_lag=int(cross), cross_frame_count=deferred, windows=windows, samples=samples,
-                  helpers=helpers, batches=batches, blocks=blocks,
+    result = dict(mode="native-arm64", frame_lag=int(cross), cross_frame_count=deferred, windows=windows, samples=samples,
                   nonblack=sum(f["nonblack_pixels"] > 0 for f in frames))
     if has_split_metrics:
         result["gpu_split_frames"] = sum(f["gpu_split"] for f in frames)
@@ -338,13 +326,6 @@ def score(run, mode, args, *, peak_peers=None):
     return result
 
 
-def modes(backend, runs):
-    order = {"both": ["native", "rosetta"],
-             "features": ["unbatched", "batched", "blocks"]}.get(backend, [backend])
-    for i in range(runs):
-        yield from (order if i % 2 == 0 else reversed(order))
-
-
 def preflight():
     require(output("uname", "-m") == "arm64", "requires an Apple silicon Mac")
     require("AC Power" in output("pmset", "-g", "batt"), "connect server to AC power")
@@ -355,14 +336,8 @@ def preflight():
         raise SystemExit(BUSY)
 
 
-def live_command(root, build, run, mode, args):
+def live_command(root, build, run, args):
     cmd = [build / "ps5_live", root / "input.ffpfsc", "--execute-launch"]
-    options = {"rosetta": "--experimental-rosetta",
-               "batched": "--experimental-arm64-batching",
-               "unbatched": "--unset-experimental-arm64-batching",
-               "blocks": "--experimental-native-blocks"}
-    if mode in options:
-        cmd.append(options[mode])
     cmd += ["--shader-library", root / "shaders", "--headless-audio",
             "--realtime-gameplay", run / "observations", "--realtime-frames", str(args.frames),
             "--realtime-samples", run / "samples"]
@@ -384,22 +359,17 @@ def sample_load(pid):
     return dict(time=time.time(), load=os.getloadavg(), other_cpu=other_cpu, other_runners=peers)
 
 
-def live_environment():
-    # Legacy runners predate explicit block selection. Keep their original argv.
-    return dict(os.environ, PS5_FEX_AUTO="0")
-
-
-def measure(root, build, run, mode, args, lock, lease):
+def measure(root, build, run, args, lock, lease):
     preflight()
     run.mkdir()
-    cmd = live_command(root, build, run, mode, args)
+    cmd = live_command(root, build, run, args)
     peak_peers = 0
     save(run / "context.json", dict(command=list(map(str, cmd)), power=output("pmset", "-g"),
                                     thermal=output("pmset", "-g", "therm")))
     with (run / "stdout.log").open("w") as out, (run / "stderr.log").open("w") as err, \
             (run / "load.jsonl").open("w") as log:
         with subprocess.Popen(cmd, cwd=run, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                              env=live_environment(), pass_fds=(lock.fileno(), lease.fileno())) as proc:
+                              pass_fds=(lock.fileno(), lease.fileno())) as proc:
             while proc.poll() is None:
                 sample = sample_load(proc.pid)
                 peak_peers = max(peak_peers, sample["other_runners"])
@@ -411,7 +381,7 @@ def measure(root, build, run, mode, args, lock, lease):
     (run / "exit.txt").write_text(str(proc.returncode))
     (run / "thermal.txt").write_text(output("pmset", "-g", "therm"))
     require(proc.returncode == 0, f"runner exited {proc.returncode}, see {run}")
-    return score(run, mode, args, peak_peers=peak_peers)
+    return score(run, args, peak_peers=peak_peers)
 
 
 def host_lock(*, shared=False, wait=0):
@@ -471,14 +441,10 @@ def execute(root, folder, args, lock, lease):
     record = dict(cpu=output("sysctl", "-n", "machdep.cpu.brand_string"), os=output("sw_vers"),
                   runner=digest(build / "ps5_live"), image=digest(root / "input.ffpfsc"),
                   shaders=digest(root / "shaders/index.json"), results=[])
-    if args.backend in ("both", "rosetta"):
-        record["helper"] = digest(build / "ps5_rosetta_helper")
-        require(output("arch", "-x86_64", "/usr/sbin/sysctl", "-n", "sysctl.proc_translated") == "1",
-                "Rosetta 2 required on the server")
-    for i, mode in enumerate(modes(args.backend, args.runs), 1):
-        name = f"{i:03}-{mode}"
+    for i in range(1, args.runs + 1):
+        name = f"{i:03}-native"
         print(name, "starting", flush=True)
-        result = measure(root, build, folder / name, mode, args, lock, lease)
+        result = measure(root, build, folder / name, args, lock, lease)
         record["results"].append(result)
         save(folder / "results.json", record)
         for key, w in result["windows"].items():
@@ -554,14 +520,13 @@ def parse(argv):
     p.add_argument("--root", default="awbench", help="private directory name under remote home")
     p.add_argument("--prepare", type=Path, metavar="BUILD", help="install a portable Release build")
     p.add_argument("--custom-args", type=shlex.split, default=[], metavar="ARGS",
-                   help="extra ps5_live runtime arguments for every mode")
+                   help="extra ps5_live runtime arguments")
     p.add_argument("--custom-build-args", type=shlex.split, metavar="ARGS",
                    help="configure and build --prepare locally, separating CMake configure and build options with --")
     p.add_argument("--image", type=Path, help="seed an absent remote game image")
     p.add_argument("--shaders", type=Path, help="seed a v2 shader library")
     p.add_argument("--prepare-only", action="store_true")
-    p.add_argument("--backend", choices=["both", "native", "rosetta", "features", "unbatched", "batched", "blocks"], default="both")
-    p.add_argument("--runs", type=int, default=1, help="repetitions per backend, alternating order")
+    p.add_argument("--runs", type=int, default=1, help="number of native ARM64 runs")
     p.add_argument("--frames", type=int, default=1803)
     p.add_argument("--warmup", type=int, default=30)
     p.add_argument("--within-ms", type=float, default=33)
@@ -582,12 +547,12 @@ def parse(argv):
         p.error("--custom-build-args requires --prepare BUILD")
     reserved = {"--benchmark-record", "--benchmark-advance", "--execute-launch", "--shader-library", "--experimental-realtime", "--headless-audio",
                 "--realtime-gameplay", "--realtime-frames", "--realtime-samples",
-                "--unicorn", "--experimental-fexcore", "--experimental-fexcore-aot",
+                "--native-arm64", "--unicorn", "--experimental-fexcore", "--experimental-fexcore-aot",
                 "--experimental-rosetta", "--experimental-arm64-batching",
                 "--unset-experimental-arm64-batching", "--experimental-native-blocks"}
     for arg in a.custom_args:
         if arg.split("=", 1)[0] in reserved:
-            p.error(f"{arg} is managed by the benchmark, use --backend or --frames for overrides")
+            p.error(f"{arg} cannot be overridden by --custom-args")
     return a
 
 
@@ -595,7 +560,8 @@ def build_local(build, options):
     split = options.index("--") if "--" in options else len(options)
     src = Path(__file__).resolve().parents[1]
     subprocess.run(["cmake", "-S", src, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
-                    "-DPS5_CPU=ON", "-DPS5_SSH_BENCH=ON", *options[:split]], check=True)
+                    "-DPS5_CPU=ON", "-DPS5_SSH_BENCH=ON", "-DPS5_FEXCORE=ON",
+                    "-DPS5_FEX_CHECKED_IR=ON", "-DPS5_FEX_REPLAY=OFF", *options[:split]], check=True)
     subprocess.run(["cmake", "--build", build, "--target", "ps5_live", *options[split+1:]], check=True)
 
 
