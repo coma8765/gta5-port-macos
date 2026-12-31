@@ -2,9 +2,9 @@
 #include "archive_replay.hpp"
 #include "archive_vertex.hpp"
 #include "archive_pixel.hpp"
+#include "archive_sample_view.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "gpu/submission.hpp"
-#include "gpu/image_view.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -83,13 +83,9 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
     };
     const auto vertex_user = user_words(0x2c8c);
     const auto pixel_user = user_words(0x2c0c);
-    if (ps.m0 != 128 || ps.user_words) {
-        const auto rsrc = draw.require(0x2c0b);
-        const auto count = ((rsrc >> 1) & 31) | ((rsrc >> 22) & 32);
-        if (count > 32 || ps.user_words > count || pixel_user.size() != count ||
-            (ps.m0 != 128 && ps.m0 != count))
-            throw Error{"unsupported_pixel_inputs", draw.offset};
-    }
+    std::span<const Word> prefix;
+    if (ps.m0 != 128 || ps.user_words)
+        prefix = pixel_user_prefix(ps, draw.require(0x2c0b), pixel_user, draw.offset);
     const auto vertex_buffers = archive_graphics::bind(vs.reads, vertex_user, memory);
     const auto pixel_buffers = archive_graphics::bind(ps.reads, pixel_user, memory);
     auto indexed = [&](const MetalStage& stage, const auto& buffers, const auto& users) {
@@ -102,23 +98,15 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
     };
     const auto vertex_indexed = indexed(vs, vertex_buffers, vertex_user);
     const auto pixel_indexed = indexed(ps, pixel_buffers, pixel_user);
-    std::vector<ImageView> vertex_images, images;
+    std::vector<SampleView> vertex_images;
     for (const auto& sample : vs.samples) {
         if (sample.volume || !sample.load) throw Error{"unsupported_vertex_texture", draw.offset};
         const auto image = descriptor<8>(sample.image, vs.reads, vertex_buffers, vertex_user);
-        vertex_images.push_back(resolve_image_load(image, memory));
+        vertex_images.push_back({resolve_image_load(image, memory), 1});
     }
-    for (const auto& sample : ps.samples) {
-        // The archive uploader currently constructs only 2D textures.
-        if (sample.volume) throw Error{"unsupported_volume_binding", draw.offset};
-        const auto image = descriptor<8>(sample.image, ps.reads, pixel_buffers, pixel_user);
-        if (sample.load) {
-            images.push_back(resolve_image_load(image, memory));
-            continue;
-        }
-        const auto sampler = descriptor<4>(sample.sampler, ps.reads, pixel_buffers, pixel_user);
-        images.push_back(resolve_image(image, sampler, memory));
-    }
+    std::vector<SampleView> images;
+    for (const auto& sample : ps.samples)
+        images.push_back(resolve_sample(sample, ps.reads, pixel_buffers, pixel_user, memory));
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) throw Error{"metal_unavailable", draw.offset};
@@ -157,8 +145,8 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
             if (!buffer) throw Error{"graphics_buffer", draw.offset};
             [encoder setVertexBuffer:buffer offset:0 atIndex:slot];
         }
-        if (ps.user_words)
-            [encoder setFragmentBytes:pixel_user.data() length:sizeof(Word)*ps.user_words atIndex:ps.user_slot];
+        if (!prefix.empty())
+            [encoder setFragmentBytes:prefix.data() length:prefix.size_bytes() atIndex:ps.user_slot];
         for (const auto& [slot, bytes] : pixel_buffers) {
             // Small read-only bindings fit in the command itself. No staging
             // blit or private copy of the full guest descriptor allocation.
@@ -190,26 +178,39 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
         };
         bind_indexed(vs,vertex_indexed,true);
         bind_indexed(ps,pixel_indexed,false);
-        auto upload = [&](const ImageView& view) {
+        auto upload = [&](const SampleView& sample, bool volume) {
+            const auto& view = sample.image;
             auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                         width:view.width height:view.height mipmapped:NO];
+            if (volume) {
+                desc.textureType = MTLTextureType3D;
+                desc.depth = sample.depth;
+            }
             desc.storageMode = MTLStorageModeShared;
             desc.usage = MTLTextureUsageShaderRead;
             auto texture = [device newTextureWithDescriptor:desc];
             if (!texture) throw Error{"graphics_texture", draw.offset};
-            [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
-                         withBytes:view.bytes.data() bytesPerRow:view.row_bytes];
+            if (volume) {
+                [texture replaceRegion:MTLRegionMake3D(0,0,0,view.width,view.height,sample.depth)
+                           mipmapLevel:0 slice:0 withBytes:view.bytes.data()
+                           bytesPerRow:view.row_bytes bytesPerImage:sample.slice_bytes()];
+            } else {
+                [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
+                             withBytes:view.bytes.data() bytesPerRow:view.row_bytes];
+            }
             return texture;
         };
         for (size_t slot = 0; slot < vertex_images.size(); ++slot)
-            [encoder setVertexTexture:upload(vertex_images[slot]) atIndex:slot];
+            [encoder setVertexTexture:upload(vertex_images[slot], false) atIndex:slot];
         for (size_t slot = 0; slot < images.size(); ++slot) {
-            [encoder setFragmentTexture:upload(images[slot]) atIndex:slot];
+            const bool volume = ps.samples[slot].volume;
+            [encoder setFragmentTexture:upload(images[slot], volume) atIndex:slot];
             if (ps.samples[slot].load) continue;
             auto state = [MTLSamplerDescriptor new];
             state.normalizedCoordinates = YES;
             state.minFilter = state.magFilter = MTLSamplerMinMagFilterNearest;
             state.sAddressMode = state.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            if (volume) state.rAddressMode = MTLSamplerAddressModeClampToEdge;
             auto sampler = [device newSamplerStateWithDescriptor:state];
             if (!sampler) throw Error{"graphics_texture", draw.offset};
             [encoder setFragmentSamplerState:sampler atIndex:slot];

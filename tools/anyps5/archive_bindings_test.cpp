@@ -1,5 +1,6 @@
 #include "archive_bindings.hpp"
 #include "gpu/image_view.hpp"
+#include "archive_sample_view_test.hpp"
 #include <array>
 #include <iostream>
 #include <stdexcept>
@@ -141,6 +142,7 @@ static void image_loads() {
 int main() try {
     image_loads();
     indexed_loads();
+    check_pixel_bindings();
     indirect_loads();
     constexpr Address base = 0x1200001000;
     constexpr std::array<Word, 8> users{0x1000, 0x100012, 8, 0x4dfac,
