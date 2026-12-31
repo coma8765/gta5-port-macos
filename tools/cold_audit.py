@@ -74,9 +74,9 @@ class Audit:
         data = []
         for directory in dict.fromkeys(h.parent for h in headers[1:]):
             if directory != self.stage:
-                expected.update(directory / name for name in
-                                ('program.hpp', 'shared.hpp', 'spans.inc'))
-            if directory == self.stage or (directory / 'spans.inc').stat().st_size:
+                expected.update(directory / name for name in ('program.hpp', 'shared.hpp'))
+            if directory == self.stage or re.search(rb'extern "C" const uint8_t ps5_spans_[0-9]+\[[0-9]+\];',
+                                                    (directory / 'program.hpp').read_bytes()):
                 data.append(directory / 'span_data.s')
                 expected.add(directory / 'spans.bin')
         for header in headers[1:]:
@@ -85,18 +85,10 @@ class Audit:
                 expected.update(header.with_name(name + '.bin') for name in ('sites', 'values', 'pages', 'chunks'))
         require(assembly == data)
         inputs = [p for p in files(self.stage) if str(p.relative_to(self.stage)) not in self.artifacts]
-        # The entry object is emitted directly, without a compiler process.
-        self.entries = self.stage / 'entries.o'
-        require(set(inputs) == expected.union(data, [self.entries]))
-        require(self.entries.stat().st_size > 0)
+        self.tables = [self.stage / name for name in ('spans.o', 'entries.o')]
+        require(set(inputs) == expected.union(data, self.tables))
+        require(all(p.stat().st_size > 0 for p in self.tables))
         self.record('generate', inputs)
-        # Derive the owner's constexpr budget from emitted rows independently
-        # of the generator's per-image receipts, including library fragments.
-        self.span_count = 0
-        for path in expected:
-            if path == headers[0] or path.name == 'spans.inc':
-                with path.open('rb') as rows:
-                    self.span_count += sum(b'{ps5_spans_' in row for row in rows)
         sources = [*headers, *data]
         self.units = {p.with_suffix('.o'): p for p in sources}
         require(len(sources) == len(self.units))
@@ -105,7 +97,7 @@ class Audit:
         obj = Path(command[command.index('-o') + 1])
         source = self.units[obj]
         require(cwd == (source.parent if source.suffix == '.s' else self.build))
-        effective = cold_commands.check_compile(self.recipe, command, source, span_count=self.span_count)
+        effective = cold_commands.check_compile(self.recipe, command, source)
         require(not os.path.lexists(obj))
         start = time.monotonic_ns()
         prebuild.run(effective, cwd, 'static_compile_failed')
@@ -118,10 +110,13 @@ class Audit:
 
     def link(self, command, cwd):
         require(cwd == self.build and not os.path.lexists(self.stage / 'ps5_live'))
-        effective = cold_commands.check_link(self.recipe, command, [*self.units, self.entries], self.stage / 'ps5_live')
+        owner, *units = self.units
+        spans, entries = self.tables
+        effective = cold_commands.check_link(self.recipe, command, [owner, spans, *units, entries],
+                                             self.stage / 'ps5_live')
         # A miss is insufficient. Every object must have a producer in this
         # attempt, and its bytes must still match at the point of consumption.
-        require(self.artifacts['entries.o']['origin'] == 'generate')
+        require(all(self.artifacts[p.name]['origin'] == 'generate' for p in self.tables))
         for obj in self.units:
             require(self.artifacts[str(obj.relative_to(self.stage))]['origin'] in ('compile', 'assemble'))
         for name, row in self.artifacts.items():

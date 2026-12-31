@@ -116,13 +116,13 @@ class CompileSchedule(unittest.TestCase):
             for name in ('0', '1'):
                 directory = root / name
                 directory.mkdir()
-                for part in ('program.hpp', 'shared.hpp', 'spans.inc'):
+                for part in ('program.hpp', 'shared.hpp'):
                     with (directory / part).open('wb') as stream:
-                        stream.truncate(8 * MIB)
+                        stream.truncate((16 if part == 'program.hpp' else 8) * MIB)
                 headers.append(directory / 'image0.hpp')
                 with headers[-1].open('wb') as stream:
                     stream.truncate(9 * MIB)
-            # The owner exceeds 2 GiB. Each image costs 1056 MiB with local declarations.
+            # The owner fills the 2 GiB budget. Each image costs 1056 MiB with local declarations.
             result = {}
             self.assertEqual(prebuild.compile_headers(headers, headers.index, result), [0, 1, 2])
             self.assertEqual(result['compile_workers'], 1)
