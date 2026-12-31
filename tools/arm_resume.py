@@ -146,7 +146,19 @@ class Resumes:
                 sites.extend(_SITE.pack(i.address - base, end - i.address, *cache[code]))
         return base, sites, values, functions
 
-    def emit(self, name, *, directory=None, mark=lambda stage: None):
+    def heads(self, name, *, linked):
+        if linked:
+            yield f'extern constexpr Block ps5_{name}_heads[] = {{'
+        else:
+            yield 'static constexpr Block heads[] = {'
+        # Compact heads alias this image's resume function. Naming it
+        # directly avoids quadratic alias conversion in large Clang initializers.
+        for pc in self.ordinals:
+            target = name if pc in self.compact else f'b{pc}'
+            yield f'  {target},'
+        yield '};'
+
+    def emit(self, name, *, directory=None, linked=False, mark=lambda stage: None):
         mark('planning')
         base, sites, values, functions = self._plan()
         mark('data')
@@ -155,11 +167,13 @@ class Resumes:
 
         # The linked image owns these constants and function pointers.
         # Guest bytes never select either a handler or a C++ target address.
+        if linked:
+            yield f'extern const Block ps5_{name}_heads[{len(self.ordinals)}];'
         yield 'namespace { namespace continuations {'
-        yield 'static constexpr Block heads[] = {'
-        for pc in self.ordinals:
-            yield f'  b{pc},'
-        yield '};'
+        if linked:
+            yield f'static constexpr auto& heads = ps5_{name}_heads;'
+        else:
+            yield from self.heads(name, linked=False)
         pages, chunks = _index(sites)
         yield from _tables(name, directory, sites=sites, values=values, pages=pages, chunks=chunks)
         yield f'static constexpr unsigned rank_size = {_RANK.size};'

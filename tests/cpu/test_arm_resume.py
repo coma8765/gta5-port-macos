@@ -70,6 +70,15 @@ class StaticResumes(unittest.TestCase):
             assembly = (root / 'resume_data.s').read_text()
             self.assertRegex(assembly, r'_ps5_r123_values:\s*\.incbin\s+"values\.bin"\s*\.byte\s+0\b')
 
+    def test_compact_heads_bind_directly_in_ordinal_order(self):
+        plan = compiled('eb 00 eb 00 eb 00 c3', compact={BASE + 2, BASE + 6})
+        for name in ('r4096', 'r8192'):
+            with self.subTest(name=name):
+                lines = list(plan.emit(name))
+                start = lines.index('static constexpr Block heads[] = {') + 1
+                self.assertEqual(lines[start:lines.index('};', start)],
+                                 [f'  b{BASE},', f'  {name},', f'  b{BASE + 4},', f'  {name},'])
+
     def test_compact_singleton(self):
         plan = compiled('eb 00 c3', compact={BASE + 2})
         base, sites, _, _ = plan._plan()
