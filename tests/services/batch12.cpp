@@ -445,9 +445,9 @@ void spilled_comparators() {
     }
 }
 
-void sort_limits(Limit limit, size_t width) {
+void sort_limits(Limit limit) {
     using Sort = services::ScopedSort;
-    constexpr size_t count = 65536;
+    constexpr size_t count = 65536, width = 128;
     auto engine = cpu::unicorn();
     engine->map(data, count * width, 6);
     auto& memory = engine->memory();
@@ -456,7 +456,7 @@ void sort_limits(Limit limit, size_t width) {
     rejects("invalid_sort_extent", [&] { sort.begin(memory, args); });
     auto begin = [&] { sort.begin(memory, args, limit); };
     args.rsi = 3;
-    args.rdx = count * width / 3 + 1;
+    args.rdx = count * width / 3 + 1; // Exactly one byte over 8 MiB.
     rejects("invalid_sort_extent", begin);
     args.rsi = count + 1;
     args.rdx = 1;
@@ -484,15 +484,16 @@ void sort_limits(Limit limit, size_t width) {
         check(id == count - i - 1);
     }
 
-    if (limit == Limit::automatic) return;
-
     // A wide payload exceeds the ordinary byte limit even at a small count.
     args.rsi = 2341;
     args.rdx = 564;
     rejects("invalid_sort_extent", [&] { sort.begin(memory, args); });
     bytes.resize(args.rsi * args.rdx);
-    for (uint32_t i=0; i<args.rsi; ++i)
-        std::memset(bytes.data() + i * args.rdx, (i % 251), args.rdx);
+    for (uint32_t i=0; i<args.rsi; ++i) {
+        auto record = bytes.data() + i * args.rdx;
+        std::memset(record, i % 251, args.rdx);
+        std::memcpy(record + sizeof(i), &i, sizeof(i)); // Distinguish tied records.
+    }
     engine->write(data, bytes);
     begin();
     check(sort.operands() == std::pair{data, data + args.rdx});
@@ -507,7 +508,15 @@ void sort_limits(Limit limit, size_t width) {
     engine->read(data, actual);
     check(actual == bytes);
     begin();
-    sort.finish_unsigned_key(memory, 4);
+    if (limit == Limit::automatic) {
+        for (size_t steps=0;; ++steps) {
+            check(steps < args.rsi * 16);
+            const auto [a,b] = sort.operands();
+            for (auto p : {a,b})
+                check(p >= data && p-data < bytes.size() && (p-data) % args.rdx == 0);
+            if (sort.resume(memory, bytes[a-data] - bytes[b-data])) break;
+        }
+    } else sort.finish_unsigned_key(memory, 4);
     engine->read(data, actual);
     // Every trailing payload byte must follow the stable leading key order.
     std::vector<size_t> order(args.rsi);
@@ -780,8 +789,8 @@ int main() try {
     spilled_comparators();
     sort_records<48,4>();
     sort_records<4990,2>();
-    sort_limits(Limit::automatic, 16);
-    sort_limits(Limit::live, 128);
+    sort_limits(Limit::automatic);
+    sort_limits(Limit::live);
     verified_records<4097>(ComparatorCase::automatic);
     verified_records<4990>(ComparatorCase::exact);
     verified_records<4990>(ComparatorCase::exact, true);

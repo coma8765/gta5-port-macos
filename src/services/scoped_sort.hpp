@@ -89,8 +89,8 @@ public:
     // The dispatcher handles zero and one element without calling the guest.
     void begin(cpu::GuestMemory& memory, const cpu::Registers& r, Limit limit = Limit::standard) {
         if (pending) throw std::runtime_error("invalid_sort_state");
-        // Only explicit large mappings expand the byte budget.
-        const size_t byte_limit = limit == Limit::live ? 8u << 20 : 1u << 20;
+        // Bound the snapshot and commit buffer separately from the index arrays.
+        const size_t byte_limit = limit == Limit::standard ? 1u << 20 : 8u << 20;
         // Automatic and large mappings can use every representable uint16_t index.
         // Two index arrays cost at most 256 KiB and 16 merge passes bound
         // callback work even when the comparator is inconsistent.
