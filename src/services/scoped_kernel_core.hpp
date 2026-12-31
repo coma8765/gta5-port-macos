@@ -19,11 +19,14 @@ inline constexpr std::string_view scoped_rename_nid = "GBUY7ywdULE", scoped_uuid
 inline constexpr std::string_view scoped_is_stack_nid = "yDBwVAolDgg", scoped_range_name_nid = "DGMG3JshrZU";
 inline constexpr std::string_view scoped_is_trinity_nid = "tU5e3f9gSiU";
 inline constexpr std::string_view scoped_gpo_nid = "ca7v6Cxulzs", scoped_gpi_nid = "4oXYe9Xmk0Q";
+// AnyPS5 discussion #726 and 7251c7a8 libkernel/System/src/Process.cpp.
+inline constexpr std::string_view scoped_operation_mode_nid = "NH6xARDOVv8";
 inline constexpr std::array scoped_kernel_core_nids{
     scoped_sleep_nid, scoped_clock_gettime_nid, scoped_get_sched_nid, scoped_set_sched_nid,
     scoped_rename_nid, scoped_uuid_nid, scoped_is_stack_nid, scoped_range_name_nid, scoped_is_trinity_nid,
     scoped_gpo_nid, scoped_gpi_nid, scoped_clear_event_flag_nid, scoped_cancel_event_flag_nid,
-    scoped_event_filter_nid, scoped_delete_user_event_nid, scoped_checked_release_nid, scoped_direct_query_nid};
+    scoped_event_filter_nid, scoped_delete_user_event_nid, scoped_checked_release_nid, scoped_direct_query_nid,
+    scoped_operation_mode_nid};
 
 // AnyPS5 7251c7a8 libkernel/System/src/Process.cpp. The 60-bit UUID v1
 // timestamp uses 100 ns since the Gregorian epoch and little-endian fields.
@@ -99,6 +102,14 @@ inline uint64_t scoped_kernel_core(std::string_view nid, cpu::GuestMemory& memor
         return queues.dispatch(nid, memory, r);
     if (nid == scoped_uuid_nid) return scoped_uuid(memory, r.rdi, kernel.metadata);
     if (nid == scoped_is_trinity_nid) return 0; // The scoped AGC profile models the base console.
+    if (nid == scoped_operation_mode_nid) {
+        // sceKernelGetOperationMode reports the same base-console profile.
+        // Validate both independent int outputs before publishing either.
+        if (!scoped_io::writable<int32_t>(memory, r.rdi) || !scoped_io::writable<int32_t>(memory, r.rsi) ||
+            !scoped_io::put(memory, r.rdi, int32_t{2}) || !scoped_io::put(memory, r.rsi, int32_t{0}))
+            throw std::runtime_error("operation_mode_output_denied");
+        return r.rax; // void
+    }
     if (nid == scoped_gpi_nid) return kernel.metadata.gpo;
     if (nid == scoped_gpo_nid) {
         kernel.metadata.gpo = uint32_t(r.rdi);
