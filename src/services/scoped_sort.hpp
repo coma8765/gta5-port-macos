@@ -39,6 +39,50 @@ class ScopedSort {
             throw std::runtime_error("sort_write_denied");
     }
 
+    bool advance(cpu::GuestMemory& memory) {
+        while (left == middle || right == end) {
+            // A trailing unpaired run is copied without another callback.
+            while (left < middle) merged[out++] = order[left++];
+            while (right < end) merged[out++] = order[right++];
+            if (out == order.size()) {
+                order.swap(merged);
+                run *= 2;
+                if (run >= order.size()) {
+                    pending = false;
+                    commit(memory);
+                    return true;
+                }
+                out = 0;
+            }
+            start_pair();
+        }
+        return false;
+    }
+
+    template<class Key>
+    void finish_keys(cpu::GuestMemory& memory) {
+        const auto key = [&](uint16_t index) {
+            Key value;
+            std::memcpy(&value, original.data() + index * width, sizeof(value));
+            return value;
+        };
+        do {
+            // Both runs have a head. Keep the unconsumed key until its index advances.
+            auto a = key(order[left]), b = key(order[right]);
+            for (;;) {
+                if (a <= b) {
+                    merged[out++] = order[left++];
+                    if (left == middle) break;
+                    a = key(order[left]);
+                } else {
+                    merged[out++] = order[right++];
+                    if (right == end) break;
+                    b = key(order[right]);
+                }
+            }
+        } while (!advance(memory));
+    }
+
 public:
     enum class Limit { standard, automatic, live };
 
@@ -79,23 +123,7 @@ public:
     bool resume(cpu::GuestMemory& memory, int32_t comparison) {
         if (!pending) throw std::runtime_error("invalid_sort_state");
         merged[out++] = comparison <= 0 ? order[left++] : order[right++];
-        while (left == middle || right == end) {
-            // A trailing unpaired run is copied without another callback.
-            while (left < middle) merged[out++] = order[left++];
-            while (right < end) merged[out++] = order[right++];
-            if (out == order.size()) {
-                order.swap(merged);
-                run *= 2;
-                if (run >= order.size()) {
-                    pending = false;
-                    commit(memory);
-                    return true;
-                }
-                out = 0;
-            }
-            start_pair();
-        }
-        return false;
+        return advance(memory);
     }
 
     // Call only after proving the guest compares leading unsigned keys.
@@ -103,15 +131,8 @@ public:
     void finish_unsigned_key(cpu::GuestMemory& memory, size_t bytes) {
         if (!pending || (bytes != 2 && bytes != 4) || width < bytes)
             throw std::runtime_error("invalid_sort_state");
-        const auto key = [&](size_t index) {
-            uint32_t value{};
-            std::memcpy(&value, original.data() + order[index] * width, bytes);
-            return value;
-        };
-        do {
-            const auto a = key(left), b = key(right);
-            if (resume(memory, (a > b) - (a < b))) return;
-        } while (true);
+        if (bytes == 2) finish_keys<uint16_t>(memory);
+        else finish_keys<uint32_t>(memory);
     }
 };
 } // namespace ps5::services
