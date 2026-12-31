@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 namespace ps5::runtime::live_profile {
@@ -162,7 +163,8 @@ class ScopedCatchTable {
     // ULEB128 call sites. Accept only a first, exact positive type filter.
     // A cleanup on the path to an outer handler must never be skipped.
     struct Handler { uint64_t pc, selector; };
-    Handler match(uint64_t table, uint64_t start, uint64_t length, uint64_t pc, uint64_t type) const {
+    std::optional<Handler> match(uint64_t table, uint64_t start, uint64_t length,
+                                 uint64_t pc, uint64_t type) const {
         Cursor c{*this, table, limit(table)};
         require(c.byte() == 0xff && c.byte() == 0x9b);
         const auto distance = c.leb();
@@ -174,15 +176,20 @@ class ScopedCatchTable {
         require(size && size <= 65536 && size <= types - c.pos);
         const auto actions = c.end = c.pos + size;
         uint64_t last = 0, landing = 0, action = 0;
+        bool covered = false;
         while (c.pos < actions) {
             const uint64_t from = c.leb(), bytes = c.leb(), target = c.leb(), index = c.leb();
             require(from >= last && from + bytes <= length && target < length);
             last = from + bytes;
             if (pc - start >= from && pc - start < last) {
+                covered = true;
                 landing = target;
                 action = index;
             }
         }
+        // A covered call with no landing pad and no action can unwind
+        // through this frame. A landing pad without an action is a cleanup.
+        if (covered && !landing && !action) return std::nullopt;
         if (!landing || !action) throw std::runtime_error("unsupported_guest_cleanup");
         require(action <= types - actions);
         const auto filter = read<uint8_t>(actions + action - 1, types);
@@ -197,7 +204,7 @@ class ScopedCatchTable {
         require(it != relocs.end() && it->vaddr == slot - image.bias && it->value(image.bias) == candidate);
         if (!candidate || type != candidate) throw std::runtime_error("unsupported_guest_catch_type");
         require(limit(type, true) - type >= 16);
-        return {start + landing, filter};
+        return Handler{start + landing, filter};
     }
 
 public:
@@ -230,13 +237,14 @@ public:
             require(t.bp >= t.sp && t.bp % 16 == 0 && t.bp <= top && top - t.bp >= 16);
             const auto cfa = t.bp + 16;
             if (handler) {
-                const auto selected = match(table, entry.start, length, pc, r.rsi);
-                require(ScopedThreadExit::executable(image, selected.pc) && row.args <= t.bp - t.sp &&
-                        row.args % 16 == 0);
-                t.sp += row.args;
-                t.landing = selected.pc;
-                t.selector = selected.selector;
-                return t;
+                if (const auto selected = match(table, entry.start, length, pc, r.rsi)) {
+                    require(ScopedThreadExit::executable(image, selected->pc) && row.args <= t.bp - t.sp &&
+                            row.args % 16 == 0);
+                    t.sp += row.args;
+                    t.landing = selected->pc;
+                    t.selector = selected->selector;
+                    return t;
+                }
             }
             auto restore = [&](uint64_t& value, unsigned index) {
                 if (const auto offset = row.saved[index]) {
