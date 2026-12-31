@@ -212,31 +212,67 @@ void indexed_windows() {
     auto* peer_bytes = m.map(peer, page, 4);
     uint64_t refills{};
     for (unsigned i = 0; i < 4; ++i) {
-        check(cache.select(base).access<true>(m, base, 8, &refills) == a &&
-              cache.select(peer).access<false>(m, peer, 8, &refills) == peer_bytes, "independent grants");
+        check(cache.access<true>(m, base, 8, &refills) == a &&
+              cache.access<false>(m, peer, 8, &refills) == peer_bytes, "independent grants");
     }
-    check(refills == 2 && !cache.select(peer).access<true>(m, peer, 8), "peer reuse or rights");
-    auto read = [&](uint64_t addr) { return cache.select(addr).access<false>(m, addr, 8); };
-    auto write = [&](uint64_t addr) { return cache.select(addr).access<true>(m, addr, 8); };
+    check(refills == 2 && !cache.access<true>(m, peer, 8), "peer reuse or rights");
+    auto read = [&](uint64_t addr) { return cache.access<false>(m, addr, 8); };
+    auto write = [&](uint64_t addr) { return cache.access<true>(m, addr, 8); };
     check(write(base) == a && !write(conflict) && read(conflict) == b &&
           write(base) == a && !read(conflict+page-7), "collision or bounds");
+    check(!write(conflict), "read-only alternate");
     check(write(base+page) == a+page && write(base+page-4) == a+page-4, "alias warmup");
+    write(base+page-4)[4] = 42;
+    check(*read(base+page) == 42, "cached alias value");
     m.protect(base+page, page, 4);
     check(!write(base+page) && !write(base+page-4) && read(base+page-4) == a+page-4,
           "cross-page revocation");
+    check(read(conflict) == b, "alternate after protection");
+    m.fence_gpu_pages(std::array{GpuWriteRange{conflict+3, 1}});
+    check(write(base) == a && !read(conflict), "fenced alternate");
     m.fence_gpu_pages(std::array<GpuWriteRange, 1>{{{base+3, 1}}});
     check(!read(base) && read(peer) == peer_bytes && read(conflict) == b && !write(base), "fenced collision");
     m.release_gpu_pages();
     m.unmap_data(peer, page, [] {});
     check(!read(peer), "stale peer grant");
-    check(write(base) == a, "released collision");
+    check(write(base) == a && read(conflict) == b, "warm alternate");
+    m.unmap_data(conflict, page, [] {});
+    check(write(base) == a && !read(conflict), "unmapped alternate");
+    b = m.map(conflict, page, 6);
+    check(write(base) == a && write(conflict) == b, "remapped alternate");
+    *b = 17;
+    check(*read(conflict) == 17, "remapped value");
     m.discard_unpublished(base, 2*page);
     check(!read(base) && !read(base+page) && read(conflict) == b, "stale cache");
+}
+
+void stride_windows() {
+    static_assert(sizeof(WindowCache) == 256 * sizeof(FexMemory::Window));
+    for (unsigned stride : {128, 256, 257}) {
+        for (unsigned offset : {0, 95, 219}) {
+            FexMemory m;
+            WindowCache cache;
+            uint64_t refills{};
+            std::array<uint8_t*, 8> hosts;
+            auto address = [&](unsigned i) { return base + (offset + i*stride)*page; };
+            for (unsigned i = 0; i < hosts.size(); ++i)
+                hosts[i] = m.map(address(i), page, 6);
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                for (unsigned i = 0; i < hosts.size(); ++i) {
+                    auto addr = address(i) + pass;
+                    check(cache.access<false>(m, addr, 8, &refills) == hosts[i]+pass,
+                          "stride translation");
+                }
+                check(refills == hosts.size(), "stride conflict");
+            }
+        }
+    }
 }
 
 void differential() {
     FexMemory m;
     FexMemory::Window w;
+    WindowCache cache;
     constexpr unsigned count = 64;
     auto* raw = m.map(base, count * page, 6);
     std::mt19937 random(7351);
@@ -247,8 +283,10 @@ void differential() {
         if (step % 733 == 0) m.fence_gpu_pages(std::array<GpuWriteRange, 1>{{{addr, 1}}});
         if (step % 911 == 0) m.release_gpu_pages();
         const auto* read = w.access<false>(m, addr, width);
+        check(read == cache.access<false>(m, addr, width), "indexed read");
         check(read == m.ordinary_read(addr, width), "read differs from checked memory");
         auto* write = w.access<true>(m, addr, width);
+        check(write == cache.access<true>(m, addr, width), "indexed write");
         check(write == m.lookup(addr, width, 6), "write differs from checked memory");
         if (write) {
             std::memset(write, 0xab, width);
@@ -304,19 +342,15 @@ void measure(unsigned size) {
                 size / 1024, samples[0][4], samples[1][4], samples[2][4]);
 }
 
-// Shared data and instruction order for all three index schemes. Each
-// node lives in a separate allocation, so a collision forces a refill.
-template<unsigned Mode>
+// Each node has its own allocation. Compare the same 256 slots with
+// and without the alternate probe, using the identical dependency chain.
+template<bool Alternate>
 [[gnu::noinline]] uint64_t indexed_chase(FexMemory& m, uint64_t addr, unsigned n) {
-    WindowCache page_cache;
-    std::array<FexMemory::Window, Mode == 0 ? 8 : 128> other;
+    WindowCache cache;
     for (unsigned j = 0; j < n; ++j) {
-        FexMemory::Window& entry = [&]() -> FexMemory::Window& {
-            if constexpr (Mode == 0) return other[(addr >> 16) & 7];
-            if constexpr (Mode == 1) return page_cache.select(addr);
-            return other[((addr >> 12) ^ (addr >> 20)) & 127];
-        }();
-        const auto* p = entry.access<false>(m, addr, 8);
+        const uint8_t* p;
+        if constexpr (Alternate) p = cache.access<false>(m, addr, 8);
+        else p = cache.select(addr).access<false>(m, addr, 8);
         check(p != nullptr, "index chase access");
         std::memcpy(&addr, p, 8);
     }
@@ -325,8 +359,6 @@ template<unsigned Mode>
 
 template<size_t Pages = 8>
 void measure_index(const char* label, unsigned stride) {
-    // With eight pages, stride 16 is hot in all indexes. Strides
-    // 1, 256 and 257 cause old, page and folded conflicts respectively.
     FexMemory memory;
     std::array<uint64_t, Pages> order;
     for (unsigned j = 0; j < order.size(); ++j) order[j] = base + j*stride*page;
@@ -335,9 +367,9 @@ void measure_index(const char* label, unsigned stride) {
         auto* p = memory.map(order[j], page, 6);
         std::memcpy(p, &order[(j+1)%order.size()], 8);
     }
-    constexpr std::array run{indexed_chase<0>, indexed_chase<1>, indexed_chase<2>};
+    constexpr std::array run{indexed_chase<false>, indexed_chase<true>};
     constexpr unsigned n = 500009;
-    std::array<std::array<double, 9>, 3> samples;
+    std::array<std::array<double, 9>, run.size()> samples;
     using Clock = std::chrono::steady_clock;
     for (unsigned round = 0; round < 10; ++round) {
         for (unsigned k = 0; k < run.size(); ++k) {
@@ -350,8 +382,8 @@ void measure_index(const char* label, unsigned stride) {
         }
     }
     for (auto& row : samples) std::sort(row.begin(), row.end());
-    std::printf("%s median ns/dependent load, old %.3f, page %.3f, folded %.3f\n",
-                label, samples[0][4], samples[1][4], samples[2][4]);
+    std::printf("%s median ns/dependent load, primary %.3f, alternate %.3f\n",
+                label, samples[0][4], samples[1][4]);
 }
 }
 
@@ -361,6 +393,7 @@ int main(int argc, char** argv) {
     revocation();
     differential();
     indexed_windows();
+    stride_windows();
     if (argc == 2 && std::string_view(argv[1]) == "--benchmark") {
         measure(32768);
         measure(4 * 1024 * 1024);
@@ -368,7 +401,8 @@ int main(int argc, char** argv) {
         measure_index("adjacent pages", 1);
         measure_index<2>("128-page pair", 128);
         measure_index<160>("160-page cycle", 1);
-        measure_index("page conflict", 256);
-        measure_index("fold conflict", 257);
+        measure_index("stride 128", 128);
+        measure_index("stride 256", 256);
+        measure_index("stride 257", 257);
     }
 }

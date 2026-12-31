@@ -207,7 +207,7 @@ struct Machine {
 #ifdef PS5_ARM_WINDOW_REPLAY
         if (replay) return replay->access<Write>(windows, memory, addr, size);
 #endif
-        return windows.select(addr).access<Write>(memory, addr, size);
+        return windows.access<Write>(memory, addr, size);
     }
     // The owner publishes rights only for the opt-in, GPU-aware runtime.
     // Never use an immediate grant to construct a persistent window.
@@ -340,7 +340,7 @@ struct Machine {
 #ifdef PS5_ARM_WINDOW_REPLAY
             if (replay) {
                 replay->before_excluded<false>(windows, memory, addr, size);
-                return windows.select(addr).access<false>(memory, addr, size);
+                return windows.access<false>(memory, addr, size);
             }
 #endif
             return window<false>(addr, size);
