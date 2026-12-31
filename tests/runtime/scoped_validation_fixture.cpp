@@ -440,6 +440,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     }
     const bool sort = mode == "sort-native" || mode == "sort-effects";
     const auto qsort = sort ? import(++slots, "AEJdIVZTEmo") : 0;
+    const auto kernel_clock = mode == "kernel-clock" ? import(++slots, "lLMT9vJAck0", true) : 0;
     const auto tail = mode == "search-tail" ? import(++slots, "Ovb2dSJOAuE") : 0;
     const auto bsearch = mode == "search" || tail ? import(++slots, "NesIgTmfF0Q") : 0;
     elf.put(0x7804, slots + 1);
@@ -836,6 +837,18 @@ Elf app(uint32_t iterations, std::string_view mode) {
         return elf;
     }
 
+    if (kernel_clock) {
+        constexpr uint64_t result = 0x4100;
+        elf.put(result + 8, UINT64_MAX);
+        for (uint8_t id : {15, 3}) {
+            emit({0xbf,id,0,0,0, 0x48,0x8d,0x35}); displacement(result);
+            call(kernel_clock);
+        }
+        emit({0x89,0xc7, 0x48,0x8b,0x35}); displacement(result + 8); // errno return and nanoseconds
+        call(missing);
+        emit({0xc3});
+        return elf;
+    }
     if (bsearch) {
         constexpr uint64_t values = 0x4100, key = 0x4120, compare = 0x1800;
         elf.put(values, std::array<uint32_t, 3>{1,2,3});
@@ -1502,7 +1515,7 @@ int main(int argc, char** argv) try {
     if (entry_overlap) mode = "dependencies";
     if (!mode.empty() && !scalar_mode(mode) && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
         mode != "indirect" && mode != "recycle" && mode != "address-wait" && mode != "tls" && mode != "dependencies" && mode != "heap-dependency" && mode != "reopen-dependency" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
-        mode != "sort-native" && mode != "sort-effects" && mode != "search" && mode != "search-tail" &&
+        mode != "sort-native" && mode != "sort-effects" && mode != "search" && mode != "search-tail" && mode != "kernel-clock" &&
         mode != "core" && mode != "platform" && mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];

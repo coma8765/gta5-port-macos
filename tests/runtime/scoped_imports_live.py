@@ -43,6 +43,12 @@ def check(build, fixture):
     rejected, _ = run_guest(build, fixture, "agc-multi", "unsupported_submit_packet", "6UzEidRZwkg", iterations=2)
     assert rejected["retired_submissions"] == rejected["retired_releases"] == 0
 
+    _, clock = run_guest(build, fixture, "kernel-clock")
+    calls = [e for e in clock["history"] if e["nid"] == "lLMT9vJAck0"]
+    assert [(e["args"][0], e["result"]) for e in calls] == [(15, 0), (3, 0xffffffff)], calls
+    result, nanos = clock["current"]["args"][:2]
+    assert result == 0xffffffff and 0 <= nanos < 1_000_000_000, clock
+
     _, ordinary = run_guest(build, fixture, "search")
     assert ordinary["current"]["args"][0] == 2, ordinary
     _, tail = run_guest(build, fixture, "search-tail")

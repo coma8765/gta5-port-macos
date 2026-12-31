@@ -78,6 +78,11 @@ int main() {
     for (int i : {14,15,17,18}) check(call(p[i],99)==UINT64_MAX && word(32)==9);
     check(call(p[21],2,1)==UINT32_MAX && word(32)==50);
     check(!call(p[2],4,1024) && word(1032)<1000000000 && call(p[7])==uint32_t(getpid()));
+    check(!call(p[2],15,1024) && word(1032)<1000000000);
+    const auto sec = word(1024), ns = word(1032);
+    check(call(p[2],3,1024)==UINT32_MAX && word(32)==22 && word(1024)==sec && word(1032)==ns);
+    check(call(p[2],15,8190)==UINT32_MAX && word(32)==14);
+    check(call(p[2],15,0)==UINT32_MAX && word(32)==14);
     check(call(p[13])==78 && !call(p[12],1152));
     m.data[1152]=1;
     check(call(p[12],1152)==UINT32_MAX && word(32)==78);
