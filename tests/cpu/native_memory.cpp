@@ -199,6 +199,57 @@ void revocation() {
     check(!a.access<true>(*engine, base, 1), "owner replacement");
 }
 
+void temporary_gpu_ranges() {
+    constexpr auto mid = base + page;
+    const std::array blocked{GpuWriteRange{mid + 7, 1}};
+    const std::array other{GpuWriteRange{base, 1}};
+    FexMemory m;
+    auto* bytes = m.map(base, 2 * page, 6);
+    FexMemory::Window window;
+    uint64_t fills{};
+    auto read = [&] { return window.access<false>(m, mid, 8, &fills); };
+    auto write = [&] { return window.access<true>(m, mid - 1, 2, &fills); };
+    check(write() == bytes + page - 1, "initial cross-page grant");
+
+    for (bool clear_watch_first : {false, true}) {
+        m.fence_gpu_pages(blocked);
+        m.watch_gpu_reads(blocked);
+        if (clear_watch_first) m.watch_gpu_reads({});
+        else m.release_gpu_pages();
+        check(!read() && !write(), "remaining GPU restriction");
+        bytes[page] = 37;
+        if (clear_watch_first) m.release_gpu_pages();
+        else m.watch_gpu_reads({});
+        fills = 0;
+        check(read() == bytes + page && *read() == 37 && write() == bytes + page - 1 &&
+              !fills, "restore unchanged translation and observe current bytes");
+    }
+
+    // A grant obtained under one restriction cannot survive a replacement.
+    m.fence_gpu_pages(other);
+    check(read() == bytes + page, "unfenced read");
+    m.fence_gpu_pages(blocked);
+    check(!read(), "replacement fence");
+    m.fence_gpu_pages({});
+    check(write() == bytes + page - 1, "writable after release");
+
+    m.watch_gpu_reads(blocked);
+    m.protect(mid, page, 4);
+    m.watch_gpu_reads({});
+    check(!write() && read() == bytes + page, "protection changed during watch");
+    m.watch_gpu_reads(other);
+    m.unmap_data(base, 2 * page, [] {});
+    m.watch_gpu_reads({});
+    check(!read(), "unmapped during watch");
+    auto* replacement = m.map(base, 2 * page, 6);
+    check(write() == replacement + page - 1, "remapped after release");
+    m.fence_gpu_pages(blocked);
+    m.discard_unpublished(base, 2 * page);
+    m.map(base, 2 * page, 5);
+    m.release_gpu_pages();
+    check(!read() && !write(), "rollback during fence");
+}
+
 void indexed_windows() {
     FexMemory m;
     WindowCache cache;
@@ -391,6 +442,7 @@ int main(int argc, char** argv) {
     contention();
     boundaries();
     revocation();
+    temporary_gpu_ranges();
     differential();
     indexed_windows();
     stride_windows();
