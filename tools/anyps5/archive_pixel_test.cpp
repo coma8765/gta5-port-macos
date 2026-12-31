@@ -19,6 +19,51 @@ static void reject(std::span<const uint32_t> code, unsigned mode) {
     throw std::runtime_error("accepted unsupported pixel program");
 }
 
+// Inspect the generated requests and component routing without a device.
+static void resource_reads() {
+    auto translate = [](std::initializer_list<uint32_t> code) {
+        return pixel_msl(RdnaInstructionDecoder{}.Decode(code),9);
+    };
+    auto stage = translate({0x7e080281,0x7e0a0281,0xf0000a08,4,0xbf8c3f70,
+                            0xf800180f,0x01000100,0xbf810000});
+    check(stage.samples.size() == 1 && stage.samples[0].load &&
+          stage.samples[0].image == DescriptorRef{-1,0} && !stage.source.contains("sampler") &&
+          stage.source.contains("all(xy8 < uint2(image0.get_width(), image0.get_height()))") &&
+          stage.source.contains("image0.read(xy8, 0u)") &&
+          stage.source.contains("uint4(as_type<uint>(texel8.y), as_type<uint>(texel8.w)"));
+
+    // On a 2x2 texture with alpha rows [10,20], [30,40], UV=(.5,.5)
+    // gathers 30,40,20,10. The offset (-1,+1) clamps all taps to 30.
+    stage = translate({0x7e0602ff,0x013f,0x7e0802f0,0x7e0a02f0,
+                       0xf15c0808,0x00400003,0xbf8c3f70,0xf800180f,0x03020100,0xbf810000});
+    check(stage.samples.size() == 1 && stage.samples[0] == Sample{{-1,0},{-1,8}} &&
+          stage.source.contains("uint2(r0, r0 >> 8u) & 63u) ^ 32u) - 32"));
+    size_t pos = 0;
+    for (auto corner : {"0,1","1,1","1,0","0,0"}) {
+        auto tap = std::string("texel16Origin + int2(") + corner +
+                   "), int2(0), texel16Size - 1)), 0u).w";
+        pos = stage.source.find(tap,pos);
+        check(pos != std::string::npos);
+        pos += tap.size();
+    }
+    // Same physical image registers, different reaching definitions.
+    stage = translate({0x7e0802f0,0x7e0a02f0,0xf40c1808,0xfa000020,0xf4081408,0xfa000050,
+                       0xbf8cc07f,0xf09c0108,0x02980004,0xbf8c3f70,
+                       0xf40c1808,0xfa000080,0xbf8cc07f,0xf09c0108,0x02980004,0xbf8c3f70,
+                       0xf800180f,0,0xbf810000});
+    check(stage.samples.size() == 2 && stage.samples[0] == Sample{{0,0},{1,0}} &&
+          stage.samples[1] == Sample{{2,0},{1,0}});
+    // A loaded V# and a direct user word must not alias either new slot.
+    stage = translate({0xf4080208,0xfa000030,0xbf8cc07f,0x7e080200,
+                       0xe030200c,0x80020404,0xbf8c3f70,0xf800180f,0x04040404,0xbf810000});
+    check(stage.buffers.size() == 1 && stage.reads.size() == 1 && stage.user_words == 1);
+    const auto& b = stage.buffers[0];
+    check(b.descriptor == DescriptorRef{0,0} && b.extent == 16 && !b.formatted_words &&
+          b.slot != b.shape_slot && stage.source.contains("r12 < shape0.y ? data0[r12 * shape0.x + 3u] : 0u"));
+    for (auto slot : {b.slot,b.shape_slot})
+        check(slot != stage.user_slot && slot != stage.reads[0].slot);
+}
+
 static void sampling() {
     // Generated e32 P1/P2 in v6:7. Export only G and A, packed twice.
     uint32_t uv[]{0xbefc030c,0xc8180000,0xc81c0100,0xc8190001,0xc81d0101,
@@ -243,6 +288,7 @@ static void user_data() {
 }
 
 int main() {
+    resource_reads();
     user_data();
     scalar_and_vector_bits();
     conversions();
