@@ -282,6 +282,21 @@ def extract(build, source, stage):
     return [pre.Library(base, entry, selected, *files), *libraries], report['descriptor']['version']
 
 
+def retained_inputs(root):
+    for path in sorted(root.iterdir()):
+        if path.suffix in ('.bin', '.hpp', '.s') or path.name in ('spans.o', 'entries.o'):
+            yield path
+        if re.fullmatch(r'image[0-9]+[.]hpp', path.name):
+            # Older units include shared.hpp directly. Only pin a scoped
+            # include when the corresponding unit actually uses it.
+            include = path.with_suffix('.inc')
+            with path.open('rb') as unit:
+                unit.readline()  # PS5_ARM_IMAGE_UNIT
+                scoped = unit.readline().strip() == f'#include "{include.name}"'.encode()
+            if scoped:
+                yield include
+
+
 def capture(args):
     import capstone
 
@@ -306,8 +321,7 @@ def capture(args):
                               extractor=args.build_dir / 'ps5_native_text')
             manifest['images'].append(result)
         if args.retained:
-            manifest['retained'] = {p.name: pre.digest(p) for p in sorted(args.retained.iterdir())
-                                    if p.suffix in ('.bin', '.hpp', '.s') or p.name in ('spans.o', 'entries.o')}
+            manifest['retained'] = {p.name: pre.digest(p) for p in retained_inputs(args.retained)}
     with (root / 'manifest.json').open('x') as out:
         json.dump(manifest, out, indent=2)
     return summary(manifest)

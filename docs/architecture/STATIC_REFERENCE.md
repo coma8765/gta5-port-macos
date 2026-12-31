@@ -54,7 +54,10 @@ For an additional byte-for-byte check of an uninstrumented, single-image
 control, pass `--retained "$STAGE"` to capture. This checks the original
 owner spans, exact entries, compact aliases, resume code, index and operands
 against retained files without modifying them. Do this only with the
-corresponding generator. Layout changes belong in the semantic comparison.
+corresponding generator. The retained manifest also records the digest
+of each scoped `imageN.inc` included by its ordinary unit. Older controls
+that include `shared.hpp` directly remain readable. Semantic comparison
+uses the normalized records independently of these layout-specific digests.
 
 The adapter reruns the full discovery providers, lowering and graph selection
 without a cutoff. It reads the compiler plan before linking. A future backend

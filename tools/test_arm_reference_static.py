@@ -80,6 +80,30 @@ class StaticReference(unittest.TestCase):
         with self.assertRaisesRegex(ref.Difference, 'retained owner'):
             self.record(self.root / 'corrupt', self.root)
 
+    def test_retained_unit_includes_are_provenance_only(self):
+        pre.generate_images(self.root / 'program.hpp', self.image.image, self.image.base,
+                            self.image.entry, False, (), {}, [])
+        units = sorted(self.root.glob('image*.hpp'))
+        self.assertEqual(len(units), 2)
+        includes = [unit.with_suffix('.inc') for unit in units]
+        (self.root / 'image99.inc').touch()  # Unrelated to either compiler input.
+        self.record(self.left, self.root)
+        retained = ref.read(self.left)['retained']
+        self.assertEqual([(name, digest) for name, digest in retained.items() if name.endswith('.inc')],
+                         [(path.name, pre.digest(path)) for path in includes])
+
+        includes[0].unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.record(self.root / 'missing', self.root)
+
+        # The older layout included shared.hpp directly from each ordinary unit.
+        for unit, include in zip(units, includes):
+            unit.write_text(unit.read_text().replace(include.name, 'shared.hpp'))
+            include.unlink(missing_ok=True)
+        self.record(self.right, self.root)
+        self.assertFalse(any(name.endswith('.inc') for name in ref.read(self.right)['retained']))
+        self.assertEqual(ref.compare(self.options)['status'], 'match')
+
     def test_retained_callback_must_match_evidence(self):
         # Jump to LEA RDI, [target], call through a declared atexit slot.
         base = self.image.base
