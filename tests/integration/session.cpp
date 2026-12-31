@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -79,6 +80,45 @@ void indexed_wait_controls() {
     verify(pc + 1, pc + 2, "int3", Reason::fault, "invalid_resume_pc"); // First duplicate wins.
     verify(pc, pc + 2, "int3", Reason::fault, "invalid_resume_pc");
     verify(pc, pc + 1, "int", Reason::fault, "unknown_service");
+}
+
+void indexed_scoped_bindings() {
+    struct Targets {
+        std::map<uint64_t, const ps5::loader::Binding*> slots;
+        mutable unsigned lookups{};
+        auto find(uint64_t pc) const { ++lookups; return slots.find(pc); }
+        auto end() const { return slots.end(); }
+    };
+    constexpr uint64_t pc = 0x400000, other = pc + 2;
+    const ps5::loader::Binding first{}, second{}, shared{};
+    Targets startup{{{pc, &first}, {other, &second}}}, plugin{{{pc, &shared}}};
+    ServiceIndex index;
+    index.insert({pc, pc + 1}, &first);
+    index.insert({other, other + 1}, &second);
+    ExitEngine engine;
+    Session session(engine, std::array{7u, 8u}, 1, 4, Clock::now() + std::chrono::seconds(1));
+    auto dispatch = [&](uint64_t trap, const auto* expected) {
+        engine.result = {cpu::Reason::service, {.rip = trap + 1}, "int3", trap};
+        const auto event = session.waits.next(index);
+        check(event.exit.reason == cpu::Reason::service && index.scoped(event.exit.trap_pc, startup) == expected &&
+              !startup.lookups, "fresh dispatch searched startup targets");
+        return event;
+    };
+    const auto saved = dispatch(pc, &first);
+    check(index.scoped(pc, startup, &plugin) == &shared, "shared trap lost plugin owner");
+    plugin.slots.clear();
+    check(!index.scoped(pc, startup, &plugin), "missing plugin import used startup binding");
+    session.waits.park(saved, 42);
+    dispatch(other, &second);
+    session.waits.wake();
+    const auto retry = session.waits.next(index);
+    check(retry.exit.trap_pc == pc && index.scoped(pc, startup) == &first &&
+          startup.lookups == 1 && session.ticks() == 2, "saved wait used another trap's binding");
+    session.waits.validate(42);
+    index.erase(other);
+    index.insert({other, other + 1});
+    check(index.find(other) && !index.scoped(other, plugin), "reinsert retained a binding");
+    check(index.find(pc) && !index.find(pc + 1) && !index.scoped(pc, plugin), "miss retained a binding");
 }
 
 void scheduling_controls() {
@@ -288,6 +328,7 @@ int main(int argc, char** argv) try {
     }
     late_exits();
     indexed_wait_controls();
+    indexed_scoped_bindings();
     scheduling_controls();
     dispatch_controls();
     indexed_dispatch_controls();
