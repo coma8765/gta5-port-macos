@@ -115,5 +115,24 @@ int main() {
     check(s.pages.validations == 2 && s.pages.denials == 1 && s.pages.accesses == 2 && s.pages.bytes == 12);
     check(s.fixed.accesses == 2 && s.fixed.validations == 2 && s.direct_hits == 2);
     check(s.arbitrary.validations == 1 && s.arbitrary.denials == 1 && !s.arbitrary.accesses);
+    // A compiled service can change permissions without leaving Machine.
+    // Neither base may keep a writable grant across that boundary.
+    m.r = regs;
+    regs[4] = regs[5] = 4096;
+    check(m.stack_ram<true, false>(regs[4], 8) && m.stack_ram<true, true>(regs[5], 8));
+    NativeScalarService calls{.max_calls=1};
+    ScalarRun scalar{calls, 8, &memory, [](ScalarRun& run, uint64_t, uint64_t, uint64_t,
+                                         uint64_t rsp, uint8_t*) {
+        static_cast<FexMemory*>(run.owner)->protect(rsp, 4096, 4);
+        run.target = 123;
+        return true;
+    }};
+    m.scalar = &scalar;
+    m.left = 3;
+    m.pc = 100;
+    m.try_service(1, 2);
+    check(calls.completed == 1 && scalar.closed == 6 && m.pc == 123 && m.left == 8 && regs[4] == 4104);
+    check(!m.stack_ram<true, false>(regs[4], 8) && !m.stack_ram<true, true>(regs[5], 8));
+    check(m.stack_ram<false, false>(regs[4], 8) && m.stack_ram<false, true>(regs[5], 8));
     memory.native_stats = nullptr;
 }

@@ -28,12 +28,12 @@ int main() try {
     uint32_t flags = 2, mxcsr = 0x1f80;
     uint16_t modified{};
     uint8_t cancel{};
-    auto run = [&](unsigned which, unsigned offset = 0) {
+    auto run = [&](unsigned which, unsigned offset = 0, unsigned budget = 64, uint64_t service = 0) {
         pc = code + which * 32 + offset;
         auto b = dispatch.lookup(pc);
         check(b != nullptr, "missing entry");
         return dispatch.execute(b, memory, r, low.data(), high.data(), mxcsr, modified,
-                                flags, pc, 64, 0, 0, cancel);
+                                flags, pc, budget, 0, service, cancel);
     };
     auto word = [&](unsigned offset) {
         uint32_t v;
@@ -98,6 +98,50 @@ int main() try {
     check(run(8) == 0 && run(9) == 0, "stack GPU revocation");
     memory.release_gpu_pages();
     check(run(8) == 2, "released stack");
+    // Compare full blocks with one-instruction checked resumes, including
+    // the dynamic return target and the exact prefix at each refusal.
+    for (unsigned budget : {64u, 1u}) {
+        auto execute = [&](unsigned which) {
+            auto charged = run(which, 0, budget);
+            while (budget == 1 && charged && dispatch.lookup(pc)) {
+                check(charged < 6, "unexpected continuation");
+                auto step = run(0, pc-code, 1);
+                if (!step) break;
+                charged += step;
+            }
+            return charged;
+        };
+        r[0] = 17;
+        r[7] = 39;
+        r[4] = data+64;
+        check(execute(10) == 4 && r[4] == data+64 && r[1] == 39 && word(56) == 39, "aliased POP");
+        r[5] = data+56;
+        memory.protect(data,4096,4);
+        r[1] = 88;
+        check(execute(11) == 2 && pc == code+11*32+7 && r[0] == 39 && word(56) == 39, "read before refused write");
+        memory.protect(data,4096,6);
+        check(run(11,7) == 1 && word(56) == 88, "resume write");
+        r[0] = data+56;
+        check(execute(12) == 3 && r[4] == data+56 && r[1] == 88, "POP RSP pivot");
+        r[5] = data+4088;
+        r[0] = 123;
+        memory.fence_gpu_pages(std::array{GpuWriteRange{data+4096,1}});
+        check(execute(13) == 4 && pc == code+13*32+14 && r[1] == 123 && word(4088) == 123, "crossing fence");
+        memory.release_gpu_pages();
+        r[0] = 321;
+        check(run(13,14) == 1 && word(4088) == 123, "no repeated store on resume");
+        r[4] = data+64;
+        check(execute(14) == 6 && pc == code+14*32+13 && r[4] == data+64 && r[0] == pc, "CALL and RET slot");
+    }
+    const auto push = code+10*32;
+    r[0] = 73;
+    check(run(10,0,64,push+4) == 0 && pc == push && r[4] == data+64, "service overlap");
+    check(run(10,0,2) == 2 && pc == push+4 && r[4] == data+56, "short PUSH prefix");
+    memory.protect(data,4096,4);
+    check(run(10,4) == 0 && pc == push+4 && word(56) == 73, "revoked alias");
+    memory.protect(data,4096,6);
+    check(run(10,4) == 2 && r[4] == data+64 && r[1] == 39, "resume without second PUSH");
+    r[4] = r[5] = data+56;
     memory.discard_unpublished(data,8192);
     memory.map(data,8192,5);
     check(run(8) == 0 && run(9) == 0, "stack remapped as executable");
