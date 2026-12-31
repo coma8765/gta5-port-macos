@@ -242,7 +242,14 @@ struct Batch2 {
         auto fmt=text(m,r.rdx,4096);
         if (fmt.size()==4096) throw std::runtime_error("strftime_limit");
         for (size_t i=0;i<fmt.size();++i) {
-            if (fmt[i]=='%' && Id("%aAbBCdDeFhHIjmMnprRStTuUwWyY").find(fmt[++i])==Id::npos)
+            if (fmt[i]!='%') continue;
+            if (i+1==fmt.size()) throw std::runtime_error("unsupported_strftime_format");
+            // The scoped calendar is UTC. Expand only an actual conversion,
+            // leaving %% to strftime and never passing a guest tm_zone to it.
+            if (fmt[i+1]=='Z') {
+                fmt.replace(i,2,"UTC");
+                i+=2;
+            } else if (Id("%aAbBCdDeFhHIjmMnprRStTuUwWyY").find(fmt[++i])==Id::npos)
                 throw std::runtime_error("unsupported_strftime_format");
         }
         if (!r.rsi) return 0;
