@@ -33,7 +33,7 @@ def lower(i, operand=None):
 
     def scalar(a, size, xmm=False):
         if a.type == X86_OP_MEM:
-            vex.body.append(f'uint64_t v; if (!m.read({mem(a, size)}, {size}, v)) return;')
+            vex.body.append(f'uint64_t v; if (!m.read<{size}>({mem(a, size)}, v)) return;')
             return 'v'
         if xmm:
             return f'fp::lane<{size}>(m, {vector(a, 16)}, 0)'
@@ -42,7 +42,7 @@ def lower(i, operand=None):
 
     def output(dst, size, value):
         if dst.type == X86_OP_MEM:
-            return f'if (!m.write({mem(dst, size)}, {size}, {value})) return;'
+            return f'if (!m.write<{size}>({mem(dst, size)}, {value})) return;'
         require(dst.type == X86_OP_REG and dst.size == max(size, 4))
         return f'{gpr(dst.reg)} = {value};'
 

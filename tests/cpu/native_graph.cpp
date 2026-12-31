@@ -1126,6 +1126,12 @@ void data_paths() {
             compare(accounted_frame_flow_data_offset,s,cfg);
             data_graph(s,cfg);
             require(s == expected, "denied second store lost committed prefix");
+            // Change the first destination while paused. Resuming at the
+            // refused store must leave this newer value intact.
+            put(s,data+4088,~s.r[0]);
+            data_graph(s,{.budget=1});
+            require(s.retired == 1 && s.pc == expected.pc+4 && word(s,data+4088) == ~s.r[0] &&
+                    word(s,data+4096) == expected.r[3], "retry replayed the first store");
         }
     }
     // A single host pointer must never span two guest allocations.

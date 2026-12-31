@@ -378,7 +378,8 @@ def generate(folder, memory_stats=False):
                     'std::memcpy(regs,' in body or 'regs[2] = ' not in body):
                 raise ValueError('missing direct carry or integer transfer')
             body = output.split(f'void graph{start+256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
-            if 'fp::copy<0>(m, 4, 0);' not in body or ', 4, scalar)' not in body.split('fp::copy<0>(m, 4, 0);')[1]:
+            after_copy = body.partition('fp::copy<0>(m, 4, 0);')[2]
+            if not any('m.write<4>(' in line and ', scalar)' in line for line in after_copy.splitlines()):
                 raise ValueError('missing scalar forwarding through vector copy')
         if ('frame_proof = proof +' in output) != frame:
             raise ValueError('incorrect frame derivation mode')
@@ -410,7 +411,8 @@ def generate(folder, memory_stats=False):
         marker = 'm.publish_scalar(8, scalar)'
         if offsets is not None:
             body = output.split(f'void graph{BASE + 11*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
-            if not all(s in body for s in (marker, ', 4, scalar)', ', 8, scalar)', 'm.write(')):
+            transfers = [line for line in body.splitlines() if ', scalar)' in line]
+            if not all(any(s in line for line in transfers) for s in (marker, 'm.read<4>(', 'm.read<8>(', 'm.write<')):
                 raise ValueError('missing scalar forwarding in graph fixture')
             for j, targets in [(12, [4088, 8184, 8188, 8184]), (13, [4092, 8184, 8192])]:
                 body = output.split(f'void graph{BASE + j*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]

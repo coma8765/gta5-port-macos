@@ -397,11 +397,11 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
                 operand = None  # Forwarding replaces the entire recognized move.
                 if access.load:
                     # Failed reads leave the old scalar and dirty bits intact.
-                    body = [f'if (!m.read({addr}, {access.width}, scalar)) return;',
+                    body = [f'if (!m.read<{access.width}>({addr}, scalar)) return;',
                             f'loaded |= 1u << {access.reg};']
                     pending = True
                 else:
-                    body = [f'if (!m.write({addr}, {access.width}, scalar)) return;']
+                    body = [f'if (!m.write<{access.width}>({addr}, scalar)) return;']
             elif operand is not None:
                 body, _, _ = lower(i, operand)
             if bank:

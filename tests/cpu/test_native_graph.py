@@ -267,10 +267,10 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(fast.count('m.proven_ram<'), 1)
         self.assertIn('m.proven_ram<0>(regs[6], 8LL, 16)', fast)
         self.assertIn('if (!data6) goto R0;', fast)
-        self.assertEqual(fast.count('m.read(m.operand<false, true>'), 2)
+        self.assertEqual(fast.count('m.read<8>(m.operand<false, true>'), 2)
         self.assertIn('data6, 0, 8, 0)', fast)
         self.assertIn('data6, 8, 8, 0)', fast)
-        self.assertEqual(retry.count('m.read('), 2)
+        self.assertEqual(retry.count('m.read<8>('), 2)
         self.assertNotIn('m.operand<', retry)
         combined = render(offsets={}, state_transfer=True, data_offsets=True, frame_offsets=True)
         self.assertIn('m.proven_ram<0>(regs[6], 8LL, 16)', combined)
@@ -352,7 +352,7 @@ class GraphTest(unittest.TestCase):
         fast, retry = body.split('R0:')
         self.assertIn('m.data_offsets ? nullptr : m.affine_ram<1>', retry)
         for variant in (fast, retry):
-            sites = [line for line in variant.splitlines() if 'm.write(' in line]
+            sites = [line for line in variant.splitlines() if 'm.write<' in line]
             self.assertEqual(len(sites), 2)
             self.assertTrue(all('m.publish_scalar(8, scalar);' in line for line in sites))
 
@@ -665,13 +665,13 @@ class GraphTest(unittest.TestCase):
         for tag in (0, 1, 2):
             self.assertIn(f'flag_tag = {tag}; goto L3;', text)
         join = text.split('L3: {')[1].split('\n}')[0]
-        self.assertEqual(join.count('m.read('), 3)  # Load, CMP, RET.
+        self.assertEqual(join.count('m.read<'), 3)  # Load, CMP, RET.
         for line in join.splitlines():
-            if 'if (left' in line or 'm.cancel' in line or 'uint64_t value; if (!m.read(' in line:
+            if 'if (left' in line or 'm.cancel' in line or 'uint64_t value; if (!m.read<' in line:
                 self.assertIn('if (flag_tag == 1) integer::add', line)
                 self.assertIn('if (flag_tag == 2) integer::logic', line)
                 self.assertNotIn('[[clang::always_inline]]', line)
-        self.assertNotIn('flag_tag', next(line for line in join.splitlines() if 'm.write(' in line))
+        self.assertNotIn('flag_tag', next(line for line in join.splitlines() if 'm.write<' in line))
 
     def test_lazy_backedge(self):
         # The backedge reaches a root. A miss in the stack proof, a
@@ -704,7 +704,7 @@ class GraphTest(unittest.TestCase):
         for k in (3, 4):
             body = text.split(f'L{k}: {{')[1].split('\n}')[0]
             for line in body.splitlines():
-                if any(key in line for key in ('if (left', 'm.cancel', 'm.read(', 'm.write(')):
+                if any(key in line for key in ('if (left', 'm.cancel', 'm.read<', 'm.write<')):
                     self.assertIn('if (flag_tag == 1)', line)
                     self.assertIn('if (flag_tag == 2)', line)
             self.assertNotIn('flag_tag = ', body)

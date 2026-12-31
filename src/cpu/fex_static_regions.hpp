@@ -41,7 +41,8 @@ struct Machine {
     static bool valid(uint64_t addr, unsigned size) {
         return addr < (1ULL << 47) && size && size <= 8 && size <= 4096 - addr % 4096;
     }
-    bool read(uint64_t addr, unsigned size, uint64_t& value) const {
+    template<unsigned size>
+    bool read(uint64_t addr, uint64_t& value) const {
         if (!valid(addr, size)) return false;
         const auto* p = memory.ordinary_read(addr, size);
         if (!p) return false;
@@ -57,7 +58,8 @@ struct Machine {
         }
         return true;
     }
-    bool write(uint64_t addr, unsigned size, uint64_t value) const {
+    template<unsigned size>
+    bool write(uint64_t addr, uint64_t value) const {
         if (!valid(addr, size)) return false;
         auto* p = memory.lookup(addr, size, 6);
         if (!p) return false;

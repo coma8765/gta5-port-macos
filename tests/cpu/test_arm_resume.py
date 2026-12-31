@@ -127,7 +127,7 @@ class StaticResumes(unittest.TestCase):
         _, _, body, args = list(struct.iter_unpack('<IIII', sites))[-1]
         self.assertEqual(struct.unpack_from('<QQ', values, args), (BASE+6, 1))
         text = list(bodies)[body]
-        self.assertLess(text.index('m.read(regs[4]'), text.index('target =='))
+        self.assertLess(text.index('m.read<8>(regs[4]'), text.index('target =='))
         self.assertLess(text.index('target =='), text.index('m.memory.text(target)'))
         self.assertIn('m.refuse(m.pc, m.left)', text)
         self.assertEqual(text.count('m.transfer(false)'), 1)

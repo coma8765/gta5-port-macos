@@ -603,7 +603,7 @@ class Startup(unittest.TestCase):
         self.assertEqual(entries(header), {4093, 4100, 4101})
         self.assertIn('bridge_4094[] = {144,232,1,0,0,0};', header)
         self.assertIn('m.enter(0xffeULL, 6, 2)', header)
-        self.assertIn('8, 0x1004ULL)) return m.refuse(0xfffULL, budget - 1)', header)
+        self.assertRegex(header, r'm\.write<8>\([^\n]+, 0x1004ULL\)\) return m\.refuse\(0xfffULL, budget - 1\)')
         self.assertIn('m.commit(0x1005ULL, budget - 2)', header)
         self.assertIn('return b4101(m)', header)
         # A missing, incomplete or overlapping publication invalidates the
