@@ -1,6 +1,7 @@
 #pragma once
 #include "ps5/cpu.hpp"
 #include "services/guest_clock.hpp"
+#include <algorithm>
 #include <span>
 #include <chrono>
 #include <deque>
@@ -29,6 +30,15 @@ class ThreadWaits {
     struct Pending { Event event; uint64_t caller; };
     Session& session;
     std::deque<Pending> waiting, sleeping, queue_waits;
+    // A temporarily runnable handler still owns its original position in
+    // the address wait queue. Nested waits use a different stack frame.
+    struct Interrupted { uint64_t sp; bool notified{}; };
+    std::map<unsigned, Interrupted> interrupted;
+    bool original(const Pending& p) const {
+        const auto it = interrupted.find(p.event.thread);
+        return it != interrupted.end() && it->second.sp == p.event.exit.state.rsp;
+    }
+    void start_interrupt(unsigned thread, uint64_t sp);
     using Clock = std::chrono::steady_clock;
     std::multimap<Clock::time_point, Pending> timers;
     // A directed handoff can only be completed by the selected child.
@@ -49,6 +59,7 @@ public:
     ThreadWaits& operator=(const ThreadWaits&) = delete;
 
     template<class A> void checkpoint(A& ar, std::set<unsigned>& active, auto fs) {
+        if (!interrupted.empty()) throw std::runtime_error("checkpoint_interrupted_wait");
         ar(waiting, sleeping, queue_waits, timers, retries, saved_caller);
         if (retries > waiting.size()) throw std::runtime_error("checkpoint_wait_count");
 
@@ -104,6 +115,15 @@ public:
     }
     bool resumed() const { return saved_caller.has_value(); }
 
+    void interrupt_wait(unsigned thread, auto&& prepare) {
+        const auto it = std::ranges::find_if(sleeping, [=](const Pending& p) { return p.event.thread == thread; });
+        if (it == sleeping.end() || handoff_child || interrupted.contains(thread))
+            throw std::runtime_error("unsupported_guest_signal_target");
+        prepare(it->event, it->caller);
+        start_interrupt(thread, it->event.exit.state.rsp);
+    }
+    void finish_interrupt(unsigned thread);
+
     // Address waits already retain their service and arguments in sleeping.
     // Move at most count matching events, in queue order, to the retry list.
     size_t notify_address(uint64_t trap, uint64_t address, size_t count) {
@@ -111,6 +131,13 @@ public:
         for (auto it = sleeping.begin(); it != sleeping.end() && moved < count;) {
             const auto& exit = it->event.exit;
             if (exit.trap_pc != trap || exit.state.rdi != address) {
+                ++it;
+                continue;
+            }
+            if (original(*it)) {
+                auto& flag = interrupted.at(it->event.thread).notified;
+                if (!flag) ++moved;
+                flag = true;
                 ++it;
                 continue;
             }
@@ -130,7 +157,7 @@ public:
             it = timers.erase(it);
         }
         for (auto it = sleeping.begin(); it != sleeping.end();) {
-            if (!ready(it->event.exit.state.fs)) {
+            if (original(*it) || !ready(it->event.exit.state.fs)) {
                 ++it;
                 continue;
             }

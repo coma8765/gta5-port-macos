@@ -851,13 +851,22 @@ int main() try {
         check(unity != actual.native_dependencies.end() && unity->dependency == "libkernel.prx" &&
               unity->module == "libkernel" && unity->abi == 0x209 && unity->module_bits == 0x101 &&
               unity->library_bits == 1 && unity->startup == NativeStartup::stateless &&
-              unity->exports.size() == 1 && unity->exports.front().nid == "WkwEd3N7w0Y" &&
+              unity->exports.size() == 2 && unity->exports.front().nid == "WkwEd3N7w0Y" &&
               unity->exports.front().address == scoped_services + 0x372 &&
               locations.insert(unity->exports.front().address).second, "missing qualified exception install");
+        check(unity->exports.back().nid == "il03nluKfMk" &&
+              unity->exports.back().address == scoped_services + 0x374 &&
+              locations.insert(unity->exports.back().address).second, "missing qualified exception raise");
         for (const auto& d : actual.native_dependencies)
             if (&d != &*unity)
-                check(!std::ranges::count(d.exports, "WkwEd3N7w0Y", &NativeExport::nid), "leaked exception offer");
+                for (auto nid : {"WkwEd3N7w0Y", "il03nluKfMk"})
+                    check(!std::ranges::count(d.exports, nid, &NativeExport::nid), "leaked exception offer");
         services::ScopedExceptions handlers, restored;
+        auto unexpected = [](auto) { throw std::runtime_error("unexpected delivery"); };
+        check(handlers.raise(11, true, unexpected) == 0x80020016 &&
+              handlers.raise(1, false, unexpected) == 0x80020016 &&
+              handlers.raise(30, false, unexpected) == 0x80020003, "invalid signal or target");
+        stops("missing_guest_signal_handler", [&] { handlers.raise(30, true, unexpected); });
         auto executable = [](uint64_t at) { return at == text || at == text + 4; };
         for (auto signal : {1u, 4u, 8u, 10u, 11u, 30u}) {
             check(handlers.install(signal, 0, executable) == 0x80020016 &&
@@ -877,6 +886,9 @@ int main() try {
             restored.checkpoint(load, executable);
         };
         handlers.checkpoint(save, executable);
+        uint64_t raised{};
+        check(!restored.raise(30, true, [&](uint64_t target) { raised = target; }) && raised == text,
+              "restored exception handler target");
         check(restored.install(1, text, executable) == 0x80020023, "missing restored handler");
         auto binding = [&](bool kernel, std::string_view nid, uint64_t address) {
             const auto& entries = (kernel ? dep : posix)->exports;

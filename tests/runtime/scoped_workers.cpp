@@ -65,12 +65,18 @@ void address_waits() {
         waits.validate(42);
         check(event.thread == expected && call(event) == 0, "wait not completed in order");
     };
+    waits.interrupt_wait(threads[1], [&](const auto& e, auto caller) {
+        check(e.thread == threads[1] && caller == 42, "wrong interrupted wait");
+    });
     check(call(action) == 0, "zero count wake");
     resume(threads[0]);
     check(waits.notify_address(text, word, 1) == 1, "bounded wake");
-    resume(threads[1]);
+    // The second wake belongs to the interrupted waiter but cannot enqueue
+    // a running handler. Another wake may release the third thread first.
     check(waits.notify_address(text, word, 5) == 1, "remaining waiter");
     resume(threads[2]);
+    waits.finish_interrupt(threads[1]);
+    resume(threads[1]);
     check(!waits.notify_address(text, word, 1), "duplicate wake");
 }
 

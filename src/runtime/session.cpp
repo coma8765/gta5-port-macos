@@ -242,6 +242,26 @@ void ThreadWaits::pause(unsigned thread) {
 
 std::span<const unsigned> ThreadWaits::runnable_threads() const { return session.runnable; }
 
+void ThreadWaits::start_interrupt(unsigned thread, uint64_t sp) {
+    interrupted.emplace(thread, Interrupted{sp});
+    session.enqueue(thread);
+}
+
+void ThreadWaits::finish_interrupt(unsigned thread) {
+    const auto it = std::ranges::find_if(sleeping, [&](const Pending& p) {
+        return p.event.thread == thread && original(p);
+    });
+    if (it == sleeping.end()) throw std::runtime_error("missing_interrupted_wait");
+    pause(thread);
+    // Only an actual wake permits the saved service to return. Its caller
+    // and arguments go through the normal retry and validation path.
+    if (interrupted.at(thread).notified) {
+        waiting.push_back(std::move(*it));
+        sleeping.erase(it);
+    }
+    interrupted.erase(thread);
+}
+
 ThreadWaits::Pending ThreadWaits::resume_front() {
     auto pending = std::move(waiting.front());
     waiting.pop_front();

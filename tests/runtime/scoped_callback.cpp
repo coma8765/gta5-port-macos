@@ -1,6 +1,7 @@
 #include "scoped_schedule.hpp"
 #include "checkpoint/archive.hpp"
 #include "scoped_growth.hpp"
+#include "scoped_signal.hpp"
 #include "scoped_np_callbacks.hpp"
 #include "services/batch6.hpp"
 #include "runtime/session.hpp"
@@ -90,6 +91,83 @@ void limits() {
         check(done.exit.trap_pc == entry+5 && done.exit.state.rsp == top && !bridge.active() &&
               done.exit.state.rax == (result == UINT64_MAX ? 42 : result), "allocator guard return");
     }
+}
+
+void signal_wait(bool during) {
+    using namespace runtime::live_profile;
+    constexpr uint64_t trampoline = first + 0x380, stop = ScopedSignal::stop(trampoline);
+    auto engine = cpu::unicorn();
+    engine->map(entry, 4096, 5);
+    engine->map(first, 4096, 5);
+    engine->map(stack, 4096, 6);
+    stub(*engine, first);
+    stub(*engine, outer);
+    ScopedSignal::install(*engine, trampoline);
+    engine->write(entry, std::array<uint8_t, 6>{0xe8,0,0,0,0,0xcc});
+    engine->write(entry + 1, std::bit_cast<std::array<uint8_t, 4>>(int32_t(first - (entry + 5))));
+    const auto thread = engine->create({.rip=entry, .rsp=top, .fs=stack, .rdi=stack+8, .rsi=2});
+    runtime::Session session(*engine, std::array{thread}, 8, 64,
+                             std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    const runtime::Trap traps[]{{first, first + 1}, {outer, outer + 1}, {stop, stop + 1}, {entry + 5, entry + 6}};
+    auto& waits = session.waits;
+    auto& memory = engine->memory();
+    auto run = [&](uint64_t pc) {
+        auto event = waits.next(traps);
+        check(event.thread == thread && event.exit.reason == cpu::Reason::service &&
+              event.exit.trap_pc == pc, "wrong signal trap");
+        return event;
+    };
+    ScopedSignal signals;
+    auto enter = [&](const runtime::Event& e, uint64_t link) {
+        signals.enter(*engine, thread, e.exit.state, link, stack, top, trampoline, outer);
+    };
+    auto start = run(first);
+    reject("unsupported_guest_signal_target", [&] { waits.interrupt_wait(thread, enter); });
+    waits.sleep_until_ready(start, entry + 5);
+    reject("invalid_guest_signal_entry", [&] { enter(start, entry); });
+    waits.interrupt_wait(thread, enter);
+    reject("unsupported_guest_signal_target", [&] { waits.interrupt_wait(thread, enter); });
+    std::set<unsigned> active{thread};
+    auto archive = [](auto&...) {};
+    reject("checkpoint_interrupted_wait", [&] { waits.checkpoint(archive, active, [](auto) { return stack; }); });
+    const auto call = run(outer).exit.state;
+    check(call.rdi == 30 && call.rsi == call.rsp + 8 && !(call.rsi % 16) &&
+          signals.accepts(thread, call, ScopedSignal::link(trampoline)) &&
+          !signals.accepts(thread + 1, call, ScopedSignal::link(trampoline)), "signal handler ABI");
+    auto word = [&](uint64_t offset) {
+        std::array<uint8_t, 8> bytes{};
+        check(memory.read(call.rsi + offset, bytes) == cpu::CopyResult::ok, "signal context inaccessible");
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    check(word(0x48) == stack+8 && word(0xe0) == first+1 && word(0xf8) == top-8 &&
+          word(0x108) == 0x480 && word(0x480) == stack, "wrong interrupted context");
+    auto wake = [&] {
+        check(waits.notify_address(first, stack+8, 1) == 1 && !waits.notify_address(first, stack+8, 1),
+              "missed or duplicate signal wake");
+        waits.wake();
+    };
+    if (during) wake();
+    const auto result = run(stop).exit.state;
+    reject("unsolicited_guest_signal_return", [&] { signals.finish(memory, thread + 1, result); });
+    put(*engine, call.rsi + 0xe0, entry);
+    reject("unsupported_guest_signal_context_change", [&] { signals.finish(memory, thread, result); });
+    put(*engine, call.rsi + 0xe0, first + 1);
+    put(*engine, call.rsp, entry);
+    reject("invalid_guest_signal_return", [&] { signals.finish(memory, thread, result); });
+    put(*engine, call.rsp, ScopedSignal::link(trampoline));
+    signals.finish(memory, thread, result);
+    waits.finish_interrupt(thread);
+    waits.wake();
+    if (!during) {
+        reject("scoped_workers_blocked", [&] { waits.next(traps); });
+        wake();
+    }
+    auto resumed = run(first);
+    waits.validate(entry + 5);
+    check(waits.resumed() && !signals.active() && resumed.exit.state.rdi == stack+8, "lost interrupted wait");
+    engine->set_rax(thread, 0);
+    auto done = run(entry + 5);
+    check(done.exit.state.rsp == top && !done.exit.state.rax, "lost guest signal caller");
 }
 
 void np_notifications() {
@@ -381,6 +459,8 @@ int main() try {
     limits();
     execute(false);
     execute(true);
+    signal_wait(false);
+    signal_wait(true);
     np_notifications();
     growth(false);
     growth(true);
