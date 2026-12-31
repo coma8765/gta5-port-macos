@@ -8,6 +8,15 @@ Both paths require an admitted ARM64 session before the first dispatch.
 Checked FEXCore and Unicorn handle fallback from that session. Standalone
 reference engines are reserved for synthetic controls and differential tests.
 
+The [project status](docs/STATUS.md) summarizes reported results and open work.
+The [agent instructions](AGENTS.md) cover planning, testing and review.
+
+| Guide | What you can do |
+| --- | --- |
+| [Testing](docs/testing/README.md) | Run focused checks and identify missing or skipped tests. |
+| [Benchmarking](docs/benchmarking/README.md) | Measure startup and compare two revisions under the same conditions. |
+| [User interface](docs/user_interface/README.md) | Try the generated scene, select a source or replay a capture. |
+
 See [interactive Metal playback](docs/legacy/live-window.md) for the window controls,
 trusted shader library setup and optional persistent store. Optimized windows
 prepare shaders by default. Use `--no-shader-prep` for the previous path.
@@ -173,7 +182,7 @@ Choose **Open video output** to obtain a virtual port and stop at user service i
 This mode reports the handle in the launcher. It does not present a game frame.
 Choose **Initialize user service** to validate priority 700 and continue to controller initialization.
 Press **Launch** to opt into
-the selected [bounded experiment](#step-5c-bounded-startup). The report counts
+the selected [bounded experiment](#steps-5c-and-5d-bounded-startup). The report counts
 `atexit_returns` and `callbacks_returned` separately. Run it without concurrent
 builds or tests. **Stop** interrupts the worker. Wait for it to exit before
 starting again. When a stopped worker returns a report, the UI shows the stop
