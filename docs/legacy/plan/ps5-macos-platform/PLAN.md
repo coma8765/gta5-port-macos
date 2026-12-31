@@ -239,7 +239,7 @@ Use the [parallel service plan](../parallel-platform-services/PLAN.md) to invent
 
 **Generated video output** — [Guest V](../../../../experiments/gpu/README.md#generated-video-output) opens the Step 5D virtual port, registers two 32×32 RGBA8 buffers and flips three guest-written frames through the shared Metal viewport. Tests distinguish headless completion from confirmed presentation. Registration and flips use a synthetic protocol. The game has yet to reach those calls.
 
-**[6 Live UI](../../../../README.md#step-6-live-ui)** — The persistent macOS app runs inspection and bounded startup through the CLI workers. It shares a Metal viewport with the generated frame experiment. Sample presentations and startup reports are separate. The game frame milestone remains open.
+**[6 Live UI](../../../../docs/user_interface/README.md)** — The persistent macOS app runs inspection and bounded startup through the CLI workers. It shares a Metal viewport with the generated frame experiment. Sample presentations and startup reports are separate. The game frame milestone remains open.
 
 **[Graphics submission bridge](../../../../experiments/gpu/README.md#graphics-submission-bridge)** — The bounded runtime can snapshot a registered submission site and pass it to `ps5_gpu`. Generated tests exercise capture before decode, failure diagnostics and offline replay. The current live prefix initializes the user service and stops at `scePadInit`. No submission site has been verified there.
 

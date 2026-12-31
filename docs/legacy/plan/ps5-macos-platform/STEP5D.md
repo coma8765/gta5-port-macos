@@ -50,7 +50,7 @@ oracle for the generated guest.
 
 ## Bounded result for `_init_env`
 
-Build in Release and use the [local runner](../../../../README.md#step-5c-bounded-startup)
+Build in Release and use the [local runner](../../../../README.md#steps-5c-and-5d-bounded-startup)
 with `--execute-init-env`. The original `--execute` mode keeps its first-call stop.
 The new mode checks the protected definition, reserves the byte after its trap for
 an original RET stub and checks the second PLT slot before entry. Neither the

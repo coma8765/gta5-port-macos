@@ -3,12 +3,13 @@
 The local macOS launcher can compile x86-64 guest code **after selection and
 before execution**. The result is a signed build of `ps5_live` with ARM64 code
 for the selected executable and eligible application libraries. The generic
-build supplies the emulator. The compiler adds generated C++ for guest
-instructions and uses the build's Clang commands to produce native objects.
+build supplies the [shared runtime](README.md). The compiler generates C++
+for guest instructions and uses the build's Clang commands to produce native
+objects.
 
 Static compilation covers the instruction paths the compiler can discover
-and lower. Only the admitted ARM64 dispatcher can request fallback to
-checked FEXCore and, when necessary, Unicorn. Metal shader compilation
+and lower. The admitted ARM64 dispatcher can request checked execution
+for gaps. FEXCore and Unicorn support this fallback. Metal shader compilation
 has a [separate cache](../../experiments/live/window_shader_store.hpp).
 
 ```mermaid
@@ -37,10 +38,28 @@ For isolated preparation measurements and warm-hit checks, use the
 
 [Static launch is opt-in][config]. Use a clean macOS arm64 Release build
 with Unix Makefiles, testing, `PS5_CPU`, `PS5_FEXCORE`, `PS5_FEX_CHECKED_IR`
-and `PS5_ARM_STATIC_LAUNCH` enabled. Disable `PS5_CPU_AUTO_PGO`. Keep the
-checked Unicorn return interface, fixed pages and service resume enabled.
-The generator uses Capstone 5. The [CI build recipe][ci] shows the worker
-flags. The [local picker][local] needs the build tree and compiler available.
+and `PS5_ARM_STATIC_LAUNCH` enabled. Disable `PS5_CPU_AUTO_PGO` and
+`PS5_SSH_BENCH`. Keep the checked Unicorn return interface, fixed pages and
+service resume enabled. Use Python 3.10 or newer with Capstone 5.0.7 as in
+the [CI build recipe][ci]. The [local picker][local] requires the build
+tree and compiler.
+
+Follow the [build instructions](../../README.md#build-and-test) from the
+repository root. For the local picker, start the app with static selection
+enabled, choose **Open…**, then **Automatic → Launch**.
+
+```sh
+BUILD="$PWD/build"
+cmake --build "$BUILD" --target ps5_ui
+PS5_EXPERIMENT_ARM_STATIC=1 "$BUILD/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui"
+```
+
+The [Prepare button](../../apps/macos/StartupModes.hpp) checks the session
+layout without running guest code. **Launch** requests the signed worker.
+A [profile-guided build](README.md#how-the-arm64-code-is-prepared) uses a
+separate build directory. Static launch excludes prelinked program headers
+and the [static generator](../../tools/arm_native.py#L765-L776) rejects
+training traces.
 
 The initial build links an [empty program registry][unbound]. Two entry
 points feed the same [preparation helper][main].
@@ -211,6 +230,11 @@ check][require] stops the launch with `arm_program_not_admitted`.
 
 ## Dispatch and checked execution
 
+The [live session](../../experiments/live/scoped_live.cpp#L2080-L2098) selects
+`cpu::native_arm64()`. FEXCore and Unicorn are deprecated as standalone
+launch choices. The [native engine](../../src/cpu/unicorn.cpp#L3862-L3867)
+still uses the checked adapters internally.
+
 [`FexExecutor::run_native`][run] passes guest registers, flags, the program
 counter (PC) and remaining instruction budget to [`Dispatcher::run`][dispatch].
 The dispatcher checks the mapping generation, fetch address, stop and
@@ -238,11 +262,12 @@ proofs prevent the generator from fusing that path.
 ## Verification
 
 From the repository root, set `BUILD` to the configured static build.
-The following checks use generated guests and need no game files.
+The following checks use generated guests and need no game files. Confirm
+all four tests appear before interpreting the result.
 
 ```sh
 cmake --build "$BUILD" --target ps5_live ps5run ps5_native_text scoped_validation_fixture
-ctest --test-dir "$BUILD" -R '^runtime\.(native_text|native_libraries|native_seeds|static_worker)$' --output-on-failure
+ctest --test-dir "$BUILD" --no-tests=error -R '^runtime\.(native_text|native_libraries|native_seeds|static_worker)$' --output-on-failure
 ```
 
 [`runtime.static_worker`][test] compares implicit and explicit native dispatch,
@@ -255,18 +280,22 @@ inside an uncompiled library gap changes the cache key.
 Use the same Python environment as the build. This example asks the
 [generated guest][fixture] for one graphics submission. Validation triggers
 a [startup counter sample][submission] before rendering, so expect
-`submission_ready` and no flip. On the second run, look for
+`submission_ready` and zero retired submissions. On the second run, look for
 `"cache_hit": true` and zero compile time in `ARM_PREBUILD`. Positive native
-charges show that generated code actually ran.
+charges show that generated code actually ran. The first run can also hit
+the cache if this build already prepared the same fixture.
 
 ```sh
-scratch="$(mktemp -d)"
-"$BUILD/scoped_validation_fixture" "$scratch/guest" 1 graphics
-for run in 1 2; do
-  PS5_ARM_LAUNCH_TIMING=1 python3 -B tools/arm_prebuild.py \
-    --build-dir "$BUILD" --source "$scratch/guest" --launch --auto \
-    --stop-after-first-submission --validate-runtime
-done
+(
+  set -e
+  scratch="$(mktemp -d)"
+  "$BUILD/scoped_validation_fixture" "$scratch/guest" 1 graphics
+  for run in 1 2; do
+    PS5_ARM_LAUNCH_TIMING=1 python3 -B tools/arm_prebuild.py \
+      --build-dir "$BUILD" --source "$scratch/guest" --launch --auto \
+      --stop-after-first-submission --validate-runtime
+  done
+)
 ```
 
 The temporary guest can be deleted after the check. The reusable worker
@@ -283,7 +312,7 @@ PS5_ARM_LAUNCH_TIMING=1 python3 -B tools/arm_prebuild.py \
 | --- | --- |
 | [`ARM_STATIC`][library-rule] | Per-image counts of decoded and lowered sites. The inventory records deliberate checked exits by mnemonic separately from `unsupported`. A site can execute many times or never run. |
 | [`ARM_PREBUILD`][main] | `cache_hit` and preparation timings. `emit_ms` includes discovery and generation. Parallel unit times overlap. `total_ms` ends before worker execution. |
-| [`ARM_STATIC_OWNER admitted=1`][require] | The program passed admission. Execution may still require checked work. |
+| [`ARM_STATIC_OWNER admitted=1`][require] | A linked ARM64 program passed admission. The same marker can appear for a pretrained program. Use the preparation record to identify a static build. |
 | [`ARM_OWNER` and `ARM_NATIVE`][counters] | At profiling boundaries, compare changes in cumulative owner runs and fallback requests with native charges and checked retirement. `ARM_NATIVE` starts with the sequence, probes, entries and native charges. The adapter can also run generated code. |
 | [`ARM_CHECKED_SUMMARY`][summary] | At [worker teardown][teardown] with detailed timing and at least one owner run, check `owners`, `native_charges`, `requests` and `checked_retired`. A fallback request need not retire any checked instructions. |
 | [`ARM_LAUNCH`][timing] | Worker entry, admission and first completed surface flip when reached. For a window, [`WINDOW first_presented=1`][presented] separately confirms presentation. |
@@ -293,59 +322,59 @@ timing is enabled. Use the command line for detailed worker diagnostics.
 An Automatic session may never reach a profiling report. Setting
 [`PS5_FEX_TIMING=0`][detail] suppresses `ARM_OWNER` and `ARM_CHECKED_SUMMARY`.
 
-[config]: ../../src/cpu/targets.cmake#L191-L229
+[config]: ../../src/cpu/targets.cmake#L196-L236
 [ci]: ../../.github/static-build.sh#L7-L20
 [local]: ../../apps/macos/CMakeLists.txt#L23-L34
 [unbound]: ../../src/cpu/static_unbound.hpp#L1-L8
-[main]: ../../tools/arm_prebuild.py#L588-L672
+[main]: ../../tools/arm_prebuild.py#L622-L718
 [inspect]: ../../apps/macos/SourceSession.mm#L47-L64
 [standby]: ../../apps/macos/Runner.mm#L74-L99
 [request]: ../../apps/macos/Runner.mm#L150-L172
 [pin]: ../../src/runtime/selected_executable.hpp#L41-L56
-[extract-error]: ../../tools/arm_prebuild.py#L46-L55
-[verify]: ../../experiments/live/scoped_live.cpp#L1993-L2000
-[prepare]: ../../tools/arm_prebuild.py#L539-L585
-[extract]: ../../src/cli/native_text.cpp#L88-L107
+[extract-error]: ../../tools/arm_prebuild.py#L55-L59
+[verify]: ../../experiments/live/scoped_live.cpp#L2003-L2018
+[prepare]: ../../tools/arm_prebuild.py#L565-L619
+[extract]: ../../src/cli/native_text.cpp#L90-L108
 [ranges]: ../../src/runtime/native_text.hpp#L23-L102
 [seeds]: ../../src/runtime/native_seeds.hpp#L12-L69
 [libs]: ../../src/runtime/native_text.hpp#L106-L148
-[manifest]: ../../tools/arm_prebuild.py#L151-L189
-[fingerprint]: ../../tools/arm_prebuild.py#L75-L108
-[library-id]: ../../tools/arm_prebuild.py#L136-L148
-[valid]: ../../tools/arm_prebuild.py#L398-L410
+[manifest]: ../../tools/arm_prebuild.py#L155-L193
+[fingerprint]: ../../tools/arm_prebuild.py#L98-L112
+[library-id]: ../../tools/arm_prebuild.py#L140-L153
+[valid]: ../../tools/arm_prebuild.py#L404-L416
 [discover]: ../../tools/arm_static.py#L67-L238
-[providers]: ../../tools/arm_prebuild.py#L307-L319
+[providers]: ../../tools/arm_prebuild.py#L311-L323
 [switches]: ../../tools/arm_switches.py
-[inventory]: ../../tools/arm_native.py#L144-L209
-[lower]: ../../tools/arm_native.py#L32-L54
+[inventory]: ../../tools/arm_native.py#L145-L210
+[lower]: ../../tools/arm_native.py#L33-L56
 [graphs]: ../../tools/native_graph.py#L228-L245
 [profit]: ../../tools/native_graph.py#L286-L310
-[required]: ../../tools/arm_native.py#L877-L881
-[library-rule]: ../../tools/arm_native.py#L794-L803
-[compact]: ../../tools/arm_prebuild.py#L193-L257
-[units]: ../../tools/arm_prebuild.py#L260-L304
-[entries]: ../../tools/arm_native.py#L388-L399
-[resume-unit]: ../../tools/arm_native.py#L611-L622
-[resume]: ../../tools/arm_resume.py#L146-L225
+[required]: ../../tools/arm_native.py#L933-L937
+[library-rule]: ../../tools/arm_native.py#L867-L876
+[compact]: ../../tools/arm_prebuild.py#L196-L261
+[units]: ../../tools/arm_prebuild.py#L264-L308
+[entries]: ../../tools/arm_native.py#L430-L441
+[resume-unit]: ../../tools/arm_native.py#L679-L685
+[resume]: ../../tools/arm_resume.py#L149-L249
 [tables]: ../../tools/arm_resume.py#L46-L64
-[combined]: ../../tools/arm_prebuild.py#L350-L395
-[compile]: ../../tools/arm_prebuild.py#L485-L535
-[launch]: ../../experiments/live/main.cpp#L395-L432
-[admission]: ../../experiments/live/scoped_live.cpp#L665-L672
-[validation]: ../../src/cpu/arm_native.cpp#L888-L958
-[admit]: ../../src/cpu/arm_native.cpp#L960-L969
+[combined]: ../../tools/arm_prebuild.py#L356-L401
+[compile]: ../../tools/arm_prebuild.py#L491-L562
+[launch]: ../../experiments/live/main.cpp#L386-L431
+[admission]: ../../experiments/live/scoped_live.cpp#L672-L684
+[validation]: ../../src/cpu/arm_native.cpp#L919-L968
+[admit]: ../../src/cpu/arm_native.cpp#L970-L979
 [require]: ../../experiments/live/arm_launch.hpp#L12-L20
-[run]: ../../src/cpu/fexcore.cpp#L3078-L3178
-[dispatch]: ../../src/cpu/arm_native.cpp#L981-L1068
-[step]: ../../src/cpu/fexcore.cpp#L3187-L3234
-[reference]: ../../src/cpu/unicorn.cpp#L2441-L2534
-[test]: ../../tests/runtime/static_worker.py#L15-L139
-[fixture]: ../../tests/runtime/scoped_validation_fixture.cpp#L940-L957
-[submission]: ../../experiments/live/scoped_live.cpp#L1012-L1019
-[counters]: ../../src/cpu/fexcore.cpp#L2699-L2736
-[summary]: ../../src/cpu/fexcore.cpp#L770-L777
-[teardown]: ../../src/cpu/fexcore.cpp#L2246-L2249
-[detail]: ../../src/cpu/fexcore.cpp#L2156-L2166
+[run]: ../../src/cpu/fexcore.cpp#L3102-L3210
+[dispatch]: ../../src/cpu/arm_native.cpp#L991-L1084
+[step]: ../../src/cpu/fexcore.cpp#L3211-L3265
+[reference]: ../../src/cpu/unicorn.cpp#L2503-L2601
+[test]: ../../tests/runtime/static_worker.py#L157-L304
+[fixture]: ../../tests/runtime/scoped_validation_fixture.cpp#L1261-L1294
+[submission]: ../../experiments/live/scoped_live.cpp#L1021-L1036
+[counters]: ../../src/cpu/fexcore.cpp#L2724-L2760
+[summary]: ../../src/cpu/fexcore.cpp#L787-L797
+[teardown]: ../../src/cpu/fexcore.cpp#L2266-L2269
+[detail]: ../../src/cpu/fexcore.cpp#L2175-L2184
 [timing]: ../../experiments/live/launch_timing.hpp#L32-L61
-[presented]: ../../experiments/live/window.mm#L123-L130
+[presented]: ../../experiments/live/window.mm#L134-L140
 [forward]: ../../apps/macos/Runner.mm#L39-L64

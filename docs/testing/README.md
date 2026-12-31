@@ -1,7 +1,46 @@
 # Testing
 
-Run commands from the repository root. The default suite uses generated
-inputs. After setup, it needs no network access or game files.
+Use the same **Automatic** launch path for every game. For changes to
+ARM64 recompilation, start with a generated application and check that its
+signed worker runs code compiled before launch. Run the commands below from
+the repository root. After setup, they need no network access or game files.
+
+## Check a generated static worker
+
+Follow the [Release build instructions](../../README.md#build-and-test).
+Use a clean `build` with `PS5_ARM_STATIC_LAUNCH=ON`. CMake leaves this
+option off by default. A first-touch build compiles on demand and omits
+the static worker tests. Check the configuration and the registered names
+before interpreting a result.
+
+```sh
+grep '^PS5_ARM_STATIC_LAUNCH:BOOL=ON$' build/CMakeCache.txt
+cmake --build build --parallel 4 --target \
+  ps5_live ps5run ps5_native_text scoped_validation_fixture
+ctest --test-dir build -N -R '^runtime[.](native_seeds|static_worker|cold_preparation)$'
+ctest --test-dir build --parallel 1 --no-tests=error --output-on-failure \
+  -R '^runtime[.](native_seeds|static_worker|cold_preparation)$'
+```
+
+Expect three tests. Each answers a different question.
+
+| Test | What it verifies |
+| --- | --- |
+| [`runtime.native_seeds`](../../tests/runtime/native_seeds.py) | The compiler can use loader metadata to discover instruction starts. |
+| [`runtime.static_worker`](../../tests/runtime/static_worker.py) | Switching A → B → A reuses the right worker and repeats the same service trace. A mismatched worker stops before execution. |
+| [`runtime.cold_preparation`](../../tests/runtime/cold_preparation.py) | The helper compiles and signs a worker for a generated application and library on a cache miss. A second preparation reuses the worker. A busy benchmark lock causes a skip. |
+
+For an end-to-end headless check of **Automatic**, run the
+[generated startup example](../benchmarking/README.md#generated-startup-run).
+Look for both admission and evidence of executed ARM64 instructions.
+A cache hit confirms reuse. The generated test stops before rendering, so
+gameplay and presentation need separate evidence.
+
+Standalone FEXCore and Unicorn launch strategies are deprecated. The
+[static build](../../src/cpu/targets.cmake) still requires checked FEXCore
+and Unicorn for fallback. Keep those dependencies enabled. Independent
+reference tests can help isolate a discrepancy, but they cannot establish
+that a static worker ran.
 
 ## Quick checks without a build
 
@@ -20,8 +59,8 @@ reports. To collect a measurement, follow the [benchmarking guide](../benchmarki
 
 ## Choose a CTest run
 
-Follow the [Release build instructions](../../README.md#build-and-test)
-with `BUILD_TESTING=ON`. List the registered tests before choosing a filter.
+For the checks below, finish the full Release build with `BUILD_TESTING=ON`.
+The focused build above only prepares the static checks.
 
 ```sh
 ctest --test-dir build -N
@@ -64,9 +103,10 @@ ctest --test-dir build --parallel 1 --no-tests=error --output-on-failure \
 ```
 
 Run [desktop checks](../../README.md#generated-interactive-desktop-checks),
-the serialized CPU experiment and [timed benchmarks](../benchmarking/README.md)
-one at a time, without other builds or tests on the host. Report the commit,
-build options, worker count, selected tests and any missing coverage.
+the [serialized CPU experiment](../../tests/cpu/serialized.py) and
+[timed benchmarks](../benchmarking/README.md) one at a time on an idle host.
+Report the commit, build options, worker count, selected tests and any
+missing coverage.
 
 ## Interpret the result
 
