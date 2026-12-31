@@ -29,9 +29,24 @@ Use `--probe FILE` for a custom helper build and `--no-metal` to stop after dire
 * An unencrypted UE4 v9 `.pak` with a supported frozen index, or `GlobalShaderCache-SF_PS5.bin`, uses [extract_graphics.py](extract_graphics.py) and local `liblz4`. The analyzer includes pixel, primitive and compute allocations. Compute records require a bounded SH table, an unrelocated compute program register pair and a word-aligned end marker. The standalone graphics extractor still exports only pixel and primitive allocations. Signature scanning can miss records.
 * For raw RDNA words use `pixel-*.bin`, `primitive-*.bin`, `vertex-*.bin`, `compute-*.bin` or the corresponding `.rdna` names. The limit is 512 KiB per allocation. Use `--stage` for explicitly named raw files. Directory scans discover recognized UE4 archives, global caches and stage-labelled raw files. They skip symlinks and do not assume that arbitrary executables are GPU code.
 
+## Compute call evidence
+
+Pass a private `.ps5c` file explicitly. The opt-in `PS5_SCOPED_COMPUTE_REQUEST` diagnostic takes a new file path. On a ready direct compute queue it saves a single PS5S snapshot with a versioned header and SHA-256 over the commands, queue identity, sequence and resources. This catches accidental mixing of captures. Use only trusted local captures. A rejected caller may still yield a diagnostic. Capture does not imply execution.
+
+The reader checks the queue plan, complete relocated compute header and allocation pairs, and initialized user registers. Only exact registered program starts are eligible. For each wave the pinned frontend traces the source of `s_swappc_b64`, checks the callee ends at a matching `s_setpc_b64` and builds the linked graph. Existing static calls take precedence. Missing allocations or unproven user pairs leave the call unresolved. Nested calls, cyclic callees, ambiguous extents and potential overwrites of call sources are rejected. Ordinary PS5S and standalone binaries never inherit another request's bindings.
+
+With a testing build of the analyzer, run the generated checks or inspect an existing request with Metal disabled.
+
+```sh
+PS5_TEST_SHADER_PROBE=build-shaders/shader_probe python3 -B tools/test_shader_1663.py
+python3 -B tools/analyze_shaders.py --no-metal --out "$PRIVATE/calls" "$PRIVATE/request.ps5c"
+```
+
+`compute_calls.csv` lists the caller allocation digest, dispatch digest, wave, call PC and evidence. Register numbers identify the first SGPR in each pair. A request row records the proven callee allocation size and digest after graph construction. Check the IR result separately for later failures. The generated reference checks the IR return address and a scalar value consumed by the caller without running guest instructions.
+
 ## Read the report
 
-Start with `summary.json` and `sources.csv`. Completed means the selected checks finished for recognized inputs. `records.csv` gives source offsets, layout and allocation identity. `shaders.csv` reports one row for each distinct stage and SHA-256 of code bytes. Shader IDs are local to a run.
+Start with `summary.json` and `sources.csv`. Completed means the selected checks finished for recognized inputs. `records.csv` gives source offsets, layout and allocation identity. `shaders.csv` reports one row per analysis context. Distinct compute requests for the same caller have separate rows. The unique shader count uses stage and SHA-256 of the allocation bytes. Shader IDs are local to a run.
 
 1. `instructions.csv` counts decoded instruction forms across successful decodes. The pinned frontend builds IR in wave32 and wave64 using default inputs. Primitive programs use the vertex profile with user data base 8. Compute stops at IR. An `unresolved_call_target` means the frontend recognized a call but could not determine its destination statically. Both wave modes can flag the same shader.
 2. `rejected_opcodes.csv` and `rejected_forms.csv` rank diagnostics. `translation_failures.csv` includes byte offsets when available. The independent direct Metal translator can stop at the first unsupported operation, operand or data dependency. `direct_opcode_candidates.csv` flags names absent from stage-specific source. Those are leads only. `unsupported_instructions.csv` and `unsupported_operands.csv` require explicit diagnostics. The views overlap.

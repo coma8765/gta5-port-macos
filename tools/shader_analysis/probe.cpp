@@ -14,6 +14,7 @@
 #include <vector>
 #include "Translation/InstructionTranslator.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
+#include "compute_request_io.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "archive_vertex.hpp"
 #include "archive_pixel.hpp"
@@ -81,9 +82,11 @@ struct Shader {
     bool pixel, compute;
     std::vector<uint32_t> words;
     RdnaProgram program;
+    std::optional<compute_calls::Request> request;
 
     void line(std::string phase, std::string status, std::string detail = "",
-              const std::exception* error = nullptr, const RdnaInstruction* hit = nullptr) const {
+              const std::exception* error = nullptr, const RdnaInstruction* hit = nullptr,
+              const compute_calls::Link* link = nullptr) const {
         std::string pc, op, family, args, mentioned;
         if (error) {
             detail = clean(error->what());
@@ -91,12 +94,14 @@ struct Shader {
             std::smatch match;
             if (std::regex_search(detail,match,at)) {
                 auto offset = std::strtoull(match[1].str().c_str(),nullptr,0);
-                if (offset < words.size()*4) {
+                const auto& active = link && !link->decoded.instructions.empty() ? link->decoded : program;
+                if (offset < active.code.size_bytes()) {
                     pc = std::to_string(offset);
-                    for (const auto& i: program.instructions)
+                    for (const auto& i: active.instructions)
                         if (i.programCounter == offset) { hit = &i; break; }
                 }
             }
+            if (link && link->missing) detail += std::string(" (") + link->missing + ")";
             if (auto unsupported = dynamic_cast<const UnsupportedInstructionError*>(error)) {
                 if (unsupported->encoding) family = unsupported->encoding;
                 if (unsupported->opcodeValue >= 0) op = std::to_string(unsupported->opcodeValue);
@@ -116,7 +121,16 @@ struct Shader {
 
     void translate(unsigned wave) const {
         auto phase = "ir" + std::to_string(wave);
+        compute_calls::Link link;
         try {
+            if (request) {
+                auto ir = link.translate(program, *request, wave, [&](const auto& site) {
+                    compute_calls::report(file, phase, site);
+                });
+                if (ir.Blocks().empty()) throw std::runtime_error("empty IR");
+                line(phase,"ok",std::to_string(ir.Blocks().size()));
+                return;
+            }
             auto cfg = GraphBuilder{}.Build(program);
             TranslateOptions options;
             options.waveSize = wave;
@@ -137,7 +151,7 @@ struct Shader {
             auto ir = InstructionTranslator{}.Translate(program, cfg, options);
             if (ir.Blocks().empty()) throw std::runtime_error("empty IR");
             line(phase,"ok",std::to_string(ir.Blocks().size()));
-        } catch (const std::exception& e) { line(phase,"failed","",&e); }
+        } catch (const std::exception& e) { line(phase,"failed","",&e,nullptr,&link); }
     }
 
     void analyze(const std::filesystem::path& input, bool metal) {
@@ -149,10 +163,15 @@ struct Shader {
             throw std::runtime_error("stage missing");
         std::ifstream stream(input, std::ios::binary | std::ios::ate);
         auto bytes = static_cast<std::streamoff>(stream.tellg());
-        if (bytes < 4 || bytes > 524288 || bytes%4) throw std::runtime_error("invalid shader length");
         stream.seekg(0);
-        words.resize(bytes/4);
-        if (!stream.read(reinterpret_cast<char*>(words.data()),bytes)) throw std::runtime_error("short input");
+        if (compute && input.extension() == ".ps5c") {
+            request = compute_calls::read(stream, bytes);
+            words = request->programs.at(request->caller());
+        } else {
+            if (bytes < 4 || bytes > 524288 || bytes%4) throw std::runtime_error("invalid shader length");
+            words.resize(bytes/4);
+            if (!stream.read(reinterpret_cast<char*>(words.data()),bytes)) throw std::runtime_error("short input");
+        }
         try {
             DecodeRdnaProgram(words,program);
             if (program.instructions.empty()) throw std::runtime_error("empty shader");
@@ -206,7 +225,18 @@ struct Shader {
 
 void scan_embedded(const std::filesystem::path& path);
 
+#ifdef CHECK_COMPUTE_FIXTURE
+#include "compute_calls_test.hpp"
+#endif
+
 int main(int argc,char** argv) {
+#ifdef CHECK_COMPUTE_FIXTURE
+    if (argc == 4 && std::string_view(argv[1]) == "--no-metal" &&
+        std::string_view(argv[2]) == "--check-compute-fixture") {
+        try { compute_calls::check_fixture(argv[3]); return 0; }
+        catch (const std::exception& e) { std::cerr << clean(e.what()) << '\n'; return 2; }
+    }
+#endif
     if (argc == 3 && std::string_view(argv[1]) == "--embedded") {
         try {
             scan_embedded(argv[2]);
