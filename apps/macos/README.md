@@ -1,4 +1,10 @@
-# Interactive scene diagnostic
+# macOS launcher diagnostics
+
+For a live session, start with the [Automatic picker](../../docs/user_interface/README.md#start-the-static-picker).
+This page covers generated input, source selection and the separate
+staged viewport. Report which path each check exercised.
+
+## Interactive scene diagnostic
 
 Run the macOS launcher on a desktop with Metal and macOS 14 or later. Choose
 **Diagnostics → Start Interactive Scene**. To hear a short chime on each new
@@ -37,7 +43,7 @@ build/apps/macos/ps5_ui.app/Contents/MacOS/ps5_ui --smoke-interactive
 Keep the desktop available to both windows. This check starts a silent scene
 through the Diagnostics menu, requests cancellation through Stop, then starts
 a new worker with scripted input. It requires a cancellation acknowledgement,
-movement, action, release, at least 120 confirmed presentations and positive
+movement, action, release, 120 confirmed presentations and positive
 frame timing measurements. Exit 77 means display or device coverage is
 missing. A passing report identifies `source` as `generated` and `executed`
 as false. Verifying input in an original application requires a separate live
@@ -45,26 +51,32 @@ run.
 
 ## Source selection
 
-**Open…** uses the same `ps5run inspect SOURCE --json` worker as the CLI.
-Cancelling the panel preserves an existing selection. Inspect and Check
-accept packages and extracted folders. In a live-enabled build, a validated selection enables
-**Prepare** and **Launch**. Both source types use the common session (#888).
-Folders select Automatic and disable staged modes. Prepare runs
-`ps5_live SOURCE --prepare-session`. Automatic launch runs
-`ps5_live --window SOURCE --auto`.
+[**Open…**](main.mm) selects a package or extracted folder and runs
+`ps5run inspect SOURCE --json`. Cancelling the panel preserves an existing
+selection. The [picker](SourceSession.mm) normally requires a successful
+read-only inspection with an entry digest before enabling **Prepare** and
+**Launch**. [Automatic](StartupModes.hpp) uses the same worker arguments for
+both source types.
 
-By default, inspection validates the entry module under the normal read
-budget and adds `executable_sha256` to its local report. The picker passes
-this digest to the selected worker. The worker checks the bytes it loaded
-before guest execution. Replacing a folder’s `eboot.bin` or changing the
-executable in a package reports `selected_executable_changed` and requires
-a new selection. Whole-image and provider checks still apply.
+| Action | Worker request |
+| --- | --- |
+| **Prepare** | `ps5_live SOURCE --prepare-session` checks startup without CPU qualification or guest execution. |
+| **Launch** with static selection | [Runner.mm](Runner.mm) passes the source and digest to the [preloaded helper](../../tools/arm_prebuild.py). It builds or verifies the signed worker, then replaces itself with `ps5_live --window SOURCE --auto`. |
+| **Launch** with a compatible pretrained build | The runner starts the linked worker directly with the same Automatic arguments. The program must match the loaded code. |
 
-Explicit first-touch (`PS5_EXPERIMENT_ARM_COLD=1`) and static
-(`PS5_EXPERIMENT_ARM_STATIC=1`) launches use the same check.
-With static selection off, `PS5_EXPERIMENT_ARM_COLD=0` omits the digest
-from the inspection report. A first-touch worker rejects this setting
-for guest execution.
+With `PS5_EXPERIMENT_ARM_STATIC=1`, the picker pins the entry digest and
+locks the mode to Automatic. In other builds, omitting
+`PS5_EXPERIMENT_ARM_COLD` keeps the default digest check.
+`PS5_EXPERIMENT_ARM_COLD=0` with static selection off is an inspection
+control. First-touch execution rejects that setting.
+
+If the source changes, reselect it. A digest mismatch during extraction
+can report `static_image_failed`. A mismatch at the worker's
+[entry check](../../src/runtime/selected_executable.hpp) reports
+`selected_executable_changed`. The picker shows the stop reason in the
+details pane. It discards worker stderr by default. With static launch
+timing enabled it forwards only the helper's `ARM_PREBUILD` and
+`ARM_LAUNCH` records from that stream.
 
 **Stop** cancels the worker and revokes updates for that generation.
 If you stop, close the session window or encounter a launch failure,
@@ -77,7 +89,7 @@ Run the generated tests with
 
 ```sh
 cmake --build build --target ui_selection_test ui_display_drain_test
-ctest --test-dir build -R '^macos[.](selection|display_drain)$' --output-on-failure
+ctest --test-dir build --no-tests=error -R '^macos[.](selection|display_drain)$' --output-on-failure
 ```
 
 The selection test packages two synthetic fixtures, checks SHA-256 against
@@ -86,13 +98,14 @@ the real runner with a simulated loading thread. A live-enabled build also
 checks the actual preparation worker for both package and folder inputs,
 including rejection of a mismatched entry digest. The offscreen test holds
 a viewport copy across Stop while using the Metal executor. It skips on
-hosts without a Metal device. Neither test requires a private image. Live
-restart and visible playback remain separate checks (#920).
+hosts without a Metal device. Neither test requires a private image. Verify live
+restart and visible playback separately.
 
 ## Staged diagnostic viewport
 
-**Automatic → Launch** opens the common session window. For the embedded
-runtime viewport, choose **Staged launch diagnostic** with a supported image.
+In a build that supports staged execution, select a supported package
+with static selection off. Choose **Staged launch diagnostic** for the
+embedded viewport. Folders and static launches lock the menu to Automatic.
 
 Each staged launch uses a fresh shared mapping. Click
 the viewport for keyboard or controller focus. Pause and Resume suspend
@@ -108,7 +121,8 @@ abandons unacknowledged textures. The caption reports presentation FPS,
 p95 drawable intervals, host decode and encode time, GPU execution time
 and outstanding queue depth at presentation.
 
-The bounded runtime still stops at its first verified submission boundary.
+The staged viewport observes the bounded submission path. Automatic uses
+the separate [session renderer](../../experiments/live/realtime_launch.cpp).
 An unsupported command, absent registration or mismatched final target
 cannot earn display credit. No generated content replaces missing guest frames.
 

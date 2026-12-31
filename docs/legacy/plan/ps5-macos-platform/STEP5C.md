@@ -8,7 +8,7 @@ Keep the detailed JSON and qualification logs local.
 
 ## How to reproduce
 
-Follow the [Release build and run instructions](../../../../README.md#step-5c-bounded-startup).
+Follow the [Release build and run instructions](../../../../README.md#steps-5c-and-5d-bounded-startup).
 Use an arm64 Mac and Unicorn 2.1.4. The live experiment lives in
 `experiments/live/` and accepts only the appendix SHA-256. The qualification
 worker runs fourteen controls, 20 cold launches, 100 cancellations and 100

@@ -23,6 +23,20 @@ after the change and report the actual result against the target.
   Keep game images, keys, proprietary binaries, raw captures and private
   logs out of Git and public reports.
 
+## Keep one game path
+
+- Use [Automatic](docs/architecture/README.md) for every title. Derive the
+  launch plan from the selected source. Fix missing capabilities in the
+  shared loader, runtime, services or renderer. Keep title-specific addresses,
+  replay expectations and scripted inputs in tests.
+- Use static ARM64 recompilation for new selections or a separate build
+  with a matching pretrained program. Standalone FEXCore and Unicorn
+  execution is deprecated. Preserve the current checked fallback and
+  reference tests while those dependencies remain in the implementation.
+- For changes that affect game selection, test A → B → A in fresh sessions
+  and check cache reuse separately. Report the first unverified stage.
+  Distinguish compilation, execution, presentation and interactive play.
+
 ## Coordinate implementation
 
 1. Rebase the task branch onto the latest base branch before starting work.
