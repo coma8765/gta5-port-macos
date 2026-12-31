@@ -207,11 +207,12 @@ def compact_heads(blocks, graphs):
     """Return the heads that use existing compiled resume bodies."""
     # A loop can reach many unrelated blocks. Identify cycles with two
     # iterative DFS passes so even a deep guest graph needs no recursion.
-    edges = {pc: [v for v in seq[-1][2] if v in blocks] for pc, seq in blocks.items()}
+    # Reuse terminal successor lists and follow only targets in this image.
     parents = {pc: [] for pc in blocks}
-    for pc, targets in edges.items():
-        for dst in targets:
-            parents[dst].append(pc)
+    for pc, seq in blocks.items():
+        for dst in seq[-1][2]:
+            if dst in blocks:
+                parents[dst].append(pc)
     seen, order = set(), []
     for pc in blocks:
         if pc in seen:
@@ -224,7 +225,8 @@ def compact_heads(blocks, graphs):
             elif node not in seen:
                 seen.add(node)
                 work.append((node, True))
-                work.extend((dst, False) for dst in edges[node] if dst not in seen)
+                work.extend((dst, False) for dst in blocks[node][-1][2]
+                            if dst in blocks and dst not in seen)
 
     # Traverse the reversed graph in decreasing finish order. A singleton
     # component is cyclic only when it has an edge to itself.
@@ -239,7 +241,7 @@ def compact_heads(blocks, graphs):
                 if parent in seen:
                     seen.remove(parent)
                     component.append(parent)
-        if len(component) > 1 or pc in edges[pc]:
+        if len(component) > 1 or pc in blocks[pc][-1][2]:
             shape = tuple(sorted(len(blocks[node]) for node in component))
             cycles.append((shape, component))
 
@@ -257,7 +259,7 @@ def compact_heads(blocks, graphs):
     # from any selected node. Each retained head enters the frontier once.
     frontier = keep
     for _ in range(SUCCESSOR_DEPTH):
-        frontier = {dst for pc in frontier for dst in edges[pc]} - keep
+        frontier = {dst for pc in frontier for dst in blocks[pc][-1][2] if dst in blocks} - keep
         if not frontier:
             break
         keep.update(frontier)
