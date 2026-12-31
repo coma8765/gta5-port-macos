@@ -5,6 +5,11 @@ Vampire Survivors. The selected executable, its dependencies and the operations
 it requests determine what the runtime can do. See the [project status](../STATUS.md)
 for reports from specific builds and runs.
 
+| Component | Responsibilities |
+| --- | --- |
+| [CPU runtime](CPU_RUNTIME.md) | Program admission, instruction dispatch, guest memory and service calls |
+| [GPU architecture](GPU_RUNTIME.md) | Command submission, shader binding, Metal rendering, guest flips and window presentation |
+
 ## From selection to display
 
 1. **Select a source.** The [picker](../../apps/macos/SourceSession.mm)
@@ -24,10 +29,13 @@ for reports from specific builds and runs.
    restore. The dispatcher controls execution and can request checked fallback.
    The [runtime](../../experiments/live/scoped_live.cpp) schedules guest
    threads and handles calls to [platform services](../../src/services/).
-4. **Render a submission.** The [session renderer](../../experiments/live/realtime_launch.cpp#L776-L810)
-   prepares shaders and renders submitted work. The [Metal window](../../experiments/live/window.mm)
-   reports a presentation only after the drawable gets a presentation
-   timestamp. A CPU stop at `submission_ready` precedes rendering.
+4. **Process GPU work.** The [GPU runtime](GPU_RUNTIME.md#how-the-session-chooses-an-executor)
+   checks the submitted packets and selects an executor. Draws can require
+   [Metal shaders](GPU_RUNTIME.md#how-a-draw-becomes-a-metal-pass).
+   Copies and synchronization can complete without a frame.
+5. **Present a surface.** After VideoOut retires a surface flip, the
+   [window](GPU_RUNTIME.md#when-results-become-visible) can submit it for
+   display. A positive presentation timestamp confirms it was shown.
 
 ## How the ARM64 code is prepared
 

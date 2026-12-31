@@ -1,9 +1,9 @@
 # Metal shaders in Automatic
 
 The [static picker](README.md#start-the-static-picker) prepares ARM64 code
-for the selected source. The renderer separately resolves Metal shaders
-from submitted draw state. A reused CPU worker can still encounter a draw
-that needs compilation.
+for the selected source. The [GPU renderer](../architecture/GPU_RUNTIME.md#how-a-draw-becomes-a-metal-pass)
+resolves Metal shaders from submitted draw state. A reused CPU worker
+can still encounter a draw that needs compilation.
 
 ## Shared shader tools
 

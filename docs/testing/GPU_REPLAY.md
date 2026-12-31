@@ -3,7 +3,9 @@
 Use `gpu_replay` to inspect a submission stream and test changes to a decoder
 or renderer against the same inputs. For a PS5G capture or one PS5S submission,
 the [picker](../user_interface/README.md#replay-a-capture) also offers visual replay.
-Neither kind of replay verifies that a live game presented a frame.
+See [GPU architecture](../architecture/GPU_RUNTIME.md) for how a live
+submission reaches the screen. Neither kind of replay verifies that a
+live game presented a frame.
 
 ## Generate a known frame
 

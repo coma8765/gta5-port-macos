@@ -17,7 +17,9 @@ result on each title and the issues that track the remaining work.
 
 The [session walkthrough](architecture/README.md) explains how both paths
 reach the same services and renderer. The [CPU runtime](architecture/CPU_RUNTIME.md)
-covers admission, memory access and checked fallback.
+covers admission, memory access and checked fallback. The
+[GPU architecture](architecture/GPU_RUNTIME.md) follows command buffers
+through shader translation, Metal rendering and presentation.
 
 ## Find the first missing result
 

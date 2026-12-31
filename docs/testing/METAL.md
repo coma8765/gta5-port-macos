@@ -1,10 +1,11 @@
 # Diagnose Metal rendering
 
 Start with the [generated stream](GPU_REPLAY.md#generate-a-known-frame)
-for command decoding. Use the following checks when a draw is present
-but its output is missing, stale or different. Keep private captures,
-shader packs, compiled libraries and logs outside Git. Only use trusted
-compiler output. File hashes detect changes but cannot establish its origin.
+for command decoding. Follow the [draw path](../architecture/GPU_RUNTIME.md#how-a-draw-becomes-a-metal-pass)
+when a draw is present but its output is missing, stale or different.
+Keep private captures, shader packs, compiled libraries and logs outside
+Git. Only use trusted compiler output. File hashes detect changes but
+cannot establish its origin.
 
 ## Verify the ordered renderer
 
