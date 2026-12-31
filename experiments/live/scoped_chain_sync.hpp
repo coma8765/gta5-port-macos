@@ -165,8 +165,21 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
     }
     struct Draw { size_t before; std::span<const uint32_t> packets; };
     std::vector<Draw> draws;
+    const auto* middle = compute && compute->interleaved ? &*compute->interleaved : nullptr;
+    size_t after_draws = 0, before_middle = 0;
     while (!words.empty() && words.front() != 0xc004105c && words.front() != 0xc0001000 &&
            words.front() != 0xc0005900) {
+        if (middle && terminal.size() - words.size() == middle->first) {
+            const auto at = middle->dispatch.offset;
+            require(!draws.empty() && at > middle->first && at <= terminal.size() &&
+                    terminal.size() - at >= 5 && terminal[at] == 0xc0031500);
+            after_draws = draws.size();
+            before_middle = effects.size();
+            words = terminal.subspan(at+5);
+            labels.clear();
+            barriers();
+            continue;
+        }
         const auto start = words;
         while (!words.empty() && !chain_draw_length(words.front())) {
             const auto h = words.front();
@@ -185,6 +198,7 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         draws.push_back({effects.size(), start.first(start.size() - words.size())});
         barriers();
     }
+    if (middle) require(after_draws && after_draws < draws.size());
     if (draws.empty()) {
         require(!inherited_base && !inherited_offset && !inherited_indices.base &&
                 !inherited_indices.capacity && !inherited_indices.type);
@@ -232,11 +246,22 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         try { stage_chain_dispatch(compute->capture, compute->dispatch, compute->program, journal, wave_cache); }
         catch (...) { trace(__LINE__); throw; }
     }
-    for (const auto& item : draws) {
+    for (size_t i = 0; i < draws.size(); ++i) {
+        if (middle && i == after_draws) {
+            while (next < before_middle) stage(effects[next++]);
+            words = terminal.subspan(middle->dispatch.offset);
+            try {
+                journal.stage_between_releases(effects,[&] {
+                    stage_chain_dispatch(compute->capture, middle->dispatch, middle->program, journal, wave_cache);
+                });
+            } catch (...) { trace(__LINE__); throw; }
+        }
+        const auto& item = draws[i];
         while (next < item.before) stage(effects[next++]);
         words = item.packets;
         try {
-            draw(ChainDrawPackets{item.packets,inherited_base,inherited_indices,inherited_offset}, journal, result.handle, result.index);
+            draw(ChainDrawPackets{item.packets,inherited_base,inherited_indices,inherited_offset,
+                                  i < after_draws}, journal, result.handle, result.index);
             inherited_offset.reset();
             inherited_indices = {};
             inherited_base = 0; // later terminal SET_BASE writes take precedence
