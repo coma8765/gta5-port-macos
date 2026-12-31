@@ -57,8 +57,11 @@ def _ordinary(items, blocks, shortcuts, predicted, pages, compact, *, bridge=Fal
             continue
         short = 'resume' if len(seq) > 1 and not bridge else 'return'
         admit = (end - pc, len(seq), short)
-        bindings = _bindings(seq, *arm.bind(seq, 'false', data=True), pages)
+        retry = set()
+        bindings = _bindings(seq, *arm.bind(seq, 'false', data=True, retry=retry), pages)
         for j, (site, binding) in enumerate(zip(seq, bindings)):
+            if j in retry:
+                binding = ('retry-each', binding[0]), binding[1]
             i = site[0]
             target = _exit(site, blocks, shortcuts, predicted) if i is last else None
             row = (i.address, 'bridge' if bridge else 'ordinary', pc, end - i.address,
