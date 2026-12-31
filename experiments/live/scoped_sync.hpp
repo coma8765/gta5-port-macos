@@ -72,6 +72,8 @@ inline ScopedSyncResult execute_scoped_sync(cpu::Engine& engine, const services:
     };
     for (const auto& step : decode_scoped_sync(words, base)) {
         switch (step.kind) {
+        case SyncStep::write_data: // Only the indexed path proves this scratch sequence.
+            throw std::runtime_error("unsupported_scoped_submission");
         case SyncStep::blank_flip:
             require(!compute && phase == Phase::idle && !blank && registered_handle &&
                     step.value == registered_handle);

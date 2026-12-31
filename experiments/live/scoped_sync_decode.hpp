@@ -8,7 +8,7 @@
 
 namespace ps5::runtime::live_profile {
 struct SyncStep {
-    enum Kind { nop, dma, release, wait, acquire, event, blank_flip } kind;
+    enum Kind { nop, dma, release, wait, acquire, event, blank_flip, write_data } kind;
     // Whole packet in dwords, including both tags for a wait. Only the
     // payload [offset + 1, offset + length) of a NOP can hold scratch data.
     size_t offset, length;

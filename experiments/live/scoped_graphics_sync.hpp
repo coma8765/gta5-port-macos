@@ -7,6 +7,34 @@
 
 namespace ps5::runtime::live_profile {
 
+// The ordered WRITE_DATA barrier owns a 32-byte aligned-label region
+// within the physical NOP. The clear and release target its first dword.
+// Keep inventory and planning on the same proof before treating the label
+// as command scratch instead of a separate guest allocation.
+inline constexpr size_t write_barrier_words = 53;
+inline uint64_t indexed_write_label(std::span<const uint32_t> words, uint64_t base) {
+    if (!base || base % 4 || base > (1ull << 48) - 4 * write_barrier_words ||
+        words.size() < write_barrier_words || words[0] != 0xc0081000) return 0;
+    const auto label = (base + 11) & ~uint64_t{7};
+    const auto lo = uint32_t(label), hi = uint32_t(label >> 32);
+    for (size_t i = 1; i < 10; ++i)
+        if (words[i] && !(base + i * 4 == label && words[i] == 1)) return 0;
+    // As in gpu::SyncState, the acquire covers all 256-byte blocks
+    // intersecting the scratch region, including a possible page crossing.
+    const uint32_t blocks = ((lo & 255) + 32 + 255) / 256;
+    const auto gcr = words[52];
+    if (gcr != 0x300 && gcr != 0x320) return 0;
+    const std::array<uint32_t, write_barrier_words-10> expected{
+        0xc0033700, 0x100200, lo, hi, 0,
+        0xc0064900, 0x52d, 0x20010000, lo, hi, 1, 0, 0,
+        0xc0027904, 0x342, 0xc8010000 | hi, lo,
+        0xc0053c00, 0x13, lo, hi, 1, UINT32_MAX, 0x19,
+        0xc0017904, 0x342, 0xc8000000,
+        0xc0065800, 0x80000000, blocks, 0, uint32_t(label >> 8), uint32_t(label >> 40), 0x19, 0x9000,
+        0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, gcr};
+    return std::ranges::equal(words.subspan(10, expected.size()), expected) ? label : 0;
+}
+
 // Size of one sync unit in dwords, including the entire inseparable
 // NOP / immediate DMA / release / tagged wait / acquire scratch sequence.
 // This is a header classifier only. Check remaining.size() before slicing.
