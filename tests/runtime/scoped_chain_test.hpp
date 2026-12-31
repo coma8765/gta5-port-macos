@@ -740,6 +740,52 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
         }
         throw std::runtime_error("missing_chain_failure");
     };
+    // A graphics cache action can cover the final 256-byte block of the
+    // address space without mapping it. Only the explicit draw runs.
+    for (uint64_t at : {base+0x1000,base+0x1800}) {
+        const uint32_t action=at==base+0x1000 ? 0x04000000u : 0x86000000u;
+        const std::array<uint32_t,17> packets{
+            0xc0065800,action,1,0,UINT32_MAX,0xff,0xffff,0x200,
+            0xc0012d00,3,2,0xc0005900,0,0xc0023f00,0,0,0x2f300000};
+        auto root=jump(at,packets.size());
+        store(at,packets);
+        auto capture=submit(root);
+        const auto linked=resolve(capture);
+        const auto before=snapshot();
+        ScopedWriteSet writes(engine,mappings,capture,descriptor);
+        unsigned draws=0;
+        auto result=stage_scoped_chain(capture,linked,writes,
+            []() -> uint64_t { throw std::logic_error("unexpected_acquire_clock"); },
+            [&](auto draw,auto&,uint32_t,uint32_t) {
+                check(draw.words.size()==3 && draw.words.front()==0xc0012d00);
+                ++draws;
+            });
+        check(linked.rewind==at+11*4 && draws==1 && result.sync.acquires==1 &&
+              !result.handle && !result.sync.interrupt && !result.sync.releases &&
+              !result.sync.waits && !result.sync.dma && !writes.size());
+        writes.commit();
+        check(snapshot()==before);
+
+        capture.queue_id=2;
+        check_failure(capture,linked);
+        auto invalid_acquire=[&](size_t word,uint32_t value) {
+            auto bad=packets;
+            bad[word]=value;
+            store(at,bad);
+            auto input=submit(root);
+            const auto chain=resolve(input);
+            check_failure(input,chain);
+        };
+        invalid_acquire(0,0xc0065802); // header flags
+        invalid_acquire(1,0x0c000000); // reserved action
+        invalid_acquire(1,0x04004000); // outside the chain executor's subset
+        invalid_acquire(2,2); // wraps the 48-bit range
+        invalid_acquire(3,0x100);
+        invalid_acquire(5,0x100);
+        invalid_acquire(6,0x10000);
+        invalid_acquire(7,0x2000); // cache discard
+        invalid_acquire(7,0x40000);
+    }
     {
         store(child,terminal);
         auto invalid_parent=parent;
