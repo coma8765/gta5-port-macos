@@ -1,6 +1,7 @@
 // Exercise the production ARM owner with and without profile gaps.
 #include "cpu/native_session.hpp"
 #include "cpu/arm_native.hpp"
+#include "cpu/comparator_code.hpp"
 
 #include <algorithm>
 #include <array>
@@ -64,6 +65,87 @@ auto banks(Engine& cpu) {
     cpu.read(output,out);
     return std::tuple{j.rbx,j.r12,j.r13,j.r14,j.r15,j.fpcw,j.mxcsr,
                       std::bit_cast<uint64_t>(cpu.double_arg(0)),out};
+}
+
+constexpr uint64_t stub_page = code+0x20000, stub = stub_page+123, near_stub = stub+256;
+
+void map_comparators(Engine& cpu) {
+    cpu.map(stub_page,4096,5);
+    // Read SUB flags in the callback (PUSHFQ, POP R9, RET), ADD flags after RET (LAHF, INT3).
+    cpu.write(stub_page,std::array<uint8_t,6>{0x9c,0x41,0x59,0xc3,0x9f,0xcc});
+    cpu.write(stub,comparator_code);
+    auto changed = comparator_code;
+    changed.back() = 0xcc;
+    cpu.write(near_stub,changed);
+}
+
+void comparator(Engine& cpu) {
+    auto ref = unicorn();
+    map_image(*ref);
+    map_comparators(*ref);
+    create_main(*ref);
+    auto initial = seed(stub,0);
+    initial.rax = code+96; // The static fixture's INC R11, RET.
+    using Stack = std::array<uint64_t,5>;
+    using Bytes = std::array<uint8_t,sizeof(Stack)>;
+    Stack frame{0x55,0x1234,0x5678,0,code+10};
+    auto reset = [&](uint64_t pc) {
+        initial.rip = pc;
+        for (auto* engine : {ref.get(), &cpu}) {
+            engine->reset_thread(0,initial);
+            engine->write(initial.rsp-sizeof(Stack),std::bit_cast<Bytes>(frame));
+        }
+    };
+    unsigned sequence{};
+    auto compare = [&](unsigned budget, Reason reason, uint64_t link, uint64_t stop=0) {
+        const auto a = ref->run(0,budget,unlimited,stop);
+        const auto b = cpu.run(0,budget,unlimited,stop);
+        cpu.profile_frame(++sequence);
+        check(b.reason == reason && observe(a) == observe(b) && banks(*ref) == banks(cpu),
+              "comparator state");
+        auto expected = frame;
+        expected[0] = link;
+        for (auto* engine : {ref.get(), &cpu}) {
+            Bytes bytes{};
+            engine->read(initial.rsp-sizeof(Stack),bytes);
+            check(std::bit_cast<Stack>(bytes) == expected, "comparator stack");
+        }
+        return b.state;
+    };
+    reset(stub);
+    const auto call = compare(8,Reason::service,stub+15);
+    check(call.rip == stub+20 && call.rsp == initial.rsp-8 && call.r11 == initial.r11+1 &&
+          call.rdi == frame[1] && call.rsi == frame[2], "comparator callback");
+    check(compare(2,Reason::service,stub+15).rsp == initial.rsp, "comparator RET");
+    reset(stub);
+    check(compare(3,Reason::budget,frame[0]).rip == stub+13, "comparator cut before CALL");
+    reset(near_stub);
+    compare(4,Reason::budget,near_stub+15);
+    reset(stub);
+    const auto paused = compare(8,Reason::stopped,frame[0],stub+8);
+    check(paused.rip == stub+8 && paused.rdi == frame[1] && paused.rsi == initial.rsi,
+          "comparator stop between loads");
+
+    initial.rax = stub_page;
+    initial.rsp += 0x38; // SUB yields low byte 0x18 (PF), ADD yields 0x30 (PF and AF).
+    frame[4] = stub_page+4;
+    reset(stub);
+    check((compare(9,Reason::service,stub+15).r9 & 0x8d5) == 4, "comparator SUB flags");
+    check(((compare(3,Reason::service,stub+15).rax >> 8) & 0xff) == 0x16, "comparator ADD flags");
+
+    // Both loads fit. The following CALL must fault on its push without changing RSP.
+    initial.rax = code+96;
+    initial.rsp = data+32;
+    for (auto* engine : {ref.get(),&cpu}) {
+        engine->reset_thread(0,initial);
+        engine->write(data,std::bit_cast<Lanes>(std::array<uint64_t,4>{frame[1],frame[2],0,code+10}));
+    }
+    const auto a = ref->run(0,8,unlimited);
+    const auto b = cpu.run(0,8,unlimited);
+    cpu.profile_frame(++sequence);
+    check(observe(a) == observe(b) && b.reason == Reason::fault && b.fault_address == data-8 &&
+          b.state.rip == stub+13 && b.state.rsp == data && b.state.rdi == frame[1] &&
+          b.state.rsi == frame[2], "comparator CALL fault");
 }
 
 void budget_cuts(Engine& cpu) {
@@ -349,6 +431,7 @@ int main(int argc, char** argv) try {
     const bool patched = mode == "--patch-before-start", retry = mode == "--reprepare";
     if (loop_only && split) return 2;
     map_image(*cpu,split);
+    if (mode == "--comparator") map_comparators(*cpu);
     if (!patched) create_main(*cpu);
     // Replace ADD with SUB either before admission or after it but before create().
     auto patch = [&] { cpu->write(code,std::array<uint8_t,1>{0x29}); };
@@ -374,6 +457,7 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("unadmitted image dispatched");
     }
     if (mode == "--benchmark") benchmark(*cpu);
+    else if (mode == "--comparator") comparator(*cpu);
     else if (mode == "--cuts") budget_cuts(*cpu);
     else if (argc == 1 || mode == "--guarded") verify(*cpu);
     else return 2;

@@ -169,7 +169,8 @@ def check_transitions(log, fex, require):
                     not counts['reentry'], 'checked-only loop')
 
 
-def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts=False, guarded=False):
+def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts=False, guarded=False,
+        comparator=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_MULTIBLOCK='1',
                PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE='1',
@@ -183,6 +184,8 @@ def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts
         cmd.append('--cuts')
     if guarded:
         cmd.append('--guarded')
+    if comparator:
+        cmd.append('--comparator')
     proc = subprocess.run(cmd, env=env, stderr=subprocess.PIPE, text=True)
     if proc.returncode:
         sys.stderr.write(proc.stderr)
@@ -217,6 +220,19 @@ def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts
         frames = rows(tag)
         require([r[0] for r in frames] == list(range(1, count+1)), tag)
         return [[x-y for x, y in zip(a, b)] for a, b in zip(frames, [[0]*len(frames[0])] + frames)]
+
+    if comparator:
+        arm, fex, owner = (deltas(tag, 8) for tag in ('ARM_NATIVE', 'FEX_FRAME', 'ARM_OWNER'))
+        # SUB, two loads, CALL, INC, RET, ADD, INT3. Then the stub RET and another INT3.
+        for i, work in enumerate((7, 1)):
+            require(arm[i][3] == work and not arm[i][7] and owner[i][1:] == [1, 0, 0] and
+                    fex[i][1:4] == [work+1, work, 0] and not fex[i][19], 'checked comparator path')
+        require(fex[2][1] == 3, 'wrong comparator budget')
+        require(fex[3][1] == 4 and fex[3][3] and not arm[3][3], 'accepted changed comparator')
+        require(fex[4][1] == 2 and not arm[4][3], 'ignored interior comparator stop')
+        require([row[1] for row in fex[5:7]] == [9, 3], 'wrong comparator flag probe charges')
+        require(not arm[7][3] and fex[7][3], 'committed comparator with unmapped CALL stack')
+        return
 
     if cuts:
         # (whole graph iterations, partial instructions, terminal INT3)
@@ -316,7 +332,9 @@ if __name__ == '__main__':
         control = run(sys.argv[1], static=static)
         run(sys.argv[1], static=static, guarded=True)
         run(sys.argv[1], static=static, cuts=True)
-        if not static:
+        if static:
+            run(sys.argv[1], static=True, comparator=True)
+        else:
             if run(sys.argv[1], transitions=True) != control:
                 raise RuntimeError('transition profiling changed guest work or dispatch')
             run(sys.argv[1], reject='--split')

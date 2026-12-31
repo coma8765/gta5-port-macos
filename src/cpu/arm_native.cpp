@@ -2,6 +2,7 @@
 #include "arm_call_audit.hpp"
 #endif
 #include "arm_native.hpp"
+#include "comparator_code.hpp"
 #ifdef PS5_ARM_WARM_MODULES
 #include "native_module.hpp"
 #endif
@@ -978,6 +979,56 @@ Block Dispatcher::owned_lookup(uint64_t pc) const {
     return it != entries.end() && it->pc == pc ? it->run : nullptr;
 }
 
+// The launcher installs this trampoline outside the static image. Match
+// the complete immutable sequence on every entry, including after a guest
+// callback or service. Neither the address nor a previous match is trusted.
+static PS5_ARM_BLOCK void comparator_call(Machine& m) {
+    if (!m.enter(m.pc, comparator_link, 4)) return;
+    const auto target = m.r[0], sp = m.r[4] - 32;
+    uint64_t lhs, rhs;
+    // Stage both loads before pushing the real link. A refusal leaves the
+    // original SUB for checked execution, including any precise fault.
+    if (!target || target >= (1ULL << 47) || !m.memory.text(target) ||
+        !m.read(sp, 8, lhs) || !m.read(sp + 8, 8, rhs) ||
+        !m.write(sp - 8, 8, m.pc + comparator_link)) return;
+    m.r[4] = m.add(m.r[4], 32, 64, true) - 8;
+    m.r[7] = lhs;
+    m.r[6] = rhs;
+#ifdef PS5_ARM_CALL_AUDIT
+    call_audit::entered(target, true);
+#endif
+    m.commit(target, m.left - 4);
+}
+
+static PS5_ARM_BLOCK void comparator_cleanup(Machine& m) {
+    if (!m.enter(m.pc, 4, 1)) return;
+    m.r[4] = m.add(m.r[4], 24, 64);
+    m.commit(m.pc + 4, m.left - 1); // The dispatcher owns INT3.
+}
+
+static PS5_ARM_BLOCK void comparator_return(Machine& m) {
+    uint64_t target;
+    if (!m.enter(m.pc, 1, 1) || !m.read(m.r[4], 8, target) ||
+        !target || target >= (1ULL << 47) || !m.memory.text(target)) return;
+    m.r[4] += 8;
+    m.commit(target, m.left - 1);
+}
+
+static Block comparator_block(uint64_t pc, const uint8_t* code) {
+    // text() proves one executable page. Never inspect a neighboring page.
+    const auto offset = pc & 4095;
+    auto matches = [&](unsigned entry) {
+        return offset >= entry && offset - entry <= 4096 - comparator_code.size() &&
+               !std::memcmp(code - entry, comparator_code.data(), comparator_code.size());
+    };
+    if (*code == 0x48) {
+        if (matches(0)) return comparator_call;
+        if (matches(comparator_link)) return comparator_cleanup;
+    }
+    if (*code == 0xc3 && matches(comparator_code.size() - 1)) return comparator_return;
+    return nullptr;
+}
+
 Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t service,
                      uint8_t& cancel, bool gpu_pending, bool scoped_ss, void* opaque, Step step,
                      ScalarRun* scalar, X87Bank* x87) {
@@ -998,7 +1049,8 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
         const auto start = trace_links ? mach_absolute_time() : 0;
         ++probes;
         uint64_t retired{};
-        const auto b = owned_lookup(bank.pc);
+        auto b = owned_lookup(bank.pc);
+        if (!b) b = comparator_block(bank.pc, code);
         // Stop before executing the target. A hit need not retire.
         if (transitions.enabled) {
             if (transitions.returning) {
@@ -1013,7 +1065,7 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
             uint32_t status = bank.fp_enabled ? bank.mxcsr : 0;
             const auto closed = scalar ? scalar->closed : 0;
             const auto completed = scalar ? scalar->calls.completed : 0;
-            // owned_lookup above resolved this exact PC in the live epoch.
+            // This block was resolved for the current PC and immutable text epoch.
             retired = execute_resolved(b, memory, bank.gpr, bank.lo, bank.hi, status, modified,
                                        bank.flags, bank.pc, bank.left, stop, service, cancel, scoped_ss, true, scalar, x87,
                                        bank.tls);

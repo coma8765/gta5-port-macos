@@ -1,5 +1,6 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include "cpu/comparator_code.hpp"
 #include <array>
 #include <bit>
 #include <stdexcept>
@@ -7,14 +8,7 @@
 namespace ps5::runtime::live_profile {
 // SysV guest callback frame shared by bsearch, qsort and libc initializers.
 struct ScopedComparator {
-    static constexpr std::array<uint8_t, 21> code{
-        0x48, 0x83, 0xec, 0x20,       // sub rsp,32
-        0x48, 0x8b, 0x3c, 0x24,       // mov rdi,[rsp]
-        0x48, 0x8b, 0x74, 0x24, 0x08, // mov rsi,[rsp+8]
-        0xff, 0xd0,                   // call rax
-        0x48, 0x83, 0xc4, 0x18,       // add rsp,24
-        0xcc, 0xc3                    // int3, ret
-    };
+    static constexpr auto code = cpu::comparator_code;
     using Word = std::array<uint8_t, 8>;
     static uint64_t read(cpu::GuestMemory& memory, uint64_t at, const char* error) {
         Word word{};
@@ -31,7 +25,7 @@ struct ScopedComparator {
         engine.set_rax(thread, s.compare);
     }
 
-    static constexpr uint64_t link(uint64_t stub) { return stub + 15; }
+    static constexpr uint64_t link(uint64_t stub) { return stub + cpu::comparator_link; }
     static constexpr uint64_t stop(uint64_t stub) { return stub + code.size() - 2; }
     enum class Arguments { pair, once };
     static void install(cpu::Engine& engine, uint64_t stub, const char* error, Arguments args = Arguments::pair) {
