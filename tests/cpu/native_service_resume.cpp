@@ -171,7 +171,7 @@ enum class Return { normal, refill, changed, invalid, unmapped, opcode, pending,
 
 // The import lives outside the generated program. The same scheduler quantum
 // must cover its C3, the generated caller and the next service boundary.
-enum class Hint { none, comparison, stale };
+enum class Hint { none, comparison, stale, split_return, changed_epoch };
 auto scoped(Engine& cpu, Return test, bool offer, unsigned rounds = 1, Hint hint = Hint::none) {
     auto* native = native_service_text(cpu);
     if (native && test == Return::resident) enable_native_instruction_guard(cpu);
@@ -197,6 +197,8 @@ auto scoped(Engine& cpu, Return test, bool offer, unsigned rounds = 1, Hint hint
     if (test == Return::worker) cpu.create({.rip=done, .rsp=sp+512});
     const auto id = cpu.create({.rip=code-4096, .rsp=sp, .fs=tls, .rax=5, .rdi=data,
                                 .rsi=data+1024, .rdx=1, .rcx=rounds > 1 ? rounds : 0, .r8=entry, .r9=47, .rbp=sp+128});
+    // Rotate between two children before resuming the one-instruction return.
+    const auto peer = hint == Hint::split_return ? cpu.create({.rip=done, .rsp=sp+512}) : 0;
     if (native) check(prepare_arm_session(cpu, Clock::now() + std::chrono::seconds(5)), "scoped admission");
     check(cpu.run(id, 64, forever, entry).reason == Reason::stopped, "scoped seed");
     const auto trap = cpu.run(id, 64, forever);
@@ -213,7 +215,7 @@ auto scoped(Engine& cpu, Return test, bool offer, unsigned rounds = 1, Hint hint
     cpu.set_scalar_result(id, -0.0f);
     const auto target = test == Return::invalid ? data+16384 : caller;
     if (test == Return::invalid) cpu.write(sp-8, std::bit_cast<Word>(target));
-    if (offer && hint != Hint::none) {
+    if (offer && (hint == Hint::comparison || hint == Hint::stale)) {
         auto paused = trap.state;
         if (hint == Hint::stale) ++paused.rsp;
         offer_comparison_resume(cpu, id, paused);
@@ -223,25 +225,32 @@ auto scoped(Engine& cpu, Return test, bool offer, unsigned rounds = 1, Hint hint
     if (test == Return::refill) cpu.read(alias, link);
     if (test == Return::unmapped) cpu.unmap_data(data+4096, 4096);
     if (test == Return::opcode) cpu.write(service+1, std::array<uint8_t, 2>{0x90, 0xc3});
+    if (hint == Hint::changed_epoch) cpu.write(service+32, std::array<uint8_t, 1>{0x90});
     if (test == Return::cancelled) cpu.cancel();
     if (test == Return::worker) {
-        const auto other = cpu.run(0, 64, forever);
+        const auto other = cpu.run(peer, 64, forever);
         check(other.reason == Reason::service && other.trap_pc == done && other.state.rsp == sp+512 &&
-              !other.state.fs && !other.state.rax && !other.state.r11 && !std::bit_cast<uint32_t>(cpu.scalar_args(0)[0]),
+              !other.state.fs && !other.state.rax && !other.state.r11 && !std::bit_cast<uint32_t>(cpu.scalar_args(peer)[0]),
               "wrong thread consumed return");
     }
     if (native) cpu.profile_frame(1);
     const auto handoffs = [&] { return arm_native::thread_stats(cpu).handoffs; };
-    const auto before = hint == Hint::none ? 0 : handoffs();
+    const bool placement = native && offer && test == Return::worker;
+    const auto before = placement ? handoffs() : 0;
 #if defined(PS5_ARM_WORKER_SHADOW) || defined(PS5_ARM_SERVICE_PROBE)
-    const auto expected = before + 1;
+    const auto expected = before + 1 + (hint == Hint::split_return);
 #else
-    const auto expected = before + (hint == Hint::stale);
+    const auto expected = before + (hint == Hint::stale || hint == Hint::changed_epoch);
 #endif
+    if (hint == Hint::split_return) {
+        const auto ret = cpu.run(id, 1, forever);
+        check(ret.reason == Reason::budget && ret.state.rip == caller && ret.state.rsp == sp,
+              "worker return crossed its budget");
+    }
     const auto first = cpu.run(id, test == Return::pending ? 0 : test == Return::limited ? 1 : 64,
                                forever, test == Return::stopped ? service+1 : 0);
-    if (hint != Hint::none)
-        check(handoffs() == expected, "wrong comparison host");
+    if (placement)
+        check(handoffs() == expected, "wrong continuation host");
     auto last = first;
     // The generated loop decrements ECX and calls this same import again.
     for (unsigned i = 1; i < rounds; ++i) {
@@ -274,8 +283,8 @@ auto scoped(Engine& cpu, Return test, bool offer, unsigned rounds = 1, Hint hint
         last = cpu.run(id, 64, forever);
         check(last.reason == Reason::service && last.trap_pc == done+sizeof(service_dump), "scoped flags and YMM");
     }
-    if (hint != Hint::none)
-        check(handoffs() == expected + 1, "comparison hint leaked");
+    if (placement)
+        check(handoffs() == expected + 1, "continuation hint leaked");
     std::array<uint8_t, 2048> memory;
     cpu.read(data, memory);
     const auto s = cpu.jump_state(id);
@@ -284,12 +293,12 @@ auto scoped(Engine& cpu, Return test, bool offer, unsigned rounds = 1, Hint hint
                       s.rbx, s.r12, s.r13, s.r14, s.r15, s.fpcw, s.mxcsr};
 }
 
-void comparison_placement() {
+void continuation_placement() {
     configure();
     const auto reference = scoped(*fexcore(), Return::worker, false);
-    for (auto hint : {Hint::comparison, Hint::stale})
+    for (auto hint : {Hint::comparison, Hint::stale, Hint::split_return, Hint::changed_epoch})
         check(reference == scoped(*native_arm64(), Return::worker, true, 1, hint),
-              "comparison continuation changed guest state");
+              "worker continuation changed guest state");
 }
 
 void compare_scoped() {
@@ -327,7 +336,7 @@ int main(int argc, char** argv) try {
                           Test::finite_deadline, Test::stop_at_ret, Test::resume_disabled,
                           Test::checked_prefix, Test::unprepared})
             compiled_service::compare(test);
-        compiled_service::comparison_placement();
+        compiled_service::continuation_placement();
         return 0;
 #else
         return 77;
