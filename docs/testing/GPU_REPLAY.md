@@ -67,3 +67,47 @@ The [capture options](../../experiments/live/scoped_live.hpp) exclude combining
 - Treat `gpu_capture_incomplete=1`, `capture_limit`, `missing_prefix` or
   `unfinished_capture` as incomplete evidence. A [deferred compute job](../../experiments/live/scoped_stream.hpp)
   can end recording while the live session continues.
+
+## Find the first missing dependency
+
+Match `queue_id` and `sequence` across runs before comparing packets.
+The one-based `index` counts submissions in this recording. A capture that
+starts later can assign a different index to the same queue event.
+Compare packets, descriptors and inputs as well. Repeated dispatches may
+reuse one shader body. Recorded timestamp writes can vary between runs.
+
+1. Read `control.events` for predicates, indirect lists and flip requests.
+   The scanner can inspect both branches. Check `control.truncated` and
+   individual event errors before interpreting a missing event.
+2. Inspect [dispatch candidates](../../experiments/gpu/offline_analysis.cpp)
+   under `analysis.diagnostic_dispatches`. A true `static_inputs_validated`
+   records a decoder check. Actual branch decisions, writes and
+   data-dependent bounds still need execution.
+3. To isolate one direct dispatch, use `--probe-dispatch INDEX WORD_OFFSET`.
+   Supply its zero-based `packet_offset` in 32-bit words. The probe uses
+   captured inputs and cannot reconstruct earlier dispatch results.
+4. Use `--probe-compute INDEX` for ordered writes within one submission.
+   It can check earlier graphics records for a synchronization-only prefix.
+   To include earlier producers, replay the intact stream with `--render`.
+
+Try the [generated compute case](../../tests/gpu/offline_stream.py)
+after building the targets above.
+
+```sh
+gpu=build/experiments/gpu
+run=$(mktemp -d) &&
+  "$gpu/gpu_stream_fixture" "$run/compute" compute &&
+  "$gpu/gpu_replay" "$run/compute" --analyze-all &&
+  "$gpu/gpu_replay" "$run/compute" --probe-compute 1 &&
+  "$gpu/gpu_replay" "$run/compute" --render --output "$run/frames"
+```
+
+Expect two dispatches and one barrier in the probe. Compare its ordered
+`writes` with the render result. Only the render should produce a frame
+from `display_memory`. A registered flip can still point at a black image.
+Check `nonblack_pixels`, the selected slot and the last writer to that
+allocation. A missing producer, stale display registration or unavailable
+clock sample warrants a fresh capture starting earlier.
+
+For draw manifests, compiled shader pairs, attachment comparisons and
+shared-memory tracing, continue with [Metal diagnostics](METAL.md).

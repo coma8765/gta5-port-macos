@@ -11,6 +11,11 @@ shader cache saves preparation work. Neither cache trains a program.
 [Clang profile-guided optimization](../../src/cpu/train.cmake) optimizes
 the CPU adapter using synthetic controls.
 
+If the profile came from an earlier N0 recording, keep a separate
+[coverage sample](../benchmarking/CPU.md#measure-instruction-coverage-offline)
+for evaluation. The live launcher rejects N0 collection. Never mix sites
+and recorded visits from different builds.
+
 ## Generate one header per image
 
 Use the [Release prerequisites and Python environment](../../README.md#build-and-test).
@@ -37,11 +42,17 @@ python3 -B tools/arm_native.py --arm-runtime --profile "$REDUCED" --blocks 16000
   --output "$PRIVATE/program.hpp"
 ```
 
+Regenerate headers when changing operand decoding or graph lowering.
+Recompiling old generated C++ cannot recover a dropped source operand.
+For example, an older `VANDNPS` lowering could use the destination as its
+first source. Verify [scalar forwarding](CPU_RUNTIME.md#forwarding-scalar-xmm-values)
+with the regenerated program.
+
 ## Link and launch
 
 Use a fresh build directory. The example reuses the wheel and source
 archive from the recommended build. Keep checked FEXCore, checked Unicorn
-and service resume enabled for the [native runtime](../../src/cpu/unicorn.cpp#L3716-L3736).
+and service resume enabled for the [native runtime](../../src/cpu/unicorn.cpp#L3745-L3765).
 
 ```sh
 BUILD="$PRIVATE/build-single"
@@ -82,7 +93,7 @@ unset PS5_EXPERIMENT_ARM_STATIC PS5_EXPERIMENT_ARM_COLD PS5_FEX_CHECKED_PLAN
   `python3 -B tests/cpu/test_native_warm.py` to check generation with
   synthetic inputs. These tests do not run your linked program.
 - Each registry entry must support native execution. The
-  [dispatcher](../../src/cpu/arm_native.cpp#L940-L978) accepts one matching
+  [dispatcher](../../src/cpu/arm_native.cpp#L943-L981) accepts one matching
   immutable image, including bytes in uncompiled gaps. A mismatch or
   ambiguous match fails admission. For a registry, test A → B → A in
   fresh sessions and check the [registry controls](../../tests/cpu/native_programs.cpp).
@@ -96,7 +107,7 @@ unset PS5_EXPERIMENT_ARM_STATIC PS5_EXPERIMENT_ARM_COLD PS5_FEX_CHECKED_PLAN
 ## Test registry selection without private inputs
 
 Use a fresh fixture build with the same dependencies as in [Link and launch](#link-and-launch).
-The [registry test](../../src/cpu/targets.cmake#L570-L586) is registered
+The [registry test](../../src/cpu/targets.cmake#L572-L588) is registered
 only with `PS5_ARM_NATIVE_FIXTURE=ON`. Omit both private header options.
 With the recommended build's Python environment active, run the following
 from the repository root. If reusing a compatible FEXCore prefix, add

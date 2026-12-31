@@ -76,6 +76,44 @@ submissions continue. Record the furthest visible state and the response
 to input separately. A worker cache hit, a rendered frame and a playable
 session are different observations. See [restart checks](SHADERS.md#cold-launch-and-warm-restart).
 
+### Trace a missed frame
+
+Follow one input through guest polling, a draw, a flip and presentation.
+Match the queue and sequence within the same session. A changed image
+alone cannot tell you which input produced it.
+
+| Symptom | First check |
+| --- | --- |
+| No submission | Inspect the last completed CPU stage, service request or wait. |
+| Submission without a draw | Check [packet order and dependencies](../testing/GPU_REPLAY.md#find-the-first-missing-dependency). |
+| Pause on first use | Compare CPU worker reuse, shader validation, compilation and pipeline creation [separately](SHADERS.md#compare-pipeline-reuse). |
+| GPU completion with no visible change | Verify the [flip writer and registration](../testing/METAL.md#verify-the-ordered-renderer), then check occlusion and drawable availability. |
+
+For a worker log containing a final [window summary](../../experiments/live/window.mm),
+compare `frames`, `completed` and `shown`. Only a drawable with a positive
+presentation timestamp increments `shown`. The drop counters distinguish
+occlusion, closure, backpressure and missing drawables. The [picker](../../apps/macos/Runner.mm)
+forwards selected timing records, so its terminal output can lack this summary.
+
+The [window check](../../tests/integration/animal_well/check_window.awk)
+reads one completed visible session from a private stderr log.
+
+```sh
+awk -f tests/integration/animal_well/check_window.awk "${WINDOW_LOG:?set WINDOW_LOG}"
+```
+
+Exit 0 means the sum of average display CPU work and display GPU time is
+below 2 ms. Exit 1 means the sum reached that threshold. Exit 2 indicates
+missing data, a failed encode or a dropped frame. These intervals can overlap.
+The check measures a display budget. It cannot establish input latency or
+game speed. Inspect `shown` separately even when the check passes.
+
+The [legacy window audio path](../../experiments/live/window_audio.hpp)
+changes from **Audio pending** to **Stereo 48 kHz** after consuming nonzero
+samples. [Automatic](../../experiments/live/main.cpp) enters the session
+before that legacy audio sink is installed. Do not use its status labels
+or a silent replay as evidence of audio output in Automatic.
+
 ## If launch stops
 
 | Symptom | Next check |

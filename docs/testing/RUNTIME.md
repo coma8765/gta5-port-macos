@@ -105,3 +105,66 @@ image before restoring state. If it reports `checkpoint_pending_compute`
 or `checkpoint_pending_qsort`, choose a boundary after the operation
 finishes. A checkpoint can contain guest memory. Keep archives and raw
 diagnostics outside Git and follow the [reporting guidance](../SECURITY.md).
+
+## Trace a failed call or wait
+
+Match `current` to the [import identity and service contract](IMPORTS.md).
+The six integer argument slots follow the x86-64 System V order
+`RDI, RSI, RDX, RCX, R8, R9`. Interpret only the registers used by the
+signature. A null result can mean the call parked, entered a callback or
+exited a thread. A retry has its own event. Keep 64-bit values intact.
+
+For a blocked worker, compare its generation, dispatches, completed services
+and budget exits. Check the producer that should signal the wait. A
+`sleep_resume` records dispatch of a saved call and can occur after the
+timer expired. Evicted history or an unchanged counter cannot establish a
+deadlock. Choose a diagnostic for the specific gap.
+
+- **File reads.** With `PS5_VERIFY_ARCHIVE_READ=1`, the
+  [readback check](../../src/services/archive_probe.hpp) compares copied
+  bytes with guest memory. `PS5_VERIFY_ARCHIVE_SUFFIX` optionally filters
+  paths by a case-sensitive suffix. `ARCHIVE_READ_VERIFIED` reports the
+  first successful match per host thread. It excludes loader reads and EOF
+  padding. Check request completion and subsequent guest use separately.
+- **Service costs.** `PS5_SERVICE_TIMING=1` emits [`SERVICE_NS`](../../experiments/live/service_timer.hpp)
+  records on stderr. Analyze one private log with
+  `python3 -B tools/service_trace.py "$LOG"`. The [reducer](../../tools/service_trace.py)
+  separates startup and the incomplete tail from complete flip intervals.
+  It flags totals of at least 5 ms of estimated thread CPU time. Nested
+  and deferred work limit attribution. Keep timing off for normal runs.
+
+## Check a change across applications
+
+Use the [generated worker test](../../tests/runtime/static_worker.py) for
+selection, rejection and a repeated service trace. Add a small generated
+guest for the first unsupported operation. For a threading change, have a
+worker write a value, signal the parent and exit. Verify the observed value
+and join result. Repeat with cancellation during the wait and check that
+the next session starts cleanly.
+
+When a service gains mutable state, compare fresh execution, save-and-continue
+and restore. Check the final reason, call identity, service counts, worker
+lifecycle and retired submissions. Compare the history after the saved event.
+Reject unsupported boundaries explicitly. For example, dynamic module use
+can produce `checkpoint_dynamic_modules`.
+
+### Proposed two-game qualification
+
+These are acceptance targets for authorized local testing. Generated
+checks alone leave them unverified. Use the same build, **Automatic**
+settings and input protocol. Record each game's results separately.
+
+| Exercise | What to verify |
+| --- | --- |
+| Cold starts | For each game, run three launches with fresh workers and independent empty cache roots. Require 60 seconds of visible, controlled play per launch. |
+| Same UI host | Start A → B → A with fresh workers, first with independent empty caches, then with a shared cache populated by both games. Check miss and hit counters. Repeat after restarting the host to separate the two cases. |
+| Interrupted launches | Repeat A → B → A with B cancelled, then with B failing. A must start with neutral input and isolated saves. Check for inherited handles, registrations, callbacks, pending writes and frames from the prior session. |
+| Sustained play | Run each game for ten minutes with a scene transition. Compare idle and active input, frame pacing and memory growth. For streaming changes, observe movement, a completed read and a subsequent response to input. |
+
+In each interactive run, link a real UI input to a pad poll, guest state
+change, selected flip, GPU completion and [visible frame](../user_interface/README.md#session-controls)
+in the same session. Report median and p95 frame times, stalls and memory
+growth separately. Mark each milestone as passed, blocked or untested.
+For a block, identify the last completed service and the first missing
+capability. Limit compatibility claims to the scenes exercised. Keep
+recordings private and scripted actions in tests.

@@ -22,7 +22,7 @@ ctest --test-dir "$BUILD" --no-tests=error --output-on-failure \
 ```
 
 The Python tests generate their own instructions, tables and diagnostic
-records. Expect four [CPU checks](../../src/cpu/targets.cmake#L472-L477)
+records. Expect four [CPU checks](../../src/cpu/targets.cmake#L472-L479)
 and two runtime tests. The [graphics integration test](../../tests/runtime/native_checkpoint.py)
 uses the static helper to exercise the real checkpoint stop on a synthetic
 guest. A missing or skipped test leaves its coverage unverified.

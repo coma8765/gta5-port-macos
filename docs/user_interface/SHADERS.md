@@ -87,3 +87,55 @@ ctest --test-dir build --parallel 1 --no-tests=error --output-on-failure \
 Confirm that all three ran. A skipped compiler or device check leaves
 that coverage unverified. These generated readbacks exercise the renderer
 independently of a live game.
+
+## Prepare an index from retained exports
+
+For a separate warm-start experiment, set `BASE` to an existing version 2
+library directory, `REFERENCE` to a trusted frame with `pack/pack.json`
+from the target compiler and `STORE` to a private store you own. Choose a
+new `OUTPUT` directory outside Git. The [index builder](../../tools/anyps5/prepare_shader_index.py)
+can replace an existing output index. Leave the original exports in place.
+
+```sh
+umask 077
+python3 -B tools/anyps5/prepare_shader_index.py \
+  --base "${BASE:?set BASE}" --reference "${REFERENCE:?set REFERENCE}" \
+  --store "${STORE:?set STORE}" --output "${OUTPUT:?set OUTPUT}"
+```
+
+Repeat `--store` to include more stores. The base keys take priority.
+Only packs matching the reference toolchain qualify for range sharing.
+An alias cannot be promoted to an exact shader key. Use the output as the
+`optimized` directory beside an isolated build when comparing Automatic
+launches. Keep this experiment separate from a cold check.
+
+## Compare pipeline reuse
+
+The [Metal pipeline archive](../../experiments/gpu/realtime_pipeline_archive.hpp)
+is separate from the worker and shader stores. For an ordered replay or
+instrumented worker that uses [compiled artifacts](../testing/METAL.md),
+hold the device, build, pack, draws and input sequence fixed.
+
+1. Set `PS5_RT_CAPTURE_PIPELINES` to a new absolute file path outside the
+   checkout. Exit normally and verify that the file exists. Exclude this
+   collection run from the timing comparison.
+2. Start a new process with both archive variables unset for the control.
+   For the candidate set only `PS5_RT_PIPELINE_ARCHIVE` to the trusted file.
+3. Compare the same output and pipeline preparation time. With either variable
+   set, inspect `RT_PIPELINES` on worker stderr at teardown. `requests` counts
+   pipeline creations after in-memory reuse. `archive_hits` counts exact
+   descriptor matches. Incompatible or missing entries fall back to ordinary
+   creation. An archive hit still requires valid shader bindings.
+
+For a [fragment variant experiment](../../experiments/gpu/compiled_artifact.mm),
+keep worker optimizations enabled and use the same original pack in both
+runs. Set `PS5_RT_RENDER_16MS=1` for the candidate, enable one family with
+`=1` and point its library variable at a trusted local directory. Restart
+after changing files. A zero selection count provides no evidence for the
+variant's performance.
+
+| Family | Library directory | Counter in `RT_FRAME` |
+| --- | --- | --- |
+| [`PS5_RT_COMPOSITION_OPT`](../../tools/anyps5/rt16_composition.py) | `PS5_RT_COMPOSITION_LIBRARY` | `terminal_draws` |
+| [`PS5_RT_SHADER_SPECIALIZATION`](../../tools/anyps5/rt16_specialize.py) | `PS5_RT_SHADER_LIBRARY` | `inline_draws` |
+| [`PS5_RT_ZERO_MODULATION`](../../tools/anyps5/rt16_zero_modulation.py) | `PS5_RT_ZERO_LIBRARY` | `zero_draws` |

@@ -11,6 +11,8 @@ worker preparation, execution and frame presentation separately.
 | How long does static preparation take? | Cold build time and verified warm reuse | [Cold build audit](../architecture/COLD_BUILD_AUDIT.md) |
 | Did Automatic use the prepared worker? | Cache reuse, admission and native instruction counts | [Generated startup run](#generated-startup-run) |
 | How long until the first graphics packet? | Process, session and engine elapsed time | [Time the prepared worker](#time-the-prepared-worker) |
+| Did the CPU execute the expected code? | Native coverage and checked fallback work | [CPU measurements](CPU.md) |
+| Can I compare prepared applications or offscreen runs? | Startup spread, menu images and frame completion intervals | [Session measurements](SESSIONS.md) |
 | How smoothly does the generated scene display frames? | Confirmed presentations, dropped frames and frame time percentiles | [Desktop checks](../../README.md#generated-interactive-desktop-checks) |
 
 ## Generated startup run
@@ -87,3 +89,12 @@ timing sample. Report the reason and exclude it from statistics.
    comparing times. Report the metric, unit, sample count, median and range
    for each revision, any exclusions and whether the candidate met the target.
    Keep private inputs, generated workers and raw logs out of public reports.
+
+## Serialized CPU reports
+
+The [serialized CPU comparison](../../experiments/cpu/README.md#serialized-unicorn-diagnostics)
+uses a fixed synthetic workload. Its [report schema](result.schema.json)
+requires a schema version, track, status, reason and last completed stage.
+Treat `blocked` as a missing prerequisite. A `fail` needs the recorded
+reason and stage for diagnosis. Use `python3 -B tests/cpu/test_serialized.py`
+to check report handling without running the timed workload.

@@ -14,7 +14,7 @@ generated headers. Both use the [same runtime](docs/architecture/README.md).
 
 | Task | Guide |
 | --- | --- |
-| Find a guide or a past experiment | [Documentation](docs/README.md) and [archive](docs/legacy/README.md) |
+| Find a guide or check compatibility | [Documentation](docs/README.md) and [project status](docs/STATUS.md) |
 | Launch a game or try a generated scene | [macOS interface](docs/user_interface/README.md) and [shader tools](docs/user_interface/SHADERS.md) |
 | Trace a selection from the picker to native execution | [Static compilation](docs/architecture/STATIC_COMPILATION_ARCHITECTURE.md) |
 | Verify a change locally | [Testing](docs/testing/README.md) and [benchmarking](docs/benchmarking/README.md) |
@@ -123,12 +123,12 @@ inspect a recorded submission. To reproduce an entire stream, follow the
 [GPU submission analyzer](tools/analyze_gpu_submission.md),
 [shader analysis](tools/analyze_shaders.md) and [shader report](tools/shader_report.md).
 
-### Steps 5C and 5D bounded startup
+### Diagnose a startup failure
 
-The [early startup experiments](https://github.com/coma8765/gta5-port-macos/blob/5480f529554a49bb7cf7254f38786ee73171c4166cbcbfbcdd912658613afeda/README.md#steps-5c-and-5d-bounded-startup)
-record title-specific diagnostics. For current work, reproduce the first
-unmet capability in Automatic and add a generated regression for the shared
-implementation.
+Check the [import and service evidence](docs/testing/IMPORTS.md) to identify
+the first operation the shared runtime cannot handle. Reproduce it with a
+[generated guest](docs/testing/RUNTIME.md) and check the same behavior
+after a fresh launch. Keep title-specific expectations in the test.
 
 ## macOS CI downloads
 
