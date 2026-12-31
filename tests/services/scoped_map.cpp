@@ -271,13 +271,13 @@ void whole_prt_release(cpu::Engine& engine, bool accelerated) {
     check(memory.read(base, data) == CopyResult::ok && data == bytes);
 }
 
-void sparse_release_limits(cpu::Engine& engine, services::ScopedMap maps, bool large, bool whole = false) {
+void sparse_release_limits(cpu::Engine& engine, services::ScopedMap maps, uint64_t undo_mib, bool whole = false) {
     using namespace services;
     constexpr uint64_t page = ScopedDirect::page, mib = 1ull << 20;
     constexpr uint64_t slot = 0x100000, buffer = slot + 128, commands = slot + 512;
     constexpr auto total = 512*mib + page, chunk = mib/4, size = 3*chunk-page;
     const auto backing = whole ? size : size + 2*page;
-    const auto cap = (large ? 512 : 256)*mib;
+    const auto cap = undo_mib*mib;
     engine.map(slot, page, 6);
     auto& memory = engine.memory();
     ScopedDirect direct;
@@ -306,12 +306,17 @@ void sparse_release_limits(cpu::Engine& engine, services::ScopedMap maps, bool l
     auto plan = [&](uint64_t n) {
         return ScopedPrt(logical, direct).stage({28, base, n}, base, total);
     };
-    check(plan(400*mib) == (large ? 0 : exhausted));
+    const auto revision = logical.generation();
+    check(plan(400*mib) == (cap >= 400*mib ? 0 : exhausted));
     check(!plan(cap) && plan(cap + page) == exhausted);
+    // Charge all cuts in a submission before any zero snapshot can be elided.
     ScopedPrt cumulative(logical, direct);
-    check(!cumulative.stage({28, base, cap}, base, total));
+    check(!cumulative.stage({28, base, cap/2}, base, total));
+    check(!cumulative.stage({28, base+cap/2, cap/2}, base, total));
     check(cumulative.stage({28, base+cap, page}, base, total) == exhausted);
-    check(logical.mapped_bytes() == total);
+    check(logical.generation() == revision && logical.mapped_bytes() == total);
+    check(logical.sparse_ranges().empty() && logical.query_mappings().size() == 1);
+    check(logical.query_mappings().front().address == base && logical.query_mappings().front().size == total);
 
     // Exercise actual rollback on data, zero and short data chunks.
     restart();
@@ -329,9 +334,11 @@ void sparse_release_limits(cpu::Engine& engine, services::ScopedMap maps, bool l
     engine.map(conflict, page, 6);
     check(!call(Batch4::MapPrt, {.rdi=buffer, .rsi=conflict, .rdx=page}));
     bool failed = false;
+    const auto before = maps.generation();
     try { call(Batch4::Submit, {.rdi=commands, .rsi=72}); }
     catch (const std::invalid_argument& e) { failed = std::string_view(e.what()) == "invalid_prt_range"; }
     check(failed && !batch.counters[4] && maps.mapped_bytes() == backing);
+    check(maps.generation() == before && maps.sparse_ranges().empty());
     std::vector<uint8_t> restored(size);
     check(memory.read(first, restored) == cpu::CopyResult::ok && restored == data);
     check(engine.gpu_writable(base, backing));
@@ -821,14 +828,15 @@ int main(int argc, char** argv) try {
     whole_prt_release(*cpu::unicorn(), false);
     if (cpu::fexcore_primary_available()) whole_prt_release(*cpu::fexcore(), true);
     sparse_record_limit();
-    auto release_limits = [](services::ScopedMap maps, bool large) {
-        sparse_release_limits(*cpu::unicorn(), maps, large);
-        if (cpu::fexcore_primary_available()) sparse_release_limits(*cpu::fexcore(), maps, large);
+    auto release_limits = [](services::ScopedMap maps, uint64_t undo_mib) {
+        sparse_release_limits(*cpu::unicorn(), maps, undo_mib);
+        if (cpu::fexcore_primary_available()) sparse_release_limits(*cpu::fexcore(), maps, undo_mib);
     };
-    release_limits(services::ScopedMap::automatic(), false);
-    release_limits(services::ScopedMap{}, false);
-    release_limits(services::ScopedMap::large(), true);
-    if (cpu::fexcore_primary_available()) sparse_release_limits(*cpu::fexcore(), services::ScopedMap::large(), true, true);
+    release_limits(services::ScopedMap::automatic(), 512);
+    release_limits(services::ScopedMap{}, 256);
+    release_limits(services::ScopedMap(true), 256);
+    release_limits(services::ScopedMap::large(), 512);
+    if (cpu::fexcore_primary_available()) sparse_release_limits(*cpu::fexcore(), services::ScopedMap::large(), 512, true);
     sparse_memory(*cpu::unicorn());
     if (cpu::fexcore_primary_available()) sparse_memory(*cpu::fexcore());
     memory_types(*cpu::unicorn());
