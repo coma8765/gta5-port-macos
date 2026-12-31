@@ -52,6 +52,48 @@ int main() try {
     advanced[2] += 72;
     check(get(dcb, Descriptor{}) == advanced);
 
+    // Release can be the first packet in an unallocated guest DCB.
+    constexpr uint64_t target = base + 6*page;
+    engine->map(target, page, 6);
+    engine->protect_data(target, page, 6);
+    constexpr Descriptor empty{0, 0, 0, 0, 0x401000, 42, 0};
+    auto start_release = [&](const Descriptor& descriptor) {
+        put(dcb, descriptor);
+        ScopedContextOp op;
+        op.begin(dcb, scoped_release_words(*engine, args, stack), args.rsp, stack);
+        return op;
+    };
+    auto release = start_release(empty);
+    check(!release.advance(*engine, false) && release.callback == empty[4] &&
+          release.user == empty[5] && release.requested == 8 && get(dcb, Descriptor{}) == empty);
+    put(args.rsp + 16, uint64_t{99});
+    put(dcb, Descriptor{target, target + 32, target});
+    check(release.advance(*engine, true) == target && get(dcb + 16, uint64_t{}) == target + 32);
+    check(get(target, std::array<uint32_t, 8>{}) == get(bottom + 40, std::array<uint32_t, 8>{}));
+    reject([&] { release.advance(*engine, true); }, "invalid_agc_context_resume");
+
+    auto reserved = empty;
+    reserved[6] = 2;
+    release = start_release(reserved);
+    check(!release.advance(*engine, false) && release.requested == 10);
+    reserved[0] = reserved[2] = target + 32;
+    reserved[1] = target + 68;
+    put(dcb, reserved);
+    reject([&] { release.advance(*engine, true); }, "insufficient_agc_growth");
+    check(get(dcb, Descriptor{}) == reserved && !get(target + 32, uint64_t{}));
+    release = start_release(empty);
+    check(!release.advance(*engine, false));
+    constexpr auto cpu_only = target + page;
+    engine->map(cpu_only, page, 6);
+    put(dcb, Descriptor{cpu_only, cpu_only + 32, cpu_only});
+    reject([&] { release.advance(*engine, true); }, "invalid_agc_packet_range");
+    auto full_scratch = initial;
+    full_scratch[2] = full_scratch[1];
+    release = start_release(full_scratch);
+    reject([&] { release.advance(*engine, false); }, "invalid_agc_scratch_cursor");
+    put(args.rsp + 16, uint64_t{1});
+    put(dcb, advanced);
+
     // Missing stack authority must not expand the ordinary GPU-only path.
     reject([&] { scoped_release_mem(*engine, args); }, "invalid_agc_packet_range");
     reject([&] { runtime::agc_release_standalone(*engine, args); }, "invalid_agc_packet_range");

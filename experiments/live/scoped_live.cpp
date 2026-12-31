@@ -914,6 +914,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
             check(engine.memory().read(regs.rsp, link) == cpu::CopyResult::ok &&
                   std::bit_cast<uint64_t>(link) == pending->second.caller, "changed_scoped_return");
             if (pending->second.fallback) ++progress.fallback_calls;
+            if (pending->second.nid == scratch_release_nid) ++progress.release_packets;
             growing.erase(pending);
             engine.set_rax(thread, result);
             session.waits.wake();
@@ -1748,7 +1749,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 else if (pc == user_trap + 202 && nid == scratch_write_nid)
                     value = scoped_write_data(engine, regs, stack);
                 else if (pc == user_trap + 204 && nid == scratch_release_nid) {
-                    value = scoped_release_mem(engine, regs, stack);
+                    // A callback may itself record in place, but cannot start another growth.
+                    if (growing.contains(thread)) value = scoped_release_mem(engine, regs, stack);
+                    else if (!record(scoped_release_words(engine, regs, stack))) continue;
                     ++progress.release_packets;
                 } else if (pc == user_trap + 206 && nid == scratch_wait_nid)
                     value = scoped_wait_reg_mem(engine, regs, stack);
