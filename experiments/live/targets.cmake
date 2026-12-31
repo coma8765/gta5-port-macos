@@ -442,7 +442,7 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     # These guests have independent RX images. A prelinked worker must
     # refuse unrelated fixtures. Its matching controls run in static_worker.
     if(TARGET cold_capability_test AND NOT PS5_FEX_REPLAY)
-        foreach(test IN ITEMS session_launch session_graphics scoped_validation_live
+        foreach(test IN ITEMS session_launch session_graphics scoped_validation_live callback_profile
                               scoped_recycle_live scoped_archive scoped_native)
             ps5_cold_execution_test(runtime.${test} ps5_live tests/runtime/${test}.py
                 "$<TARGET_FILE:scoped_validation_fixture>")
