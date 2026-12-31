@@ -447,6 +447,34 @@ void named_views(cpu::Engine& engine) {
     check(!owner.gpu_readable(engine, base+2*page, page));
 }
 
+void nonfixed_view(cpu::Engine& engine) {
+    using namespace services;
+    constexpr uint64_t slot = 0x100000, size = 4 * ScopedVm::page;
+    ReservedMemory session(true, false);
+    Batch4 amm;
+    auto& memory = engine.memory();
+    engine.map(slot, ScopedVm::page, 6);
+    check(!session.direct.dispatch(scoped_direct_nids[1], memory, {.rdi=size, .rsi=size, .rdx=3, .rcx=slot}));
+    uint64_t offset{};
+    check(scoped_io::get(memory, slot, offset));
+    auto place = [&] {
+        const cpu::Registers args{.rdi=slot, .rsi=size, .rdx=0xf3, .rcx=0x400000, .r8=offset, .r9=size};
+        return session.vm.map_anywhere(memory, args, [&](const auto& fixed) {
+            return session.map(engine, fixed, amm);
+        });
+    };
+    check(scoped_io::put(memory, slot, uint64_t{}) && !place());
+    uint64_t address{};
+    check(scoped_io::get(memory, slot, address) && address == ScopedVm::base);
+    check(session.mappings.gpu_readable(engine, address, size) && session.mappings.gpu_writable(engine, address, size));
+    const auto views = session.mappings.query_mappings();
+    check(views.size() == 1 && views.front().flags == 0x400010);
+    check(place() == 0x8002000cu); // A second view cannot alias this physical allocation.
+    uint64_t after{};
+    check(scoped_io::get(memory, slot, after) && after == address);
+    check(!session.vm.contains(address + size, size) && session.mappings.mapped_bytes() == size);
+}
+
 void gpu_runs(cpu::Engine& engine) {
     using namespace services;
     using runtime::live_profile::ScopedWriteSet;
@@ -782,6 +810,8 @@ int main(int argc, char** argv) try {
     }
     named_views(*cpu::unicorn());
     if (cpu::fexcore_primary_available()) named_views(*cpu::fexcore());
+    nonfixed_view(*cpu::unicorn());
+    if (cpu::fexcore_primary_available()) nonfixed_view(*cpu::fexcore());
     gpu_runs(*cpu::unicorn());
     if (cpu::fexcore_primary_available()) gpu_runs(*cpu::fexcore());
     gpu_only(*cpu::unicorn());

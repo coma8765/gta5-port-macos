@@ -42,14 +42,14 @@ struct Memory final : cpu::GuestMemory {
 }
 
 int main() {
-    {
+    for (auto flags : {0x400000u, 0u}) {
         Memory m;
         ScopedVm vm;
-        cpu::Registers r{.rdi = slot, .rsi = page, .r9 = 4 * page};
+        cpu::Registers r{.rdi = slot, .rsi = page, .rcx = flags, .r9 = 4 * page};
         m.word = base + 1;
         auto map = [&](uint32_t result) {
             return vm.map_anywhere(m, r, [&](const auto& fixed) {
-                check(fixed.rcx == 0x10 && fixed.r9 == 4 * page && m.word == base + 4 * page);
+                check(fixed.rcx == (flags | 0x10) && fixed.r9 == 4 * page && m.word == base + 4 * page);
                 check(vm.contains(m.word, page));
                 return result;
             });
@@ -59,8 +59,11 @@ int main() {
         check(map(0) == fault && m.word == base + 1);
         m.writable = true;
         check(!map(0) && vm.contains(base + 4 * page, page));
-        r.rcx = 0x10;
-        check(map(0) == invalid);
+        for (auto rejected : {0x10u, 0x400010u, 0x80u, 0x400001u}) {
+            r.rcx = rejected;
+            const auto writes = m.writes;
+            check(map(0) == invalid && m.writes == writes);
+        }
     }
     static_assert(base > (1ull << 32) && ScopedVm::end <= (1ull << 47));
     ScopedVm vm;

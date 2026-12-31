@@ -1946,7 +1946,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
             } else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid) {
                 // Without fixed placement the address slot holds a hint.
                 // Use the named mapping's reservation and rollback path.
-                value = uint32_t(regs.rcx) ? map_direct(regs) : vm.map_anywhere(engine.memory(), regs, map_direct);
+                value = services::ScopedVm::can_place_direct(uint32_t(regs.rcx))
+                          ? vm.map_anywhere(engine.memory(), regs, map_direct) : map_direct(regs);
                 if (validation && value) validation->provider_error();
             } else if (b.required.module == "libkernel.prx" && nid == services::scoped_batch_nid) {
                 ++progress.batches;
