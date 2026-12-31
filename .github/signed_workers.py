@@ -1,9 +1,11 @@
 """Compare two trusted, completed private cold attempts. Emit aggregates only."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import statistics
 import struct
 import subprocess
@@ -18,7 +20,35 @@ import reference_replay as replay
 import skip_draw
 
 
-def producers(result, receipt, warm):
+def descriptor_link(rows, link, stage, build):
+    # The serialized receipt is sorted by name, and parallel compiler launches
+    # do not preserve link order. Check the entire object inventory in place.
+    worker = stage / 'ps5_live'
+    inventory = {str(stage / name) for name in rows if name.endswith('.o')}
+    check(all(row['origin'] == 'assemble' for name, row in rows.items() if Path(name).name == 'resume_data.o'))
+    start = link.index(str(stage / 'program.o'))
+    objects = link[start:start + len(inventory)]
+    check(set(objects) == inventory and objects[1] == str(stage / 'spans.o')
+          and objects[-1] == str(stage / 'entries.o'))
+    check(all(link.count(obj) == 1 for obj in inventory))
+    # Replay the audit's exact recipe, including any inventory-dependent
+    # protections after the final object. Never classify options as objects.
+    if build is not None:
+        path = build / cold.cold_commands.LINK
+        generic = json.loads((build.parent / 'generic.json').read_bytes())
+        raw = path.read_bytes()
+        check(hashlib.sha256(raw).hexdigest() == generic['files'][str(cold.cold_commands.LINK)])
+        recipe = shlex.split(raw.decode())
+    else:
+        # Standalone receipts only expose the generated part of the recipe.
+        output = link.index('-o')
+        check(not any('-segprot' in arg for arg in link[:start] + link[output+2:]))
+        recipe = ['-o', 'ps5_live']
+        link = link[start:output+2]
+    cold.cold_commands.check_link((None, recipe, None), link, list(map(Path, objects)), worker)
+
+
+def producers(result, receipt, warm, *, build=None):
     rows = receipt['inputs']
     extracted = {k: v for k, v in rows.items() if v['origin'] == 'extract'}
     check(result['helper']['cache_hit'] is False and result['warm']['cache_hit'] is True
@@ -48,11 +78,8 @@ def producers(result, receipt, warm):
     if 'spans.o' in direct:
         link, = [cmd for cmd in receipt['commands'] if '-o' in cmd and
                  cmd[cmd.index('-o') + 1] == str(stage / 'ps5_live')]
-        owner = link.index(str(stage / 'program.o'))
-        check(direct == ['spans.o', 'entries.o'] and link[owner+1] == str(stage / 'spans.o')
-              and link[link.index('-o')-1] == str(stage / 'entries.o')
-              and all(link.count(str(stage / k)) == 1 for k in direct))
-        check(not any(k.endswith('spans.inc') for k in rows))
+        check(direct == ['spans.o', 'entries.o'] and not any(k.endswith('spans.inc') for k in rows))
+        descriptor_link(rows, link, stage, build)
     return common
 
 
@@ -92,7 +119,7 @@ def audit(folder):
     clock = read('clock.json')
     check(clock['stop_ns'] - clock['start_ns'] == result['outer_ns'] == sum(result['stages_ns'].values()))
     receipt, warm = read('build/cold.json'), read('build/warm.json')
-    common = producers(result, receipt, warm)
+    common = producers(result, receipt, warm, build=folder / 'build')
     rows = receipt['inputs']
     counts = result['inventory']
     check(counts['decoded'] >= counts['lowered'] > 0 and

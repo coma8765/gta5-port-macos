@@ -198,6 +198,50 @@ class SignedComparison(unittest.TestCase):
             with self.assertRaises(ValueError):
                 signed.producers(report, linked(invalid), reuse)
 
+    def test_descriptor_link_protections_follow_audited_resume_objects(self):
+        image = dict(origin='extract')
+        reuse = dict(inputs=dict(image=image), signed_sha256=None, commands=[
+            ['ps5_native_text'], [cold.prebuild.CODESIGN, '--verify', '--strict', 'worker']])
+        report = dict(helper=dict(cache_hit=False), warm=dict(cache_hit=True, emit_ms=0, compile_ms=0,
+                                                             link_ms=0, sign_ms=0))
+        prefix = ['c++', '--no-default-config', '-O3']
+        build = self.source.parent / 'build'
+        recipe = build / cold.cold_commands.LINK
+        recipe.parent.mkdir(parents=True)
+        recipe.write_text(' '.join([*prefix, '-o', 'ps5_live', 'libps5_cpu.a']))
+        cold.save(build.parent / 'generic.json', dict(files={str(cold.cold_commands.LINK): cold.prebuild.digest(recipe)}))
+        readonly = '-Wl,-segprot,__PS5_RESUME,r,r'
+        for resumes in ([], ['resume_data.o'], ['0/resume_data.o', '2/resume_data.o']):
+            rows = dict(image=image, **{'program.o': dict(origin='compile'), 'spans.o': dict(origin='generate'),
+                                       'entries.o': dict(origin='generate'), 'ps5_live': dict(origin='link')})
+            rows.update({name: dict(origin='assemble') for name in resumes})
+            commands = [[*prefix, '-o', 'stage/' + name] for name in ['program.o', *resumes]]
+            objects = ['stage/' + name for name in ['program.o', 'spans.o', *resumes, 'entries.o']]
+
+            def verify(inputs, flags, folder):
+                link = [*prefix, *inputs, *flags, '-o', 'stage/ps5_live', 'libps5_cpu.a']
+                receipt = dict(inputs=rows, commands=[*commands, link])
+                signed.producers(report, receipt, reuse, build=folder)
+
+            # One read-only segment covers all images with resume data.
+            flags = [readonly] if resumes else []
+            self.assertEqual(cold.prebuild.resume_link_flags(list(map(Path, objects))), flags)
+            for folder in (None, build):
+                verify(objects, flags, folder)
+                for wrong in ([] if flags else [readonly], [readonly, readonly],
+                              ['-Wl,-segprot,__PS5_RESUME,rw,rw'], ['-Wl,-segprot,__PS5_RESUME,rx,rx'],
+                              ['-Wl,-segprot,__DATA_CONST,r,r'], [*flags, '-Wl,-no_fixup_chains']):
+                    with self.subTest(resumes=resumes, flags=wrong, build=folder), self.assertRaises(ValueError):
+                        verify(objects, wrong, folder)
+                for bad in (objects[:-1] + [readonly, objects[-1]], objects + [objects[-1]],
+                            objects[:2] + ['stage/unknown.o'] + objects[2:], objects[:-2] + objects[-1:]):
+                    with self.assertRaises(ValueError):
+                        verify(bad, flags, folder)
+
+        recipe.write_text(recipe.read_text() + ' ')
+        with self.assertRaises(ValueError):
+            verify(objects, flags, build)
+
     def test_only_span_migration_removes_exact_owner_budget(self):
         payloads = {'entries.o': 'same', 'span_data.o': 'same'}
         control = dict(evidence=self.inputs | dict(inventory=dict(decoded=10, lowered=9)),
@@ -209,7 +253,7 @@ class SignedComparison(unittest.TestCase):
         def compare(a, b):
             with patch.object(signed, 'audit', side_effect=[a, b]), \
                     patch.object(signed.linked_program, 'compare', return_value=counts.copy()) as inspect:
-                signed.ready(None, None, self.source)
+                self.assertEqual(signed.ready(None, None, self.source)[2]['checked'], 1)
                 inspect.assert_called_once_with(Path('a'), Path('b'), linked_spans=True)
 
         compare(control, candidate)
@@ -218,6 +262,7 @@ class SignedComparison(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compare(control | wrong, candidate)
         for wrong in (dict(steps=control['steps']), dict(descriptors=False),
+                      dict(evidence=self.inputs | dict(inventory=dict(decoded=11, lowered=9))),
                       dict(payloads=payloads | {'span_data.o': 'changed'})):
             with self.assertRaises(ValueError):
                 compare(control, candidate | wrong)

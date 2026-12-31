@@ -245,7 +245,7 @@ compare compiler changes separately from timed worker preparation.
    `std::span` representation with the same compiler, headers and flags as
    the owner. An unknown layout stops preparation before signing.
 
-   The [Clang job queue](../../tools/arm_prebuild.py#L516-L578) estimates
+   The [Clang job queue](../../tools/arm_prebuild.py#L518-L580) estimates
    512 MiB plus 32 times the generated source bytes per job and budgets
    half of available memory. A unit larger than the budget can run alone.
    With more units than CPUs, the scheduler can bring forward units
@@ -389,14 +389,14 @@ An Automatic session may never reach a profiling report. Setting
 [ci]: ../../.github/static-build.sh#L7-L20
 [local]: ../../apps/macos/CMakeLists.txt#L23-L34
 [unbound]: ../../src/cpu/static_unbound.hpp#L1-L8
-[main]: ../../tools/arm_prebuild.py#L721-L828
+[main]: ../../tools/arm_prebuild.py#L731-L838
 [inspect]: ../../apps/macos/SourceSession.mm#L47-L64
 [standby]: ../../apps/macos/Runner.mm#L74-L99
 [request]: ../../apps/macos/Runner.mm#L150-L172
 [pin]: ../../src/runtime/selected_executable.hpp#L41-L56
 [extract-error]: ../../tools/arm_prebuild.py#L55-L59
 [verify]: ../../experiments/live/scoped_live.cpp#L2158-L2173
-[prepare]: ../../tools/arm_prebuild.py#L664-L718
+[prepare]: ../../tools/arm_prebuild.py#L674-L728
 [extract]: ../../src/cli/native_text.cpp#L90-L108
 [ranges]: ../../src/runtime/native_text.hpp#L23-L102
 [seeds]: ../../src/runtime/native_seeds.hpp#L12-L69
@@ -420,8 +420,8 @@ An Automatic session may never reach a profiling report. Setting
 [resume-unit]: ../../tools/arm_native.py#L695-L721
 [resume]: ../../tools/arm_resume.py#L151-L277
 [tables]: ../../tools/arm_resume.py#L46-L66
-[combined]: ../../tools/arm_prebuild.py#L391-L449
-[compile]: ../../tools/arm_prebuild.py#L581-L662
+[combined]: ../../tools/arm_prebuild.py#L390-L445
+[compile]: ../../tools/arm_prebuild.py#L583-L670
 [launch]: ../../experiments/live/main.cpp#L386-L431
 [admission]: ../../experiments/live/scoped_live.cpp#L698-L710
 [validation]: ../../src/cpu/arm_native.cpp#L922-L971
