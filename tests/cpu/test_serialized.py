@@ -12,7 +12,7 @@ from unittest.mock import patch
 import serialized
 
 ROOT = Path(__file__).resolve().parents[2]
-SCHEMA = json.loads((ROOT / "docs/legacy/plan/ps5-macos-platform/result.schema.json").read_text())
+SCHEMA = json.loads((ROOT / "docs/benchmarking/result.schema.json").read_text())
 
 
 def worker(command, timeout, **kwargs):

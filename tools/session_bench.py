@@ -1,4 +1,4 @@
-"""Private Release launch-to-first-packet timings. See docs/legacy/session-bench.md."""
+"""Private Release launch-to-first-packet timings. See docs/benchmarking/SESSIONS.md."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib

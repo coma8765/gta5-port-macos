@@ -76,7 +76,7 @@ def names_for(repo, stubs, reuse, wanted):
         if name and name != "unknown":
             matches[library, nid].add(name)
 
-    for src in [repo / "docs/legacy/animal-well-services.csv", reuse]:
+    for src in [repo / "docs/testing/animal-well-services.csv", reuse]:
         if src is None or not src.is_file():
             continue
         with src.open(encoding="utf-8-sig", newline="") as f:

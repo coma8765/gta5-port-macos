@@ -15,7 +15,7 @@ pretrained programs. The ordinary first-touch configuration still exists.
 FEXCore and Unicorn remain checked fallback dependencies.
 
 The [generated worker test](../tests/runtime/static_worker.py) switches
-A → B → A and rejects a mismatched worker. To qualify two actual games,
+A → B → A and rejects a mismatched worker. To [qualify two games](testing/RUNTIME.md#proposed-two-game-qualification),
 repeat the sequence in fresh sessions, record cold and warm cache states
 and verify presentation and input independently for each title. The
 reports below do not establish that full result.
@@ -36,7 +36,7 @@ reports below do not establish that full result.
   Animal Well image passed the eligibility checks. The [experiment](architecture/STATIC_CALL_FUSION.md)
   ended before paired timing, and the code generator stayed unchanged.
 
-## Open work
+## Tracking issues
 
 Check the [issue tracker](https://github.com/coma8765/gta5-port-macos/issues)
 for current priorities. The linked reports apply to their original revisions.

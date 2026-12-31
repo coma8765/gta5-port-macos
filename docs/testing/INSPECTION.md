@@ -39,3 +39,47 @@ whose launch status is blocked.
 For more detail, use the [offline import analyzer](../../tools/analyze_imports.md).
 Then test the shared execution path with a [generated worker](README.md#check-a-generated-static-worker).
 Keep application reports private.
+
+For a second application, use the same build to compare entry points,
+load ranges, relocations, dependencies, initializers and thread-local
+storage requirements. Group unresolved identities by library and version.
+Record the first concrete blocker separately from `backend_unqualified`.
+Reproduce it with a generated guest, then recheck both applications.
+
+## Check which files the loader sees
+
+Pass the parent directory for a split install or update. Check the
+[content reader](../../src/content/directory.cpp) before diagnosing a missing
+module as a service problem.
+
+| Layout | Source of the selected files |
+| --- | --- |
+| Flat application | The root contains the entry and metadata. |
+| Split `app0/` and `source/` | `source/` supplies `eboot.bin` and `sce_module/`. `app0/` supplies metadata, assets and visible application library names. For a matching `.prx` in `Media/Modules` or `Media/Plugins`, `source/` supplies its bytes. |
+| [Base and patch](../user_interface/README.md#inspect-and-launch-a-source) | The patch wins on identical paths. Directories merge, but a patch file hides the original subtree. Check for ambiguous pairs and conflicting title IDs. |
+
+To test these layouts, package parity and relocation planning with generated
+inputs, expect four tests from the following commands.
+
+```sh
+cmake --build build --parallel 4 --target \
+  content_split_test content_overlay_test content_parity loader_plan_test
+ctest --test-dir build --parallel 4 --no-tests=error --output-on-failure \
+  -R '^(content[.](split|overlay)|content_parity|loader_plan)$'
+```
+
+## Distinguish a startup write from a later call
+
+An eager relocation can block startup before guest execution. An unresolved
+PLT jump slot can be deferred when the module permits lazy binding. A
+successful startup check leaves the behavior of deferred calls open.
+
+For an offline inventory, build `ps5_inventory_probe`. Set
+`PS5_IMPORT_REPORT=1` for its `--startup` inspection to emit `IMPORT` rows
+on stderr. Use `PS5_IMPORT_REPORT=providers` to append the selected guest
+address, or zero when absent. The [inventory code](../../experiments/live/startup_inventory.hpp)
+reports the symbol index, dependency, library, NID, type, binding state and
+two version words. The JSON result stays on stdout. Keep both streams private.
+
+Follow [an import through service dispatch](IMPORTS.md) to check the ABI and
+compare the inventory with the first observed call.

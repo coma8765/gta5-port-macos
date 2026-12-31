@@ -241,6 +241,14 @@ compare compiler changes separately from timed worker preparation.
    rows and checks the exact compiler command. Guest and resume units
    retain the original compiler settings.
 
+   The [Clang job queue](../../tools/arm_prebuild.py#L476-L538) estimates
+   512 MiB plus 32 times the generated source bytes per job and budgets
+   half of available memory. A unit larger than the budget can run alone.
+   With more units than CPUs, the scheduler can bring forward units
+   larger than one CPU's share of the text, preserving order within each
+   group. It fills free slots as jobs finish. The [queue tests](../../tests/cpu/test_arm_compile_schedule.py)
+   cover both memory limits and scheduling order.
+
    After the C++ jobs finish, the helper assembles each image's span
    bytes and optional resume tables as separate Mach-O objects with
    private symbols. Each
@@ -269,9 +277,9 @@ check][require] stops the launch with `arm_program_not_admitted`.
 
 ## Dispatch and checked execution
 
-The [live session](../../experiments/live/scoped_live.cpp#L2080-L2098) selects
+The [live session](../../experiments/live/scoped_live.cpp#L2235-L2253) selects
 `cpu::native_arm64()`. FEXCore and Unicorn are deprecated as standalone
-launch choices. The [native engine](../../src/cpu/unicorn.cpp#L3862-L3867)
+launch choices. The [native engine](../../src/cpu/unicorn.cpp#L3891-L3896)
 still uses the checked adapters internally.
 
 [`FexExecutor::run_native`][run] passes guest registers, flags, the program
@@ -294,6 +302,8 @@ For example, a block ending before `CPUID` can run natively. Checked code
 answers the guest CPU query. If the following PC has a usable generated
 entry, the dispatcher can return to ARM64 without building a new worker.
 
+See [CPU execution and memory](CPU_RUNTIME.md) for the limits of a
+checked memory grant, service continuations and first-touch compilation.
 The [direct-call fusion study](STATIC_CALL_FUSION.md) measures how often a
 small leaf returns to a block ending in a direct jump and which frame
 proofs prevent the generator from fusing that path.
@@ -365,14 +375,14 @@ An Automatic session may never reach a profiling report. Setting
 [ci]: ../../.github/static-build.sh#L7-L20
 [local]: ../../apps/macos/CMakeLists.txt#L23-L34
 [unbound]: ../../src/cpu/static_unbound.hpp#L1-L8
-[main]: ../../tools/arm_prebuild.py#L660-L756
+[main]: ../../tools/arm_prebuild.py#L680-L787
 [inspect]: ../../apps/macos/SourceSession.mm#L47-L64
 [standby]: ../../apps/macos/Runner.mm#L74-L99
 [request]: ../../apps/macos/Runner.mm#L150-L172
 [pin]: ../../src/runtime/selected_executable.hpp#L41-L56
 [extract-error]: ../../tools/arm_prebuild.py#L55-L59
-[verify]: ../../experiments/live/scoped_live.cpp#L2003-L2018
-[prepare]: ../../tools/arm_prebuild.py#L603-L657
+[verify]: ../../experiments/live/scoped_live.cpp#L2158-L2173
+[prepare]: ../../tools/arm_prebuild.py#L623-L677
 [extract]: ../../src/cli/native_text.cpp#L90-L108
 [ranges]: ../../src/runtime/native_text.hpp#L23-L102
 [seeds]: ../../src/runtime/native_seeds.hpp#L12-L69
@@ -380,9 +390,9 @@ An Automatic session may never reach a profiling report. Setting
 [manifest]: ../../tools/arm_prebuild.py#L155-L193
 [fingerprint]: ../../tools/arm_prebuild.py#L98-L112
 [library-id]: ../../tools/arm_prebuild.py#L140-L153
-[valid]: ../../tools/arm_prebuild.py#L413-L446
-[discover]: ../../tools/arm_static.py#L67-L238
-[providers]: ../../tools/arm_prebuild.py#L312-L324
+[valid]: ../../tools/arm_prebuild.py#L439-L453
+[discover]: ../../tools/arm_static.py#L68-L245
+[providers]: ../../tools/arm_prebuild.py#L312-L329
 [switches]: ../../tools/arm_switches.py
 [inventory]: ../../tools/arm_native.py#L145-L210
 [lower]: ../../tools/arm_native.py#L33-L56
@@ -392,24 +402,24 @@ An Automatic session may never reach a profiling report. Setting
 [library-rule]: ../../tools/arm_native.py#L892-L901
 [compact]: ../../tools/arm_prebuild.py#L196-L261
 [units]: ../../tools/arm_prebuild.py#L264-L309
-[entries]: ../../tools/arm_native.py#L430-L446
-[resume-unit]: ../../tools/arm_native.py#L695-L710
+[entries]: ../../tools/arm_native.py#L430-L451
+[resume-unit]: ../../tools/arm_native.py#L695-L721
 [resume]: ../../tools/arm_resume.py#L149-L275
 [tables]: ../../tools/arm_resume.py#L46-L64
-[combined]: ../../tools/arm_prebuild.py#L356-L410
-[compile]: ../../tools/arm_prebuild.py#L521-L600
+[combined]: ../../tools/arm_prebuild.py#L361-L416
+[compile]: ../../tools/arm_prebuild.py#L541-L621
 [launch]: ../../experiments/live/main.cpp#L386-L431
-[admission]: ../../experiments/live/scoped_live.cpp#L672-L684
-[validation]: ../../src/cpu/arm_native.cpp#L919-L968
-[admit]: ../../src/cpu/arm_native.cpp#L970-L979
+[admission]: ../../experiments/live/scoped_live.cpp#L698-L710
+[validation]: ../../src/cpu/arm_native.cpp#L922-L971
+[admit]: ../../src/cpu/arm_native.cpp#L973-L982
 [require]: ../../experiments/live/arm_launch.hpp#L12-L20
 [run]: ../../src/cpu/fexcore.cpp#L3102-L3210
-[dispatch]: ../../src/cpu/arm_native.cpp#L991-L1084
+[dispatch]: ../../src/cpu/arm_native.cpp#L994-L1087
 [step]: ../../src/cpu/fexcore.cpp#L3211-L3265
-[reference]: ../../src/cpu/unicorn.cpp#L2503-L2601
+[reference]: ../../src/cpu/unicorn.cpp#L2524-L2622
 [test]: ../../tests/runtime/static_worker.py#L157-L304
-[fixture]: ../../tests/runtime/scoped_validation_fixture.cpp#L1261-L1294
-[submission]: ../../experiments/live/scoped_live.cpp#L1021-L1036
+[fixture]: ../../tests/runtime/scoped_validation_fixture.cpp#L1351-L1385
+[submission]: ../../experiments/live/scoped_live.cpp#L1120-L1135
 [counters]: ../../src/cpu/fexcore.cpp#L2724-L2760
 [summary]: ../../src/cpu/fexcore.cpp#L787-L797
 [teardown]: ../../src/cpu/fexcore.cpp#L2266-L2269

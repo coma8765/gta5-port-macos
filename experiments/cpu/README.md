@@ -29,7 +29,13 @@ invoke the generated worker directly.
 * `build/ps5_serialized bench-pair` splits the same total work between two contexts with independent stacks and TLS. Each budget yield or service exit gives the other runnable context a turn. The switch count covers changes of guest context within ticks, summed across each 1,000-tick batch.
 * `build/ps5_serialized 42` replays scheduling seed 42. The full run covers seeds 0 through 99 and measures cancellation after both contexts have resumed and made progress.
 
-The diagnostic benchmark uses 16,384-instruction slices. The separate A/B session test deliberately uses two-instruction slices to force yields in tiny programs. See [integration evidence](../../docs/legacy/plan/ps5-macos-platform/STEP2.md) for the measured results.
+The [diagnostic benchmark](serialized.cpp) uses 16,384-instruction slices.
+The [runner](../../tests/cpu/serialized.py) expects 200,000 locked increments
+per seed, payload 12,345 and independent TLS values 101 and 102. A timing
+result cannot override a failed state check. The [session test](../../tests/integration/session.cpp)
+compares raw and loader-backed programs in A → B → A order. The service
+exits must report EAX values 42, 13 and 42. The caller in B receives −22. Keep these scheduler checks separate
+from [ARM64 worker admission](../../docs/testing/CPU.md).
 
 ## Step 1B CPU comparison
 
@@ -123,4 +129,21 @@ Rosetta cold p50/p95 were 7.80/10.25 ms and maximum cancellation 6.51 ms.
 The tick measures a synthetic subset. AVX, game cadence, real software speed,
 complete guest isolation and the guest service ABI remain unverified here.
 
-For the isolated data-only loop accelerator, see [experimental Rosetta CPU usage and results](../../docs/legacy/rosetta-cpu.md). The direct native probe above remains synthetic-only.
+## Compare checked byte loops
+
+The [loop controls](../../tests/cpu/complement_copy.cpp) compare complement
+copy and conditional updates on checked input buffers. The ARM64 path
+runs in the parent. The Rosetta control uses an adjacent signed x86_64
+helper and requires Rosetta 2. Neither is a live CPU selector.
+
+```sh
+cmake --build build --target complement_copy_test
+ctest --test-dir build --no-tests=error --output-on-failure \
+  -R '^cpu[.](complement_copy|arm64_batches|rosetta)$'
+build/complement_copy_test --benchmark
+```
+
+Run the timed command alone after the controls pass. Compare stable and
+changing inputs separately because result reuse changes the work performed.
+For generated graph and adapter measurements see the
+[CPU measurement guide](../../docs/benchmarking/CPU.md).

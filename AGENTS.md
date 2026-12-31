@@ -15,8 +15,8 @@ after the change and report the actual result against the target.
 - Use the [project status](docs/STATUS.md) to find the relevant issue and
   prior results. Check the latest discussion before repeating an experiment.
 - Use the [documentation index](docs/README.md) to find the relevant
-  [architecture notes](docs/architecture/README.md). Check any procedures
-  from the [archive](docs/legacy/README.md) against the current code.
+  [architecture notes](docs/architecture/README.md). Verify the commands
+  against the current code and update the guide if the behavior changes.
 - Use the [testing guide](docs/testing/README.md) to choose checks, the
   [benchmarking guide](docs/benchmarking/README.md) for performance claims
   and the [UI guide](docs/user_interface/README.md) for launcher behavior.

@@ -36,9 +36,11 @@ Look for both admission and evidence of executed ARM64 instructions.
 A cache hit confirms reuse. The generated test stops before rendering, so
 gameplay and presentation need separate evidence.
 
-To diagnose a failed import or compare a saved run with its continuation,
-follow [Runtime validation and checkpoints](RUNTIME.md). To check a captured
-submission or generate an offscreen image, use [GPU replay](GPU_REPLAY.md).
+Use the [import guide](IMPORTS.md) to check a service binding and the
+[CPU checks](CPU.md) to isolate an execution difference. To reproduce a
+failure, follow [Runtime validation and checkpoints](RUNTIME.md). To check
+a captured submission or generate an offscreen image, use [GPU replay](GPU_REPLAY.md).
+For incorrect pixels, [trace the draw in Metal](METAL.md).
 
 Standalone FEXCore and Unicorn launch strategies are deprecated. The
 [static build](../../src/cpu/targets.cmake) still requires checked FEXCore

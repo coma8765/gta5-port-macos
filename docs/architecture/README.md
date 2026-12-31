@@ -14,12 +14,12 @@ for reports from specific builds and runs.
    [preparation helper](../../tools/arm_prebuild.py) supplies the matching
    signed worker first.
 2. **Load the session.** The [CLI](../../experiments/live/main.cpp#L432-L496)
-   routes both launches to [`run_live_session`](../../experiments/live/scoped_live.cpp#L1963-L2043).
+   routes both launches to [`run_live_session`](../../experiments/live/scoped_live.cpp#L2118-L2198).
    Packages and extracted folders share one file tree interface.
    The session checks the selected entry. The [loader](../../src/loader/)
    resolves imports against the [service providers](../../experiments/live/provider_catalog.hpp).
    **Prepare** checks startup without executing guest instructions.
-3. **Admit the CPU program.** The [session](../../experiments/live/scoped_live.cpp#L672-L684)
+3. **Admit the CPU program.** The [session](../../experiments/live/scoped_live.cpp#L698-L710)
    requires an active ARM64 dispatcher before guest execution or checkpoint
    restore. The dispatcher controls execution and can request checked fallback.
    The [runtime](../../experiments/live/scoped_live.cpp) schedules guest
@@ -36,11 +36,11 @@ for reports from specific builds and runs.
   discovers code from the loaded images without a training trace. A repeat
   launch can reuse a signed worker after verifying its cache entry.
 - **[Pretrained ARM64 programs](PRETRAINED.md)** use a separate build. The
-  [offline generator](../../tools/arm_native.py#L928-L941) uses a recorded
+  [offline generator](../../tools/arm_native.py#L953-L966) uses a recorded
   execution trace to select graphs. CMake can link a trusted generated
   header (`PS5_ARM_NATIVE_HEADER`) or a [registry of programs](../../src/cpu/native_programs.cmake)
   (`PS5_ARM_NATIVE_HEADERS`).
-  The [dispatcher](../../src/cpu/arm_native.cpp#L940-L978) must still match
+  The [dispatcher](../../src/cpu/arm_native.cpp#L943-L981) must still match
   the loaded code. The picker has no separate pretrained mode.
 - **First-touch compilation** remains available in a compatible build without
   a prelinked program. The [compiler](../../src/cpu/cold_compiler.cpp) prepares
@@ -56,6 +56,12 @@ The live build still needs them for
 [Reference engines](../../src/cpu/targets.cmake#L62-L73) remain available
 to synthetic controls and differential tests. Failure to admit an ARM64
 session stops the launch.
+
+For details on memory access, service returns and the first-touch compiler,
+see [CPU execution and memory](CPU_RUNTIME.md). Use the
+[CPU tests](../testing/CPU.md) to check those boundaries and the
+[CPU measurement guide](../benchmarking/CPU.md) to interpret coverage
+and timing.
 
 ## What to verify
 
