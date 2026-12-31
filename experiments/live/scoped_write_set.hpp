@@ -47,6 +47,7 @@ class ScopedWriteSet {
     const services::ScopedMap& mappings;
     const uint64_t mapping_generation;
     const services::ScopedVm* reservations;
+    const services::ScopedMap* deferred_owners{};
     uint64_t submit_descriptor{};
     gpu::WordBuffer commands;
     std::vector<gpu::WordBuffer> parents;
@@ -252,6 +253,10 @@ class ScopedWriteSet {
                engine.gpu_writable(address, n);
     }
     bool read_target(uint64_t address, std::span<uint8_t> bytes) const {
+        // Indirect scalar reads, images and rollback snapshots are first
+        // resolved after the wait. Check their original owner before access.
+        if (deferred_owners && !mappings.same_owner(*deferred_owners,address,bytes.size()))
+            throw std::runtime_error("stale_scoped_mapping");
         const auto result = engine.memory().read(address, bytes);
         if (result == cpu::CopyResult::ok) return true;
         if (result != cpu::CopyResult::protected_access || !device_target(address, bytes.size())) return false;
@@ -371,8 +376,9 @@ class ScopedWriteSet {
 public:
     ScopedWriteSet(cpu::Engine& cpu, const services::ScopedMap& owners,
                    const gpu::SubmissionCapture& capture, uint64_t descriptor,
-                   const services::ScopedVm* vm = nullptr)
-        : engine(cpu), mappings(owners), mapping_generation(owners.generation()), reservations(vm) {
+                   const services::ScopedVm* vm = nullptr, const services::ScopedMap* prior = nullptr)
+        : engine(cpu), mappings(owners), mapping_generation(owners.generation()), reservations(vm),
+          deferred_owners(prior) {
         bind_commands(capture,descriptor);
         for (const auto& r : capture.resources) immutable.push_back({r.address, r.bytes.size()});
     }
