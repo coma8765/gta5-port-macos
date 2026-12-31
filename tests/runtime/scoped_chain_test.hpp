@@ -957,7 +957,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
 
     // A first segment can publish synchronization before the first draw.
     // Relocate both linked buffers and leave the target unpublished.
-    for (uint64_t prefix : {base+0x1600,base+0x2600}) {
+    for (uint64_t prefix : {base+0x1600,base+0x2600,base+0x3200}) {
         const auto target=prefix+0x400, label=prefix+0x800;
         const std::array<uint32_t,30> sync{
             0xc0064900,0x528,0x60010000,lo(label),hi(label),0,0,0,
@@ -1096,8 +1096,8 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
         reject_tail(acquire_only);
         store(park.rewind+4,0u);
 
-        // One layout resumes directly to a draw. The other runs a second
-        // validated release-only segment before the draw.
+        // Resume directly, through a second release, or through a bare
+        // REWIND with no work of its own.
         auto prior=park;
         if (prefix==base+0x2600) {
             const std::array<uint32_t,14> releases{
@@ -1113,6 +1113,48 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
                   again.sync.releases==1 && middle.size()==1 && !value(label+24));
             middle.commit();
             check(value(label+24)==9 && value(label)==tick && value(label+8)==7);
+        }
+        if (prefix==base+0x3200) {
+            const auto relay=prefix+0x200;
+            const std::array<uint32_t,6> idle{0xc0005900,0,0xc0023f00,0,0,0x2f300000};
+            store(relay,idle);
+            reject_tail(std::array<uint32_t,8>{0xc0001000,0,0xc0005900,0,0xc0023f00,0,0,0x2f300000});
+            // A bare terminal cannot hide work in a newly linked parent.
+            for (auto packet : {0xc0004600u,0xc0001300u})
+                reject_tail(std::array<uint32_t,6>{packet,0x407,0xc0023f00,lo(relay),hi(relay),0x2f300006});
+            store(park.rewind+8,jump(relay,idle.size()));
+            store(park.rewind+4,0x80000000u);
+            prior=resume_scoped_chain(engine,mappings,park,capture,descriptor);
+            check(prior.continuation && prior.rewind==relay);
+            auto unexpected=[](auto&&...) -> uint64_t { throw std::logic_error("unexpected_relay_effect"); };
+            const auto before=snapshot();
+            // Even an empty journal must recheck its command snapshot.
+            ScopedWriteSet stale(engine,mappings,capture,descriptor);
+            stage_scoped_chain(capture,prior,stale,unexpected,unexpected,unexpected);
+            store(relay+8,jump(target,4));
+            try { stale.commit(); throw std::logic_error("accepted_stale_relay"); }
+            catch (const std::runtime_error& e) { check(std::string_view(e.what())=="stale_scoped_commands"); }
+            store(relay,idle);
+            ScopedWriteSet empty(engine,mappings,capture,descriptor);
+            const auto idle_result=stage_scoped_chain(capture,prior,empty,unexpected,unexpected,unexpected);
+            check(!idle_result.handle && !idle_result.sync.releases && !idle_result.sync.acquires &&
+                  !idle_result.sync.waits && !idle_result.sync.interrupt && !empty.size());
+            empty.commit();
+            check(snapshot()==before && !scoped_rewind_ready(engine,mappings,prior,capture));
+            // A released relay cannot jump outside its owners or back
+            // into the initial segment, even with a shorter extent.
+            for (auto invalid : {jump(slot,4),jump(prefix,24)}) {
+                store(relay+8,invalid);
+                store(relay+4,0x80000000u);
+                auto input=capture;
+                try {
+                    resume_scoped_chain(engine,mappings,prior,input,descriptor);
+                    throw std::logic_error("accepted_invalid_relay_target");
+                } catch (const std::runtime_error& e) {
+                    check(std::string_view(e.what())=="invalid_scoped_rewind" && input==capture);
+                }
+            }
+            store(relay,idle);
         }
         const std::array<uint32_t,17> finish{
             0xc0012d00,3,2,0xc004105c,5,1,1,9,0,

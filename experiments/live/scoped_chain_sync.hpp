@@ -5,6 +5,7 @@
 #include "scoped_graphics.hpp"
 #include "scoped_gpu_failure.hpp"
 
+#include <algorithm>
 #include <map>
 
 namespace ps5::runtime::live_profile {
@@ -186,10 +187,13 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         require(!inherited_base && !inherited_offset && !inherited_indices.base &&
                 !inherited_indices.capacity && !inherited_indices.type);
         // AnyPS5 Submission.cpp copyLink parks at REWIND even before the
-        // first draw. A resume may follow another release-only park.
-        // Only a completed draw callback permits a trailing flip.
+        // first draw. A released jump can lead straight to another
+        // REWIND. Such a relay has only jumps in its parents and the
+        // exact six-word tail checked below, without even NOP padding.
+        const bool relay = chain.continuation && terminal.size() == 6 &&
+            std::ranges::all_of(chain.parents, [](const auto& p) { return p.words.size() == 4; });
         require((chain.continuation && draw_seen) ||
-                (chain.rewind && !compute && !result.sync.waits && !effects.empty()));
+                (chain.rewind && !compute && !result.sync.waits && (!effects.empty() || relay)));
     }
     if (chain.rewind) {
         while (words.size() >= 2 && words[0] == 0xc0001000 && !words[1]) words = words.subspan(2);
