@@ -1020,13 +1020,16 @@ private:
 public:
     // Linear images can be smaller than a tile. Keep their own exact
     // extent, but charge them against the same exclusive dense-store budget.
-    void stage_wave_image(uint64_t address, std::span<const uint8_t> data) {
+    // A sparse buffer store must retain the snapshot used to initialize
+    // untouched records for both stale checks and rollback.
+    void stage_wave_image(uint64_t address, std::span<const uint8_t> data,
+                          std::span<const uint8_t> observed = {}) {
         begin();
         if (data.empty() || data.size() > (4u << 20) || data.size() > (8u << 20) - dense_bytes ||
             address % 256)
             throw std::runtime_error("invalid_scoped_wave_image");
         dense_bytes += data.size();
-        append(address, data, false, true);
+        append(address, data, false, true, nullptr, observed);
     }
 
     size_t size() const { return writes.size(); }

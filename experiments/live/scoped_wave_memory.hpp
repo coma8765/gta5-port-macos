@@ -54,6 +54,13 @@ private:
     Scalars scalars;
     std::vector<Binding> images;
     size_t bytes{}, dcc_bytes{}, accesses{};
+    struct Buffer {
+        std::array<uint32_t,4> descriptor;
+        uint64_t address;
+        std::vector<uint8_t> original, data;
+        std::vector<bool> written;
+    };
+    std::optional<Buffer> buffer;
     uint64_t failed_read{};
     size_t read_size{};
     Descriptor last{};
@@ -62,6 +69,7 @@ private:
     uint32_t mask{};
 
     Binding& bind(bool store, std::span<const uint32_t,8> descriptor, uint32_t dmask) {
+        if (buffer) throw std::runtime_error("unsupported_scoped_wave_buffer");
         for (auto& b : images)
             if (b.store == store && b.mask == dmask &&
                 !std::memcmp(b.descriptor.data(), descriptor.data(), sizeof(Descriptor))) return b;
@@ -199,7 +207,37 @@ public:
         b.image.access(b.data, coordinates, data, b.written);
     }
 
+    // One linear, structured 32_32_32_32_UINT destination. Retain every
+    // untouched record and reject duplicate indices across all groups.
+    void store_buffer(std::span<const uint32_t,4> descriptor, uint32_t index,
+                      const std::array<uint32_t,4>& value) {
+        if (!buffer) {
+            const uint64_t address = descriptor[0] | (uint64_t(descriptor[1] & 0xffff) << 32);
+            const auto records = descriptor[2];
+            if (!images.empty() || !address || address % 256 || descriptor[1] >> 16 != 16 ||
+                descriptor[3] != ((75u << 12) | 0xfac) || !records || records > (4u << 20) / 16 ||
+                address > (1ull << 48) - records * 16)
+                throw std::runtime_error("unsupported_scoped_wave_buffer");
+            auto& b = buffer.emplace();
+            std::ranges::copy(descriptor,b.descriptor.begin());
+            b.address = address;
+            b.original.resize(records * 16);
+            b.written.resize(records);
+            journal.read_wave_range(address,b.original,true);
+            b.data = b.original;
+        }
+        if (!std::ranges::equal(descriptor,buffer->descriptor))
+            throw std::runtime_error("unsupported_scoped_wave_buffer");
+        if (index >= buffer->written.size()) throw std::runtime_error("invalid_scoped_wave_buffer_index");
+        if (buffer->written[index]) throw std::runtime_error("unsupported_scoped_wave_scatter");
+        buffer->written[index] = true;
+        std::memcpy(buffer->data.data()+16*index,value.data(),16);
+    }
+
+    bool has_buffer() const { return buffer.has_value(); }
+
     void stage() {
+        if (buffer) journal.stage_wave_image(buffer->address,buffer->data,buffer->original);
         for (auto& b : images)
             if (b.store && !b.texels.empty()) prepare_dcc(b,b.written);
         for (auto& b : images)
