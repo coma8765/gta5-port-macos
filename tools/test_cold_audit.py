@@ -37,12 +37,42 @@ class Provenance(unittest.TestCase):
         audit = self.attempt('cold')
         header = write(self.stage / 'program.hpp')
         obj = header.with_suffix('.o')
-        audit.generated([header])
+        write(self.stage / 'shared.hpp')
+        write(self.stage / 'entries.o')
+        audit.generated([header], [])
         return audit, obj, ['c++', '-O3', f'-DPS5_ARM_NATIVE_HEADER="{header}"', '-o', str(obj)]
+
+    def test_span_inventory_and_assembly_provenance(self):
+        audit = self.attempt('cold')
+        headers = [write(self.stage / name) for name in ('program.hpp', 'image0.hpp')]
+        write(self.stage / 'shared.hpp')
+        source = write(self.stage / 'span_data.s')
+        for assembly in ([], [source, source], [source]):
+            with self.assertRaises(ValueError):
+                audit.generated(headers, assembly)
+        binary = write(self.stage / 'spans.bin')
+        extra = write(self.stage / 'unexpected.bin')
+        with self.assertRaises(ValueError):
+            audit.generated(headers, [source])
+        extra.unlink()
+        with self.assertRaises(ValueError):
+            audit.generated(headers, [source])
+        write(self.stage / 'entries.o')
+        audit.generated(headers, [source])
+        self.assertEqual(list(audit.units.values()), [*headers, source])
+        obj = source.with_suffix('.o')
+        audit.recipe[0].extend(['-c', str(prebuild.ROOT / 'src/cpu/arm_native.cpp')])
+        cmd = ['c++', '-O3', '-Qunused-arguments', '-o', str(obj), '-c', source.name]
+        with self.assertRaises(ValueError):
+            audit.compile(cmd, self.build)
+        with patch.object(prebuild, 'run', side_effect=lambda *_: write(obj)):
+            audit.compile(cmd, self.stage)
+        self.assertEqual(audit.artifacts[obj.name]['origin'], 'assemble')
+        self.assertEqual(audit.artifacts[binary.name]['origin'], 'generate')
 
     def test_cache_miss_still_requires_a_fresh_producer(self):
         audit, obj, compile_cmd = self.cold()
-        link_cmd = ['c++', str(obj), '-o', str(self.stage / 'ps5_live')]
+        link_cmd = ['c++', str(obj), str(self.stage / 'entries.o'), '-o', str(self.stage / 'ps5_live')]
         with patch.object(prebuild, 'run') as run:
             write(obj, b'recovered')
             with self.assertRaises(ValueError):
@@ -53,7 +83,7 @@ class Provenance(unittest.TestCase):
             obj.unlink()
             run.side_effect = lambda cmd, *_: write(Path(cmd[-1]), b'compiled')
             audit.compile(compile_cmd, self.build)
-            for artifact in (obj, obj.with_suffix('.hpp')):
+            for artifact in (obj, obj.with_suffix('.hpp'), self.stage / 'entries.o'):
                 original = artifact.read_bytes()
                 write(artifact, b'substituted')
                 with self.assertRaises(ValueError):
@@ -85,7 +115,7 @@ class Provenance(unittest.TestCase):
         audit = self.attempt('warm')
         header = write(self.stage / 'program.hpp')
         with self.assertRaises(ValueError):
-            audit.generated([header])
+            audit.generated([header], [])
         header.unlink()
         worker = self.build / 'ps5_live'
         for argv in ([self.build / 'ps5_native_text'], [prebuild.CODESIGN, '--verify', '--strict', worker],

@@ -887,7 +887,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             continue;
         }
         if (pc == ScopedBsearch::stop(search_stub)) {
-            progress.nid = "NesIgTmfF0Q";
+            progress.nid = services::bsearch_nid;
             CallbackStep step(probe, thread, Family::bsearch, true);
             if (!step.completed(searches.resume(engine, thread, regs, context.worker.bottom, context.worker.top))) continue;
             session.waits.wake();
@@ -1460,7 +1460,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 case ExtendedService::libc: {
                     const auto& ids = services::libc_runtime_nids;
                     value = regs.rax;
-                    const bool search = nid == "NesIgTmfF0Q";
+                    const bool search = nid == services::bsearch_nid;
                     CallbackStep step(search ? probe : nullptr, thread, Family::bsearch);
                     if (search && regs.rdx) {
                         check(regs.r8 >= image.bias && std::ranges::any_of(image.module.segments, [&](const auto& s) {

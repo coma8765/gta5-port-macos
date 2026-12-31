@@ -8,15 +8,17 @@ been demonstrated for each title.
 
 Use **static ARM64 recompilation** for a new selection. The launcher prepares
 a signed worker for the selected code before execution and can reuse it on
-a later launch. A separate build can use **pretrained ARM64 programs** from
-trusted generated headers. Both use the [same runtime](docs/architecture/README.md).
+a later launch. A separate build can link
+[pretrained ARM64 programs](docs/architecture/PRETRAINED.md) from trusted
+generated headers. Both use the [same runtime](docs/architecture/README.md).
 
 | Task | Guide |
 | --- | --- |
+| Find a guide or a past experiment | [Documentation](docs/README.md) and [archive](docs/legacy/README.md) |
 | Launch a game or try a generated scene | [macOS interface](docs/user_interface/README.md) and [shader tools](docs/user_interface/SHADERS.md) |
 | Trace a selection from the picker to native execution | [Static compilation](docs/architecture/STATIC_COMPILATION_ARCHITECTURE.md) |
 | Verify a change locally | [Testing](docs/testing/README.md) and [benchmarking](docs/benchmarking/README.md) |
-| Plan and review a contribution | [Agent instructions](AGENTS.md) and [reporting guidance](docs/legacy/SECURITY.md) |
+| Plan and review a contribution | [Agent instructions](AGENTS.md) and [reporting guidance](docs/SECURITY.md) |
 
 ## Build and test
 
@@ -51,8 +53,9 @@ ctest --test-dir build --no-tests=error --output-on-failure \
 These three tests check extraction and discovery with generated inputs.
 Next, [verify the signed worker](docs/testing/README.md#check-a-generated-static-worker)
 and [run a generated guest twice](docs/benchmarking/README.md#generated-startup-run).
-For the full registered suite, first build all targets with
-`cmake --build build --parallel 4`.
+For broader coverage, build all targets with `cmake --build build --parallel 4`.
+Check the [test configurations](docs/testing/README.md#choose-a-ctest-run)
+before running the suite. Some CPU controls need a separate fixture build.
 
 ### Why the build still includes FEXCore and Unicorn
 
@@ -68,7 +71,7 @@ FEXCore prefix from [the build script](experiments/fex/build.sh), add
 synthetic startup test. Keep the source archive for the checked library.
 
 Static launch is opt-in. A plain Release build defaults to first-touch
-compilation. Keep a [pretrained build](docs/architecture/README.md#how-the-arm64-code-is-prepared)
+compilation. Keep a [pretrained build](docs/architecture/PRETRAINED.md)
 in a separate directory. Static discovery takes no training trace, and
 automatic Clang profile training must stay off for the static build.
 
@@ -115,7 +118,8 @@ restart. Game compatibility requires a separate live run.
 ### Offline capture replay
 
 Use [Open Capture…](docs/user_interface/README.md#replay-a-capture) to
-inspect a recorded submission. For further analysis, see the
+inspect a recorded submission. To reproduce an entire stream, follow the
+[GPU replay guide](docs/testing/GPU_REPLAY.md). For further analysis, see the
 [GPU submission analyzer](tools/analyze_gpu_submission.md),
 [shader analysis](tools/analyze_shaders.md) and [shader report](tools/shader_report.md).
 

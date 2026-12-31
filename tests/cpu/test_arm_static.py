@@ -390,13 +390,13 @@ class LibraryInputs(unittest.TestCase):
         self.write('image', bytes.fromhex('90 eb 00 c3'))
         self.write('1.image', bytes.fromhex('90 c3'))
         images = self.parse([dict(self.row, entry=self.row['base'])])
-        parts = arm_prebuild.generate_images(self.root / 'program.hpp', self.root / 'image',
+        parts, _, _ = arm_prebuild.generate_images(self.root / 'program.hpp', self.root / 'image',
                                              BASE, BASE, False, (), {}, images)
         for index, base in enumerate((BASE, images[0].base)):
             directory = self.root / str(index)
             self.assertIn(directory / 'resumes.hpp', parts)
             self.assertIn(f'void r{base}(Machine&);', (directory / 'shared.hpp').read_text())
-            self.assertIn(f', r{base}}}', (directory / 'entries.inc').read_text())
+            self.assertIn(f'r{base}ERNS1_7MachineE'.encode(), (self.root / 'entries.o').read_bytes())
             resumes = (directory / 'resumes.hpp').read_text()
             assembly = (directory / 'resume_data.s').read_text()
             self.assertIn(f'void r{base}(Machine& m)', resumes)
@@ -417,12 +417,11 @@ class LibraryInputs(unittest.TestCase):
         images = self.parse([dict(self.row, entry=self.row['base'])])
         header = self.root / 'program.hpp'
         arm_prebuild.generate_images(header, self.root / 'image', BASE, BASE, False, (), {}, images)
-        self.assertTrue((self.root / '0/entries.inc').read_text())
+        self.assertIn('const Entry entries[2]', header.read_text())
         self.assertFalse((self.root / '1/resumes.hpp').exists())
         self.assertFalse((self.root / '1/resume_data.s').exists())
         self.assertEqual(list((self.root / '1').glob('*.bin')), [])
-        for name in ('entries.inc', 'spans.inc'):
-            self.assertEqual((self.root / '1' / name).read_bytes(), b'')
+        self.assertEqual((self.root / '1/spans.inc').read_bytes(), b'')
         self.assertIn(f"library_{images[0].base},", header.read_text())
         digest = ','.join(map(str, hashlib.sha256(code).digest()))
         self.assertIn(digest, (self.root / '1/program.hpp').read_text())

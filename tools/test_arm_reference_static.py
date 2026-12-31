@@ -46,6 +46,7 @@ class StaticReference(unittest.TestCase):
         counts = self.record(self.left, self.root)
         self.assertEqual([counts[k] for k in ('decoded', 'lowered', 'checked', 'ud2', 'sites')],
                          [3, 2, 1, 1, 2])
+        self.assertEqual(ref.read(self.left)['retained']['entries.o'], pre.digest(self.root / 'entries.o'))
         self.record(self.right)
         doc = ref.read(self.right)
         doc['revision'] = 'f' * 40
@@ -53,6 +54,20 @@ class StaticReference(unittest.TestCase):
         self.assertEqual(ref.compare(self.options)['status'], 'match')
         with self.assertRaises(FileExistsError):
             self.record(self.left)
+        for name in ('spans.bin', 'span_data.s', 'entries.o'):
+            path = self.root / name
+            data = path.read_bytes()
+            path.write_bytes(data[:-1])
+            with self.assertRaisesRegex(ref.Difference, 'retained (span|entries)'):
+                self.record(self.root / ('corrupt-' + name), self.root)
+            path.write_bytes(data)
+        obj = self.root / 'entries.o'
+        data = obj.read_bytes()
+        for key, offset in [('pc', 312), ('addend', 320), ('target', data.index(b'ERNS1_7MachineE'))]:
+            obj.write_bytes(data[:offset] + bytes([data[offset] ^ 1]) + data[offset+1:])
+            with self.assertRaisesRegex(ref.Difference, 'retained entries'):
+                self.record(self.root / ('corrupt-' + key), self.root)
+        obj.write_bytes(data)
         owner = self.root / 'program.hpp'
         owner.write_text(owner.read_text().replace('  {0x', '  {0y', 1))
         with self.assertRaisesRegex(ref.Difference, 'retained owner'):

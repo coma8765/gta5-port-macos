@@ -1,5 +1,9 @@
 # Second-title validation protocol
 
+> **Original two-title protocol.** For current evidence and the difference
+> between a generated A → B → A check and a live run, see
+> [project status](../../../STATUS.md#what-works-in-the-code).
+
 The [game unification plan](../game-unification/PLAN.md) owns implementation order and acceptance. Use this checklist to collect evidence for an additional title. A second title can be inspected in parallel with shared platform work.
 
 **Baseline** · `1d0fa82` · Planning only · Second title and version pending
@@ -12,7 +16,7 @@ For the fastest first attempt, choose a small offline single-player game with a 
 
 ## 1. Establish the gap before writing a new launcher
 
-Use a local authorized application directory or a source image supported by the existing content reader. Keep originals read-only. Keep private reports, captures, cache files and game content outside Git. Follow [the project guidance](../../SECURITY.md).
+Use a local authorized application directory or a source image supported by the existing content reader. Keep originals read-only. Keep private reports, captures, cache files and game content outside Git. Follow [the project guidance](../../../SECURITY.md).
 
 Build the static inspection tool from the same revision for both applications. Use the [build prerequisites](../../../../README.md#build-and-test). Set `SOURCE_A`, `SOURCE_B` and an absolute private output directory `PRIVATE` before running these commands from the repository root.
 

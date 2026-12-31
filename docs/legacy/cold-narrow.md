@@ -1,6 +1,6 @@
 # Byte and word MOV in the cold owner
 
-The existing cold opt-in lowers memory and register forms of 88 and 8A,
+The first-touch compiler lowers memory and register forms of 88 and 8A,
 and 66-prefixed 89 and 8B with a 16-bit operand. Address and segment
 overrides, repeated prefixes and 66 followed by REX.W stay checked.
 Any REX on a byte operation selects the low byte. Without REX, fields

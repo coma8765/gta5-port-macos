@@ -1,6 +1,9 @@
 # Experimental static regions in the continuous FEX dispatcher
 
-The static backend is disabled by default. A normal build includes no generated guest instructions. The optional bridge runs on the single engine owner and shares the checked dispatcher's current integer register bank, remaining budget, cancellation flag and stop addresses. Every entry validates its executable spans. Code mismatch, unrecognized PCs, missing permissions, executable data, partial backing or a cross-page operand leave the current instruction to the regular checked path. The dispatcher keeps all already retired instructions. Unsupported nodes end a region.
+The [current static launcher](../architecture/STATIC_COMPILATION_ARCHITECTURE.md)
+uses a separate generated ARM64 worker. This older FEX experiment used
+`PS5_FEX_STATIC_HEADER`, which [CMake](../../src/cpu/targets.cmake) excludes
+from static launch and first-touch compilation. The optional bridge runs on the single engine owner and shares the checked dispatcher's current integer register bank, remaining budget, cancellation flag and stop addresses. Every entry validates its executable spans. Code mismatch, unrecognized PCs, missing permissions, executable data, partial backing or a cross-page operand leave the current instruction to the regular checked path. The dispatcher keeps all already retired instructions. Unsupported nodes end a region.
 
 This is an experimental integer subset. It supports direct branches, direct calls, returns, register push/pop, selected integer moves, address arithmetic and comparisons. It does not implement memory read-modify-write, SIMD, floating point, indirect CALL/JMP, or all x86 encodings. Compilation of a seed can yield only a prefix. Linked CALL pushes the guest return address. RET reads a checked stack slot and requires an executable destination. The generated branch compares that actual PC against compiled continuations. A different executable return leaves the region with the actual PC. No guest value is invoked as a host pointer.
 
@@ -25,12 +28,17 @@ python3 -B tools/fex_regions_aot.py --profile "$REDUCED" --fde "$FDE_TSV" \
 
 The default profile filter retains graphs with a supported back edge or direct call and a return candidate. Use --all to inspect shorter candidates. The instruction cap applies per root. The compiler chooses the larger graph when an entry is shared. The runtime cache stores only a lookup hint. Relocating or updating an image may require regenerating the header. A mismatched span cannot authorize execution.
 
-Pass the additional CMake option `-DPS5_FEX_STATIC_HEADER="$PRIVATE/regions.hpp"` in a separate private Release build and rebuild the runner. Leave PS5_FEX_EXPERIMENT_REGIONS unset or set it to 0 for control runs. Set PS5_FEX_CONTINUOUS=1 and PS5_FEX_PRIMARY=1. Use the checked JIT without plan cache, training, N0, coverage diagnostics or the separate inversion experiment.
+The original private build used `-DPS5_FEX_STATIC_HEADER="$PRIVATE/regions.hpp"`
+and checked continuous primary FEX with plan cache, training, N0, coverage
+and inversion disabled.
 
 ## Verify before measuring
 
-1. Run tools/fex_bench.py using a scored same-input Unicorn reference, the workload's own marker and dispatch band, and PS5_FEX_EXPERIMENT_REGIONS=shadow. The generated code predicts on private integer registers with a byte overlay. FEX executes live. Each positive prediction checks the actual retired count, RIP, 16 GPRs, six arithmetic flags and predicted memory writes. Refill or cancellation can cause a shorter return, which is re-predicted at the exact prefix. Unsupported mismatches abort verification. Shadow results go to static-shadow.json and cannot be scored as speed measurements. This does not check all guest memory or prove every entry was reached.
-2. Compare off, native, native, off in separate processes using the same binary and flags. PS5_FEX_EXPERIMENT_REGIONS=native enables real execution. Use --counters-only to measure CPU and frame time with the detailed clocks disabled. Include all frames in the steady window. Compare the scored folders with `python3 -B tools/fex_compare.py "$ORACLE" "$SHADOW" "$A1" "$B1" "$B2" "$A2"`. The comparison is strict about work counters, so investigate any changed FEX/fallback routing independently.
+[The former runner](../../tools/fex_bench.py) now reads logs offline. These
+checks describe its historical reports.
+
+1. The shadow run used a scored same-input Unicorn reference, the workload's marker and dispatch band, and `PS5_FEX_EXPERIMENT_REGIONS=shadow`. The generated code predicts on private integer registers with a byte overlay. FEX executes live. Each positive prediction checks the actual retired count, RIP, 16 GPRs, six arithmetic flags and predicted memory writes. Refill or cancellation can cause a shorter return, which is re-predicted at the exact prefix. Unsupported mismatches abort verification. Shadow results go to static-shadow.json and cannot be scored as speed measurements. This does not check all guest memory or prove every entry was reached.
+2. The original order was off, native, native, off in separate processes using the same binary and flags. `PS5_FEX_EXPERIMENT_REGIONS=native` enabled real execution. Counters-only runs disabled detailed clocks and included all frames in the steady window. Compare the scored folders with `python3 -B tools/fex_compare.py "$ORACLE" "$SHADOW" "$A1" "$B1" "$B2" "$A2"`. The comparison is strict about work counters, so investigate any changed FEX/fallback routing independently.
 3. Inspect exercised and charges before interpreting a speed comparison. An incompatible image may show zero work. Timed native FEX_STATIC ticks_ns includes candidate lookup, validation, execution and integer flag transfers. It excludes the outer dispatcher and later FEX reentry. Only whole-engine and frame comparisons include all transition effects. The existing native counter pools FEX and compiler work. The fex_ns clock by itself omits static execution.
 
 FEX_STATIC records frame number, mode and cumulative chunks, charges, direct call edges, matched return edges, checked chunks, partial checks, declines and nanoseconds. Counts for linked edges include the transfer instruction even if the budget ends exactly there. FEX_STATIC_TOTAL repeats chunks, charges and checks at shutdown.

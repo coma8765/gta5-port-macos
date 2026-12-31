@@ -432,13 +432,18 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
     # block with an observed cut. Never publish intervening bytes or gaps.
     shared_resume = f'r{base}' if units else None
     compact = units.compact if units else ()
-    entrypoints, split_blocks = {}, set()
-    for pc, seq in blocks.items():
-        entrypoints[pc] = f'b{pc}'
-        if len(seq) > 1 and (resume_all or any(i.address in observed for i, *_ in seq[1:])):
-            split_blocks.add(pc)
-            for i, *_ in seq[1:]:
-                entrypoints[i.address] = shared_resume or f'r{pc}'
+    linked = units is not None and units.entries is not None
+    if linked:
+        units.entries.add(base, size, blocks, compact)
+        split_blocks = {pc for pc, seq in blocks.items() if len(seq) > 1}
+    else:
+        entrypoints, split_blocks = {}, set()
+        for pc, seq in blocks.items():
+            entrypoints[pc] = f'b{pc}'
+            if len(seq) > 1 and (resume_all or any(i.address in observed for i, *_ in seq[1:])):
+                split_blocks.add(pc)
+                for i, *_ in seq[1:]:
+                    entrypoints[i.address] = shared_resume or f'r{pc}'
     if warm is not None:
         if warm_fallback_only:
             warm = [pc for pc in warm if pc not in entrypoints]
@@ -454,14 +459,28 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         yield '#define PS5_ARM_DATA_OFFSETS 1'
     if units:
         units.stream = units.owner
-    for j, (pc, data) in enumerate(spans):
-        yield f'static constexpr uint8_t bytes_{pc if combined else j}[] = {{' + ','.join(map(str, data)) + '};'
+    payload = None
+    if units and units.table_directory is not None:
+        if spans:
+            import arm_spans
+            payload = arm_spans.write(units.table_directory, base, spans)
+            units.span_data.append(payload)
+            yield f'extern "C" const uint8_t {payload.symbol}[{payload.size}];'
+    else:
+        # Standalone fixtures have no assembly step.
+        for j, (_, data) in enumerate(spans):
+            yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
     if combined:
         units.stream = units.spans
     else:
         yield 'static constexpr Span spans[] = {'
+    offset = 0
     for j, (pc, data) in enumerate(spans):
-        yield f'  {{{literal(pc)}, bytes_{pc if combined else j}}},'
+        if payload:
+            yield f'  {{{literal(pc)}, {{{payload.symbol}+{offset}, {len(data)}}}}},'
+            offset += len(data)
+        else:
+            yield f'  {{{literal(pc)}, bytes_{j}}},'
     if combined:
         units.stream = units.owner
     else:
@@ -668,13 +687,10 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
     mark('data')
     if units:
         units.stream = units.owner
-    if combined:
-        units.stream = units.entries
-    else:
+    if not linked:
         yield 'static constexpr Entry entries[] = {'
-    for pc, target in entrypoints.items():
-        yield f'  {{{literal(pc)}, {target}}},'
-    if not combined:
+        for pc, target in entrypoints.items():
+            yield f'  {{{literal(pc)}, {target}}},'
         yield '};'
     if units and (split_blocks or compact):
         from arm_resume import Resumes

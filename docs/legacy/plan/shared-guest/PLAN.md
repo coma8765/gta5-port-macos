@@ -1,5 +1,9 @@
 # Qualifying a third application on the unified runtime
 
+> **Historical proposal.** The named workload and proposed milestones
+> do not establish compatibility. Check [reported results](../../../STATUS.md#reported-results)
+> and use [AGENTS.md](../../../../AGENTS.md) for current work.
+
 The private workload is GTA VI. Production behavior must be derived from the guest ABI, metadata, capabilities and submitted work. Never select a handler by title, digest, address, archive name or frame number. Keep private images, logs and input scripts outside Git.
 
 ## First visible frame on the unified runtime

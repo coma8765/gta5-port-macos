@@ -1,19 +1,13 @@
 # Static compilation after selection
 
-Build a macOS arm64 Release tree with Unix Makefiles, patched FEX,
-Unicorn, Python with Capstone, BUILD_TESTING, PS5_CPU, PS5_FEXCORE,
-PS5_FEX_CHECKED_IR and PS5_ARM_STATIC_LAUNCH enabled. Disable PS5_CPU_AUTO_PGO.
-Keep the build tree and compiler installed. This is a developer build.
+**Historical experiments.** The [static build and launch guide](../architecture/STATIC_COMPILATION_ARCHITECTURE.md#selection-and-launch)
+supersedes the original setup. The current helper prepares one signed worker
+for the selected executable and eligible libraries. It uses no training
+trace. For a linked program generated from a trace, see
+[pretrained ARM64 programs](../architecture/PRETRAINED.md).
+Use the [cold build audit](../architecture/COLD_BUILD_AUDIT.md) for new
+measurements. The experiments below record earlier configurations.
 
-```sh
-cmake --build "$BUILD" --target ps5_ui ps5_live ps5_native_text
-python3 -B tools/arm_prebuild.py --build-dir "$BUILD" --source "$GAME" --launch --auto
-```
-
-For the picker set PS5_EXPERIMENT_ARM_STATIC=1 before launching the UI.
-The helper prepares one selected image and replaces itself with a signed
-worker. Omitting --launch prepares and prints the worker path. The private
-.arm-static directory under the build holds signed workers and metadata.
 The helper compiles the owner tables and dispatcher alongside two to 24
 ordinary units per image. Adjacent blocks stay together and each graph
 keeps its entry wrappers. A separate unit per image shares compiled

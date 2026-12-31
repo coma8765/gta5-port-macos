@@ -176,7 +176,7 @@ def relocate(original, build):
 def check_compile(approved, command, header):
     cc, _, macro = approved
     expected = cc.copy()
-    if header.name == 'resume_data.s':
+    if header.name in ('span_data.s', 'resume_data.s'):
         expected[cc.index(macro)] = '-Qunused-arguments'
         expected[cc.index(str(SOURCE))] = header.name
     else:

@@ -1,6 +1,6 @@
 # Read-only memory comparisons (#1165)
 
-The opt-in compiler lowers CMP m16 or m32 with an immediate (81 /7
+The first-touch compiler lowers CMP m16 or m32 with an immediate (81 /7
 or 83 /7), CMP m32,r32 (39) and CMP r32,m32 (3B). The short immediate
 is sign-extended to the operand width. RIP-relative addresses use the
 end of the entire instruction, including the immediate. Unsupported

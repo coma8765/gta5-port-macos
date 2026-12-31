@@ -1,5 +1,9 @@
 # CPU path through a gameplay frame
 
+> **Earlier frame trace.** The diagram follows the measured scheduling
+> configuration. Trace current selection, dispatch and presentation in the
+> [shared session](../architecture/README.md#from-selection-to-display).
+
 See [launch policy](arm-native.md). Generated primary launches always enable ARM native execution and the combined runtime. The live launcher prepares the image under
 a finite limit. The diagrams below describe the admitted path at GPU lag one.
 Labels in parentheses name the measured fields in [the outer clock](../../tools/arm_outer_clock.py).

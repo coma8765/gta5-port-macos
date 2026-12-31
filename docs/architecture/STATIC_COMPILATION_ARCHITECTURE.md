@@ -58,7 +58,7 @@ The [Prepare button](../../apps/macos/StartupModes.hpp) checks the session
 layout without running guest code. **Launch** requests the signed worker.
 A [profile-guided build](README.md#how-the-arm64-code-is-prepared) uses a
 separate build directory. Static launch excludes prelinked program headers
-and the [static generator](../../tools/arm_native.py#L765-L776) rejects
+and the [static generator](../../tools/arm_native.py#L781-L792) rejects
 training traces.
 
 The initial build links an [empty program registry][unbound]. Two entry
@@ -150,6 +150,13 @@ compare compiler changes separately from timed worker preparation.
    Unreachable bytes can remain gaps. Explicit diagnostic limits and the
    independent seed, provider and round limits can still stop discovery.
 
+   [Callback discovery](../../tools/arm_pointers.py) follows the declared
+   import kind to its argument register within one row. The final stable
+   pass keeps each distinct kind, target and call site in the target row's
+   `callbacks` tuple. Both offsets are relative to that image's RX base.
+   Older register-only slots still propose starts without typed evidence.
+   These records grant no permission to dispatch or specialize a callback.
+
    The worker and offline analyzer share a [strict relative switch
    recognizer][switches]. An unsigned guard, a low-bit mask or a zero-extended
    byte must bound the index. All slots must fit in one read-only range and
@@ -201,13 +208,28 @@ compare compiler changes separately from timed worker preparation.
    compilation unit, with 2 to 24 units per image. It rotates groups of up
    to 128 adjacent blocks across units and keeps graph wrappers together.
    The [owner unit][combined] combines the images' address tables and
-   descriptors into a single program.
+   descriptors into a single program. For each image with native spans,
+   the [generator](../../tools/arm_spans.py) streams their bytes in guest
+   address order into a private payload. The typed `Span` table pairs each
+   guest PC with a pointer and length into that image's payload. Gaps take
+   no storage.
+
+   The [entry writer](../../tools/arm_entries.py) produces one ARM64
+   Mach-O object in image address order. Each 16-byte record has the exact
+   guest instruction PC and an unsigned pointer relocation. Dedicated
+   heads refer to their generated block function. Compact heads and interior
+   PCs refer to the shared resume function of their own image. The owner
+   checks the C++ layout and calling convention and declares the exact
+   extent of the external `Entry` array. Standalone headers still include
+   their tables so they can compile without a separate link input.
 4. **Build the worker.** [`compile_worker`][compile] reuses the CMake
    compile command for `arm_native.cpp`, substituting each generated
    header for `PS5_ARM_NATIVE_HEADER`. After the C++ jobs finish, it
-   assembles one Mach-O data object per image with resume tables. Each
+   assembles each image's span bytes and optional resume tables as
+   separate Mach-O objects with private symbols. Each
    `.incbin` reads a file in that image's private staging directory.
-   The helper links the resulting objects
+   The helper checks the entry object against its generation digest and
+   links it with the compiled and assembled objects
    ahead of the unbound archive member, applies an ad hoc signature with
    the project entitlements and verifies the signature.
 
@@ -326,14 +348,14 @@ An Automatic session may never reach a profiling report. Setting
 [ci]: ../../.github/static-build.sh#L7-L20
 [local]: ../../apps/macos/CMakeLists.txt#L23-L34
 [unbound]: ../../src/cpu/static_unbound.hpp#L1-L8
-[main]: ../../tools/arm_prebuild.py#L622-L718
+[main]: ../../tools/arm_prebuild.py#L657-L753
 [inspect]: ../../apps/macos/SourceSession.mm#L47-L64
 [standby]: ../../apps/macos/Runner.mm#L74-L99
 [request]: ../../apps/macos/Runner.mm#L150-L172
 [pin]: ../../src/runtime/selected_executable.hpp#L41-L56
 [extract-error]: ../../tools/arm_prebuild.py#L55-L59
 [verify]: ../../experiments/live/scoped_live.cpp#L2003-L2018
-[prepare]: ../../tools/arm_prebuild.py#L565-L619
+[prepare]: ../../tools/arm_prebuild.py#L600-L654
 [extract]: ../../src/cli/native_text.cpp#L90-L108
 [ranges]: ../../src/runtime/native_text.hpp#L23-L102
 [seeds]: ../../src/runtime/native_seeds.hpp#L12-L69
@@ -341,24 +363,24 @@ An Automatic session may never reach a profiling report. Setting
 [manifest]: ../../tools/arm_prebuild.py#L155-L193
 [fingerprint]: ../../tools/arm_prebuild.py#L98-L112
 [library-id]: ../../tools/arm_prebuild.py#L140-L153
-[valid]: ../../tools/arm_prebuild.py#L404-L416
+[valid]: ../../tools/arm_prebuild.py#L413-L446
 [discover]: ../../tools/arm_static.py#L67-L238
-[providers]: ../../tools/arm_prebuild.py#L311-L323
+[providers]: ../../tools/arm_prebuild.py#L312-L324
 [switches]: ../../tools/arm_switches.py
 [inventory]: ../../tools/arm_native.py#L145-L210
 [lower]: ../../tools/arm_native.py#L33-L56
 [graphs]: ../../tools/native_graph.py#L228-L245
 [profit]: ../../tools/native_graph.py#L286-L310
-[required]: ../../tools/arm_native.py#L933-L937
-[library-rule]: ../../tools/arm_native.py#L867-L876
+[required]: ../../tools/arm_native.py#L949-L953
+[library-rule]: ../../tools/arm_native.py#L883-L892
 [compact]: ../../tools/arm_prebuild.py#L196-L261
-[units]: ../../tools/arm_prebuild.py#L264-L308
-[entries]: ../../tools/arm_native.py#L430-L441
-[resume-unit]: ../../tools/arm_native.py#L679-L685
+[units]: ../../tools/arm_prebuild.py#L264-L309
+[entries]: ../../tools/arm_native.py#L430-L446
+[resume-unit]: ../../tools/arm_native.py#L695-L701
 [resume]: ../../tools/arm_resume.py#L149-L249
 [tables]: ../../tools/arm_resume.py#L46-L64
-[combined]: ../../tools/arm_prebuild.py#L356-L401
-[compile]: ../../tools/arm_prebuild.py#L491-L562
+[combined]: ../../tools/arm_prebuild.py#L356-L410
+[compile]: ../../tools/arm_prebuild.py#L521-L597
 [launch]: ../../experiments/live/main.cpp#L386-L431
 [admission]: ../../experiments/live/scoped_live.cpp#L672-L684
 [validation]: ../../src/cpu/arm_native.cpp#L919-L968

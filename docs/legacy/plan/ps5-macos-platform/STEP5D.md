@@ -50,7 +50,7 @@ oracle for the generated guest.
 
 ## Bounded result for `_init_env`
 
-Build in Release and use the [local runner](../../../../README.md#steps-5c-and-5d-bounded-startup)
+Build in Release and use the [archived runner instructions](https://github.com/coma8765/gta5-port-macos/blob/5480f529554a49bb7cf7254f38786ee73171c4166cbcbfbcdd912658613afeda/README.md#steps-5c-and-5d-bounded-startup)
 with `--execute-init-env`. The original `--execute` mode keeps its first-call stop.
 The new mode checks the protected definition, reserves the byte after its trap for
 an original RET stub and checks the second PLT slot before entry. Neither the

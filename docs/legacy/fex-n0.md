@@ -2,7 +2,16 @@
 
 N0 records the order of admitted checked blocks in a single-owner diagnostic build. Use only authorized local inputs. Run in a fresh private directory. The site table contains guest code and addresses. All intermediate files, binaries, logs and private graphs must remain out of Git. A 120-frame run can consume over 1.7 GB. Use a separate FEX prefix because this changes a virtual interface and generated code. Default builds omit the extension.
 
-Build a fresh Release runner with the checked continuous FEX configuration from docs/legacy/fexcore.md. Enable PS5_FEX_BUILD_N0=1 before running experiments/fex/build.sh. Use the prefix-polling 1,024-charge primary mode with detailed timers, packed budgets, no plan cache and no other profiling. Set PS5_FEX_N0=1 only for the diagnostic launch via tools/fex_bench.py. Supply a matched scored Unicorn reference. Set --load, --skip, --frames, --marker and --dispatches for the selected replay. The launcher passes the preceding frame and inclusive final frame as PS5_FEX_N0_BEGIN and PS5_FEX_N0_END. Both are required for direct launches. It logs FEX_N0 and writes n0.json in place of gameplay.json. Never score diagnostic timing against an ordinary launch.
+[Live launch](../../experiments/live/arm_launch.hpp) now rejects `PS5_FEX_N0=1`.
+[The former runner](../../tools/fex_bench.py) reads logs offline. For an
+existing profile see [pretrained ARM64 programs](../architecture/PRETRAINED.md).
+
+The original experiment enabled `PS5_FEX_BUILD_N0=1` in a separate FEX
+prefix. It used primary prefix polling, 1,024 charges, detailed timers,
+packed budgets, no plan cache and a matched Unicorn control. The runner
+set `PS5_FEX_N0_BEGIN` to the preceding frame and `PS5_FEX_N0_END` to the
+inclusive final frame. It logged `FEX_N0` and wrote `n0.json`. Exclude
+diagnostic timing from ordinary launch comparisons.
 
 The private n0-sites.tsv contains consecutive zero-based publication IDs, decimal guest PC, decoded instruction count and hex bytes. Each little-endian n0-N.bin word is an ID in bits 9–31, the first-block marker of an ExecuteThread call in bit 8, and the actual executed prefix length in bits 0–7. The per-call n0-N.ns streams contain uint64 nanoseconds from ExecuteThread. The adapter checks the independent cursor against Entered and charges full linked predecessors, then assigns the remainder to the final block. An admitted block can retire zero. Runs with discrepant counters, excess lengths or nonstandard limits must be investigated.
 

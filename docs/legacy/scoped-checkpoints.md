@@ -1,7 +1,9 @@
 # Scoped guest checkpoints
 
 > **Archived instructions**
-> The reference-engine archives and stop-on-save commands below are historical. Current checkpoints require a matching static worker and `--auto --native-checkpoint`. Saving continues execution. See the [current launcher instructions](../../README.md#reproduce-the-experiments).
+> Use [Runtime validation and checkpoints](../testing/RUNTIME.md) for current
+> Automatic launches, supported save triggers and a generated restore check.
+> The older reference-engine commands and failure search below are historical.
 
 Use a local Release build of `ps5_live` with Unicorn 2.1.4 on Apple silicon.
 Use a fresh output path outside the repository. Treat the file as private game

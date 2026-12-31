@@ -1,5 +1,9 @@
 # Execution experiments and performance diagnosis
 
+> **Earlier CPU comparisons.** Launch this title through
+> [Automatic](../../../architecture/README.md). The historical engine
+> choices below describe experiments on specific revisions.
+
 Use this guide with [the MVP plan](PLAN.md). Keep the current checked launch path operational while testing faster alternatives. A candidate can earn a performance comparison only for workloads on which it produces equivalent guest results.
 
 ## D1. Compare three execution paths

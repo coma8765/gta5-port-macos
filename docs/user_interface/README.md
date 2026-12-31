@@ -84,7 +84,7 @@ session are different observations. See [restart checks](SHADERS.md#cold-launch-
 | `static_preparation_unavailable` | Verify the static build option, local Python environment and build tree. |
 | **Source changed. Open it again.** | Repeat [inspection](../../apps/macos/README.md#source-selection) against the intended source. |
 | A shader tool or index error | Follow the [compiler diagnostics](SHADERS.md#diagnose-a-miss). |
-| An unsupported operation or launch limit | Record the first blocking reason and revision. Keep private paths, captures and logs out of [public reports](../legacy/SECURITY.md). |
+| An unsupported operation or launch limit | Record the first blocking reason and revision. Keep private paths, captures and logs out of [public reports](../SECURITY.md). |
 
 ## Try the controls without a game
 
@@ -117,3 +117,7 @@ run=$(mktemp -d) &&
 
 For headless decoding and diagnostics, build `ui_replay_test` and run
 `macos.replay` with [CTest](../testing/README.md).
+
+For a directory of ordered submissions, use the
+[GPU replay guide](../testing/GPU_REPLAY.md). It includes a generated
+frame and explains how to compare render results.

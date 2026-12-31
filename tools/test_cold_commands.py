@@ -70,7 +70,7 @@ ZLIB_LIBRARY_RELEASE:FILEPATH={zlib}
         self.assertIn('-O3', cc)
         self.assertNotIn('@release.rsp', cc)
         objects = []
-        for name in ('program.hpp', 'image0.hpp', 'resumes.hpp', 'resume_data.s'):
+        for name in ('program.hpp', 'image0.hpp', 'resumes.hpp', 'span_data.s', 'resume_data.s'):
             header = self.attempt / name
             obj = header.with_suffix('.o')
             command = cc.copy()
