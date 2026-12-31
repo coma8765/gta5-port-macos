@@ -101,7 +101,7 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
                    op.kind == K::FloatInlineConstant;
         };
         auto save = [&](std::string value) {
-            require(((i.rawWords[0] >> 16) & 127) == dst && (dst <= 101 || dst == 106 || dst == 107) &&
+            require(((i.rawWords[0] >> 16) & 127) == dst && dst < literals.size() &&
                     (dst < saved || dst > saved+1));
             sm.invalidate(dst);
             masks[dst & ~1u].clear();
@@ -159,6 +159,7 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
             }
             require((i.rawWords[0] >> 8) == 0xbefc03 && result.m0 == 128 &&
                     i.source0.kind == K::ScalarRegister && sm.interpolation_input(i.source0.reg));
+            sm.descriptor_boundary(i.source0.reg);
             result.m0 = i.source0.reg;
             break;
         case O::SMovkI32:
@@ -203,6 +204,16 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
         case O::VInterpP1F32: case O::VInterpP2F32: case O::VInterpMovF32:
             inputs.interpolate(i,result,require);
             break;
+        case O::ImageLoad:
+        case O::BufferLoadDword: case O::BufferLoadDwordx2: case O::BufferLoadDwordx3:
+        case O::BufferLoadDwordx4: case O::BufferLoadFormatX: case O::BufferLoadFormatXyzw: {
+            auto get = [&](unsigned r){ return inputs.get(r,require); };
+            auto put = [&](unsigned r, auto x){ inputs.put(r,std::move(x),require); };
+            if (i.op == O::ImageLoad) inputs.image_load(i,result,body,sm,get,put,require);
+            else inputs.buffer_load(i,result,body,sm,get,put,require);
+            break;
+        }
+        case O::ImageGather4Lz: case O::ImageGather4LzO:
         case O::ImageSample: case O::ImageSampleLz:
             inputs.sample(i,result,body,wqm,sm,require);
             break;
@@ -406,11 +417,9 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
         default: require(false);
         }
         pc += 4*i.wordCount;
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) == "unsupported scalar memory dataflow")
-            throw std::runtime_error("unsupported pixel scalar dataflow at byte " + std::to_string(pc) +
-                                     " (RDNA op " + std::to_string(opcode) + ")");
-        throw;
+    } catch (const ScalarMemory::DataflowError&) {
+        throw std::runtime_error("unsupported pixel scalar dataflow at byte " + std::to_string(pc) +
+                                 " (RDNA op " + std::to_string(opcode) + ")");
     }
     require(ended);
     result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
@@ -456,6 +465,7 @@ inline uint pack_rtz(uint bits) {
         if (!args.empty()) args += ", ";
         args += "constant uint* user_data [[buffer(" + std::to_string(result.user_slot) + ")]]";
     }
+    inputs.buffers(result,args,require);
     if (quad) {
         if (!args.empty()) args += ", ";
         args += "uint lane [[thread_index_in_quadgroup]]";

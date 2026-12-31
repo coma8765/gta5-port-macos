@@ -1,5 +1,5 @@
 #pragma once
-#include "archive_bindings.hpp"
+#include "archive_vector_memory.hpp"
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -28,7 +28,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
     std::string params_msl = "uint id [[vertex_id]], uint inst [[instance_id]]";
     std::string msl;
     std::string result;
-    std::vector<Read> reads;
+    MetalStage stage;
+    VectorMemory vm;
     bool pending = false;
     ScalarMemory sm(8);
     std::array<std::string, 108> literals{}, masks{};
@@ -61,7 +62,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         return (a.kind == K::IntegerInlineConstant || a.kind == K::LiteralConstant) && a.value == n;
     };
     auto reg = [&](Arg a) -> std::string& {
-        check(a.kind == K::VectorRegister && a.reg < vgpr.size());
+        check(a.kind == K::VectorRegister && a.reg < vgpr.size() && !vm.pending[a.reg]);
         return vgpr[a.reg];
     };
     auto read = [&](Arg a) {
@@ -73,7 +74,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         return reg(a);
     };
     auto as_float = [&](Arg a) { return "as_type<float>(" + read(a) + ")"; };
-    for (const auto& i : program.instructions) {
+    for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         check(i.programCounter == pc && phase != finished && !i.clampResult && i.unsupportedReason.empty());
         const auto &a = i.source0, &b = i.source1, &c = i.source2, &d = i.destination;
@@ -162,16 +163,34 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
             check(phase == body && a.kind == K::ScalarRegister && !(a.reg & 1) &&
                   !(i.rawWords[0] & 0x3e000u) && (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
             const bool buffer = i.op >= SBufferLoadDword && i.op <= SBufferLoadDwordx16;
-            sm.load(reads, params_msl, buffer, a.reg, physical(d), i.dataDwordCount, i.memoryOffset);
+            sm.load(stage.reads, params_msl, buffer, a.reg, physical(d), i.dataDwordCount, i.memoryOffset);
             for (unsigned j = 0; j < i.dataDwordCount; ++j) overwrite(physical(d)+j);
             pending = true;
             break;
         }
+        case ImageLoad:
+        case BufferLoadDword: case BufferLoadDwordx2: case BufferLoadDwordx3:
+        case BufferLoadDwordx4: case BufferLoadFormatX: case BufferLoadFormatXyzw: {
+            check(phase == body);
+            auto get = [&](unsigned r) {
+                check(r < vgpr.size() && !vm.pending[r] && !vgpr[r].empty());
+                return vgpr[r];
+            };
+            auto put = [&](unsigned r, auto x) {
+                check(r < vgpr.size() && !vm.pending[r]);
+                vgpr[r] = std::move(x);
+            };
+            if (i.op == ImageLoad) vm.image_load(i,stage,msl,sm,get,put,check);
+            else vm.buffer_load(i,stage,msl,sm,get,put,check);
+            break;
+        }
         case SWaitcnt:
-            if (phase == body && pending) {
-                check(immediate(a, 0xc07f));
-                pending = false;
-                sm.wait();
+            if (phase == body && (pending || vm.issued != vm.retired)) {
+                if (!(i.rawWords[0] & 0x3f00u)) {
+                    pending = false;
+                    sm.wait();
+                }
+                vm.wait((i.rawWords[0] & 15u) | ((i.rawWords[0] >> 10) & 48u));
                 break;
             }
             check(phase == exported && immediate(a, 0xff0f)); // expcnt(0)
@@ -258,8 +277,13 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         }
         }
         pc += i.wordCount * 4;
+    } catch (const ScalarMemory::DataflowError&) {
+        throw std::runtime_error("unsupported vertex scalar dataflow at byte " + std::to_string(pc) +
+                                 " (RDNA op " + std::to_string(opcode) + ")");
     }
-    check(phase == finished && !pending);
+    check(phase == finished && !pending && vm.issued == vm.retired);
+    vm.textures(stage,params_msl);
+    vm.buffers(stage,params_msl,check);
     std::string source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (params) {
         source += "struct ArchiveVertexOut {\n    float4 pos [[position]];\n" + fields +
@@ -267,7 +291,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         result = "ArchiveVertexOut{" + result + attributes + "}";
     } else source += "vertex float4 ";
     source += "archive_vertex(" + params_msl + ") {\n" + msl + "    return " + result + ";\n}\n";
-    MetalStage stage{std::move(source), std::move(reads)};
+    stage.source = std::move(source);
     stage.varyings = varying_masks;
     return stage;
 }

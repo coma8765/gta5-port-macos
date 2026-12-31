@@ -101,11 +101,30 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
     }
     const auto vertex_buffers = archive_graphics::bind(vs.reads, vertex_user, memory);
     const auto pixel_buffers = archive_graphics::bind(ps.reads, pixel_user, memory);
-    std::vector<ImageView> images;
+    auto indexed = [&](const MetalStage& stage, const auto& buffers, const auto& users) {
+        std::vector<BufferView> views;
+        for (const auto& request : stage.buffers) {
+            auto words = descriptor<4>(request.descriptor, stage.reads, buffers, users);
+            views.push_back(indexed_view(request, words, memory));
+        }
+        return views;
+    };
+    const auto vertex_indexed = indexed(vs, vertex_buffers, vertex_user);
+    const auto pixel_indexed = indexed(ps, pixel_buffers, pixel_user);
+    std::vector<ImageView> vertex_images, images;
+    for (const auto& sample : vs.samples) {
+        if (sample.volume || !sample.load) throw Error{"unsupported_vertex_texture", draw.offset};
+        const auto image = descriptor<8>(sample.image, vs.reads, vertex_buffers, vertex_user);
+        vertex_images.push_back(resolve_image_load(image, memory));
+    }
     for (const auto& sample : ps.samples) {
         // The archive uploader currently constructs only 2D textures.
         if (sample.volume) throw Error{"unsupported_volume_binding", draw.offset};
         const auto image = descriptor<8>(sample.image, ps.reads, pixel_buffers, pixel_user);
+        if (sample.load) {
+            images.push_back(resolve_image_load(image, memory));
+            continue;
+        }
         const auto sampler = descriptor<4>(sample.sampler, ps.reads, pixel_buffers, pixel_user);
         images.push_back(resolve_image(image, sampler, memory));
     }
@@ -155,22 +174,47 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
                 [encoder setFragmentBuffer:buffer offset:0 atIndex:slot];
             }
         }
-        for (size_t slot = 0; slot < images.size(); ++slot) {
-            const auto& view = images[slot];
+        auto bind_indexed = [&](const MetalStage& stage, const auto& views, bool vertex_stage) {
+            for (size_t n = 0; n < views.size(); ++n) {
+                const auto& b = stage.buffers[n];
+                const auto& view = views[n];
+                const Word shape[]{view.stride / 4, view.records};
+                auto buffer = [device newBufferWithBytes:view.bytes.data() length:view.bytes.size()
+                                                  options:MTLResourceStorageModeShared];
+                if (!buffer) throw Error{"graphics_buffer", draw.offset};
+                if (vertex_stage) {
+                    [encoder setVertexBuffer:buffer offset:0 atIndex:b.slot];
+                    [encoder setVertexBytes:shape length:sizeof(shape) atIndex:b.shape_slot];
+                } else {
+                    [encoder setFragmentBuffer:buffer offset:0 atIndex:b.slot];
+                    [encoder setFragmentBytes:shape length:sizeof(shape) atIndex:b.shape_slot];
+                }
+            }
+        };
+        bind_indexed(vs,vertex_indexed,true);
+        bind_indexed(ps,pixel_indexed,false);
+        auto upload = [&](const ImageView& view) {
             auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                         width:view.width height:view.height mipmapped:NO];
             desc.storageMode = MTLStorageModeShared;
             desc.usage = MTLTextureUsageShaderRead;
             auto texture = [device newTextureWithDescriptor:desc];
+            if (!texture) throw Error{"graphics_texture", draw.offset};
+            [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
+                         withBytes:view.bytes.data() bytesPerRow:view.row_bytes];
+            return texture;
+        };
+        for (size_t slot = 0; slot < vertex_images.size(); ++slot)
+            [encoder setVertexTexture:upload(vertex_images[slot]) atIndex:slot];
+        for (size_t slot = 0; slot < images.size(); ++slot) {
+            [encoder setFragmentTexture:upload(images[slot]) atIndex:slot];
+            if (ps.samples[slot].load) continue;
             auto state = [MTLSamplerDescriptor new];
             state.normalizedCoordinates = YES;
             state.minFilter = state.magFilter = MTLSamplerMinMagFilterNearest;
             state.sAddressMode = state.tAddressMode = MTLSamplerAddressModeClampToEdge;
             auto sampler = [device newSamplerStateWithDescriptor:state];
-            if (!texture || !sampler) throw Error{"graphics_texture", draw.offset};
-            [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
-                         withBytes:view.bytes.data() bytesPerRow:view.row_bytes];
-            [encoder setFragmentTexture:texture atIndex:slot];
+            if (!sampler) throw Error{"graphics_texture", draw.offset};
             [encoder setFragmentSamplerState:sampler atIndex:slot];
         }
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:draw.count];
