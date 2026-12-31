@@ -48,6 +48,37 @@ void lifetime(cpu::Engine& e) {
     rejects("invalid_exception_object", [&] { call(release, other); });
     const auto empty = call(create, 0);
     check(empty && empty != other && call(release, empty) == 71 && !objects.active());
+    const auto primary = call(create, 8);
+    cpu::Registers r{.fs=16, .rdi=primary, .rsi=32};
+    uint64_t token{};
+    auto transfer = [&](auto address) { token = address; };
+    ++r.fs;
+    rejects("invalid_guest_throw", [&] { objects.raise(r, heap, transfer); });
+    --r.fs;
+    r.rdx = 1;
+    rejects("unsupported_exception_destructor", [&] { objects.raise(r, heap, transfer); });
+    r.rdx = 0;
+    rejects("no_handler", [&] {
+        objects.raise(r, heap, [](auto) { throw std::runtime_error("no_handler"); });
+    });
+    check(!objects.handling(16) && !token);
+    objects.raise(r, heap, transfer);
+    check(objects.uncaught(16) && !objects.uncaught(32) && !call(current, 0));
+    rejects("unsupported_nested_guest_catch", [&] { objects.raise(r, heap, transfer); });
+    rejects("exception_still_caught", [&] { call(drop, primary); });
+    rejects("invalid_guest_begin_catch", [&] { objects.begin(r); });
+    r.rdi = token;
+    r.fs = 32;
+    rejects("invalid_guest_begin_catch", [&] { objects.begin(r); });
+    r.fs = 16;
+    rejects("invalid_guest_end_catch", [&] { objects.end(e.memory(), r, heap); });
+    check(objects.begin(r) == primary && !objects.uncaught(16) && objects.handling(16));
+    rejects("invalid_guest_begin_catch", [&] { objects.begin(r); });
+    check(!call(current, 0, 32) && call(current, 0) == primary);
+    objects.end(e.memory(), r, heap);
+    check(!objects.handling(16) && objects.active() && !call(current, 0));
+    rejects("invalid_guest_end_catch", [&] { objects.end(e.memory(), r, heap); });
+    check(call(drop, primary) == 71 && !objects.active());
     check(heap.owns(other, 32));
 }
 

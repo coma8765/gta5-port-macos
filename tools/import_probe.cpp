@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
                 const bool runtime = b.selected && b.selected->source == ProviderSource::runtime;
                 const bool terminal =
                     runtime && b.selected->identity.kind == SymbolKind::function &&
-                    (extended_terminal(b.value) || std::ranges::any_of(scoped_calls, [&](auto c) {
+                    (extended_terminal(b.value, &plan) || std::ranges::any_of(scoped_calls, [&](auto c) {
                          return c.terminal && c.pc == b.value;
                      }));
                 const bool bound = b.decision == BindingDecision::bound && b.selected &&

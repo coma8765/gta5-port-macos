@@ -139,7 +139,7 @@ inline int inspect_startup(const char* source, StartupFinding& finding, Inventor
 
             const bool runtime = b.selected && b.selected->source == ProviderSource::runtime;
             const bool terminal = runtime && b.selected->identity.kind == SymbolKind::function &&
-                (extended_terminal(b.value) || std::ranges::any_of(scoped_calls, [&](auto call) {
+                (extended_terminal(b.value, &plan) || std::ranges::any_of(scoped_calls, [&](auto call) {
                     return call.terminal && call.pc == b.value;
                 }));
             if (report) {

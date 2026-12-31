@@ -2,6 +2,8 @@
 #include "checkpoint/archive.hpp"
 #include "scoped_growth.hpp"
 #include "scoped_signal.hpp"
+#include "scoped_catch.hpp"
+#include "services/scoped_cxx_lifetime.hpp"
 #include "scoped_np_callbacks.hpp"
 #include "services/batch6.hpp"
 #include "runtime/session.hpp"
@@ -91,6 +93,113 @@ void limits() {
         check(done.exit.trap_pc == entry+5 && done.exit.state.rsp == top && !bridge.active() &&
               done.exit.state.rax == (result == UINT64_MAX ? 42 : result), "allocator guard return");
     }
+}
+
+void typed_catch() {
+    using namespace runtime::live_profile;
+    using services::Heap;
+    constexpr uint64_t meta = entry + 8192, child = entry + 256, pad = entry + 64, trampoline = entry + 512;
+    constexpr uint64_t type = meta + 512, type_slot = meta + 544, personality = meta + 552;
+    constexpr uint64_t simple = meta + 64, typed = meta + 96, inner_fde = meta + 160;
+    constexpr uint64_t outer_fde = meta + 208, table = meta + 288;
+    auto e = cpu::unicorn();
+    e->map(entry, 4096, 5);
+    e->map(meta, 4096, 4);
+    e->map(stack, 4096, 6);
+    e->map(Heap::base, 4096, 6);
+    auto& memory = e->memory();
+    auto bytes = [&](uint64_t at, std::initializer_list<uint8_t> data) {
+        e->write(at, std::span(data.begin(), data.size()));
+    };
+    auto dword = [&](uint64_t at, uint32_t value) {
+        e->write(at, std::bit_cast<std::array<uint8_t, 4>>(value));
+    };
+    loader::Plan plan;
+    auto& image = plan.modules.emplace_back();
+    image.name = "guest.prx";
+    image.bias = entry;
+    image.module.segments = {{0, 0, 4096, 4096, 5}, {4096, meta-entry, 4096, 4096, 4}};
+    image.module.eh_frame_hdr = loader::Segment{4096, meta-entry, 28, 28, 4};
+    image.module.relative.push_back({type_slot-entry, int64_t(type-entry)});
+    auto& binding = plan.bindings.emplace_back();
+    binding.module = image.name;
+    binding.symbol = services::gxx_personality_nid;
+    binding.required.module = "libc.prx";
+    binding.target = personality;
+    binding.value = binding.selected.emplace().address = first;
+    put(*e, personality, first);
+    put(*e, type_slot, type);
+
+    // Generated version 1 header and zR / zPLR records. The child saves
+    // RBX and changes it. Catching in the caller must restore its value.
+    dword(meta, 0x3b031b01);
+    dword(meta+4, simple-meta-4);
+    dword(meta+8, 2);
+    dword(meta+12, uint32_t(entry-meta));
+    dword(meta+16, outer_fde-meta);
+    dword(meta+20, uint32_t(child-meta));
+    dword(meta+24, inner_fde-meta);
+    dword(simple, 20);
+    bytes(simple+8, {1,'z','R',0,1,0x78,16,1,0x1b,12,7,8,0x90,1});
+    dword(typed, 28);
+    bytes(typed+8, {1,'z','P','L','R',0,1,0x78,16,7,0x9b});
+    dword(typed+19, personality-typed-19);
+    bytes(typed+23, {0x1b,0x1b,12,7,8,0x90,1});
+    for (bool handler : {false, true}) {
+        const auto fde = handler ? outer_fde : inner_fde;
+        dword(fde, 28);
+        dword(fde+4, fde+4-(handler ? typed : simple));
+        dword(fde+8, uint32_t((handler ? entry : child)-fde-8));
+        dword(fde+12, 96);
+        bytes(fde+16, {uint8_t(handler ? 4 : 0)});
+        if (handler) dword(fde+17, table-fde-17);
+        bytes(fde+(handler ? 21 : 17), {0x41,14,16,0x86,2,0x43,13,6,0x83,3});
+    }
+    bytes(table, {0xff,0x9b,13,1,4,0,48,64,1,1,0,0});
+    dword(table+12, type_slot-table-12);
+    e->write(trampoline, ScopedCatch::code);
+    bytes(entry, {0x55,0x48,0x89,0xe5,0x53,0x41,0x54,0x48,0x83,0xec,16,0xbb,42,0,0,0,0xe8});
+    dword(entry+17, child-entry-21);
+    bytes(child, {0x55,0x48,0x89,0xe5,0x53,0x48,0x83,0xec,8,0xbb,9,0,0,0,0xe8});
+    dword(child+15, 64-19);
+    stub(*e, child+64);
+    stub(*e, pad);
+    const auto thread = e->create({.rip=entry, .rsp=top-8, .fs=stack, .rsi=type});
+    auto run = [&](uint64_t pc) {
+        const auto event = e->run(thread, 96, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        check(event.reason == cpu::Reason::service && event.trap_pc == pc, "wrong guest exception trap");
+        return event.state;
+    };
+    const auto r = run(child+64);
+    auto find = [&](auto regs) {
+        return ScopedCatchTable(image, plan, memory).find(regs, e->jump_state(thread), child+19, stack, top);
+    };
+    const auto selected = find(r);
+    check(selected.sp == top-48 && selected.bp == top-16 && selected.bx == 42 && selected.landing == pad &&
+          selected.selector == 1, "bad guest exception restore");
+    auto wrong = r;
+    ++wrong.rsi;
+    reject("unsupported_guest_catch_type", [&] { find(wrong); });
+    wrong = r;
+    wrong.rbp = top;
+    reject("unsupported_guest_unwind_record", [&] { find(wrong); });
+    bytes(table+8, {0});
+    reject("unsupported_guest_cleanup", [&] { find(r); });
+    bytes(table+8, {1});
+    dword(table+12, UINT32_MAX/2);
+    reject("unbacked_guest_unwind_data", [&] { find(r); });
+    dword(table+12, type_slot-table-12);
+    put(*e, personality, first+1);
+    reject("unsupported_guest_unwind_record", [&] { find(r); });
+    put(*e, personality, first);
+    image.module.segments.back().flags = 6;
+    reject("unbacked_guest_unwind_data", [&] { find(r); });
+    image.module.segments.back().flags = 4;
+    constexpr uint64_t token = Heap::base;
+    ScopedCatch::transfer(*e, thread, r, child+19, stack, top, token, trampoline, image, plan);
+    const auto done = run(pad);
+    check(done.rax == token && done.rdx == 1 && done.rsp == selected.sp && done.rbp == selected.bp &&
+          e->jump_state(thread).rbx == 42, "wrong guest landing state");
 }
 
 void signal_wait(bool during) {
@@ -459,6 +568,7 @@ int main() try {
     limits();
     execute(false);
     execute(true);
+    typed_catch();
     signal_wait(false);
     signal_wait(true);
     np_notifications();

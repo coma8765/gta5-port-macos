@@ -133,18 +133,18 @@ inline void check_imports(const loader::Mapping& image, std::span<const loader::
 
 // Two images may import the same terminal service. They share a verified
 // trap but must never receive a return instruction.
-inline bool returning(uint64_t pc) {
-    return !extended_terminal(pc) &&
+inline bool returning(uint64_t pc, const loader::Plan* plan = nullptr) {
+    return !extended_terminal(pc, plan) &&
            std::ranges::none_of(scoped_calls, [pc](auto c) { return c.pc == pc && c.terminal; });
 }
 
 // __udivti3 returns RDX:RAX. Use the ordinary service scratch register
 // for the high word, then publish it in guest code on every launch path.
 inline constexpr uint8_t divide_stub[]{0xcc, 0x4c, 0x89, 0xda, 0xc3}; // int3; mov rdx,r11; ret
-inline std::span<const uint8_t> service_stub(uint64_t pc) {
+inline std::span<const uint8_t> service_stub(uint64_t pc, const loader::Plan* plan = nullptr) {
     static constexpr uint8_t normal[]{0xcc, 0xc3}, terminal[]{0xcc, 0};
     if (pc == scoped_divide_trap) return divide_stub;
-    return returning(pc) ? std::span(normal) : std::span(terminal);
+    return returning(pc, plan) ? std::span(normal) : std::span(terminal);
 }
 
 inline bool service_fits(const auto& occupied, uint64_t pc, size_t size) {
@@ -286,8 +286,8 @@ inline PreparedStartup prepare_scoped_entry(cpu::Engine& engine, const loader::P
     startup.targets.at(init->value) = &*init;
     startup.init_env = InitEnv{init->value, prefix.resume_pc};
     for (const auto pc : service_traps) {
-        if (!scoped_detail::returning(pc)) continue;
-        const auto code = scoped_detail::service_stub(pc);
+        if (!scoped_detail::returning(pc, &plan)) continue;
+        const auto code = scoped_detail::service_stub(pc, &plan);
         check(startup.targets.contains(pc) && scoped_detail::service_fits(startup.targets, pc, code.size()) &&
               pc % page <= page - code.size(), "scoped_trap_collision");
         engine.write(pc + 1, code.subspan(1));
