@@ -472,6 +472,8 @@ if(PS5_FEXCORE)
         if(PS5_ARM_STATIC_LAUNCH OR PS5_ARM_NATIVE_FIXTURE)
             add_test(NAME cpu.native_static_spans COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_spans.py")
+            add_test(NAME cpu.native_static_decode COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_decode.py")
             foreach(suite IN ITEMS reference_static reference_graph reference_resume replay)
                 add_test(NAME cpu.arm_${suite} COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tools/test_arm_${suite}.py")
@@ -687,8 +689,6 @@ if(PS5_FEXCORE)
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_tables.py")
             add_test(NAME cpu.native_static_discovery COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_static.py")
-            add_test(NAME cpu.native_static_decode COMMAND "${Python3_EXECUTABLE}" -B
-                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_decode.py")
             add_test(NAME cpu.native_static_resume COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_resume.py")
             add_test(NAME cpu.native_static_schedule COMMAND "${Python3_EXECUTABLE}" -B
