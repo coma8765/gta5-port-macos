@@ -309,6 +309,8 @@ int main() {
     reject(packed,4);
     packed[4] = 0x403;
     packed[3] ^= 1;
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(packed),4).write_mask == 14);
+    packed[3] ^= 0x1000;
     reject(packed,4);
 
     uint32_t direct[]{0x7e0602f2,0xf800180f,0x03030303,0xbf810000};

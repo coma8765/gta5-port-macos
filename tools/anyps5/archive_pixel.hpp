@@ -12,12 +12,13 @@
 namespace archive_graphics {
 // Operate on bits until the MRT conversion. In particular a packed half
 // pair is not a float, and must survive moves through both register files.
-inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsigned mode) {
+inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const PixelRequest& request = {}) {
     using namespace ShaderRecompiler;
     using K = RdnaOperandKind;
     using O = RdnaOpcode;
     using F = RdnaInstructionFamily;
-    MetalStage result;
+    PixelStage result;
+    PixelExports exports;
     PixelInputs inputs;
     ScalarMemory sm(0);
     PixelPredicates pred;
@@ -27,7 +28,7 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
     std::map<unsigned,std::string> spills;
     bool wqm = false, quad = false, median = false;
     std::string args, body;
-    bool pending = false, exported = false, ended = false, pack = false;
+    bool pending = false, norm = false, ended = false, pack = false;
     unsigned pc = 0;
     unsigned opcode = 0;
     auto physical = PixelPredicates::physical;
@@ -66,7 +67,7 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
     };
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
-        require(i.programCounter == pc && !ended && (!exported || i.op == O::SEndpgm));
+        require(i.programCounter == pc && !ended && (!exports.done || i.op == O::SEndpgm));
         auto& region = pred.region;
         if (pred.guarded() && pc == region.target && region.restore == pred.none)
             pred.join(pc,inputs,body,require);
@@ -574,6 +575,29 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
             emit_float(value);
             break;
         }
+        case O::VCvtPknormU16F32: case O::VCvtPknormI16F32:
+        case O::VCvtPkU16U32: case O::VCvtPkI16I32: {
+            require(i.family == F::VOP3 && !(i.rawWords[0] & 0xff00u) && !(i.rawWords[1] >> 18));
+            const unsigned mode = i.op == O::VCvtPknormU16F32 ? 5 : i.op == O::VCvtPknormI16F32 ? 6 :
+                                  i.op == O::VCvtPkU16U32 ? 7 : 8;
+            if (constant(i.source0) && constant(i.source1)) {
+                const auto lo = pack_constant(mode,i.source0.value);
+                const auto hi = pack_constant(mode,i.source1.value);
+                emit_bits(std::to_string(lo | (hi << 16)) + "u");
+                inputs.packed[dst] = mode;
+                break;
+            }
+            auto lane = [&](const RdnaOperand& src) -> std::string {
+                const auto x = read(src);
+                if (mode == 7) return "min(" + x + ", 65535u)";
+                if (mode == 8) return "(as_type<uint>(clamp(as_type<int>(" + x + "), -32768, 32767)) & 65535u)";
+                norm = true;
+                return "pack_norm(" + x + (mode == 6 ? ", true)" : ", false)");
+            };
+            emit_bits(lane(i.source0) + " | (" + lane(i.source1) + " << 16)");
+            inputs.packed[dst] = mode;
+            break;
+        }
         case O::VMovB32: case O::VBfrevB32: case O::VCvtPkrtzF16F32: {
             require(i.destination.kind == K::VectorRegister);
             const auto src = i.rawWords[0] & 511u;
@@ -582,6 +606,7 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
                 emit_bits(pixel_sdwa_move(i,read,require));
                 break;
             }
+            unsigned kind = 0;
             std::string value = bits(i.source0);
             if (i.op == O::VCvtPkrtzF16F32) {
                 // Only unmodified VOP2 and VOP3 encodings.
@@ -590,29 +615,23 @@ inline MetalStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsign
                          !(i.rawWords[1] >> 18)));
                 value = "pack_rtz(" + value + ") | (pack_rtz(" + read(i.source1) + ") << 16)";
                 pack = true;
+                kind = 4;
             } else {
                 require(i.family == F::VOP1 && (simple || permute));
                 if (i.op == O::VBfrevB32) value = "reverse_bits(" + value + ")";
+                else if (i.source0.kind == K::VectorRegister) kind = inputs.packed.at(i.source0.reg);
             }
             emit_bits(value);
+            inputs.packed[dst] = kind;
             break;
         }
         case O::Exp:
-            require(saved == 128 && !pending && i.exportTarget == 0 && i.exportEnableMask == 15 &&
-                    i.exportIsLast && i.exportValidMask);
-            if (i.exportIsCompressed) {
-                require(mode == 4);
-                body += "    return float4(float2(as_type<half2>(" + read(i.source0) +
-                        ")), float2(as_type<half2>(" + read(i.source1) + ")));\n";
-            } else {
-                require(mode == 9);
-                body += "    return as_type<float4>(uint4(" + read(i.source0) + ", " +
-                        read(i.source1) + ", " + read(i.source2) + ", " + read(i.source3) + "));\n";
-            }
-            exported = true;
+            require(saved == 128 && !pending);
+            exports.emit(i,request,inputs.packed,result,body,read);
             break;
         case O::SEndpgm:
-            require(exported && i.rawWords[0] == 0xbf810000u);
+            exports.finish(request,pc);
+            require(i.rawWords[0] == 0xbf810000u);
             ended = true;
             break;
         default: require(false);
@@ -656,7 +675,23 @@ inline uint pack_rtz(uint bits) {
     return sign | ((m | 0x800000u) >> (126u-e));
 }
 )";
-    inputs.finish(result,args,require);
+    // A rounded FP32 product can land on a false half-way tie. FMA
+    // recovers the sign of its exact residual before ties-to-even rounding.
+    if (norm) result.source += R"(
+inline uint pack_norm(uint bits, bool snorm) {
+    float x = as_type<float>(bits);
+    if (isnan(x) || (!snorm && x < 0.0f)) return 0u;
+    float a = min(abs(x), 1.0f);
+    float scale = snorm ? 32767.0f : 65535.0f;
+    float p = a * scale;
+    float residual = fma(a, scale, -p);
+    float lo = floor(p);
+    uint v = uint(p - lo == 0.5f && residual != 0.0f ?
+                  lo + (residual > 0.0f ? 1.0f : 0.0f) : rint(p));
+    return (x < 0.0f ? 0u - v : v) & 65535u;
+}
+)";
+    inputs.finish(result,request,args,require);
     if (result.user_words) {
         // An initialized prefix must be supplied by the caller. Never
         // alias its Metal buffer with a scalar-memory read.
@@ -672,7 +707,16 @@ inline uint pack_rtz(uint bits) {
         if (!args.empty()) args += ", ";
         args += "uint lane [[thread_index_in_quadgroup]]";
     }
-    result.source += "fragment float4 archive_pixel(" + args + ") {\n    #pragma clang fp contract(off)\n" + body + "}\n";
+    result.source += "struct ArchivePixelOut {\n" + exports.fields + "};\n"
+                     "fragment ArchivePixelOut archive_pixel(" + args + ") {\n"
+                     "    #pragma clang fp contract(off)\n    ArchivePixelOut out;\n" + body +
+                     "    return out;\n}\n";
     return result;
+}
+
+inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsigned formats) {
+    PixelRequest request;
+    request.formats = formats;
+    return pixel_msl(program,request);
 }
 }

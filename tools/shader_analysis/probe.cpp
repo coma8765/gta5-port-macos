@@ -78,6 +78,29 @@ static std::string signature(const RdnaInstruction& i) {
     return value;
 }
 
+// Optional single-allocation inspection for generated fixtures. The normal
+// batch protocol never includes translated source or register contents.
+static archive_graphics::PixelRequest inspect_pixel(const std::string& path) {
+    if (path == "-") return {};
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("missing pixel state file");
+    std::map<unsigned,unsigned> regs;
+    std::array<unsigned,32> varyings{};
+    std::string kind;
+    unsigned index, value;
+    while (input >> kind) {
+        if (!(input >> std::hex >> index >> value)) throw std::runtime_error("invalid pixel state");
+        if (kind == "vertex" && index < 32 && value <= 15) varyings[index] = value;
+        else if (kind != "reg" || !regs.emplace(index,value).second)
+            throw std::runtime_error("invalid pixel state entry");
+    }
+    auto get = [&](unsigned reg) -> std::optional<unsigned> {
+        if (regs.contains(reg)) return regs.at(reg);
+        return std::nullopt;
+    };
+    return archive_graphics::pixel_request(get,varyings);
+}
+
 struct Shader {
     std::string file;
     bool pixel, compute;
@@ -157,9 +180,10 @@ struct Shader {
         } catch (const std::exception& e) { line(phase,"failed","",&e,nullptr,&link); }
     }
 
-    void analyze(const std::filesystem::path& input, bool metal) {
+    void analyze(const std::filesystem::path& input, bool metal, const char* inspect = nullptr) {
         file = input.filename().string();
         pixel = file.starts_with("pixel-");
+        if (inspect && !pixel) throw std::runtime_error("pixel stage required");
         compute = file.starts_with("compute-");
         const bool half = file.starts_with("gs_front-") || file.starts_with("gs_back-");
         if (!pixel && !compute && !half && !file.starts_with("primitive-") && !file.starts_with("vertex-"))
@@ -217,16 +241,17 @@ struct Shader {
         if (compute) { line("direct_msl","not_applicable"); line("metal","not_applicable"); return; }
         archive_graphics::MetalStage stage;
         try {
-            unsigned mode = 0;
-            if (pixel)
-                for (const auto& i : program.instructions)
-                    if (i.op == RdnaOpcode::Exp) mode = i.exportIsCompressed ? 4 : 9;
-            stage = pixel ? archive_graphics::pixel_msl(program,mode) : archive_graphics::vertex_msl(program);
+            std::string mode = "0";
             if (pixel) {
+                const auto request = inspect ? inspect_pixel(inspect) : archive_graphics::PixelRequest{};
+                auto ps = archive_graphics::pixel_msl(program,request);
+                mode = (request.formats ? "requested " : "inferred ") + std::to_string(ps.formats);
+                if (inspect) std::cout << "write_mask " << ps.write_mask << '\n' << ps.source;
+                stage = std::move(ps);
                 const auto volumes = std::ranges::count_if(stage.samples, [](auto& s){ return s.volume; });
                 std::cout << "B\t" << file << '\t' << stage.user_words << '\t' << volumes << '\n';
-            }
-            line("direct_msl","ok",std::to_string(mode));
+            } else stage = archive_graphics::vertex_msl(program);
+            line("direct_msl","ok",mode);
         } catch (const std::exception& e) { line("direct_msl","failed","",&e); return; }
         if (!metal) { line("metal","skipped"); return; }
         try {
@@ -275,9 +300,11 @@ int main(int argc,char** argv) {
     }
     if (argc < 3 || (std::string_view(argv[1]) != "--metal" &&
                      std::string_view(argv[1]) != "--no-metal")) return 2;
-    for (int i=2; i<argc; ++i) {
+    const bool inspect = argc == 5 && std::string_view(argv[1]) == "--no-metal" &&
+                         std::string_view(argv[2]) == "--pixel-inspect";
+    for (int i=inspect ? 4 : 2; i<argc; ++i) {
         try {
-            Shader{}.analyze(argv[i],std::string_view(argv[1]) == "--metal");
+            Shader{}.analyze(argv[i],std::string_view(argv[1]) == "--metal",inspect ? argv[3] : nullptr);
             std::cout << "END\t" << std::filesystem::path(argv[i]).filename().string() << std::endl;
         } catch (const std::exception& e) { std::cerr << clean(e.what()) << '\n'; return 2; }
     }
