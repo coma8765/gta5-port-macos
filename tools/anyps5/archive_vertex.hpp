@@ -1,5 +1,7 @@
 #pragma once
 #include "archive_vector_memory.hpp"
+#include "archive_sdwa.hpp"
+#include "archive_alu.hpp"
 #include <array>
 #include <cstdint>
 #include <span>
@@ -32,7 +34,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     Value m0 = unknown;
     enum Phase { setup, allocated, prim_mask, exported, waited, body, position, finished };
     Phase phase = setup;
-    bool uses_extract64 = false;
+    bool uses_extract64 = false, compare_float = false;
     bool primitive_done = false;
     std::array<std::string, 256> vgpr;
     vgpr[5] = "id";
@@ -167,21 +169,27 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         const bool mad = i.family == F::VOP3 && i.op == VMadF32;
         const bool move = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VMovB32;
         const bool mul = d.explicitSdwaDst && i.family == F::VOP2 && i.op == VMulF32;
-        for (const auto& x : {a,b,c,i.source3,d})
+        auto plain = [&](const Arg& x, bool extract = false) {
             check(!x.absolute && (!x.negate || mad || move || mul) && !x.negateHi && !x.clamp &&
                   (!x.omod || (mul && x.omod == 1)) &&
-                  !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext && x.sdwaSel == 6);
+                  !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext &&
+                  (x.sdwaSel == 6 || (extract && x.sdwaSel < 6)));
+        };
+        plain(a,move);
+        for (const auto& x : {b,c,i.source3,d}) plain(x);
         if (d.explicitSdwaDst) {
-            // Full DWORD only. Allow source NEG and MUL's x2 output scale.
+            // Full DWORD destinations. Only MOV can extract a byte or word.
             check((i.rawWords[0] & 511) == 249 && i.wordCount == 2);
-            if (move) check((i.rawWords[1] & 0xff6fff00u) == 0x00060600u);
+            if (move) check((i.rawWords[1] & 0xff68ff00u) == 0x00000600u);
             else check(i.family == F::VOP2 &&
                        (i.rawWords[1] & (mul ? 0x6f6fbf00u : 0x7f7fff00u)) == 0x06060600u);
         }
         // Reject reserved modifier combinations ignored by the decoder too.
-        if (i.family == F::VOP3)
-            check(!(i.rawWords[0] & (i.op == VMadU64U32 ? 0x8000u : 0xff00u)) &&
+        if (i.family == F::VOP3) {
+            const bool pair_out = i.op == VMadU64U32 || i.op == VAddcU32;
+            check(!(i.rawWords[0] & (pair_out ? 0x8000u : 0xff00u)) &&
                   !(i.rawWords[1] & (mad ? 0x18000000u : 0xf8000000u)));
+        }
         // Predicated VGPR writes have no effects on inactive lanes. In
         // particular, do not speculate scalar memory across an EXECZ skip.
         while (!guards.empty() && guards.back().restore == no_restore && guards.back().target == pc)
@@ -285,6 +293,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             auto value = emit(expr);
             save(physical(d), value, scalar_result(sm,i));
             scc = value + " != 0u";
+            break;
+        }
+        case VAddcU32: {
+            check(phase == body && guards.empty() && plain_addc(i));
+            const auto carry = mask(c);
+            const auto bit = add_with_carry(read(a),read(b),carry.condition,emit,
+                [&](const std::string& expr) { return reg(d) = emit(expr); });
+            const bool uniform = carry.uniform && a.kind != K::VectorRegister && b.kind != K::VectorRegister;
+            predicate(i.destination2, {bit,false,uniform});
             break;
         }
         case VMadU64U32: {
@@ -460,7 +477,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             guards.push_back({bit,i.branchTarget,no_restore,vgpr});
             break;
         }
-        case VCmpEqU32: case VCmpNeU32: case VCmpGtU32: case VCmpGeF32: {
+        case VCmpEqU32: case VCmpNeU32: case VCmpGtU32: case VCmpGeU32: case VCmpLtU32: case VCmpLeU32:
+        case VCmpGeF32: case VCmpLeF32: {
             check(phase == body && i.family == F::VOPC);
             if ((i.rawWords[0] & 511) == 249) {
                 const auto mod = i.rawWords[1];
@@ -468,11 +486,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                       ((mod & 0x8000u) || !(mod & 0x7f00u)));
             }
             const bool uniform = a.kind != K::VectorRegister && b.kind != K::VectorRegister;
-            if (i.op == VCmpGeF32) predicate(d, {as_float(a) + " >= " + as_float(b),false,uniform});
-            else {
-                const char* op = i.op == VCmpEqU32 ? " == " : i.op == VCmpGtU32 ? " > " : " != ";
-                predicate(d, {read(a) + op + read(b),false,uniform});
-            }
+            const bool floating = i.op == VCmpGeF32 || i.op == VCmpLeF32;
+            compare_float |= floating;
+            const auto condition = floating ?
+                "rdna_compare(" + read(a) + ", " + read(b) + ", " + std::to_string(i.opcodeId) + "u)" :
+                Compare::integer(i.op,read(a),read(b));
+            predicate(d, {condition,false,uniform});
             break;
         }
         case SLoadDword: case SLoadDwordx2: case SLoadDwordx4:
@@ -487,7 +506,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         }
         case ImageLoad:
         case BufferLoadDword: case BufferLoadDwordx2: case BufferLoadDwordx3:
-        case BufferLoadDwordx4: case BufferLoadFormatX: case BufferLoadFormatXyzw: {
+        case BufferLoadDwordx4: case BufferLoadFormatX: case BufferLoadFormatXy:
+        case BufferLoadFormatXyz: case BufferLoadFormatXyzw: {
             check(phase == body && (guards.empty() || (guards.size()==1 && i.op == BufferLoadFormatXyzw)));
             const auto active = guards.empty() ? std::string{} : guards.front().condition;
             auto get = [&](unsigned r) {
@@ -556,9 +576,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             check(phase == body);
             std::string expr;
             if (i.family == F::VOP1 && i.op == VMovB32)
-                expr = read(a) + (a.negate ? " ^ 0x80000000u" : "");
+                expr = move ? sdwa_move(i,read,check) : read(a);
             else if (i.family == F::VOP1 && (i.op == VRcpF32 || i.op == VRcpIflagF32 ||
-                     i.op == VTruncF32 || i.op == VCvtU32F32 || i.op == VSqrtF32 ||
+                     i.op == VTruncF32 || i.op == VCvtU32F32 || i.op == VCvtI32F32 || i.op == VSqrtF32 ||
                      i.op == VRsqF32 || i.op == VCeilF32)) {
                 const auto src = i.rawWords[0] & 511u;
                 check(src < 249 || src >= 255);
@@ -569,6 +589,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 else if (i.op == VSqrtF32) expr = "as_type<uint>(sqrt(" + x + "))";
                 else if (i.op == VRsqF32) expr = "as_type<uint>(rsqrt(" + x + "))";
                 else if (i.op == VCeilF32) expr = "as_type<uint>(ceil(" + x + "))";
+                else if (i.op == VCvtI32F32) expr = float_to_i32(x);
                 else if (i.op == VCvtU32F32)
                     expr = "!(" + x + " > 0.0f) ? 0u : " + x +
                            " >= 4294967296.0f ? 0xffffffffu : uint(" + x + ")";
@@ -602,6 +623,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 auto condition = (i.family == F::VOP3 ? mask(c) : masks[106]).condition;
                 check(!condition.empty());
                 expr = "(" + condition + ") ? " + read(b) + " : " + read(a);
+            } else if (i.family == F::VOP2 && (i.op == VMinF32 || i.op == VMaxF32)) {
+                const auto src = i.rawWords[0] & 511u;
+                check(src < 249 || src >= 255);
+                const std::string fn = i.op == VMinF32 ? "fmin" : "fmax";
+                expr = "as_type<uint>(" + fn + "(" + as_float(a) + ", " + as_float(b) + "))";
             } else if (i.family == F::VOP2 && (i.op == VSubF32 || i.op == VAddF32 || i.op == VMulF32)) {
                 const char* op = i.op == VSubF32 ? " - " : i.op == VAddF32 ? " + " : " * ";
                 auto value = as_float(a) + op + as_float(b);
@@ -631,6 +657,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     vm.textures(stage,params_msl);
     vm.buffers(stage,params_msl,check);
     std::string source = "#include <metal_stdlib>\nusing namespace metal;\n";
+    if (compare_float) source += Compare::float_msl;
     if (uses_extract64) source += R"(
 inline uint vertex_extract64(uint lo, uint hi, uint field, bool upper) {
     const uint offset = field & 63u;

@@ -327,7 +327,7 @@ inline ps5::gpu::BufferView indexed_view(const IndexedBuffer& request,
     if ((!scalar && !rgba) || request.formatted_words > (scalar ? 1u : 4u))
         throw Error{"unsupported_buffer_control", 3, base, 0, "resource"};
     const Address bytes = Address(stride)*count;
-    // A formatted X read may select one lane from a full float4.
+    // A formatted read may select only the first lanes of a full float4.
     // Prove that the entire format fits, including its immediate offset.
     if (!count || !request.extent || request.extent % 4 || request.extent > stride ||
         (request.formatted_words && (request.formatted_offset > stride ||

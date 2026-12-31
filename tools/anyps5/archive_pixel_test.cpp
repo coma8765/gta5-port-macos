@@ -248,7 +248,7 @@ static void pixel_predicates() {
     uint32_t code[]{0x7e0002f2, 0x7c0600f0, 0x02020080, 0xf800180f, 0x01010101, 0xbf810000};
     auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9);
     auto check_choice = [](const auto& source) {
-        check(source.contains("bool p4 = pixel_compare(1056964608u, r0, 3u);") &&
+        check(source.contains("bool p4 = rdna_compare(1056964608u, r0, 3u);") &&
               source.contains("(p4) ? r0 : 0u;"));
     };
     check_choice(p.source);

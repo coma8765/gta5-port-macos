@@ -5,9 +5,16 @@
 #include <string>
 
 namespace archive_graphics {
+// Apply ABS before NEG on the sign bit, preserving signed zeros and NaN payloads.
+inline std::string fp_source_bits(const ShaderRecompiler::RdnaOperand& op, std::string value) {
+    if (op.absolute) value = "(" + value + " & 0x7fffffffu)";
+    if (op.negate) value = "(" + value + " ^ 0x80000000u)";
+    return value;
+}
+
 // SDWA selectors 0..3 name bytes, 4..5 name words and 6 names the DWORD.
 // Extract before inserting, even when source and destination alias.
-inline std::string pixel_sdwa_move(const ShaderRecompiler::RdnaInstruction& i,
+inline std::string sdwa_move(const ShaderRecompiler::RdnaInstruction& i,
                                    auto read, auto require) {
     const auto& src = i.source0;
     const auto& dst = i.destination;
@@ -28,8 +35,7 @@ inline std::string pixel_sdwa_move(const ShaderRecompiler::RdnaInstruction& i,
         value = field("(" + value + " >> " + std::to_string(offset(src.sdwaSel)) + "u)",
                       src.sdwaSel, src.sdwaSext);
     // V_MOV applies float source modifiers after SDWA extraction.
-    if (src.absolute) value = "(" + value + " & 0x7fffffffu)";
-    if (src.negate) value = "(" + value + " ^ 0x80000000u)";
+    value = fp_source_bits(src,value);
     if (dst.sdwaSel == 6) return value;
     const unsigned shift = offset(dst.sdwaSel);
     value = "(" + field(value, dst.sdwaSel, dst.sdwaDstUnused == 1) +

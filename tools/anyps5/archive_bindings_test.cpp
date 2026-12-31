@@ -95,6 +95,19 @@ static void indexed_loads() {
     request.extent += 4;
     reject("buffer_bounds",memory);
     request.extent -= 4;
+    for (auto lanes : {2u,3u}) {
+        request.formatted_words = lanes;
+        request.extent = 4*lanes;
+        require(indexed_view(request,words,memory).records == 2);
+        words[3] = 0x14204;
+        reject("unsupported_buffer_control",memory);
+        words[3] = 0x4dfac;
+        request.formatted_offset = 4;
+        reject("buffer_bounds",memory); // requested lanes fit but full float4 crosses the stride
+        request.formatted_offset = 0;
+    }
+    request.extent = 16;
+    request.formatted_words = 4;
     words[3] = 0x14204; // a single UINT cannot supply formatted XYZW
     reject("unsupported_buffer_control",memory);
     request.formatted_words = 1;

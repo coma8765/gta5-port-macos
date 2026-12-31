@@ -1,7 +1,8 @@
 #pragma once
 
 #include "archive_pixel_guarded_read.hpp"
-#include "archive_pixel_alu.hpp"
+#include "archive_sdwa.hpp"
+#include "archive_alu.hpp"
 #include "archive_smem.hpp"
 #include "archive_pixel_exec_spill.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
@@ -104,12 +105,15 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         const bool mad = i.op == O::VMadF32 || i.op == O::VFmaF32;
         const bool mac64 = i.op == O::VMacF32 && i.family == F::VOP3;
         const bool sdwa = i.destination.explicitSdwaDst;
-        const bool sdwa_move = sdwa && i.op == O::VMovB32;
+        const bool move_sdwa = sdwa && i.op == O::VMovB32;
+        // VOPC encodes an optional scalar pair instead of an SDWA VGPR destination.
+        const bool compare_mods = i.family == F::VOPC && i.opcodeId < 16 && i.wordCount == 2 &&
+                                  (i.rawWords[0] & 511u) == 249;
         const bool minmax3 = i.op == O::VMax3F32 || i.op == O::VMin3F32;
         const bool mods = ((mad || minmax3) && i.family == F::VOP3) || mac64 || sdwa;
         if (sdwa) {
             // Only MOV handles subword selection and destination preservation.
-            require(i.wordCount == 2 && (sdwa_move || i.destination.sdwaDstUnused == 0) &&
+            require(i.wordCount == 2 && (move_sdwa || i.destination.sdwaDstUnused == 0) &&
                     (i.rawWords[0] & 511u) == 249 &&
                     !(i.rawWords[1] & (i.family == F::VOP1 ? 0xff400000u : 0x40400000u)));
             switch (i.op) {
@@ -123,7 +127,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             case O::VCvtU32F32:
                 require(!(i.rawWords[1] & 0xe000u));
                 break;
-            case O::VFractF32: case O::VRsqF32:
+            case O::VFractF32: case O::VRsqF32: case O::VRcpF32:
             case O::VAddF32: case O::VSubF32: case O::VSubrevF32:
             case O::VMulF32: case O::VMinF32: case O::VMaxF32:
             case O::VExpF32: case O::VLogF32: case O::VTruncF32: break;
@@ -141,9 +145,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             (i.rawWords[1] & 0xffff0000u) == 0xff080000u &&
             i.source0.kind == K::VectorRegister && i.source0.dpp;
         const bool select_mods = i.op == O::VCndmaskB32 && i.family == F::VOP3;
-        require(i.unsupportedReason.empty() && !i.clampResult && plain(i.destination,false,mods,sdwa_move,mac64) &&
-                (permute || plain(i.source0,mods || select_mods,false,sdwa_move)) &&
-                plain(i.source1,mods || select_mods) && plain(i.source2,mods) && plain(i.source3));
+        require(i.unsupportedReason.empty() && !i.clampResult && plain(i.destination,false,mods,move_sdwa,mac64) &&
+                (permute || plain(i.source0,mods || select_mods || compare_mods,false,move_sdwa)) &&
+                plain(i.source1,mods || select_mods || compare_mods) && plain(i.source2,mods) && plain(i.source3));
         const auto dst = physical(i.destination);
         auto constant = [](const RdnaOperand& op) {
             return op.kind == K::LiteralConstant || op.kind == K::IntegerInlineConstant ||
@@ -183,6 +187,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             const auto name = "r" + std::to_string(pc);
             body += "    uint " + name + " = " + value + ";\n";
             inputs.put(dst,name,require);
+            return name;
         };
         auto emit_float = [&](std::string value) {
             // SDWA applies the output multiplier before saturation.
@@ -284,13 +289,14 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                  i.op == O::SCmpLgI32 || i.op == O::SCmpLgU32)) {
                 const bool equal = i.op == O::SCmpEqI32 || i.op == O::SCmpEqU32;
                 pred.scc = (i.source0.value == i.source1.value) == equal ? "true" : "false";
-            } else pred.scc = define("bool", pred.integer(i.op,read(i.source0),read(i.source1)));
+            } else pred.scc = define("bool", Compare::integer(i.op,read(i.source0),read(i.source1)));
             break;
         case O::SCselectB32:
             require(i.family == F::SOP2 && !pred.scc.empty());
             save(define("uint", pred.scc + " ? " + read(i.source0) + " : " + read(i.source1)));
             break;
-        case O::SCselectB64: case O::SAndB64: case O::SOrB64: case O::SAndn2B64: case O::SNandB64: {
+        case O::SCselectB64: case O::SAndB64: case O::SOrB64: case O::SAndn2B64:
+        case O::SNandB64: case O::SNorB64: {
             require(i.family == F::SOP2);
             if (i.destination.kind == K::ExecLo) {
                 require(i.op == O::SAndn2B64 && pred.guarded() && pred.pair(i.source0) &&
@@ -301,9 +307,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 break;
             }
             const auto a = pred.mask(i.source0,require), b = pred.mask(i.source1,require);
-            // NAND also sets inactive bits. Its wave-wide zero flag cannot
-            // be inferred even when both inputs agree on every active lane.
-            const bool uniform = a.uniform && b.uniform && i.op != O::SNandB64;
+            // NAND and NOR may set inactive bits. Their wave-wide zero flags
+            // cannot be inferred from agreement across the active lanes.
+            const bool invert = i.op == O::SNandB64 || i.op == O::SNorB64;
+            const bool uniform = a.uniform && b.uniform && !invert;
             std::string value;
             if (i.op == O::SCselectB64) {
                 require(!pred.scc.empty());
@@ -312,8 +319,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     break;
                 }
                 value = pred.scc + " ? " + a.bit + " : " + b.bit;
-            } else if (i.op == O::SNandB64) {
-                value = "!(" + a.bit + " && " + b.bit + ")";
+            } else if (invert) {
+                value = "!(" + a.bit + (i.op == O::SNandB64 ? " && " : " || ") + b.bit + ")";
             } else {
                 value = a.bit + (i.op == O::SAndB64 ? " && " : i.op == O::SOrB64 ? " || " : " && !") + b.bit;
             }
@@ -453,8 +460,17 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             emit_float("float(as_type<int>(" + read(i.source0) + " << 28u) >> 28u) * 0.0625f");
             break;
         }
+        case O::VCvtF32Ubyte0: case O::VCvtF32Ubyte1:
+        case O::VCvtF32Ubyte2: case O::VCvtF32Ubyte3: {
+            const auto src = i.rawWords[0] & 511u;
+            require(i.family == F::VOP1 && (src < 249 || src >= 255));
+            const unsigned shift = i.op == O::VCvtF32Ubyte0 ? 0 : i.op == O::VCvtF32Ubyte1 ? 8 :
+                                   i.op == O::VCvtF32Ubyte2 ? 16 : 24;
+            emit_float("float((" + read(i.source0) + " >> " + std::to_string(shift) + "u) & 255u)");
+            break;
+        }
         case O::VSinF32: case O::VCosF32:
-        case O::VFloorF32: case O::VFractF32: case O::VRcpF32:
+        case O::VFloorF32: case O::VFractF32: case O::VRcpF32: case O::VRcpIflagF32:
         case O::VSqrtF32: case O::VRsqF32: case O::VLogF32: case O::VExpF32:
         case O::VCvtF32I32: case O::VCvtF32U32: case O::VCvtI32F32: case O::VCvtU32F32:
         case O::VRndneF32: case O::VTruncF32: case O::VCeilF32: {
@@ -475,7 +491,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 emit_float("(!isfinite(" + x + ") ? " + x + " - " + x +
                            " : fmin(abs(" + x + " - floor(" + x + ")), as_type<float>(0x3f7fffffu)))");
                 break;
-            case O::VRcpF32: emit_float("1.0f / " + x); break;
+            // Match the vertex value path. Neither stage exposes exception flags.
+            case O::VRcpF32: case O::VRcpIflagF32: emit_float("1.0f / " + x); break;
             case O::VSqrtF32: emit_float("sqrt(" + x + ")"); break;
             case O::VRsqF32: emit_float("rsqrt(" + x + ")"); break;
             case O::VLogF32: emit_float("log2(" + x + ")"); break;
@@ -489,8 +506,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                           " >= 4294967296.0f ? 0xffffffffu : uint(" + x + ")");
                 break;
             case O::VCvtI32F32:
-                emit_bits("isnan(" + x + ") ? 0u : " + x + " <= -2147483648.0f ? 0x80000000u : " +
-                          x + " >= 2147483648.0f ? 0x7fffffffu : as_type<uint>(int(" + x + "))");
+                emit_bits(float_to_i32(x));
                 break;
             default: require(false);
             }
@@ -508,15 +524,18 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             const auto src = i.rawWords[0] & 511u;
             if (src == 249) {
                 // Whole DWORD SDWA. S0 and S1 independently choose scalar sources.
-                require(i.wordCount == 2 && (i.rawWords[1] & 0x7f7f0000u) == 0x06060000u);
+                const auto mod = i.rawWords[1];
+                require(i.wordCount == 2 && (mod & (compare_mods ? 0x4f4f0000u : 0x7f7f0000u)) == 0x06060000u &&
+                        ((mod & 0x8000u) || !(mod & 0x7f00u)));
             } else require(src < 249 || src >= 255);
-            const auto a = read(i.source0), b = read(i.source1);
+            const auto a = fp_source_bits(i.source0,read(i.source0));
+            const auto b = fp_source_bits(i.source1,read(i.source1));
             const bool uniform = !pred.narrowed() && i.source0.kind != K::VectorRegister && i.source1.kind != K::VectorRegister;
             const bool floating = i.opcodeId < 16;
             pred.compare_float |= floating;
             const auto bit = define("bool", floating ?
-                "pixel_compare(" + a + ", " + b + ", " + std::to_string(i.opcodeId) + "u)" :
-                pred.integer(i.op,a,b));
+                "rdna_compare(" + a + ", " + b + ", " + std::to_string(i.opcodeId) + "u)" :
+                Compare::integer(i.op,a,b));
             pred.write_pair(i.destination,{bit,uniform},sm,require);
             break;
         }
@@ -532,10 +551,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             }
             require(predicate < masks.size() && !masks[predicate].bit.empty());
             auto selected = [&](const RdnaOperand& op) {
-                auto value = read(op);
-                if (op.absolute) value = "(" + value + " & 0x7fffffffu)";
-                if (op.negate) value = "(" + value + " ^ 0x80000000u)";
-                return value;
+                return fp_source_bits(op,read(op));
             };
             emit_bits("(" + masks[predicate].bit + ") ? " + selected(i.source1) + " : " + selected(i.source0));
             break;
@@ -586,23 +602,52 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             else emit_bits("as_type<uint>(as_type<int>(" + y + ") >> " + count + ")");
             break;
         }
-        case O::VAndB32: case O::VAddNcU32: {
+        case O::VMinU32: case O::VMaxI32: case O::VAndB32: case O::VAddNcU32: {
             const auto src = i.rawWords[0] & 511u;
             require(i.family == F::VOP2 && (src < 249 || src >= 255));
-            emit_bits(read(i.source0) + (i.op == O::VAndB32 ? " & " : " + ") + read(i.source1));
+            const auto x = read(i.source0), y = read(i.source1);
+            if (i.op == O::VMinU32) emit_bits("min(" + x + ", " + y + ")");
+            else if (i.op == O::VMaxI32)
+                emit_bits("as_type<uint>(max(as_type<int>(" + x + "), as_type<int>(" + y + ")))");
+            else emit_bits(x + (i.op == O::VAndB32 ? " & " : " + ") + y);
             break;
         }
-        case O::VBfeU32: case O::VLshlAddU32: case O::VMulHiU32:
-        case O::VBfiB32: case O::VMulLoU32: {
+        case O::VAddcU32: {
+            require(!pred.guarded() && plain_addc(i));
+            const auto carry = pred.mask(i.source2,require);
+            const auto bit = add_with_carry(read(i.source0),read(i.source1),carry.bit,
+                [&](const std::string& expr) { return define("uint",expr); },emit_bits);
+            // A lane carry does not prove a wave-wide branch condition.
+            pred.write_pair(i.destination2,{bit,false},sm,require);
+            break;
+        }
+        case O::VMadU64U32: {
+            // A zero addend makes the 64-bit carry provably false. Both
+            // source registers may overlap the pair receiving the product.
+            require(!pred.guarded() && i.family == F::VOP3 && !(i.rawWords[0] & 0x8000u) &&
+                    !(i.rawWords[1] >> 27) && i.source2.kind == K::IntegerInlineConstant &&
+                    !i.source2.value && i.destination.kind == K::VectorRegister && dst < 255);
+            const auto x = read(i.source0), y = read(i.source1);
+            emit_bits(x + " * " + y);
+            inputs.put(dst+1,define("uint","mulhi(" + x + ", " + y + ")"),require);
+            pred.write_pair(i.destination2,{"false",true},sm,require);
+            break;
+        }
+        case O::VBfeU32: case O::VLshlAddU32: case O::VAddLshlU32: case O::VMulHiU32:
+        case O::VBfiB32: case O::VMulLoU32: case O::VAdd3U32: {
             require(i.family == F::VOP3 && !(i.rawWords[0] & 0xff00u) && !(i.rawWords[1] >> 27));
             const auto x = read(i.source0), y = read(i.source1);
             if (i.op == O::VMulLoU32 || i.op == O::VMulHiU32) {
                 require(!(i.rawWords[1] >> 18));
                 emit_bits(i.op == O::VMulLoU32 ? x + " * " + y : "mulhi(" + x + ", " + y + ")");
+            } else if (i.op == O::VAdd3U32) {
+                emit_bits(x + " + " + y + " + " + read(i.source2));
             } else if (i.op == O::VBfeU32) {
                 // Logical shift zero-fills any field extending past bit 31.
                 emit_bits("(" + x + " >> (" + y + " & 31u)) & ((1u << (" +
                           read(i.source2) + " & 31u)) - 1u)");
+            } else if (i.op == O::VAddLshlU32) {
+                emit_bits("(" + x + " + " + y + ") << (" + read(i.source2) + " & 31u)");
             } else if (i.op == O::VLshlAddU32) {
                 emit_bits("(" + x + " << (" + y + " & 31u)) + " + read(i.source2));
             } else {
@@ -688,8 +733,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require(i.destination.kind == K::VectorRegister);
             const auto src = i.rawWords[0] & 511u;
             const bool simple = src < 249 || src >= 255; // no SDWA/DPP extensions
-            if (sdwa_move) {
-                emit_bits(pixel_sdwa_move(i,read,require));
+            if (move_sdwa) {
+                emit_bits(sdwa_move(i,read,require));
                 break;
             }
             unsigned kind = 0;
@@ -730,7 +775,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     }
     require(ended && !pred.guarded());
     result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
-    if (pred.compare_float) result.source += PixelPredicates::float_msl;
+    if (pred.compare_float) result.source += Compare::float_msl;
     // Order numeric bit patterns with -0 below +0. Like the pinned
     // frontend, select the smallest numeric operand when any is NaN.
     if (median) result.source += R"(
