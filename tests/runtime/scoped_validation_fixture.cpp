@@ -1057,14 +1057,27 @@ Elf app(uint32_t iterations, std::string_view mode) {
         edi(page); esi(page);
         emit({0x31,0xd2,0x48,0x8d,0x0d}); displacement(physical); // type 0, rcx=&physical
         checked_call(allocate);
-        arg(packet); esi(page);
-        emit({0xba,0x10,0,0,0,0x31,0xc9}); // fixed reservation, default alignment
-        checked_call(reserve);
-        arg(packet); esi(page);
-        emit({0xba,0x33,0,0,0,0xb9,0x10,0,0,0,0x4c,0x8b,0x05}); displacement(physical);
-        emit({0x45,0x31,0xc9}); // r9d=0
+        const bool anywhere = multi && iterations == 3;
+        if (anywhere) {
+            elf.put(packet, base - page); // unaligned hint, no prior virtual reservation
+            arg(packet); esi(page);
+            emit({0xba,0xf3,0,0,0,0x31,0xc9,0x4c,0x8b,0x05}); displacement(physical);
+            emit({0x41,0xb9,0,0,0x20,0}); // r9d=2 MiB alignment
+        } else {
+            arg(packet); esi(page);
+            emit({0xba,0x10,0,0,0,0x31,0xc9}); // fixed reservation, default alignment
+            checked_call(reserve);
+            arg(packet); esi(page);
+            emit({0xba,0x33,0,0,0,0xb9,0x10,0,0,0,0x4c,0x8b,0x05}); displacement(physical);
+            emit({0x45,0x31,0xc9}); // r9d=0
+        }
         checked_call(map);
         emit({0x48,0x8b,0x3d}); displacement(packet);
+        if (anywhere) {
+            emit({0x48,0xb8}); elf.put(pc,base); pc += 8;
+            emit({0x48,0x39,0xc7}); // cmp rdi,rax
+            require_equal();
+        }
         emit({0x48,0x8d,0x35}); displacement(data);
         emit({0xb9,0xc0,0,0,0,0xf3,0xa5}); // copy 0x300 bytes with rep movsd
         if (multi) {

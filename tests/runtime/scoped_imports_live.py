@@ -32,6 +32,14 @@ def check(build, fixture):
     assert report["current"]["args"][:4] == [0x11000100, 0x02480203, 99, 4]
     assert [event["nid"] for event in report["history"][-6:]] == [
         "6nths4DHNrs", "AAeX-U5-P3M", "vieBRwlh1Lw", "6UzEidRZwkg", "+T8Xo6LtFJI", "HF3YllT3mXU"]
+    # No prior reservation. The selected address must replace the hint
+    # and support the same CPU writes and subsequent GPU releases.
+    placed, aligned = run_guest(build, fixture, "agc-multi", iterations=3)
+    assert placed["retired_submissions"] == placed["retired_releases"] == 3
+    assert aligned["current"]["args"][:4] == report["current"]["args"][:4]
+    mapping, = [r for r in aligned["history"] if r["nid"] == "L-Q3LEjIbgA"]
+    assert mapping["args"][3] == 0 and mapping["result"] == 0, mapping
+
     rejected, _ = run_guest(build, fixture, "agc-multi", "unsupported_submit_packet", "6UzEidRZwkg", iterations=2)
     assert rejected["retired_submissions"] == rejected["retired_releases"] == 0
 
