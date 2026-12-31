@@ -136,6 +136,29 @@ int main() {
     check(call(scoped_gpo_nid, {.rax=12, .rdi=0x100000002ull})==12);
     check(call(scoped_gpi_nid)==2 && !call(scoped_is_trinity_nid));
     {
+        constexpr std::string_view operation_mode = "NH6xARDOVv8";
+        std::memset(m.bytes.data()+320, 0xff, 16);
+        check(call(operation_mode, {.rax=71, .rdi=328, .rsi=320}) == 71);
+        check(m.word(328) == 0xffffffff00000002ull && m.word(320) == 0xffffffff00000000ull);
+        // Both destinations must be writable before publishing the pair.
+        auto invalid_output = [&](uint64_t mode, uint64_t submode) {
+            std::memset(m.bytes.data()+320, 0xff, 16);
+            const auto before = m.bytes;
+            try { call(operation_mode, {.rdi=mode, .rsi=submode}); }
+            catch (const std::runtime_error& e) {
+                check(std::string_view(e.what()) == "operation_mode_output_denied" && m.bytes == before);
+                return;
+            }
+            check(false);
+        };
+        invalid_output(0, 320);
+        invalid_output(328, 0);
+        invalid_output(510, 320);
+        invalid_output(328, UINT64_MAX);
+        check(call(operation_mode, {.rax=5, .rdi=320, .rsi=320}) == 5);
+        check(m.word(320) == 0xffffffff00000000ull); // submode is written last
+    }
+    {
         char path[] = "scoped-kernel-core-XXXXXX";
         const int fd = mkstemp(path);
         check(fd >= 0 && !close(fd) && !unlink(path));

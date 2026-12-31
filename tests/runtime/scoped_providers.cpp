@@ -754,6 +754,8 @@ int main() try {
         core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}}, nid);
     core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},
                services::scoped_clock_gettime_nid);
+    core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               "NH6xARDOVv8");
     core_offer({"libkernel.prx", "libkernel", "libScePosix", 0x101, 1, 0x209, NativeStartup::stateless, {}},
                services::posix_io_nids[1]);
     core_offer({"libSceSystemService.prx", "libSceSystemService", "libSceSystemService", 0x101, 1, 0x209, NativeStartup::stateless, {}},
