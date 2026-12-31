@@ -42,6 +42,13 @@ def check(build, fixture):
     assert init["result"] == outer["result"] != main["result"]
     assert init["trap_pc"] == outer["trap_pc"] == main["trap_pc"]
 
+    # The outer constructor sees one initialized allocation plus inner's
+    # result (12). Main still sees just one initialization after _init_env.
+    _, early = run_guest(build, fixture, "heap-dependency")
+    assert early["current"]["args"][:5] == [13, 77, 19, 0, 1], early
+    order = [row["nid"] for row in early["history"]]
+    assert order.index("gQX+4GDQjpM") < order.index("bzQExy189ZI")
+
     _, plugin = run_guest(build, fixture, "plugin-bundled")
     check_plugin(plugin, bundled=True)
 

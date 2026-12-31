@@ -232,7 +232,7 @@ struct Progress {
     }
 };
 
-void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartup& startup,
+void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& startup,
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
              const services::ScopedProcess& process, const content::Tree& tree,
              const content::Application& application, Progress& progress,
@@ -347,12 +347,25 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     allow(callbacks);
     allow(callbacks + 1);
     allow(json_pure_virtual);
+    auto begin_heap = [&] {
+        check(cxx.begin_initializer(engine.memory()) == process.initialize &&
+              cxx.allocator_callbacks() == process.allocator, "invalid_scoped_heap_initializer");
+    };
+    // PRX constructors can allocate before the main CRT reaches _init_env.
+    // Use the same checked main-thread CALL/return sequence as the libraries.
+    // The later CRT call keeps its ordinary verified RET stub.
+    const bool early_heap = process.initialize && !startup.constructors.empty();
+    if (early_heap) {
+        begin_heap();
+        startup.constructors.insert(startup.constructors.begin(), {process.initialize, plan.modules.front().name});
+    }
     ScopedCallbacks initial;
     uint64_t init_trap{};
     for (const auto& [pc, binding] : startup.targets) {
         allow(pc);
         if (binding->deferred || binding->required.module != "libc.prx") continue;
         const auto nid = std::string_view(binding->symbol).substr(0, 11);
+        if (early_heap && nid == "bzQExy189ZI") continue;
         if (const auto target = process.replacement(nid)) {
             initial.install(engine, pc, target, nid == services::posix_memalign_nid ||
                                               nid == services::reallocalign_nid);
@@ -847,6 +860,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             check(thread == main_thread && !bridge.active(), "invalid_dependency_return");
             CallbackStep step(probe, thread, Family::initialize, true);
             initializers.advance(engine, main_thread, regs);
+            if (early_heap && cxx.pending_initializer()) cxx.complete_initializer(process.initialize);
             step.finish(!initializers.pending());
             continue;
         }
@@ -1065,9 +1079,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             check(!initialized && !initializers.pending() && !cxx.pending_initializer() && live_slot(b) &&
                   (plan.modules.size() == 1 || (thread == main_thread && &b == &target &&
                    progress.caller == startup.init_env->return_pc)), "invalid_scoped_init_env");
-            if (pc == init_trap)
-                check(cxx.begin_initializer(engine.memory()) == process.initialize &&
-                      cxx.allocator_callbacks() == process.allocator, "invalid_scoped_heap_initializer");
+            if (pc == init_trap) begin_heap();
             else {
                 CallbackStep step(probe, thread, Family::initialize);
                 check(services::init_env(engine.memory(), regs, b.target, progress.caller),
@@ -2235,7 +2247,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         engine = options.prepare_only ? cpu::preparation_engine() : cpu::native_arm64();
         if (!options.prepare_only) cpu::enable_scoped_vdivss(*engine);
         const auto layout = session_heap(options.extended_mappings, hash);
-        const auto startup = prepare_scoped_entry(*engine, plan, *image, objects, layout.arenas, &dependencies,
+        auto startup = prepare_scoped_entry(*engine, plan, *image, objects, layout.arenas, &dependencies,
                                                   options.stop_after_checkpoint ? &replay_guard : nullptr);
         dependencies.clear();
         services::ScopedProcess process;

@@ -143,7 +143,7 @@ Elf plugin(Plugin kind = Plugin::guest) {
 }
 
 // The loader places both PRXs in this transitive eboot -> outer -> inner chain.
-Elf dependency(bool outer) {
+Elf dependency(bool outer, bool heap = false) {
     Elf elf(0xfe18);
     constexpr uint64_t function = 0x1100, init = 0x1200, array_init = 0x1240;
     constexpr uint64_t state = 0x4100, array = 0x4200, index = 0x4300;
@@ -188,7 +188,7 @@ Elf dependency(bool outer) {
             elf.put(0x9008 + (id - 1) * 24, ((id + 1) << 32) | 7);
         };
         request(1, "inner", "AccessInner#B#B");
-        request(2, "libc", "8G2LB+A3rzg#C#C");
+        request(2, "libc", heap ? "gQX+4GDQjpM#C#C" : "8G2LB+A3rzg#C#C");
         request(3, "libkernel", "vNe1w4diLCs#D#D");
         // A selected defaults service displaces outer's first RX page.
         request(4, "libSceAgc", "2JtWUUiYBXs#E#E");
@@ -207,12 +207,18 @@ Elf dependency(bool outer) {
         emit({0x53});
         rip({0x48, 0x8d, 0x3d}, index);
         rip({0xff, 0x15}, 0x4010); // resolve outer TLS before the main CRT
+        if (heap) {
+            emit({0xbf, 4, 0, 0, 0});
+            rip({0xff, 0x15}, 0x4008); // malloc before main CRT
+            emit({0x8b, 0x00}); // read the initialized word through the returned pointer
+            rip({0x89, 0x05}, state);
+        }
         rip({0xff, 0x15}, 0x4000);
         rip({0x01, 0x05}, state); // add [state],eax
         emit({0x5b, 0x31, 0xc0, 0xc3});
         pc = function;
         emit({0x53, 0x31, 0xff});
-        rip({0xff, 0x15}, 0x4008); // atexit(nullptr) from a PRX
+        if (!heap) rip({0xff, 0x15}, 0x4008); // atexit(nullptr) from a PRX
         rip({0x48, 0x8d, 0x3d}, index);
         rip({0xff, 0x15}, 0x4010); // __tls_get_addr
         emit({0x48, 0x8b, 0x10, 0x48, 0x8b, 0x48, 8, 0x5b}); // rdx=tdata, rcx=tbss
@@ -284,7 +290,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto symbol = plugins ? import(6, "LwG8g3niqwA", true) : 0;
     const auto stop = plugins ? import(7, "QKd0qM58Qes", true) : 0;
     const bool archive = mode == "archive";
-    const bool dependencies = mode == "dependencies";
+    const bool heap = mode == "heap-dependency";
+    const bool dependencies = mode == "dependencies" || heap;
     const bool tls = mode == "tls" || dependencies;
     const bool recycle = mode == "recycle" || mode == "tls";
     const auto join = recycle ? import(5, "onNY9Byn-W8", true) : 0;
@@ -440,7 +447,33 @@ Elf app(uint32_t iterations, std::string_view mode) {
         elf.put(tls_index + 8, 8ull);
         elf.put(0x8800, tls_index);
         elf.put(0x8808, 16ull); // R_X86_64_DTPMOD64 supplies the module ID
-        tags.insert(tags.end(), {7, 0x8800, 8, 24, 9, 24});
+        uint64_t next = 0x8800 + 24;
+        if (heap) {
+            // A process replacement table. The initializer publishes the
+            // address of its call count, malloc returns that address.
+            constexpr uint64_t params = 0x4600, lib = 0x4700, api = 0x4800, ops = 0x4900;
+            elf.segment(0x61000001, 4, params, 0x60, 0x60);
+            elf.put(params, 0x60ull);
+            elf.put(params + 8, 0x54942524full);
+            elf.put(lib, 0xa0ull);
+            elf.put(lib + 8, 0x10000000dull);
+            elf.put(api, 0x78ull);
+            elf.put(api + 8, 2ull);
+            elf.put(ops, 0xc0ull);
+            elf.put(ops + 8, 3ull);
+            auto pointer = [&](uint64_t slot, uint64_t target) {
+                elf.put(next, std::array<uint64_t, 3>{slot, 8, target});
+                next += 24;
+            };
+            pointer(params + 0x38, lib);
+            pointer(lib + 0x30, api);
+            pointer(lib + 0x38, ops);
+            for (unsigned i = 0; i < 12; ++i) {
+                pointer(api + 16 + 8 * i, i == 0 ? 0x1500 : i == 2 ? 0x1520 : init);
+                pointer(ops + 16 + 8 * i, init);
+            }
+        }
+        tags.insert(tags.end(), {7, 0x8800, 8, next - 0x8800, 9, 24});
     }
     if (agc_session) {
         const auto agc = text("libSceAgc"), driver = text("libSceAgcDriver");
@@ -1220,7 +1253,21 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0x49, 0x89, 0xc5, 0xc6, 0x00, 77}); // save and dirty main TLS
         call(access);
         emit({0x89, 0xc7, 0x49, 0x8b, 0x75, 0}); // edi=init result, rsi=main TLS
+        if (heap) {
+            emit({0x44, 0x8b, 0x05}); displacement(0x4500); // r8d=initializer count after CRT
+        }
         call(missing);
+        if (heap) {
+            emit({0x0f, 0x0b}); // the diagnostic import must not return
+            pc = 0x1500;
+            emit({0x48, 0x8d, 0x05}); displacement(0x4500);
+            emit({0xff, 0x00}); // ++count
+            emit({0x48, 0x89, 0x05}); displacement(0x4508);
+            emit({0xc3});
+            pc = 0x1520;
+            emit({0x48, 0x8b, 0x05}); displacement(0x4508);
+            emit({0xc3});
+        }
         return elf;
     }
     if (recycle) {
@@ -1355,7 +1402,7 @@ int main(int argc, char** argv) try {
     const bool entry_overlap = mode == "entry-overlap";
     if (entry_overlap) mode = "dependencies";
     if (!mode.empty() && !scalar_mode(mode) && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
+        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "heap-dependency" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
         mode != "sort-native" && mode != "sort-effects" && mode != "search" &&
         mode != "core" && mode != "platform" && mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
@@ -1385,10 +1432,10 @@ int main(int argc, char** argv) try {
             write_image(root / "Media/Plugins/invalid.prx", guest);
         }
     }
-    if (mode == "dependencies") {
+    if (mode == "dependencies" || mode == "heap-dependency") {
         const auto modules = root / "Media/Modules";
         std::filesystem::create_directories(modules);
-        write_image(modules / "outer.prx", dependency(true));
+        write_image(modules / "outer.prx", dependency(true, mode == "heap-dependency"));
         write_image(modules / "inner.prx", dependency(false));
     }
     auto main = app(iterations, mode);
