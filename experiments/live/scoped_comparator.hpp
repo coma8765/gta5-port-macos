@@ -32,6 +32,13 @@ struct ScopedComparator {
     }
 
     static constexpr uint64_t link(uint64_t stub) { return stub + 15; }
+    // A comparator can tail-call an import with the trampoline's link still on its stack.
+    static bool accepts_tail(const auto& pending, unsigned thread, const cpu::Registers& r, uint64_t caller) {
+        const auto it = pending.find(thread);
+        if (it == pending.end()) return false;
+        const auto& s = it->second;
+        return r.fs == s.fs && r.rsp == s.sp - 32 && caller == link(s.stub);
+    }
     static constexpr uint64_t stop(uint64_t stub) { return stub + code.size() - 2; }
     enum class Arguments { pair, once };
     static void install(cpu::Engine& engine, uint64_t stub, const char* error, Arguments args = Arguments::pair) {

@@ -61,10 +61,7 @@ class ScopedQsort : private ScopedComparator {
     bool active() const { return !pending.empty(); }
     bool active(unsigned thread) const { return pending.contains(thread); }
     bool accepts(unsigned thread, const cpu::Registers& r, uint64_t caller) const {
-        const auto it = pending.find(thread);
-        if (it == pending.end()) return false;
-        const auto& s = it->second;
-        return r.fs == s.fs && r.rsp == s.sp - 32 && caller == link(s.stub);
+        return accepts_tail(pending, thread, r, caller);
     }
     // Returns true for synchronous completion, false for guest callbacks.
     bool begin(cpu::Engine& engine, unsigned thread, const cpu::Registers& r, uint64_t caller, uint64_t bottom,

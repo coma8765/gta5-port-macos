@@ -23,6 +23,9 @@ class ScopedBsearch : private ScopedComparator {
     }
     bool active() const { return !pending.empty(); }
     bool active(unsigned thread) const { return pending.contains(thread); }
+    bool accepts(unsigned thread, const cpu::Registers& r, uint64_t caller) const {
+        return accepts_tail(pending, thread, r, caller);
+    }
     void begin(cpu::Engine& engine, unsigned thread, const cpu::Registers& r, uint64_t caller, uint64_t bottom,
                uint64_t top, uint64_t stub, std::span<const loader::Mapping> images) {
         if (!std::ranges::any_of(images, [&](const auto& image) {

@@ -440,7 +440,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     }
     const bool sort = mode == "sort-native" || mode == "sort-effects";
     const auto qsort = sort ? import(++slots, "AEJdIVZTEmo") : 0;
-    const auto bsearch = mode == "search" ? import(++slots, "NesIgTmfF0Q") : 0;
+    const auto tail = mode == "search-tail" ? import(++slots, "Ovb2dSJOAuE") : 0;
+    const auto bsearch = mode == "search" || tail ? import(++slots, "NesIgTmfF0Q") : 0;
     elf.put(0x7804, slots + 1);
     if (core) tags.insert(tags.end(), {0x61000049, (0x40001ull << 32) + text("libScePosix")});
     if (dependencies) {
@@ -838,6 +839,26 @@ Elf app(uint32_t iterations, std::string_view mode) {
     if (bsearch) {
         constexpr uint64_t values = 0x4100, key = 0x4120, compare = 0x1800;
         elf.put(values, std::array<uint32_t, 3>{1,2,3});
+        if (tail) {
+            // The low byte and following zero form a NUL-terminated string.
+            // Jump into strcmp from the comparator, preserving its caller.
+            emit({0x48,0x89,0xe3}); // mov rbx,rsp
+            for (auto k : {3u,4u}) {
+                elf.put(key+4*k, k);
+                emit({0x48,0x8d,0x3d}); displacement(key+4*k);
+                emit({0x48,0x8d,0x35}); displacement(values);
+                emit({0xba,3,0,0,0, 0xb9,4,0,0,0, 0x4c,0x8d,0x05}); displacement(compare);
+                call(bsearch);
+                if (k==3) emit({0x49,0x89,0xc4}); // save exact hit in r12
+            }
+            emit({0x48,0x89,0xc6, 0x4c,0x89,0xe7, 0x48,0x8d,0x15}); displacement(values);
+            emit({0x48,0x29,0xd7, 0x48,0x89,0xe2, 0x48,0x29,0xda}); // hit offset, miss, stack delta
+            call(missing);
+            emit({0xc3});
+            pc = compare;
+            emit({0xe9}); displacement(tail);
+            return elf;
+        }
         elf.put(key, 2u);
         for (uint8_t count : {0,3}) {
             emit({0x48,0x8d,0x3d}); displacement(key);
@@ -847,6 +868,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
         }
         emit({0x8b,0x38}); // report the value found by the one comparison
         call(missing);
+        emit({0xc3});
         pc = compare;
         emit({0x8b,0x07,0x2b,0x06,0xc3});
         return elf;
@@ -1480,7 +1502,7 @@ int main(int argc, char** argv) try {
     if (entry_overlap) mode = "dependencies";
     if (!mode.empty() && !scalar_mode(mode) && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
         mode != "indirect" && mode != "recycle" && mode != "address-wait" && mode != "tls" && mode != "dependencies" && mode != "heap-dependency" && mode != "reopen-dependency" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
-        mode != "sort-native" && mode != "sort-effects" && mode != "search" &&
+        mode != "sort-native" && mode != "sort-effects" && mode != "search" && mode != "search-tail" &&
         mode != "core" && mode != "platform" && mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];

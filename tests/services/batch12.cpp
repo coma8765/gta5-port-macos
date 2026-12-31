@@ -221,6 +221,14 @@ void search(bool library) {
         }
         begin(r);
         rejects("unsupported_nested_bsearch", [&] { begin(r); });
+        constexpr auto link = ScopedComparator::link(stub);
+        auto tail = r;
+        tail.rsp -= 32;
+        check(h.accepts(t, tail, link) && !h.accepts(t + 1, tail, link));
+        check(!h.accepts(t, tail, link + 1) && !h.accepts(t, r, link));
+        auto wrong = tail;
+        ++wrong.fs;
+        check(!h.accepts(t, wrong, link));
         for (unsigned i = 0;; ++i) {
             check(i < 3 && h.active(t));
             auto next = run(ScopedBsearch::stop(stub));
@@ -232,6 +240,7 @@ void search(bool library) {
         }
         auto done = run(code + 5);
         check(!h.active() && done.rsp == top && done.rax == (n % 2 ? 0 : array + 4 * (n / 2 - 1)));
+        check(!h.accepts(t, tail, link));
     }
 }
 

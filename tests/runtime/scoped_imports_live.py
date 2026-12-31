@@ -43,6 +43,13 @@ def check(build, fixture):
     rejected, _ = run_guest(build, fixture, "agc-multi", "unsupported_submit_packet", "6UzEidRZwkg", iterations=2)
     assert rejected["retired_submissions"] == rejected["retired_releases"] == 0
 
+    _, ordinary = run_guest(build, fixture, "search")
+    assert ordinary["current"]["args"][0] == 2, ordinary
+    _, tail = run_guest(build, fixture, "search-tail")
+    assert tail["current"]["args"][:3] == [8, 0, 0], tail
+    comparisons = [e for e in tail["history"] if e["nid"] == "Ovb2dSJOAuE"]
+    assert len(comparisons) == 4 and all(e["status"] == "returned" for e in comparisons), comparisons
+
     info, address = run_guest(build, fixture, "address-wait")
     assert info["workers_started"] == info["workers_exited"] == 1
     calls = [r for r in address["history"] if r["nid"] == "04AjkP0jO9U"]
