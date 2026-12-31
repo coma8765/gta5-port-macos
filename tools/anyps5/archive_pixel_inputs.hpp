@@ -1,5 +1,5 @@
 #pragma once
-#include "archive_bindings.hpp"
+#include "archive_pixel_exports.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
 #include <array>
 #include <bit>
@@ -8,13 +8,14 @@
 namespace archive_graphics {
 // Pixel ABI: I,J initially occupy v0,v1. P1 is only meaningful as the
 // reaching definition of a matching P2. P0 requires verified flat routing.
-// The caller checks the vertex masks, interpolation mode and primitive order.
+// Linked requests validate vertex masks and interpolation routes. The caller owns primitive order.
 struct PixelInputs {
     std::array<std::string,256> regs{};
     std::array<unsigned,256> partial{};
     std::array<unsigned,256> pending{};
     unsigned issued{}, retired{};
-    bool interpolated{};
+    std::array<unsigned,256> packed{}; // reaching 16-bit conversion, cleared by every other write
+    unsigned smooth_inputs{};
 
     // Only homogeneous MIMG reads enter this counter. A partial wait can
     // release older reads while later texture destinations remain pending.
@@ -31,19 +32,22 @@ struct PixelInputs {
 
     void put(unsigned r, std::string value, auto require) {
         require(r < regs.size() && !partial[r] && !pending[r]);
+        packed[r] = 0;
         regs[r] = std::move(value);
     }
 
-    void interpolate(const ShaderRecompiler::RdnaInstruction& i, MetalStage& out, auto require) {
+    void interpolate(const ShaderRecompiler::RdnaInstruction& i, PixelStage& out, auto require) {
         using namespace ShaderRecompiler;
         const auto reg = i.destination.reg, attr = i.source1.value, lane = i.source2.value;
         const auto id = 1 + 4*attr + lane;
         require(i.family == RdnaInstructionFamily::VINTRP && attr < out.varyings.size() &&
                 lane < 4 && reg < regs.size() && !pending[reg] && out.m0 != 128);
         const bool flat = i.op == RdnaOpcode::VInterpMovF32;
-        require(!interpolated || out.flat == flat);
-        interpolated = true;
-        out.flat = flat;
+        const unsigned bit = 1u << attr;
+        if ((flat ? smooth_inputs : out.flat_inputs) & bit)
+            throw std::runtime_error("invalid pixel interpolation route at byte " + std::to_string(i.programCounter));
+        (flat ? out.flat_inputs : smooth_inputs) |= bit;
+        out.flat = !smooth_inputs;
         if (flat) {
             require((i.rawWords[0] & 255) == 2); // P0
         } else if (i.op == RdnaOpcode::VInterpP1F32) {
@@ -102,15 +106,36 @@ struct PixelInputs {
 
     }
 
-    void finish(MetalStage& out, std::string& args, auto require) const {
+    void finish(PixelStage& out, const PixelRequest& request, std::string& args, auto require) const {
         require(issued == retired && std::ranges::all_of(partial, [](unsigned n){ return !n; }));
-        if (interpolated) {
+        bool linear = false;
+        if (request.linked && (out.position || out.m0 != 128)) {
+            // Exactly one center pair at v0:v1, optionally followed by position.xy.
+            linear = (request.input_enable & 32) != 0;
+            const unsigned mask = (linear ? 32u : 2u) | (out.position ? 0x300u : 0u);
+            if (request.input_enable != mask || request.input_address != mask)
+                throw std::runtime_error("unsupported_pixel_inputs");
+        }
+        if (smooth_inputs || out.flat_inputs) {
             out.source += "struct ArchivePixelIn {\n";
             for (unsigned a = 0; a < out.varyings.size(); ++a) {
                 if (!out.varyings[a]) continue;
-                const auto id = std::to_string(a);
-                out.source += "    float4 attr" + id + " [[user(locn" + id +
-                              (out.flat ? "), flat]];\n" : "), center_perspective]];\n");
+                const bool flat = out.flat_inputs & (1u << a);
+                unsigned location = a;
+                if (request.linked) {
+                    const auto route = request.routes[a];
+                    location = route & 31;
+                    if (request.attributes > 32 || a >= request.attributes ||
+                        route != (location | (flat ? 1024u : 0u)) ||
+                        (out.varyings[a] & ~request.vertex_masks[location]))
+                        throw std::runtime_error("unmatched_varying: invalid pixel interpolation route");
+                    for (unsigned prev = 0; prev < a; ++prev)
+                        if (out.varyings[prev] && (request.routes[prev] & 31) == location)
+                            throw std::runtime_error("duplicate pixel interpolation route");
+                }
+                out.source += "    float4 attr" + std::to_string(a) + " [[user(locn" +
+                              std::to_string(location) + "), " +
+                              (flat ? "flat" : linear ? "center_no_perspective" : "center_perspective") + "]];\n";
             }
             out.source += "};\n";
             if (!args.empty()) args += ", ";

@@ -64,9 +64,14 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
         throw Error{"unsupported_graphics_range", draw.offset};
     entry(draw, 0x2cc8, vertex);
     entry(draw, 0x2c08, fragment);
-    const auto mode = draw.require(0xa1c5);
     auto vs = vertex_msl(RdnaInstructionDecoder{}.Decode(vertex.words));
-    auto ps = pixel_msl(RdnaInstructionDecoder{}.Decode(fragment.words), mode);
+    const auto request = pixel_request([&](unsigned reg){ return draw.get(reg); },vs.varyings,true);
+    auto ps = pixel_msl(RdnaInstructionDecoder{}.Decode(fragment.words),request);
+    // This diagnostic owns one RGBA32Float texture. Never bind an integer
+    // output, a second attachment or a different recorded destination to it.
+    if (ps.formats > 9 || *request.shader_mask > 15 || !request.color_info[0] ||
+        ((*request.color_info[0] >> 2) & 31) != 14 || ((*request.color_info[0] >> 8) & 7) != 7)
+        throw Error{"unsupported_pixel_destination",draw.offset};
     auto user_words = [&](Word base) {
         std::vector<Word> user;
         for (Word i = 0; i < 32; ++i) {
@@ -78,26 +83,12 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
     };
     const auto vertex_user = user_words(0x2c8c);
     const auto pixel_user = user_words(0x2c0c);
-    if (ps.position || ps.m0 != 128) {
-        const Word mask = ps.position ? 0x302 : 2;
-        if (draw.require(0xa1b3) != mask || draw.require(0xa1b4) != mask)
-            throw Error{"unsupported_pixel_inputs", draw.offset};
-    }
     if (ps.m0 != 128 || ps.user_words) {
         const auto rsrc = draw.require(0x2c0b);
         const auto count = ((rsrc >> 1) & 31) | ((rsrc >> 22) & 32);
         if (count > 32 || ps.user_words > count || pixel_user.size() != count ||
             (ps.m0 != 128 && ps.m0 != count))
             throw Error{"unsupported_pixel_inputs", draw.offset};
-    }
-    if (ps.m0 != 128) {
-        const auto attrs = draw.require(0xa1b6);
-        for (unsigned i = 0; i < ps.varyings.size(); ++i) {
-            if (!ps.varyings[i]) continue;
-            if (attrs > 32 || i >= attrs || draw.require(0xa191+i) != (i | (ps.flat ? 1024u : 0u)) ||
-                (ps.varyings[i] & ~vs.varyings[i]))
-                throw Error{"unmatched_varying", draw.offset};
-        }
     }
     const auto vertex_buffers = archive_graphics::bind(vs.reads, vertex_user, memory);
     const auto pixel_buffers = archive_graphics::bind(ps.reads, pixel_user, memory);
@@ -116,6 +107,12 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
         desc.vertexFunction = compile(device, vs.source, @"archive_vertex");
         desc.fragmentFunction = compile(device, ps.source, @"archive_pixel");
         desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+        const MTLColorWriteMask channels[]{MTLColorWriteMaskRed, MTLColorWriteMaskGreen,
+                                           MTLColorWriteMaskBlue, MTLColorWriteMaskAlpha};
+        MTLColorWriteMask writes = MTLColorWriteMaskNone;
+        for (unsigned lane = 0; lane < 4; ++lane)
+            if (ps.write_mask & (1u << lane)) writes |= channels[lane];
+        desc.colorAttachments[0].writeMask = writes;
         NSError* error = nil;
         auto pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
         if (!pipeline) throw std::runtime_error(error.localizedDescription.UTF8String);
@@ -197,7 +194,8 @@ int replay(const char* path) try {
                (r >= 0x2c0c && r < 0x2c2c) || (r >= 0x2c8c && r < 0x2cac) ||
                r == 0x2c0b || (r >= 0xa191 && r <= 0xa1b0) ||
                r == 0xa1b3 || r == 0xa1b4 || r == 0xa1b6 ||
-               r == 0xc242 || r == 0xa1c5;
+               r == 0xc242 || r == 0xa1c5 || r == 0xa08e || r == 0xa08f ||
+               (r >= 0xa31c && r <= 0xa31c+7*15 && (r-0xa31c)%15 == 0);
     });
     auto draws = reducer.reduce({capture.commands.words, memory});
     if (draws.size() != 1 || draws.front().offset + 3 != capture.commands.words.size())
@@ -241,11 +239,9 @@ int scan(const char* directory) try {
             try {
                 auto program = RdnaInstructionDecoder{}.Decode(code);
                 if (pixel) {
-                    // Explicit diagnostic assumptions, never a draw binding.
-                    for (const auto& i : program.instructions)
-                        if (i.op == ShaderRecompiler::RdnaOpcode::Exp)
-                            mode = i.exportIsCompressed ? 4 : 9;
-                    stage = pixel_msl(program, mode);
+                    auto ps = pixel_msl(program);
+                    mode = ps.formats;
+                    stage = std::move(ps);
                 } else {
                     stage = vertex_msl(program);
                 }
@@ -256,7 +252,7 @@ int scan(const char* directory) try {
                 continue;
             }
             compile(device, stage.source, pixel ? @"archive_pixel" : @"archive_vertex");
-            std::cout << name << ",compiled," << mode << ',' << stage.reads.size() << ",\n";
+            std::cout << name << ",compiled," << (pixel ? "inferred " : "") << mode << ',' << stage.reads.size() << ",\n";
         }
         return std::cout ? 0 : 1;
     }
