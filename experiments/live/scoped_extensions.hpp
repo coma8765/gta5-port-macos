@@ -1,5 +1,6 @@
 #pragma once
 #include "scoped_web_models.hpp"
+#include "services/scoped_cxx_lifetime.hpp"
 #include "services/scoped_json_values.hpp"
 #include "services/scoped_libc_runtime.hpp"
 #include "services/scoped_media.hpp"
@@ -62,14 +63,24 @@ inline constexpr auto extended_imports = [] {
 inline constexpr auto extended_first = traps + 3*page + 0xe00;
 inline constexpr auto extended_end = extended_first + 2*extended_imports.size();
 static_assert(extended_end <= traps + 4*page);
-// The scoped runtime cannot return guest vtables or enter the C++ unwinder.
+// The scoped runtime cannot return guest vtables or throw host C++ errors.
 // Keep these diagnostics as non-returning traps even on a direct guest call.
-inline constexpr bool extended_terminal(uint64_t pc) {
+inline constexpr bool extended_terminal(uint64_t pc, const loader::Plan* plan = nullptr) {
     if (pc < extended_first || pc >= extended_end || (pc & 1)) return false;
     const auto& call = extended_imports[(pc-extended_first)/2];
     if (call.service != ExtendedService::libc) return false;
-    constexpr std::array<std::string_view,5> stops{
-        "hEQ2Yi4PJXA", "P8F2oavZXtY", "bRujIheWlB0", "V23qt24VPVs", "3cUUypQzMiI"};
+    // A lone begin_catch cannot receive an exception from this profile.
+    // Keep the original terminal trap unless throw is bound in the plan.
+    if (call.nid == "3cUUypQzMiI")
+        return !plan || std::ranges::none_of(plan->bindings, [](const auto& b) {
+            return b.decision == loader::BindingDecision::bound && !b.deferred && b.selected &&
+                   b.selected->source == loader::ProviderSource::runtime && b.value == b.selected->address &&
+                   b.required.module == "libc.prx" && b.required.kind == loader::SymbolKind::function &&
+                   b.symbol.starts_with(services::scoped_catch_nids.front()) &&
+                   (b.symbol.size() == 11 || b.symbol[11] == '#');
+        });
+    constexpr std::array<std::string_view,4> stops{
+        "hEQ2Yi4PJXA", "P8F2oavZXtY", "bRujIheWlB0", "V23qt24VPVs"};
     return std::ranges::count(stops, call.nid) != 0;
 }
 inline const ExtendedImport& extended_import(uint64_t pc, std::string_view module, std::string_view nid) {

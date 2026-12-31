@@ -19,6 +19,7 @@
 #include "scoped_record.hpp"
 #include "scoped_growth.hpp"
 #include "scoped_signal.hpp"
+#include "scoped_catch.hpp"
 #include "scoped_bsearch.hpp"
 #include "scoped_finalize.hpp"
 #include "scoped_once.hpp"
@@ -429,6 +430,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
     static_assert(signal_stub > ScopedOnce::stop(once_stub) + 1 && ScopedSignal::stop(signal_stub) + 1 < callbacks + page);
     ScopedSignal::install(engine, signal_stub);
     allow(ScopedSignal::stop(signal_stub));
+    constexpr auto catch_stub = callbacks + 0x3c0;
+    static_assert(catch_stub > ScopedSignal::stop(signal_stub) + 1 &&
+                  catch_stub + ScopedCatch::code.size() <= callbacks + page);
+    engine.write(catch_stub, ScopedCatch::code);
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
@@ -987,6 +992,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         // Keep TLS and the join claim live until all guest destructors return.
         auto finish_thread = [&](uint64_t value, bool via_ret) {
             check(!plugins.pending(thread), "unfinished_plugin_callback");
+            check(!lifetime.handling(regs.fs), "unfinished_guest_catch");
             check(!signals.active(thread), "unfinished_guest_signal");
             check(!once.active(thread), "unfinished_once_callback");
             check(!notifications.active(thread), "unfinished_np_callback");
@@ -1007,6 +1013,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
             ++progress.workers_exited;
         };
         if (pc == ScopedThreadExit::stop) {
+            check(!lifetime.handling(regs.fs), "unfinished_guest_catch");
             check(!signals.active(thread), "unfinished_guest_signal");
             check(!once.active(thread), "unfinished_once_callback");
             check(!notifications.active(thread) && !json_init.active(thread) && !sorts.active(thread) && !searches.active(thread) && !finalize.active(thread) && !growing.contains(thread) && !bridge.active(),
@@ -1549,7 +1556,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                         step.finish(false);
                         continue;
                     }
-                    if (nid == ids[0]) {
+                    if (nid == ids[18] && lifetime.handling(regs.fs)) value = lifetime.begin(regs);
+                    else if (nid == ids[13]) value = lifetime.uncaught(regs.fs);
+                    else if (nid == ids[0]) {
                         const auto [x,y] = engine.scalar_args(thread);
                         engine.set_scalar_result(thread, crt.scaled_sinh(x,y));
                     } else if (nid == ids[20] || nid == ids[30])
@@ -2012,6 +2021,24 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 if (!value && (op == services::scoped_posix::cond_signal ||
                                op == services::scoped_posix::cond_broadcast))
                     session.waits.notify_sleepers([&](uint64_t fs) { return posix.condition_signalled(fs); });
+            } else if (b.required.module == "libc.prx" && nid == services::scoped_catch_nids[0]) {
+                check(caller != plan.modules.end() && !plugin && !bridge.active() && !signals.active(thread) &&
+                      !context.exits.active() && !once.active(thread) && !notifications.active(thread) &&
+                      !sorts.active(thread) && !searches.active(thread) && !json_init.active(thread) &&
+                      !finalize.active(thread) && !growing.contains(thread) && !plugins.pending(thread),
+                      "unsupported_guest_throw_context");
+                lifetime.raise(regs, heap, [&](uint64_t token) {
+                    ScopedCatch::transfer(engine, thread, regs, progress.caller, context.worker.bottom,
+                                          context.worker.top, token, catch_stub, *caller, plan);
+                });
+                // The throw never returns to its caller. Resume the checked
+                // guest trampoline without offering a normal service RET.
+                registry.commit();
+                if (thread != main_thread) ++progress.worker_calls;
+                complete_service();
+                continue;
+            } else if (b.required.module == "libc.prx" && nid == services::scoped_catch_nids[1]) {
+                value = lifetime.end(engine.memory(), regs, heap);
             } else if (b.required.module == "libc.prx" && std::ranges::count(backtrace_nids, nid)) {
                 value = scoped_backtrace(nid, engine.memory(), regs, progress.caller,
                                          context.worker.bottom, context.worker.top, plan.modules);

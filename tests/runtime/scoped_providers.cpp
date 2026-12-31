@@ -752,6 +752,8 @@ int main() try {
                services::udivti3_nid);
     for (auto nid : {"-hn1tcVHq5Q", "W6SiVSiCDtI", "mfHdJTIvhuo", "k04jLXu3+Ic", "sMko2YZqDNQ", "MTnuKt7HiN0"})
         core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}}, nid);
+    for (auto nid : {"vkuuLfhnSZI", "lX+4FNUklF0"})
+        core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}}, nid);
     for (auto nid : {services::worker_nids.back(), services::assert_failure.nid, services::cpp_error.nid})
         core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}}, nid);
     core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},
@@ -948,6 +950,21 @@ int main() try {
     for (size_t i=0; i<extended_imports.size(); ++i) {
         const auto& ext = extended_imports[i];
         const auto pc = extended_first + 2*i;
+        if (ext.nid == "3cUUypQzMiI") {
+            loader::Plan throws;
+            auto& bound = throws.bindings.emplace_back();
+            bound.symbol = "vkuuLfhnSZI#A#B";
+            bound.required.module = "libc.prx";
+            bound.required.kind = loader::SymbolKind::function;
+            bound.value = bound.selected.emplace().address = scoped_services + 0x118;
+            bound.decision = loader::BindingDecision::bound;
+            check(extended_terminal(pc) && !extended_terminal(pc, &throws), "typed catch return qualification");
+            bound.deferred = true;
+            check(extended_terminal(pc, &throws), "deferred throw enabled catch");
+            bound.deferred = false;
+            bound.required.module = "other";
+            check(extended_terminal(pc, &throws), "foreign throw enabled catch");
+        }
         if (extended_terminal(pc)) {
             ++extended_stops;
             check(ext.service == ExtendedService::libc && !extended_terminal(pc+1), "terminal identity");
