@@ -31,7 +31,10 @@ public:
         std::vector<Constructor> start, stop;
         std::vector<std::pair<uint64_t, uint64_t>> mappings;
         uint32_t references{};
-        const loader::Mapping& module() const { return plan.modules.front(); }
+        // A handle to a startup PRX borrows the session mapping. It owns
+        // neither a dynamic dispatch table nor constructor/finalizer calls.
+        const loader::Mapping* resident{};
+        const loader::Mapping& module() const { return resident ? *resident : plan.modules.front(); }
     };
     static constexpr uint64_t stub = callbacks + 0x300;
     static constexpr uint64_t finished = stop(stub);
@@ -42,7 +45,8 @@ public:
     Dispatch* executable(uint64_t pc);
     Dispatch* caller(unsigned thread, const cpu::Registers&, uint64_t pc);
     std::optional<uint32_t> request(std::string_view nid, unsigned thread, const cpu::Registers&,
-                                    uint64_t caller, uint64_t bottom, uint64_t top, uint64_t event);
+                                    uint64_t caller, uint64_t bottom, uint64_t top, uint64_t event,
+                                    bool startup_ready);
     std::optional<Result> resume(unsigned thread, const cpu::Registers&);
     bool pending(unsigned thread) const { return frame && frame->thread == thread; }
     bool loading() const { return frame && frame->loading; }

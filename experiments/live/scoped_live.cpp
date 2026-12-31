@@ -1500,7 +1500,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                         CallbackStep step(nid == services::dlsym_nid ? nullptr : probe, thread,
                                           nid == services::load_start_nid ? Family::initialize : Family::finalize);
                         const auto result = plugins.request(nid, thread, regs, progress.caller,
-                            context.worker.bottom, context.worker.top, progress.events);
+                            context.worker.bottom, context.worker.top, progress.events, !initializers.pending());
                         step.finish(result.has_value());
                         if (!result) continue;
                         value = *result;
