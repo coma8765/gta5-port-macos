@@ -140,6 +140,12 @@ int main(int argc,char**) {
     CHECK(!call(239,{.rdi=1,.rsi=384}) && m.get(384)==UINT64_MAX-255);
     CHECK(!call(245,{.rdi=1,.rsi=384}) && !m.get(384));
     CHECK(call(245,{.rdi=1,.rsi=4000})==0x80920001);
+    CHECK(pad.dispatch(pad_open_nid,m,{.rdi=user,.rsi=2})==0x20);
+    m.set(384,UINT64_MAX);
+    CHECK(!call(239,{.rdi=0x20,.rsi=384}) && m.get(384)==UINT64_MAX-255);
+    CHECK(!call(245,{.rdi=0x20,.rsi=384}) && !m.get(384));
+    CHECK(!pad.dispatch(scoped_pad_nids[0],m,{.rdi=0x20}));
+    CHECK(call(245,{.rdi=0x20,.rsi=384})==0x80920003);
     CHECK(!call(400) && call(401)==0x80b80003 && call(418)==0x80b80003 && !call(405) && call(400)==1);
     CHECK(call(401)==0x80b80005 && call(405)==0x80b80004 && call(418)==0x80b8000d);
     CHECK(!call(418,{.rdi=420}) && call(400)==3);

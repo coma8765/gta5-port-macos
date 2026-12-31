@@ -368,6 +368,8 @@ void pad_lifecycle(cpu::Engine& engine) {
     check(!call(services::pad_init_nid) && call(close_pad, 1) == bad_handle, "Pad initial handle");
     stops("pad_already_initialized", [&] { call(services::pad_init_nid); });
     stops("unsupported_pad_configuration", [&] { call(services::pad_open_nid, 1); });
+    stops("unsupported_pad_configuration", [&] { call(services::pad_open_nid, 1, 2); });
+    stops("unsupported_pad_configuration", [&] { call(services::pad_open_nid, user, 3); });
     check(call(services::pad_open_nid, user) == 1, "Pad virtual user");
     stops("pad_already_open", [&] { call(services::pad_open_nid, user); });
     check(call(state, 2, out) == bad_handle && load<Sample>(engine, out) == neutral &&
