@@ -1845,6 +1845,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                         signals.enter(engine, id, saved, link, receiver->bottom, receiver->top, signal_stub, handler);
                     });
                 });
+            } else if (pc == kernel_posix_clock_trap && b.required.module == "libkernel.prx" &&
+                       nid == posix_clock_gettime_nid) {
+                value = network.dispatch(nid, engine.memory(), regs, context.error_slot, web);
             } else if (b.required.module == "libkernel.prx" && nid == posix_equal_nid) {
                 value = regs.rdi == regs.rsi;
             } else if (b.required.module == "libkernel.prx" && nid == posix_detach_nid) {

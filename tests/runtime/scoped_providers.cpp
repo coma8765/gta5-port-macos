@@ -759,6 +759,8 @@ int main() try {
     core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},
                services::scoped_clock_gettime_nid);
     core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               services::network_posix_nids[2]);
+    core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},
                "NH6xARDOVv8");
     core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},
                "04AjkP0jO9U");
@@ -847,6 +849,10 @@ int main() try {
             check(services::scoped_posix::operation(alias.kernel) == alias.posix, "kernel pthread alias");
         }
         check_trap(scoped_usleep_nid);
+        check_trap(services::network_posix_nids[2]);
+        check(std::ranges::none_of(dep->exports, [](const auto& e) {
+            return e.nid == services::network_posix_nids[0];
+        }), "unrelated POSIX export on kernel");
         const auto posix = std::ranges::find(actual.native_dependencies, "libScePosix", &NativeDependency::library);
         check(posix != actual.native_dependencies.end() && posix->dependency == "libkernel.prx", "POSIX worker library");
         const auto unity = std::ranges::find(actual.native_dependencies, "libkernel_unity", &NativeDependency::library);

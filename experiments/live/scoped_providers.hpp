@@ -66,6 +66,8 @@ inline constexpr uint64_t scoped_divide_trap = scoped_services + 0x140;
 inline constexpr uint64_t scoped_tls_trap = scoped_services + 0x342;
 inline constexpr uint64_t raise_exception_trap = scoped_services + 0x374;
 inline constexpr uint64_t install_exception_trap = scoped_services + 0x372;
+inline constexpr uint64_t kernel_posix_clock_trap = scoped_services + 0x376;
+inline constexpr auto posix_clock_gettime_nid = services::network_posix_nids[2];
 inline constexpr uint64_t audio_offset = 0x680, audio2_offset = 0x6a0;
 
 inline constexpr uint64_t ajm_offset = 0x6c0;
@@ -279,6 +281,8 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             }
             if (dep.library == "libkernel") {
                 install_group(std::array{services::kernel_fchmod_nid}, 0x370);
+                // This export is clock_gettime, distinct from sceKernelClockGettime.
+                install_group(std::array{posix_clock_gettime_nid}, kernel_posix_clock_trap - scoped_services);
                 install_group(services::scoped_kernel_core_nids, 0x380);
                 static_assert(0x380 + 2 * services::scoped_kernel_core_nids.size() <= 0x400);
             }
