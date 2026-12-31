@@ -1,5 +1,5 @@
 #pragma once
-#include "archive_bindings.hpp"
+#include "archive_vector_memory.hpp"
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -22,19 +22,30 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
     Value m0 = unknown;
     enum Phase { setup, allocated, prim_mask, exported, waited, body, position, finished };
     Phase phase = setup;
+    bool primitive_done = false;
     std::array<std::string, 256> vgpr;
     vgpr[5] = "id";
     vgpr[8] = "inst";
     std::string params_msl = "uint id [[vertex_id]], uint inst [[instance_id]]";
     std::string msl;
     std::string result;
-    std::vector<Read> reads;
+    MetalStage stage;
+    VectorMemory vm;
     bool pending = false;
     ScalarMemory sm(8);
-    std::array<std::string, 108> literals{}, masks{};
+    struct LaneMask {
+        std::string condition;
+        bool full_exec = false;
+    };
+    const LaneMask vertex_exec{"true", true};
+    std::array<LaneMask, 108> masks{};
+    std::array<std::string, 108> words{};
+    std::string scc, active;
+    unsigned restore_pc = 0;
     auto overwrite = [&](unsigned dst) {
-        literals.at(dst).clear();
-        masks.at(dst & ~1u).clear();
+        scalar.at(dst) = unknown;
+        words.at(dst).clear();
+        masks.at(dst & ~1u) = {};
     };
     std::array<unsigned, 32> varying_masks{};
     std::string fields, attributes;
@@ -53,36 +64,81 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
     auto sgpr = [&](Arg a) -> Value& {
         return scalar[physical(a)];
     };
+    auto save = [&](unsigned dst, std::string value) {
+        sm.invalidate(dst);
+        overwrite(dst);
+        words[dst] = std::move(value);
+    };
     auto assign = [&](Arg a, Value value) {
-        sm.invalidate(physical(a));
-        sgpr(a) = value;
+        const auto dst = physical(a);
+        save(dst, {});
+        scalar[dst] = value;
     };
     auto immediate = [](Arg a, unsigned n) {
         return (a.kind == K::IntegerInlineConstant || a.kind == K::LiteralConstant) && a.value == n;
     };
     auto reg = [&](Arg a) -> std::string& {
-        check(a.kind == K::VectorRegister && a.reg < vgpr.size());
+        check(a.kind == K::VectorRegister && a.reg < vgpr.size() && !vm.pending[a.reg]);
         return vgpr[a.reg];
+    };
+    auto word = [&](unsigned n) {
+        // Direct user words have no vertex argument. Only descriptor
+        // references or completed scalar loads may consume that bank.
+        check(!sm.direct(n, 1));
+        return words[n].empty() ? sm.read(n) : words[n];
     };
     auto read = [&](Arg a) {
         if (a.kind == K::IntegerInlineConstant || a.kind == K::FloatInlineConstant ||
             a.kind == K::LiteralConstant) return std::to_string(a.value) + "u";
         if (a.kind == K::VccLo || a.kind == K::VccHi || a.kind == K::ScalarRegister)
-            return literals[physical(a)].empty() ? sm.read(physical(a)) : literals[physical(a)];
+            return word(physical(a));
         check(!reg(a).empty());
         return reg(a);
     };
     auto as_float = [&](Arg a) { return "as_type<float>(" + read(a) + ")"; };
-    for (const auto& i : program.instructions) {
+    auto emit = [&](const std::string& expr) {
+        auto name = "r" + std::to_string(serial++);
+        msl += "    uint " + name + " = " + expr + ";\n";
+        return name;
+    };
+    auto pair = [&](Arg a) {
+        const auto n = physical(a);
+        check(!(n & 1) && (n <= 100 || n == 106));
+        return n;
+    };
+    // Predicate pairs are meaningful only at the current vertex lane.
+    // Invalidate the previous definition of both words before publishing one.
+    auto predicate = [&](Arg dst, LaneMask value) {
+        const auto n = pair(dst);
+        save(n, {});
+        save(n+1, {});
+        masks[n] = std::move(value);
+    };
+    auto mask = [&](Arg a) {
+        const auto n = pair(a);
+        check(!masks[n].condition.empty());
+        return masks[n];
+    };
+    for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         check(i.programCounter == pc && phase != finished && !i.clampResult && i.unsupportedReason.empty());
         const auto &a = i.source0, &b = i.source1, &c = i.source2, &d = i.destination;
         for (const auto& x : {a,b,c,i.source3,d})
             check(!x.absolute && !x.negate && !x.negateHi && !x.clamp && !x.omod &&
-                  !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && (!x.explicitSdwaDst ||
-                  ((i.op == VSubF32 || i.op == VCmpEqU32 || i.op == VCndmaskB32) &&
-                   (i.rawWords[0] & 511) == 249)) &&
-                  !x.sdwaSext && x.sdwaSel == 6);
+                  !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext && x.sdwaSel == 6);
+        if (d.explicitSdwaDst) {
+            // Full DWORD, no modifiers. Either operand may select a scalar.
+            check(i.family == F::VOP2 && (i.rawWords[0] & 511) == 249 &&
+                  (i.rawWords[1] & 0x7f7fff00u) == 0x06060600u);
+        }
+        // Reject reserved modifier combinations ignored by the decoder too.
+        if (i.family == F::VOP3)
+            check(!(i.rawWords[0] & 0xff00u) && !(i.rawWords[1] & 0xf8000000u));
+        // Predicated VGPR writes have no effects on inactive lanes. In
+        // particular, do not speculate scalar memory across an EXECZ skip.
+        if (!active.empty())
+            check(i.op == SCbranchExecz || (i.op == SMovB64 && d.kind == K::ExecLo) ||
+                  d.kind == K::VectorRegister);
         // Track the two counts independently, including register reuse.
         // Primitive connectivity must be the unmodified input v0.
         switch (i.op) {
@@ -95,63 +151,168 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         case SInstPrefetch:
             check(phase == setup && a.value <= 31);
             break;
-        case SBfeU32:
-            check(phase == setup && sgpr(a) == counts && immediate(b, (8u << 16) | 8u));
-            assign(d, primitives);
+        case SBfeU32: case SBfeI32: {
+            if (phase == setup) {
+                check(i.op == SBfeU32 && sgpr(a) == counts);
+                if (immediate(b, 8u << 16)) assign(d, vertices);
+                else {
+                    check(immediate(b, (8u << 16) | 8u));
+                    assign(d, primitives);
+                }
+                break;
+            }
+            check(phase == body && b.kind == K::LiteralConstant && !(b.value & ~0x7f001fu));
+            const unsigned offset = b.value & 31, width = b.value >> 16;
+            check(width && width <= 32-offset);
+            auto bits = "(" + read(a) + " >> " + std::to_string(offset) + "u) & " +
+                        std::to_string(~0u >> (32-width)) + "u";
+            if (i.op == SBfeI32) {
+                const auto sign = std::to_string(1u << (width-1)) + "u";
+                bits = "((" + bits + ") ^ " + sign + ") - " + sign;
+            }
+            auto value = emit(bits);
+            save(physical(d), value);
+            scc = value + " != 0u";
             break;
-        case SAndB32:
-            check(phase == setup && sgpr(a) == counts && immediate(b, 255));
-            assign(d, vertices);
+        }
+        case SAndB32: case SOrB32: case SLshlB32: case SLshrB32: {
+            if (phase == setup) {
+                if (i.op == SAndB32) {
+                    check((immediate(b, 255) && sgpr(a) == counts) ||
+                          (immediate(a, 255) && sgpr(b) == counts));
+                    assign(d, vertices);
+                } else if (i.op == SLshlB32) {
+                    check(sgpr(a) == primitives && (b.kind == K::IntegerInlineConstant ||
+                          b.kind == K::LiteralConstant) && (b.value & 31) == 12);
+                    assign(d, shifted);
+                } else {
+                    check(i.op == SOrB32 && ((sgpr(a) == vertices && sgpr(b) == shifted) ||
+                          (sgpr(b) == vertices && sgpr(a) == shifted)));
+                    if (d.kind == K::M0) m0 = allocation;
+                    else assign(d, allocation);
+                }
+                break;
+            }
+            check(phase == body);
+            std::string expr;
+            if (i.op == SAndB32 || i.op == SOrB32)
+                expr = read(a) + (i.op == SAndB32 ? " & " : " | ") + read(b);
+            else
+                expr = read(a) + (i.op == SLshlB32 ? " << (" : " >> (") + read(b) + " & 31u)";
+            auto value = emit(expr);
+            save(physical(d), value);
+            scc = value + " != 0u";
             break;
-        case SLshlB32:
-            check(phase == setup && sgpr(a) == primitives && immediate(b, 12));
-            assign(d, shifted);
-            break;
-        case SOrB32:
-            check(phase == setup && d.kind == K::M0 &&
-                  ((sgpr(a) == vertices && sgpr(b) == shifted) ||
-                   (sgpr(b) == vertices && sgpr(a) == shifted)));
-            m0 = allocation;
-            break;
+        }
         case SSendmsg:
             check(phase == setup && m0 == allocation && immediate(a, 9));
             phase = allocated;
             break;
         case SSubI32:
-            check(immediate(a, 64) && ((phase == allocated && sgpr(b) == primitives) ||
-                  ((phase == exported || phase == waited) && sgpr(b) == vertices)));
-            assign(d, phase == allocated ? prim_shift : vertex_shift);
+            check(immediate(a, 64) && (phase == allocated || phase == exported ||
+                  phase == position || phase == waited));
+            if (sgpr(b) == primitives && !primitive_done) assign(d, prim_shift);
+            else {
+                check(sgpr(b) == vertices && result.empty());
+                assign(d, vertex_shift);
+            }
             break;
         case SLshrB64:
+            // Whichever stream goes second requires an export wait. Never
+            // reuse a shift belonging to the stream that already finished.
             check(d.kind == K::ExecLo && a.kind == K::IntegerInlineConstant &&
-                  immediate(a, ~0u) && ((phase == allocated && sgpr(b) == prim_shift) ||
-                  (phase == waited && sgpr(b) == vertex_shift)));
-            phase = phase == allocated ? prim_mask : body;
+                  immediate(a, ~0u) && (phase == allocated || phase == waited));
+            if (sgpr(b) == prim_shift && !primitive_done) phase = prim_mask;
+            else {
+                check(sgpr(b) == vertex_shift && result.empty());
+                phase = body;
+            }
             break;
-        case SMovB32: {
-            check(phase == body && i.family == F::SOP1 &&
-                  (a.kind == K::IntegerInlineConstant || a.kind == K::LiteralConstant ||
-                   a.kind == K::FloatInlineConstant));
-            const unsigned dst = physical(d);
-            sm.invalidate(dst);
-            overwrite(dst);
-            literals[dst] = read(a);
+        case SLshlB64: {
+            // Split into uint words to avoid requiring Metal 64-bit integers.
+            // Read both halves before writing an overlapping destination.
+            check(phase == body && (b.kind == K::IntegerInlineConstant || b.kind == K::LiteralConstant));
+            const unsigned src = pair(a), dst = pair(d), shift = b.value & 63;
+            auto lo = word(src), hi = word(src+1);
+            if (shift >= 32) {
+                hi = emit(lo + " << " + std::to_string(shift-32) + "u");
+                lo = "0u";
+            } else if (shift) {
+                hi = emit("(" + hi + " << " + std::to_string(shift) + "u) | (" +
+                          lo + " >> " + std::to_string(32-shift) + "u)");
+                lo = emit(lo + " << " + std::to_string(shift) + "u");
+            }
+            save(dst, lo);
+            save(dst+1, hi);
+            scc = "(" + lo + " | " + hi + ") != 0u";
             break;
         }
-        case VCmpEqU32: {
-            // Only lane-local CNDMASK consumers. Reserve both halves so
-            // no SGPR read can observe this predicate as a scalar value.
-            check(phase == body && i.family == F::VOPC);
-            if ((i.rawWords[0] & 511) == 249)
-                check((i.rawWords[1] & 0xffff8000u) == 0x06868000u);
-            const auto dst = physical(d);
-            check(!(dst & 1));
-            auto comparison = read(a) + " == " + read(b);
-            for (auto word : {dst, dst+1}) {
-                sm.invalidate(word);
-                overwrite(word);
+        case SMovB32: case SMovkI32:
+            if (phase == setup) {
+                check(i.op == SMovB32 && sgpr(a) != unknown);
+                if (d.kind == K::M0) {
+                    check(sgpr(a) == allocation);
+                    m0 = allocation;
+                } else assign(d, sgpr(a));
+                break;
             }
-            masks[dst] = comparison;
+            check(phase == body && ((i.op == SMovB32 && i.family == F::SOP1) ||
+                  (i.op == SMovkI32 && i.family == F::SOPK && a.kind == K::IntegerInlineConstant)));
+            // SOPK immediates are already sign-extended by the decoder.
+            save(physical(d), read(a));
+            break;
+        case SCmpEqU32: case SCmpLgU32:
+            check(phase == body && i.family == F::SOPC);
+            scc = read(a) + (i.op == SCmpEqU32 ? " == " : " != ") + read(b);
+            break;
+        case SCselectB32:
+            check(phase == body && !scc.empty());
+            save(physical(d), emit("(" + scc + ") ? " + read(a) + " : " + read(b)));
+            break;
+        case SCselectB64:
+            // EXEC is true for this invocation. Do not expose a lane-local
+            // predicate as a scalar word or as a resource descriptor.
+            check(phase == body && !scc.empty());
+            if (a.kind == K::ExecLo && immediate(b, 0)) predicate(d, {scc});
+            else {
+                check(immediate(a, 0) && b.kind == K::ExecLo);
+                predicate(d, {"!(" + scc + ")"});
+            }
+            break;
+        case SMovB64:
+            check(phase == body && i.family == F::SOP1);
+            if (d.kind == K::ExecLo) {
+                check(mask(a).full_exec && (!restore_pc || restore_pc == pc));
+                active.clear();
+                restore_pc = 0;
+            } else {
+                predicate(d, a.kind == K::ExecLo ? vertex_exec : mask(a));
+            }
+            break;
+        case SAndSaveexecB64:
+            check(phase == body && i.family == F::SOP1);
+            active = mask(a).condition;
+            predicate(d, vertex_exec);
+            scc.clear(); // Wave-wide nonempty EXEC cannot be inferred per lane.
+            break;
+        case SCbranchExecz:
+            // A wave with no active lanes skips exactly the predicated
+            // region. Require its first restore to match this forward edge.
+            check(!active.empty() && !restore_pc && i.branchTarget > pc);
+            restore_pc = i.branchTarget;
+            break;
+        case VCmpEqU32: case VCmpNeU32: case VCmpGtU32: case VCmpGeF32: {
+            check(phase == body && i.family == F::VOPC);
+            if ((i.rawWords[0] & 511) == 249) {
+                const auto mod = i.rawWords[1];
+                check((mod & 0x7f7f0000u) == 0x06060000u &&
+                      ((mod & 0x8000u) || !(mod & 0x7f00u)));
+            }
+            if (i.op == VCmpGeF32) predicate(d, {as_float(a) + " >= " + as_float(b)});
+            else {
+                const char* op = i.op == VCmpEqU32 ? " == " : i.op == VCmpGtU32 ? " > " : " != ";
+                predicate(d, {read(a) + op + read(b)});
+            }
             break;
         }
         case SLoadDword: case SLoadDwordx2: case SLoadDwordx4:
@@ -162,26 +323,45 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
             check(phase == body && a.kind == K::ScalarRegister && !(a.reg & 1) &&
                   !(i.rawWords[0] & 0x3e000u) && (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
             const bool buffer = i.op >= SBufferLoadDword && i.op <= SBufferLoadDwordx16;
-            sm.load(reads, params_msl, buffer, a.reg, physical(d), i.dataDwordCount, i.memoryOffset);
+            sm.load(stage.reads, params_msl, buffer, a.reg, physical(d), i.dataDwordCount, i.memoryOffset);
             for (unsigned j = 0; j < i.dataDwordCount; ++j) overwrite(physical(d)+j);
             pending = true;
             break;
         }
+        case ImageLoad:
+        case BufferLoadDword: case BufferLoadDwordx2: case BufferLoadDwordx3:
+        case BufferLoadDwordx4: case BufferLoadFormatX: case BufferLoadFormatXyzw: {
+            check(phase == body && active.empty());
+            auto get = [&](unsigned r) {
+                check(r < vgpr.size() && !vm.pending[r] && !vgpr[r].empty());
+                return vgpr[r];
+            };
+            auto put = [&](unsigned r, auto x) {
+                check(r < vgpr.size() && !vm.pending[r]);
+                vgpr[r] = std::move(x);
+            };
+            if (i.op == ImageLoad) vm.image_load(i,stage,msl,sm,get,put,check);
+            else vm.buffer_load(i,stage,msl,sm,get,put,check);
+            break;
+        }
         case SWaitcnt:
-            if (phase == body && pending) {
-                check(immediate(a, 0xc07f));
-                pending = false;
-                sm.wait();
+            if (phase == body && (pending || vm.issued != vm.retired)) {
+                if (!(i.rawWords[0] & 0x3f00u)) {
+                    pending = false;
+                    sm.wait();
+                }
+                vm.wait((i.rawWords[0] & 15u) | ((i.rawWords[0] >> 10) & 48u));
                 break;
             }
-            check(phase == exported && immediate(a, 0xff0f)); // expcnt(0)
+            check((phase == exported || phase == position) && immediate(a, 0xff0f)); // expcnt(0)
             phase = waited;
             break;
         case Exp:
             check(!i.exportIsCompressed && !i.exportValidMask);
             if (phase == prim_mask) {
                 check(i.exportTarget == 20 && i.exportEnableMask == 1 && i.exportIsLast &&
-                      a.kind == K::VectorRegister && a.reg == 0);
+                      a.kind == K::VectorRegister && a.reg == 0 && vgpr[0].empty());
+                primitive_done = true;
                 phase = exported;
             } else {
                 check(i.exportEnableMask == 15 && i.sourceCount == 4);
@@ -203,15 +383,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
             }
             break;
         case SEndpgm:
-            check(phase == position && immediate(a, 0));
+            check((phase == position || phase == exported) && primitive_done && !result.empty() && immediate(a, 0));
             phase = finished;
             break;
         default: {
             check(phase == body);
-            // Reject all VOP3 ABS, OP_SEL, CLAMP, OMOD and NEG bits,
-            // including reserved combinations ignored by the decoder.
-            if (i.family == F::VOP3)
-                check(!(i.rawWords[0] & 0xff00u) && !(i.rawWords[1] & 0xf8000000u));
             std::string expr;
             if (i.family == F::VOP1 && i.op == VMovB32) expr = read(a);
             else if (i.family == F::VOP1 && i.op == VCvtF32U32)
@@ -230,36 +406,44 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
                 expr = read(a) + " + " + read(b);
             else if (i.family == F::VOP2 && i.op == VSubNcU32)
                 expr = read(a) + " - " + read(b);
+            else if (i.family == F::VOP3 && i.op == VAdd3U32)
+                expr = read(a) + " + " + read(b) + " + " + read(c);
+            else if (i.family == F::VOP3 && i.op == VMulLoU32)
+                expr = read(a) + " * " + read(b);
             else if (i.family == F::VOP3 && i.op == VMulHiU32)
                 expr = "mulhi(" + read(a) + ", " + read(b) + ")";
             else if (i.family == F::VOP3 && i.op == VBfeU32)
                 expr = "(" + read(a) + " >> (" + read(b) + " & 31u)) & ((1u << (" +
                        read(c) + " & 31u)) - 1u)";
             else if ((i.family == F::VOP2 || i.family == F::VOP3) && i.op == VCndmaskB32) {
-                if (i.family == F::VOP2 && (i.rawWords[0] & 511) == 249)
-                    check((i.rawWords[1] & ~255u) == 0x86860600u);
-                const auto predicate = i.family == F::VOP3 ? physical(c) : 106u;
-                check(!masks[predicate].empty());
-                expr = "(" + masks[predicate] + ") ? " + read(b) + " : " + read(a);
-            } else if (i.family == F::VOP2 && i.op == VSubF32) {
-                // Whole-DWORD scalar SDWA operands, no modifiers.
-                if ((i.rawWords[0] & 511) == 249)
-                    check((i.rawWords[1] & ~255u) == 0x86860600u);
-                expr = "as_type<uint>(" + as_float(a) + " - " + as_float(b) + ")";
+                auto condition = (i.family == F::VOP3 ? mask(c) : masks[106]).condition;
+                check(!condition.empty());
+                expr = "(" + condition + ") ? " + read(b) + " : " + read(a);
+            } else if (i.family == F::VOP2 && (i.op == VSubF32 || i.op == VAddF32 || i.op == VMulF32)) {
+                const char* op = i.op == VSubF32 ? " - " : i.op == VAddF32 ? " + " : " * ";
+                expr = "as_type<uint>(" + as_float(a) + op + as_float(b) + ")";
             } else if (i.family == F::VOP3 && i.op == VMadF32) {
                 // MAD rounds the product separately. Compile without fast math.
                 auto product = "p" + std::to_string(serial);
                 msl += "    float " + product + " = " + as_float(a) + " * " + as_float(b) + ";\n";
                 expr = "as_type<uint>(" + product + " + " + as_float(c) + ")";
             } else check(false);
-            auto name = "r" + std::to_string(serial++);
-            msl += "    uint " + name + " = " + expr + ";\n";
-            reg(d) = name;
+            auto& dst = reg(d);
+            if (!active.empty()) {
+                check(!dst.empty());
+                expr = "(" + active + ") ? (" + expr + ") : " + dst;
+            }
+            dst = emit(expr);
         }
         }
         pc += i.wordCount * 4;
+    } catch (const ScalarMemory::DataflowError&) {
+        throw std::runtime_error("unsupported vertex scalar dataflow at byte " + std::to_string(pc) +
+                                 " (RDNA op " + std::to_string(opcode) + ")");
     }
-    check(phase == finished && !pending);
+    check(phase == finished && !pending && vm.issued == vm.retired);
+    vm.textures(stage,params_msl);
+    vm.buffers(stage,params_msl,check);
     std::string source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (params) {
         source += "struct ArchiveVertexOut {\n    float4 pos [[position]];\n" + fields +
@@ -267,7 +451,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         result = "ArchiveVertexOut{" + result + attributes + "}";
     } else source += "vertex float4 ";
     source += "archive_vertex(" + params_msl + ") {\n" + msl + "    return " + result + ";\n}\n";
-    MetalStage stage{std::move(source), std::move(reads)};
+    stage.source = std::move(source);
     stage.varyings = varying_masks;
     return stage;
 }

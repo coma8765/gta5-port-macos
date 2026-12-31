@@ -93,6 +93,36 @@ int main() try {
     auto decode = [](const Code& words) {
         return archive_graphics::vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(words));
     };
+    // Capture an SCC comparison in a lane mask, then overwrite both
+    // SCC and VCC before choosing the index used by position and param0.
+    Code fields = fixture(16, 7);
+    fields.resize(14);
+    fields.insert(fields.end(), {
+        0xf4040000u | (12u << 6) | 4u, 0xfa000010u, 0xbf8cc07fu, // s12:13
+        0x93800000u | (106u << 16) | (255u << 8) | 13u, (6u << 16) | 9u,
+        0x87000000u | (107u << 16) | (131u << 8) | 13u,
+        0xbf066a80u, 0x8594807eu, // s20:21 = 0 == vcc_lo ? EXEC : 0
+        0x8f000000u | (106u << 16) | (163u << 8) | 107u,
+        0xd5010005u, 264u | (261u << 9) | (20u << 18),
+        0xf80008cfu, 0x08050805u, 0xf800020fu, 0x05080508u, 0xbf810000u
+    });
+    auto selected_index = decode(fields);
+    if (selected_index.varyings != std::array<unsigned,32>{15} ||
+        !selected_index.source.contains("(b0[1] >> 9u) & 63u") ||
+        !selected_index.source.contains("r1 << (35u & 31u)") ||
+        !selected_index.source.contains("r3 = (0u == r0) ? id : inst") ||
+        !selected_index.source.contains("ArchiveVertexOut{float4(as_type<float>(r3), as_type<float>(inst)") ||
+        !selected_index.source.contains("), float4(as_type<float>(inst), as_type<float>(r3)"))
+        throw std::runtime_error("scalar field or vertex export mismatch");
+    fields.resize(14);
+    fields.insert(fields.end(), {
+        0xb000ff81u, 0x9400ff00u, (5u << 16) | 3u, // signed field of -127
+        0x7e0a0a00u, 0xf80008cfu, 0x08050805u, 0xbf810000u
+    });
+    auto sign = translate(fields);
+    if (!sign.contains("(((4294967169u >> 3u) & 31u) ^ 16u) - 16u") ||
+        !sign.contains("float(as_type<int>(r0))"))
+        throw std::runtime_error("scalar sign extension mismatch");
     // A table in s8:9 supplies a V# loaded into s16:19. Fetch scalars
     // through that descriptor and route a computed difference to param0.
     Code indirect = fixture(20, 5);

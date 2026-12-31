@@ -1,4 +1,6 @@
 #include "archive_bindings.hpp"
+#include "gpu/image_view.hpp"
+#include "archive_sample_view_test.hpp"
 #include <array>
 #include <iostream>
 #include <stdexcept>
@@ -74,7 +76,73 @@ static void indirect_loads() {
     rejects("invalid_scalar_parent");
 }
 
+// A generated buffer with two records. The last word in the second
+// record is valid. Never borrow a trailing word from adjacent memory.
+static void indexed_loads() {
+    const std::array<Word,8> data{1,2,3,4,5,6,7,8};
+    const std::span bytes{reinterpret_cast<const uint8_t*>(data.data()),sizeof(data)};
+    const Snapshot memory[]{{0x8000,bytes}};
+    std::array<Word,4> words{0x8000,16u<<16,2,0x4dfac};
+    IndexedBuffer request{{-1,0},16,4};
+    const auto view = indexed_view(request,words,memory);
+    require(view.records == 2 && view.stride == 16 && view.bytes.size() == 32);
+    require(view.bytes[(view.records-1)*view.stride+12] == 8);
+    auto reject = [&](std::string_view why, std::span<const Snapshot> snapshots) {
+        try { (void)indexed_view(request,words,snapshots); }
+        catch (const Error& e) { require(e.reason == why); return; }
+        throw std::runtime_error("accepted invalid indexed view");
+    };
+    request.extent += 4;
+    reject("buffer_bounds",memory);
+    request.extent -= 4;
+    words[3] = 0x14204; // a single UINT cannot supply formatted XYZW
+    reject("unsupported_buffer_control",memory);
+    request.formatted_words = 1;
+    require(indexed_view(request,words,memory).records == 2);
+    words[3] = 0x4dfac;
+    request.formatted_offset = 4;
+    reject("buffer_bounds",memory);
+    request.formatted_offset = 0;
+    request.formatted_words = 0;
+    reject("missing_range",{});
+    const Snapshot overlap[]{memory[0],{0x801c,bytes.last(4)}};
+    reject("overlapping_snapshot",overlap);
+    words[2] = 3;
+    reject("missing_range",memory);
+    words[2] = UINT32_MAX;
+    reject("buffer_bounds",memory);
+    words[2] = 2;
+    words[1] |= 0x80000000;
+    reject("invalid_indexed_buffer",memory);
+}
+
+static void image_loads() {
+    // Single-level 2x2 RGBA8, each row padded to 64 texels.
+    std::array<uint8_t,512> data{};
+    data[3] = 10; data[7] = 20; data[259] = 30; data[263] = 40;
+    const Snapshot memory[]{{0x8000,data}};
+    std::array<Word,8> image{0x80,0x43800000,0x80004000,0x90000fac,63};
+    auto view = resolve_image_load(image,memory);
+    require(view.width == 2 && view.height == 2 && view.row_bytes == 256);
+    require(view.bytes[view.row_bytes+7] == 40);
+    std::array<Word,4> sampler{0x92};
+    require(resolve_image(image,sampler,memory).bytes.data() == view.bytes.data());
+    sampler[0] ^= 1;
+    try {
+        (void)resolve_image(image,sampler,memory);
+        throw std::runtime_error("accepted unsupported sampler");
+    } catch (const Error& e) { require(std::string_view(e.reason) == "unsupported_sampler"); }
+    image[3] ^= 1u << 28;
+    try {
+        (void)resolve_image_load(image,memory);
+        throw std::runtime_error("accepted non-2D image");
+    } catch (const Error& e) { require(std::string_view(e.reason) == "unsupported_image"); }
+}
+
 int main() try {
+    image_loads();
+    indexed_loads();
+    check_pixel_bindings();
     indirect_loads();
     constexpr Address base = 0x1200001000;
     constexpr std::array<Word, 8> users{0x1000, 0x100012, 8, 0x4dfac,

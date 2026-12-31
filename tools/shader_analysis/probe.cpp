@@ -8,12 +8,14 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <regex>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
 #include "Translation/InstructionTranslator.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
+#include "compute_request_io.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "archive_vertex.hpp"
 #include "archive_pixel.hpp"
@@ -76,14 +78,40 @@ static std::string signature(const RdnaInstruction& i) {
     return value;
 }
 
+// Optional single-allocation inspection for generated fixtures. The normal
+// batch protocol never includes translated source or register contents.
+static archive_graphics::PixelRequest inspect_pixel(const std::string& path) {
+    if (path == "-") return {};
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("missing pixel state file");
+    std::map<unsigned,unsigned> regs;
+    std::array<unsigned,32> varyings{};
+    std::string kind;
+    unsigned index, value;
+    while (input >> kind) {
+        if (!(input >> std::hex >> index >> value)) throw std::runtime_error("invalid pixel state");
+        if (kind == "vertex" && index < 32 && value <= 15) varyings[index] = value;
+        else if (kind != "reg" || !regs.emplace(index,value).second)
+            throw std::runtime_error("invalid pixel state entry");
+    }
+    auto get = [&](unsigned reg) -> std::optional<unsigned> {
+        if (regs.contains(reg)) return regs.at(reg);
+        return std::nullopt;
+    };
+    return archive_graphics::pixel_request(get,varyings);
+}
+
 struct Shader {
     std::string file;
     bool pixel, compute;
     std::vector<uint32_t> words;
     RdnaProgram program;
+    std::optional<compute_calls::Request> request;
+    std::optional<uint32_t> geometry_users;
 
     void line(std::string phase, std::string status, std::string detail = "",
-              const std::exception* error = nullptr, const RdnaInstruction* hit = nullptr) const {
+              const std::exception* error = nullptr, const RdnaInstruction* hit = nullptr,
+              const compute_calls::Link* link = nullptr) const {
         std::string pc, op, family, args, mentioned;
         if (error) {
             detail = clean(error->what());
@@ -91,12 +119,14 @@ struct Shader {
             std::smatch match;
             if (std::regex_search(detail,match,at)) {
                 auto offset = std::strtoull(match[1].str().c_str(),nullptr,0);
-                if (offset < words.size()*4) {
+                const auto& active = link && !link->decoded.instructions.empty() ? link->decoded : program;
+                if (offset < active.code.size_bytes()) {
                     pc = std::to_string(offset);
-                    for (const auto& i: program.instructions)
+                    for (const auto& i: active.instructions)
                         if (i.programCounter == offset) { hit = &i; break; }
                 }
             }
+            if (link && link->missing) detail += std::string(" (") + link->missing + ")";
             if (auto unsupported = dynamic_cast<const UnsupportedInstructionError*>(error)) {
                 if (unsupported->encoding) family = unsupported->encoding;
                 if (unsupported->opcodeValue >= 0) op = std::to_string(unsupported->opcodeValue);
@@ -116,7 +146,16 @@ struct Shader {
 
     void translate(unsigned wave) const {
         auto phase = "ir" + std::to_string(wave);
+        compute_calls::Link link;
         try {
+            if (request) {
+                auto ir = link.translate(program, *request, wave, [&](const auto& site) {
+                    compute_calls::report(file, phase, site);
+                });
+                if (ir.Blocks().empty()) throw std::runtime_error("empty IR");
+                line(phase,"ok",std::to_string(ir.Blocks().size()));
+                return;
+            }
             auto cfg = GraphBuilder{}.Build(program);
             TranslateOptions options;
             options.waveSize = wave;
@@ -132,27 +171,38 @@ struct Shader {
             } else {
                 options.stage = ShaderStageKind::Vertex;
                 options.userDataBaseRegister = 8;
+                if (geometry_users) options.userDataCount = *geometry_users;
                 options.inputInfo.vertex = &vertex;
             }
             auto ir = InstructionTranslator{}.Translate(program, cfg, options);
             if (ir.Blocks().empty()) throw std::runtime_error("empty IR");
             line(phase,"ok",std::to_string(ir.Blocks().size()));
-        } catch (const std::exception& e) { line(phase,"failed","",&e); }
+        } catch (const std::exception& e) { line(phase,"failed","",&e,nullptr,&link); }
     }
 
-    void analyze(const std::filesystem::path& input, bool metal) {
+    void analyze(const std::filesystem::path& input, bool metal, const char* inspect = nullptr) {
         file = input.filename().string();
         pixel = file.starts_with("pixel-");
+        if (inspect && !pixel) throw std::runtime_error("pixel stage required");
         compute = file.starts_with("compute-");
         const bool half = file.starts_with("gs_front-") || file.starts_with("gs_back-");
         if (!pixel && !compute && !half && !file.starts_with("primitive-") && !file.starts_with("vertex-"))
             throw std::runtime_error("stage missing");
         std::ifstream stream(input, std::ios::binary | std::ios::ate);
         auto bytes = static_cast<std::streamoff>(stream.tellg());
-        if (bytes < 4 || bytes > 524288 || bytes%4) throw std::runtime_error("invalid shader length");
         stream.seekg(0);
-        words.resize(bytes/4);
-        if (!stream.read(reinterpret_cast<char*>(words.data()),bytes)) throw std::runtime_error("short input");
+        if (compute && input.extension() == ".ps5c") {
+            request = compute_calls::read(stream, bytes);
+            words = request->programs.at(request->caller());
+        } else {
+            if (bytes < 4 || bytes > 524288 || bytes%4) throw std::runtime_error("invalid shader length");
+            words.resize(bytes/4);
+            if (!stream.read(reinterpret_cast<char*>(words.data()),bytes)) throw std::runtime_error("short input");
+        }
+        analyze_words(metal,half,inspect);
+    }
+
+    void analyze_words(bool metal, bool half, const char* inspect = nullptr) {
         try {
             DecodeRdnaProgram(words,program);
             if (program.instructions.empty()) throw std::runtime_error("empty shader");
@@ -178,24 +228,30 @@ struct Shader {
         line("decode","ok",std::to_string(program.instructions.size()));
         if (half) {
             for (auto phase : {"ir32", "ir64", "direct_msl", "metal"})
-                line(phase, "not_applicable");
+                line(phase, "not_applicable", "split geometry allocation requires verified fusion");
             return;
         }
         translate(32);
         translate(64);
+        if (geometry_users) {
+            line("direct_msl","not_applicable");
+            line("metal","not_applicable");
+            return;
+        }
         if (compute) { line("direct_msl","not_applicable"); line("metal","not_applicable"); return; }
         archive_graphics::MetalStage stage;
         try {
-            unsigned mode = 0;
-            if (pixel)
-                for (const auto& i : program.instructions)
-                    if (i.op == RdnaOpcode::Exp) mode = i.exportIsCompressed ? 4 : 9;
-            stage = pixel ? archive_graphics::pixel_msl(program,mode) : archive_graphics::vertex_msl(program);
+            std::string mode = "0";
             if (pixel) {
+                const auto request = inspect ? inspect_pixel(inspect) : archive_graphics::PixelRequest{};
+                auto ps = archive_graphics::pixel_msl(program,request);
+                mode = (request.formats ? "requested " : "inferred ") + std::to_string(ps.formats);
+                if (inspect) std::cout << "write_mask " << ps.write_mask << '\n' << ps.source;
+                stage = std::move(ps);
                 const auto volumes = std::ranges::count_if(stage.samples, [](auto& s){ return s.volume; });
                 std::cout << "B\t" << file << '\t' << stage.user_words << '\t' << volumes << '\n';
-            }
-            line("direct_msl","ok",std::to_string(mode));
+            } else stage = archive_graphics::vertex_msl(program);
+            line("direct_msl","ok",mode);
         } catch (const std::exception& e) { line("direct_msl","failed","",&e); return; }
         if (!metal) { line("metal","skipped"); return; }
         try {
@@ -205,8 +261,34 @@ struct Shader {
 };
 
 void scan_embedded(const std::filesystem::path& path);
+namespace geometry { std::vector<uint32_t> link(uint32_t& user_words); }
+
+#ifdef CHECK_COMPUTE_FIXTURE
+#include "compute_calls_test.hpp"
+#endif
 
 int main(int argc,char** argv) {
+#ifdef CHECK_COMPUTE_FIXTURE
+    if (argc == 4 && std::string_view(argv[1]) == "--no-metal" &&
+        std::string_view(argv[2]) == "--check-compute-fixture") {
+        try { compute_calls::check_fixture(argv[3]); return 0; }
+        catch (const std::exception& e) { std::cerr << clean(e.what()) << '\n'; return 2; }
+    }
+#endif
+    if (argc == 3 && std::string_view(argv[1]) == "--no-metal" &&
+        std::string_view(argv[2]) == "--geometry") {
+        Shader linked{};
+        linked.file = "gs_linked";
+        try {
+            linked.words = geometry::link(linked.geometry_users.emplace());
+        } catch (const std::exception& e) {
+            std::cout << "unproven " << clean(e.what()) << '\n';
+            return std::cout ? 0 : 2;
+        }
+        linked.analyze_words(false,false);
+        std::cout << "END\tgs_linked\n";
+        return std::cout ? 0 : 2;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--embedded") {
         try {
             scan_embedded(argv[2]);
@@ -218,9 +300,11 @@ int main(int argc,char** argv) {
     }
     if (argc < 3 || (std::string_view(argv[1]) != "--metal" &&
                      std::string_view(argv[1]) != "--no-metal")) return 2;
-    for (int i=2; i<argc; ++i) {
+    const bool inspect = argc == 5 && std::string_view(argv[1]) == "--no-metal" &&
+                         std::string_view(argv[2]) == "--pixel-inspect";
+    for (int i=inspect ? 4 : 2; i<argc; ++i) {
         try {
-            Shader{}.analyze(argv[i],std::string_view(argv[1]) == "--metal");
+            Shader{}.analyze(argv[i],std::string_view(argv[1]) == "--metal",inspect ? argv[3] : nullptr);
             std::cout << "END\t" << std::filesystem::path(argv[i]).filename().string() << std::endl;
         } catch (const std::exception& e) { std::cerr << clean(e.what()) << '\n'; return 2; }
     }

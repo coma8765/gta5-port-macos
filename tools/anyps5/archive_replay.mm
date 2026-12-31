@@ -2,9 +2,9 @@
 #include "archive_replay.hpp"
 #include "archive_vertex.hpp"
 #include "archive_pixel.hpp"
+#include "archive_sample_view.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "gpu/submission.hpp"
-#include "gpu/image_view.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -64,9 +64,14 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
         throw Error{"unsupported_graphics_range", draw.offset};
     entry(draw, 0x2cc8, vertex);
     entry(draw, 0x2c08, fragment);
-    const auto mode = draw.require(0xa1c5);
     auto vs = vertex_msl(RdnaInstructionDecoder{}.Decode(vertex.words));
-    auto ps = pixel_msl(RdnaInstructionDecoder{}.Decode(fragment.words), mode);
+    const auto request = pixel_request([&](unsigned reg){ return draw.get(reg); },vs.varyings,true);
+    auto ps = pixel_msl(RdnaInstructionDecoder{}.Decode(fragment.words),request);
+    // This diagnostic owns one RGBA32Float texture. Never bind an integer
+    // output, a second attachment or a different recorded destination to it.
+    if (ps.formats > 9 || *request.shader_mask > 15 || !request.color_info[0] ||
+        ((*request.color_info[0] >> 2) & 31) != 14 || ((*request.color_info[0] >> 8) & 7) != 7)
+        throw Error{"unsupported_pixel_destination",draw.offset};
     auto user_words = [&](Word base) {
         std::vector<Word> user;
         for (Word i = 0; i < 32; ++i) {
@@ -78,37 +83,30 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
     };
     const auto vertex_user = user_words(0x2c8c);
     const auto pixel_user = user_words(0x2c0c);
-    if (ps.position || ps.m0 != 128) {
-        const Word mask = ps.position ? 0x302 : 2;
-        if (draw.require(0xa1b3) != mask || draw.require(0xa1b4) != mask)
-            throw Error{"unsupported_pixel_inputs", draw.offset};
-    }
-    if (ps.m0 != 128 || ps.user_words) {
-        const auto rsrc = draw.require(0x2c0b);
-        const auto count = ((rsrc >> 1) & 31) | ((rsrc >> 22) & 32);
-        if (count > 32 || ps.user_words > count || pixel_user.size() != count ||
-            (ps.m0 != 128 && ps.m0 != count))
-            throw Error{"unsupported_pixel_inputs", draw.offset};
-    }
-    if (ps.m0 != 128) {
-        const auto attrs = draw.require(0xa1b6);
-        for (unsigned i = 0; i < ps.varyings.size(); ++i) {
-            if (!ps.varyings[i]) continue;
-            if (attrs > 32 || i >= attrs || draw.require(0xa191+i) != (i | (ps.flat ? 1024u : 0u)) ||
-                (ps.varyings[i] & ~vs.varyings[i]))
-                throw Error{"unmatched_varying", draw.offset};
-        }
-    }
+    std::span<const Word> prefix;
+    if (ps.m0 != 128 || ps.user_words)
+        prefix = pixel_user_prefix(ps, draw.require(0x2c0b), pixel_user, draw.offset);
     const auto vertex_buffers = archive_graphics::bind(vs.reads, vertex_user, memory);
     const auto pixel_buffers = archive_graphics::bind(ps.reads, pixel_user, memory);
-    std::vector<ImageView> images;
-    for (const auto& sample : ps.samples) {
-        // The archive uploader currently constructs only 2D textures.
-        if (sample.volume) throw Error{"unsupported_volume_binding", draw.offset};
-        const auto image = descriptor<8>(sample.image, ps.reads, pixel_buffers, pixel_user);
-        const auto sampler = descriptor<4>(sample.sampler, ps.reads, pixel_buffers, pixel_user);
-        images.push_back(resolve_image(image, sampler, memory));
+    auto indexed = [&](const MetalStage& stage, const auto& buffers, const auto& users) {
+        std::vector<BufferView> views;
+        for (const auto& request : stage.buffers) {
+            auto words = descriptor<4>(request.descriptor, stage.reads, buffers, users);
+            views.push_back(indexed_view(request, words, memory));
+        }
+        return views;
+    };
+    const auto vertex_indexed = indexed(vs, vertex_buffers, vertex_user);
+    const auto pixel_indexed = indexed(ps, pixel_buffers, pixel_user);
+    std::vector<SampleView> vertex_images;
+    for (const auto& sample : vs.samples) {
+        if (sample.volume || !sample.load) throw Error{"unsupported_vertex_texture", draw.offset};
+        const auto image = descriptor<8>(sample.image, vs.reads, vertex_buffers, vertex_user);
+        vertex_images.push_back({resolve_image_load(image, memory), 1});
     }
+    std::vector<SampleView> images;
+    for (const auto& sample : ps.samples)
+        images.push_back(resolve_sample(sample, ps.reads, pixel_buffers, pixel_user, memory));
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) throw Error{"metal_unavailable", draw.offset};
@@ -116,6 +114,12 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
         desc.vertexFunction = compile(device, vs.source, @"archive_vertex");
         desc.fragmentFunction = compile(device, ps.source, @"archive_pixel");
         desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+        const MTLColorWriteMask channels[]{MTLColorWriteMaskRed, MTLColorWriteMaskGreen,
+                                           MTLColorWriteMaskBlue, MTLColorWriteMaskAlpha};
+        MTLColorWriteMask writes = MTLColorWriteMaskNone;
+        for (unsigned lane = 0; lane < 4; ++lane)
+            if (ps.write_mask & (1u << lane)) writes |= channels[lane];
+        desc.colorAttachments[0].writeMask = writes;
         NSError* error = nil;
         auto pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
         if (!pipeline) throw std::runtime_error(error.localizedDescription.UTF8String);
@@ -141,8 +145,8 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
             if (!buffer) throw Error{"graphics_buffer", draw.offset};
             [encoder setVertexBuffer:buffer offset:0 atIndex:slot];
         }
-        if (ps.user_words)
-            [encoder setFragmentBytes:pixel_user.data() length:sizeof(Word)*ps.user_words atIndex:ps.user_slot];
+        if (!prefix.empty())
+            [encoder setFragmentBytes:prefix.data() length:prefix.size_bytes() atIndex:ps.user_slot];
         for (const auto& [slot, bytes] : pixel_buffers) {
             // Small read-only bindings fit in the command itself. No staging
             // blit or private copy of the full guest descriptor allocation.
@@ -155,22 +159,60 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
                 [encoder setFragmentBuffer:buffer offset:0 atIndex:slot];
             }
         }
-        for (size_t slot = 0; slot < images.size(); ++slot) {
-            const auto& view = images[slot];
+        auto bind_indexed = [&](const MetalStage& stage, const auto& views, bool vertex_stage) {
+            for (size_t n = 0; n < views.size(); ++n) {
+                const auto& b = stage.buffers[n];
+                const auto& view = views[n];
+                const Word shape[]{view.stride / 4, view.records};
+                auto buffer = [device newBufferWithBytes:view.bytes.data() length:view.bytes.size()
+                                                  options:MTLResourceStorageModeShared];
+                if (!buffer) throw Error{"graphics_buffer", draw.offset};
+                if (vertex_stage) {
+                    [encoder setVertexBuffer:buffer offset:0 atIndex:b.slot];
+                    [encoder setVertexBytes:shape length:sizeof(shape) atIndex:b.shape_slot];
+                } else {
+                    [encoder setFragmentBuffer:buffer offset:0 atIndex:b.slot];
+                    [encoder setFragmentBytes:shape length:sizeof(shape) atIndex:b.shape_slot];
+                }
+            }
+        };
+        bind_indexed(vs,vertex_indexed,true);
+        bind_indexed(ps,pixel_indexed,false);
+        auto upload = [&](const SampleView& sample, bool volume) {
+            const auto& view = sample.image;
             auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                         width:view.width height:view.height mipmapped:NO];
+            if (volume) {
+                desc.textureType = MTLTextureType3D;
+                desc.depth = sample.depth;
+            }
             desc.storageMode = MTLStorageModeShared;
             desc.usage = MTLTextureUsageShaderRead;
             auto texture = [device newTextureWithDescriptor:desc];
+            if (!texture) throw Error{"graphics_texture", draw.offset};
+            if (volume) {
+                [texture replaceRegion:MTLRegionMake3D(0,0,0,view.width,view.height,sample.depth)
+                           mipmapLevel:0 slice:0 withBytes:view.bytes.data()
+                           bytesPerRow:view.row_bytes bytesPerImage:sample.slice_bytes()];
+            } else {
+                [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
+                             withBytes:view.bytes.data() bytesPerRow:view.row_bytes];
+            }
+            return texture;
+        };
+        for (size_t slot = 0; slot < vertex_images.size(); ++slot)
+            [encoder setVertexTexture:upload(vertex_images[slot], false) atIndex:slot];
+        for (size_t slot = 0; slot < images.size(); ++slot) {
+            const bool volume = ps.samples[slot].volume;
+            [encoder setFragmentTexture:upload(images[slot], volume) atIndex:slot];
+            if (ps.samples[slot].load) continue;
             auto state = [MTLSamplerDescriptor new];
             state.normalizedCoordinates = YES;
             state.minFilter = state.magFilter = MTLSamplerMinMagFilterNearest;
             state.sAddressMode = state.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            if (volume) state.rAddressMode = MTLSamplerAddressModeClampToEdge;
             auto sampler = [device newSamplerStateWithDescriptor:state];
-            if (!texture || !sampler) throw Error{"graphics_texture", draw.offset};
-            [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
-                         withBytes:view.bytes.data() bytesPerRow:view.row_bytes];
-            [encoder setFragmentTexture:texture atIndex:slot];
+            if (!sampler) throw Error{"graphics_texture", draw.offset};
             [encoder setFragmentSamplerState:sampler atIndex:slot];
         }
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:draw.count];
@@ -197,7 +239,8 @@ int replay(const char* path) try {
                (r >= 0x2c0c && r < 0x2c2c) || (r >= 0x2c8c && r < 0x2cac) ||
                r == 0x2c0b || (r >= 0xa191 && r <= 0xa1b0) ||
                r == 0xa1b3 || r == 0xa1b4 || r == 0xa1b6 ||
-               r == 0xc242 || r == 0xa1c5;
+               r == 0xc242 || r == 0xa1c5 || r == 0xa08e || r == 0xa08f ||
+               (r >= 0xa31c && r <= 0xa31c+7*15 && (r-0xa31c)%15 == 0);
     });
     auto draws = reducer.reduce({capture.commands.words, memory});
     if (draws.size() != 1 || draws.front().offset + 3 != capture.commands.words.size())
@@ -241,11 +284,9 @@ int scan(const char* directory) try {
             try {
                 auto program = RdnaInstructionDecoder{}.Decode(code);
                 if (pixel) {
-                    // Explicit diagnostic assumptions, never a draw binding.
-                    for (const auto& i : program.instructions)
-                        if (i.op == ShaderRecompiler::RdnaOpcode::Exp)
-                            mode = i.exportIsCompressed ? 4 : 9;
-                    stage = pixel_msl(program, mode);
+                    auto ps = pixel_msl(program);
+                    mode = ps.formats;
+                    stage = std::move(ps);
                 } else {
                     stage = vertex_msl(program);
                 }
@@ -256,7 +297,7 @@ int scan(const char* directory) try {
                 continue;
             }
             compile(device, stage.source, pixel ? @"archive_pixel" : @"archive_vertex");
-            std::cout << name << ",compiled," << mode << ',' << stage.reads.size() << ",\n";
+            std::cout << name << ",compiled," << (pixel ? "inferred " : "") << mode << ',' << stage.reads.size() << ",\n";
         }
         return std::cout ? 0 : 1;
     }

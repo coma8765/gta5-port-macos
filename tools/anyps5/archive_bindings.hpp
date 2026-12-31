@@ -32,7 +32,16 @@ struct DescriptorRef {
 struct Sample {
     DescriptorRef image, sampler;
     bool volume = false;
+    bool load = false; // integer coordinates, no sampler
     bool operator==(const Sample&) const = default;
+};
+
+struct IndexedBuffer {
+    DescriptorRef descriptor;
+    unsigned extent; // largest exclusive byte offset within a record
+    unsigned formatted_words; // zero for raw DWORD reads
+    unsigned slot{}, shape_slot{};
+    unsigned formatted_offset{};
 };
 
 struct MetalStage {
@@ -42,9 +51,27 @@ struct MetalStage {
     unsigned m0 = 128;
     bool flat = false;
     bool position = false; // v2:v3 are float pixel XY; verify the input ABI
-    std::vector<Sample> samples; // index == Metal texture and sampler slot
+    std::vector<Sample> samples; // index == Metal texture slot and optional sampler slot
     unsigned user_words{}, user_slot{}; // unmodified pixel user-data prefix
+    std::vector<IndexedBuffer> buffers;
 };
+
+// RSRC2 describes the entire initialized bank, including descriptors.
+// Only the prefix referenced directly by the pixel function goes to Metal.
+inline std::span<const uint32_t> pixel_user_prefix(const MetalStage& ps, uint32_t rsrc2,
+                                                  std::span<const uint32_t> user, size_t offset) {
+    const unsigned count = ((rsrc2 >> 1) & 31) | ((rsrc2 >> 22) & 32);
+    if (count > 32 || user.size() != count || ps.user_words > count ||
+        (ps.m0 != 128 && ps.m0 != count))
+        throw ps5::gpu::Error{"unsupported_pixel_inputs", offset};
+    if (ps.user_words && (ps.user_slot >= 31 ||
+        std::ranges::find(ps.reads, ps.user_slot, &Read::slot) != ps.reads.end() ||
+        std::ranges::any_of(ps.buffers, [&](const auto& buffer) {
+            return buffer.slot == ps.user_slot || buffer.shape_slot == ps.user_slot;
+        })))
+        throw ps5::gpu::Error{"invalid_pixel_user_slot", offset};
+    return user.first(ps.user_words);
+}
 
 // Symbolic scalar memory for immediate-offset SMEM instructions. The stage
 // validates instruction encoding and calls wait() only on LGKMCNT(0).
@@ -55,12 +82,19 @@ class ScalarMemory {
         bool pending{};
         std::string expression;
     };
+    // GFX10 SGPRs s0..s105 precede the VCC pair. An ordinary
+    // descriptor or load may end at s105 but must not straddle VCC.
+    static constexpr unsigned general = 106;
     std::array<Definition,108> regs{};
     unsigned first;
+    unsigned descriptor_end{}, descriptor_limit = 32;
     static void check(bool ok) {
-        if (!ok) throw std::runtime_error("unsupported scalar memory dataflow");
+        if (!ok) throw DataflowError();
     }
 public:
+    struct DataflowError : std::runtime_error {
+        DataflowError() : std::runtime_error("unsupported scalar memory dataflow") {}
+    };
     explicit ScalarMemory(unsigned user_base) : first(user_base) { check(first == 0 || first == 8); }
     // The system SGPR following a full 32-word user bank is still a
     // valid interpolation input. It must never become direct user data.
@@ -73,9 +107,19 @@ public:
             if (regs[reg+j].load != -1) return false;
         return true;
     }
-    DescriptorRef reference(unsigned base, unsigned width) const {
-        check((width == 2 || width == 4 || width == 8) && base <= 102-width);
-        if (direct(base, width)) return {-1,base-first};
+    // An interpolation input, when present, bounds direct descriptor
+    // roots even if they were consumed before the move to M0.
+    void descriptor_boundary(unsigned reg) {
+        check(first == 0 && descriptor_end <= reg);
+        descriptor_limit = reg;
+    }
+    DescriptorRef reference(unsigned base, unsigned width) {
+        check((width == 2 || width == 4 || width == 8) && base <= general-width);
+        if (direct(base, width)) {
+            descriptor_end = std::max(descriptor_end,base-first+width);
+            check(descriptor_end <= descriptor_limit);
+            return {-1,base-first};
+        }
         const auto& src = regs[base];
         check(src.load >= 0);
         for (unsigned j = 0; j < width; ++j)
@@ -98,9 +142,9 @@ public:
     void load(std::vector<Read>& reads, std::string& args, bool buffer, unsigned base,
               unsigned dst, unsigned count, unsigned offset) {
         const unsigned width = buffer ? 4 : 2;
-        check(!(base % 2) && base <= 102-width && !(offset % 4) &&
+        check(!(base % 2) && base <= general-width && !(offset % 4) &&
               (count == 1 || count == 2 || count == 4 || count == 8 || count == 16) &&
-              (dst <= 102-count || (dst >= 106 && dst <= 108-count)) &&
+              (dst <= general-count || (dst >= 106 && dst <= 108-count)) &&
               !(dst % std::min(count,4u)));
         for (unsigned j = 0; j < count; ++j) check(!regs[dst+j].pending);
         const auto src = reference(base,width);
@@ -223,5 +267,31 @@ inline std::array<uint32_t,N> descriptor(DescriptorRef ref, std::span<const Read
         std::memcpy(result.data(), binding->data.data()+start, sizeof(result));
     }
     return result;
+}
+
+// Verify the complete structured V# before exposing a dynamic index to
+// Metal. Only identity 32-bit lanes need no format conversion. An untyped
+// load can span several words but may not cross a record boundary.
+inline ps5::gpu::BufferView indexed_view(const IndexedBuffer& request,
+        const std::array<uint32_t,4>& words, std::span<const ps5::gpu::Snapshot> memory) {
+    using namespace ps5::gpu;
+    const Address base = words[0] | (Address(words[1] & 65535) << 32);
+    const Word stride = words[1] >> 16, count = words[2];
+    if (!base || base % 4 || stride >= 0x4000 || stride % 4)
+        throw Error{"invalid_indexed_buffer", 0, base, 0, "resource"};
+    // 32_UINT (X or XYZW selectors) or 32_32_32_32_FLOAT, linear,
+    // OOB_SELECT=0. Reject swizzles, other selector mappings and formats.
+    const bool scalar = words[3] == 0x14204 || words[3] == 0x1014fac;
+    const bool rgba = words[3] == 0x4dfac;
+    if ((!scalar && !rgba) || request.formatted_words > (scalar ? 1u : 4u))
+        throw Error{"unsupported_buffer_control", 3, base, 0, "resource"};
+    const Address bytes = Address(stride)*count;
+    // A formatted X read may select one lane from a full float4.
+    // Prove that the entire format fits, including its immediate offset.
+    if (!count || !request.extent || request.extent % 4 || request.extent > stride ||
+        (request.formatted_words && (request.formatted_offset > stride ||
+         (scalar ? 4u : 16u) > stride-request.formatted_offset)) || bytes > UINT32_MAX)
+        throw Error{"buffer_bounds", 2, base, request.extent, "resource"};
+    return {base, stride, count, resource_range(base, bytes, memory)};
 }
 }

@@ -1,6 +1,7 @@
 // Offline extraction only. The loader validates the wrapper and maps file offsets.
 #include "content/internal.hpp"
 #include "loader/module.hpp"
+#include "geometry.hpp"
 #include <algorithm>
 #include <array>
 #include <filesystem>
@@ -24,7 +25,7 @@ bool agc(View v) {
 }
 
 // AGC binary type, then the expected first SH register. Graphics halves
-// are only accepted in independently named ELF sections, for decode only.
+// in named ELF sections have no fusion witness and stay decode-only.
 struct Stage { std::string_view name; U32 reg; };
 constexpr std::array<Stage, 7> stages{{
     {"compute", 0x20c}, {"pixel", 8}, {"primitive", 0xc8}, {},
@@ -178,6 +179,98 @@ struct Programs {
     }
 };
 }
+
+namespace geometry {
+template<class T> T read() {
+    T value{};
+    require(bool(std::cin.read(reinterpret_cast<char*>(&value), sizeof value)), "short geometry descriptor");
+    return value;
+}
+
+inline Allocation allocation() {
+    Allocation a;
+    a.position = read<uint32_t>();
+    const auto address = read<uint64_t>();
+    const auto size = read<uint32_t>(), bytes = read<uint32_t>();
+    constexpr auto limit = 1ull << 48;
+    require(address && !(address%8) && size >= 96 && size <= 65536 && address <= limit-size &&
+            bytes && !(bytes%4) && bytes <= 524288, "invalid geometry extents");
+    auto& h = a.entry.image;
+    h.resize(size);
+    a.words.resize(bytes/4);
+    require(std::cin.read(reinterpret_cast<char*>(h.data()), size) &&
+            std::cin.read(reinterpret_cast<char*>(a.words.data()), bytes), "short geometry resource");
+    const auto code = get<uint64_t>(h,16);
+    require(code && !(code%256) && code <= limit-bytes && get(h,0) == 0x34333231 && get(h,4) == 24 &&
+            get(h,64) == size && get(h,68) == bytes, "invalid geometry registration extent");
+    a.entry.record = {address, code, h[90]};
+    a.entry.code_size = bytes;
+    return a;
+}
+
+std::vector<uint32_t> link(uint32_t& user_words) {
+    const auto count = read<uint32_t>();
+    require(count <= 256, "too many geometry candidates");
+    const auto linked = allocation();
+    const auto& result = linked.entry;
+    const auto expected = relative(result);
+    unique_registers(result);
+    const auto base = result.record.code;
+    require(result.record.type == 2 && program(result,0xc8) == base, "invalid linked entry");
+    const auto offset = program(result,0x88)-base;
+    require(offset && offset < result.code_size, "invalid linked back offset");
+
+    std::vector<Allocation> fronts, backs;
+    std::string reason = "missing matching geometry half";
+    for (unsigned i=0; i<count; ++i) {
+        auto a = allocation();
+        try {
+            relative(a.entry);
+            unique_registers(a.entry);
+            if (a.entry.record.type == 4) {
+                const auto end = handoff(a);
+                require(((end+63)&~size_t{63}) == offset/4 &&
+                        std::equal(a.words.begin(),a.words.begin()+end,linked.words.begin()) &&
+                        std::all_of(linked.words.begin()+end,linked.words.begin()+offset/4,
+                                    [](auto w){return w == 0xbf800000;}),
+                        "front or handoff padding mismatch");
+                a.words.resize(end);
+                fronts.push_back(std::move(a));
+            } else {
+                require(a.entry.record.type == 6 && program(a.entry,0x88) == a.entry.record.code &&
+                        program(a.entry,0xc8) == 0 && a.entry.code_size == result.code_size-offset &&
+                        std::equal(a.words.begin(),a.words.end(),linked.words.begin()+offset/4),
+                        "back entry or extent mismatch");
+                backs.push_back(std::move(a));
+            }
+        } catch (const std::exception& e) { reason = e.what(); }
+    }
+    require(!fronts.empty() && !backs.empty(), reason.c_str());
+    require(fronts.size() == 1 && backs.size() == 1, "ambiguous geometry partners");
+    const auto& front = fronts.front().entry;
+    const auto& back = backs.front().entry;
+    require(!((stages(front)^stages(back)) & (1u<<22)), "incompatible geometry stages");
+    auto sh = Fusion::merge(front,back,true);
+    Fusion::address_pair(sh,0x88,base+offset);
+    Fusion::address_pair(sh,0xc8,base);
+    require(Fusion::metadata(front,back,sh,result.code_size) == expected,
+            "fused register or metadata mismatch");
+    // Rebuild the program from both sources, preserving the original branch
+    // PCs. Only the decoded transfer and code-end padding are replaced.
+    auto& words = fronts.front().words;
+    words.resize(offset/4,0xbf800000);
+    words.insert(words.end(),backs.front().words.begin(),backs.front().words.end());
+    require(words == linked.words, "linked code mismatch");
+    const auto blocks = control_flow(words,offset);
+    const auto r2 = get(sh,Fusion::reg(sh,0x8b));
+    // AGC RSRC2 splits USER_SGPR between bits 1..5 and bit 27.
+    user_words = ((r2>>1)&31) | ((r2>>22)&32);
+    std::cout << fronts.front().position << ' ' << backs.front().position << ' '
+              << offset << ' ' << blocks << ' ' << get(sh,Fusion::reg(sh,0x8a)) << ' '
+              << r2 << '\n';
+    return std::move(words);
+}
+} // namespace geometry
 
 void scan_embedded(const std::filesystem::path& path) {
     const auto tree = ps5::content::open_tree(path.filename() == "eboot.bin" ? path.parent_path() : path);
