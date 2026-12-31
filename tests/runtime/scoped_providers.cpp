@@ -1197,6 +1197,17 @@ int main() try {
     }
     {
         services::ScopedNp np;
+        constexpr auto web = 0x115, json_id = 0xe7;
+        check(!np.json_loaded() && !np.load(web) && np.loaded(json_id) && np.json_loaded(), "web owns Json2");
+        check(!np.count(json_id) && np.unload(json_id) == 0x805a1001 && np.json_loaded(),
+              "direct unload cannot consume a dependency");
+        check(!np.load(web) && !np.unload(web, true) && np.json_loaded(), "nested web ownership");
+        stops("scoped_np_module_in_use", [&] { np.unload(web, true); });
+        check(np.count(web) == 1 && np.json_loaded(), "busy web release is atomic");
+        check(!np.load(json_id) && !np.unload(json_id, true) && np.json_loaded() &&
+              !np.unload(web) && !np.json_loaded(), "web outlives direct Json2 load");
+        check(!np.load(json_id) && !np.load(web) && !np.unload(web, true) && np.json_loaded() &&
+              !np.unload(json_id) && !np.json_loaded(), "direct Json2 load outlives web");
         const auto& [params, destroy, context, init, term] = services::scoped_np_nids;
         auto call = [&](auto id, uint64_t a, uint64_t b = 0) {
             return np.dispatch(id, engine->memory(), {.rdi = a, .rsi = b});
@@ -1208,8 +1219,9 @@ int main() try {
             check(!np.unload(module,true) && np.count(module)==1, "partial module unload");
             if (module == 0xe7) stops("scoped_np_module_in_use", [&] { np.unload(module,true); });
             check(!np.unload(module) && !np.count(module) && np.unload(module)==0x805a1001 &&
-                  !np.load(module), "offline module reload");
+                  !np.load(module) && !np.unload(module), "offline module reload");
         }
+        check(!np.load(web), "load web for context");
         constexpr auto ctx = output + 48;
         engine->write(output + 20, std::array<uint8_t,4>{7});
         check(!call(params, output) && load<uint32_t>(*engine, output+16) == 700 &&
@@ -1217,9 +1229,10 @@ int main() try {
               load<uint32_t>(*engine, output+32) == 524288, "NP params layout");
         check(!call(context, ctx) && !load<uint64_t>(*engine, ctx) &&
               call(init, output, text) == 0x80553503 && !call(init, output, ctx) &&
-              load<uint64_t>(*engine, ctx) && call(init, output, ctx) == 0x80553511 &&
-              !call(destroy, output) && !call(term, ctx) && !load<uint64_t>(*engine, ctx) &&
-              call(term, ctx) == 0x80553502, "offline NP context");
+              load<uint64_t>(*engine, ctx) && call(init, output, ctx) == 0x80553511, "offline NP context");
+        stops("scoped_np_module_in_use", [&] { np.unload(web); });
+        check(np.json_loaded() && !call(destroy, output) && !call(term, ctx) && !load<uint64_t>(*engine, ctx) &&
+              call(term, ctx) == 0x80553502 && !np.unload(web) && !np.json_loaded(), "offline NP release");
     }
     const auto math_thread = engine->create({.rip = text});
     unsigned primary_count = 0;
