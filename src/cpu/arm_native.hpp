@@ -30,13 +30,17 @@ struct Entry { uint64_t pc; Block run; };
 
 // Index by guest page for both data and stack misses. A slot is only
 // a hint. Window::access still checks the full range, epoch and rights.
-class WindowCache {
-    std::array<FexMemory::Window, 128> slots;
+template<size_t Count>
+class WindowTable {
+    std::array<FexMemory::Window, Count> slots;
 public:
     FexMemory::Window& select(uint64_t address) {
         return slots[(address >> 12) % slots.size()];
     }
 };
+
+// Static blocks can keep grants 128 pages apart without displacing each other.
+using WindowCache = WindowTable<256>;
 
 // Trusted bindings for a linked program. Entry and span ordinals are
 // their indices in these tables. Machine is private to this adapter.

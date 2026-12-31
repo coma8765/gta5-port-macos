@@ -9,6 +9,8 @@
 #include <cstring>
 
 namespace ps5::cpu::cold {
+using WindowCache = arm_native::WindowTable<128>;
+
 struct AccessStats {
     uint64_t proofs{}, reuse{}, slow{}, unaligned{}, mapping_ns{}, calls{}, declined{}, pending{};
 };
@@ -50,7 +52,7 @@ struct GrantTrace {
 // Only the epoch-checked WindowCache can outlive this scope.
 class Access {
     FexMemory& memory;
-    arm_native::WindowCache& windows;
+    WindowCache& windows;
     struct Grant {
         uint64_t base{}, bytes{};
         uint8_t* host{};
@@ -67,7 +69,7 @@ class Access {
     GrantTrace* trace;
 
 public:
-    Access(FexMemory& memory, arm_native::WindowCache& windows, AccessStats& stats,
+    Access(FexMemory& memory, WindowCache& windows, AccessStats& stats,
            GrantTrace* trace=nullptr)
         : memory(memory), windows(windows), stats(stats), trace(trace) {}
 
