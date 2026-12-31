@@ -53,7 +53,7 @@ int main(int argc, char** argv) try {
         r.rdi = argument;
         r.rsi = 4;
         r.rdx = log;
-        auto result = plugins.request(nid, thread, r, caller, top - scoped_stack_size, top, 0);
+        auto result = plugins.request(nid, thread, r, caller, top - scoped_stack_size, top, 0, true);
         while (!result) {
             const auto exit = session.waits.next(index).exit;
             check(exit.reason == cpu::Reason::service, "plugin callback dispatch");

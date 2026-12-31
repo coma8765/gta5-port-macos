@@ -291,7 +291,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto stop = plugins ? import(7, "QKd0qM58Qes", true) : 0;
     const bool archive = mode == "archive";
     const bool heap = mode == "heap-dependency";
-    const bool dependencies = mode == "dependencies" || heap;
+    const bool reopen = mode == "reopen-dependency";
+    const bool dependencies = mode == "dependencies" || heap || reopen;
     const bool tls = mode == "tls" || dependencies;
     const bool recycle = mode == "recycle" || mode == "tls";
     const auto join = recycle ? import(5, "onNY9Byn-W8", true) : 0;
@@ -427,6 +428,11 @@ Elf app(uint32_t iterations, std::string_view mode) {
     if (network) {
         modules({"libSceNetCtl"});
         for (size_t i = 0; i < ctl.size(); ++i) ctl[i] = bind(++slots, ctl_imports[i]);
+        plugin_load = import(++slots, "wzvqT4UqKX8", true);
+        plugin_stop = import(++slots, "QKd0qM58Qes", true);
+    }
+    const auto resolve = reopen ? import(++slots, "LwG8g3niqwA", true) : 0;
+    if (reopen) {
         plugin_load = import(++slots, "wzvqT4UqKX8", true);
         plugin_stop = import(++slots, "QKd0qM58Qes", true);
     }
@@ -1260,6 +1266,41 @@ Elf app(uint32_t iterations, std::string_view mode) {
         call(missing);
         return elf;
     }
+    if (reopen) {
+        // Reopen the exact startup image. A second file on disk alone must
+        // not make it eligible, even when it has an identical export.
+        emit({0xe9}); displacement(0x1600);
+        pc = 0x1600;
+        constexpr uint64_t log = 0x4100, output = 0x4108;
+        auto start = [&](uint64_t at, const auto& path, uint32_t expected) {
+            std::memcpy(elf.bytes.data() + at, path, sizeof(path));
+            emit({0x48,0x8d,0x3d}); displacement(at);
+            plugin_args(log, log+4);
+            expect(plugin_load, expected);
+        };
+        start(0x4200, "/app0/Media/Modules/other.prx", 0x80020002);
+        start(0x4240, "/app0/Media/Modules/outer.prx", 1);
+        start(0x4280, "Media/Modules/outer.prx", 1);
+        auto unload = [&] {
+            emit({0xbf,1,0,0,0});
+            plugin_args(log, log+4);
+            expect(plugin_stop, 0);
+        };
+        auto find = [&](uint32_t expected) {
+            constexpr char key[] = "AccessOuter";
+            std::memcpy(elf.bytes.data()+0x42c0, key, sizeof(key));
+            emit({0xbf,1,0,0,0, 0x48,0x8d,0x35}); displacement(0x42c0);
+            emit({0x48,0x8d,0x15}); displacement(output);
+            expect(resolve, expected);
+        };
+        unload();
+        find(0);
+        emit({0xff,0x15}); displacement(output);
+        emit({0x83,0xf8,12,0x74,1,0xcc}); // original constructor state
+        unload();
+        find(0x80020003); // stale handle
+        // The static binding and TLS below must still work.
+    }
     if (dependencies) {
         emit({0x48, 0x8d, 0x3d}); displacement(tls_index);
         call(tls_get_addr);
@@ -1415,7 +1456,7 @@ int main(int argc, char** argv) try {
     const bool entry_overlap = mode == "entry-overlap";
     if (entry_overlap) mode = "dependencies";
     if (!mode.empty() && !scalar_mode(mode) && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "heap-dependency" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
+        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "heap-dependency" && mode != "reopen-dependency" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
         mode != "sort-native" && mode != "sort-effects" && mode != "search" &&
         mode != "core" && mode != "platform" && mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
@@ -1445,11 +1486,12 @@ int main(int argc, char** argv) try {
             write_image(root / "Media/Plugins/invalid.prx", guest);
         }
     }
-    if (mode == "dependencies" || mode == "heap-dependency") {
+    if (mode == "dependencies" || mode == "heap-dependency" || mode == "reopen-dependency") {
         const auto modules = root / "Media/Modules";
         std::filesystem::create_directories(modules);
         write_image(modules / "outer.prx", dependency(true, mode == "heap-dependency"));
         write_image(modules / "inner.prx", dependency(false));
+        if (mode == "reopen-dependency") write_image(modules / "other.prx", dependency(true));
     }
     auto main = app(iterations, mode);
     if (entry_overlap) {

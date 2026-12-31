@@ -50,6 +50,12 @@ def check(build, fixture):
     assert init["result"] == outer["result"] != main["result"]
     assert init["trap_pc"] == outer["trap_pc"] == main["trap_pc"]
 
+    _, reopened = run_guest(build, fixture, "reopen-dependency")
+    assert reopened["current"]["args"][:4] == [12, 77, 19, 0]
+    init, dynamic, main, static = [row["result"] for row in reopened["history"]
+                                   if row.get("service") == "__tls_get_addr"]
+    assert init == dynamic == static != main
+
     # The outer constructor sees one initialized allocation plus inner's
     # result (12). Main still sees just one initialization after _init_env.
     _, early = run_guest(build, fixture, "heap-dependency")

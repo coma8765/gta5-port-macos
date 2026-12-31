@@ -50,7 +50,8 @@ void index_functions(ScopedPlugins::Image& image) {
             check(name.size() == 15 && name[11] == '#' && name.ends_with("#A") &&
                   name.find_first_not_of(loader::native_alphabet) == 11, "invalid_plugin_export");
             const auto library = loader::native_alphabet.find(name[12]);
-            check(library != std::string_view::npos && module.module.native_exports->libraries.contains(library),
+            check(library != std::string_view::npos && module.module.native_exports &&
+                  module.module.native_exports->libraries.contains(library),
                   "invalid_plugin_export");
             add(name.substr(0, 11), *pc);
         } else {
@@ -313,7 +314,8 @@ void ScopedPlugins::release(uint32_t handle) {
 }
 
 std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned thread, const cpu::Registers& r,
-                                               uint64_t caller, uint64_t bottom, uint64_t top, uint64_t event) {
+                                               uint64_t caller, uint64_t bottom, uint64_t top, uint64_t event,
+                                               bool startup_ready) {
     std::string module, symbol;
     bool ambiguous = false, finished_here = false;
     if (lookup_sequence && nid != services::load_start_nid) {
@@ -337,13 +339,28 @@ std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned th
         if (loading && lookup_sequence) module = text;
         if (frame) return busy;
         if (loading) {
-            if (!loader::valid_plugin_path(text)) return missing;
             for (auto& [id, image] : images) {
                 if (image.module().name != text) continue;
                 if (image.references == UINT32_MAX) return exhausted;
                 ++image.references;
                 return id;
             }
+            // Reopen only a selected, initialized library by its exact path.
+            // There is no second file read, mapping or startup transaction.
+            if (text.starts_with("Media/Modules/") && text.ends_with(".prx")) {
+                auto it = std::ranges::find(base.modules, text, &loader::Mapping::name);
+                if (it == base.modules.end() || it == base.modules.begin()) return missing;
+                if (!startup_ready) return busy;
+                if (next > INT32_MAX) return exhausted;
+                Image image;
+                image.resident = &*it;
+                image.references = 1;
+                try { index_functions(image); }
+                catch (const std::runtime_error&) { return invalid_image; }
+                images.emplace(next, std::move(image));
+                return next++;
+            }
+            if (!loader::valid_plugin_path(text)) return missing;
             const auto bias = loader::plugin_slot(base, [&](uint64_t slot) {
                 return std::ranges::any_of(images, [&](const auto& item) { return item.second.module().bias == slot; });
             });
@@ -393,9 +410,9 @@ std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned th
             auto it = images.find(handle);
             if (it == images.end()) return absent;
             auto& image = it->second;
-            if (image.references > 1) {
+            if (image.resident || image.references > 1) {
                 if (r.r9 && !put(engine.memory(), r.r9, uint32_t{})) return fault;
-                --image.references;
+                if (!--image.references) images.erase(it);
                 return 0;
             }
             if (caller >= image.module().bias && caller - image.module().bias < loader::plugin_stride) return busy;
