@@ -1545,10 +1545,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 value = scoped_suspend_point(agc, progress.serials, progress.suspend_points, progress.stream);
                 suspended_serial = progress.serials[0];
                 indexed_queue.suspend(suspended_serial);
-            } else if (const auto idx = b.required.module == "libSceAgcDriver.prx"
-                                            ? scoped_driver_progression_index(b, pc)
-                                            : services::progression_index(b, pc);
-                       idx && services::progression_imports[*idx].group != services::ProviderGroup::basic) {
+            } else if (const auto idx = scoped_additional_index(b, pc)) {
                 const auto& entry = services::progression_imports[*idx];
                 if (entry.group == services::ProviderGroup::agc) {
                     check(agc.initialized(), "invalid_agc_setup");

@@ -1684,12 +1684,12 @@ int main() try {
     }
     {
         auto b = driver_binding("W5z4eZrjEas");
-        const auto index = scoped_driver_progression_index(b, b.value);
+        const auto index = scoped_additional_index(b, b.value);
         check(index && services::progression_imports.at(*index).nid == "W5z4eZrjEas" &&
-              !scoped_driver_progression_index(b, b.value + 2), "AGC resource registration binding");
-        local_indices(b, [&] { return scoped_driver_progression_index(b, b.value).has_value(); });
+              !scoped_additional_index(b, b.value + 2), "AGC resource registration binding");
+        local_indices(b, [&] { return scoped_additional_index(b, b.value).has_value(); });
         b.required.module = b.selected->identity.module = "libSceAgc.prx";
-        check(!scoped_driver_progression_index(b, b.value), "wrong module for resource registration");
+        check(!scoped_additional_index(b, b.value), "wrong module for resource registration");
     }
     const auto agc_module = std::ranges::find(actual.native_dependencies, "libSceAgc.prx",
                                               &NativeDependency::dependency);
