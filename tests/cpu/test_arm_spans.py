@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import arm_entries
 import arm_native
 import arm_prebuild as pre
+import arm_spans
 import native_graph
 from arm_static import discover
 
@@ -83,6 +84,7 @@ class LinkedSpans(unittest.TestCase):
         headers, payloads, digest = pre.generate_images(
             root / 'program.hpp', root / 'image', main, main, False, (), {}, libraries)
         self.assertEqual(pre.digest(root / 'entries.o'), digest)
+        self.assertEqual(sum(p.count for p in payloads), len(self.expected))
         self.assertFalse(list(root.rglob('entries.inc')))
         for path in root.rglob('program.hpp'):
             self.assertNotIn('static constexpr uint8_t', path.read_text())
@@ -130,6 +132,29 @@ class LinkedSpans(unittest.TestCase):
         rows = subprocess.check_output([root / 'read'], text=True).splitlines()
         self.assertEqual(rows, [f'{pc} {size} {data}' for pc, size, data, _ in sorted(self.expected)])
         return payloads
+
+    def test_large_constant_span_table(self):
+        # Apple Clang 21 exhausts its default constexpr budget at row 174,763.
+        # Compile an actual constant initializer, without depending on failure
+        # or diagnostic wording in other compiler versions.
+        count = 180_000
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+            with (root / 'large.cpp').open('w') as out:
+                print('#include "arm_native.hpp"', file=out)
+                print('using namespace ps5::cpu::arm_native;', file=out)
+                print(f'extern "C" const uint8_t ps5_spans_4096[{count}];', file=out)
+                print('static constexpr Span spans[] = {', file=out)
+                for i in range(count):
+                    print(f'  {{{4096 + 2*i}ULL, {{ps5_spans_4096+{i}, 1}}}},', file=out)
+                print('};', file=out)
+                print(f'static_assert(spans[{count-1}].bytes.data() == ps5_spans_4096+{count-1});', file=out)
+                print('const Span* get() { return spans; }', file=out)
+            subprocess.run(['/usr/bin/c++', '-isysroot', sdk, '-std=c++20', '-O3',
+                            '-I', ROOT / 'src/cpu', '-I', ROOT / 'include',
+                            '-c', 'large.cpp', '-o', 'large.o', *arm_spans.owner_flags(count)],
+                           cwd=root, check=True)
 
     def test_gaps_and_no_resume(self):
         payload, = self.check_link([(4096, bytes.fromhex('eb 02 cc cc c3'))])

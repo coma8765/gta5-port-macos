@@ -83,6 +83,13 @@ class Audit:
         require(set(inputs) == expected.union(data, [self.entries]))
         require(self.entries.stat().st_size > 0)
         self.record('generate', inputs)
+        # Derive the owner's constexpr budget from emitted rows independently
+        # of the generator's per-image receipts, including library fragments.
+        self.span_count = 0
+        for path in expected:
+            if path == headers[0] or path.name == 'spans.inc':
+                with path.open('rb') as rows:
+                    self.span_count += sum(b'{ps5_spans_' in row for row in rows)
         sources = [*headers, *data]
         self.units = {p.with_suffix('.o'): p for p in sources}
         require(len(sources) == len(self.units))
@@ -91,7 +98,7 @@ class Audit:
         obj = Path(command[command.index('-o') + 1])
         source = self.units[obj]
         require(cwd == (source.parent if source.suffix == '.s' else self.build))
-        effective = cold_commands.check_compile(self.recipe, command, source)
+        effective = cold_commands.check_compile(self.recipe, command, source, span_count=self.span_count)
         require(not os.path.lexists(obj))
         prebuild.run(effective, cwd, 'static_compile_failed')
         prebuild.private(obj, directory=False)

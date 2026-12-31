@@ -524,6 +524,7 @@ def compile_headers(headers, compile_unit, result):
 
 
 def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames, libraries, audit=None):
+    import arm_spans
     compile_args, link, macro = args
     header, worker = stage / 'program.hpp', stage / 'ps5_live'
     start = time.monotonic_ns()
@@ -547,6 +548,8 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
         command = compile_args.copy()
         command[command.index(macro)] = f'-DPS5_ARM_NATIVE_HEADER="{path}"'
         command[command.index('-o') + 1] = str(path.with_suffix('.o'))
+        if path == header:
+            command.extend(arm_spans.owner_flags(sum(p.count for p in span_data)))
         begin = time.monotonic_ns()
         compile_source(command, build)
         return elapsed(begin)

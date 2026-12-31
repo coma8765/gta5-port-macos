@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import arm_prebuild as prebuild
+import arm_spans
 from cold_audit import Audit, verify
 
 
@@ -50,6 +51,7 @@ class Provenance(unittest.TestCase):
         for assembly in ([], [source, source], [source]):
             with self.assertRaises(ValueError):
                 audit.generated(headers, assembly)
+        write(headers[0], b'static constexpr Span spans[] = {\n  {4096ULL, {ps5_spans_4096+0, 7}},\n};\n')
         binary = write(self.stage / 'spans.bin')
         extra = write(self.stage / 'unexpected.bin')
         with self.assertRaises(ValueError):
@@ -59,6 +61,7 @@ class Provenance(unittest.TestCase):
             audit.generated(headers, [source])
         write(self.stage / 'entries.o')
         audit.generated(headers, [source])
+        self.assertEqual(audit.span_count, 1)
         self.assertEqual(list(audit.units.values()), [*headers, source])
         obj = source.with_suffix('.o')
         audit.recipe[0].extend(['-c', str(prebuild.ROOT / 'src/cpu/arm_native.cpp')])
@@ -69,6 +72,43 @@ class Provenance(unittest.TestCase):
             audit.compile(cmd, self.stage)
         self.assertEqual(audit.artifacts[obj.name]['origin'], 'assemble')
         self.assertEqual(audit.artifacts[binary.name]['origin'], 'generate')
+
+    def test_combined_owner_budget_counts_every_image(self):
+        audit = self.attempt('cold')
+        headers = [write(self.stage / 'program.hpp')]
+        write(self.stage / 'shared.hpp')
+        write(self.stage / 'entries.o')
+        payloads = []
+        # Neither image alone requires a higher constexpr limit.
+        for index, base in enumerate((4096, 65536)):
+            directory = self.stage / str(index)
+            directory.mkdir(mode=0o700)
+            headers.append(write(directory / 'image0.hpp'))
+            for name in ('program.hpp', 'shared.hpp'):
+                write(directory / name)
+            spans = [(base + j*2, b'X') for j in range(20000)]
+            payload = arm_spans.write(directory, base, spans)
+            payload.source.chmod(0o600)
+            payload.binary.chmod(0o600)
+            payloads.append(payload)
+            rows = ''.join(f'  {{{pc}ULL, {{ps5_spans_{base}+{j}, 1}}}},\n' for j, (pc, _) in enumerate(spans))
+            write(directory / 'spans.inc', rows.encode())
+        generated = headers, payloads, prebuild.digest(self.stage / 'entries.o')
+        audit.recipe[0].extend(['-c', str(prebuild.ROOT / 'src/cpu/arm_native.cpp')])
+
+        def compile_only(command, cwd, reason):
+            if reason == 'static_link_failed':
+                raise prebuild.Failure('stop before link')
+            write(Path(command[command.index('-o') + 1]))
+
+        with patch.object(prebuild, 'generate_images', return_value=generated), \
+                patch.object(prebuild, 'available_memory', return_value=0), \
+                patch.object(prebuild, 'run', side_effect=compile_only), \
+                self.assertRaisesRegex(prebuild.Failure, 'stop before link'):
+            prebuild.compile_worker(self.build, audit.recipe, None, 4096, 4096, self.stage,
+                                    dict(discovery_ms=0), seeds=(), frames=(), libraries=[], audit=audit)
+        self.assertEqual(audit.span_count, 40000)
+        self.assertIn('-fconstexpr-steps=1280000', audit.invocations[0])
 
     def test_cache_miss_still_requires_a_fresh_producer(self):
         audit, obj, compile_cmd = self.cold()
