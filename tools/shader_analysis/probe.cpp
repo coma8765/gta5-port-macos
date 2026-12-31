@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <regex>
 #include <stdexcept>
 #include <tuple>
@@ -83,6 +84,7 @@ struct Shader {
     std::vector<uint32_t> words;
     RdnaProgram program;
     std::optional<compute_calls::Request> request;
+    std::optional<uint32_t> geometry_users;
 
     void line(std::string phase, std::string status, std::string detail = "",
               const std::exception* error = nullptr, const RdnaInstruction* hit = nullptr,
@@ -146,6 +148,7 @@ struct Shader {
             } else {
                 options.stage = ShaderStageKind::Vertex;
                 options.userDataBaseRegister = 8;
+                if (geometry_users) options.userDataCount = *geometry_users;
                 options.inputInfo.vertex = &vertex;
             }
             auto ir = InstructionTranslator{}.Translate(program, cfg, options);
@@ -172,6 +175,10 @@ struct Shader {
             words.resize(bytes/4);
             if (!stream.read(reinterpret_cast<char*>(words.data()),bytes)) throw std::runtime_error("short input");
         }
+        analyze_words(metal,half);
+    }
+
+    void analyze_words(bool metal, bool half) {
         try {
             DecodeRdnaProgram(words,program);
             if (program.instructions.empty()) throw std::runtime_error("empty shader");
@@ -197,11 +204,16 @@ struct Shader {
         line("decode","ok",std::to_string(program.instructions.size()));
         if (half) {
             for (auto phase : {"ir32", "ir64", "direct_msl", "metal"})
-                line(phase, "not_applicable");
+                line(phase, "not_applicable", "split geometry allocation requires verified fusion");
             return;
         }
         translate(32);
         translate(64);
+        if (geometry_users) {
+            line("direct_msl","not_applicable");
+            line("metal","not_applicable");
+            return;
+        }
         if (compute) { line("direct_msl","not_applicable"); line("metal","not_applicable"); return; }
         archive_graphics::MetalStage stage;
         try {
@@ -224,6 +236,7 @@ struct Shader {
 };
 
 void scan_embedded(const std::filesystem::path& path);
+namespace geometry { std::vector<uint32_t> link(uint32_t& user_words); }
 
 #ifdef CHECK_COMPUTE_FIXTURE
 #include "compute_calls_test.hpp"
@@ -237,6 +250,20 @@ int main(int argc,char** argv) {
         catch (const std::exception& e) { std::cerr << clean(e.what()) << '\n'; return 2; }
     }
 #endif
+    if (argc == 3 && std::string_view(argv[1]) == "--no-metal" &&
+        std::string_view(argv[2]) == "--geometry") {
+        Shader linked{};
+        linked.file = "gs_linked";
+        try {
+            linked.words = geometry::link(linked.geometry_users.emplace());
+        } catch (const std::exception& e) {
+            std::cout << "unproven " << clean(e.what()) << '\n';
+            return std::cout ? 0 : 2;
+        }
+        linked.analyze_words(false,false);
+        std::cout << "END\tgs_linked\n";
+        return std::cout ? 0 : 2;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--embedded") {
         try {
             scan_embedded(argv[2]);

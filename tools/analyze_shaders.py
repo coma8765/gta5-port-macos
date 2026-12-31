@@ -176,12 +176,33 @@ def embedded(path, args):
         yield stage, "", payload, layout, int(header), int(code)
 
 
-def submission(path, request=None):
+def submission(path, args, tag, proofs, request=None):
     """Use only exact relocated header/code resource pairs in a verified PS5S snapshot."""
     gpu = load_module(HERE / "analyze_gpu_submission.py")
     data = request or read_small(path, gpu.MAX_BYTES)
     resources = compute_calls.unpack(data, gpu) if request else gpu.decode(data)[3]
     spans = {lo: (hi-lo, pos) for lo, hi, pos in resources}
+    if request:
+        yield from submission_programs(data, spans, resources)
+        return
+    geometry = load_module(HERE / "shader_analysis/geometry.py")
+    halves = geometry.allocations(data, spans, MAX_SHADER)
+    try:
+        rows = submission_programs(data, spans)
+        if halves:
+            rows = sorted(rows + halves, key=lambda r: r[4])
+            proofs[tag] = geometry.verify(data, spans, rows, args, Shader, parse_probe)
+    except (ValueError, OSError) as exc:
+        # A rejected primitive registration must not hide independent halves.
+        # Preserve the source error and never treat it as a successful link.
+        proofs[tag] = [(None, None, None, tidy(exc))]
+        yield from halves
+        raise
+    yield from rows
+
+
+def submission_programs(data, spans, resources=None):
+    request = resources is not None
     stages = (("compute", 0x20c), ("pixel", 8), ("primitive", 0xc8))
     rows = []
     for index, (address, (size, pos)) in enumerate(spans.items()):
@@ -198,6 +219,8 @@ def submission(path, request=None):
         if request and (stage or code != resources[index+1][0] or n > 65536):
             raise ValueError("Mismatched compute allocation")
         offset = sh - address
+        if stage in (4, 6):
+            continue
         if (stage >= len(stages) or not address or address % 8 or length != size or size % 8
                 or size > 65536 or not code or code % 256 or code >= 1 << 48
                 or not 0 < n <= MAX_SHADER or n % (4 if request else 16) or count < 2 or offset % 4
@@ -222,7 +245,7 @@ def submission(path, request=None):
     return rows
 
 
-def discover(args, folder):
+def discover(args, folder, proofs):
     shaders, sources, records = {}, [], []
     extractor = unpack = None
     for tag, path, kind in candidates(args.inputs, args.stage):
@@ -237,7 +260,7 @@ def discover(args, folder):
             elif kind == "submission":
                 if path.suffix.lower() == ".ps5c":
                     request = read_small(path, (4 << 20) + 40)
-                items = submission(path, request)
+                items = submission(path, args, tag, proofs, request)
             elif kind in ("pak", "cache"):
                 if extractor is None:
                     extractor = load_extractor(args.repo)
@@ -421,7 +444,7 @@ def file_hash(path):
     return h.hexdigest()
 
 
-def write_report(root, args, shaders, sources, records):
+def write_report(root, args, shaders, sources, records, proofs):
     write_csv(root, "sources.csv", ("source", "type", "records", "status", "detail"), sources)
     write_csv(root, "records.csv", ("source", "cache_record_offset", "shader_id", "stage",
                                     "bytes", "sha256", "layout", "eboot_header_offset", "eboot_code_offset",
@@ -513,6 +536,12 @@ def write_report(root, args, shaders, sources, records):
             "Each backend may stop at its first failure per shader. Diagnostic views overlap. Source-mention hints are candidates, not proven opcode failures.",
             "Blocked means an earlier phase failed. Unavailable means no Metal device. A compiled function does not verify rendering."
         ])
+    if any(s.stage in ("gs_front", "gs_back") for s in shaders):
+        geometry = load_module(HERE / "shader_analysis/geometry.py")
+        report["geometry"] = geometry.report(root, records, proofs, write_csv, EVENT_FIELDS, args.inventory_only)
+        report["limitations"].append(
+            "Geometry links require a matching fused PS5S registration. Linked IR uses the primitive "
+            "profile with merged user SGPR count. Allocation checks count the captured primitive separately.")
     if args.live_index:
         live = load_module(HERE / "shader_analysis/live_index.py")
         try:
@@ -553,12 +582,13 @@ def main(argv=None):
         args.out.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=args.out.parent, prefix=".shader-analysis-") as temp:
             root = Path(temp).resolve()
-            shaders, sources, records = discover(args, root)
+            proofs = {}
+            shaders, sources, records = discover(args, root, proofs)
             if shaders:
                 analyze(args, shaders)
             stage = root / "report"
             stage.mkdir(mode=0o700)
-            report = write_report(stage, args, shaders, sources, records)
+            report = write_report(stage, args, shaders, sources, records, proofs)
             if args.out.exists() or args.out.is_symlink():
                 raise ValueError("Output appeared during analysis")
             stage.rename(args.out)
@@ -567,7 +597,8 @@ def main(argv=None):
     print(json.dumps({"output": str(args.out.resolve()), **report}, indent=2))
     if report["status"] != "complete":
         return 1
-    return 3 if args.fail_on_findings and report["unique_shaders_with_failures"] else 0
+    failures = report["unique_shaders_with_failures"] or report.get("geometry", {}).get("programs_with_failures")
+    return 3 if args.fail_on_findings and failures else 0
 
 
 if __name__ == "__main__":
