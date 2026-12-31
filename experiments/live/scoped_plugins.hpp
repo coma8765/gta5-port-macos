@@ -42,6 +42,8 @@ public:
 
     ScopedPlugins(cpu::Engine&, const content::Tree&, const loader::Plan&, const PreparedStartup&,
                   const services::NativeObjects&, ServiceRegistry&, ServiceIndex&);
+    static const loader::Mapping* resident_module(std::span<const loader::Mapping> libraries,
+                                                  std::string_view path);
     Dispatch* executable(uint64_t pc);
     Dispatch* caller(unsigned thread, const cpu::Registers&, uint64_t pc);
     std::optional<uint32_t> request(std::string_view nid, unsigned thread, const cpu::Registers&,

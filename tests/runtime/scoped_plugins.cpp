@@ -14,6 +14,18 @@ using namespace ps5::runtime::live_profile;
 int main(int argc, char** argv) try {
     if (argc != 2) return 2;
     using scoped_detail::check;
+    {
+        std::array<loader::Mapping, 2> modules{};
+        modules[0].name = "Media/Modules/One.prx";
+        modules[1].name = "Media/Modules/one.prx";
+        auto match = [&](std::string_view key) { return ScopedPlugins::resident_module(modules, key); };
+        check(!match("Media/Modules/ONE.prx"), "ambiguous module alias");
+        check(match(modules[1].name) == &modules[1], "exact startup spelling");
+        modules[1].name = "Media/Modules/two.prx";
+        check(match("Media/Modules/ONE.prx") == &modules[0], "unique startup spelling");
+        check(!match("Media/Plugins/ONE.prx") && !match("Media/Modules/../Modules/One.prx") &&
+              !match("One.prx"), "module path boundary");
+    }
     const auto tree = content::open_directory(argv[1]);
     services::NativeObjects objects(read_entry_snapshot(*tree, "sce_module/libc.prx"), object_base);
     auto remaining = module_read_budget;
