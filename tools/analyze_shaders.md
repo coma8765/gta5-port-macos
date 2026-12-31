@@ -25,7 +25,7 @@ Use `--probe FILE` for a custom helper build and `--no-metal` to stop after dire
 ## Recognized inputs
 
 * Explicit `.ffpfsc` or `eboot.bin` files use the project's content reader and loader. Only the active executable is inspected. The scanner accepts named AMDGPU ELF shader sections and a limited AGC layout with separate header and aligned code arrays, adjacent relative pointers and verified program register pairs. This layout was tested on Animal Well 01.000.011. Other layouts, modules and runtime-generated shaders can be missed.
-* An unencrypted UE4 v9 `.pak` with a supported frozen index, or `GlobalShaderCache-SF_PS5.bin`, uses [extract_graphics.py](extract_graphics.py) and local `liblz4`. Signature scanning can miss records.
+* An unencrypted UE4 v9 `.pak` with a supported frozen index, or `GlobalShaderCache-SF_PS5.bin`, uses [extract_graphics.py](extract_graphics.py) and local `liblz4`. The analyzer includes pixel, primitive and compute allocations. Compute records require a bounded SH table, an unrelocated compute program register pair and a word-aligned end marker. The standalone graphics extractor still exports only pixel and primitive allocations. Signature scanning can miss records.
 * For raw RDNA words use `pixel-*.bin`, `primitive-*.bin`, `vertex-*.bin`, `compute-*.bin` or the corresponding `.rdna` names. The limit is 512 KiB per allocation. Use `--stage` for explicitly named raw files. Directory scans discover recognized UE4 archives, global caches and stage-labelled raw files. They skip symlinks and do not assume that arbitrary executables are GPU code.
 
 ## Read the report
