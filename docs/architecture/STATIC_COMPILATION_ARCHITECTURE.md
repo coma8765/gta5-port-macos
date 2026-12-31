@@ -217,9 +217,16 @@ compare compiler changes separately from timed worker preparation.
    their tables so they can compile without a separate link input.
 4. **Build the worker.** [`compile_worker`][compile] reuses the CMake
    compile command for `arm_native.cpp`, substituting each generated
-   header for `PS5_ARM_NATIVE_HEADER`. After the C++ jobs finish, it
-   assembles each image's span bytes and optional resume tables as
-   separate Mach-O objects with private symbols. Each
+   header for `PS5_ARM_NATIVE_HEADER`. Clang evaluates the entire immutable
+   span table as one constant expression. Above 32,768 spans, the owner
+   gets 32 evaluation steps per span across all images, capped at
+   4,294,967,295 steps. The cold audit independently counts the emitted
+   rows and checks the exact compiler command. Guest and resume units
+   retain the original compiler settings.
+
+   After the C++ jobs finish, the helper assembles each image's span
+   bytes and optional resume tables as separate Mach-O objects with
+   private symbols. Each
    `.incbin` reads a file in that image's private staging directory.
    The helper checks the entry object against its generation digest and
    links it with the compiled and assembled objects
@@ -341,14 +348,14 @@ An Automatic session may never reach a profiling report. Setting
 [ci]: ../../.github/static-build.sh#L7-L20
 [local]: ../../apps/macos/CMakeLists.txt#L23-L34
 [unbound]: ../../src/cpu/static_unbound.hpp#L1-L8
-[main]: ../../tools/arm_prebuild.py#L657-L753
+[main]: ../../tools/arm_prebuild.py#L660-L756
 [inspect]: ../../apps/macos/SourceSession.mm#L47-L64
 [standby]: ../../apps/macos/Runner.mm#L74-L99
 [request]: ../../apps/macos/Runner.mm#L150-L172
 [pin]: ../../src/runtime/selected_executable.hpp#L41-L56
 [extract-error]: ../../tools/arm_prebuild.py#L55-L59
 [verify]: ../../experiments/live/scoped_live.cpp#L2003-L2018
-[prepare]: ../../tools/arm_prebuild.py#L600-L654
+[prepare]: ../../tools/arm_prebuild.py#L603-L657
 [extract]: ../../src/cli/native_text.cpp#L90-L108
 [ranges]: ../../src/runtime/native_text.hpp#L23-L102
 [seeds]: ../../src/runtime/native_seeds.hpp#L12-L69
@@ -373,7 +380,7 @@ An Automatic session may never reach a profiling report. Setting
 [resume]: ../../tools/arm_resume.py#L149-L249
 [tables]: ../../tools/arm_resume.py#L46-L64
 [combined]: ../../tools/arm_prebuild.py#L356-L410
-[compile]: ../../tools/arm_prebuild.py#L521-L597
+[compile]: ../../tools/arm_prebuild.py#L521-L600
 [launch]: ../../experiments/live/main.cpp#L386-L431
 [admission]: ../../experiments/live/scoped_live.cpp#L672-L684
 [validation]: ../../src/cpu/arm_native.cpp#L919-L968

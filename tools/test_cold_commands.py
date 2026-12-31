@@ -83,6 +83,14 @@ ZLIB_LIBRARY_RELEASE:FILEPATH={zlib}
             self.assertEqual(audit.check_compile(approved, command, header), command)
             with self.assertRaises(ValueError):
                 audit.check_compile(approved, command + ['-O0'], header)
+            # Only the generated owner receives the exact finite budget.
+            large = command + ['-fconstexpr-steps=1280000']
+            expected, misplaced = (large, command) if name == 'program.hpp' else (command, large)
+            self.assertEqual(audit.check_compile(approved, expected, header, span_count=40000), expected)
+            for invalid in (misplaced, command + ['-fconstexpr-steps=0'],
+                            command + ['-fconstexpr-steps=1280001'], expected + ['-fconstexpr-steps=1280000']):
+                with self.assertRaises(ValueError):
+                    audit.check_compile(approved, invalid, header, span_count=40000)
             objects.append(obj)
         worker = self.attempt / 'ps5_live'
         i = link.index('-o')
