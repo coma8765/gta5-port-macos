@@ -10,6 +10,9 @@ what will change, which files are in scope and how you will verify the result.
   prior results. Check the latest discussion before repeating an experiment.
 - Read the [architecture notes](docs/architecture/) for the component you
   are changing. Check older plans in `docs/legacy/` against the current code.
+- Use the [testing guide](docs/testing/README.md) to choose checks, the
+  [benchmarking guide](docs/benchmarking/README.md) for performance claims
+  and the [UI guide](docs/user_interface/README.md) for launcher behavior.
 - Follow the [security and reporting guidance](docs/legacy/SECURITY.md).
   Keep game images, keys, proprietary binaries, raw captures and private
   logs out of Git and public reports.
