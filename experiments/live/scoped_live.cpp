@@ -588,7 +588,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         try {
             const auto compute = prepare_chain_compute(engine, mappings, shaders, descriptor,
                 capture, chain, pending_registers, owned);
-            auto& journal = writes.emplace(engine, mappings, compute ? compute->capture : capture, descriptor);
+            auto& journal = writes.emplace(engine, mappings, compute ? compute->capture : capture,
+                                           descriptor, ScopedWriteSet::WaveBufferVm{&vm});
             flip = stage_scoped_chain(capture, chain, journal, clock_ticks,
                 [&](auto packets, ScopedWriteSet& batch, uint32_t, uint32_t) {
                     stage_scoped_chain_draw(engine, mappings, shaders, state, pending_registers,
