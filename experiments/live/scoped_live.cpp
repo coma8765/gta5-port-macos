@@ -55,6 +55,10 @@
 #include "services/scoped_fusion.hpp"
 #include "services/scoped_fusion_storage.hpp"
 #include "scoped_schedule.hpp"
+#include "cpu/native_service_text.hpp"
+#ifdef PS5_ARM_NATIVE_SERVICES
+#include "scoped_scalar.hpp"
+#endif
 #include "services/scoped_equeue.hpp"
 #include "services/guest_clock.hpp"
 #include "runtime/agc_acquire.hpp"
@@ -450,6 +454,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     // window. This bounds diagnostic storage regardless of session length.
     std::unordered_map<uint64_t, unsigned> recent;
     unsigned window = 0;
+    auto record_caller = [&](uint64_t ret, unsigned count) {
+        recent[ret] += count;
+        window += count;
+        if (window == 4096) {
+            const auto top_site = std::max_element(recent.begin(), recent.end(),
+                [](auto a, auto b) { return a.second < b.second || (a.second == b.second && a.first > b.first); });
+            progress.busiest_return = top_site->first;
+            progress.busiest_count = top_site->second;
+            progress.window_end += window;
+            window = 0;
+            recent.clear();
+        }
+    };
     bool initialized = false;
     // Only the loader and immutable callback targets are rebuilt. All mutable
     // scoped providers live here, including the file table.
@@ -687,6 +704,20 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         validation->restored = bool(options.load);
         schedule.observe(validation->lifecycle, validation->restored);
     }
+    cpu::NativeScalarService* offer = nullptr;
+#ifdef PS5_ARM_NATIVE_SERVICES
+    std::optional<ScopedScalarCalls> scalars;
+    if (options.automatic_direct && !options.enabled() && !validation && !comparisons &&
+        !ServiceTimer::active() && !options.gpu_directory && cpu::arm_runtime_available()) {
+        // Restrict CALL, PLT and return to one file-backed executable segment.
+        for (const auto& s : image.module.segments) {
+            if ((s.flags & 3) != 1 || !s.filesz) continue;
+            scalars.emplace(engine, session, image.bias + s.vaddr, image.bias + s.vaddr + s.filesz,
+                            session_token, interrupted);
+            break;
+        }
+    }
+#endif
     bool save_pending = options.save != nullptr;
     if (options.gpu_directory) {
         // A save continues with the same writer. A restore never imports a journal.
@@ -717,9 +748,29 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         if (options.enabled() || validation) ++progress.events;
         if (validation) validation->lifecycle.boundary(progress.events);
-        auto next = [&] { return session.waits.next(allowed); };
+        auto* request = std::exchange(offer, nullptr);
+        auto next = [&] { return session.waits.next(allowed, request); };
         const auto ticks_before = validation ? session.ticks() : 0;
         auto event = timing ? timing->next(next) : next();
+#ifdef PS5_ARM_NATIVE_SERVICES
+        if (request && (request->completed || request->pending_ret)) {
+            // Every hidden trap has the same proven caller and no wakeups,
+            // callbacks or registry changes. Never cross a diagnostic window.
+            const auto count = unsigned(request->completed);
+            record_caller(scalars->caller, count + bool(request->pending_ret));
+            progress.calls += count;
+            if (count && timing) timing->completed();
+            if (request->pending_ret) {
+                // XMM0 is already committed. Reproduce the ordinary final
+                // stack read without retrying the provider or forcing a RET.
+                std::array<uint8_t, 8> word;
+                check(engine.memory().read(event.exit.state.rsp, word) == cpu::CopyResult::ok &&
+                      std::bit_cast<uint64_t>(word) == request->pending_ret, "changed_scoped_return");
+                complete_service();
+                continue;
+            }
+        }
+#endif
         const bool dispatched = validation && ScopedValidation::dispatched(session, ticks_before, event.thread);
         const auto preserved = validation ? ScopedValidation::sample_preserved(
             engine, event.thread, event.exit, dispatched) : std::nullopt;
@@ -924,16 +975,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         ServiceTimer timer(progress.nid, module, progress.calls, progress.indexed_flips + progress.chain_flips);
         if (validation) validation->caller(progress.caller);
         session.waits.validate(progress.caller);
-        ++recent[progress.caller];
-        if (++window == 4096) {
-            const auto top_site = std::max_element(recent.begin(), recent.end(),
-                [](auto a, auto b) { return a.second < b.second || (a.second == b.second && a.first > b.first); });
-            progress.busiest_return = top_site->first;
-            progress.busiest_count = top_site->second;
-            progress.window_end += window;
-            window = 0;
-            recent.clear();
-        }
+        record_caller(progress.caller, 1);
         const bool worker_tail = thread != main_thread && !bridge.active() &&
             regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
         const bool growth_tail = !growing.empty() && growing.contains(thread) &&
@@ -997,6 +1039,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             continue;
         }
         uint64_t value;
+        ScopedTrigInput trig = ScopedTrigInput::other;
         try {
             const bool compute = pc == submit_acb_trap && nid == submit_acb_nid;
             const bool agr = nid == submit_agr_nid && b.required.module == "libSceAgcDriver.prx";
@@ -1439,7 +1482,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = additional.call(entry, engine, thread, regs, !video.validate_wait_vblank(regs.rsi),
                                             intent, offline.extra_save, false, dialogs.save_initialized(), stdout_address);
             } else if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
-                primary_scalar(engine, thread, pc, nid, regs, context.error_slot))
+                primary_scalar(engine, thread, pc, nid, regs, context.error_slot, &trig))
                 value = regs.rax;
             else if (registry.contains(pc))
                 value = registry.invoke(pc, engine.memory(), regs);
@@ -1896,7 +1939,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 const auto [base, exponent] = engine.scalar_args(thread);
                 engine.set_scalar_result(thread, services::scoped_powf(base, exponent));
                 value = regs.rax;
-            } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs, context.error_slot))
+            } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs, context.error_slot, &trig))
                 value = regs.rax;
             else if (b.required.module == "libSceSystemService.prx" && std::ranges::count(services::scoped_platform_nids, nid))
                 value = progress.platform.dispatch(nid, engine.memory(), regs);
@@ -1955,6 +1998,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         // Offer only a normal image caller, after all service effects commit.
         if (pc != scoped_divide_trap && !bridge.active() && caller != plan.modules.end())
             cpu::offer_scoped_return(engine, thread, exit, progress.caller);
+#ifdef PS5_ARM_NATIVE_SERVICES
+        if (scalars && trig != ScopedTrigInput::other &&
+            scalars->candidate(trig == ScopedTrigInput::finite, request && request->completed) &&
+            thread == main_thread && !progress.workers_started && !plugins.used() && !plugin &&
+            caller == plan.modules.begin() && &b == &target && b.module == image.name &&
+            !pending_compute && !parked && !initializers.pending() && !cxx.pending_initializer() &&
+            !bridge.active() && !context.exits.active() && !once.active(thread) &&
+            !notifications.active(thread) && !json_init.active(thread) && !sorts.active(thread) &&
+            !finalize.active(thread) && !searches.active(thread) && growing.empty() &&
+            scalars->offer(b, pc, progress.caller, std::min<unsigned>(
+                4096 - window, 1'000'000 - progress.calls % 1'000'000)))
+            offer = &scalars->request;
+#endif
     }
     throw std::runtime_error("cancelled");
 }

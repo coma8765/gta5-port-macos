@@ -488,18 +488,25 @@ inline double scoped_pow(double base, double exponent) {
     return result;
 }
 
+enum class ScopedTrigInput { other, finite, nonfinite };
+
 // The startup catalog and live slot checks have already qualified the
 // importer. Keep primary XMM services on their original trap addresses.
 inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, std::string_view nid,
-                           const cpu::Registers& regs, uint64_t errno_address = scoped_errno_address) {
+                           const cpu::Registers& regs, uint64_t errno_address = scoped_errno_address,
+                           ScopedTrigInput* input = nullptr) {
     using namespace services;
+    auto trig = [&](float x, uint32_t& error, auto finite) {
+        if (input) *input = std::isfinite(x) ? ScopedTrigInput::finite : ScopedTrigInput::nonfinite;
+        return scoped_trig(x, error, finite);
+    };
     // Keep repeated sample generation on the same qualified primary adapter.
     if (nid == sinf_nid) {
         constexpr auto sine = std::ranges::find(adapters, sinf_nid, &Adapter::nid);
         static_assert(sine != adapters.end() && sine->module == "libc");
         if (pc != sine->trap) return false;
         uint32_t error{};
-        const auto result = scoped_trig(engine.scalar_args(thread)[0], error, guest_sinf);
+        const auto result = trig(engine.scalar_args(thread)[0], error, guest_sinf);
         publish_scoped_scalar(engine, thread, result, error, errno_address);
         return true;
     }
@@ -532,7 +539,7 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
     float result;
     uint32_t error{};
     if (nid == asinf_nid) result = scoped_inverse_trig(nid, x, error);
-    else if (nid == cosf_nid) result = scoped_trig(x, error, guest_cosf);
+    else if (nid == cosf_nid) result = trig(x, error, guest_cosf);
     else if (nid == atanf_nid) result = scoped_atan(x);
     else if (nid == atan2f_nid) result = scoped_atan(x, y);
     else if (nid == fmodf_nid) result = guest_fmodf(x, y);

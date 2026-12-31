@@ -2223,7 +2223,8 @@ public:
 
         auto cancelled = [&] {
             return std::atomic_ref(self.cancelled).load(std::memory_order_relaxed) ||
-                   policy.cancel.stop_requested();
+                   policy.cancel.stop_requested() ||
+                   (policy.scoped && (policy.scoped->interrupted.load() || self.deadline_expired()));
         };
         auto read = [&](uint64_t address, auto& value) {
             if (self.pending_access(address, sizeof(value))) return false;
@@ -2236,15 +2237,35 @@ public:
         uint16_t stub{};
         float argument;
         std::memcpy(&argument, xmm, sizeof(argument));
-        if (!std::isfinite(argument) || !read(rsp, ret) || !ret || ret >= end - 4111 ||
-            ret == trap || ret == trap + 1 || self.checkpoint == trap + 1) return false;
+        auto* stats = policy.scoped ? policy.scoped->stats : nullptr;
+        if (!std::isfinite(argument)) return false;
+        if (!read(rsp, ret) || !ret || ret >= end - 4111 ||
+            ret == trap || ret == trap + 1 || self.checkpoint == trap + 1) {
+            if (stats) ++stats->stack;
+            return false;
+        }
         const auto helper = policy.admit(policy.context, trap, rsp, run.fs, ret, slot, plt);
-        if (!helper || !read(slot, target) || target != trap ||
+        if (!helper) {
+            if (stats) ++stats->site;
+            return false;
+        }
+        if (!read(slot, target) || target != trap ||
             !read(trap, stub) || stub != 0xc3cc || !memory.text(trap) ||
-            self.checked_return_mapping(trap + 1, rsp, ret) ||
-            generation != memory.text_epoch() || cancelled()) return false;
+            self.checked_return_mapping(trap + 1, rsp, ret) || generation != memory.text_epoch()) {
+            if (stats) ++stats->binding;
+            return false;
+        }
+        if (cancelled()) {
+            if (stats) ++stats->cancelled;
+            return false;
+        }
 
+        const auto start = stats ? Clock::now() : Clock::time_point{};
         const float result = helper(argument);
+        if (stats) {
+            stats->provider += Clock::now() - start;
+            ++stats->direct;
+        }
         std::memcpy(xmm, &result, sizeof(result));
         // The scalar result is now irreversible. The authoritative register
         // bank is live here, so a paused Unicorn context cannot commit RET.
@@ -2458,7 +2479,7 @@ public:
         // Scoped execution has no stop at the caller. The validator debits
         // remaining once on success. Restore the ordinary checkpoint below
         // and execute the rest of this same quantum.
-        if (caller && !stop && !scalar && budget > 1 && !fence_host &&
+        if (caller && !stop && (!scalar || scalar->calls.scoped) && budget > 1 && !fence_host &&
             t.service_epoch == shared_memory->text_epoch() &&
             (!retire || shared_memory->has_gpu_fences()) &&
             checked_service_ret(thread, budget, limit, caller, t.resumed_service, t.service_rsp, true))
@@ -2499,7 +2520,7 @@ public:
                 run.resumed_service = std::exchange(t.resumed_service, 0);
                 if (admitted) {
 #ifdef PS5_ARM_SERVICE_RESUME
-                    if (scalar && deadline == Clock::time_point::max() && run.primary &&
+                    if (scalar && run.primary &&
                         !service_stop && resident_owner(thread) &&
                         uc_reg_read(engine.get(), UC_X86_REG_FS_BASE, &scalar->fs) == UC_ERR_OK)
                         run.scalar = scalar;
@@ -3384,13 +3405,21 @@ public:
     Exit run_with_scalar(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop,
                          NativeScalarService& calls) override {
 #ifdef PS5_NATIVE_COMPILED_SERVICES
-        if (admitted && thread < first_child && (lazy || native.cold_active()) &&
-            (!worker_gpu_pending() || pages.has_gpu_fences()) &&
-            limit == Clock::time_point::max() && calls.admit && calls.max_calls &&
+        bool eligible = !calls.scoped && limit == Clock::time_point::max() &&
+                        (!worker_gpu_pending() || pages.has_gpu_fences());
+#ifdef PS5_NATIVE_SCOPED_RET
+        if (calls.scoped)
+            eligible = limit != Clock::time_point::max() && !stop && budget > 2 &&
+                       !worker_gpu_pending() && !fence_host && !calls.scoped->interrupted.load();
+#endif
+        if (eligible && admitted && thread < first_child && (lazy || native.cold_active()) &&
+            calls.admit && calls.max_calls &&
             !calls.completed && !calls.pending_ret) {
             reject_fence_reentry();
             paused_at_service = false;
-            arm_native::ScalarRun scalar{calls, budget, static_cast<CheckedEngine*>(this), invoke_scalar};
+            // Bounded native dispatch reserves the final deadline poll.
+            arm_native::ScalarRun scalar{calls, budget - bool(calls.scoped),
+                                         static_cast<CheckedEngine*>(this), invoke_scalar};
             return run_owned(thread, budget, limit, stop, &scalar);
         }
 #endif
