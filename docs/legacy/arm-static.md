@@ -512,6 +512,71 @@ loader-extracted image. It counts direct call targets and short conditional
 backedges outside entry-rooted discovery. Embedded data can resemble code.
 These counts are speculative and never change the production inventory.
 
+## Indirect CALL lookup experiment ([#1575](https://github.com/coma8765/gta5-port-macos/issues/1575))
+
+Keep the ordinary resolver. A private one-entry cache reduced lookups
+during skip-draw execution. The lag-one Metal replay stopped before
+returning a frame on both arms, so the rendered probe rate and CPU
+benefit remain unknown.
+
+### What the cache could reuse
+
+The trial on `7169e4db` used 256 slots per dispatcher. The low eight
+bits of the CALL site selected a slot. A hit required the full site
+and the current target to match within the admitted main image. Only
+successful ordinary lookups could populate a slot. Both text validation
+and the fast path for disjoint permission changes cleared the cache.
+
+The diagnostic build marked a CALL only after the target read, executable
+check and return push succeeded. It counted actual resolver invocations
+at the next dynamic exit. Jumps, returns, direct calls, service handling
+and checked retries were counted separately. The same diagnostic build
+tracked a second distinct target per site with identical eviction and
+invalidation rules.
+
+### Animal Well 01.000.011
+
+These are separate diagnostic skip-draw runs. Rates include bypasses.
+The control made one full probe per committed indirect CALL.
+
+| Phase | Calls per run | Control probes | Hits | Misses | Bypasses | Trial probes | Trial probes per 1,000 calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Through submission 1 | 1,619 | 1,619 | 1,082 | 532 | 5 | 537 | 331.69 |
+| Intervals 2–181 | 104,386 | 104,386 | 91,606 | 12,780 | 0 | 12,780 | 122.43 |
+
+A second target added no hits in either phase. In intervals 2–181 the
+cache removed 87.76% of CALL probes, or 1.05% of the control's 8,689,670
+dynamic lookups. Resolver time on trial misses averaged 74.9 ns through
+submission 1 and 36.8 ns afterward, including clock overhead. These
+samples exclude the slot check. Guest and service charges varied between
+launches, including between baseline runs.
+
+The signed Release `-O3` baseline and trial included #1566 and #1567.
+They ran on the same 12-core M3 Pro on AC power under the benchmark lease.
+Both passed the 181-submission check with detailed timing off and on.
+The first submission retired 19,427,625 checked instructions in each
+run. Intervals 2–181 had zero checked calls, checked retirements or
+runtime compilation.
+
+The baseline, trial and diagnostic Metal launches admitted the static
+owner and reached `dispatch_limit` after 129,914 dispatches across three
+execution slices. Their terminal reports matched after excluding timing
+fields. Another worker was active on the host. There were zero returns,
+zero captures and no valid pairs to score over returns 1822–1940.
+
+### Regression coverage
+
+At one stable synthetic site the trial made one full probe for 10,000
+eligible calls, with 9,999 hits, one miss and zero bypasses. Separate
+uninstrumented runs matched across 10,265 synthetic states. Cases
+included alternating and conflicting targets, independent images,
+remaps, failed reads and pushes, budget cuts, services and cancellation.
+
+The `cpu.native_static` and `cpu.native_static_units` fixtures retain a
+case where the return push overwrites the target slot. Both compare
+reference and native execution on repeated and changed targets, with
+and without a budget cut immediately after the CALL.
+
 ## Bounded switches and virtual calls
 
 The static worker passes `arm_tables.targets` to discovery. The optional
