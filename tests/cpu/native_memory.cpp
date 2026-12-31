@@ -202,13 +202,20 @@ void revocation() {
 void indexed_windows() {
     FexMemory m;
     WindowCache cache;
-    constexpr auto conflict = base + 128*page;
+    constexpr auto peer = base + 128*page, conflict = base + 256*page;
     auto* a = m.map(base, 2*page, 6);
     auto* b = m.map(conflict, page, 4);
     check(&cache.select(base) == &cache.select(base+page-1) &&
           &cache.select(base) == &cache.select(conflict), "page index");
-    for (unsigned j = 1; j < 128; ++j)
+    for (unsigned j = 1; j < 256; ++j)
         check(&cache.select(base) != &cache.select(base+j*page), "short index period");
+    auto* peer_bytes = m.map(peer, page, 4);
+    uint64_t refills{};
+    for (unsigned i = 0; i < 4; ++i) {
+        check(cache.select(base).access<true>(m, base, 8, &refills) == a &&
+              cache.select(peer).access<false>(m, peer, 8, &refills) == peer_bytes, "independent grants");
+    }
+    check(refills == 2 && !cache.select(peer).access<true>(m, peer, 8), "peer reuse or rights");
     auto read = [&](uint64_t addr) { return cache.select(addr).access<false>(m, addr, 8); };
     auto write = [&](uint64_t addr) { return cache.select(addr).access<true>(m, addr, 8); };
     check(write(base) == a && !write(conflict) && read(conflict) == b &&
@@ -218,8 +225,10 @@ void indexed_windows() {
     check(!write(base+page) && !write(base+page-4) && read(base+page-4) == a+page-4,
           "cross-page revocation");
     m.fence_gpu_pages(std::array<GpuWriteRange, 1>{{{base+3, 1}}});
-    check(!read(base) && read(conflict) == b && !write(base), "fenced collision");
+    check(!read(base) && read(peer) == peer_bytes && read(conflict) == b && !write(base), "fenced collision");
     m.release_gpu_pages();
+    m.unmap_data(peer, page, [] {});
+    check(!read(peer), "stale peer grant");
     check(write(base) == a, "released collision");
     m.discard_unpublished(base, 2*page);
     check(!read(base) && !read(base+page) && read(conflict) == b, "stale cache");
@@ -314,11 +323,12 @@ template<unsigned Mode>
     return addr;
 }
 
+template<size_t Pages = 8>
 void measure_index(const char* label, unsigned stride) {
-    // Eight distinct pages. Stride 16 is hot in all indexes. Strides
+    // With eight pages, stride 16 is hot in all indexes. Strides
     // 1, 256 and 257 cause old, page and folded conflicts respectively.
     FexMemory memory;
-    std::array<uint64_t, 8> order;
+    std::array<uint64_t, Pages> order;
     for (unsigned j = 0; j < order.size(); ++j) order[j] = base + j*stride*page;
     std::shuffle(order.begin(), order.end(), std::mt19937(445));
     for (unsigned j = 0; j < order.size(); ++j) {
@@ -356,6 +366,8 @@ int main(int argc, char** argv) {
         measure(4 * 1024 * 1024);
         measure_index("locality", 16);
         measure_index("adjacent pages", 1);
+        measure_index<2>("128-page pair", 128);
+        measure_index<160>("160-page cycle", 1);
         measure_index("page conflict", 256);
         measure_index("fold conflict", 257);
     }
