@@ -1866,7 +1866,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                     const cpu::Registers child{.rdi = regs.rsi, .rdx = entry, .rcx = regs.rdi};
                     CallbackStep step(probe, thread, Family::thread_entry);
                     unsigned slot{};
-                    check(!schedule.create(workers, attrs, child, false, false, initial, scoped_errno_address,
+                    check(!schedule.create(workers, attrs, child, false, initial, scoped_errno_address,
                                            probe ? &slot : nullptr), "thread_pad_create_failed");
                     step.child(slot);
                     check(engine.memory().read(regs.rsi, bytes) == cpu::CopyResult::ok, "thread_pad_invalid_slot");
@@ -1905,7 +1905,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                     CallbackStep step(probe, thread, Family::thread_entry);
                     unsigned slot{};
                     error = schedule.create(workers, attrs, regs, worker_op == scoped_worker_nids[0],
-                                            nid == services::thread_create_nid, initial, scoped_errno_address,
+                                            initial, scoped_errno_address,
                                             probe ? &slot : nullptr);
                     if (!error) {
                         step.child(slot);
