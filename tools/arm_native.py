@@ -863,6 +863,8 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
         if timings is not None:
             timings['discovery_ms'] = (time.monotonic_ns() - start) / 1e6
         mark('planning')
+        if units and units.entries is not None:
+            units.entries.collect_callbacks(text.base, text.data, rows)
     elif args.raw:
         rows = [dict(pc=args.base, hex=args.raw.read_bytes().hex(), retired=1)]
     else:

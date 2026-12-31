@@ -73,6 +73,19 @@ class StaticReference(unittest.TestCase):
         with self.assertRaisesRegex(ref.Difference, 'retained owner'):
             self.record(self.root / 'corrupt', self.root)
 
+    def test_retained_callback_must_match_evidence(self):
+        # Jump to LEA RDI, [target], call through a declared atexit slot.
+        base = self.image.base
+        self.image.image.write_bytes(bytes.fromhex('eb00 488d3d07000000 ff1501000000 c3 c3'))
+        self.image.callbacks.write_text(f'{base + 16} atexit\n')
+        owner = self.root / 'program.hpp'
+        pre.generate_images(owner, self.image.image, base, base, False, (), {}, [])
+        self.assertIn('Callback::Kind::atexit', owner.read_text())
+        self.record(self.left, self.root)
+        owner.write_text(owner.read_text().replace('Kind::atexit', 'Kind::qsort'))
+        with self.assertRaisesRegex(ref.Difference, 'retained owner'):
+            self.record(self.right, self.root)
+
     def test_first_difference_even_with_equal_counts(self):
         self.record(self.left)
         self.record(self.right)

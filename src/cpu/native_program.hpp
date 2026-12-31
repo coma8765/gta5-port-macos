@@ -24,6 +24,19 @@ struct Image {
     std::array<uint8_t, 32> sha256{};
 };
 
+// Image 0 is the main RX range, followed by libraries in manifest order.
+// A typed discovery, a linked entry and a pure comparison are independent.
+// unsigned_key is the width of an ascending leading key (zero if unproved).
+struct Callback {
+    enum class Kind : uint8_t { atexit, bsearch, cxa_atexit, posix_thread_create, qsort, thread_create };
+    static constexpr uint32_t no_entry = UINT32_MAX;
+    uint32_t offset, entry;
+    uint16_t image;
+    Kind kind;
+    uint8_t unsigned_key;
+};
+static_assert(sizeof(Callback) == 12 && std::is_trivially_copyable_v<Callback>);
+
 struct Relocation {
     enum class Target : uint32_t { entry, service };
     uint64_t code_offset;

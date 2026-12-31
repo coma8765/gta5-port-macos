@@ -30,6 +30,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 
 namespace ps5::cpu::arm_native {
 using integer::mask;
@@ -588,6 +589,11 @@ static constexpr Program programs[] = {{spans, entries,
     owner_descriptor(PS5_ARM_PROGRAM_ABI, PS5_ARM_GENERATOR_VERSION, PS5_ARM_IMAGE_RANGE, PS5_ARM_IMAGE_SHA256)
 #ifdef PS5_ARM_LIBRARY_IMAGES
     , {}, library_images
+#elif defined(PS5_ARM_CALLBACKS)
+    , {}, {}
+#endif
+#ifdef PS5_ARM_CALLBACKS
+    , callbacks
 #endif
 #elif defined(PS5_ARM_DATA_OFFSETS)
     {.ownership=Ownership::standalone}
@@ -868,7 +874,8 @@ bool Program::compatible() const {
         code.empty() || hints.size() > 4096) return false;
     // The loader bounds the dependency graph to 127 libraries. Local
     // module order need not be address order.
-    if (libraries.size() > 127 || (!libraries.empty() && descriptor.ownership != Ownership::owner))
+    if (libraries.size() > 127 || ((!libraries.empty() || !callbacks.empty()) &&
+            descriptor.ownership != Ownership::owner))
         return false;
     for (size_t i = 0; i < libraries.size(); ++i) {
         const auto& image = libraries[i];
@@ -877,6 +884,20 @@ bool Program::compatible() const {
             return image.base < other.base + other.size && other.base < image.base + image.size;
         };
         if (overlaps(descriptor.image) || std::ranges::any_of(libraries.first(i), overlaps)) return false;
+    }
+    for (size_t i = 0; i < callbacks.size(); ++i) {
+        using Kind = Callback::Kind;
+        const auto& c = callbacks[i];
+        auto key = [](const Callback& row) { return std::tie(row.image, row.offset, row.kind); };
+        if (c.image > libraries.size() || c.kind > Kind::thread_create ||
+            (i && key(callbacks[i-1]) >= key(c))) return false;
+        const auto& image = c.image ? libraries[c.image-1] : descriptor.image;
+        if (c.offset >= image.size) return false;
+        if (c.entry != Callback::no_entry &&
+            (c.entry >= code.size() || code[c.entry].pc != image.base + c.offset || !code[c.entry].run))
+            return false;
+        if (c.unsigned_key && ((c.kind != Kind::qsort && c.kind != Kind::bsearch) ||
+                              (c.unsigned_key != 2 && c.unsigned_key != 4))) return false;
     }
     auto covered = [](std::span<const Span> spans, std::span<const Entry> entries) {
         uint64_t end = 0;

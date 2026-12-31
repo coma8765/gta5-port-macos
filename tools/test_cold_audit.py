@@ -163,6 +163,9 @@ class Provenance(unittest.TestCase):
             audit.observe('subprocess.Popen', (argv[0], argv, self.build, {}))
         with self.assertRaises(ValueError):
             audit.finish(worker)
+        audit.spawned[-1] = [str(self.build / 'ps5_native_text'), '--prove-comparators']
+        with self.assertRaises(ValueError):
+            audit.finish(worker)
         audit.spawned.pop()
         audit.finish(worker)
         self.assertTrue((self.build / 'warm.json').is_file())

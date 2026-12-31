@@ -312,6 +312,32 @@ void library_checks() {
     const Image images[]{library, image(checked_base, 2)};
     auto mixed = owner;
     mixed.libraries = images;
+    using Kind = Callback::Kind;
+    const auto pc = mixed.code.front().pc;
+    const auto offset = static_cast<uint32_t>(pc - other);
+    Callback records[]{{offset, 0, 0, Kind::bsearch, 2}, {offset, 0, 0, Kind::qsort, 2},
+                       {0, Callback::no_entry, 2, Kind::atexit, 0}};
+    mixed.callbacks = records;
+    check(mixed.compatible(), "typed and checked-only callbacks");
+    const auto first = records[0];
+    auto reject = [&](Callback bad) {
+        records[0] = bad;
+        check(!mixed.compatible(), "invalid callback accepted");
+        records[0] = first;
+    };
+    reject(records[1]); // Duplicate key.
+    reject({offset, 0, 0, Kind::thread_create, 0}); // Out of order.
+    reject({offset, 0, 0, Kind(255), 0});
+    reject({offset, 0, 0, Kind::atexit, 4});
+    reject({offset, 0, 0, Kind::bsearch, 3});
+    reject({offset, 1, 0, Kind::bsearch, 4});
+    reject({offset, UINT32_MAX-1, 0, Kind::bsearch, 4});
+    records[2].image = 3;
+    check(!mixed.compatible(), "unknown callback image");
+    records[2].image = 2;
+    records[2].offset = 2;
+    check(!mixed.compatible(), "callback beyond image");
+    records[2].offset = 0;
     Dispatcher fallback(std::make_shared<Program>(mixed));
     check(fallback.admit(memory) && !fallback.lookup(checked_base), "checked-only library");
     watch.observe(memory);

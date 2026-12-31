@@ -1,5 +1,6 @@
 """Emit one private, linker-bound Entry array for the static macOS ARM64 owner."""
 from array import array
+from bisect import bisect_left
 import hashlib
 import struct
 
@@ -47,9 +48,55 @@ def prefix(count, symbols, strings):
 
 
 class Table:
-    def __init__(self):
+    def __init__(self, prove=None):
+        self.prove = prove
+        self.callbacks = {}
         self.images = []
         self.count = 0
+
+    def collect_callbacks(self, base, data, rows):
+        from arm_pointers import CALLBACK_REGISTERS
+        from arm_static import MAX_PROVIDER_PROPOSALS
+
+        # Only the stable discovery pass supplies evidence. Call sites are
+        # provenance, not part of the per-worker key.
+        keys = set()
+        for row in rows:
+            for kind, offset, site in row.get('callbacks', ()):
+                if (kind not in CALLBACK_REGISTERS or type(offset) is not int or type(site) is not int or
+                        not 0 <= offset < len(data) or not 0 <= site < len(data) or
+                        base + offset != row['pc']):
+                    raise ValueError('invalid callback evidence')
+                keys.add((offset, kind))
+                if len(keys) > MAX_PROVIDER_PROPOSALS:
+                    raise ValueError('too many callbacks')
+        if not keys:
+            return
+        comparisons = {'qsort', 'bsearch'}
+        targets = sorted({offset for offset, kind in keys if kind in comparisons})
+        widths = self.prove(data, targets) if targets and self.prove else {}
+        self.callbacks[base] = [(offset, kind, widths.get(offset, 0) if kind in comparisons else 0)
+                                for offset, kind in sorted(keys)]
+
+    def callback_lines(self):
+        if not self.callbacks:
+            return
+        # Manifest order identifies images, but entries.o concatenates the
+        # site arrays in guest address order, including shared resume sites.
+        starts = {}
+        first = 0
+        for base, _, sites in sorted(self.images):
+            starts[base] = first
+            first += len(sites)
+        yield '#define PS5_ARM_CALLBACKS 1'
+        yield 'static constexpr Callback callbacks[] = {'
+        for index, (base, _, sites) in enumerate(self.images):
+            for offset, kind, width in self.callbacks.get(base, ()):
+                pc = base + offset
+                pos = bisect_left(sites, pc, key=abs)
+                entry = starts[base] + pos if pos < len(sites) and abs(sites[pos]) == pc else 'Callback::no_entry'
+                yield f'  {{{offset}, {entry}, {index}, Callback::Kind::{kind}, {width}}},'
+        yield '};'
 
     def add(self, base, size, blocks, compact):
         # Static inventories are ordered and include every lowered start.
