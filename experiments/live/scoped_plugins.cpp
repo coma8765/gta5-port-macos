@@ -313,6 +313,28 @@ void ScopedPlugins::release(uint32_t handle) {
     images.erase(handle);
 }
 
+// Compare only the leaf of a selected startup module. Never use a folded
+// spelling for file I/O or for opening a new plugin. Exact names win.
+const loader::Mapping* ScopedPlugins::resident_module(std::span<const loader::Mapping> libraries,
+                                                      std::string_view path) {
+    constexpr std::string_view root = "Media/Modules/";
+    auto eligible = [&](std::string_view name) {
+        return name.starts_with(root) && name.ends_with(".prx") &&
+               name.find('/', root.size()) == name.npos;
+    };
+    if (!eligible(path)) return nullptr;
+    auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : int(c); };
+    const loader::Mapping* found = nullptr;
+    bool ambiguous = false;
+    for (const auto& library : libraries) {
+        if (library.name == path) return &library;
+        if (!eligible(library.name) || !std::ranges::equal(library.name, path, {}, lower, lower)) continue;
+        if (found) ambiguous = true;
+        found = &library;
+    }
+    return ambiguous ? nullptr : found;
+}
+
 std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned thread, const cpu::Registers& r,
                                                uint64_t caller, uint64_t bottom, uint64_t top, uint64_t event,
                                                bool startup_ready) {
@@ -339,6 +361,11 @@ std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned th
         if (loading && lookup_sequence) module = text;
         if (frame) return busy;
         if (loading) {
+            const auto* resident = resident_module(std::span(base.modules).subspan(1), text);
+            if (resident) {
+                text = resident->name;
+                if (lookup_sequence) module = text;
+            }
             for (auto& [id, image] : images) {
                 if (image.module().name != text) continue;
                 if (image.references == UINT32_MAX) return exhausted;
@@ -347,13 +374,11 @@ std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned th
             }
             // Reopen only a selected, initialized library by its exact path.
             // There is no second file read, mapping or startup transaction.
-            if (text.starts_with("Media/Modules/") && text.ends_with(".prx")) {
-                auto it = std::ranges::find(base.modules, text, &loader::Mapping::name);
-                if (it == base.modules.end() || it == base.modules.begin()) return missing;
+            if (resident) {
                 if (!startup_ready) return busy;
                 if (next > INT32_MAX) return exhausted;
                 Image image;
-                image.resident = &*it;
+                image.resident = resident;
                 image.references = 1;
                 try { index_functions(image); }
                 catch (const std::runtime_error&) { return invalid_image; }

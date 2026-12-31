@@ -1279,7 +1279,9 @@ Elf app(uint32_t iterations, std::string_view mode) {
             expect(plugin_load, expected);
         };
         start(0x4200, "/app0/Media/Modules/other.prx", 0x80020002);
-        start(0x4240, "/app0/Media/Modules/outer.prx", 1);
+        start(0x4140, "/app0/Media/modules/outer.prx", 0x80020002);
+        start(0x4180, "Media/Modules/outer.PRX", 0x80020002);
+        start(0x4240, "/app0/Media/Modules/OutEr.prx", 1);
         start(0x4280, "Media/Modules/outer.prx", 1);
         auto unload = [&] {
             emit({0xbf,1,0,0,0});
