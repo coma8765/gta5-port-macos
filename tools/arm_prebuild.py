@@ -473,20 +473,27 @@ def available_memory():
     return 0
 
 
-def next_batch(sizes, cpus, available, start, active):
+def next_batch(sizes, cpus, available, pending, active):
     # Reserve half the snapshot for the host. Charge 512 MiB per compiler
     # plus 32x generated text. A unit over budget must still run on its own.
+    overhead = 512 << 20
+
     def weight(i):
-        return (512 << 20) + 32 * sizes[i]
+        return overhead + 32 * sizes[i]
 
     free = available // 2 - sum(weight(i) for i in active)
-    stop = start
-    while stop < len(sizes) and stop - start < cpus - len(active):
-        free -= weight(stop)
-        if free < 0 and (active or stop != start):
+    batch = []
+    for i in pending:
+        if len(batch) + len(active) >= cpus:
             break
-        stop += 1
-    return range(start, stop)
+        cost = weight(i)
+        if cost > free and (active or batch):
+            continue
+        batch.append(i)
+        free -= cost
+        if free < overhead:
+            break
+    return batch
 
 
 def compile_headers(headers, compile_unit, result):
@@ -503,16 +510,24 @@ def compile_headers(headers, compile_unit, result):
     cpus = os.cpu_count() or 1
     available = available_memory()
     groups, active = [], {}
-    peak = start = 0
+    # Only promote a unit if its text alone exceeds one CPU's share of
+    # the queue. Sorting every unit by size clusters large allocations.
+    # Preserve header order within each group and when all CPUs suffice.
+    order = list(range(len(headers)))
+    if available and 1 < cpus < len(headers):
+        share = sum(sizes) // cpus
+        order.sort(key=lambda i: sizes[i] > share, reverse=True)
+    pending = dict.fromkeys(order)
+    peak = 0
     times = [None] * len(headers)
     with ThreadPoolExecutor(max_workers=cpus) as pool:
         # Refill individual slots as soon as the compiler releases its memory.
-        while start < len(headers) or active:
-            batch = next_batch(sizes, cpus, available, start, active.values())
+        while pending or active:
+            batch = next_batch(sizes, cpus, available, pending, active.values())
             if batch:
                 groups.append(len(batch))
-                start = batch.stop
                 for i in batch:
+                    del pending[i]
                     active[pool.submit(compile_unit, headers[i])] = i
                 peak = max(peak, len(active))
             done, _ = wait(active, return_when=FIRST_COMPLETED)
