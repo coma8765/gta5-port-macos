@@ -16,17 +16,20 @@ as unavailable and describe candidate compatibility separately.
 
 ## First-submission diagnostic without rendering
 
-For a regular Release build with checked FEXCore and Unicorn, run this locally
-with an application source. The CI job uses an original generated guest only.
+Use the [prepared worker for the selected image](../benchmarking/README.md#time-the-prepared-worker).
+In a static build the generic `build/ps5_live` has no linked program.
+With `worker` set to the matching signed executable, run locally.
 
 ```sh
-python3 -B tools/first_submission.py build/ps5_live "$ANIMAL_WELL"
+python3 -B tools/first_submission.py "$worker" "$ANIMAL_WELL" --native-arm64
 ```
 
-The diagnostic requests FEXCore and stops at the first graphics packet before
-dispatch. It rejects missing backend evidence, retired submissions or frames.
-No shader library or window is requested. Keep the application on a trusted
-local host. Do not pass private content to pull request jobs.
+[The diagnostic](../../tools/first_submission.py) always requests a native
+ARM64 session and verifies admission. Its optional `--native-arm64` switch
+also requires evidence of executed precompiled instructions. Omit the switch
+for a first-touch worker. Both cases stop at the first graphics packet
+before dispatch, with zero retired submissions and zero rendered frames.
+Keep private applications local. Use a generated guest in CI.
 
 The JSON reports three nested elapsed intervals in milliseconds. `wall_ms`
 covers process launch through exit, including CPU qualification. `session_ms`
@@ -34,7 +37,11 @@ covers the scoped execution loop. `engine_ms` sums completed guest engine runs,
 including any fallback inside them. These are instrumented elapsed times.
 Use the matched benchmark below for native coverage and revision comparisons.
 
-**Check native mode before scheduling a comparison.** The default baseline
+## Historical revision comparisons
+
+[The comparison driver](../../tools/session_bench.py) pins two earlier
+revisions. Check the graph version before scheduling a comparison.
+The default baseline
 `44fa9ca8` uses legacy graphs. The separately pinned `5fbc7622` uses owner
 graphs v1. The single-graph generator from #1066 uses owner graphs v2.
 Neither historical pin supports a matched comparison against v2. Record

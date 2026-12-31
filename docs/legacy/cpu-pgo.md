@@ -1,7 +1,13 @@
 # Training the ARM64 CPU adapter on generated controls
 
-Run from the checkout on Apple silicon with Xcode, CMake, Python 3.9+ and
-the project's optimized Unicorn headers and static library.
+**Historical adapter experiment.** The [comparison tool](../../tools/cpu_pgo.py)
+disables FEXCore and automatic PGO for its isolated controls. Its profile
+optimizes host code. For guest programs, see the [trace-guided workflow](../architecture/PRETRAINED.md)
+or [static compilation](../architecture/STATIC_COMPILATION_ARCHITECTURE.md).
+The recommended static build disables [automatic adapter training](../../src/cpu/train.cmake).
+
+The experiment used Apple silicon, Xcode, CMake, Python and the project's
+optimized Unicorn headers and static library.
 
 ```sh
 python3 tools/cpu_pgo.py --unicorn-root /path/to/deps --rounds 7
@@ -27,12 +33,13 @@ run for training and validation are generated CPU controls.
    medians of per-process medians in nanoseconds. Negative changes mean
    lower latency. Inspect `samples.json` for the per-process values.
 
-To apply the validated profile to a separate Release build of the same
-source with the same toolchain and dependencies, use the absolute path
-printed at completion. Keep that file available for incremental builds.
+The experiment applied the profile to a separate build with the same
+source, toolchain and dependencies. The profile must remain available
+for incremental builds.
 
 ```sh
 cmake -S . -B build-trained -DCMAKE_BUILD_TYPE=Release \
+  -DPS5_CPU_AUTO_PGO=OFF -DPS5_OPTIMIZED_UNICORN=OFF -DPS5_FEXCORE=OFF \
   -DUNICORN_ROOT=/path/to/deps -DPS5_CPU_PROFILE_GENERATE=OFF \
   -DPS5_CPU_PROFILE_USE=/absolute/path/to/cpu.profdata
 cmake --build build-trained --parallel 2 --target ps5_cpu

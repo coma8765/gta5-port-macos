@@ -1,5 +1,9 @@
 # Experimental ARM loop recipes
 
+> This experiment caches first-touch compiler hints. The
+> [static worker cache](../architecture/STATIC_COMPILATION_ARCHITECTURE.md#worker-cache)
+> stores a signed executable for the selected code.
+
 The cache holds optimization hints for the trusted in-process ARM compiler.
 A hit can skip the sampling threshold for a reached loop. The owner still
 decodes the actual immutable instructions, checks the block shape and

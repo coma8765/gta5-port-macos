@@ -1,5 +1,8 @@
 # First five implementation PRs
 
+> **Archived assignments.** Use [project status](../../../STATUS.md) for
+> open work and [AGENTS.md](../../../../AGENTS.md) for the contribution process.
+
 Give each agent the common instructions and one assignment below. Run A through E in parallel, each in its own checkout and build directory. These are proposed changes. The test names and paths refer to master `79278dd`. Keep the [first playable acceptance test](PLAN.md) unchanged.
 
 ## Common instructions for each agent

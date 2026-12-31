@@ -1,5 +1,8 @@
 # Shared runtime migration
 
+> **Migration snapshot.** See [project status](../../../STATUS.md) for later
+> results and [inspection](../../../testing/INSPECTION.md) for current commands.
+
 This is the first implementation of the [unification plan](PLAN.md). The two generated native guests exercise startup and service return. The two commercial titles still need a shared route to interactive play.
 
 ## Reproduce the static comparison

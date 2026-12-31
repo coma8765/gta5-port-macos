@@ -1,5 +1,9 @@
 # Isolated implementation and review
 
+> **Archived coordination plan.** The assignments below applied to the
+> startup milestones. Use [AGENTS.md](../../../../AGENTS.md) for current
+> review and merge instructions.
+
 Follow [SKILL.md](../../../../SKILL.md) and the [platform roadmap](PLAN.md). [PR #13](https://github.com/coma8765/gta5-port-macos/pull/13) established the synthetic read and return in fixture C. After the user approves the next batch, open three independent pull requests from the same reviewed revision.
 
 ## Prepare the shared contracts

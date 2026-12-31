@@ -1,5 +1,10 @@
 # Capture and replay GPU submissions
 
+> **Historical procedure.** Use the [current GPU replay guide](../testing/GPU_REPLAY.md)
+> to generate a frame or record a stream with Automatic. The checkpoint command
+> below fails because the current launcher requires `--native-checkpoint`
+> with `--checkpoint-load` and restricts native restores to Automatic.
+
 Build on Apple silicon using the [normal Release setup](../../README.md#build-and-test).
 Choose private paths outside the checkout. Captures, shader exports and rendered images
 can contain proprietary data. Only replay trusted local inputs, especially compiled

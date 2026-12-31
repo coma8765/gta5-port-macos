@@ -1,5 +1,9 @@
 # Measuring optional Metal fragment variants
 
+> **Archived pack comparison.** For a new launch, check the
+> [shader configuration](../user_interface/SHADERS.md) and compare
+> [cold and warm shader logs](../../tools/shader_report.md).
+
 Build the realtime worker normally. It uses the supplied pack by default.
 New packs enable shared arithmetic inlining and read-only fragment buffer
 promotion by default. For a reference pack pass both

@@ -1,5 +1,9 @@
 # Scoped ARM64 integration
 
+> **Archived integration procedure.** For a current generated guest, start
+> with the [static worker test](../testing/README.md#check-a-generated-static-worker).
+> Use [runtime validation](../testing/RUNTIME.md) to investigate an import stop.
+
 Use an Apple silicon Release build with testing, checked FEXCore and Unicorn enabled. Follow the dependency setup in [the README](../../README.md#build-and-test). The tested build used Apple Clang 21 and the macOS 26.5 SDK. Use a fresh build directory. Set GAME to a private directory containing source/eboot.bin, source/sce_module and app0/sce_sys/param.json. The split view exposes only the two module paths from source. Asset lookups go to app0. Existing flat applications retain their layout.
 
 ```sh

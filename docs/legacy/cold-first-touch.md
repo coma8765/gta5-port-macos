@@ -1,15 +1,19 @@
 # First-touch owner (#1125)
 
-Enable `PS5_EXPERIMENT_ARM_COLD=1` in a generic Release arm64 build with
-the checked FEX frontend, checked IR and vector support. Leave both
-precompiled headers empty. The checked engine must be continuous and
-primary. A linked program or an inversion study retains its existing route.
-The compiler accepts no external ARM payload. If the host lacks per-thread
-JIT write protection, the owner reports
-`ARM_COLD_UNAVAILABLE jit_write_protection_unsupported` before attempting
-allocation. If the host supports it but the mapping fails, the owner reports
-`ARM_COLD_UNAVAILABLE jit_allocation errno=N`. Both leave execution with
-checked FEX.
+For first-touch execution use a separate checked Release build without
+linked headers, static launch or replay. The [live worker](../../experiments/live/arm_launch.hpp)
+sets `PS5_EXPERIMENT_ARM_COLD=1` automatically. Standalone CPU fixtures
+can set it explicitly. See the [ARM64 preparation paths](../architecture/README.md#how-the-arm64-code-is-prepared).
+
+The [compiler](../../src/cpu/cold_compiler.cpp) reports
+`ARM_COLD_UNAVAILABLE jit_write_protection_unsupported` if per-thread JIT
+write protection is unavailable or `ARM_COLD_UNAVAILABLE jit_allocation errno=N`
+if the mapping fails. In either case [live execution](../../src/cpu/unicorn.cpp)
+stops with `arm_runtime_unavailable` before guest entry. The
+[signed probe](#signed-capability-probe-1192) exercises checked recovery
+separately.
+
+## Original first-touch experiment
 
 A session owns one 16 MiB MAP_JIT slab and a bounded index of 131,072
 positive and negative records. Decode begins at a reached guest PC.
@@ -66,7 +70,7 @@ recovery only. The probe leaves all existing native assertions in place.
 
 ## Native links (#1126)
 
-The same opt-in now includes relative CALL, register CALL and near RET.
+The compiler also supports relative CALL, register CALL and near RET.
 A call validates its full aligned stack write before pushing a return
 PC. RET reads the live stack slot, validates the target and commits RSP.
 Each indirect site caches two guest PCs and their verified entries.
@@ -138,7 +142,7 @@ measure lookup overhead only and cannot establish a frame-time gain.
 
 ## Cold memory, services and workers (#1127)
 
-The same opt-in reuses the generated owner's host-worker and GPU retirement
+The first-touch owner reuses the generated owner's host-worker and GPU retirement
 paths. The first guest runs on the caller. Each runnable child gets one
 persistent host thread. A timer, queue wait or parked import keeps its
 worker until retirement or explicit release. GPU callbacks borrow the
@@ -344,7 +348,7 @@ on every call.
 
 ## Register loop promotion (#1129)
 
-Under the same cold opt-in a linked self-loop becomes eligible after
+In the first-touch compiler a linked self-loop becomes eligible after
 64 taken backedges. An epoch, PC and extent hint can skip sampling.
 Both paths use a freshly decoded immutable loop. Up to seven guest
 registers stay in volatile ARM registers between iterations. Every

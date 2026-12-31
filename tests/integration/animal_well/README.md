@@ -1,5 +1,10 @@
 # Animal Well integration test
 
+> **Historical title-specific diagnostic.** The private harness below exercises
+> a legacy launch mode. Use [Automatic](../../../docs/user_interface/README.md#start-the-static-picker)
+> with the static ARM64 worker for this game and all other titles.
+> See [testing](../../../docs/testing/README.md) for generated checks.
+
 Run from the repository root on a Metal-capable Mac. Use the signed Release
 `ps5_live` build with the private SMEM collector, a local game image, a matching
 version 2 shader library, and a trusted local shader export workspace.

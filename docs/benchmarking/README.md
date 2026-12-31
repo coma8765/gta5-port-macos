@@ -1,8 +1,8 @@
 # Benchmarking
 
 Use the same **Automatic** launch path and stop condition for every game.
-Record the workload, baseline, target and unit before changing code. Keep
-preparing a signed ARM64 worker, executing it and displaying frames separate.
+Record the workload, baseline, target and unit before changing code. Measure
+worker preparation, execution and frame presentation separately.
 
 ## Choose what to measure
 

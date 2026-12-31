@@ -1,5 +1,10 @@
 # Native interactive window on Apple silicon
 
+> **Historical window diagnostics.** The standalone launch commands and private
+> bundles below predate the unified workflow. Start every game through the
+> [static picker](../user_interface/README.md#start-the-static-picker) with
+> Automatic. See [shader setup](../user_interface/SHADERS.md) for current options.
+
 From the repository root, point REALTIME_ROOT at the prepared realtime-33ms
 bundle with the optimized, patched ARM64 Unicorn archive, collector and Vorbis
 sources. The default is ../realtime-33ms. The helper pins the include and

@@ -1,8 +1,29 @@
 # CPU experiments
 
+These experiments use fixed synthetic workloads. For every game use
+[Automatic](../../README.md#inspect-and-launch) with static ARM64 recompilation
+or a separate build containing a matching pretrained ARM64 program.
+[First-touch compilation](../../docs/architecture/README.md#how-the-arm64-code-is-prepared)
+generates code during execution in compatible builds without a linked program.
+Standalone FEXCore and Unicorn execution is deprecated. The live build still
+uses them for checked fallback. The probes below measure reference behavior.
+
 ## Serialized Unicorn diagnostics
 
-After building with Unicorn, run `python3 tests/cpu/serialized.py build` for the full comparison. The runner records the last completed stage and reason. Exit 77 indicates a blocked prerequisite. Exit 1 indicates a failed check. CTest covers smoke tests, fault controls and the report contract.
+Use the [Release build](../../README.md#build-and-test) and build all targets
+so that the [runner](../../tests/cpu/serialized.py) can run its required CTest
+controls. Run the timing comparison alone on an idle host.
+
+```sh
+cmake --build build --parallel 4
+ctest --test-dir build --no-tests=error --output-on-failure \
+  -R '^cpu_(control|serialized(_tick|_report)?)$'
+python3 -B tests/cpu/serialized.py build
+```
+
+The report records the last completed stage and reason. Exit 77 indicates a
+blocked prerequisite. Exit 1 indicates a failed check. To isolate a case,
+invoke the generated worker directly.
 
 * `build/ps5_serialized bench` runs the fixed workload in one context.
 * `build/ps5_serialized bench-pair` splits the same total work between two contexts with independent stacks and TLS. Each budget yield or service exit gives the other runnable context a turn. The switch count covers changes of guest context within ticks, summed across each 1,000-tick batch.
@@ -12,28 +33,27 @@ The diagnostic benchmark uses 16,384-instruction slices. The separate A/B sessio
 
 ## Step 1B CPU comparison
 
-**Neither candidate qualifies for real input.** Keep Unicorn for single-threaded
-diagnostics. Test a backend with coherent guest atomics next, or serialize guest
-threads and rerun the ordering tests. Keep Rosetta restricted to synthetic probes.
-Its direct host calls and unrestricted host memory access rule out guest execution
-even if its TLS and placement failures are addressed.
+The original comparison ruled out both standalone candidates for game
+execution. Concurrent Unicorn engines lost locked increments. The direct
+Rosetta probe failed TLS and placement checks and has unrestricted host
+memory access. Keep these workers restricted to embedded synthetic code.
 
 ## Reproduce on Apple silicon
 
-Use Apple Clang, Rosetta, CMake, Python 3, and llvm-objcopy. The arm64 Unicorn
-2.1.4 wheel provides headers and a static library. Its code stays local. Review
-licensing before distributing binaries. From the repository root, with dependencies
-already present, omit the pip command and set UNICORN_ROOT to your local prefix.
+From the repository root, use the same Release build with Rosetta installed.
+The [comparison targets](CMakeLists.txt) need `llvm-objcopy`. Set
+`-DCPU_OBJCOPY=/absolute/path/to/llvm-objcopy` at configure time to override
+the NDK default. The original run used a Unicorn 2.1.4 wheel. The current
+[checked library](../jit-lock/README.md) includes patches, so record the
+library and build options when comparing results.
 
 ```sh
-python3 -m pip install --target build/deps unicorn==2.1.4
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUNICORN_ROOT="$PWD/build/deps/unicorn"
 cmake --build build --target ps5_unicorn ps5_rosetta
-ctest --test-dir build -R 'cpu_compare|ps5_(unicorn|rosetta)_smoke' --output-on-failure
-python3 experiments/cpu/run.py build/experiments/cpu > build/cpu.jsonl
+ctest --test-dir build --no-tests=error --output-on-failure \
+  -R '^(cpu_compare|ps5_(unicorn|rosetta)_smoke)$'
+python3 -B experiments/cpu/run.py build/experiments/cpu > build/cpu.jsonl
 ```
 
-Set CPU_OBJCOPY if llvm-objcopy is outside PATH and NDK 23.1.7779620.
 CTest checks mapped arithmetic, SIMD, stack, copy and service behavior. Host
 feature queries denied by a sandbox cause a skip. Run the full comparison in a
 normal terminal. **It deliberately faults disposable workers** and can generate
@@ -77,6 +97,8 @@ per 64 calls. IPC is the median of 100 independent pipe echo round trips. IPC is
 excluded from the tick. Peak bytes are ru_maxrss in the benchmark process.
 
 ## Local results
+
+These are historical measurements from the Step 1B build described above.
 
 | Path | Tick p50 / p95 in ms, batches 1–3 | Peak bytes | 64 services, µs | IPC, µs |
 |---|---|---:|---:|---:|

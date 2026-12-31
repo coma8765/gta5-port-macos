@@ -1,10 +1,11 @@
 # SSH frame benchmark
 
-> **Archived instructions**
-> Current SSH bundles run the native ARM64 dispatcher and require checked FEXCore with replay disabled. The CPU comparisons below describe older bundles. See `python3 tools/ssh_bench.py --help` for supported arguments. See the [current launcher instructions](../../README.md#reproduce-the-experiments).
+[The SSH benchmark](../../tools/ssh_bench.py) runs a prepared native ARM64
+bundle on a trusted Apple silicon Mac. It still checks this workload's
+specific menu and image hashes. For a generated guest on the local host,
+use the [startup benchmark](../benchmarking/README.md#generated-startup-run).
 
-Run the native Unicorn and Rosetta helper configurations on the same Apple silicon
-Mac. The client transfers the benchmark script on each invocation. The server
+The client transfers the benchmark script on each invocation. The server
 keeps the Release binaries, game image, shader library and results between runs.
 The client does no per-frame work. An SSH disconnect leaves the worker running.
 
@@ -19,9 +20,8 @@ The host key must already be trusted and non-interactive SSH must work.
 The default directory is `~/awbench` on the server. Use `--root NAME` for a
 different private directory under the remote account's home.
 
-- `--backend both` runs native and Rosetta serially. `--runs N` repeats each
-  backend N times and reverses the order every other repetition. Use
-  `--backend native` or `--backend rosetta` for a single configuration.
+- `--runs N` repeats the native ARM64 run N times. The script no longer
+  accepts `--backend` or switches between Unicorn and Rosetta.
 - `--frames N` defaults to the verified 1,803-frame limit. `--warmup N`
   excludes the first N returns (default 30, minimum 1). For a shorter smoke
   run use `--frames 150`. Each invocation includes full CPU qualification.
@@ -35,7 +35,7 @@ different private directory under the remote account's home.
 - `--detach` prints the remote path and returns after spawning the worker.
   Read `status` and `bench.log` there for completion. Foreground mode waits
   and propagates failure. A competing invocation prints BUSY and exits 75.
-  SSH and local FEX benchmarks share an exclusive per-user host lock across
+  The benchmark takes an exclusive per-user host lock across
   worktrees and remote roots. The lock survives detached launches. A running ps5_live
   outside that directory is also checked before starting a measurement.
   During a run, five-second load samples count other `ps5_live` processes.
@@ -45,12 +45,9 @@ different private directory under the remote account's home.
 
 ## Compare native CPU features
 
-On a prepared host, install a matching portable build and run three modes
-serially with the same executable, image and shader index.
-
-```sh
-python3 tools/ssh_bench.py user@mac --prepare build-ssh --backend features --frames 1803
-```
+Older bundles compared these three configurations. The table identifies
+archived results. The current runner rejects these CPU selectors, including
+through `--custom-args`.
 
 | Mode | CPU option | Verification |
 |---|---|---|
@@ -58,11 +55,10 @@ python3 tools/ssh_bench.py user@mac --prepare build-ssh --backend features --fra
 | `batched` | `--experimental-arm64-batching` | ARM64 counters present, no block counters |
 | `blocks` | `--experimental-native-blocks` | ARM64 and block counters present |
 
-Select a single row with `--backend MODE`. The unbatched control retains
-Unicorn's small batches. A counter of zero means the path did no work.
-The SSH runner sets `PS5_FEX_AUTO=0` to preserve its Unicorn comparison.
-With `native`, current real-time builds
-use the same CPU paths as `blocks`. Older builds may predate batching. The `both` option still compares native and Rosetta.
+The unbatched control retained Unicorn's small batches. A counter of
+zero means the path did no work. The old runner set `PS5_FEX_AUTO=0`,
+which conflicts with the [current launch settings](../../experiments/live/arm_launch.hpp).
+
 Use separate builds to compare compiler profiles. Runtime switches cannot
 disable compiler optimizations.
 
@@ -75,10 +71,10 @@ the CPU, image and shader hashes before comparing two archived reports.
 
 Pass extra realtime options to every run with `--custom-args`. The benchmark
 manages the backend, frame count, shader library, headless audio and output
-paths. Select CPU modes with `--backend` and the frame limit with `--frames`.
+paths. Select the frame limit with `--frames`.
 
 ```sh
-python3 tools/ssh_bench.py user@mac --backend features --custom-args="--compact-readbacks"
+python3 tools/ssh_bench.py user@mac --custom-args="--compact-readbacks"
 ```
 
 With `--prepare BUILD`, add `--custom-build-args` to configure and build
@@ -87,7 +83,7 @@ an optional standalone `--` and options for `cmake --build`. This example
 reuses a build directory with dependencies configured as described below.
 
 ```sh
-python3 tools/ssh_bench.py user@mac --prepare build-ssh --backend native \
+python3 tools/ssh_bench.py user@mac --prepare build-ssh \
   --custom-build-args="-DPS5_CPU_PROFILE_USE= -- --parallel 4" \
   --custom-args="--compact-readbacks"
 ```
@@ -100,11 +96,11 @@ Runtime options appear in remote logs. Build options stay local. Omit
 ## Compare asynchronous and synchronous Metal execution
 
 Prepare a current build before testing beyond the menu. Run these serially
-with the same executable and CPU selection.
+with the same executable.
 
 ```sh
-python3 tools/ssh_bench.py user@mac --backend native --custom-args="--experimental-frame-lag=0"
-python3 tools/ssh_bench.py user@mac --backend native --custom-args="--sync-gpu"
+python3 tools/ssh_bench.py user@mac --custom-args="--experimental-frame-lag=0"
+python3 tools/ssh_bench.py user@mac --custom-args="--sync-gpu"
 ```
 
 On eligible frames, the default submits the initial compute and blit work
@@ -125,8 +121,8 @@ Run the same Release binary, index and frame window twice. Compare
 `RT_FRAME.worker_optimizations` and check for concurrent runners.
 
 ```sh
-python3 tools/ssh_bench.py user@mac --backend native --frames 1803 --custom-args="--no-worker-optimizations"
-python3 tools/ssh_bench.py user@mac --backend native --frames 1803
+python3 tools/ssh_bench.py user@mac --frames 1803 --custom-args="--no-worker-optimizations"
+python3 tools/ssh_bench.py user@mac --frames 1803
 ```
 
 Both settings keep the same guest CPU, verification checks and GPU scheduling.
@@ -143,8 +139,8 @@ The default is `--experimental-frame-lag=1`. Compare it with zero lag
 using the same executable, CPU backend and frame count.
 
 ```sh
-python3 tools/ssh_bench.py user@mac --backend native --frames 1803
-python3 tools/ssh_bench.py user@mac --backend native --frames 1803 --custom-args="--experimental-frame-lag=0"
+python3 tools/ssh_bench.py user@mac --frames 1803
+python3 tools/ssh_bench.py user@mac --frames 1803 --custom-args="--experimental-frame-lag=0"
 ```
 
 Both runs enable asynchronous fills and blits. The older `--cross-frame`
@@ -196,17 +192,21 @@ The output JSON includes the sample hashes and number of split frames.
 
 Use a trusted private Mac on AC power with low power mode disabled, enough
 free disk space, compatible macOS and Metal, Xcode command-line tools,
-`/usr/bin/python3` (3.9+), and Rosetta 2 for the translated helper.
+and `/usr/bin/python3` (3.9+).
 Keep other CPU and GPU workloads off the server during measurement.
 
 Build locally with the [project prerequisites](../../README.md#build-and-test)
 and the same dependencies used for the live workload, including the reviewed
 private collector and the matching Unicorn build. Use a dedicated, clean build
-directory. The opt-in portable launcher expects its tests beside the executable.
+directory. [Static launch and SSH bundling](../../src/cpu/targets.cmake)
+are mutually exclusive. This first-touch example requires checked FEXCore
+with replay disabled. The portable launcher expects its tests beside the executable.
 
 ```sh
 cmake -S . -B build-ssh -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=ON \
-  -DPS5_SSH_BENCH=ON -DUNICORN_ROOT="$UNICORN_ROOT" \
+  -DBUILD_TESTING=ON -DPS5_ARM_STATIC_LAUNCH=OFF -DPS5_SSH_BENCH=ON \
+  -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON -DPS5_FEX_REPLAY=OFF \
+  -DUNICORN_ROOT="$UNICORN_ROOT" \
   -DPS5_STB_VORBIS_FILE="$STB_VORBIS" -DPS5_PRIVATE_SMEM_COLLECTOR="$COLLECTOR"
 cmake --build build-ssh --target ps5_live --parallel 4
 python3 tools/ssh_bench.py user@mac --prepare build-ssh \
@@ -232,11 +232,12 @@ together. No old results, inputs or releases are automatically deleted.
 ## Interpret a run
 
 Each request creates a private `runs/<id>/` with its own script, arguments, log,
-status and `results.json`. Each backend has a subdirectory with the exact command,
+status and `results.json`. Each repetition has a directory such as `001-native` with the exact command,
 power and thermal information, sampled process load, stdout, stderr, the original
 observations, reference samples and `summary.json`. The reports include the
-runner and input hashes and Rosetta helper counters. Inspect the counters to see
-how much work the helper performed. Metal and the main process remain native.
+runner and input hashes. The scorer checks for `CPU_BACKEND native-arm64`
+and exactly one admission marker, `ARM_COLD_OWNER admitted=1` or
+`ARM_STATIC_OWNER admitted=1`.
 
 The scorer requires consecutive fresh GPU completions, monotonic checked guest
 returns, an unchanged image, the expected stop and matching checkpoint hashes.

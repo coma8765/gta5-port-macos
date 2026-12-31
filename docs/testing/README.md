@@ -26,7 +26,7 @@ Expect three tests. Each answers a different question.
 
 | Test | What it verifies |
 | --- | --- |
-| [`runtime.native_seeds`](../../tests/runtime/native_seeds.py) | The compiler can use loader metadata to discover instruction starts. |
+| [`runtime.native_seeds`](../../tests/runtime/native_seeds.py) | The discovery pass identifies instruction starts from loader metadata. |
 | [`runtime.static_worker`](../../tests/runtime/static_worker.py) | Switching A → B → A reuses the right worker and repeats the same service trace. A mismatched worker stops before execution. |
 | [`runtime.cold_preparation`](../../tests/runtime/cold_preparation.py) | The helper compiles and signs a worker for a generated application and library on a cache miss. A second preparation reuses the worker. A busy benchmark lock causes a skip. |
 
@@ -35,6 +35,10 @@ For an end-to-end headless check of **Automatic**, run the
 Look for both admission and evidence of executed ARM64 instructions.
 A cache hit confirms reuse. The generated test stops before rendering, so
 gameplay and presentation need separate evidence.
+
+To diagnose a failed import or compare a saved run with its continuation,
+follow [Runtime validation and checkpoints](RUNTIME.md). To check a captured
+submission or generate an offscreen image, use [GPU replay](GPU_REPLAY.md).
 
 Standalone FEXCore and Unicorn launch strategies are deprecated. The
 [static build](../../src/cpu/targets.cmake) still requires checked FEXCore
@@ -78,7 +82,28 @@ ctest --test-dir build --no-tests=error --output-on-failure \
   -R '^macos[.](selection|display_drain|interactive[.]reports)$'
 ```
 
-Omit `-R` and its argument to run the full registered suite.
+Omitting `-R` selects every registered test. Check which CPU configuration
+each test expects. For example, the static build registers
+`cpu.fex_fallback`, but the [float](../../tests/cpu/fex_float.cpp#L266-L268)
+and [region](../../tests/cpu/fex_regions.cpp#L807-L809) controls request
+standalone ahead-of-time FEX execution. The [static adapter](../../src/cpu/fexcore.cpp#L2000-L2008)
+rejects that mode with `arm_native_requires_checked_jit`.
+
+### Run the CPU reference controls
+
+Configure the separate [generated fixture build](../architecture/PRETRAINED.md#test-registry-selection-without-private-inputs).
+Use the same build directory for these two checks.
+
+```sh
+cmake --build build-fixture --parallel 4 --target \
+  native_programs_test fex_float_test fex_regions_test
+ctest --test-dir build-fixture --parallel 1 --no-tests=error --output-on-failure \
+  -R '^cpu[.](native_programs|fex_fallback)$'
+```
+
+Expect both tests to pass. The first exercises program selection. The second
+compares CPU results and checks counters using synthetic inputs. Keep this
+build separate from game launches.
 
 ## Local parallel checks
 
@@ -117,5 +142,5 @@ missing coverage.
   returns 77 when it cannot find a Metal device. Check the skipped list
   even when CTest prints `100% tests passed`.
 - **Failed** — Report the revision, build options, exact filter and first
-  failing assertion. Follow the [reporting guidance](../legacy/SECURITY.md)
+  failing assertion. Follow the [reporting guidance](../SECURITY.md)
   when sharing results.

@@ -35,7 +35,7 @@ for reports from specific builds and runs.
   The CMake option defaults to off. The [static compiler](STATIC_COMPILATION_ARCHITECTURE.md)
   discovers code from the loaded images without a training trace. A repeat
   launch can reuse a signed worker after verifying its cache entry.
-- **Pretrained ARM64 programs** use a separate build. The
+- **[Pretrained ARM64 programs](PRETRAINED.md)** use a separate build. The
   [offline generator](../../tools/arm_native.py#L928-L941) uses a recorded
   execution trace to select graphs. CMake can link a trusted generated
   header (`PS5_ARM_NATIVE_HEADER`) or a [registry of programs](../../src/cpu/native_programs.cmake)
@@ -61,8 +61,8 @@ session stops the launch.
 
 Use the [generated two-run check](STATIC_COMPILATION_ARCHITECTURE.md#trace-a-generated-guest-twice)
 to distinguish cache reuse, admission and actual native execution. The
-[registry test](../../tests/cpu/native_programs.cpp) exercises selection and
-rejection with generated programs. To identify how a program was built,
+[registry test](PRETRAINED.md#test-registry-selection-without-private-inputs)
+exercises selection and rejection with generated programs. To identify how a program was built,
 keep its generator arguments and build settings private and record the
 method in the report. Both static and pretrained programs can log
 `ARM_STATIC_OWNER admitted=1`.
