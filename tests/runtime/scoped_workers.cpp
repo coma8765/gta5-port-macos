@@ -160,6 +160,11 @@ int main() try {
     image.module.segments = {{0, 0, code.size(), page, 5}, {page, page, page, page, 6}};
     image.module.tls = loader::Segment{page, page, 8, 16, 4, 16};
     // Module 2 has no TLS. Module 3 needs a second page below the unchanged main block.
+    auto& dependency = images[1];
+    dependency.bias = 0x600000;
+    dependency.module.segments = {{0, 0, code.size(), page, 5}};
+    engine->map(dependency.bias, page, 5);
+    engine->write(dependency.bias, code);
     auto& library = images.back();
     library.bias = 0x500000;
     library.module.segments = {{0, 0, page, page, 6}};
@@ -198,6 +203,10 @@ int main() try {
     reject(bad, 22);
     bad.rdx = data;
     reject(bad, 22);
+    for (auto target : {dependency.bias + code.size(), dependency.bias + page, library.bias, callbacks}) {
+        bad.rdx = target;
+        reject(bad, 22);
+    }
     bad = r;
     bad.rdi = text;
     reject(bad, 14);
@@ -249,11 +258,15 @@ int main() try {
     r.r8 = UINT64_MAX; // unnamed POSIX create must ignore r8
     check(!attrs.dispatch(ids[4], memory, {.rdi = slot, .rsi = 0}) &&
           !attrs.dispatch(ids[6], memory, {.rdi = slot, .rsi = 3}), "explicit scheduling");
+    // A POSIX worker may start in a resident dependency with the same
+    // per-thread TLS and return trampoline as the main executable.
+    r.rdx = dependency.bias;
     check(!workers.create(attrs, r, false, second) && second.policy == 3 && second.priority == 700 &&
           second.detached && second.fs != first.fs &&
           second.thread != first.thread && second.bottom > first.top && read(r.rdi) == second.fs,
           "worker identities");
     const auto second_return = run(second, r.rcx);
+    r.rdx = text;
     check(read(first.fs - 8) == old_arg && read(data) == 0 &&
           read(workers.tls_layout().resolve(first.fs, 3, 8)) == old_arg &&
           read(workers.tls_layout().resolve(second.fs, 3, 8)) == r.rcx, "shared TLS");
