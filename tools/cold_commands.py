@@ -192,6 +192,8 @@ def check_compile(approved, command, header, *, span_count=0):
 def check_link(approved, command, objects, worker):
     _, link, _ = approved
     i = link.index('-o')
-    expected = [*link[:i], *map(str, objects), '-o', str(worker), *link[i+2:]]
+    # Derive the one permitted segment option from the audited inventory.
+    flags = ['-Wl,-segprot,__PS5_RESUME,r,r'] if any(p.name == 'resume_data.o' for p in objects) else []
+    expected = [*link[:i], *map(str, objects), *flags, '-o', str(worker), *link[i+2:]]
     require(objects and len(objects) == len(set(objects)) and list(map(str, command)) == expected)
     return expected
