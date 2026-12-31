@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import arm_entries
 import arm_native
 import arm_prebuild as pre
+import linked_program
 import native_graph
 from arm_static import discover
 
@@ -21,6 +22,7 @@ PROBE = r"""
 #include <cstdio>
 namespace ps5::cpu::arm_native {
 #include "program.hpp"
+[[gnu::used]] static constexpr Program programs[] = {{spans, entries}};
 struct Machine {};
 volatile unsigned called;
 DEFINITIONS
@@ -89,7 +91,7 @@ class LinkedSpans(unittest.TestCase):
             self.assertNotIn('Entry entries[]', path.read_text())
         return root, headers, payloads
 
-    def check_link(self, images):
+    def check_link(self, images, *, negatives=False):
         root, headers, payloads = self.generate(images)
         sources = pre.assembly_sources(headers, payloads)
         pre.verify_spans(payloads)
@@ -129,6 +131,41 @@ class LinkedSpans(unittest.TestCase):
             payload.binary.unlink()
         rows = subprocess.check_output([root / 'read'], text=True).splitlines()
         self.assertEqual(rows, [f'{pc} {size} {data}' for pc, size, data, _ in sorted(self.expected)])
+        # Independently link the expected C++ inventory, preserving the
+        # production namespace and Program layout on both signed executables.
+        def control(spans, entries):
+            declarations = []
+            for pc, size, data, _ in sorted(spans):
+                declarations.append(f'static constexpr uint8_t data{pc}[] = {{' +
+                                    ','.join(map(str, bytes.fromhex(data))) + '};')
+            text = ','.join(f'{{{pc}ULL, data{pc}}}' for pc, *_ in sorted(spans))
+            code = ','.join(f'{{{pc}ULL, {target}}}' for pc, target in entries)
+            declarations.extend((f'static constexpr Span spans[] = {{{text}}};',
+                                 f'static constexpr Entry entries[] = {{{code}}};'))
+            program = ['#include "arm_native.hpp"', 'namespace ps5::cpu::arm_native {',
+                       'struct Machine {};', 'volatile unsigned called;', *definitions, *declarations,
+                       '[[gnu::used]] static constexpr Program programs[] = {{spans, entries}};',
+                       '}', 'int main() {}']
+            (root / 'control.cpp').write_text('\n'.join(program))
+            subprocess.run([*compile_args, 'control.cpp', '-o', 'control'], cwd=root, check=True)
+            return linked_program.compare(root / 'control', root / 'read')
+
+        rows = sorted(self.rows)
+        self.assertEqual(control(self.expected, rows), dict(
+            spans=len(self.expected), span_bytes=sum(r[1] for r in self.expected), entries=len(rows)))
+        if negatives:
+            pc, size, data, ptr = self.expected[0]
+            changed = [(pc, size, '00' + data[2:], ptr), *self.expected[1:]]
+            self.assertNotEqual(changed, self.expected)
+            with self.assertRaisesRegex(ValueError, 'differs at text'):
+                control(changed, rows)
+            wrong = [(rows[0][0], rows[-1][1]), *rows[1:]]
+            self.assertNotEqual(wrong, rows)
+            with self.assertRaisesRegex(ValueError, 'differs at code'):
+                control(self.expected, wrong)
+            for bad in (rows[:-1], rows + [(rows[-1][0] + 1, rows[-1][1])]):
+                with self.assertRaisesRegex(ValueError, 'differs at entries'):
+                    control(self.expected, bad)
         return payloads
 
     def test_gaps_and_no_resume(self):
@@ -149,7 +186,7 @@ class LinkedSpans(unittest.TestCase):
         self.assertIn((4099, 'r4098'), self.rows)
 
     def test_page_boundary_and_holes(self):
-        self.check_link([(4095, bytes.fromhex('90 eb 02 cc cc c3'))])
+        self.check_link([(4095, bytes.fromhex('90 eb 02 cc cc c3'))], negatives=True)
         self.assertEqual(self.rows, [(4095, 'b4095'), (4096, 'r4095'), (4100, 'b4100')])
 
     def test_invalid_sites_and_object_extents(self):
