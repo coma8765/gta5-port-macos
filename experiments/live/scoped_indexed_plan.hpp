@@ -331,11 +331,15 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             break;
         case 0xc0039f00: case 0xc0036300: case 0xc0036400: {
             table(0, p[0]);
-            if (p[0] != 0xc0036400) break;
+            const bool direct = p[0] == 0xc0036300 && p.size() >= 7 &&
+                                p[5] == 0xc0097600 && p[6] == 0x240;
+            if (!direct && p[0] != 0xc0036400) break;
             if (preliminary) {
-                pending_type = true;
+                if (!direct) pending_type = true;
                 break;
             }
+            // A nine-value bank must match its own SH control, without
+            // borrowing registers left over from a preceding wider grid.
             // Indirect UC writes and direct INDEX_TYPE share one register.
             require(p[4] <= pairs_left);
             pairs_left -= p[4];
@@ -348,12 +352,36 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 e.offset = at; // The resource resolver has no command offset.
                 throw;
             }
+            uint32_t users = 0;
             for (size_t j = 0; j < bytes.size(); j += 8) {
                 uint32_t pair[2];
                 std::memcpy(pair, bytes.data() + j, sizeof(pair));
-                if (pair[0] == 0x243) index.type = pair[1];
+                if (direct && pair[0] == 0x213) users = (pair[1] >> 1) & 31;
+                if (!direct && pair[0] == 0x243) index.type = pair[1];
             }
+            require(!direct || users == 9);
             break;
+        }
+        case 0xc0097600: {
+            require(after_sh && !plan.handle && !plan.draws.empty() && delayed == SIZE_MAX &&
+                    p[1] == 0x240 && plan.dispatches.size() < gpu::max_submission_resources);
+            require(p.size() >= n+5 && p[n] == 0xc0031500 && p[n+1] && p[n+2] && p[n+3] &&
+                    p[n+4] == 0x41, n);
+            constexpr std::array<uint32_t, 12> flush{
+                0xc0004600, 0x407, 0xc0004600, 0x410,
+                0xc0065800, 0x02007fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x8000};
+            const auto tail = p.subspan(n+5);
+            require(tail.size() >= flush.size() && std::ranges::equal(tail.first(flush.size()), flush), n+5);
+            order_pair();
+            plan.dispatches.push_back(at+n);
+            const auto event = at+n+5;
+            plan.effects.push_back({SyncStep::event, event, 2, 0, flush[1]});
+            plan.effects.push_back({SyncStep::event, event+2, 2, 0, flush[3]});
+            plan.effects.push_back({SyncStep::acquire, event+4, 8, 0, flush.back()});
+            ++plan.sync.acquires;
+            independent_only = true;
+            at = event + flush.size();
+            continue;
         }
         case 0xc0107600:
         case 0xc00e7600: {

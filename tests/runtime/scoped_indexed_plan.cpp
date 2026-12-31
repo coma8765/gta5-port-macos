@@ -909,6 +909,48 @@ int main() try {
               ordered.dispatches == std::vector<size_t>{grid} &&
               ordered.sync.waits == 3 && ordered.sync.acquires == 4 && ordered.sync.releases == 4);
         {
+            auto tail = input;
+            auto& words = tail.commands.words;
+            const auto start = words.size()-8;
+            constexpr uint32_t controls = 0x940000;
+            tail.resources.push_back({controls, std::vector<uint8_t>(8)});
+            auto control = [&](uint32_t value) {
+                const std::array pair{0x213u, value};
+                std::memcpy(tail.resources.back().bytes.data(), pair.data(), 8);
+            };
+            control(0x992);
+            words.insert(words.begin()+start, {
+                0xc0036300, controls, 0, 0x80000000, 1,
+                0xc0097600, 0x240, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0xc0031500, 4, 5, 1, 0x41,
+                0xc0004600, 0x407, 0xc0004600, 0x410,
+                0xc0065800, 0x02007fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x8000,
+                0xc0064900, 0x528, 0x60010000, label+8, 0, 0, 0, 0});
+            (void)scoped_feedback_offsets(tail);
+            const auto checked = plan_scoped_indexed(tail);
+            check(checked.dispatches == std::vector<size_t>{grid, start+16} && checked.draws == ordered.draws &&
+                  checked.sync.acquires == ordered.sync.acquires+1 && checked.buffer_continuations.empty());
+            const auto effects = std::span(checked.effects).last(5);
+            check(effects[0].offset == start+21 && effects[0].value == 0x407 &&
+                  effects[1].offset == start+23 && effects[1].value == 0x410 &&
+                  effects[2].offset == start+25 && effects[2].value == 0x8000 &&
+                  effects[3].offset == start+33 && effects[3].timestamp);
+            for (size_t pos : {0, 1, 4, 5, 6, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32}) {
+                auto bad = tail;
+                bad.commands.words[start+pos] = 0;
+                reject(bad);
+            }
+            for (size_t pos = 6; pos < 33; ++pos) {
+                auto bad = tail;
+                bad.commands.words.resize(start+pos);
+                reject(bad);
+            }
+            control(0x990);
+            reject(tail);
+            tail.resources.pop_back();
+            reject(tail);
+        }
+        {
             auto marked = input;
             auto& commands = marked.commands;
             auto& words = commands.words;
