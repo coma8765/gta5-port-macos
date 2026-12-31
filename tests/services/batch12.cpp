@@ -89,7 +89,7 @@ void finalize_callbacks() {
     check(!start(run(service), code+5) && !h.active() && !cxx.take_exit()->takes_argument);
 }
 
-void search() {
+void search(bool library) {
     auto engine = cpu::unicorn();
     auto& e = *engine;
     e.map(code, 4096, 5);
@@ -111,24 +111,41 @@ void search() {
     // by subtraction. Both operands above 4 GiB catch pointer truncation.
     e.write(code, std::array<uint8_t, 6>{0xe8, 59, 0, 0, 0, 0xcc});
     e.write(service, std::array<uint8_t, 2>{0xcc, 0xc3});
-    e.write(compare, std::array<uint8_t, 5>{0x8b, 0x07, 0x2b, 0x06, 0xc3});
+    constexpr auto dependency = code + 0x2000;
+    const auto comparator = library ? dependency + 16 : compare;
+    std::array<loader::Mapping, 2> images{};
+    images[0].bias = code;
+    images[0].module.segments = {{0, 0, 4096, 4096, 5}};
+    images[1].bias = dependency;
+    images[1].module.segments = {{0, 16, 5, 64, 5}, {0, 128, 16, 16, 7}, {0, 160, 16, 16, 4}};
+    e.map(dependency, 4096, 5);
+    e.write(comparator, std::array<uint8_t, 5>{0x8b, 0x07, 0x2b, 0x06, 0xc3});
     e.write(array, std::bit_cast<std::array<uint8_t, 20>>(std::array<int, 5>{2, 4, 6, 8, 10}));
     ScopedBsearch h;
     h.install(e, stub);
     for (int n : {6, 2, 10, 7, -1, 11}) {
         e.write(key, std::bit_cast<std::array<uint8_t, 4>>(n));
-        auto t = e.create({.rip = code, .rsp = top, .rdi = key, .rsi = array, .rdx = 5, .rcx = 4, .r8 = compare});
+        auto t = e.create({.rip = code, .rsp = top, .rdi = key, .rsi = array, .rdx = 5, .rcx = 4, .r8 = comparator});
         auto run = [&](uint64_t pc) {
             auto x = e.run(t, 64, std::chrono::steady_clock::now() + std::chrono::seconds(2));
             check(x.reason == cpu::Reason::service && x.trap_pc == pc);
             return x.state;
         };
         auto r = run(service);
-        auto begin = [&](auto regs) { h.begin(e, t, regs, code + 5, data, top, stub); };
-        auto invalid = r;
-        invalid.rdx = UINT64_MAX;
-        rejects("invalid_bsearch_range", [&] { begin(invalid); });
-        check(!h.active());
+        auto begin = [&](auto regs) { h.begin(e, t, regs, code + 5, data, top, stub, images); };
+        if (!library) {
+            auto invalid = r;
+            invalid.rdx = UINT64_MAX;
+            rejects("invalid_bsearch_range", [&] { begin(invalid); });
+            check(!h.active());
+        }
+        for (auto target : {uint64_t{}, data, dependency + 15, dependency + 21,
+                            dependency + 128, dependency + 160, dependency + 4096}) {
+            auto invalid = r;
+            invalid.r8 = target;
+            rejects("invalid_bsearch_target", [&] { begin(invalid); });
+            check(!h.active());
+        }
         begin(r);
         rejects("unsupported_nested_bsearch", [&] { begin(r); });
         for (unsigned i = 0;; ++i) {
@@ -684,7 +701,8 @@ void math() {
 } // namespace
 int main() try {
     finalize_callbacks();
-    search();
+    search(false);
+    search(true);
     spilled_comparators();
     sort_records<48,4>();
     sort_records<4990,2>();
