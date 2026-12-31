@@ -191,6 +191,38 @@ void guest_control(Engine& cpu, Engine& ref) {
         } else check(b.reason == Reason::service && b.trap_pc == call+8 &&
                      b.state.rsp == initial.rsp && b.state.r11 == initial.r11+1, "padded CALL return");
     }
+
+    // The return push overwrites the target. Reuse the site, then switch
+    // between INC R11 and its RET without changing the executable image.
+    constexpr auto start = code+208, resume = start+9;
+    check(table.lookup(start+5) && table.lookup(target+3), "indirect CALL entries");
+    auto compare = [&](unsigned budget) {
+        const auto a = ref.run(0,budget,unlimited);
+        const auto b = cpu.run(0,budget,unlimited);
+        check(observe(a) == observe(b) && banks(ref) == banks(cpu), "indirect CALL state");
+        return b;
+    };
+    for (auto dest : {target, target, target+3, target}) {
+        auto entry = seed(start,0);
+        entry.rdx = dest;
+        for (bool cut : {false, true}) {
+            for (auto* engine : {&ref, &cpu}) engine->reset_thread(0,entry);
+            if (cut) {
+                const auto paused = compare(2);
+                check(paused.reason == Reason::budget && paused.state.rip == dest &&
+                      paused.state.rsp == entry.rsp-8, "indirect CALL target");
+            }
+            const auto done = compare(cut ? 3 : 5);
+            check(done.reason == Reason::service && done.trap_pc == resume &&
+                  done.state.rsp == entry.rsp && done.state.r11 == entry.r11+(dest == target),
+                  "indirect CALL return");
+            for (auto* engine : {&ref, &cpu}) {
+                std::array<uint8_t,8> bytes{};
+                engine->read(entry.rsp-8,bytes);
+                check(std::bit_cast<uint64_t>(bytes) == resume, "indirect CALL return address");
+            }
+        }
+    }
 }
 
 void checked_exits(Engine& cpu, Engine& ref) {
