@@ -216,10 +216,10 @@ PROGRAMS.append([(0, '89f8 83c001 eb19'),
                  (32, '4889c2 721b 488916 eb36'), (64, '48895608 eb1a')])
 
 # A VMOVSS reload must clear bits 63:32 from the preceding VMOVSD.
-# XMM8 stays pending across the disjoint XMM4 <- XMM0 copy. AX and BL
-# arrive dirty on different paths. SQRTSS preserves the upper lanes of XMM1.
-PROGRAMS.append([(0, '88d0 c57b1007 c57a1006 c5f810e0 7210 6689d0 eb2b'), (32, '88d3 eb1c'),
-                 (64, 'c57a1107 c5f251cb eb16'), (96, '48894708 c5f8114f10 eb15')])
+# Both streams cross the disjoint XMM4 <- XMM0 copy. AX and BL arrive
+# dirty on different paths. Legacy MOVSS merges XMM9 into XMM1 before SQRTSS.
+PROGRAMS.append([(0, '88d0 c57b1007 c57b104f08 c57a1006 c57a104f10 c5f810e0 7206 6689d0 eb21'),
+                 (32, '88d3 eb1c'), (64, 'c57a1107 f3410f10c9 c5f251cb eb11'), (96, '48894708 c5f8114f10 eb15')])
 
 
 # Six distinct checks, including a write observable through an alias.
@@ -233,6 +233,37 @@ PROGRAMS.append([(0, '48894608 eb1a'), (32, '48895e10 eb1a'),
 CARRY_SLOT = len(PROGRAMS)
 PROGRAMS.append([(0, '83fa01 eb1b'), (32, '4883d0ff eb1a'),
                  (64, '4519c0 eb1b'), (96, '0f92c3 eb1b')])
+
+
+# Enter either root. Both values cross CALL. The callee stores through
+# potential aliases before replacing both values and returning to the join.
+SCALAR_SLOT = len(PROGRAMS)
+PROGRAMS.append([(0, 'c57b1006 c57a100b eb36'), (32, 'c57a1006 c57b100b eb16'),
+                 (64, 'e83b000000 c57b114424f8 c57b114c24f0 c4e3610a1604 eb67'),
+                 (128, 'c57b1107 c57b114f08 c57a1006 c57b100b c3')])
+
+
+def scalar_loop(single=False, barrier=False):
+    # Four blocks of stack transfers. Only the two-stream loop without
+    # a legacy reader can discard three more register writes per lap.
+    images = []
+    for pos in range(0, 128, 32):
+        reg = '44' if single else '4c'
+        read_a, store_a = f'c57b104424{pos:02x}', f'c57b114424{pos+16:02x}'
+        read_b, store_b = f'c57a10{reg}24{pos+8:02x}', f'c57a11{reg}24{pos+24:02x}'
+        body = read_a + (store_a + read_b if single else read_b + store_a) + store_b
+        if barrier:
+            body += ' f3410f10c9'
+        size = len(bytes.fromhex(body))
+        if pos < 96:
+            tail = f'eb{30-size:02x}'
+        else:
+            tail = 'ffc9 0f85' + (-pos-size-8).to_bytes(4, 'little', signed=True).hex()
+        images.append((pos, body + ' ' + tail))
+    return images
+
+
+PROGRAMS.extend([scalar_loop(single=True), scalar_loop(), scalar_loop(barrier=True)])
 
 
 def static_loop():
@@ -284,7 +315,7 @@ def program():
             seq = blocks[pc]
             last, _, edges, cc = seq[-1]
             if last.mnemonic == 'ret':
-                kind, possible = 'ret', [start+11]
+                kind, possible = 'ret', [start + (69 if j == SCALAR_SLOT else 11)]
             elif not edges:
                 kind, possible = 'indirect', []
             elif cc is not None:
@@ -295,6 +326,8 @@ def program():
             targets = tuple(pcs.index(q) for q in possible if q in pcs)
             nodes.append(Block(pc, len(seq), last.address+last.size-pc, kind, targets))
         roots = (0, pcs.index(start+11)) if j in (0, 24, len(PROGRAMS)) else (0,)
+        if j == SCALAR_SLOT:
+            roots = (0, pcs.index(start+32))
         seen = set(roots)
         for _ in nodes:
             seen.update(v for u in tuple(seen) for v in nodes[u].successors)
@@ -443,6 +476,7 @@ def generate(folder, memory_stats=False):
         'constexpr uint8_t image[] = {'+payload+'};\n'
         f'constexpr unsigned frame_slot = {FRAME_SLOT};\n'
         f'constexpr unsigned object_slot = {OBJECT_SLOT};\n'
+        f'constexpr unsigned scalar_slot = {SCALAR_SLOT};\n'
         f'constexpr unsigned carry_slot = {CARRY_SLOT};\n'
         f'constexpr unsigned dispatch_slot = {len(PROGRAMS)};\n'
         f'constexpr unsigned transfer_slot = {TRANSFER_SLOT};\n'

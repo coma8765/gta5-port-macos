@@ -78,6 +78,13 @@ class ExecutionVariants(unittest.TestCase):
         other, graph = plan('90 488b07 488b4f10 ebf6')
         self.assertNotEqual(reference, rows(other, graph))
 
+    def test_forwarded_registers_on_ingress(self):
+        for loads, expected in [('90', (None, False)), ('c57a1006', (8, True)),
+                                ('c57a1006 c57a100b', (8, True, 9, True))]:
+            blocks, graph = plan(f'{loads} eb00 {loads} ffe0')
+            last = [r for r in rows(blocks, graph) if r[1].startswith('graph/')][-1]
+            self.assertEqual(last[5][4][3:], expected)
+
     def test_carry_and_verified_return(self):
         blocks, graph = plan('e803000000 ffc0 c3 ffc2 c3')
         reference = rows(blocks, graph)
