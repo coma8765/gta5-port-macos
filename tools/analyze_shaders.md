@@ -9,7 +9,7 @@ Use a recent Apple silicon Mac, Xcode with a C++23 compiler and Metal, CMake 3.2
 ```sh
 cmake -S tools/shader_analysis -B build-shaders -DCMAKE_BUILD_TYPE=Release \
   -DANYPS5_ROOT="$ANYPS5_ROOT"
-cmake --build build-shaders --target shader_probe --parallel 3
+cmake --build build-shaders --parallel 3
 ctest --test-dir build-shaders --output-on-failure
 python3 -B tools/analyze_shaders.py "$AW" --out "$PRIVATE/static"
 ```
@@ -24,7 +24,8 @@ Use `--probe FILE` for a custom helper build and `--no-metal` to stop after dire
 
 ## Recognized inputs
 
-* Explicit `.ffpfsc` or `eboot.bin` files use the project's content reader and loader. Only the active executable is inspected. The scanner accepts named AMDGPU ELF shader sections and a limited AGC layout with separate header and aligned code arrays, adjacent relative pointers and verified program register pairs. This layout was tested on Animal Well 01.000.011. Other layouts, modules and runtime-generated shaders can be missed.
+* Explicit `.ffpfsc` or `eboot.bin` files use the project's content reader and loader. Only the active executable is inspected. The scanner recognizes named AMDGPU ELF sections, separate AGC header and code tables and length-prefixed `sgaProg` allocations. Tables can have repeated references and a reference to the exact padded end. Interior padding must be consistently zero or 0xcc. Final padding must be zero. Split geometry programs in named sections appear as `gs_front` and `gs_back`. They are decoded independently and require linking before IR or Metal translation. Other layouts, modules and runtime-generated shaders can be missed.
+* Pass a `.ps5s` file explicitly to scan a resource snapshot. The [GPU submission reader](analyze_gpu_submission.md) checks the checksum, extents and resource separation. The shader analyzer requires a relocated header with a matching program register pair, a complete code resource at the specified address and a word-aligned end marker. It never follows guest pointers outside the snapshot. A command-only checkpoint has no shader inventory. A matching resource alone cannot establish that a draw executed.
 * An unencrypted UE4 v9 `.pak` with a supported frozen index, or `GlobalShaderCache-SF_PS5.bin`, uses [extract_graphics.py](extract_graphics.py) and local `liblz4`. The analyzer includes pixel, primitive and compute allocations. Compute records require a bounded SH table, an unrelocated compute program register pair and a word-aligned end marker. The standalone graphics extractor still exports only pixel and primitive allocations. Signature scanning can miss records.
 * For raw RDNA words use `pixel-*.bin`, `primitive-*.bin`, `vertex-*.bin`, `compute-*.bin` or the corresponding `.rdna` names. The limit is 512 KiB per allocation. Use `--stage` for explicitly named raw files. Directory scans discover recognized UE4 archives, global caches and stage-labelled raw files. They skip symlinks and do not assume that arbitrary executables are GPU code.
 
@@ -32,9 +33,11 @@ Use `--probe FILE` for a custom helper build and `--no-metal` to stop after dire
 
 Start with `summary.json` and `sources.csv`. Completed means the selected checks finished for recognized inputs. `records.csv` gives source offsets, layout and allocation identity. `shaders.csv` reports one row for each distinct stage and SHA-256 of code bytes. Shader IDs are local to a run.
 
-1. `instructions.csv` counts decoded instruction forms across successful decodes. The pinned frontend builds IR in wave32 and wave64 using default inputs. Primitive programs use the vertex profile with user data base 8. Compute stops at IR.
+1. `instructions.csv` counts decoded instruction forms across successful decodes. The pinned frontend builds IR in wave32 and wave64 using default inputs. Primitive programs use the vertex profile with user data base 8. Compute stops at IR. An `unresolved_call_target` means the frontend recognized a call but could not determine its destination statically. Both wave modes can flag the same shader.
 2. `rejected_opcodes.csv` and `rejected_forms.csv` rank diagnostics. `translation_failures.csv` includes byte offsets when available. The independent direct Metal translator can stop at the first unsupported operation, operand or data dependency. `direct_opcode_candidates.csv` flags names absent from stage-specific source. Those are leads only. `unsupported_instructions.csv` and `unsupported_operands.csv` require explicit diagnostics. The views overlap.
 3. `metal_compilation_failures.csv` lists compiler or entry-point failures. `blocked` means a preceding check failed, `unavailable` indicates no device and `skipped` marks a disabled check. `probe_errors.csv` isolates failures of the helper itself.
 4. With `--live-index`, `live_coverage.csv` compares exact stage allocation hashes to saved draw resources. The audit checks the capture checksum, manifest and pack digests, ordered draw records and linked Metal library digests. The reported key count is taken from the index. The draw count includes repeated uses across every referenced pack. An observed shader has historical evidence for some bindings. An unobserved shader has unknown coverage. This test does not recompute runtime keys, exercise a cold compiler, create a pipeline or prove correct pixels.
+
+For translated pixel programs, `shaders.csv` shows the required direct scalar input prefix in `user_words` and the number of 3D texture slots in `volume_textures`. These are binding requirements. The archive replay tool checks the initialized user prefix and rejects volume bindings because its uploader constructs only 2D textures. Successful Metal compilation does not verify the resources, pixel values or display output.
 
 Exit 0 means the requested checks completed. Exit 1 indicates missing inputs or incomplete checks, exit 2 indicates setup, usage or index verification errors, and `--fail-on-findings` selects exit 3 on a complete scan with shader rejections. Use `--help` for batching and timeout controls.

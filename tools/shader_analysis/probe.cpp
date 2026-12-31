@@ -144,7 +144,8 @@ struct Shader {
         file = input.filename().string();
         pixel = file.starts_with("pixel-");
         compute = file.starts_with("compute-");
-        if (!pixel && !compute && !file.starts_with("primitive-") && !file.starts_with("vertex-"))
+        const bool half = file.starts_with("gs_front-") || file.starts_with("gs_back-");
+        if (!pixel && !compute && !half && !file.starts_with("primitive-") && !file.starts_with("vertex-"))
             throw std::runtime_error("stage missing");
         std::ifstream stream(input, std::ios::binary | std::ios::ate);
         auto bytes = static_cast<std::streamoff>(stream.tellg());
@@ -175,6 +176,11 @@ struct Shader {
             std::cout << "I\t" << file << '\t' << family << '\t' << op << '\t' << args << '\t' << count << '\n';
         }
         line("decode","ok",std::to_string(program.instructions.size()));
+        if (half) {
+            for (auto phase : {"ir32", "ir64", "direct_msl", "metal"})
+                line(phase, "not_applicable");
+            return;
+        }
         translate(32);
         translate(64);
         if (compute) { line("direct_msl","not_applicable"); line("metal","not_applicable"); return; }
@@ -185,6 +191,10 @@ struct Shader {
                 for (const auto& i : program.instructions)
                     if (i.op == RdnaOpcode::Exp) mode = i.exportIsCompressed ? 4 : 9;
             stage = pixel ? archive_graphics::pixel_msl(program,mode) : archive_graphics::vertex_msl(program);
+            if (pixel) {
+                const auto volumes = std::ranges::count_if(stage.samples, [](auto& s){ return s.volume; });
+                std::cout << "B\t" << file << '\t' << stage.user_words << '\t' << volumes << '\n';
+            }
             line("direct_msl","ok",std::to_string(mode));
         } catch (const std::exception& e) { line("direct_msl","failed","",&e); return; }
         if (!metal) { line("metal","skipped"); return; }
