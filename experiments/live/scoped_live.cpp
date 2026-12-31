@@ -589,11 +589,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
             const auto compute = prepare_chain_compute(engine, mappings, shaders, descriptor,
                 capture, chain, pending_registers, owned);
             auto& journal = writes.emplace(engine, mappings, compute ? compute->capture : capture,
-                                           descriptor, ScopedWriteSet::WaveBufferVm{&vm});
+                                           descriptor, ScopedWriteSet::ChainVm{&vm});
+            const auto scanout = video.pins();
             flip = stage_scoped_chain(capture, chain, journal, clock_ticks,
                 [&](auto packets, ScopedWriteSet& batch, uint32_t, uint32_t) {
                     stage_scoped_chain_draw(engine, mappings, shaders, state, pending_registers,
-                                            packets, batch, owned);
+                                            packets, batch, owned, scanout);
                     state.draw_seen = true;
                 }, [&](uint32_t handle, uint32_t index) {
                     check(!state.render_target && !state.last_target, "invalid_scoped_render_wait");
