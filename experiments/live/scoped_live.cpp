@@ -255,8 +255,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
     if (options.automatic_allocations) direct = services::ScopedDirect::large();
     ScopedBatches batches;
     auto& mapper = std::get<services::Batch4>(batches.handlers);
+    ScopedVideo video;
     const auto map_direct = [&](const cpu::Registers& args) {
-        const auto result = address_space.map(engine, args, mapper);
+        const auto result = address_space.map(engine, args, mapper, video.pins());
         progress.mapped_bytes = mappings.mapped_bytes();
         if (result && !progress.map_result) {
             progress.rejected_at_bytes = progress.mapped_bytes;
@@ -266,7 +267,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         }
         return result;
     };
-    ScopedVideo video;
     uint32_t suspended_serial{};
     QueueCompletion completions{gpu::video_slot_count};
     ScopedReadback readback;

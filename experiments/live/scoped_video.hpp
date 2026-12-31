@@ -297,6 +297,10 @@ public:
             return buffers.register_buffers(memory, port, uint32_t(r.rdi), uint32_t(r.rsi), uint32_t(r.rdx),
                                             r.rcx, uint32_t(r.r8), r.r9,
                                             uint32_t(category), option, [&](uint64_t address, uint64_t size) {
+                // Scanout pins track virtual ranges. A peer view could overwrite
+                // a pinned color or metadata plane without waiting for its slot.
+                if (mappings.gpu_alias_overlaps(address, size))
+                    throw std::runtime_error("aliased_video_buffer");
                 return mappings.gpu_readable(engine, address, size);
             }, services::VideoBuffers::Policy::scoped);
         }

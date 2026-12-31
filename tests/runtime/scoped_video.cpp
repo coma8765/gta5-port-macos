@@ -19,6 +19,44 @@ bool has(std::string_view text, std::string_view field) {
     return text.find(field) != std::string_view::npos;
 }
 
+void gpu_alias_registration(cpu::Engine& engine) {
+    constexpr uint64_t slot = 0x100000, stack = slot + 24, attribute = slot + 64, entries = slot + 160;
+    constexpr uint64_t tile = 65536, first = 0x9000000000, second = first + tile;
+    constexpr uint64_t color = second + tile, other = color + tile;
+    live::ScopedVideo video;
+    auto mappings = services::ScopedMap::automatic();
+    engine.map(slot, 0x4000, 6);
+    auto store = [&](uint64_t address, auto value) {
+        engine.write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    auto map = [&](uint64_t address, uint64_t physical) {
+        auto all = [](auto, auto) { return true; };
+        store(slot, address);
+        check(!mappings.map(engine, {.rdi=slot, .rsi=tile, .rdx=0x30, .rcx=0x10, .r8=physical}, all, all));
+    };
+    map(first, 0);
+    map(second, 0);
+    map(color, tile);
+    map(other, 2 * tile);
+    check(video.dispatch(engine, mappings, services::video_out_open_nid, {.rdi=255}) == 1);
+    store(attribute, std::array<uint32_t, 20>{0, 0, 0, 128, 128, 0, 0, 0, 0, 0x80000000});
+    auto register_pair = [&](uint64_t a, uint64_t b, uint64_t keys = 0) {
+        store(stack + 8, std::array<uint64_t, 2>{keys ? 1u : 0u, 0});
+        store(entries, std::array<uint64_t, 8>{a, keys, 0, 0, b, keys ? keys + 4096 : 0});
+        return video.dispatch(engine, mappings, services::video_buffers_nid,
+                              {.rsp=stack, .rdi=1, .rcx=entries, .r8=2, .r9=attribute});
+    };
+    auto reject = [&](uint64_t a, uint64_t b, uint64_t keys = 0) {
+        try { register_pair(a, b, keys); throw std::logic_error("accepted aliased video plane"); }
+        catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "aliased_video_buffer"); }
+        check(!video.registration(1) && video.pins().empty());
+    };
+    reject(first, second);
+    reject(color, second);
+    reject(color, other, first + 4096);
+    check(!register_pair(color, other) && video.pins().size() == 2);
+}
+
 struct ReadbackMemory final : cpu::GuestMemory {
     std::vector<uint8_t> guest;
     unsigned reads{}, comparisons{};
@@ -230,6 +268,7 @@ void readback_layout() {
 }
 
 int main() try {
+    if (cpu::fexcore_primary_available()) gpu_alias_registration(*cpu::fexcore());
     readback_evidence();
     readback_layout();
     zero_readback();

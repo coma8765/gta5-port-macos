@@ -692,9 +692,107 @@ void memory_types(cpu::Engine& engine) {
     verify(mid+2*page,page,11,0x13);
 }
 
-// #918: only the fixed 64 KiB GPU-only rejection is known. The owners and
-// release history below are generated controls. No reference establishes
-// permission to alias a live view or identifies the historical owner.
+struct UnusedArchive {
+    bool loading() const { return false; }
+    void operator()(auto&) { throw std::logic_error("unexpected_alias_archive_write"); }
+};
+
+void gpu_aliases(cpu::Engine& engine, bool supported, uint64_t base, uint64_t physical, uint64_t size) {
+    using namespace services;
+    constexpr uint64_t slot = 0x100000, page = ScopedDirect::page;
+    constexpr uint32_t exhausted = 0x8002000c, busy = 0x80020010;
+    ReservedMemory session(false, true, true);
+    auto& [vm, direct, maps] = session;
+    direct = ScopedDirect::large();
+    auto& memory = engine.memory();
+    engine.map(slot, page, 6);
+    auto put = [&](uint64_t address) { engine.write(slot, std::bit_cast<std::array<uint8_t,8>>(address)); };
+    put(base);
+    check(!vm.reserve(memory, slot, 8*size, 0x10, page));
+    auto allocate = [&](uint64_t n) {
+        check(!direct.allocate_range(memory, {.rdi=physical, .rsi=physical+n, .rdx=n,
+                                              .rcx=page, .r8=3, .r9=slot}));
+    };
+    auto map = [&](uint64_t address, uint64_t offset, uint64_t bytes, uint32_t protection = 0x30,
+                   std::span<const ScopedMap::Pin> pins = {}) {
+        put(address);
+        const auto result = maps.map(engine, {.rdi=slot, .rsi=bytes, .rdx=protection, .rcx=0x10, .r8=offset},
+                                     [&](auto at, auto n) { return vm.contains(at,n); },
+                                     [&](auto at, auto n) { return direct.contains(at,n); }, pins);
+        uint64_t output{};
+        check(scoped_io::get(memory, slot, output) && output == address);
+        return result;
+    };
+    // One allocation spans the exact run and a neighboring, CPU-accessible view.
+    const auto second = base+2*size, third = base+4*size, spare = base+6*size, neighbor = base+7*size;
+    allocate(2*size);
+    check(!map(base, physical, size));
+    check(!map(neighbor, physical+size, size, 0x32));
+    check(!maps.has_gpu_aliases());
+    const auto before = maps.generation();
+    if (!supported) {
+        check(map(second, physical, size) == exhausted);
+        check(maps.generation() == before && !engine.gpu_readable(second, size));
+        return;
+    }
+
+    // Physical coverage alone cannot authorize a partial or mixed-permission alias.
+    check(map(second, physical, size-page) == exhausted);
+    check(map(second, physical+page, size) == exhausted);
+    check(map(second, physical, size, 0x32) == exhausted);
+    check(map(second, physical+size, size) == exhausted);
+    check(map(base+page, physical, size) == exhausted);
+    const std::array pinned{ScopedMap::Pin{base+page, page}};
+    check(map(second, physical, size, 0x30, pinned) != 0);
+    check(maps.generation() == before && !maps.has_gpu_aliases() && maps.mapped_bytes() == 2*size);
+    check(maps.query_mappings().size() == 2 && !engine.gpu_readable(second, size));
+
+    std::array<uint8_t,4> bytes{}, value{1,2,3,4};
+    engine.write(base+page-2, value);
+    check(!map(second, physical, size));
+    engine.read(second+page-2, bytes);
+    check(bytes == value && maps.has_gpu_aliases());
+    check(!map(third, physical, size));
+    const auto group = maps;
+    check(maps.mapped_bytes() == 2*size && maps.query_mappings().size() == 4);
+    for (auto at : {base, second, third}) {
+        check(maps.device_only(at, size) && maps.gpu_writable(engine, at, size));
+        check(memory.write(at, value) == cpu::CopyResult::protected_access);
+        check(memory.read(at, bytes) == cpu::CopyResult::protected_access);
+        check(memory.fill(at, 0, size) == cpu::CopyResult::protected_access);
+        ++value[0];
+        engine.write(at+page-2, value);
+        for (auto other : {base, second, third}) {
+            engine.read(other+page-2, bytes);
+            check(bytes == value);
+        }
+        const std::array pin{ScopedMap::Pin{at+size-1, 1}};
+        check(maps.release_direct(engine, direct, physical, size, pin) == busy);
+        check(maps.mtypeprotect(engine, direct, at, page, 11, 0x12) != 0);
+    }
+    UnusedArchive archive;
+    try { session.checkpoint_automatic(archive); check(false); }
+    catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "checkpoint_gpu_aliases"); }
+    check(map(spare, physical+page, page) == exhausted);
+    check(maps.release_direct(engine, direct, physical+page, page) == busy);
+    check(maps.generation() == group.generation() && direct.contains(physical, 2*size));
+    check(maps.has_gpu_aliases() && maps.mapped_bytes() == 2*size && !maps.overlaps_virtual(spare, size));
+
+    check(!maps.release_direct(engine, direct, physical, size));
+    check(!maps.has_gpu_aliases() && maps.mapped_bytes() == size && !direct.contains(physical, size));
+    check(maps.same_owner(group, neighbor, size) && engine.gpu_writable(neighbor, size));
+    for (auto at : {base, second, third}) {
+        check(!maps.overlaps_virtual(at, size) && !engine.gpu_readable(at, 1));
+        check(memory.read(at, bytes) == cpu::CopyResult::unmapped);
+    }
+    allocate(size);
+    check(!map(second, physical, size) && !maps.same_owner(group, second, size));
+    engine.read(second+page-2, bytes);
+    check(bytes == std::array<uint8_t,4>{} && !maps.has_gpu_aliases());
+}
+
+// #918 standard-profile controls retain exact and partial overlap rejection.
+// The generated owner and release history are independent of Automatic.
 void physical_overlap(cpu::Engine& engine, uint64_t base, uint64_t physical, bool trace_only = false) {
     using namespace services;
     constexpr uint64_t slot = 0x100000, size = 4*ScopedDirect::page;
@@ -816,6 +914,11 @@ int main(int argc, char** argv) try {
                                  std::pair{0x5000000000ull, 0x200000000ull}}) {
         physical_overlap(*cpu::unicorn(), base, physical);
         if (cpu::fexcore_primary_available()) physical_overlap(*cpu::fexcore(), base, physical);
+    }
+    gpu_aliases(*cpu::unicorn(), false, 0x5000000000, 0x200000000, 4*services::ScopedDirect::page);
+    if (cpu::fexcore_primary_available()) {
+        gpu_aliases(*cpu::fexcore(), true, 0x9000000000, 0x100000000, 4*services::ScopedDirect::page);
+        gpu_aliases(*cpu::fexcore(), true, 0x5000000000, 0x200000000, 3*services::ScopedDirect::page);
     }
     named_views(*cpu::unicorn());
     if (cpu::fexcore_primary_available()) named_views(*cpu::fexcore());

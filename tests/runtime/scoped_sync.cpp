@@ -26,6 +26,88 @@ void check(bool ok) {
     if (!ok) throw std::runtime_error("scoped_sync_test_failed");
 }
 
+void gpu_alias_journal(cpu::Engine& engine) {
+    constexpr uint64_t first = base + 2*guest_page, second = base + 4*guest_page;
+    auto mappings = services::ScopedMap::automatic();
+    engine.map(slot,guest_page,6);
+    auto all = [](auto, auto) { return true; };
+    auto map = [&](uint64_t address, uint64_t physical, uint32_t protection) {
+        engine.write(slot,std::bit_cast<std::array<uint8_t,8>>(address));
+        check(!mappings.map(engine,{.rdi=slot,.rsi=guest_page,.rdx=protection,
+                                   .rcx=0x10,.r8=physical},all,all));
+    };
+    map(base,0,0x32);
+    map(first,guest_page,0x30);
+    const gpu::SubmissionCapture capture{gpu::Origin::live,1,1,0x100,{dcb,{0x80000000}}};
+    engine.write(dcb,std::bit_cast<std::array<uint8_t,4>>(capture.commands.words.front()));
+    using Bytes = std::array<uint8_t,8>;
+    const Bytes value{1,2,3,4,5,6,7,8};
+    auto read = [&](uint64_t at) { Bytes data; engine.read(at,data); return data; };
+    auto journal = [&] { return ScopedWriteSet(engine,mappings,capture,descriptor); };
+    auto reject = [&](std::string_view reason, auto action) {
+        try { action(); }
+        catch (const std::runtime_error& e) {
+            if (reason != e.what()) throw;
+            check(read(labels)==Bytes{} && read(first)==Bytes{} && read(second)==Bytes{});
+            check(read(first+8)==Bytes{} && read(second+8)==Bytes{});
+            return;
+        }
+        throw std::runtime_error("expected " + std::string(reason));
+    };
+
+    const auto prior = mappings;
+    auto stale = journal();
+    stale.stage(first,value);
+    map(second,guest_page,0x30);
+    reject("stale_scoped_mapping",[&] { stale.commit(); });
+    ScopedWriteSet deferred(engine,mappings,capture,descriptor,nullptr,&prior);
+    reject("stale_scoped_mapping",[&] { deferred.stage(first,value); });
+    for (auto a : {first,second}) {
+        const auto b = a==first ? second : first;
+        auto conflict = [&](std::string_view reason, auto action) {
+            auto j = journal();
+            j.stage(labels,value);
+            reject(reason,[&] { action(j); });
+            reject("closed_scoped_write_set",[&] { j.commit(); });
+        };
+        conflict("scoped_write_physical_alias",[&](auto& j) {
+            j.stage(a,value);
+            j.stage(b+4,value);
+        });
+        Bytes input = value;
+        conflict("scoped_write_physical_alias",[&](auto& j) {
+            j.stage(a,value);
+            j.read_ordered_image(b,input);
+        });
+        check(input == value); // No stale guest bytes reached the caller.
+        conflict("scoped_write_input_alias",[&](auto& j) {
+            j.read_ordered_image(a,input);
+            j.stage(b,value);
+        });
+        conflict("scoped_write_physical_alias",[&](auto& j) {
+            j.read_wave_range(a,input,true);
+            j.protect_draw_input(b,4);
+        });
+    }
+
+    // Disjoint bytes and exact same-view forwarding remain legal.
+    auto good = journal();
+    good.stage(first,value);
+    Bytes forwarded{};
+    good.read_ordered_image(first,forwarded);
+    check(forwarded==value);
+    good.stage(second+8,value);
+    good.commit();
+    check(read(second)==value && read(first+8)==value);
+    auto inputs = journal();
+    for (auto address : {first,second}) {
+        Bytes source{};
+        inputs.read_ordered_image(address,source);
+        check(source==value);
+    }
+    inputs.commit();
+}
+
 constexpr uint32_t lo(uint64_t value) { return uint32_t(value); }
 constexpr uint32_t hi(uint64_t value) { return uint32_t(value >> 32); }
 
@@ -87,6 +169,7 @@ constexpr auto blank_stream() {
 #include "scoped_effect_pixel_test.hpp"
 
 int main() try {
+    if (cpu::fexcore_primary_available()) gpu_alias_journal(*cpu::fexcore());
     compute_queue_tests::generated();
     compute_queue_tests::submission();
     test_wave_dcc_store();

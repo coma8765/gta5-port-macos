@@ -93,6 +93,8 @@ private:
         std::vector<uint8_t> flags;
         uint8_t* base;
         std::shared_ptr<Arena> reservation;
+        // Nonzero only for whole, device-only views of one allocation.
+        size_t alias_views{};
         Allocation(uint64_t address, uint64_t size, unsigned elf, const std::shared_ptr<Arena>&);
         ~Allocation();
         Allocation(const Allocation&) = delete;
@@ -105,6 +107,8 @@ private:
         uint8_t* bytes;
         bool uniform{true};
         Region(uint64_t address, uint64_t size, unsigned elf, const std::shared_ptr<Arena>&);
+        Region(uint64_t address, const Region& device)
+            : start(address), owner(device.owner), permissions(device.permissions), bytes(device.bytes) {}
         Region(const Region& source, uint64_t address, uint64_t end);
         Region(const Region&) = delete;
         Region& operator=(const Region&) = delete;
@@ -290,6 +294,11 @@ public:
     uint8_t* map_gpu_only(uint64_t address, uint64_t size) {
         return map_region(address, size, gpu_only);
     }
+    bool has_gpu_aliases() const { return alias_groups != 0; }
+    bool overlaps_gpu_alias(uint64_t address, uint64_t size) const;
+    bool map_gpu_alias(uint64_t address, uint64_t source, uint64_t size);
+    bool unmap_gpu_aliases(std::span<const uint64_t> addresses, uint64_t size,
+                           const std::function<void()>& detach);
     // Rollback only, before the backing was accepted by uc_mem_map_ptr.
     void discard_unpublished(uint64_t address, uint64_t size);
     // Paused owner only. Stage fragments before calling the backing consumer.
@@ -316,7 +325,7 @@ public:
         const auto it = regions.find(end);
         if (it == regions.end() || !gpu_ranges.empty() || !watched_reads.empty()) return false;
         const auto& r = it->second;
-        return r.start == start && r.bytes == r.owner->base &&
+        return !r.owner->alias_views && r.start == start && r.bytes == r.owner->base &&
                r.owner->flags.size() * page == end - start && r.uniform &&
                r.permissions.front() == flags;
     }
@@ -402,6 +411,8 @@ public:
     [[nodiscard]] bool immutable(uint64_t address, uint64_t size) const {
         return resolve(address, size, 1, 2) != nullptr;
     }
+private:
+    size_t alias_groups{};
 };
 
 }
