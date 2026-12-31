@@ -909,6 +909,51 @@ int main() try {
               ordered.dispatches == std::vector<size_t>{grid} &&
               ordered.sync.waits == 3 && ordered.sync.acquires == 4 && ordered.sync.releases == 4);
         {
+            auto marked = input;
+            auto& commands = marked.commands;
+            auto& words = commands.words;
+            words.resize(second+5);
+            words.insert(words.end(), {0xc000102c, 0x61, 0xc0004600, 0x407});
+            const auto scratch = words.size()+4;
+            ordered_fixture::barrier(commands);
+            words.back() = 0x300;
+            words.insert(words.end(), {0xc0017904, 0x342, 0xc2000000});
+            words.insert(words.end(), stream.end()-8, stream.end());
+            (void)scoped_feedback_offsets(marked);
+            const auto checked = plan_scoped_indexed(marked);
+            check(checked.draws == ordered.draws && checked.dispatches == ordered.dispatches &&
+                  checked.sync.waits == 3 && checked.sync.dma == 2 && checked.sync.acquires == 5 &&
+                  checked.sync.releases == 4 && checked.effects[checked.effects.size()-2].value == 0x300);
+            for (size_t pos : {0, 4, 10, 11, 12, 14, 16, 18, 20, 25, 26, 28, 29, 31, 32, 36,
+                               38, 39, 41, 44, 45, 48, 52, 53, 54, 55}) {
+                auto bad = marked;
+                bad.commands.words[scratch+pos] ^= 1;
+                reject_marked(bad);
+            }
+            auto external = marked;
+            for (auto i : {12, 18, 26, 29}) external.commands.words[scratch+i] = label;
+            reject_marked(external);
+            for (size_t end = scratch; end < scratch+56; ++end) {
+                auto bad = marked;
+                bad.commands.words.resize(end);
+                reject_marked(bad);
+            }
+            auto original = snapshot();
+            engine->write(commands.address, {reinterpret_cast<const uint8_t*>(words.data()), words.size()*4});
+            ScopedWriteSet journal(*engine, mappings, marked, descriptor);
+            stage_scoped_ordered(checked, journal, [] { return uint64_t{0}; }, [](size_t) {});
+            const auto target = words[scratch+12];
+            auto read_label = [&] {
+                std::array<uint8_t,4> data{};
+                engine->read(target, data);
+                return std::bit_cast<uint32_t>(data);
+            };
+            check(read_label() == 0);
+            journal.commit();
+            check(read_label() == 1);
+            engine->write(base, original);
+        }
+        {
             auto rebound = input;
             constexpr uint32_t uc = 0x940000;
             const std::array<uint32_t, 2> stale{0x243, UINT32_MAX};
@@ -1841,6 +1886,31 @@ int main() try {
             engine->write(root.commands.address,{reinterpret_cast<const uint8_t*>(v.data()),v.size()*4});
             return IndexedLiveInventory::capture(*engine,mappings,shaders,root,descriptor,vm,false);
         };
+        if (mixed) {
+            auto single = root;
+            auto& commands = single.commands;
+            auto& words = commands.words;
+            words.resize(7+13); // Initial index state, one user bank, UC and draw.
+            words.insert(words.end(), {0xc001102c, 0x64636261, 0, 0xc0004600, 0x407});
+            const auto start = words.size()+4;
+            ordered_fixture::barrier(commands);
+            words.insert(words.end(), {0xc0017904, 0x342, 0xc2000000,
+                                       0xc0064900, 0x528, 0x40000000, label, 0, 1, 0, 0});
+            auto capture_label = [&] {
+                engine->write(commands.address, {reinterpret_cast<const uint8_t*>(words.data()), words.size()*4});
+                return IndexedLiveInventory::capture(*engine, mappings, shaders, single, descriptor, vm, true);
+            };
+            const auto verified = capture_label();
+            verified.validate(*engine);
+            check(plan_scoped_indexed(verified).sync.waits == 1);
+            words[start+29] ^= 4; // Unproved wait must take the normal alias check.
+            try {
+                (void)capture_label();
+                throw std::logic_error("accepted unproved command alias");
+            } catch (const gpu::Error& e) {
+                check(std::string_view(e.reason) == "missing_indexed_dependency" && e.offset == start+10);
+            }
+        }
         engine->write(guard,std::array<uint8_t,32>{});
         const auto inventory = observe();
         inventory.validate(*engine);

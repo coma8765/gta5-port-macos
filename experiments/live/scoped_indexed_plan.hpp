@@ -421,6 +421,37 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             order_pair();
             require(at && plan.draws.size() < max_draws);
             const auto q = p.subspan(n);
+            if (dcb_marker(q)) {
+                const size_t push = 2 + ((q.front() >> 16) & 0x3fff);
+                constexpr std::array<uint32_t, 6> events{
+                    0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x2e};
+                constexpr std::array<uint32_t, 3> pop{0xc0017904, 0x342, 0xc2000000};
+                const auto scratch = push + events.size();
+                const auto end = scratch + write_barrier_words;
+                require(q.size() >= end + pop.size() && !(q[push-1] >> 24) &&
+                        std::ranges::equal(q.subspan(push, events.size()), events) &&
+                        std::ranges::equal(q.subspan(end, pop.size()), pop), n);
+                const auto pos = at + n + scratch;
+                const auto address = chain ? chain->address(pos, write_barrier_words) : base + pos * 4;
+                const auto label = indexed_write_label(q.subspan(scratch), address);
+                require(label, n + scratch);
+                plan.draws.push_back(at);
+                ++plan.pre_wait_count;
+                for (size_t i = 0; i < events.size(); i += 2)
+                    plan.effects.push_back({SyncStep::event, at+n+push+i, 2, 0, events[i+1]});
+                plan.effects.insert(plan.effects.end(), {
+                    {SyncStep::nop, pos, 10},
+                    {SyncStep::write_data, pos+10, 5, label, 0, UINT32_MAX},
+                    {SyncStep::release, pos+15, 8, label, 1, UINT32_MAX},
+                    {SyncStep::wait, pos+23, 14, label, 1, UINT32_MAX},
+                    {SyncStep::acquire, pos+37, 8, 0, 0x9000},
+                    {SyncStep::acquire, pos+45, 8, 0, q[end-1]}});
+                ++plan.sync.releases;
+                ++plan.sync.waits;
+                plan.sync.acquires += 2;
+                at += n + end + pop.size();
+                continue;
+            }
             if (!q.empty() && (q.front() & 0xc000ffffu) == 0xc0007600) {
                 const size_t length = 2 + ((q.front() >> 16) & 0x3fff);
                 require(length <= q.size() && scoped_graphics_user_write(q.first(length)), n);
@@ -652,6 +683,7 @@ inline void stage_runs(const ScopedIndexedPlan& plan, ScopedWriteSet& writes,
                 // The decoder proves waits against the preceding scratch
                 // release. Each callback completes synchronously.
                 break;
+            case SyncStep::write_data:
             case SyncStep::dma: // Encoded immediate store to the NOP scratch dword.
                 writes.stage_scratch(nop, step.address, uint32_t(step.value));
                 break;

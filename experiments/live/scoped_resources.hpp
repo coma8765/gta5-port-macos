@@ -1105,12 +1105,14 @@ class Snapshotter {
     // Keep scanning both UC tags and do not authorize any later use by address.
     size_t scratch_words(Words words) const {
         if (!live || !active_buffers.empty() || words.front() != 0xc0081000) return 0;
-        const auto count = scoped_graphics_sync_words(words);
+        const bool write = indexed_inputs && words.size() > 10 && words[10] == 0xc0033700;
+        const auto count = write ? write_barrier_words : scoped_graphics_sync_words(words);
         if (words.size() < count) return 0;
         const auto& root = submission.commands;
         const auto offset = size_t(words.data() - root.words.data());
         try {
             const auto base = live->chain ? live->chain->address(offset,count) : root.address + offset*4;
+            if (write) return indexed_write_label(words, base) ? count : 0;
             const auto steps = decode_scoped_graphics_sync(words.first(count),base);
             uint64_t released = 0;
             for (const auto& step : steps) {
@@ -1147,7 +1149,7 @@ class Snapshotter {
             }
             if (words.size() <= after_scratch && op == 0x10)
                 after_scratch = words.size() - scratch_words(words);
-            if (words.size() > after_scratch && (op == 0x50 || op == 0x3c)) {
+            if (words.size() > after_scratch && (op == 0x50 || op == 0x37 || op == 0x3c)) {
                 words = words.subspan(length);
                 continue;
             }
