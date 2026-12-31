@@ -18,6 +18,12 @@ CASES = (
     'c5fe7f4500 c5fe6f4d00',           # split 32-byte vector banks
     '48890424 488b4d00',               # independent spill and reload through RSP/RBP
     '488b4500 48890424',               # checked read before a separate write
+    '50 4889e2 48893a 59',             # PUSH, copy RSP, overwrite via alias, POP
+    '488b4500 4889ea 48894d00',        # read, copy RBP, write needs its own grant
+    '48890424 5c 488b0c24',            # POP RSP pivots to the stored address
+    '48894500 4889ea 488b4d00 4889ee 488b5d04',  # covered then crossing
+    '48894424f8 4889e2 e813000000',    # CALL overwrites the checked slot
+    '488b0424 4889e2 c3',              # read and RET from the same slot
 )
 
 
@@ -34,10 +40,14 @@ def generate(path):
     blocks, spans, observed = inventory(rows, len(rows))
     assert len(blocks) == len(CASES)
     grouped = [[len(g['uses']) for g in fuse(seq)] for seq in blocks.values()]
-    assert grouped == [[4], [4], [], [2], [2], [2, 2], [2], [2], [], []], grouped
-    for j in (8, 9):
+    assert grouped == [[4], [4], [], [2], [2], [2, 2], [2], [2], [], [],
+                       [2], [], [], [2], [2], [2]], grouped
+    for j in (8, 9, 11, 12, 13):
         seq = blocks[0x100000 + j * 32]
         assert len(fuse(seq, stack_singles=True)) == 2
+    # Short budgets exercise the per-instruction checked resume path.
+    for j in range(10, len(CASES)):
+        observed.update(i.address for i, *_ in blocks[0x100000 + j * 32])
     # A guarded absolute table points into an existing straight-line path.
     # The first ADD straddles the page. Its interior bytes are never legal entries.
     base, table = 0x100000, 544

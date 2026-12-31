@@ -245,6 +245,9 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
     # any explicit register use (even a read) or implicit clobber. REG
     # canonicalizes partial registers, including ESP, BP and SPL.
     active, groups = {}, []
+    # Explicit reads end ordinary fusion, but do not revoke checked stack
+    # ranges. Associate each group with the proofs for that definition.
+    stack_ranges = {4: [], 5: []}
     delta = 0
     for j, (i, body, *_) in enumerate(seq):
         op, args = i.mnemonic, i.operands
@@ -267,7 +270,7 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
             if not group or max(group['end'], pos+width) - min(group['start'], pos) > 256:
                 group = active[base] = dict(base=base, start=pos, end=pos+width,
                                             write=False, uses=[])
-                groups.append(group)
+                groups.append((group, stack_ranges.get(base)))
             group['start'] = min(group['start'], pos)
             group['end'] = max(group['end'], pos + width)
             group['write'] |= write
@@ -279,14 +282,33 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
             # which are missing from Capstone's canonical register writes.
             writes = native_region.modified(i, body)
             changed.update(k for k in range(16) if writes & (1 << k))
-        changed.update(REG.get(i.reg_name(a.reg)) for a in args if a.type == X86_OP_REG)
+        explicit = {REG.get(i.reg_name(a.reg)) for a in args if a.type == X86_OP_REG}
         if stack:
             # Dual accesses (PUSH/CALL [mem]) still change the stack.
             delta += stack
             changed.discard(4)
-        for reg in changed:
+            explicit.discard(4)
+        for reg in changed | explicit:
             active.pop(reg, None)
-    return [g for g in groups if len(g['uses']) >= 2 or
+            if reg in stack_ranges and (reg in changed or native_region.modified(i, body) & (1 << reg)):
+                stack_ranges[reg] = []
+
+    # Wait for the last use and rights of each group. Never widen an
+    # earlier check or move a possible refusal ahead of a guest store.
+    retained = []
+    for group, prior in groups:
+        if prior is None:
+            retained.append(group)
+            continue
+        for proof in reversed(prior):
+            if (proof['start'] <= group['start'] and group['end'] <= proof['end']
+                    and (proof['write'] or not group['write'])):
+                proof['uses'].extend(group['uses'])
+                break
+        else:
+            prior.append(group)
+            retained.append(group)
+    return [g for g in retained if len(g['uses']) >= 2 or
             (stack_singles if g['base'] in (4, 5) else data_singles)]
 
 
