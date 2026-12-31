@@ -202,7 +202,9 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             uint32_t label = 0;
             const auto steps = decode("unsupported_scoped_submission", [&] {
                 const auto start = chain ? chain->address(at,sync_words) : base + at * 4;
-                return decode_scoped_graphics_sync(p.first(sync_words), start, at == buffer_acquire);
+                const auto context = !at ? AcquireContext::opening :
+                                     at == buffer_acquire ? AcquireContext::buffer_flush : AcquireContext::ordinary;
+                return decode_scoped_graphics_sync(p.first(sync_words), start, context);
             });
             for (auto step : steps) {
                 const auto relative = step.offset;

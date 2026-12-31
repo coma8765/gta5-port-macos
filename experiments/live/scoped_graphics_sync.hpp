@@ -21,12 +21,15 @@ inline size_t scoped_graphics_sync_words(std::span<const uint32_t> remaining) {
     }
 }
 
+enum class AcquireContext { ordinary, opening, buffer_flush };
+
 // Decode a contiguous sync span. base is the guest byte address of words[0]
 // (zero for standalone structural decoding). Offsets and lengths are dwords
 // relative to this span. The caller owns target validation, ordered execution
 // and checking that interrupt releases also terminate the enclosing stream.
 inline std::vector<SyncStep> decode_scoped_graphics_sync(std::span<const uint32_t> words,
-                                                         uint64_t base = 0, bool after_buffer_flush = false) {
+                                                         uint64_t base = 0,
+                                                         AcquireContext context = AcquireContext::ordinary) {
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("unsupported_scoped_submission");
     };
@@ -43,16 +46,27 @@ inline std::vector<SyncStep> decode_scoped_graphics_sync(std::span<const uint32_
             require(p[1] == 0x407 || p[1] == 0x410 || p[1] == 0x2e || p[1] == 0x2c);
             steps.push_back({SyncStep::event, at, length, 0, p[1]});
         } else if (p[0] == 0xc0065800) {
-            require(p[3] == 0xff && !p[5] && p[6] == 0x19);
-            require((!p[1] && p[2] == UINT32_MAX && !p[4] &&
-                     (p[7] == 0x103c0 || (after_buffer_flush && p[7] == 0x103e0))) ||
-                    (p[1] == 0x4000 && p[2] == 0xfffffffe && p[4] == 1 && !p[7]));
+            require(p[6] == 0x19);
+            if (context == AcquireContext::opening && !at && !p[1] && p[7] == 0x280) {
+                // As in graphics chains, a range in 256-byte blocks orders
+                // synchronous work and grants no access to the target.
+                const auto blocks = p[2] | (uint64_t(p[3]) << 32);
+                const auto first = p[4] | (uint64_t(p[5]) << 32);
+                require(blocks && p[3] <= 0xff && p[5] <= 0xff && blocks <= (1ull << 40) - first);
+            } else {
+                require(p[3] == 0xff && !p[5]);
+                require((!p[1] && p[2] == UINT32_MAX && !p[4] &&
+                         (p[7] == 0x103c0 || (context == AcquireContext::buffer_flush && p[7] == 0x103e0))) ||
+                        (p[1] == 0x4000 && p[2] == 0xfffffffe && p[4] == 1 && !p[7]));
+            }
             steps.push_back({SyncStep::acquire, at, length, 0, p[7]});
         } else if (p[0] == 0xc0064900) {
-            const bool timestamp = p[2] == (3u << 29);
+            const bool cache_timestamp = p[2] == 0x60010000;
+            const bool timestamp = cache_timestamp || p[2] == (3u << 29);
             const bool interrupt = p[2] == ((2u << 29) | (2u << 24));
             const auto address = p[3] | (uint64_t(p[4]) << 32);
             const auto value = p[5] | (uint64_t(p[6]) << 32);
+            if (cache_timestamp) require(address && address < (1ull << 48));
             require((p[1] & ~0x06000000u) == 0x528 && !p[7] && address % 8 == 0 &&
                     (timestamp || p[2] == (2u << 29) || (interrupt && address && length == remaining.size())));
             steps.push_back({SyncStep::release, at, length, address, value, UINT64_MAX, timestamp, interrupt});

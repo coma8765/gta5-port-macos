@@ -261,6 +261,42 @@ int main() try {
     }
     check(plan.dispatches.empty());
     {
+        auto opening = capture;
+        auto& commands = opening.commands;
+        commands.address -= 16 * 4;
+        commands.words.insert(commands.words.begin(), {
+            0xc0065800, 0, 8, 0, base >> 8, 0, 0x19, 0x280,
+            0xc0064900, 0x528, 0x60010000, label, 0, 0, 0, 0});
+        (void)scoped_feedback_offsets(opening);
+        const auto ordered = plan_scoped_indexed(opening);
+        check(ordered.sync.acquires == plan.sync.acquires + 1 &&
+              ordered.sync.releases == plan.sync.releases + 1 &&
+              ordered.effects[0].kind == SyncStep::acquire && ordered.effects[0].value == 0x280 &&
+              ordered.effects[1].kind == SyncStep::release && ordered.effects[1].timestamp &&
+              ordered.effects[1].address == label && ordered.effects[1].offset == 8);
+        auto invalid = [&](size_t pos, uint32_t value) {
+            auto bad = opening;
+            bad.commands.words[pos] = value;
+            for (bool early : {true, false})
+                diagnostic(bad, early, pos < 8 ? 0 : 8, "unsupported_scoped_submission");
+        };
+        invalid(1, 1);
+        invalid(2, 0);
+        invalid(3, 0x100);
+        invalid(5, 0x100);
+        invalid(6, 0);
+        invalid(7, 0x103e0);
+        invalid(10, 0x60030000);
+        invalid(11, 0);
+        invalid(11, label + 4);
+        invalid(12, 0x10000);
+        commands.words[4] = UINT32_MAX;
+        commands.words[5] = 0xff;
+        reject(opening); // End past the 48-bit address space.
+        commands.words.resize(7);
+        reject(opening);
+    }
+    {
         // Set type before the remaining state. The second draw reuses all
         // four parameters across unrelated shader writes.
         auto reordered = capture;
@@ -352,6 +388,10 @@ int main() try {
         invalid(45, 0x410, 44);
         invalid(46, 0xc0036300, 46); // no state between flush and acquire
         invalid(47, 0x4000, 46);
+        auto ranged = staged;
+        ranged.commands.words[53] = 0x280;
+        for (bool early : {true, false})
+            diagnostic(ranged, early, 46, "unsupported_scoped_submission");
         auto stronger = staged;
         stronger.commands.words[53] = 0x103e0;
         for (bool preflight : {true,false})
