@@ -1,4 +1,4 @@
-"""Generated static pixel checks. Run with python3 -B tools/test_shader_1667.py PATH_TO_SHADER_PROBE."""
+"""Generated static pixel checks. Set PS5_TEST_SHADER_PROBE to the analyzer executable."""
 import math
 import os
 import re
@@ -153,6 +153,16 @@ class PixelTest(unittest.TestCase):
         half = self.probe([MOV, 0x5e020100, PACKED, 0x101])
         self.assertIn("inferred 4", half)
         self.assertIn("as_type<half2>(r4)", half)
+
+    def test_packed_pair_and_zero_fill(self):
+        # One reaching PKRTZ identifies the format for both enabled pairs.
+        half_zero = [MOV, 0x5e000100, MOV1, PACKED]
+        for regs in [0x100, 0x001]:
+            self.assertIn("inferred 4", self.probe(half_zero + [regs]))
+        self.probe(half_zero + [0x100], state(5), reject="packing/format mismatch")
+        self.probe([MOV1, PACKED, 0x101], reject="missing pixel render state")
+        self.probe([MOV1, PACKED, 0x101], state(4))
+        self.probe(half_zero[:-1] + [MOV1 + 1, PACKED, 0x100], reject="missing pixel render state")
 
     def test_flags_and_missing_state(self):
         for exp, why in [(0xf800080f, "flags"), (0xf800100f, "missing final"),

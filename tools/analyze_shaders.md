@@ -29,6 +29,12 @@ Use `--probe FILE` for a custom helper build and `--no-metal` to stop after dire
 * An unencrypted UE4 v9 `.pak` with a supported frozen index, or `GlobalShaderCache-SF_PS5.bin`, uses [extract_graphics.py](extract_graphics.py) and local `liblz4`. The analyzer includes pixel, primitive and compute allocations. Compute records require a bounded SH table, an unrelocated compute program register pair and a word-aligned end marker. The standalone graphics extractor still exports only pixel and primitive allocations. Signature scanning can miss records.
 * For raw RDNA words use `pixel-*.bin`, `primitive-*.bin`, `vertex-*.bin`, `compute-*.bin` or the corresponding `.rdna` names. The limit is 512 KiB per allocation. Use `--stage` for explicitly named raw files. Directory scans discover recognized UE4 archives, global caches and stage-labelled raw files. They skip symlinks and do not assume that arbitrary executables are GPU code.
 
+## Split geometry and pixel diagnostics
+
+A front or back allocation alone is only decoded. A PS5S capture can also include a fused primitive registration and both original halves. The analyzer checks the header, code, resource registers and handoff within that snapshot before running linked IR for both wave sizes. See `geometry_links.csv` for verified pairs, `geometry_unlinked.csv` for missing or rejected evidence and `geometry_failures.csv` for failures after linking. Linked IR does not exercise Metal.
+
+The raw pixel probe reports the inferred export format. A proven packed pair can share its format with an all-zero pair. Two zero words alone cannot identify the format. Ambiguous packed or partial exports require recorded render state. For generated tests, `shader_probe --no-metal --pixel-inspect - pixel-generated.bin` prints the write mask and generated source. Keep source output private. The batch protocol omits it.
+
 ## Compute call evidence
 
 Pass a private `.ps5c` file explicitly. The opt-in `PS5_SCOPED_COMPUTE_REQUEST` diagnostic takes a new file path. On a ready direct compute queue it saves a single PS5S snapshot with a versioned header and SHA-256 over the commands, queue identity, sequence and resources. This catches accidental mixing of captures. Use only trusted local captures. A rejected caller may still yield a diagnostic. Capture does not imply execution.

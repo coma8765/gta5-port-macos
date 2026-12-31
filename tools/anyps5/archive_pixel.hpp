@@ -620,6 +620,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require(i.family == F::VOP1 && (simple || permute));
                 if (i.op == O::VBfrevB32) value = "reverse_bits(" + value + ")";
                 else if (i.source0.kind == K::VectorRegister) kind = inputs.packed.at(i.source0.reg);
+                else if (constant(i.source0) && i.source0.value == 0) kind = packed_zero;
             }
             emit_bits(value);
             inputs.packed[dst] = kind;

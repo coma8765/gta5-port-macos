@@ -15,6 +15,10 @@ inline SampleView resolve_sample(const Sample& sample, std::span<const Read> rea
                                  std::span<const ps5::gpu::Snapshot> memory) {
     using namespace ps5::gpu;
     const auto image = descriptor<8>(sample.image, reads, buffers, user);
+    if (sample.load) {
+        if (sample.volume) throw Error{"unsupported_volume_load", 0, 0, 0, "resource"};
+        return {resolve_image_load(image, memory), 1};
+    }
     const auto sampler = descriptor<4>(sample.sampler, reads, buffers, user);
     if (!sample.volume) return {resolve_image(image, sampler, memory), 1};
 

@@ -1,8 +1,8 @@
 """Generated pixel ALU checks. Run with python3 -B tools/test_shader_1666.py --probe FILE.
 
 The standard --no-metal probe checks acceptance and the exact rejection site.
-Expected uint results refer to v0 at export. A test-only copy of the probe can
-also expose its emitted declarations for compile-time checks (see below).
+Expected uint results refer to v0 at export. Use --assertions FILE to generate
+C++23 compile-time checks for the expressions returned by --pixel-inspect.
 """
 import argparse
 from pathlib import Path
@@ -124,15 +124,8 @@ def negative():
     yield "after-export", (ZERO, *END[:2]), (0x7E000F00,)
 
 
-def assertions(source, path):
-    """Emit static_asserts for inclusion in the next private analyzer build.
-
-    In a private probe.cpp copy, just before the direct_msl success line, add
-        std::cerr << file << '\\n' << stage.source;
-    Run this script with --probe <that probe> --assertions <fresh header>.
-    Include that header in the private probe.cpp and rebuild the probe.
-    Only use this variant with these generated fixtures.
-    """
+def assertions(stages, path):
+    """Write compile-time checks for the generated fixtures only."""
     # Constant-fold the actual emitted scalar expressions as C++23. The math
     # references cover these finite inputs only. The fused test product and
     # sum are both exact in double. No claim about Metal device rounding.
@@ -153,11 +146,9 @@ constexpr float rsqrt(float x) {
     return float(1 / root);
 }
 """
-    parts = re.split(r"^pixel-([\w-]+)\.bin\n", source, flags=re.M)
-    stages = dict(zip(parts[1::2], parts[2::2]))
     for name, _, bits in positive():
         stage = stages[name]
-        body = re.search(r"#pragma clang fp contract\(off\)\n(.*?)    return as_type<float4>\(uint4\((r\d+),", stage, re.S)
+        body = re.search(r"    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((r\d+),", stage, re.S)
         if not body:
             raise AssertionError(name)
         header += ('static_assert([] {\n' + body[1] +
@@ -179,6 +170,10 @@ def check(probe, output):
             path.write_bytes(struct.pack(f"<{len(words)+3}I", *words, *END))
             files.append(path)
         result = subprocess.run([probe, "--no-metal", *files], check=True, capture_output=True, text=True)
+        if output:
+            stages = {name: subprocess.check_output(
+                [probe, "--no-metal", "--pixel-inspect", "-", Path(tmp) / f"pixel-{name}.bin"],
+                text=True) for name, _, _ in positive()}
     rows = {}
     for line in result.stdout.splitlines():
         row = line.split("\t")
@@ -194,13 +189,13 @@ def check(probe, output):
     if errors:
         raise AssertionError("\n".join(errors))
     if output:
-        assertions(result.stderr, output)
+        assertions(stages, output)
     print(f"{len(cases)} static translation checks passed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", required=True, type=Path)
-    parser.add_argument("--assertions", type=Path, help="write compile-time checks using a test-only probe")
+    parser.add_argument("--assertions", type=Path, help="write compile-time checks for generated pixel expressions")
     args = parser.parse_args()
     check(args.probe, args.assertions)

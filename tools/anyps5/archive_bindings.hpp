@@ -65,7 +65,10 @@ inline std::span<const uint32_t> pixel_user_prefix(const MetalStage& ps, uint32_
         (ps.m0 != 128 && ps.m0 != count))
         throw ps5::gpu::Error{"unsupported_pixel_inputs", offset};
     if (ps.user_words && (ps.user_slot >= 31 ||
-        std::ranges::find(ps.reads, ps.user_slot, &Read::slot) != ps.reads.end()))
+        std::ranges::find(ps.reads, ps.user_slot, &Read::slot) != ps.reads.end() ||
+        std::ranges::any_of(ps.buffers, [&](const auto& buffer) {
+            return buffer.slot == ps.user_slot || buffer.shape_slot == ps.user_slot;
+        })))
         throw ps5::gpu::Error{"invalid_pixel_user_slot", offset};
     return user.first(ps.user_words);
 }

@@ -7,6 +7,10 @@
 #include <optional>
 
 namespace archive_graphics {
+// An all-zero word is valid in every packed format but identifies none.
+// Keep it distinct from both a typed conversion and an unknown register.
+inline constexpr unsigned packed_zero = ~0u;
+
 // SPI_SHADER_COL_FORMAT indexes EXPs. CB_SHADER_MASK enumerates their
 // physical slots, which need not be contiguous. Keep raw analysis (no
 // formats) separate from a draw with an explicitly disabled format.
@@ -132,10 +136,12 @@ struct PixelExports {
             for (unsigned pair = 0; pair < 2; ++pair) {
                 if (!(mask & (3u << (2*pair)))) continue;
                 const auto kind = packed.at(pair ? i.source1.reg : i.source0.reg);
+                if (kind == packed_zero) continue;
                 if (kind && mode && mode != kind) fail("unsupported pixel packing/format mismatch");
                 if (!request.formats && !kind) fail("missing pixel render state for packed export");
                 if (kind) mode = kind;
             }
+            if (!mode) fail("missing pixel render state for packed export");
             if (mode < 4 || mode > 8) fail("unsupported pixel compressed format");
         } else {
             if (!request.formats && (mask & 12)) mode = 9;

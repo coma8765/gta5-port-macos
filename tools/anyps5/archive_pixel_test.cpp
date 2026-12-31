@@ -1,11 +1,13 @@
 #include "archive_pixel.hpp"
+#include <source_location>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
 using namespace archive_graphics;
 using namespace ShaderRecompiler;
 
-static void check(bool condition) {
-    if (!condition) throw std::runtime_error("pixel translation mismatch");
+static void check(bool condition, std::source_location site = std::source_location::current()) {
+    if (!condition)
+        throw std::runtime_error("pixel translation mismatch at line " + std::to_string(site.line()));
 }
 
 static void reject(std::span<const uint32_t> code, unsigned mode) {
@@ -93,6 +95,8 @@ static void sampling() {
     // Fetch the image descriptor through a pointer in s16:17.
     std::vector<uint32_t> indirect(std::begin(uv),std::end(uv));
     indirect.insert(indirect.begin(),{0xf40c0008,0xfa000020,0xbf8cc07f});
+    reject(indirect,4); // s16:17 cannot be user data with a 12-word bank
+    indirect[3] = 0xbefc0312; // interpolation starts at s18
     p = pixel_msl(RdnaInstructionDecoder{}.Decode(indirect),4);
     check(p.samples[0].image.load == 0 && p.samples[0].sampler.load == -1 && p.reads[0].raw &&
           p.reads[0].sgpr == 16 && p.reads[0].offset == 32 && p.reads[0].bytes == 32);
@@ -243,10 +247,14 @@ static void conversions() {
 static void pixel_predicates() {
     uint32_t code[]{0x7e0002f2, 0x7c0600f0, 0x02020080, 0xf800180f, 0x01010101, 0xbf810000};
     auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9);
-    check(p.source.contains(" <= as_type<float>(r0)) ? r0 : 0u"));
+    auto check_choice = [](const auto& source) {
+        check(source.contains("bool p4 = pixel_compare(1056964608u, r0, 3u);") &&
+              source.contains("(p4) ? r0 : 0u;"));
+    };
+    check_choice(p.source);
     std::vector<uint32_t> named{0x7e0002f2,0x7c0600f9,0x068684f0,
                                 0xd5010001,0x00120080,0xf800180f,0x01010101,0xbf810000};
-    check(pixel_msl(RdnaInstructionDecoder{}.Decode(named),9).source.contains(" <= as_type<float>(r0)) ? r0 : 0u"));
+    check_choice(pixel_msl(RdnaInstructionDecoder{}.Decode(named),9).source);
     named.insert(named.begin()+3, 0xbe850380); // overwrite high mask word
     reject(named,9);
     code[1] = 0xbf800000; // undefined VCC

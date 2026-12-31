@@ -331,7 +331,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         case ImageLoad:
         case BufferLoadDword: case BufferLoadDwordx2: case BufferLoadDwordx3:
         case BufferLoadDwordx4: case BufferLoadFormatX: case BufferLoadFormatXyzw: {
-            check(phase == body);
+            check(phase == body && active.empty());
             auto get = [&](unsigned r) {
                 check(r < vgpr.size() && !vm.pending[r] && !vgpr[r].empty());
                 return vgpr[r];

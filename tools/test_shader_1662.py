@@ -1,9 +1,9 @@
 """Generated pixel predicates only. Run with python3 -B tools/test_shader_1662.py --probe FILE.
 
-For extra source checks, use --prepare DIR to write a private copy of the
-analyzer's probe.cpp into an empty build directory. Build the analyzer with
-that translation unit in place of the regular probe.cpp and add --source
-to the test command. No Metal compiler or device is used.
+Pass --source to inspect generated MSL with --pixel-inspect. For extra constexpr
+checks use --prepare DIR to write a private copy of probe.cpp with the comparison
+assertions appended. Compile this copy with the same includes as the probe.
+No Metal compiler or device is used.
 """
 import argparse
 from pathlib import Path
@@ -77,11 +77,6 @@ def prepare(out):
         checks.append(f'static_assert(pixel_compare({a}u,{b}u,{op}u) == {int(expected)});')
     checks.append('}')
     probe = (TOOLS / 'shader_analysis/probe.cpp').read_text()
-    marker = 'line("direct_msl","ok",std::to_string(mode));'
-    assert probe.count(marker) == 1
-    probe = probe.replace(marker, '''if (file.starts_with("pixel-generated-"))
-                std::cerr << "@@" << file << "\\n" << stage.source;
-            ''' + marker)
     with (out / 'probe.cpp').open('x') as f:
         f.write(probe + '\n' + '\n'.join(checks) + '\n')
 
@@ -166,7 +161,12 @@ def run(probe, source):
             paths.append(path)
             expected[path.name] = check
         result = subprocess.run([probe, '--no-metal', *paths], text=True, capture_output=True, check=True)
-    sources = dict(chunk.split('\n', 1) for chunk in result.stderr.split('@@')[1:])
+        sources = {}
+        if source:
+            for path in paths:
+                if not isinstance(expected[path.name], str):
+                    sources[path.name] = subprocess.check_output(
+                        [probe, '--no-metal', '--pixel-inspect', '-', path], text=True)
     passed = rejected = 0
     for line in result.stdout.splitlines():
         row = line.split('\t')

@@ -199,10 +199,10 @@ struct Shader {
             words.resize(bytes/4);
             if (!stream.read(reinterpret_cast<char*>(words.data()),bytes)) throw std::runtime_error("short input");
         }
-        analyze_words(metal,half);
+        analyze_words(metal,half,inspect);
     }
 
-    void analyze_words(bool metal, bool half) {
+    void analyze_words(bool metal, bool half, const char* inspect = nullptr) {
         try {
             DecodeRdnaProgram(words,program);
             if (program.instructions.empty()) throw std::runtime_error("empty shader");

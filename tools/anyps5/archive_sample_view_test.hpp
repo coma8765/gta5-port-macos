@@ -53,6 +53,12 @@ inline void check_pixel_bindings() {
     reject("invalid_pixel_user_slot", prefix);
     ps.user_slot = 1;
     check(prefix().back() == 0x3f400000);
+    ps.buffers.push_back({{-1,0},4,0,1,2});
+    reject("invalid_pixel_user_slot", prefix);
+    ps.user_slot = 2;
+    reject("invalid_pixel_user_slot", prefix);
+    ps.user_slot = 3;
+    check(prefix().size() == ps.user_words);
 
     auto invalid = [&](unsigned word, Word value, std::string_view reason) {
         const auto saved = user[word];
@@ -97,5 +103,11 @@ inline void check_pixel_bindings() {
     user[3] = 0x90000fac;
     user[4] = 63; // explicit 2D pitch minus one
     check(sample().image.bytes.size() == 512);
+    // A load has no sampler. Its descriptor must never be dereferenced.
+    ps.samples[0].load = true;
+    ps.samples[0].sampler = {};
+    check(sample().image.bytes.size() == 512);
+    ps.samples[0].volume = true;
+    reject("unsupported_volume_load", sample);
 }
 }

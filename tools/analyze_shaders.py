@@ -528,11 +528,11 @@ def write_report(root, args, shaders, sources, records, proofs):
         shaders_requiring_volume_binding=sum(bool(s.values.get("volume_textures")) for s in shaders),
         unique_shaders_with_failures=distinct(e[0] for e in events if e[2] != "probe"),
         limitations=[
-            "Discovery covers recognized raw files, PS5S resource pairs, UE4 v9 global caches, embedded AMDGPU ELF and supported AGC tables or inline records. Other layouts and runtime shaders can be missed.",
+            "Discovery covers recognized raw files, PS5S resource pairs, PS5C compute requests, UE4 v9 global caches, embedded AMDGPU ELF and supported AGC tables or inline records. Other layouts and runtime shaders can be missed.",
             "Identity is (stage, SHA-256 of allocation bytes). Each distinct compute request is checked separately.",
-            "IR uses default inputs for both wave sizes except for verified compute requests. Primitive is tested as vertex with user-data base 8. The separate direct MSL path tests pixel and vertex shaders only.",
-            "Split geometry front and back halves are decoded separately. Neither is a standalone program for IR or Metal.",
-            "Archive replay requires initialized user words and cannot bind 3D textures. Metal function creation alone does not check these requirements.",
+            "IR uses default inputs for both wave sizes except for verified compute requests and linked geometry. Primitive is tested as vertex with user-data base 8. The separate direct MSL path tests pixel and vertex shaders only.",
+            "Split geometry halves are decoded separately. Linked IR requires a matching fused registration in the same PS5S snapshot.",
+            "Archive replay requires initialized user words. 3D sampling requires a complete linear RGBA8Unorm volume and a supported sampler. Function creation alone does not verify bindings.",
             "Each backend may stop at its first failure per shader. Diagnostic views overlap. Source-mention hints are candidates, not proven opcode failures.",
             "Blocked means an earlier phase failed. Unavailable means no Metal device. A compiled function does not verify rendering."
         ])

@@ -31,6 +31,7 @@ struct PixelPredicates {
         std::string condition, entry_scc;
         unsigned start{}, target{}, restore = none;
         std::array<std::string,256> before;
+        std::array<unsigned,256> packed_before;
         std::bitset<108> written;
     } region;
     bool guarded() const { return !region.condition.empty(); }
@@ -77,7 +78,7 @@ struct PixelPredicates {
     void enter(std::string condition, unsigned pc, unsigned target, unsigned restore,
                const PixelInputs& inputs, auto require) {
         require(!guarded() && !condition.empty() && (!target || target > pc));
-        region = {std::move(condition),scc,pc,target,restore,inputs.regs,{}};
+        region = {std::move(condition),scc,pc,target,restore,inputs.regs,inputs.packed,{}};
     }
 
     void join(unsigned pc, PixelInputs& inputs, std::string& body, auto require) {
@@ -87,6 +88,8 @@ struct PixelPredicates {
         for (unsigned r = 0; r < inputs.regs.size(); ++r) {
             auto& value = inputs.regs[r];
             const auto& old = region.before[r];
+            // Only a packing mode present on both paths is evidence at export.
+            if (inputs.packed[r] != region.packed_before[r]) inputs.packed[r] = 0;
             if (value == old) continue;
             if (old.empty()) {
                 value.clear();
