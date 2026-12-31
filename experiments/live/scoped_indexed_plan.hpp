@@ -13,6 +13,7 @@
 #include "scoped_sync.hpp"
 #include "scoped_write_set.hpp"
 
+#include <array>
 #include <cstring>
 #include <optional>
 #include <set>
@@ -142,6 +143,24 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         require(tail.size() >= cx, relative);
         partial_flush(relative + cx);
         buffer_acquire = at + relative + cx + 2;
+    };
+    // scoped_copy emits the DCB push as a NUL-terminated NOP and
+    // the pop as a register tag. Only the enclosed packets order work.
+    auto marked_buffer_flush = [&](size_t relative) {
+        const auto tail = words.subspan(at + relative);
+        const size_t push = 2 + ((tail.front() >> 16) & 0x3fff);
+        require(push <= tail.size() && !(tail[push-1] >> 24), relative);
+        const auto event = relative + push;
+        constexpr std::array<uint32_t, 13> flush{
+            0xc0004600, 0x410,
+            0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x380,
+            0xc0017904, 0x342, 0xc2000000};
+        require(tail.size() - push >= flush.size() &&
+                std::ranges::equal(tail.subspan(push, flush.size()), flush), event);
+        plan.effects.push_back({SyncStep::event, at + event, 2, 0, flush[1]});
+        plan.effects.push_back({SyncStep::acquire, at + event + 2, 8, 0, flush[9]});
+        ++plan.sync.acquires;
+        return event + flush.size();
     };
     // Verify the complete graphics barrier envelope. The sync decoder still
     // checks and journals every event, scratch operation and acquire in order.
@@ -337,7 +356,10 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                     p[14] == 0x41, 10);
             const auto tail = p.subspan(15);
             require(!tail.empty(), 15);
-            if (tail[0] == 0xc0036300) {
+            size_t consumed = 15;
+            if ((tail[0] & 0xc000ffff) == 0xc000102c) {
+                consumed = marked_buffer_flush(15);
+            } else if (tail[0] == 0xc0036300) {
                 require(tail.size() >= 5, 15);
                 require(tail.size() >= 10 && tail[5] == 0xc0087600 && tail[6] == 0x240, 20);
                 plan.buffer_continuations.push_back(at + 15 + 5 + 10);
@@ -345,7 +367,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             order_pair();
             require(plan.dispatches.size() < gpu::max_submission_resources, 10);
             plan.dispatches.push_back(at + 10);
-            at += 15;
+            at += consumed;
             continue;
         }
         case 0xc0033500: case 0xc0042700: {
