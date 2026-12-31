@@ -58,7 +58,7 @@ The [Prepare button](../../apps/macos/StartupModes.hpp) checks the session
 layout without running guest code. **Launch** requests the signed worker.
 A [profile-guided build](README.md#how-the-arm64-code-is-prepared) uses a
 separate build directory. Static launch excludes prelinked program headers
-and the [static generator](../../tools/arm_native.py#L765-L776) rejects
+and the [static generator](../../tools/arm_native.py#L779-L790) rejects
 training traces.
 
 The initial build links an [empty program registry][unbound]. Two entry
@@ -201,11 +201,16 @@ compare compiler changes separately from timed worker preparation.
    compilation unit, with 2 to 24 units per image. It rotates groups of up
    to 128 adjacent blocks across units and keeps graph wrappers together.
    The [owner unit][combined] combines the images' address tables and
-   descriptors into a single program.
+   descriptors into a single program. For each image with native spans,
+   the [generator](../../tools/arm_spans.py) streams their bytes in guest
+   address order into a private payload. The typed `Span` table pairs each
+   guest PC with a pointer and length into that image's payload. Gaps take
+   no storage.
 4. **Build the worker.** [`compile_worker`][compile] reuses the CMake
    compile command for `arm_native.cpp`, substituting each generated
    header for `PS5_ARM_NATIVE_HEADER`. After the C++ jobs finish, it
-   assembles one Mach-O data object per image with resume tables. Each
+   assembles each image's span bytes and optional resume tables as
+   separate Mach-O objects with private symbols. Each
    `.incbin` reads a file in that image's private staging directory.
    The helper links the resulting objects
    ahead of the unbound archive member, applies an ad hoc signature with
@@ -326,14 +331,14 @@ An Automatic session may never reach a profiling report. Setting
 [ci]: ../../.github/static-build.sh#L7-L20
 [local]: ../../apps/macos/CMakeLists.txt#L23-L34
 [unbound]: ../../src/cpu/static_unbound.hpp#L1-L8
-[main]: ../../tools/arm_prebuild.py#L622-L718
+[main]: ../../tools/arm_prebuild.py#L645-L741
 [inspect]: ../../apps/macos/SourceSession.mm#L47-L64
 [standby]: ../../apps/macos/Runner.mm#L74-L99
 [request]: ../../apps/macos/Runner.mm#L150-L172
 [pin]: ../../src/runtime/selected_executable.hpp#L41-L56
 [extract-error]: ../../tools/arm_prebuild.py#L55-L59
 [verify]: ../../experiments/live/scoped_live.cpp#L2003-L2018
-[prepare]: ../../tools/arm_prebuild.py#L565-L619
+[prepare]: ../../tools/arm_prebuild.py#L588-L642
 [extract]: ../../src/cli/native_text.cpp#L90-L108
 [ranges]: ../../src/runtime/native_text.hpp#L23-L102
 [seeds]: ../../src/runtime/native_seeds.hpp#L12-L69
@@ -341,24 +346,24 @@ An Automatic session may never reach a profiling report. Setting
 [manifest]: ../../tools/arm_prebuild.py#L155-L193
 [fingerprint]: ../../tools/arm_prebuild.py#L98-L112
 [library-id]: ../../tools/arm_prebuild.py#L140-L153
-[valid]: ../../tools/arm_prebuild.py#L404-L416
+[valid]: ../../tools/arm_prebuild.py#L406-L439
 [discover]: ../../tools/arm_static.py#L67-L238
-[providers]: ../../tools/arm_prebuild.py#L311-L323
+[providers]: ../../tools/arm_prebuild.py#L312-L324
 [switches]: ../../tools/arm_switches.py
 [inventory]: ../../tools/arm_native.py#L145-L210
 [lower]: ../../tools/arm_native.py#L33-L56
 [graphs]: ../../tools/native_graph.py#L228-L245
 [profit]: ../../tools/native_graph.py#L286-L310
-[required]: ../../tools/arm_native.py#L933-L937
-[library-rule]: ../../tools/arm_native.py#L867-L876
+[required]: ../../tools/arm_native.py#L947-L951
+[library-rule]: ../../tools/arm_native.py#L881-L890
 [compact]: ../../tools/arm_prebuild.py#L196-L261
-[units]: ../../tools/arm_prebuild.py#L264-L308
+[units]: ../../tools/arm_prebuild.py#L264-L309
 [entries]: ../../tools/arm_native.py#L430-L441
-[resume-unit]: ../../tools/arm_native.py#L679-L685
+[resume-unit]: ../../tools/arm_native.py#L693-L699
 [resume]: ../../tools/arm_resume.py#L149-L249
 [tables]: ../../tools/arm_resume.py#L46-L64
-[combined]: ../../tools/arm_prebuild.py#L356-L401
-[compile]: ../../tools/arm_prebuild.py#L491-L562
+[combined]: ../../tools/arm_prebuild.py#L356-L403
+[compile]: ../../tools/arm_prebuild.py#L514-L585
 [launch]: ../../experiments/live/main.cpp#L386-L431
 [admission]: ../../experiments/live/scoped_live.cpp#L672-L684
 [validation]: ../../src/cpu/arm_native.cpp#L919-L968
