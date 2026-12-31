@@ -660,14 +660,22 @@ not apply to AOT, coverage, retained execution or standalone CPU tests.
 | `PS5_FEX_FP_HELPER` | Handle eligible FP input exits on resident state. Count host completions separately from translated instructions. |
 | `PS5_FEX_JUMPMEM` | Cache immutable destination page proofs. Cold host completions share the historical direct_jumps counter. |
 
-The separate opt-in `PS5_FEX_LAZY_STATE=1` requires primary continuous
-execution and resident Unicorn dispatch. It keeps general registers and
-live YMM lanes in FEX across same-thread exits. RIP, RSP, EFLAGS and MXCSR
-stay synchronized for checked returns and fresh FP mode checks. Runtime
-RAX and R11 writes update the pending bank. Other register observers,
-context saves, thread changes and reference execution materialize it first.
+After successful admission, a static ARM64 owner with resident Unicorn
+dispatch keeps general registers and live YMM lanes in FEX across
+same-thread exits. This works with the instruction guard on or off.
+The reference path still requires the guard for residency. In fixtures
+and ordinary FEX builds, `PS5_FEX_LAZY_STATE=1` selects deferred transfers
+for primary continuous execution. Unset it or use `0` for an eager control.
+
+RIP, RSP, EFLAGS and MXCSR stay synchronized for checked returns and FP
+mode checks. Runtime writes to RAX, R11 and live scalar result lanes
+update the pending bank. Context saves, thread changes and fallback to
+Unicorn materialize it first.
 The `FEX_LAZY_STATE` diagnostic counts reused imports and bank spills.
-Leave the variable unset or set it to `0` for eager handoff.
+With detailed timing, `ARM_BANKS` reports the frame number and cumulative
+GPR imports, GPR exports, YMM imports, YMM exports, resumes and spills.
+Counts include individual registers copied by batch transfers, RSP-only
+exports and final spills. A resume may still import missing vector lanes.
 
 The separate `PS5_FEX_ADMIT=1` experiment requires prefix polls and a fresh
 FEX build. It is off by default. For blocks of 2–64 instructions, a full

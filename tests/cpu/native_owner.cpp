@@ -410,9 +410,9 @@ void benchmark(Engine& cpu) {
 int main(int argc, char** argv) try {
     auto cpu = native_arm64();
     const std::string_view mode = argc == 2 ? argv[1] : "";
-    // Only the bounded runtime enables the guard after its first submission.
-    if (mode == "--benchmark" || mode == "--guarded") enable_native_instruction_guard(*cpu);
     const bool split = mode == "--split", wrong = mode == "--wrong-image";
+    // Guard installation cannot authorize a mismatched image.
+    if (mode == "--benchmark" || wrong) enable_native_instruction_guard(*cpu);
     const bool patched = mode == "--patch-before-start", retry = mode == "--reprepare";
     if (loop_only && split) return 2;
     map_image(*cpu,split);
@@ -440,6 +440,7 @@ int main(int argc, char** argv) try {
         }
         throw std::runtime_error("unadmitted image dispatched");
     }
+    if (mode == "--guarded") enable_native_instruction_guard(*cpu);
     if (mode == "--benchmark") benchmark(*cpu);
     else if (mode == "--cuts") budget_cuts(*cpu);
     else if (argc == 1 || mode == "--guarded") verify(*cpu);
