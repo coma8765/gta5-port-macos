@@ -97,6 +97,28 @@ class LinkedSpans(unittest.TestCase):
             self.assertNotIn('Entry entries[]', path.read_text())
         return root, headers, payloads
 
+    def check_resume_segment(self, worker, payloads, symbols):
+        # Inspect the final executable, including both VM protection masks.
+        data = worker.read_bytes()
+        locate = linked_program.offsets(data)
+        pos, protections, commands = 32, [], set()
+        for _ in range(struct.unpack_from('<I', data, 16)[0]):
+            command, size = struct.unpack_from('<II', data, pos)
+            commands.add(command)
+            if command == 0x19 and data[pos+8:pos+24].rstrip(b'\0') == b'__PS5_RESUME':
+                protections.append(struct.unpack_from('<II', data, pos + 56))
+            pos += size
+        self.assertIn(0x80000034, commands)  # LC_DYLD_CHAINED_FIXUPS
+        images = [p for p in payloads if (p.directory / 'resumes.hpp').exists()]
+        self.assertEqual(protections, [(1, 1)] if images else [])
+        for payload in images:
+            for key in ('sites', 'values', 'pages', 'chunks'):
+                line, = [s for s in symbols if s.endswith(f' _ps5_r{payload.base}_{key}')]
+                self.assertIn('(__PS5_RESUME,__const)', line)
+                expected = (payload.directory / f'{key}.bin').read_bytes() + b'\0'
+                start = locate(int(line.split()[0], 16), len(expected))
+                self.assertEqual(data[start:start+len(expected)], expected)
+
     def check_link(self, images, *, negatives=False):
         root, headers, payloads = self.generate(images)
         sources = pre.assembly_sources(headers, payloads)
@@ -167,7 +189,8 @@ class LinkedSpans(unittest.TestCase):
         source = source.replace('TARGET_IDS', ', '.join(str(targets[name]) for _, name in rows))
         (root / 'read.cpp').write_text(source.replace('DEFINITIONS', '\n'.join(definitions)))
         compile_args = [*compiler, '-std=c++20', '-O3', '-I', ROOT / 'src/cpu', '-I', ROOT / 'include']
-        subprocess.run([*compile_args, 'read.cpp', *objects, '-o', 'read'], cwd=root, check=True)
+        subprocess.run([*compile_args, 'read.cpp', *objects, *pre.resume_link_flags(objects), '-o', 'read'],
+                       cwd=root, check=True)
         # Only the data object requests a handler here. Missing generated
         # definitions must fail to link even without a C++ reference.
         (root / 'missing.cpp').write_text('int main() {}')
@@ -176,6 +199,7 @@ class LinkedSpans(unittest.TestCase):
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn('Undefined symbols', missing.stderr)
         symbols = subprocess.check_output(['nm', '-m', root / 'read'], text=True).splitlines()
+        self.check_resume_segment(root / 'read', payloads, symbols)
         line, = [s for s in symbols if s.endswith(' _ps5_entries')]
         self.assertIn('(__DATA_CONST,__const)', line)
         self.assertIn('non-external', line)

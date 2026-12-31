@@ -52,7 +52,9 @@ def _tables(name, directory, **tables):
     # Keep packed bytes out of Clang's per-translation-unit source offsets.
     # The image base in name distinguishes libraries in the same worker.
     with (directory / 'resume_data.s').open('x') as out:
-        print('.section __DATA_CONST,__const', file=out)
+        # Large pointer-free payloads can push later __DATA_CONST fixups
+        # past the segment's 16-bit chained-fixup page count.
+        print('.section __PS5_RESUME,__const', file=out)
         for key, data in tables.items():
             symbol = f'ps5_{name}_{key}'
             with (directory / f'{key}.bin').open('xb') as payload:

@@ -460,6 +460,13 @@ def assembly_sources(headers, span_data):
             *(h.with_name('resume_data.s') for h in headers if h.name == 'resumes.hpp')]
 
 
+def resume_link_flags(objects):
+    # Keep the pointer-free tables read-only, even across multiple images.
+    if any(obj.name == 'resume_data.o' for obj in objects):
+        return ['-Wl,-segprot,__PS5_RESUME,r,r']
+    return []
+
+
 def verify_spans(span_data):
     for payload in span_data:
         private(payload.source, directory=False)
@@ -634,7 +641,7 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
     link = link.copy()
     link[link.index('-o') + 1] = str(worker)
     index = link.index('-o')
-    link[index:index] = list(map(str, objects))
+    link[index:index] = [*map(str, objects), *resume_link_flags(objects)]
     if audit:
         audit.link(link, build)
     else:
