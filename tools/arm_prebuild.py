@@ -242,6 +242,7 @@ def compact_heads(blocks, graphs):
         if len(component) > 1 or pc in edges[pc]:
             shape = tuple(sorted(len(blocks[node]) for node in component))
             cycles.append((shape, component))
+    del parents, order, seen
 
     # Preserve distinct loops even when they are large. Bound duplication
     # for recurring block lengths. This is a cost estimate, never evidence
