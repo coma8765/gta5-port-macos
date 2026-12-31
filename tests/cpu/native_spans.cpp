@@ -1,5 +1,6 @@
 // Standalone synthetic native dispatch. No JIT or reference fallback.
 #include "cpu/arm_native.hpp"
+#include "cpu/native_threads.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -142,6 +143,69 @@ int main() try {
     memory.protect(data,4096,6);
     check(run(10,4) == 2 && r[4] == data+64 && r[1] == 39, "resume without second PUSH");
     r[4] = r[5] = data+56;
+
+    // Compare a full block with one-instruction resumes, which bypass all
+    // grouped operands. Include the refused instruction in the reference run.
+    auto resume = [&](unsigned budget, uint64_t service = 0) {
+        return run(0, pc-code, budget, service);
+    };
+    auto compare = [&](unsigned which, uint64_t base, unsigned retired, unsigned end) {
+        pc = code + which * 32;
+        r[7] = base;
+        const auto initial = std::to_array(r);
+        const auto status = flags;
+        std::array<uint8_t,8192> before, expected;
+        std::copy_n(host, before.size(), before.begin());
+        for (unsigned i = 0; i < retired; ++i) check(resume(1) == 1, "checked data step");
+        check(pc == code + which * 32 + end, "checked data PC");
+        if (dispatch.lookup(pc)) check(!resume(1), "checked data refusal");
+        const auto next = pc;
+        const auto regs = std::to_array(r);
+        const auto result = flags;
+        std::copy_n(host, expected.size(), expected.begin());
+        std::copy(before.begin(), before.end(), host);
+        std::copy(initial.begin(), initial.end(), r);
+        flags = status;
+        const auto charges = dispatch.charges;
+        check(run(which) == retired && dispatch.charges == charges + retired && pc == next &&
+              flags == result && regs == std::to_array(r) &&
+              std::equal(expected.begin(), expected.end(), host), "data span differential");
+    };
+    dispatch.data_offsets = true;
+    const uint64_t seed = 0x1122334455667788ULL;
+    std::memcpy(host, &seed, sizeof(seed));
+    compare(16, data+4094, 5, 13);  // unaligned INC straddles pages
+    memory.map(data+12288,4096,6);
+    compare(16, data+8188, 3, 7);  // second pair in a hole
+    memory.protect(data,4096,4);
+    compare(17, data+4088, 5, 14);  // read-only prefix, writable tail
+    compare(17, data+128, 3, 8);    // no write upgrade
+    memory.protect(data,4096,6);
+    r[6] = data+128;
+    r[3] = 0x12345678;
+    compare(19, r[6], 4, 9);
+    check(r[0] != r[3] && r[1] == r[3], "aliased store order");
+    compare(20, UINT64_MAX, 3, 15);
+    check(r[0] == word(0) && r[1] == word(4), "wrapped base");
+    compare(21, data, 3, 7);
+    check(r[0] == word(0) && r[1] == word(128), "partial base replacement");
+    for (auto target : {data+128, data+8192}) {
+        std::memcpy(host, &target, sizeof(target));
+        const bool hole = target == data+8192;
+        compare(18, data, hole ? 2 : 4, hole ? 6 : 11);
+        check(r[7] == target, "pointer replacement");
+    }
+
+    // Hand the exact fault PC back to the owner. INC makes replay visible.
+    const auto prior = word(4092);
+    memory.fence_gpu_pages(std::array{GpuWriteRange{data+4096,1}});
+    arm_native::Worker worker;
+    auto fault = [&] { compare(16, data+4092, 3, 7); };
+    worker.invoke(fault);
+    memory.release_gpu_pages();
+    const auto charges = dispatch.charges;
+    check(!resume(2,pc) && resume(2) == 2 && dispatch.charges == charges+2 && pc == code+16*32+13 &&
+          word(4092) == prior+1 && word(4096) == prior+1, "data resume replayed prefix");
     memory.discard_unpublished(data,8192);
     memory.map(data,8192,5);
     check(run(8) == 0 && run(9) == 0, "stack remapped as executable");
