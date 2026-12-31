@@ -1138,7 +1138,7 @@ Event Session::run_dt_init(Event event, std::span<const Trap> traps,
         if (!returned_intent || event.exit.state.rax)
             throw std::runtime_error("video_out_requires_game_intent");
         auto open = [&](const cpu::Registers& before) {
-            return video_out.open(before.rdi, before.rsi, before.rdx, before.rcx);
+            return video_out.open(before.rdi, before.rsi, before.rdx, before.rcx, &engine.memory());
         };
         if (!platform_call(*main.video, services::video_out_binding, open,
                            "invalid_video_out_call", "invalid_video_out_return")) return event;

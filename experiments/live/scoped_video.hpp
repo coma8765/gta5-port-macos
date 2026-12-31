@@ -205,7 +205,7 @@ public:
     uint64_t dispatch(cpu::Engine& engine, const services::ScopedMap& mappings,
                       std::string_view nid, const cpu::Registers& r, bool flip_pending = false) {
         auto& memory = engine.memory();
-        if (nid == services::video_out_open_nid) return port.open(r.rdi, r.rsi, r.rdx, r.rcx);
+        if (nid == services::video_out_open_nid) return port.open(r.rdi, r.rsi, r.rdx, r.rcx, &memory);
         // AnyPS5 7251c7a8 libSceVideoOut/src/{Output,VideoOutDriver}.cpp
         // and core/libs/SceTypes.hpp. Only the virtual primary port exists.
         const auto& [output_status, close, flip_status, unregister_buffers, wait_vblank] = scoped_video_nids;
