@@ -54,13 +54,20 @@ class StaticReference(unittest.TestCase):
         self.assertEqual(ref.compare(self.options)['status'], 'match')
         with self.assertRaises(FileExistsError):
             self.record(self.left)
-        for name in ('spans.bin', 'span_data.s', 'entries.o'):
+        for name in ('spans.bin', 'span_data.s', 'spans.o', 'entries.o'):
             path = self.root / name
             data = path.read_bytes()
             path.write_bytes(data[:-1])
             with self.assertRaisesRegex(ref.Difference, 'retained (span|entries)'):
                 self.record(self.root / ('corrupt-' + name), self.root)
             path.write_bytes(data)
+        obj = self.root / 'spans.o'
+        data = obj.read_bytes()
+        for i in (312, 320, 328, 336, 340, data.index(b'_ps5_spans_')):
+            obj.write_bytes(data[:i] + bytes([data[i] ^ 1]) + data[i+1:])
+            with self.assertRaisesRegex(ref.Difference, 'retained span descriptors'):
+                self.record(self.root / f'corrupt-span-{i}', self.root)
+        obj.write_bytes(data)
         obj = self.root / 'entries.o'
         data = obj.read_bytes()
         for key, offset in [('pc', 312), ('addend', 320), ('target', data.index(b'ERNS1_7MachineE'))]:
@@ -69,7 +76,7 @@ class StaticReference(unittest.TestCase):
                 self.record(self.root / ('corrupt-' + key), self.root)
         obj.write_bytes(data)
         owner = self.root / 'program.hpp'
-        owner.write_text(owner.read_text().replace('  {0x', '  {0y', 1))
+        owner.write_text(owner.read_text().replace('_ps5_spans', '_ps5_wrong', 1))
         with self.assertRaisesRegex(ref.Difference, 'retained owner'):
             self.record(self.root / 'corrupt', self.root)
 

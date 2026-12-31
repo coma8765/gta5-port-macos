@@ -203,7 +203,19 @@ objects, worker identity and strict signatures. On a thin, unstripped Darwin arm
 executable it reads the actual Program extents, resolves rebases with
 `dyld_info` and uses final Mach-O symbols to identify functions. It compares
 ordered span PCs, lengths and bytes and every entry PC and resolved block
-or image resume handler. Unknown layouts fail closed.
+or image resume handler. For packed span bytes it verifies every pointer
+against the payload symbol for the guest image plus the sum of its preceding
+span lengths. This detects a wrong binding even when two images have
+identical bytes. Unknown layouts fail closed.
+
+For the [descriptor comparison](https://github.com/coma8765/gta5-port-macos/issues/1651),
+use the parent and candidate of that change, both with linked entries.
+Keep the scheduler and resume layout identical. Follow the same two-build
+procedure above without the historical instrumentation patch. The signed
+checker requires identical payloads and entry objects, and checks that the
+candidate links the generated `spans.o` immediately after `program.o`.
+Only the control owner can use the old evaluation budget, derived from the
+verified span count. Run the candidate checker on the pair.
 
 The [paired runner](../../.github/signed_workers.py) uses the exclusive
 lease and the cold host gates for each launch. Results list control then

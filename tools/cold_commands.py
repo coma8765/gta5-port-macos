@@ -6,7 +6,6 @@ import re
 import shlex
 import subprocess
 
-import arm_spans
 from arm_prebuild import ROOT, recipe
 
 SOURCE = ROOT / 'src/cpu/arm_native.cpp'
@@ -174,7 +173,7 @@ def relocate(original, build):
     return recipe(build)
 
 
-def check_compile(approved, command, header, *, span_count=0):
+def check_compile(approved, command, header):
     cc, _, macro = approved
     expected = cc.copy()
     if header.name in ('span_data.s', 'resume_data.s'):
@@ -183,8 +182,6 @@ def check_compile(approved, command, header, *, span_count=0):
     else:
         expected[cc.index(macro)] = f'-DPS5_ARM_NATIVE_HEADER="{header}"'
     expected[cc.index('-o') + 1] = str(header.with_suffix('.o'))
-    if header.name == 'program.hpp':
-        expected.extend(arm_spans.owner_flags(span_count))
     require(list(map(str, command)) == expected)
     return expected
 

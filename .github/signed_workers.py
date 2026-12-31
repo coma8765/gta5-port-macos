@@ -1,9 +1,11 @@
 """Compare two trusted, completed private cold attempts. Emit aggregates only."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import statistics
 import struct
 import subprocess
@@ -18,7 +20,35 @@ import reference_replay as replay
 import skip_draw
 
 
-def producers(result, receipt, warm):
+def descriptor_link(rows, link, stage, build):
+    # The serialized receipt is sorted by name, and parallel compiler launches
+    # do not preserve link order. Check the entire object inventory in place.
+    worker = stage / 'ps5_live'
+    inventory = {str(stage / name) for name in rows if name.endswith('.o')}
+    check(all(row['origin'] == 'assemble' for name, row in rows.items() if Path(name).name == 'resume_data.o'))
+    start = link.index(str(stage / 'program.o'))
+    objects = link[start:start + len(inventory)]
+    check(set(objects) == inventory and objects[1] == str(stage / 'spans.o')
+          and objects[-1] == str(stage / 'entries.o'))
+    check(all(link.count(obj) == 1 for obj in inventory))
+    # Replay the audit's exact recipe, including any inventory-dependent
+    # protections after the final object. Never classify options as objects.
+    if build is not None:
+        path = build / cold.cold_commands.LINK
+        generic = json.loads((build.parent / 'generic.json').read_bytes())
+        raw = path.read_bytes()
+        check(hashlib.sha256(raw).hexdigest() == generic['files'][str(cold.cold_commands.LINK)])
+        recipe = shlex.split(raw.decode())
+    else:
+        # Standalone receipts only expose the generated part of the recipe.
+        output = link.index('-o')
+        check(not any('-segprot' in arg for arg in link[:start] + link[output+2:]))
+        recipe = ['-o', 'ps5_live']
+        link = link[start:output+2]
+    cold.cold_commands.check_link((None, recipe, None), link, list(map(Path, objects)), worker)
+
+
+def producers(result, receipt, warm, *, build=None):
     rows = receipt['inputs']
     extracted = {k: v for k, v in rows.items() if v['origin'] == 'extract'}
     check(result['helper']['cache_hit'] is False and result['warm']['cache_hit'] is True
@@ -29,11 +59,11 @@ def producers(result, receipt, warm):
     # Only the owner and metadata are allowed to change. Compare every
     # independently compiled executable unit and all resume data.
     common = {k: v for k, v in rows.items() if Path(k).name not in (
-        'program.hpp', 'program.o', 'spans.inc', 'entries.inc', 'entries.o',
+        'program.hpp', 'program.o', 'spans.inc', 'entries.inc', 'entries.o', 'spans.o',
         'spans.bin', 'span_data.s', 'span_data.o', 'ps5_live')}
     check(rows['program.o']['origin'] == 'compile' and rows['ps5_live']['origin'] == 'link')
     # Recovered files cannot satisfy a cold attempt. Each object must
-    # have a fresh producer, including the directly generated entry object.
+    # have a fresh producer, including both directly generated tables.
     outputs = [Path(cmd[cmd.index('-o') + 1]) for cmd in receipt['commands'] if '-o' in cmd]
     stage, = {path.parent for path in outputs if path.name == 'ps5_live'}
     produced = [str(path.relative_to(stage)) for path in outputs]
@@ -41,24 +71,37 @@ def producers(result, receipt, warm):
         k for k, row in rows.items() if row['origin'] in ('link', 'compile', 'assemble')})
     check(all([arg for arg in cmd if arg.startswith('-O')] == ['-O3'] and '--no-default-config' in cmd
               for cmd in receipt['commands'] if '-o' in cmd))
-    check('entries.o' not in rows or rows['entries.o']['origin'] == 'generate')
+    direct = [name for name in ('spans.o', 'entries.o') if name in rows]
+    check(all(rows[k]['origin'] == 'generate' for k in direct))
     check(all(row['origin'] in ('compile', 'assemble') for k, row in rows.items()
-              if k.endswith('.o') and k != 'entries.o'))
+              if k.endswith('.o') and k not in direct))
+    if 'spans.o' in direct:
+        link, = [cmd for cmd in receipt['commands'] if '-o' in cmd and
+                 cmd[cmd.index('-o') + 1] == str(stage / 'ps5_live')]
+        check(direct == ['spans.o', 'entries.o'] and not any(k.endswith('spans.inc') for k in rows))
+        descriptor_link(rows, link, stage, build)
     return common
 
 
 def common_build(freeze, production, commands):
     # The frozen paths are absolute and necessarily differ across checkouts.
-    # Limit exceptions to files changed by the two metadata PRs.
+    # Limit exceptions to the metadata generators and their auditors.
     root, = [Path(p).parents[1] for p in freeze['compiler'] if p.endswith('/tools/arm_prebuild.py')]
     sources = {str(Path(p).relative_to(root)): digest for p, digest in freeze['compiler'].items()}
-    for name in ('arm_entries', 'arm_native', 'arm_prebuild', 'arm_spans', 'cold_audit', 'cold_commands',
-                 'reference_static', 'test_arm_reference_static', 'test_cold_audit', 'test_cold_commands'):
+    for name in ('arm_entries', 'arm_native', 'arm_object', 'arm_prebuild', 'arm_spans', 'cold_audit', 'cold_commands',
+                 'linked_program', 'reference_static', 'test_arm_reference_static', 'test_cold_audit', 'test_cold_commands'):
         sources.pop('tools/' + name + '.py', None)
+    for name in ('signed_workers', 'test_cold_benchmark'):
+        sources.pop('.github/' + name + '.py', None)
     deps = {row['path']: row['sha256'] for row in freeze['generic'].values() if row['path'].startswith('deps/')}
     check('src/cpu/arm_native.cpp' in sources and 'tools/arm_resume.py' in sources
           and {'deps/fex/lib/libFEXCore.a', 'deps/unicorn/lib/libunicorn.a'} <= deps.keys())
-    steps = [arg for cmd in commands for arg in cmd if arg.startswith('-fconstexpr-steps=')]
+    steps = []
+    for cmd in commands:
+        for arg in cmd:
+            if arg.startswith('-fconstexpr-steps='):
+                check('-o' in cmd and Path(cmd[cmd.index('-o') + 1]).name == 'program.o')
+                steps.append(arg)
     return dict(sources=sources, deps=deps, jobs=production['compile_cpu_limit'], steps=steps)
 
 
@@ -76,7 +119,7 @@ def audit(folder):
     clock = read('clock.json')
     check(clock['stop_ns'] - clock['start_ns'] == result['outer_ns'] == sum(result['stages_ns'].values()))
     receipt, warm = read('build/cold.json'), read('build/warm.json')
-    common = producers(result, receipt, warm)
+    common = producers(result, receipt, warm, build=folder / 'build')
     rows = receipt['inputs']
     counts = result['inventory']
     check(counts['decoded'] >= counts['lowered'] > 0 and
@@ -85,9 +128,14 @@ def audit(folder):
     check(warm['commands'][1][-1] == worker['path'])
     check(worker == cold.cold_audit.verify(folder / 'build', worker['key'], worker['path'] + '\n',
                                             receipt['signed_sha256']))
+    build = common_build(freeze, result['production'], receipt['commands'])
+    # The descriptor-only comparison also requires identical entry and payload objects.
+    payloads = {k: v for k, v in rows.items() if Path(k).name in
+                ('entries.o', 'spans.bin', 'span_data.s', 'span_data.o')}
     return dict(worker=worker, revision=freeze['revision'], linked='entries.o' in rows,
+                descriptors='spans.o' in rows, payloads=payloads, steps=build.pop('steps'),
                 evidence=dict(selected=clock['selected'], inventory=counts, common=common,
-                              build=common_build(freeze, result['production'], receipt['commands']),
+                              build=build,
                               **{k: freeze[k] for k in ('inputs', 'hardware', 'toolchain', 'sdk',
                                                         'python', 'policy', 'profile')}))
 
@@ -95,12 +143,21 @@ def audit(folder):
 def ready(control, candidate, source):
     a, b = audit(control), audit(candidate)
     check(a['evidence']['profile'] in ('animal-well', 'pathless'))
-    check(not a['linked'] and b['linked'] and a['revision'] != b['revision']
-          and a['worker']['inode'] != b['worker']['inode'] and a['evidence'] == b['evidence'])
+    check(not a['descriptors'] and b['linked'] and a['linked'] == b['descriptors']
+          and a['revision'] != b['revision'] and a['worker']['inode'] != b['worker']['inode']
+          and a['evidence'] == b['evidence'])
+    if b['descriptors']:
+        check(not b['steps'] and a['payloads'] == b['payloads'])
+    else:
+        check(a['steps'] == b['steps'])
     evidence = a['evidence']
     check(cold.snapshot(source) == evidence['inputs'])
     workers = [Path(side['worker']['path']) for side in (a, b)]
-    counts = linked_program.compare(*workers)
+    counts = linked_program.compare(*workers, linked_spans=b['descriptors'])
+    if b['descriptors']:
+        # Only the pre-#1651 owner used the finite #1642 evaluation budget.
+        budget = min(32 * counts['spans'], (1 << 32) - 1)
+        check(a['steps'] == ([f'-fconstexpr-steps={budget}'] if budget > 1 << 20 else []))
     check(counts['entries'] == evidence['inventory']['lowered'])
     counts['checked'] = evidence['inventory']['decoded'] - counts['entries']
     return workers, evidence, counts

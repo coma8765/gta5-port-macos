@@ -421,7 +421,7 @@ class LibraryInputs(unittest.TestCase):
         self.assertFalse((self.root / '1/resumes.hpp').exists())
         self.assertFalse((self.root / '1/resume_data.s').exists())
         self.assertEqual(list((self.root / '1').glob('*.bin')), [])
-        self.assertEqual((self.root / '1/spans.inc').read_bytes(), b'')
+        self.assertFalse((self.root / '1/spans.inc').exists())
         self.assertIn(f"library_{images[0].base},", header.read_text())
         digest = ','.join(map(str, hashlib.sha256(code).digest()))
         self.assertIn(digest, (self.root / '1/program.hpp').read_text())

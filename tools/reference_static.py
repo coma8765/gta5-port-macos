@@ -170,7 +170,7 @@ def snapshot(image, directory, *, main, retained=None, extractor=None):
 
 def check_entries(path, base, blocks, compact):
     """Resolve each retained unsigned relocation independently of the writer."""
-    import arm_entries
+    import arm_object
     count = sum(map(len, blocks.values()))
     check(path.stat().st_size >= 312, 'retained entries differ')
     with path.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as obj:
@@ -184,7 +184,7 @@ def check_entries(path, base, blocks, compact):
         require(data == 312 and alignment == 3 and rows == count and relocs == data + 16 * count)
         require(symbols == relocs + 8 * count and strings == symbols + 16 * total and
                 strings + length == len(obj) and total > 1)
-        require(obj[:data] == arm_entries.prefix(count, total, length))
+        require(obj[:data] == arm_object.prefix(count, 16, total, length))
         require(obj[strings:strings+14] == b'\0_ps5_entries\0')
         require(struct.unpack_from('<IBBHQ', obj, symbols) == (1, 0x1f, 1, 0, 0))
         index = 0
@@ -203,10 +203,35 @@ def check_entries(path, base, blocks, compact):
                 index += 1
 
 
+def check_spans(path, symbol, spans):
+    """Check the retained single-image rows against discovery, including every addend."""
+    import arm_object
+
+    def require(condition):
+        check(condition, 'retained span descriptors differ')
+
+    count = len(spans)
+    names = b'\0_ps5_spans\0_' + symbol.encode('ascii') + b'\0'
+    names += bytes(-len(names) % 8)
+    header = arm_object.prefix(count, 24, 2, len(names))
+    reloc = len(header) + 24 * count
+    symbols = reloc + 8 * count
+    require(path.stat().st_size == symbols + 32 + len(names))
+    with path.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as obj:
+        require(obj[:len(header)] == header and obj[symbols+32:] == names)
+        require(struct.unpack_from('<IBBHQ', obj, symbols) == (1, 0x1f, 1, 0, 0))
+        require(struct.unpack_from('<IBBHQ', obj, symbols + 16) == (12, 1, 0, 0, 0))
+        offset = 0
+        for i, (pc, data) in enumerate(spans):
+            require(struct.unpack_from('<3Q', obj, len(header) + 24*i) == (pc, offset, len(data)))
+            require(struct.unpack_from('<II', obj, reloc + 8*(count-i-1)) == (24*i + 8, 0x0e000001))
+            offset += len(data)
+
+
 def check_owner(root, base, blocks, spans, compact, entries):
     """Optional exact pin of an existing single-image control before comparing layouts."""
     import arm_entries
-    from fex_regions_aot import literal
+    import arm_spans
 
     with (root / 'program.hpp').open('r') as owner:
         def expect(line):
@@ -218,13 +243,13 @@ def check_owner(root, base, blocks, spans, compact, entries):
         check((root / 'span_data.s').read_text() ==
               f'.section __DATA_CONST,__const\n.private_extern _{symbol}\n_{symbol}:\n.incbin "spans.bin"\n',
               'retained span assembly differs')
-        expect('static constexpr Span spans[] = {')
+        check_spans(root / 'spans.o', symbol, spans)
         with (root / 'spans.bin').open('rb') as payload:
-            for pc, data in spans:
-                expect(f'  {{{literal(pc)}, {{{symbol}+{payload.tell()}, {len(data)}}}}},')
+            for _, data in spans:
                 check(payload.read(len(data)) == data, 'retained span bytes differ')
             check(not payload.read(1), 'extra retained span bytes')
-        expect('};')
+        for line in arm_spans.declaration(len(spans)).splitlines():
+            expect(line)
         for line in arm_entries.declaration(sum(map(len, blocks.values()))).splitlines():
             expect(line)
         for line in entries.callback_lines():
@@ -282,7 +307,7 @@ def capture(args):
             manifest['images'].append(result)
         if args.retained:
             manifest['retained'] = {p.name: pre.digest(p) for p in sorted(args.retained.iterdir())
-                                    if p.suffix in ('.bin', '.hpp', '.s') or p.name == 'entries.o'}
+                                    if p.suffix in ('.bin', '.hpp', '.s') or p.name in ('spans.o', 'entries.o')}
     with (root / 'manifest.json').open('x') as out:
         json.dump(manifest, out, indent=2)
     return summary(manifest)

@@ -38,7 +38,7 @@ def main(build, fixture):
             cold.check(min(production[k] for k in ('worker_bytes', 'peak_rss_bytes', 'assembly_ns')) > 0)
             receipt, warm = [json.loads((folder / 'build' / name).read_bytes())
                              for name in ('cold.json', 'warm.json')]
-            signed_workers.producers(report, receipt, warm)
+            signed_workers.producers(report, receipt, warm, build=folder / 'build')
             worker = json.loads((folder / 'worker.json').read_bytes())
             linked = signed_workers.linked_program.inventory(Path(worker['path']))
             cold.check(linked['entries'] == inventory['lowered'])

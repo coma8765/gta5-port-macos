@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 import arm_entries
 import arm_native
+import arm_object
 import arm_prebuild as pre
 import arm_spans
 import linked_program
@@ -87,14 +88,16 @@ class LinkedSpans(unittest.TestCase):
                 self.expected.append((pc, len(data), data.hex(), f'ps5_spans_{base}+{offset}'))
                 offset += len(data)
         main = images[0][0]
-        headers, payloads, digest = pre.generate_images(
+        headers, payloads, digests = pre.generate_images(
             root / 'program.hpp', root / 'image', main, main, False, (), {}, libraries)
-        self.assertEqual(pre.digest(root / 'entries.o'), digest)
+        self.assertEqual(digests, {n: pre.digest(root / n) for n in ('spans.o', 'entries.o')})
+        self.assertFalse(list(root.rglob('spans.inc')))
         self.assertEqual(sum(p.count for p in payloads), len(self.expected))
         self.assertFalse(list(root.rglob('entries.inc')))
         for path in root.rglob('program.hpp'):
             self.assertNotIn('static constexpr uint8_t', path.read_text())
             self.assertNotIn('Entry entries[]', path.read_text())
+            self.assertNotIn('Span spans[]', path.read_text())
         return root, headers, payloads
 
     def check_resume_segment(self, worker, payloads, symbols):
@@ -119,13 +122,13 @@ class LinkedSpans(unittest.TestCase):
                 start = locate(int(line.split()[0], 16), len(expected))
                 self.assertEqual(data[start:start+len(expected)], expected)
 
-    def check_link(self, images, *, negatives=False):
+    def check_link(self, images, *, negatives=False, swap_libraries=False):
         root, headers, payloads = self.generate(images)
         sources = pre.assembly_sources(headers, payloads)
         pre.verify_spans(payloads)
         sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
         compiler = ['/usr/bin/c++', '-isysroot', sdk]
-        objects = [root / 'entries.o']
+        objects = [root / 'spans.o']
         for source in sources:
             obj = source.with_suffix('.o')
             subprocess.run([*compiler, '-c', source.name, '-o', obj], cwd=source.parent, check=True)
@@ -182,15 +185,21 @@ class LinkedSpans(unittest.TestCase):
         if tables:
             (root / 'tables.cpp').write_text('#include "arm_native.hpp"\nnamespace ps5::cpu::arm_native {\n'
                                             + '\n'.join(tables) + '\n}\n')
-            objects.append(root / 'tables.cpp')
+            objects.insert(1, root / 'tables.cpp')
         expected = ', '.join(f'{{{pc}ULL, {name}}}' for pc, name in rows)
         source = PROBE.replace('PAYLOAD_POINTERS', pointers).replace('EXPECTED_ROWS', expected)
         source = source.replace('TABLE_CHECKS', '\n'.join(checks))
         source = source.replace('TARGET_IDS', ', '.join(str(targets[name]) for _, name in rows))
         (root / 'read.cpp').write_text(source.replace('DEFINITIONS', '\n'.join(definitions)))
         compile_args = [*compiler, '-std=c++20', '-O3', '-I', ROOT / 'src/cpu', '-I', ROOT / 'include']
-        subprocess.run([*compile_args, 'read.cpp', *objects, *pre.resume_link_flags(objects), '-o', 'read'],
-                       cwd=root, check=True)
+        subprocess.run([*compile_args, '-c', 'read.cpp', '-o', 'read.o'], cwd=root, check=True)
+        self.assertTrue(arm_spans.verify_layout(root / 'read.o'))
+        objects.append(root / 'entries.o')
+        link = [*compile_args, 'read.o', *objects, *pre.resume_link_flags(objects), '-o']
+        subprocess.run([*link, 'read'], cwd=root, check=True)
+        sections = subprocess.check_output(['otool', '-l', root / 'read'], text=True)
+        self.assertNotIn('__mod_init_func', sections)
+        self.assertNotIn('__ps5_span', sections)
         # Only the data object requests a handler here. Missing generated
         # definitions must fail to link even without a C++ reference.
         (root / 'missing.cpp').write_text('int main() {}')
@@ -200,9 +209,10 @@ class LinkedSpans(unittest.TestCase):
         self.assertIn('Undefined symbols', missing.stderr)
         symbols = subprocess.check_output(['nm', '-m', root / 'read'], text=True).splitlines()
         self.check_resume_segment(root / 'read', payloads, symbols)
-        line, = [s for s in symbols if s.endswith(' _ps5_entries')]
-        self.assertIn('(__DATA_CONST,__const)', line)
-        self.assertIn('non-external', line)
+        for name in ('_ps5_entries', '_ps5_spans'):
+            line, = [s for s in symbols if s.endswith(' ' + name)]
+            self.assertIn('(__DATA_CONST,__const)', line)
+            self.assertIn('non-external', line)
         for payload in payloads:
             line, = [s for s in symbols if s.endswith(' _' + payload.symbol)]
             self.assertIn('(__DATA_CONST,__const)', line)
@@ -227,7 +237,7 @@ class LinkedSpans(unittest.TestCase):
                        '}', 'int main() {}']
             (root / 'control.cpp').write_text('\n'.join(program))
             subprocess.run([*compile_args, 'control.cpp', '-o', 'control'], cwd=root, check=True)
-            return linked_program.compare(root / 'control', root / 'read')
+            return linked_program.compare(root / 'control', root / 'read', linked_spans=True)
 
         rows = sorted(self.rows)
         self.assertEqual(control(self.expected, rows), dict(
@@ -238,6 +248,12 @@ class LinkedSpans(unittest.TestCase):
             self.assertNotEqual(changed, self.expected)
             with self.assertRaisesRegex(ValueError, 'differs at text'):
                 control(changed, rows)
+            with self.assertRaisesRegex(ValueError, 'differs at spans'):
+                control(self.expected[:-1], rows)
+            with self.assertRaisesRegex(ValueError, 'differs at text'):
+                control([(pc + 1, size, data, ptr), *self.expected[1:]], rows)
+            with self.assertRaisesRegex(ValueError, 'differs at span_bytes'):
+                control([(pc, size - 1, data[:-2], ptr), *self.expected[1:]], rows)
             wrong = [(rows[0][0], rows[-1][1]), *rows[1:]]
             self.assertNotEqual(wrong, rows)
             with self.assertRaisesRegex(ValueError, 'differs at code'):
@@ -245,30 +261,68 @@ class LinkedSpans(unittest.TestCase):
             for bad in (rows[:-1], rows + [(rows[-1][0] + 1, rows[-1][1])]):
                 with self.assertRaisesRegex(ValueError, 'differs at entries'):
                     control(self.expected, bad)
+        if swap_libraries:
+            # Swap the two identical library payloads. The byte digest is
+            # unchanged, but the signed reader must reject both bindings.
+            obj = root / 'spans.o'
+            data = obj.read_bytes()
+            a, b = [p.symbol.encode() for p in payloads[1:]]
+            self.assertEqual(len(a), len(b))
+            obj.write_bytes(data.replace(a, b'!'*len(a)).replace(b, a).replace(b'!'*len(a), b))
+            subprocess.run([*link, 'swapped'], cwd=root, check=True)
+            with self.assertRaises(ValueError):
+                linked_program.inventory(root / 'swapped')
         return payloads
 
-    def test_large_constant_span_table(self):
-        # Apple Clang 21 exhausts its default constexpr budget at row 174,763.
-        # Compile an actual constant initializer, without depending on failure
-        # or diagnostic wording in other compiler versions.
-        count = 180_000
+    def test_large_linked_span_table_and_layout_probe(self):
+        count = 410_649
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
+            table = arm_spans.Table()
+            table.add(root, 4096, count*2, [(4096 + 2*i, b'X') for i in range(count)])
+            table.write(root / 'spans.o')
             sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
-            with (root / 'large.cpp').open('w') as out:
-                print('#include "arm_native.hpp"', file=out)
-                print('using namespace ps5::cpu::arm_native;', file=out)
-                print(f'extern "C" const uint8_t ps5_spans_4096[{count}];', file=out)
-                print('static constexpr Span spans[] = {', file=out)
-                for i in range(count):
-                    print(f'  {{{4096 + 2*i}ULL, {{ps5_spans_4096+{i}, 1}}}},', file=out)
-                print('};', file=out)
-                print(f'static_assert(spans[{count-1}].bytes.data() == ps5_spans_4096+{count-1});', file=out)
-                print('const Span* get() { return spans; }', file=out)
-            subprocess.run(['/usr/bin/c++', '-isysroot', sdk, '-std=c++20', '-O3',
-                            '-I', ROOT / 'src/cpu', '-I', ROOT / 'include',
-                            '-c', 'large.cpp', '-o', 'large.o', *arm_spans.owner_flags(count)],
-                           cwd=root, check=True)
+            compiler = ['/usr/bin/c++', '-isysroot', sdk]
+            source = arm_spans.declaration(count)
+            self.assertLess(len(source), 1024)
+            (root / 'large.cpp').write_text('#include "arm_native.hpp"\nusing namespace ps5::cpu::arm_native;\n'
+                + source + """
+extern "C" const uint8_t ps5_spans_4096[];
+int main() {
+    for (size_t i = 0; i < std::size(spans); ++i) {
+        if (spans[i].pc != 4096 + 2*i || spans[i].bytes.size() != 1 ||
+            spans[i].bytes.data() != ps5_spans_4096 + i || spans[i].bytes[0] != 'X') return 1;
+    }
+}
+""")
+            subprocess.run([*compiler, '-std=c++20', '-O3', '-I', ROOT / 'src/cpu', '-I', ROOT / 'include',
+                            '-c', 'large.cpp', '-o', 'large.o'], cwd=root, check=True)
+            owner = root / 'large.o'
+            self.assertTrue(arm_spans.verify_layout(owner))
+            data = owner.read_bytes()
+            probe = struct.pack('<3Q', 123, 3, 5)
+            for wrong in (data.replace(probe, struct.pack('<3Q', 123, 5, 3)),
+                          data.replace(b'_ps5_span_probe_bytes', b'_ps5_span_probe_other'),
+                          data.replace(b'__ps5_span', b'__bad_span')):
+                (root / 'wrong.o').write_bytes(wrong)
+                self.assertFalse(arm_spans.verify_layout(root / 'wrong.o'))
+            subprocess.run([*compiler, 'large.o', 'spans.o', 'span_data.s', '-o', 'read'], cwd=root, check=True)
+            subprocess.run([root / 'read'], check=True)
+
+    def test_span_bounds(self):
+        for spans in ([], [(0, b'x')], [(1, b'')], [(2, b'xx')], [(2, b'x'), (1, b'x')],
+                      [(1, b'xx'), (2, b'x')]):
+            with TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+                arm_spans.Table().add(Path(tmp), 1, 2, spans)
+        with TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, 'overlapping span images'):
+            root = Path(tmp)
+            (root / 'other').mkdir()
+            table = arm_spans.Table()
+            table.add(root, 1, 2, [(1, b'x')])
+            table.add(root / 'other', 2, 1, [(2, b'x')])
+            table.write(root / 'spans.o')
+        with self.assertRaises(ValueError):
+            arm_object.prefix((1 << 31) // 24 + 1, 24, 2, 32)
 
     def test_gaps_and_no_resume(self):
         payload, = self.check_link([(4096, bytes.fromhex('eb 02 cc cc c3'))])
@@ -279,7 +333,7 @@ class LinkedSpans(unittest.TestCase):
         # The last native library ends exactly where the previous one starts.
         raw = bytes.fromhex('90 c3')
         payloads = self.check_link([(8192, bytes.fromhex('90 eb 00 c3')), (4098, raw),
-                                    (4096, raw), (4094, bytes.fromhex('0f 0b'))])
+                                    (4096, raw), (4094, bytes.fromhex('0f 0b'))], swap_libraries=True)
         self.assertEqual([p.base for p in payloads], [8192, 4098, 4096])
 
         self.assertIn((4096, 'r4096'), self.rows)
@@ -302,7 +356,7 @@ class LinkedSpans(unittest.TestCase):
             arm_entries.Table().add(1, 2, {1: block(1)}, {2})
         for count in (0, (1 << 27) + 1):
             with self.assertRaises(ValueError):
-                arm_entries.prefix(count, 2, 16)
+                arm_object.prefix(count, 16, 2, 16)
         table = arm_entries.Table()
         table.add(1, 2, {1: block(1)}, set())
         table.add(2, 1, {2: block(2)}, set())
@@ -351,7 +405,7 @@ class LinkedSpans(unittest.TestCase):
                     self.assertEqual(key, pre.fingerprint(root, recipe))
 
     def test_build_failure_never_publishes_partial_worker(self):
-        for failure in ('failed assembly', 'truncated', 'changed target'):
+        for failure in ('failed assembly', 'truncated', 'changed target', 'span target', 'span truncated', 'layout'):
             with self.subTest(failure=failure):
                 self.check_failure(failure)
 
@@ -372,9 +426,18 @@ class LinkedSpans(unittest.TestCase):
                     manifest.chmod(0o600)
                     return b'4096 4096'
                 self.assertEqual(reason, 'static_compile_failed')
+                if failure == 'layout':
+                    Path(command[command.index('-o') + 1]).write_bytes(b'invalid layout')
+                    return
                 if 'span_data.s' in command:
                     if failure == 'failed assembly':
                         raise pre.Failure(failure)
+                    if failure.startswith('span'):
+                        obj = cwd / 'spans.o'
+                        data = obj.read_bytes()
+                        obj.write_bytes(data[:-1] if failure == 'span truncated' else
+                                        data.replace(b'_ps5_spans_4096', b'_ps5_spans_4097'))
+                        return
                     obj = cwd / 'entries.o'
                     data = obj.read_bytes()
                     obj.write_bytes(data[:-1] if failure == 'truncated' else data.replace(b'b4096', b'b4098'))
@@ -384,6 +447,10 @@ class LinkedSpans(unittest.TestCase):
                     patch.object(pre, 'fingerprint', return_value='fixture'), \
                     patch.object(pre, 'available_memory', return_value=0):
                 reason = failure if failure == 'failed assembly' else 'invalid_static_entries'
+                if failure == 'layout':
+                    reason = 'unsupported_static_span_layout'
+                if failure.startswith('span'):
+                    reason = 'invalid_static_spans'
                 with self.assertRaisesRegex(pre.Failure, reason):
                     pre.prepare(build, build / 'fixture', {})
             lock, = (build / '.arm-static').iterdir()

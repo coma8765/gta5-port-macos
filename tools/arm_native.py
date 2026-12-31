@@ -459,31 +459,17 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, shortcuts=None,
         yield '#define PS5_ARM_DATA_OFFSETS 1'
     if units:
         units.stream = units.owner
-    payload = None
-    if units and units.table_directory is not None:
+    if linked:
         if spans:
-            import arm_spans
-            payload = arm_spans.write(units.table_directory, base, spans)
-            units.span_data.append(payload)
+            payload = units.span_data.add(units.table_directory, base, size, spans)
             yield f'extern "C" const uint8_t {payload.symbol}[{payload.size}];'
     else:
         # Standalone fixtures have no assembly step.
         for j, (_, data) in enumerate(spans):
             yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
-    if combined:
-        units.stream = units.spans
-    else:
         yield 'static constexpr Span spans[] = {'
-    offset = 0
-    for j, (pc, data) in enumerate(spans):
-        if payload:
-            yield f'  {{{literal(pc)}, {{{payload.symbol}+{offset}, {len(data)}}}}},'
-            offset += len(data)
-        else:
+        for j, (pc, _) in enumerate(spans):
             yield f'  {{{literal(pc)}, bytes_{j}}},'
-    if combined:
-        units.stream = units.owner
-    else:
         yield '};'
     if units:
         units.stream = units.shared

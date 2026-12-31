@@ -21,6 +21,7 @@ if __name__ == "__main__" and not find_spec("capstone"):
 
 import analyze_eboot as audit
 import arm_entries
+import arm_object
 import arm_native
 import arm_prebuild
 import arm_static
@@ -36,7 +37,7 @@ def program(code):
 
 def entry_pcs(root):
     obj = (root / "entries.o").read_bytes()
-    section = arm_entries.SECTION.unpack_from(obj, arm_entries.HEADER.size + arm_entries.SEGMENT.size)
+    section = arm_object.SECTION.unpack_from(obj, arm_object.HEADER.size + arm_object.SEGMENT.size)
     size, start = section[3:5]
     return [pc for pc, in arm_entries.ENTRY.iter_unpack(obj[start:start+size])]
 
@@ -145,10 +146,10 @@ class EbootAudit(unittest.TestCase):
         # Resolve the selected PCs in the combined Mach-O table. Each image
         # has its own resume symbol, even for identical instruction bytes.
         obj = (self.root / "entries.o").read_bytes()
-        section = arm_entries.HEADER.size + arm_entries.SEGMENT.size
-        data, _, relocs, count = arm_entries.SECTION.unpack_from(obj, section)[4:8]
+        section = arm_object.HEADER.size + arm_object.SEGMENT.size
+        data, _, relocs, count = arm_object.SECTION.unpack_from(obj, section)[4:8]
         # LC_BUILD_VERSION (24 bytes) precedes LC_SYMTAB.
-        symtab = section + arm_entries.SECTION.size + 24
+        symtab = section + arm_object.SECTION.size + 24
         symbols, total, strings, _ = struct.unpack_from("<4I", obj, symtab + 8)
         for index in range(count):
             pos = index * arm_entries.ENTRY.size
@@ -159,8 +160,8 @@ class EbootAudit(unittest.TestCase):
             self.assertEqual((offset, addend), (pos + arm_entries.RUN, 0))
             ordinal = flags & 0xffffff
             self.assertTrue(0 < ordinal < total)
-            self.assertEqual(flags, arm_entries.EXTERNAL_POINTER | ordinal)
-            name, *_ = arm_entries.SYMBOL.unpack_from(obj, symbols + ordinal * arm_entries.SYMBOL.size)
+            self.assertEqual(flags, arm_object.EXTERNAL_POINTER | ordinal)
+            name, *_ = arm_object.SYMBOL.unpack_from(obj, symbols + ordinal * arm_object.SYMBOL.size)
             target = expected.pop(pc)
             self.assertEqual(obj[strings+name:].split(b"\0", 1)[0],
                              f"__ZN3ps53cpu10arm_native{len(target)}{target}ERNS1_7MachineE".encode())
