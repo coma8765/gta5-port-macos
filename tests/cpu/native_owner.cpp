@@ -67,6 +67,9 @@ auto banks(Engine& cpu) {
 }
 
 void budget_cuts(Engine& cpu) {
+#if __has_include(<unicorn/x86-resident-dispatch.h>)
+    std::fprintf(stderr, "RESIDENT_AVAILABLE\n");
+#endif
     // Both fixtures start with ADD, XOR, SUB, JNZ, INT3. The trained
     // profile publishes only ADD. Never index a mid-byte PC or the trap.
     constexpr unsigned offsets[]{0,2,5,8};
@@ -107,9 +110,9 @@ void budget_cuts(Engine& cpu) {
     const auto child = seed(code+10, 1);
     for (auto* engine : {ref.get(), &cpu})
         check(engine->create(child) == 1, "worker slot");
-    auto resume = [&](unsigned id, Reason reason) {
-        const auto a = ref->run(id, 1, unlimited);
-        const auto b = cpu.run(id, 1, unlimited);
+    auto resume = [&](unsigned id, Reason reason, unsigned budget=1) {
+        const auto a = ref->run(id, budget, unlimited);
+        const auto b = cpu.run(id, budget, unlimited);
         check(a.reason == reason && observe(a) == observe(b) &&
               ref->double_arg(id) == cpu.double_arg(id), "worker continuation");
 #if __has_include(<unicorn/x86-resident-dispatch.h>)
@@ -119,6 +122,7 @@ void budget_cuts(Engine& cpu) {
 #endif
         check(!resident_thread_for_test(cpu, 1-id) && !resident_thread_for_test(*ref, id),
               "wrong register owner");
+        return b;
     };
     resume(1, Reason::service);
     for (auto* engine : {ref.get(), &cpu}) {
@@ -129,6 +133,37 @@ void budget_cuts(Engine& cpu) {
     resume(1, Reason::service);
     resume(0, Reason::service);
     resume(1, Reason::service);
+    if constexpr (loop_only) {
+        // The service overwrites just the low double. Keep the owner
+        // resident through its return and restore the worker's spilled YMM.
+        check(table.lookup(code+224) && table.lookup(code+235), "missing SIMD service entries");
+        for (unsigned id : {0,1}) {
+            auto initial = seed(code+224, 0);
+            initial.rsp += id*128;
+            initial.fs = initial.rdi = data+id*256;
+            initial.rax -= id;
+            Lanes input;
+            input.fill(uint8_t(0x31+id));
+            for (auto* engine : {ref.get(), &cpu}) {
+                engine->reset_thread(id, initial);
+                engine->write(initial.rdi, input);
+                engine->write(initial.rdi+32, std::bit_cast<std::array<uint8_t,4>>(0x1f81u+id));
+            }
+        }
+        for (unsigned id : {1,0}) {
+            resume(id, Reason::service, 16);
+            for (auto* engine : {ref.get(), &cpu}) engine->set_double_result(id, 1.25+id);
+        }
+        for (unsigned id : {0,1}) {
+            const auto before = native_reference_paths(cpu);
+            const auto stack = resume(id, Reason::service, 16).state.rsp;
+            check(native_reference_paths(cpu) > before, "missing LAHF fallback");
+            std::array<uint8_t,36> expected{}, actual{};
+            ref->read(stack, expected);
+            cpu.read(stack, actual);
+            check(expected == actual, "service YMM or MXCSR mismatch");
+        }
+    }
     for (auto* engine : {ref.get(), &cpu}) {
         release_guest_host(*engine, 1);
         engine->reset_thread(1, child);
@@ -375,9 +410,9 @@ void benchmark(Engine& cpu) {
 int main(int argc, char** argv) try {
     auto cpu = native_arm64();
     const std::string_view mode = argc == 2 ? argv[1] : "";
-    // Only the bounded runtime enables the guard after its first submission.
-    if (mode == "--benchmark" || mode == "--guarded") enable_native_instruction_guard(*cpu);
     const bool split = mode == "--split", wrong = mode == "--wrong-image";
+    // Guard installation cannot authorize a mismatched image.
+    if (mode == "--benchmark" || wrong) enable_native_instruction_guard(*cpu);
     const bool patched = mode == "--patch-before-start", retry = mode == "--reprepare";
     if (loop_only && split) return 2;
     map_image(*cpu,split);
@@ -405,6 +440,7 @@ int main(int argc, char** argv) try {
         }
         throw std::runtime_error("unadmitted image dispatched");
     }
+    if (mode == "--guarded") enable_native_instruction_guard(*cpu);
     if (mode == "--benchmark") benchmark(*cpu);
     else if (mode == "--cuts") budget_cuts(*cpu);
     else if (argc == 1 || mode == "--guarded") verify(*cpu);

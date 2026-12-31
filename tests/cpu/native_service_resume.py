@@ -39,7 +39,22 @@ if compiled.returncode != 77:  # A single-program build has no compiled scalar f
     if scoped.returncode:
         sys.stderr.buffer.write(scoped.stderr[-4000:])
         scoped.check_returncode()
-    cases = scoped.stderr.split(b'scoped case=')[1:]
+    loop, *cases = scoped.stderr.split(b'scoped case=')
+    # Both owners run without the instruction guard and commit the same
+    # returns. Compare register counts after the guest dump and final spill.
+    def loop_rows(tag):
+        return [list(map(int, line.split()[1:])) for line in loop.splitlines() if line.startswith(tag)]
+
+    if loop_rows(b'ARM_SCOPED_RET ') != [[1, 0], [2, 1024], [3, 1024]] * 2:
+        raise RuntimeError('unmatched scoped service loops')
+    eager, lazy = loop_rows(b'ARM_BANKS ')[2::3]
+    if (eager[5:] != [0, 0] or lazy[5] < 1024 or not lazy[6] or
+            sum(lazy[1:3]) >= sum(eager[1:3]) or sum(lazy[3:5]) >= sum(eager[3:5])):
+        raise RuntimeError(f'expected fewer register transfers {eager=} {lazy=}')
+    before, after = loop_rows(b'FEX_FRAME ')[2::3]
+    if not before[1] or before[1:4] != after[1:4] or before[22:24] != after[22:24]:
+        raise RuntimeError('scoped bank changed guest work')
+
     if len(cases) != 12:
         raise RuntimeError('missing scoped return scenarios')
     for case, log in enumerate(cases):

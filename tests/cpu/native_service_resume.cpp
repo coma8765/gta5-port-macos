@@ -170,10 +170,12 @@ enum class Return { normal, refill, changed, invalid, unmapped, opcode, pending,
 
 // The import lives outside the generated program. The same scheduler quantum
 // must cover its C3, the generated caller and the next service boundary.
-auto scoped(Engine& cpu, Return test, bool offer) {
+auto scoped(Engine& cpu, Return test, bool offer, unsigned rounds = 1) {
     auto* native = native_service_text(cpu);
     if (native && test == Return::resident) enable_native_instruction_guard(cpu);
-    constexpr uint64_t service = 0x70000000, caller = code + 5, alias = sp - 4096 + (1 << 20);
+    constexpr uint64_t service = 0x70000000, alias = sp - 4096 + (1 << 20);
+    const auto entry = rounds > 1 ? code + 0x60 : code;
+    const auto caller = entry + 5;
     cpu.map(code - 4096, 12288, 5);
     cpu.map(service, 4096, 5);
     if (test == Return::refill) cpu.map(alias, 4096, 6);
@@ -192,9 +194,9 @@ auto scoped(Engine& cpu, Return test, bool offer) {
     cpu.write(data, seed);
     if (test == Return::worker) cpu.create({.rip=done, .rsp=sp+512});
     const auto id = cpu.create({.rip=code-4096, .rsp=sp, .fs=tls, .rax=5, .rdi=data,
-                                .rsi=data+1024, .rdx=1, .r8=code, .r9=47, .rbp=sp+128});
+                                .rsi=data+1024, .rdx=1, .rcx=rounds > 1 ? rounds : 0, .r8=entry, .r9=47, .rbp=sp+128});
     if (native) check(prepare_arm_session(cpu, Clock::now() + std::chrono::seconds(5)), "scoped admission");
-    check(cpu.run(id, 64, forever, code).reason == Reason::stopped, "scoped seed");
+    check(cpu.run(id, 64, forever, entry).reason == Reason::stopped, "scoped seed");
     const auto trap = cpu.run(id, 64, forever);
     check(trap.reason == Reason::service && trap.trap_pc == service && trap.state.rsp == sp-8,
           "missing scoped service");
@@ -218,13 +220,25 @@ auto scoped(Engine& cpu, Return test, bool offer) {
     if (test == Return::cancelled) cpu.cancel();
     if (test == Return::worker) {
         const auto other = cpu.run(0, 64, forever);
-        check(other.reason == Reason::service && other.trap_pc == done && other.state.rsp == sp+512,
+        check(other.reason == Reason::service && other.trap_pc == done && other.state.rsp == sp+512 &&
+              !other.state.fs && !other.state.rax && !other.state.r11 && !std::bit_cast<uint32_t>(cpu.scalar_args(0)[0]),
               "wrong thread consumed return");
     }
     if (native) cpu.profile_frame(1);
     const auto first = cpu.run(id, test == Return::pending ? 0 : test == Return::limited ? 1 : 64,
                                forever, test == Return::stopped ? service+1 : 0);
     auto last = first;
+    // The generated loop decrements ECX and calls this same import again.
+    for (unsigned i = 1; i < rounds; ++i) {
+        check(last.reason == Reason::service && last.trap_pc == service && last.state.rsp == sp-8 &&
+              last.state.fs == tls && last.state.rcx == rounds-i && last.state.rax == 0x1234 &&
+              last.state.r11 == 0x123456789abcdef0ULL &&
+              std::bit_cast<uint32_t>(cpu.scalar_args(id)[0]) == std::bit_cast<uint32_t>(-float(i-1)),
+              "scoped loop lost service state");
+        cpu.set_scalar_result(id, -float(i));
+        offer_scoped_return(cpu, id, last, caller);
+        last = cpu.run(id, 64, forever);
+    }
     if (test == Return::unmapped || test == Return::invalid) {
         const bool stack = test == Return::unmapped;
         check(first.reason == Reason::fault && first.fault_address == (stack ? sp-8 : data+16384) &&
@@ -248,6 +262,7 @@ auto scoped(Engine& cpu, Return test, bool offer) {
     std::array<uint8_t, 2048> memory;
     cpu.read(data, memory);
     const auto s = cpu.jump_state(id);
+    if (rounds > 1) cpu.profile_frame(3); // Include the final spill.
     return std::tuple{observe(trap), observe(first), observe(last), memory,
                       s.rbx, s.r12, s.r13, s.r14, s.r15, s.fpcw, s.mxcsr};
 }
@@ -255,6 +270,11 @@ auto scoped(Engine& cpu, Return test, bool offer) {
 void compare_scoped() {
     configure();
     setenv("PS5_FEX_TIMING", "1", 1);
+    // Only the fixture can force eager transfers on the admitted owner.
+    setenv("PS5_FEX_LAZY_STATE", "0", 1);
+    const auto eager = scoped(*native_arm64(), Return::normal, true, 1024);
+    setenv("PS5_FEX_LAZY_STATE", "1", 1);
+    check(eager == scoped(*native_arm64(), Return::normal, true, 1024), "scoped bank changed guest state");
     for (auto test : {Return::normal, Return::refill, Return::changed, Return::invalid, Return::unmapped, Return::opcode,
                       Return::pending, Return::limited, Return::stopped, Return::cancelled, Return::worker, Return::resident}) {
         std::fprintf(stderr, "scoped case=%d\n", int(test));

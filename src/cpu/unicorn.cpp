@@ -2767,6 +2767,15 @@ public:
                          blocks->iterations, blocks->bytes, blocks->plain_hits);
     }
 
+#ifdef PS5_NATIVE_RESIDENT_DISPATCH
+    void enable_resident_dispatch() {
+        resident_dispatch = true;
+#ifdef PS5_FEXCORE
+        if (executor && executor->enable_lazy_state()) lazy = executor;
+#endif
+    }
+#endif
+
     void enable_native_instruction_guard() {
 #ifdef PS5_NATIVE_CHECKED_GUARD
         if (eligible) return;
@@ -2838,10 +2847,12 @@ public:
 #ifdef UC_X86_OWNED_CODE_RAM
         uc_x86_enable_owned_code_ram(engine.get());
 #endif
-        resident_dispatch = true;
-#ifdef PS5_FEXCORE
-        if (executor && executor->enable_lazy_state()) lazy = executor;
+#ifdef PS5_ARM_NATIVE_HEADER
+        // Static owners activate both banks at admission, even if the
+        // instruction guard is installed earlier or later.
+        if (require_admission) return;
 #endif
+        enable_resident_dispatch();
 #endif
 #endif
     }
@@ -2868,9 +2879,7 @@ public:
 #else
         if (!executor->prepare_arm_session(cancelled, limit)) return false;
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
-        // Only the static owner keeps registers across quanta at admission.
-        // The instruction guard and lazy FEX state still activate separately.
-        if (require_admission) resident_dispatch = true;
+        if (require_admission) enable_resident_dispatch();
 #endif
 #endif
 #ifdef PS5_ARM_NATIVE_FIXTURE

@@ -48,6 +48,7 @@ auto finish(Engine& cpu) {
         const auto e = cpu.run(id,100000,Clock::now()+std::chrono::seconds(5));
         require(e.reason == Reason::service && !e.state.rcx && e.state.fs == seed(id).fs);
         auto j = cpu.jump_state(id);
+        require(cpu.double_arg(id) == 1.25 + id);
         return std::tuple{e.trap_pc,e.state.rax,e.state.r11,e.state.rsp,e.state.fs,j.mxcsr,j.fpcw,
                           cpu.double_arg(id)};
     };

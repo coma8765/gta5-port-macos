@@ -16,9 +16,9 @@ def run(command, status, **settings):
     return p
 
 
-def owner(binary):
+def owner(binary, lazy):
     result = run([binary], 0, PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1',
-                 PS5_FEX_MULTIBLOCK='1', PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE='1')
+                 PS5_FEX_MULTIBLOCK='1', PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE=lazy)
     log = result.stderr
     if 'scoped_return_controls' in log:
         offers, log = log.split('scoped_return_done', 1)
@@ -147,6 +147,7 @@ def graphics(live, fixture, replay):
 
 if __name__ == '__main__':
     if len(sys.argv) == 2:
-        owner(sys.argv[1])
+        for lazy in ('0', '1'):
+            owner(sys.argv[1], lazy)
     else:
         graphics(*sys.argv[1:])
