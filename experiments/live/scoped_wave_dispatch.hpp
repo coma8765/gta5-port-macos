@@ -153,6 +153,9 @@ inline void stage_chain_dispatch(const gpu::SubmissionCapture& capture,
                          uint32_t mask, std::span<uint32_t> data) {
             memory.image(store, descriptor, coords, mask, data);
         };
+        auto buffer = [&](auto descriptor, uint32_t index, const auto& data) {
+            memory.store_buffer(descriptor,index,data);
+        };
         const unsigned group_ids = ids == 0x80 ? 1 : 3;
         std::array<uint32_t,19> initial{};
         std::copy_n(state.user.begin(), count, initial.begin());
@@ -163,10 +166,11 @@ inline void stage_chain_dispatch(const gpu::SubmissionCapture& capture,
                     initial[count+1] = y;
                     initial[count+2] = z;
                     wave.run(std::span(initial).first(count + group_ids), state.threads, components,
-                             scalar, image, memory.provenance(), group_ids);
+                             scalar, image, memory.provenance(), group_ids, buffer);
                 }
         memory.stage();
-        if (cache) cache->saved.emplace(std::move(key),user,std::move(memory).save());
+        // The image replay snapshot does not describe buffer writes.
+        if (cache && !memory.has_buffer()) cache->saved.emplace(std::move(key),user,std::move(memory).save());
     } catch (...) {
         memory.diagnose(capture.sequence);
         throw;

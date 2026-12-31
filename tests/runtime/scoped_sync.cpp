@@ -163,6 +163,7 @@ constexpr auto blank_stream() {
 
 #include "scoped_chain_test.hpp"
 #include "scoped_wave_dispatch_test.hpp"
+#include "scoped_wave_buffer_test.hpp"
 #include "scoped_wave_dcc_store_test.hpp"
 #include "scoped_triangle_test.hpp"
 #include "scoped_effect_vertex_test.hpp"
@@ -450,6 +451,7 @@ int main() try {
     test_scoped_effect_raster();
     test_scoped_chain(*engine,mappings,store,snapshot,recapture);
     test_wave_dispatch(*engine,mappings,store,snapshot);
+    test_wave_buffer(*engine,mappings,store,snapshot);
     check(!engine->began_execution());
     return 0;
 } catch (const std::runtime_error& error) {
