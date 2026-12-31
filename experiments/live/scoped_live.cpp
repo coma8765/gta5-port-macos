@@ -419,7 +419,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
     ScopedInitializers initializers(startup);
     if (initializers.pending()) allow(ScopedInitializers::stop);
     static_assert(ScopedPlugins::stub >= ScopedInitializers::stub + 64);
-    ScopedPlugins plugins(engine, tree, plan, startup, objects, base_registry, allowed);
+    ScopedPlugins plugins(engine, tree, plan, startup, objects, base_registry, allowed, cxx);
     ScopedOnce once;
     constexpr auto once_stub = callbacks + 0x340;
     static_assert(once_stub > ScopedPlugins::finished + 1 && ScopedOnce::stop(once_stub) + 1 < callbacks + page);
@@ -2090,7 +2090,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 value = 0;
             } else if (b.required.module == "libc.prx" && (nid == services::mutex_try_nid ||
                        nid == services::timed_condition_nid || std::ranges::count(services::scoped_cxx_nids, nid))) {
-                value = cxx.dispatch(nid, engine.memory(), regs);
+                value = cxx.dispatch(nid, engine.memory(), regs, plugin ? &plugin->module() : nullptr);
                 if (!value && (nid == services::scoped_cxx_sync_nids[0] || nid == services::scoped_cxx_sync_nids[4]))
                     session.waits.notify_sleepers([&](uint64_t fs) { return cxx.condition_signalled(fs); });
             } else if (b.required.module == "libc.prx" && nid == services::memset_nid &&

@@ -79,6 +79,31 @@ public:
         }
     }
 
+    // The loader publishes only validated mappings, before guest DT_INIT.
+    // Keep dynamic permissions separate from the startup heap and plain atexit.
+    void attach_plugin(const loader::Plan& plan) {
+        for (const auto& image : plan.modules)
+            for (const auto& s : image.module.segments)
+                if ((s.flags & 3) == 1 && s.filesz)
+                    plugin_text.push_back({image.bias, image.bias + s.vaddr, s.filesz});
+    }
+
+    void detach_plugin(const loader::Plan& plan, bool rollback) {
+        auto removing = [&](const PluginText& text) {
+            return std::ranges::any_of(plan.modules, [&](const auto& image) { return image.bias == text.owner; });
+        };
+        auto pending = [&](const Exit& e) {
+            return e.takes_argument && std::ranges::any_of(plugin_text, [&](const auto& text) {
+                return text.contains(e.callback) && removing(text);
+            });
+        };
+        // Never reuse a slot with a live destructor. A failed load rolls
+        // back registrations, a normal unload must have finalized them.
+        if (rollback) std::erase_if(exits, pending);
+        else if (std::ranges::any_of(exits, pending)) throw std::runtime_error("pending_plugin_exit");
+        std::erase_if(plugin_text, removing);
+    }
+
     // Process.cpp:311 and RuntimeSupport.cpp:125. The runtime consumes these
     // records in guest context, with an optional exact DSO filter.
     size_t exit_count() const { return exits.size(); }
@@ -100,7 +125,9 @@ public:
         for (auto it = exits.end(); it != exits.begin();) {
             --it;
             if (!it->takes_argument || (dso && it->dso != dso)) continue;
-            if (!executable(it->callback)) throw std::runtime_error("invalid_scoped_exit_callback");
+            if (!executable(it->callback) && !std::ranges::any_of(plugin_text, [&](const auto& text) {
+                    return text.contains(it->callback);
+                })) throw std::runtime_error("invalid_scoped_exit_callback");
             stage(*it);
             exits.erase(it);
             return true;
@@ -126,7 +153,8 @@ public:
     bool condition_signalled(uint64_t fs) const { return sync.condition_signalled(fs); }
     auto condition_deadline(uint64_t fs) const { return sync.condition_deadline(fs); }
 
-    uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
+    uint64_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r,
+                      const loader::Mapping* caller = nullptr) {
         if (nid == "bzQExy189ZI") {
             if (begin_initializer(memory)) throw std::runtime_error("scoped_heap_initializer_required");
             return r.rax;
@@ -134,7 +162,10 @@ public:
         if (nid == atexit_nid || nid == cxa_atexit_nid) {
             const bool cxa = nid == cxa_atexit_nid;
             if (!cxa && !r.rdi) return 0; // atexit(nullptr), Process.cpp:312
-            if (!executable(r.rdi) && (cxa || !hook || r.rdi != hook))
+            const bool local = cxa && caller && std::ranges::any_of(plugin_text, [&](const auto& text) {
+                return text.owner == caller->bias && text.contains(r.rdi);
+            });
+            if (!local && !executable(r.rdi) && (cxa || !hook || r.rdi != hook))
                 throw std::runtime_error("invalid_scoped_exit_callback");
             if (exits.size() >= exit_limit) throw std::runtime_error("scoped_exit_limit");
             exits.push_back(Exit::from_call(r, cxa));
@@ -154,6 +185,11 @@ private:
     std::array<uint64_t, 10> heap_api{};
     uint64_t heap_finalize{};
     std::vector<loader::Segment> segments;
+    struct PluginText {
+        uint64_t owner, start, size;
+        bool contains(uint64_t pc) const { return pc >= start && pc - start < size; }
+    };
+    std::vector<PluginText> plugin_text;
     std::vector<Exit> exits;
     StaticGuards guards;
     ScopedCxxSync sync;
