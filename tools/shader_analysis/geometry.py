@@ -1,0 +1,120 @@
+"""Match split registrations only against a fused program from the same PS5S."""
+from collections import Counter
+from pathlib import Path
+import re
+import struct
+import subprocess
+
+
+def allocations(data, spans, limit):
+    # The resource descriptor bounds the decode even if a declared program
+    # extent is wrong. Only the native verifier can promote it to a link.
+    rows = []
+    for address, (size, pos) in spans.items():
+        if size < 96 or data[pos:pos+8] != struct.pack("<II", 0x34333231, 24):
+            continue
+        stage = data[pos+90]
+        if stage not in (4, 6):
+            continue
+        code, = struct.unpack_from("<Q", data, pos+16)
+        if (code == address or code not in spans or not 0 < spans[code][0] <= limit
+                or spans[code][0] % 4 or size > 65536):
+            raise ValueError("Missing or incomplete geometry resource")
+        extent, start = spans[code]
+        rows.append(("gs_front" if stage == 4 else "gs_back", "", memoryview(data)[start:start+extent],
+                     "submission", pos, start))
+    return rows
+
+
+def verify(data, spans, rows, args, shader, parse_probe):
+    # Snapshot offsets, not shader IDs, identify registrations. Even identical
+    # code allocations may have different headers or several possible owners.
+    headers = {pos: (address, size) for address, (size, pos) in spans.items()}
+
+    def resource(row):
+        _, _, code, _, pos, _ = row
+        address, size = headers[pos]
+        return struct.pack("<IQII", pos, address, size, len(code)) + data[pos:pos+size] + code
+
+    halves = [r for r in rows if r[0] in ("gs_front", "gs_back")]
+    if not halves or args.inventory_only:
+        return []
+    if not args.probe.is_file():
+        raise ValueError("A shader probe is required for geometry verification")
+    # Repeated header references must not expand one snapshot without bound.
+    if sum(len(r[2]) + headers[r[4]][1] for r in halves) > 4 << 20:
+        raise ValueError("Geometry verification exceeds the PS5S resource limit")
+    payload = b"".join(map(resource, halves))
+    results = []
+    for row in rows:
+        stage, _, code, _, pos, _ = row
+        if stage != "primitive":
+            continue
+        address, _ = headers[pos]
+        sh = pos + struct.unpack_from("<Q", data, pos+32)[0] - address
+        # A standalone primitive without a back program register is not a witness.
+        if not any(struct.unpack_from("<I", data, sh+8*i)[0] == 0x88 for i in range(data[pos+92])):
+            continue
+        request = struct.pack("<I", len(halves)) + resource(row) + payload
+        try:
+            proc = subprocess.run([str(args.probe.resolve()), "--no-metal", "--geometry"],
+                                  input=request, capture_output=True, timeout=args.timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("Geometry verification timed out") from exc
+        if proc.returncode:
+            raise ValueError("Geometry verification failed")
+        line, _, output = proc.stdout.decode().partition("\n")
+        if line.startswith("unproven ") and not output:
+            reason = re.sub(r" raw word 0x[0-9a-fA-F]+", "", line[9:])
+            results.append((pos, None, None, reason))
+            continue
+        front, back, offset, blocks, r1, r2 = map(int, line.split())
+        if (not any(r[4] == front and r[0] == "gs_front" for r in halves)
+                or not any(r[4] == back and r[0] == "gs_back" for r in halves)
+                or not 0 < offset < len(code) or offset % 256 or blocks < 1):
+            raise ValueError("Invalid geometry verification result")
+        linked = shader("gs_linked", "gs_linked", "", len(code), Path("gs_linked"))
+        parse_probe(output, [linked])
+        results.append((pos, (front, back, offset, blocks, r1, r2), linked, ""))
+    return results
+
+
+def report(root, records, proofs, write_csv, event_fields, inventory_only):
+    by_pos = {(r[0], r[9]): r[2] for r in records if r[6] == "submission"}
+    links, errors, matched, reasons = [], [], set(), {}
+    checks = {phase: Counter() for phase in ("decode", "ir32", "ir64")}
+    for tag, results in proofs.items():
+        for pos, evidence, linked, reason in results:
+            if not evidence:
+                reasons.setdefault(tag, set()).add(reason)
+                continue
+            front, back, offset, blocks, r1, r2 = evidence
+            matched.update(((tag, front), (tag, back)))
+            sid = f"gs_linked-{len(links)+1:06}"
+            for phase, counts in checks.items():
+                counts[linked.checks[phase]] += 1
+            links.append((tag, sid, pos, by_pos[tag, pos], front, by_pos[tag, front], back,
+                          by_pos[tag, back], 0, offset, blocks, hex(r1), hex(r2),
+                          *(linked.checks[p] for p in checks),
+                          *(linked.values.get(p, "") for p in checks)))
+            errors.extend((sid, *event[1:]) for event in linked.errors)
+    halves = []
+    for tag, _, sid, stage, _, _, layout, h, _, pos, _ in records:
+        if stage not in ("gs_front", "gs_back"):
+            continue
+        if (tag, pos) in matched:
+            continue
+        detail = "inventory only" if inventory_only else "no verified fused registration"
+        if layout == "submission" and tag in reasons:
+            detail = " | ".join(sorted(reasons[tag]))
+        halves.append((tag, sid, stage, layout, h, pos, detail))
+    write_csv(root, "geometry_links.csv", ("source", "link_id", "fused_header_offset", "fused_shader_id",
+              "front_header_offset", "front_shader_id", "back_header_offset", "back_shader_id",
+              "entry_bytes", "back_entry_bytes", "cfg_blocks", "rsrc1", "rsrc2", "decode", "ir32",
+              "ir64", "instructions", "ir32_blocks", "ir64_blocks"), links)
+    write_csv(root, "geometry_unlinked.csv", ("source", "shader_id", "stage", "layout",
+              "eboot_header_offset", "submission_header_offset", "detail"), halves)
+    write_csv(root, "geometry_failures.csv", event_fields, errors)
+    return dict(linked_programs=len(links), unlinked_allocations=len(halves),
+                programs_with_failures=len({r[0] for r in errors}),
+                checks=checks)
