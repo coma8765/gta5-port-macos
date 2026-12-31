@@ -35,7 +35,7 @@ struct Fixture {
         put(next + 16, value);
         next += 24;
     }
-    explicit Fixture(size_t extra = 0) : file(rela + (27 + extra) * 24) {
+    explicit Fixture(size_t extra = 0, size_t operators = 12) : file(rela + (15 + operators + extra) * 24) {
         put(0, 0x09010102464c457f);
         file[8] = 2;
         put(16, 0x1003efe10); // ELF64 x86-64 native executable
@@ -76,7 +76,7 @@ struct Fixture {
         pointer(libc + 0x38, cxx);
         for (size_t i = 0; i < 12; ++i) {
             pointer(heap + 16 + i * 8, text + 8 * i);
-            pointer(cxx + 16 + i * 8, text + 0x100 + 8 * i);
+            if (i < operators) pointer(cxx + 16 + i * 8, text + 0x100 + 8 * i);
         }
         // Extra writes target zero-fill beyond the file-backed table.
         put(64 + 56 + 40, file.size() - process + extra * 8);
@@ -164,6 +164,31 @@ int main() {
         reject("scoped_process_memory_mismatch", [&] { services::scoped_process(plan, f.file, &memory); });
     }
 
+    // A replacement heap can omit the whole sized-delete group.
+    for (auto extra : {0, 65536}) {
+        Fixture f(extra, 8);
+        const auto plan = f.plan();
+        Memory memory(plan.modules.front(), f);
+        const auto r = services::scoped_process(plan, f.file, &memory);
+        check(r.initialize == memory.bias + text && r.allocator.back() == memory.bias + text + 11 * 8);
+        for (size_t i = 0; i < r.operators.size(); ++i)
+            check(r.replacement(r.operator_nids[i]) == (i < 8 ? memory.bias + text + 0x100 + i * 8 : 0));
+        memory.bytes[cxx + 0x50] = 1;
+        reject("scoped_process_memory_mismatch", [&] { services::scoped_process(plan, f.file, &memory); });
+        f.put(cxx + 0x50, text);
+        reject("missing_scoped_process_relocation", [&] { services::scoped_process(plan, f.file); });
+    }
+    for (auto count : {7, 9, 10, 11}) {
+        Fixture f(0, count);
+        const auto plan = f.plan();
+        reject("missing_scoped_process_relocation", [&] { services::scoped_process(plan, f.file); });
+    }
+    {
+        Fixture f(0, 8);
+        f.put(536, f.next - rela - 24); // Drop the final heap callback as well.
+        const auto plan = f.plan();
+        reject("missing_scoped_process_relocation", [&] { services::scoped_process(plan, f.file); });
+    }
     {
         Fixture f;
         f.put(536, 3 * 24); // Only the parameter, heap and operator table pointers.

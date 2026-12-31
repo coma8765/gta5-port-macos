@@ -167,12 +167,16 @@ inline ScopedProcess scoped_process(const loader::Plan& plan, std::span<const ui
         result.operators[i] = callback(result.cxx + 0x10 + i * 8);
     for (size_t i = 0x70; i < 0xc0; i += 8)
         require(!word(result.cxx + i), "unsupported_scoped_aligned_operators");
-    // A complete pair of empty tables requests the platform allocator.
-    // One missing callback in a replacement table is still an error.
+    // Empty tables request the platform allocator. A replacement may omit
+    // the four v3 sized deletes as a group. Leave their callback slots null.
+    constexpr size_t first_sized_delete = 8;
+    std::span<const uint64_t> required = result.operators;
+    if (std::ranges::all_of(required.subspan(first_sized_delete), [](uint64_t pc) { return !pc; }))
+        required = required.first(first_sized_delete);
     const bool installed = result.initialize != 0;
     const auto consistent = [installed](uint64_t pc) { return bool(pc) == installed; };
     require(consistent(result.finalize) && std::ranges::all_of(result.allocator, consistent) &&
-            std::ranges::all_of(result.operators, consistent), "missing_scoped_process_relocation");
+            std::ranges::all_of(required, consistent), "missing_scoped_process_relocation");
     return result;
 }
 }
