@@ -319,7 +319,7 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats, *, tail=nati
     """RET to a compiled continuation in this validated immutable epoch."""
     # Only inventory-produced block entries can be predicted. The ordinary
     # slot read is authoritative, including a pivot or a changed target.
-    yield f'uint64_t target; if (!m.read({slot}, 8, target)) {refusal}'
+    yield f'uint64_t target; if (!m.read<8>({slot}, target)) {refusal}'
     if len(options) > 4:
         yield 'if (auto next = m.recall(regs[4], target)) {'
         yield f'  regs[4] += 8; m.commit(target, {remaining});'

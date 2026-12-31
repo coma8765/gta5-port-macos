@@ -201,7 +201,7 @@ class StaticProgram(unittest.TestCase):
             i = next(arm_native.decoder.disasm(raw, BASE))
             body, edges, cc = arm_native.lower(i)
             self.assertEqual((edges, cc), ([BASE+8+disp, BASE+8], None))
-            self.assertEqual(body, ['if (!m.write(m.r[4] - 8, 8, 0x1008ULL)) return;', 'm.r[4] -= 8;'])
+            self.assertEqual(body, ['if (!m.write<8>(m.r[4] - 8, 0x1008ULL)) return;', 'm.r[4] -= 8;'])
         for raw in ('66e800000000', '666648e900000000', '666648ffd0', '666648e8f8efffff'):
             i = next(arm_native.decoder.disasm(bytes.fromhex(raw), BASE))
             with self.subTest(raw=raw), self.assertRaises(arm_native.Unsupported):

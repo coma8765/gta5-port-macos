@@ -490,49 +490,32 @@ struct Machine {
 #endif
         return p;
     }
-#ifdef PS5_ARM_MEMORY_SAMPLE
-    // Keep scalar payload instructions in identifiable symbols for PC
-    // attribution. A variable-width memcpy can escape to a shared helper.
-    PS5_MEMORY_BOUNDARY static uint64_t payload_load(const uint8_t* p, unsigned size) {
+    // Keep the width even when Clang outlines a checked access. Fixed-size
+    // copies also support unaligned operands. Sampling isolates just the copy.
+    template<unsigned Width>
+    PS5_MEMORY_BOUNDARY static uint64_t payload_load(const uint8_t* p) {
+        static_assert(Width == 1 || Width == 2 || Width == 4 || Width == 8);
         uint64_t value{};
-        switch (size) {
-        case 1: std::memcpy(&value, p, 1); break;
-        case 2: std::memcpy(&value, p, 2); break;
-        case 4: std::memcpy(&value, p, 4); break;
-        case 8: std::memcpy(&value, p, 8); break;
-        default: std::memcpy(&value, p, size);
-        }
+        std::memcpy(&value, p, Width);
         return value;
     }
-    PS5_MEMORY_BOUNDARY static void payload_store(uint8_t* p, unsigned size, uint64_t value) {
-        switch (size) {
-        case 1: std::memcpy(p, &value, 1); break;
-        case 2: std::memcpy(p, &value, 2); break;
-        case 4: std::memcpy(p, &value, 4); break;
-        case 8: std::memcpy(p, &value, 8); break;
-        default: std::memcpy(p, &value, size);
-        }
+    template<unsigned Width>
+    PS5_MEMORY_BOUNDARY static void payload_store(uint8_t* p, uint64_t value) {
+        static_assert(Width == 1 || Width == 2 || Width == 4 || Width == 8);
+        std::memcpy(p, &value, Width);
     }
-#endif
-    bool read(auto addr, unsigned size, uint64_t& value) const {
-        auto* p = ram<false>(addr, size);
+    template<unsigned Width>
+    bool read(auto addr, uint64_t& value) const {
+        auto* p = ram<false>(addr, Width);
         if (!p) return false;
-#ifdef PS5_ARM_MEMORY_SAMPLE
-        value = payload_load(p, size);
-#else
-        value = 0;
-        std::memcpy(&value, p, size);
-#endif
+        value = payload_load<Width>(p);
         return true;
     }
-    bool write(auto addr, unsigned size, uint64_t value) const {
-        auto* p = ram<true>(addr, size);
+    template<unsigned Width>
+    bool write(auto addr, uint64_t value) const {
+        auto* p = ram<true>(addr, Width);
         if (!p) return false;
-#ifdef PS5_ARM_MEMORY_SAMPLE
-        payload_store(p, size, value);
-#else
-        std::memcpy(p, &value, size);
-#endif
+        payload_store<Width>(p, value);
         return true;
     }
     // read() zero-extended the scalar. The graph owns the sticky dirty bit.
@@ -550,7 +533,7 @@ struct Machine {
     bool load_vec(uint16_t& dirty, auto addr, unsigned dst) {
         static_assert(Width == 4 || Width == 8);
         uint64_t value;
-        if (!read(addr, Width, value)) return false;
+        if (!read<Width>(addr, value)) return false;
         publish_scalar(dst, value);
         dirty |= 1u << dst;
         return true;
@@ -558,7 +541,7 @@ struct Machine {
     template<unsigned Width>
     bool store_vec(auto addr, unsigned src) const {
         static_assert(Width == 4 || Width == 8);
-        return write(addr, Width, fp::lane<Width>(*this, src, 0));
+        return write<Width>(addr, fp::lane<Width>(*this, src, 0));
     }
     uint64_t logic(uint64_t value, unsigned bits) {
         return integer::logic(flags, value, bits);

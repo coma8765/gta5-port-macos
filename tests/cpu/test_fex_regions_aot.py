@@ -43,7 +43,7 @@ class AotCompiler(unittest.TestCase):
         self.assertEqual(region[4102][1:], ([], [4096, 4104], 5))
         body = '\n'.join(region[4096][1])
         self.assertIn('m.r[7]', body)
-        self.assertIn(', 1, value)', body)
+        self.assertIn('m.read<1>(', body)
         self.assertIn('m.r[0] = ', body)
 
     def test_profile(self):
