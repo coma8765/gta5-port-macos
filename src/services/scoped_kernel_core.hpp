@@ -21,12 +21,45 @@ inline constexpr std::string_view scoped_is_trinity_nid = "tU5e3f9gSiU";
 inline constexpr std::string_view scoped_gpo_nid = "ca7v6Cxulzs", scoped_gpi_nid = "4oXYe9Xmk0Q";
 // AnyPS5 discussion #726 and 7251c7a8 libkernel/System/src/Process.cpp.
 inline constexpr std::string_view scoped_operation_mode_nid = "NH6xARDOVv8";
+inline constexpr std::string_view scoped_umtx_nid = "04AjkP0jO9U"; // _umtx_op
 inline constexpr std::array scoped_kernel_core_nids{
     scoped_sleep_nid, scoped_clock_gettime_nid, scoped_get_sched_nid, scoped_set_sched_nid,
     scoped_rename_nid, scoped_uuid_nid, scoped_is_stack_nid, scoped_range_name_nid, scoped_is_trinity_nid,
     scoped_gpo_nid, scoped_gpi_nid, scoped_clear_event_flag_nid, scoped_cancel_event_flag_nid,
     scoped_event_filter_nid, scoped_delete_user_event_nid, scoped_checked_release_nid, scoped_direct_query_nid,
-    scoped_operation_mode_nid};
+    scoped_operation_mode_nid, scoped_umtx_nid};
+
+// AnyPS5 7251c7a8 libkernel/SyncOnAddress. Shared untimed word waits
+// compare once on entry. A wake completes the saved call even if another
+// guest has already restored the original value.
+inline std::optional<uint32_t> scoped_umtx(cpu::GuestMemory& memory, uint64_t error_slot,
+                                           auto& waits, const auto& event, uint64_t caller) {
+    const auto& r = event.exit.state;
+    auto fault = [&]() -> uint32_t {
+        if (!scoped_io::put(memory, error_slot, uint32_t{14}))
+            throw std::runtime_error("scoped_errno_write_denied");
+        return UINT32_MAX;
+    };
+    switch (uint32_t(r.rsi)) {
+    case 2: { // UMTX_OP_WAIT
+        if (r.r8) throw std::runtime_error("unsupported_umtx_timeout");
+        if (waits.resumed()) return 0;
+        if (r.rdi & 7) throw std::runtime_error("unaligned_umtx_wait");
+        uint64_t word{};
+        if (!scoped_io::get(memory, r.rdi, word)) return fault();
+        if (word != r.rdx) return 0;
+        waits.sleep_until_ready(event, caller);
+        return std::nullopt;
+    }
+    case 3: { // UMTX_OP_WAKE wakes at least one if present.
+        if (!r.rdi) return fault();
+        const auto count = std::max<int32_t>(1, int32_t(r.rdx));
+        waits.notify_address(event.exit.trap_pc, r.rdi, count);
+        return 0;
+    }
+    default: throw std::runtime_error("unsupported_umtx_operation");
+    }
+}
 
 // AnyPS5 7251c7a8 libkernel/System/src/Process.cpp. The 60-bit UUID v1
 // timestamp uses 100 ns since the Gregorian epoch and little-endian fields.

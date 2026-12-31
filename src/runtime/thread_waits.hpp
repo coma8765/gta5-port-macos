@@ -102,6 +102,24 @@ public:
     void validate(uint64_t caller) const {
         if (saved_caller && caller != *saved_caller) throw std::runtime_error("changed_scoped_return");
     }
+    bool resumed() const { return saved_caller.has_value(); }
+
+    // Address waits already retain their service and arguments in sleeping.
+    // Move at most count matching events, in queue order, to the retry list.
+    size_t notify_address(uint64_t trap, uint64_t address, size_t count) {
+        size_t moved = 0;
+        for (auto it = sleeping.begin(); it != sleeping.end() && moved < count;) {
+            const auto& exit = it->event.exit;
+            if (exit.trap_pc != trap || exit.state.rdi != address) {
+                ++it;
+                continue;
+            }
+            waiting.push_back(std::move(*it));
+            it = sleeping.erase(it);
+            ++moved;
+        }
+        return moved;
+    }
     template<class Ready> void notify_sleepers(Ready ready) {
         for (auto it = timers.begin(); it != timers.end();) {
             if (!ready(it->second.event.exit.state.fs)) {
