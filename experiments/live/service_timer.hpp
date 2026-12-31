@@ -9,6 +9,7 @@ namespace ps5::runtime::live_profile {
 // Diagnostic only. Stop the clock before emitting the sample.
 template<auto Now>
 struct BasicServiceTimer {
+    static uint64_t now() { return Now(); }
     static bool active() {
         static const bool on = [] {
             auto* value = std::getenv("PS5_SERVICE_TIMING");

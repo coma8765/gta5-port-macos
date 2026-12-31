@@ -1,0 +1,68 @@
+# Scoped callback diagnostics
+
+Set `PS5_CALLBACK_TIMING=1` for one scoped launch. The session writes one
+`CALLBACK_PROFILE` header and eleven `CALLBACK_TOTAL` rows per observed phase
+to stderr on exit, including exceptional exit. No event stream is required.
+Keep the launch log private. The rows contain no guest identities.
+
+Startup runs through retirement of the first submission. Subsequent events
+go to steady state. A missing phase means it was not observed. A row with
+zero requests means no new requests at that hook during that phase. Counts
+belong to this pass only. A checkpoint restore does not reconstruct callback
+history. Pre-existing frames can produce unmatched returns. Discard a pass
+with nonzero `lost` (slot or nesting capacity exceeded).
+
+| Family | Count one request at |
+| --- | --- |
+| qsort | Primary sort import, including trivial and verified native sorts |
+| bsearch | Extended libc search import, including empty searches |
+| once | First attempt on the flag, excluding replays after a park |
+| initialize | Startup constructor list, CRT initializer, or plugin load/start |
+| finalize | C++ finalizer walk or plugin stop/unload |
+| thread_entry | Worker creation, including the pad launcher, tracked on the child slot |
+| thread_exit | Exit destructor walk, including empty walks |
+| json | Legacy initialization or live resource release through ScopedJsonInit |
+| growth | Context record operation eligible for AGC buffer growth |
+| notification | NP or NetCtl poll, including empty polls |
+| allocator | Other installed libc replacement bridges |
+
+A plugin rollback stays with its original load. Direct guest calls outside
+these bridges are outside the measurement. `standard_limit` counts guest sorts
+under the standard policy after the narrow native check declined.
+`unverified_key` counts guest sorts on the expanded path without an admitted
+key. `fallback_provider` counts growth requests via a checked fallback provider.
+
+For each family and phase, check
+`requests + carried = native + completed + cancelled + pending`.
+Here `native` means synchronous completion, including synchronous status
+returns. Failed starts and cancelled outstanding requests are cancelled.
+A fault or stop without a checked return can leave work pending.
+`carried` is the preceding phase's outstanding request count.
+
+* `prepared` counts installed guest continuations. The first engine interval
+  on that slot increments `invocations`, and the first such interval for the
+  request increments `guest_requests`. This measures dispatch into the guest
+  path, without claiming a particular instruction retired. More budget slices
+  and nested service calls do not count as new invocations.
+* `returns` counts accepted continuations, including intermediate replies.
+  An explicit thread exit completes its entry without a RET. Rejected or
+  orphaned resumes increment `unmatched`. `nested` counts requests begun on
+  a slot with an outstanding callback. `parks` and `retries` track once contention.
+* Divide `entry_cpu_ns` by `entries` and `resume_cpu_ns` by `resumes` for
+  host thread CPU per measured attempt. These scopes cover provider work,
+  excluding the common dispatcher tail. Worker entry finishes at the exit
+  hook without a separately timed resume. The scopes overlap existing
+  `PS5_SERVICE_TIMING` records. Never add the two reports together.
+* `engine_wall_ns` covers `slices` on the innermost dispatched frame only.
+  It includes backend and worker synchronization costs. `handoffs` uses
+  differences in the native worker counter across those intervals.
+  Guest-only CPU and blocked time are unavailable. Treat `na` and ratios
+  with a zero denominator as unmeasured.
+
+For generated checks run `ctest --test-dir build -R 'services.calibration|runtime.callback_profile'`.
+For overhead comparisons take the exclusive benchmark lease and alternate
+the same Release binary off/on/on/off. Generate workloads with
+`build/scoped_validation_fixture DIR ITERATIONS sort-effects` or
+`sort-native` and launch with `build/ps5_live DIR --execute-scoped`.
+Both stop intentionally at the generated missing import. Compare terminal
+state, then rank host CPU totals and engine wall totals separately.

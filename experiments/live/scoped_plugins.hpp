@@ -45,6 +45,7 @@ public:
                                     uint64_t caller, uint64_t bottom, uint64_t top, uint64_t event);
     std::optional<Result> resume(unsigned thread, const cpu::Registers&);
     bool pending(unsigned thread) const { return frame && frame->thread == thread; }
+    bool loading() const { return frame && frame->loading; }
     bool used() const { return next != 1; }
 
 private:
