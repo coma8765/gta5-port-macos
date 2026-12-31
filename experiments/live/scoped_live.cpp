@@ -2012,6 +2012,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 if (!value && (op == services::scoped_posix::cond_signal ||
                                op == services::scoped_posix::cond_broadcast))
                     session.waits.notify_sleepers([&](uint64_t fs) { return posix.condition_signalled(fs); });
+            } else if (b.required.module == "libc.prx" && std::ranges::count(backtrace_nids, nid)) {
+                value = scoped_backtrace(nid, engine.memory(), regs, progress.caller,
+                                         context.worker.bottom, context.worker.top, plan.modules);
             } else if (b.required.module == "libc.prx" && nid == services::cxa_finalize_nid) {
                 CallbackStep step(probe, thread, Family::finalize);
                 const bool more = finalize.begin(cxx, engine, thread, regs, progress.caller, context.worker.bottom,
