@@ -285,6 +285,47 @@ class LinkedSpans(unittest.TestCase):
         with TemporaryDirectory() as tmp, self.assertRaises(ValueError):
             table.write(Path(tmp) / 'entries.o')
 
+    def test_callback_ordinals_and_duplicate_evidence(self):
+        # The second instruction uses the shared resume entry. Repeated
+        # sites must neither multiply records nor re-run the proof.
+        base = 4096
+        def prove(data, targets):
+            self.assertEqual(targets, [1])
+            return {1: 4}
+        table = arm_entries.Table(prove)
+        data = b'\x90\xc3'
+        rows = [dict(pc=base+1, callbacks=[('qsort', 1, 0), ('qsort', 1, 1), ('bsearch', 1, 0),
+                                          ('thread_create', 1, 0)])]
+        table.collect_callbacks(base, data, rows)
+        blocks = {base: [(arm_native.Instruction(base+i, b'X', 'nop'),) for i in range(2)]}
+        table.add(base, len(data), blocks, set())
+        self.assertEqual(list(table.callback_lines())[2:-1], [
+            '  {1, 1, 0, Callback::Kind::bsearch, 4},',
+            '  {1, 1, 0, Callback::Kind::qsort, 4},',
+            '  {1, 1, 0, Callback::Kind::thread_create, 0},'])
+        for fact in [('unknown', 1, 0), ('qsort', 0, 0), ('qsort', 1, 2), ('qsort', 2, 1),
+                     ('qsort', -1, 1), ('qsort', True, 1)]:
+            with self.assertRaises(ValueError):
+                table.collect_callbacks(base, data, [dict(pc=base+1, callbacks=[fact])])
+
+    def test_proof_and_format_invalidate_worker(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            recipe = (['cc'], ['cc'], '')
+            (root / 'src/cpu').mkdir(parents=True)
+            (root / 'tools').mkdir()
+            (root / 'experiments/cpu').mkdir(parents=True)
+            for name in ('cc', 'ps5_native_text', 'ps5_live', 'experiments/cpu/entitlements.plist',
+                         'src/cpu/arm_native.cpp', 'src/cpu/native_program.hpp', 'tools/arm_entries.py'):
+                (root / name).touch()
+            with patch.object(pre, 'ROOT', root):
+                key = pre.fingerprint(root, recipe)
+                for name in ('ps5_native_text', 'src/cpu/native_program.hpp', 'tools/arm_entries.py'):
+                    (root / name).write_bytes(b'changed')
+                    self.assertNotEqual(key, pre.fingerprint(root, recipe))
+                    (root / name).write_bytes(b'')
+                    self.assertEqual(key, pre.fingerprint(root, recipe))
+
     def test_build_failure_never_publishes_partial_worker(self):
         for failure in ('failed assembly', 'truncated', 'changed target'):
             with self.subTest(failure=failure):

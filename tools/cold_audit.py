@@ -38,6 +38,7 @@ class Audit:
         self.artifacts = {}
         self.assembly_ns = 0
         self.invocations = []
+        self.proof_batches = 0
         self.spawned = []
         self.signed = None
         # Check actual subprocess launches too, including on the warm path.
@@ -143,12 +144,15 @@ class Audit:
     def finish(self, worker):
         warm = self.phase == 'warm'
         require(warm == (self.signed is None) == (not self.invocations))
-        inspect, = [cmd for cmd in self.spawned if cmd[0] == str(self.build / 'ps5_native_text')]
+        extractor = str(self.build / 'ps5_native_text')
+        proof = [extractor, '--prove-comparators']
+        inspect, = [cmd for cmd in self.spawned if cmd[0] == extractor and cmd != proof]
         expected = [inspect, [prebuild.CODESIGN, '--verify', '--strict',
                               str(worker if warm else self.stage / 'ps5_live')]]
         if not warm:
             require(self.artifacts['ps5_live']['origin'] == 'link'
                     and len(self.invocations) == len(self.units) + 1)
+            expected.extend([proof] * self.proof_batches)
             expected.extend([['/usr/bin/vm_stat'], *self.invocations,
                              [prebuild.CODESIGN, '--force', '--sign', '-', '--options', 'runtime',
                               '--entitlements', str(prebuild.ROOT / 'experiments/cpu/entitlements.plist'),

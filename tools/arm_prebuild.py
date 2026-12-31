@@ -43,11 +43,11 @@ def private(path, *, directory=True):
         raise Failure('unsafe_static_cache')
 
 
-def capture(command, cwd):
+def capture(command, cwd, *, data=None):
     # A compiler can outlive a cancelled helper. Keep the project lease
     # until its final audited child has exited.
     lease = os.environ.get('PS5_COLD_LEASE')
-    return subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
+    return subprocess.run(command, cwd=cwd, input=data, stdin=subprocess.DEVNULL if data is None else None,
                           pass_fds=(int(lease),) if lease else (),
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
@@ -98,6 +98,8 @@ def recipe(build):
 def fingerprint(build, recipe_args):
     compile_args, link, _ = recipe_args
     h = hashlib.sha256(json.dumps(recipe_args).encode())
+    # ps5_native_text includes the exact IntegerComparator proof. The
+    # generator and CPU headers below cover both sides of the record ABI.
     paths = [ROOT / 'experiments/cpu/entitlements.plist', build / 'ps5_live', build / 'ps5_native_text']
     for pattern in ('arm_*.py', 'native_*.py', 'graph_*.py', 'fex_regions_aot.py'):
         paths.extend(sorted((ROOT / 'tools').glob(pattern)))
@@ -358,16 +360,47 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timing
             gc.enable()
 
 
-def generate_images(header, rx, base, entry, stats, seeds, timings, libraries, *, frames=()):
+def prove_comparators(extractor, data, targets, *, audit=None):
+    # Frame bytes from the very same snapshot used for lowering. Limit the
+    # transient request to 1 MiB even for many distinct comparators.
+    widths = {}
+    for start in range(0, len(targets), 4096):
+        batch = targets[start:start+4096]
+        request = bytearray()
+        for offset in batch:
+            body = data[offset:offset+255]
+            request.append(len(body))
+            request.extend(body)
+        if audit:
+            audit.proof_batches += 1
+        reply = capture([extractor, '--prove-comparators'], None, data=request)
+        if (reply.returncode or len(reply.stdout) != len(batch) or
+                any(width not in (0, 2, 4) for width in reply.stdout)):
+            raise Failure('invalid_static_proof')
+        widths.update(zip(batch, reply.stdout))
+    return widths
+
+
+def entry_table(extractor, audit=None):
+    from functools import partial
+    import arm_entries
+    proof = partial(prove_comparators, extractor, audit=audit) if extractor else None
+    return arm_entries.Table(proof)
+
+
+def generate_images(header, rx, base, entry, stats, seeds, timings, libraries, *,
+                    frames=(), extractor=None, audit=None):
     """Stream disjoint inventories one at a time. No image consumes another's decode budget."""
     stage = header.parent
     import arm_entries
-    entries = arm_entries.Table()
+    entries = entry_table(extractor, audit)
     span_data = []
 
     def finish(headers):
         with header.open('a') as owner:
             print(arm_entries.declaration(entries.count), file=owner)
+            for line in entries.callback_lines():
+                print(line, file=owner)
         return headers, span_data, entries.write(stage / 'entries.o')
 
     if not libraries:
@@ -544,7 +577,8 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
     header, worker = stage / 'program.hpp', stage / 'ps5_live'
     start = time.monotonic_ns()
     headers, span_data, entry_digest = generate_images(header, rx, base, entry, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
-                                         seeds, result, libraries, frames=frames)
+                                         seeds, result, libraries, frames=frames,
+                                         extractor=build / 'ps5_native_text', audit=audit)
     assembly = assembly_sources(headers, span_data)
     if audit:
         audit.clock.mark('executable')

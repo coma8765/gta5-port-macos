@@ -7,8 +7,8 @@ from fex_regions_aot import REG, decoder
 
 
 # The extractor identifies the declared import, never a mutable slot value.
-_ARGUMENTS = {'qsort': 'rcx', 'bsearch': 'r8', 'atexit': 'rdi', 'cxa_atexit': 'rdi',
-              'thread_create': 'rdx', 'posix_thread_create': 'rdx'}
+CALLBACK_REGISTERS = {'qsort': 'rcx', 'bsearch': 'r8', 'atexit': 'rdi', 'cxa_atexit': 'rdi',
+                      'thread_create': 'rdx', 'posix_thread_create': 'rdx'}
 _LEGACY = {'rcx', 'rdi', 'rdx'}
 
 
@@ -75,7 +75,7 @@ def _thunk(data, base, target):
 def pointers(callbacks):
     """Old register-only snapshots can propose starts but cannot attest a kind."""
     callbacks = dict(callbacks)
-    if any(kind not in _ARGUMENTS and kind not in _LEGACY for kind in callbacks.values()):
+    if any(kind not in CALLBACK_REGISTERS and kind not in _LEGACY for kind in callbacks.values()):
         raise ValueError('unknown callback import')
 
     def provide(data, base, rows):
@@ -109,13 +109,13 @@ def pointers(callbacks):
                 slot = thunk
             kind = callbacks.get(slot)
             if kind:
-                register = _ARGUMENTS.get(kind, kind)
+                register = CALLBACK_REGISTERS.get(kind, kind)
                 if values is None:
                     values = _arguments(data, base, body, callbacks)
                 address = values.get(REG[register])
                 if address is not None and base <= address < end:
                     offset = address - base
-                    if kind in _ARGUMENTS:
+                    if kind in CALLBACK_REGISTERS:
                         rows.callbacks[offset].add(Callback(kind, offset, call.address - base))
                     yield offset, 'thread' if register == 'rdx' else 'callback'
 

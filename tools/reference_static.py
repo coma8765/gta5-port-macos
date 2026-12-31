@@ -111,7 +111,7 @@ def write_stream(directory, name, records):
     return dict(rows=count, sha256=h.hexdigest())
 
 
-def snapshot(image, directory, *, main, retained=None):
+def snapshot(image, directory, *, main, retained=None, extractor=None):
     import arm_native as arm
     import arm_static
     import native_graph
@@ -135,6 +135,9 @@ def snapshot(image, directory, *, main, retained=None):
                                            stats=stats, instructions=instructions)
     del observed
     streams = {'decode': write_stream(directory, 'decode', decode(rows, instructions, blocks, spans, stats))}
+    if retained:
+        entries = pre.entry_table(extractor)
+        entries.collect_callbacks(image.base, text.data, rows)
     del rows, instructions
     stats.update(heads=len(blocks), spans=len(spans))
     check(streams['decode']['rows'] == stats['decoded'], 'incomplete decode')
@@ -150,7 +153,9 @@ def snapshot(image, directory, *, main, retained=None):
     pages = native_graph_emit.fixed_pages(graphs, blocks, {})
     pages = native_graph_emit.ordinary_pages(pages, graphs, blocks, {})
     if retained:
-        check_owner(retained, image.base, blocks, spans, compact)
+        if entries.callbacks:
+            entries.add(image.base, len(text.data), blocks, compact)
+        check_owner(retained, image.base, blocks, spans, compact, entries)
     print('graph planned', file=sys.stderr, flush=True)
     variants = reference_graph.records(blocks, graphs, shortcuts, pages, compact)
     streams['variants'] = write_stream(directory, 'variants', variants)
@@ -198,7 +203,7 @@ def check_entries(path, base, blocks, compact):
                 index += 1
 
 
-def check_owner(root, base, blocks, spans, compact):
+def check_owner(root, base, blocks, spans, compact, entries):
     """Optional exact pin of an existing single-image control before comparing layouts."""
     import arm_entries
     from fex_regions_aot import literal
@@ -221,6 +226,8 @@ def check_owner(root, base, blocks, spans, compact):
             check(not payload.read(1), 'extra retained span bytes')
         expect('};')
         for line in arm_entries.declaration(sum(map(len, blocks.values()))).splitlines():
+            expect(line)
+        for line in entries.callback_lines():
             expect(line)
         check(not owner.read(1), 'unexpected retained tables')
     check_entries(root / 'entries.o', base, blocks, compact)
@@ -270,7 +277,8 @@ def capture(args):
         check(not args.retained or len(images) == 1, 'retained pin requires one image')
         root.mkdir(mode=0o700)
         for index, image in enumerate(images):
-            result = snapshot(image, root / str(index), main=index == 0, retained=args.retained)
+            result = snapshot(image, root / str(index), main=index == 0, retained=args.retained,
+                              extractor=args.build_dir / 'ps5_native_text')
             manifest['images'].append(result)
         if args.retained:
             manifest['retained'] = {p.name: pre.digest(p) for p in sorted(args.retained.iterdir())
