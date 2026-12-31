@@ -61,13 +61,58 @@ inline uint32_t stages(const Entry& e) {
     return get(Fusion::section(e,40,16),12);
 }
 
-inline void unique_registers(const Entry& entry) {
+inline void require_registers(const Entry& entry) {
     const auto sh = Fusion::registers(entry);
     std::set<uint32_t> seen;
     for (size_t i=0; i<sh.size(); i+=8) {
         auto reg = get(sh,i);
         if ((reg >= 0x88 && reg <= 0x8b) || reg == 0xc8 || reg == 0xc9)
             require(seen.insert(reg).second, "ambiguous geometry register");
+    }
+    require(seen.contains(0x8a), "missing GS RSRC1 (0x8a)");
+    require(seen.contains(0x8b), "missing GS RSRC2 (0x8b, USER_SGPR)");
+    if (entry.record.type != 4) {
+        require(seen.contains(0x88) && seen.contains(0x89), "missing GS back entry (0x88/0x89)");
+        require(seen.contains(0xc8) && seen.contains(0xc9), "missing ES entry (0xc8/0xc9)");
+    }
+}
+
+inline uint32_t resource(const Entry& entry, uint32_t reg) {
+    const auto sh = Fusion::registers(entry);
+    return get(sh,Fusion::reg(sh,reg));
+}
+
+inline uint32_t users(uint32_t r2) {
+    return ((r2>>1)&31) | ((r2>>22)&32);
+}
+
+inline void check_resources(const Entry& result, const Image& merged) {
+    const auto r2 = resource(result,0x8b);
+    const auto expected = get(merged,Fusion::reg(merged,0x8b));
+    require(users(r2) == users(expected), "fused metadata mismatch in RSRC2 USER_SGPR count");
+    require(r2 == expected, "fused metadata mismatch in RSRC2");
+    require(resource(result,0x8a) == get(merged,Fusion::reg(merged,0x8a)),
+            "fused metadata mismatch in RSRC1");
+}
+
+// The fused registration inherits the back user-data table, independently
+// of the front USER_SGPR field used for translation.
+inline void check_user_data(const Entry& back, const Entry& result) {
+    const bool present = get<uint64_t>(back.image,8) != 0;
+    require(present == bool(get<uint64_t>(result.image,8)), "fused user_data presence mismatch");
+    if (!present) return;
+    const auto source = Fusion::section(back,8,56);
+    const auto fused = Fusion::section(result,8,56);
+    constexpr const char* errors[] = {
+        "fused eud_size_dw mismatch", "fused srt_size_dw mismatch",
+        "fused direct_resource_count mismatch", "fused sharp_resource_count[0] mismatch",
+        "fused sharp_resource_count[1] mismatch", "fused sharp_resource_count[2] mismatch",
+        "fused sharp_resource_count[3] mismatch"
+    };
+    size_t field = 40;
+    for (auto error : errors) {
+        require(get<uint16_t>(source,field) == get<uint16_t>(fused,field), error);
+        field += 2;
     }
 }
 

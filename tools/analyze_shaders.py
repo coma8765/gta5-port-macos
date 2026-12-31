@@ -176,7 +176,7 @@ def embedded(path, args):
         yield stage, "", payload, layout, int(header), int(code)
 
 
-def submission(path, args, tag, proofs, request=None):
+def submission(path, args, tag, proofs, request=None, draws=None):
     """Use only exact relocated header/code resource pairs in a verified PS5S snapshot."""
     gpu = load_module(HERE / "analyze_gpu_submission.py")
     data = request or read_small(path, gpu.MAX_BYTES)
@@ -199,6 +199,8 @@ def submission(path, args, tag, proofs, request=None):
         yield from halves
         raise
     yield from rows
+    if draws is not None:
+        draws.append((data, resources, rows))
 
 
 def submission_programs(data, spans, resources=None):
@@ -252,6 +254,7 @@ def discover(args, folder, proofs):
         before = len(records)
         note = ""
         request = None
+        draws = []
         try:
             if kind == "embedded":
                 if not args.probe.is_file() or not os.access(args.probe, os.X_OK):
@@ -260,7 +263,7 @@ def discover(args, folder, proofs):
             elif kind == "submission":
                 if path.suffix.lower() == ".ps5c":
                     request = read_small(path, (4 << 20) + 40)
-                items = submission(path, args, tag, proofs, request)
+                items = submission(path, args, tag, proofs, request, draws if args.pixel_draws else None)
             elif kind in ("pak", "cache"):
                 if extractor is None:
                     extractor = load_extractor(args.repo)
@@ -292,6 +295,13 @@ def discover(args, folder, proofs):
                 positions = (("", "", header_pos, code_pos) if kind == "submission" else
                              (header_pos, code_pos, "", ""))
                 records.append((tag, offset, shader.id, stage, len(code), digest, layout, *positions))
+            if draws:
+                pixel = load_module(HERE / "shader_analysis/pixel_draws.py")
+                batch, note = pixel.contexts(*draws.pop(), args, Shader, parse_probe, len(shaders)+1)
+                for shader, header, pos, word in batch:
+                    shaders[("pixel", shader.digest, tag, word)] = shader
+                    records.append((tag, "", shader.id, "pixel", shader.size, shader.digest,
+                                    f"pixel_draw_word_{word}", "", "", header, pos))
             if len(records) == before:
                 note = "No recognized shader records"
         except (ValueError, OSError, ImportError, struct.error, KeyError, AttributeError) as exc:
@@ -429,6 +439,7 @@ def analyze(args, shaders):
         return
     if not args.probe.is_file() or not os.access(args.probe, os.X_OK):
         raise ValueError(NO_PROBE)
+    shaders = [s for s in shaders if not s.checks]  # Reduced draws were checked with their snapshot.
     for base in range(0, len(shaders), args.batch_size):
         part = shaders[base:base+args.batch_size]
         run_batch(part, args)
@@ -568,12 +579,17 @@ def main(argv=None):
     parser.add_argument("--live-index", type=Path, help="Trusted prepared v2 index.json to compare with saved draw packs")
     parser.add_argument("--stage", choices=STAGES, help="Stage for explicitly supplied raw files")
     parser.add_argument("--inventory-only", action="store_true", help="Skip translation. Embedded inputs still require the helper")
+    parser.add_argument("--pixel-draws", action="store_true",
+                        help="Also check each reduced draw in explicit PS5S inputs with --no-metal")
     parser.add_argument("--no-metal", action="store_true", help="Translate to MSL without compiling Metal functions")
     parser.add_argument("--batch-size", default=32, type=int, help="Unique shaders per helper process (1–128)")
     parser.add_argument("--timeout", type=int, default=90, help="Seconds per batch before bisection")
     parser.add_argument("--fail-on-findings", action="store_true", help="Exit 3 on shader failures in a complete run")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
+    if args.pixel_draws and (not args.no_metal or args.inventory_only or args.live_index or
+                             not any(p.suffix.lower() == ".ps5s" for p in args.inputs)):
+        parser.error("--pixel-draws requires --no-metal and a PS5S input without inventory-only or live-index")
     if not 1 <= args.batch_size <= 128 or args.timeout < 1:
         parser.error("Invalid batch size or timeout")
     if args.out.exists() or args.out.is_symlink():

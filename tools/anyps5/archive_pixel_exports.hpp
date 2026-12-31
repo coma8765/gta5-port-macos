@@ -20,7 +20,7 @@ struct PixelRequest {
     std::array<std::optional<unsigned>,8> color_info{};
     std::array<unsigned,32> routes{}, vertex_masks{};
     unsigned attributes{}, input_enable{}, input_address{};
-    bool linked{};
+    bool linked{}, verified_draw{};
 };
 
 inline PixelRequest pixel_request(auto get, const std::array<unsigned,32>& vertex_masks,
@@ -48,6 +48,35 @@ inline PixelRequest pixel_request(auto get, const std::array<unsigned,32>& verte
     r.attributes = get(0xa1b6).value_or(0) & ~0x8000u; // wave32 does not change the route
     for (unsigned n = 0; n < 32; ++n)
         r.routes[n] = get(0xa191+n).value_or(~0u);
+    return r;
+}
+
+// Only reduced draws may use this stricter path. Fixture inspection has
+// no attachment addresses and must never establish a draw association.
+inline PixelRequest draw_pixel_request(auto get, const std::array<unsigned,32>& varyings) {
+    auto r = pixel_request(get, varyings);
+    r.verified_draw = true;
+    if (!get(0xa1b3) || !get(0xa1b4) || !get(0xa1b6) || r.attributes > 32)
+        throw std::runtime_error("missing or unsupported pixel interpolation state");
+    for (unsigned n = 0; n < r.attributes; ++n) {
+        const auto route = r.routes[n];
+        if ((route & ~0x41fu) || !varyings[route & 31])
+            throw std::runtime_error("unmatched pixel interpolation route");
+    }
+    unsigned formats = *r.formats;
+    for (unsigned slot = 0; slot < 8; ++slot) {
+        if (!((*r.shader_mask >> (4*slot)) & 15)) continue;
+        if (!(formats & 15) || (formats & 15) > 9)
+            throw std::runtime_error("invalid pixel format for shader mask");
+        formats >>= 4;
+        const auto lo = get(0xa318 + slot*15), hi = get(0xa390 + slot);
+        const auto dims = get(0xa3b0 + slot);
+        if (!r.color_info[slot] || !lo || !hi || *hi > 255 || (!*lo && !*hi) ||
+            !dims || *dims >> 28)
+            throw std::runtime_error("missing or invalid pixel attachment metadata");
+    }
+    if (formats || !*r.shader_mask)
+        throw std::runtime_error("pixel format and shader mask disagree");
     return r;
 }
 
@@ -159,14 +188,24 @@ struct PixelExports {
             for (slot = 0; slot < 8; ++slot)
                 if (((*request.shader_mask >> (4*slot)) & 15) && ordinal++ == index) break;
             if (slot == 8 || !request.target_mask) fail("invalid pixel export routing");
-            writes &= (*request.shader_mask & *request.target_mask) >> (4*slot);
+            const unsigned enabled = ((*request.shader_mask & *request.target_mask) >> (4*slot)) & 15;
+            if (request.verified_draw && (enabled & ~writes))
+                fail("pixel export and enabled masks disagree");
+            writes &= enabled;
             if (!request.color_info[slot]) fail("missing pixel destination format");
             const auto available = channels(*request.color_info[slot],mode,mapping);
             if (!available) fail("unsupported pixel destination format or mapping");
-            unsigned physical = 0;
-            for (unsigned lane = 0; lane < 4; ++lane)
-                if (writes & (1u << ((mapping >> (2*lane)) & 3))) physical |= 1u << lane;
-            writes = physical & available;
+            unsigned physical = 0, routed = 0;
+            for (unsigned lane = 0; lane < 4; ++lane) {
+                const unsigned logical = 1u << ((mapping >> (2*lane)) & 3);
+                if ((available & (1u << lane)) && (writes & logical)) {
+                    physical |= 1u << lane;
+                    routed |= logical;
+                }
+            }
+            if (request.verified_draw && writes != routed)
+                fail("pixel mask misses destination channels");
+            writes = physical;
         }
         stage.write_mask |= writes << (4*slot);
 

@@ -1,0 +1,162 @@
+"""Generated offline controls for the strict translator and the optional dependency scan."""
+import argparse
+import csv
+import json
+import re
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+import shader_progress as progress
+from test_analyze_shaders import snapshot
+from test_shader_1660 import mov, program, sop
+from test_shader_1663 import request
+
+
+def graph():
+    def at(pc, op, reads='', writes='', jump=None):
+        return progress.Step(pc, 4, 'SOP2', op, True, tuple(reads.split()),
+                             tuple(writes.split()), jump, '', '')
+    # One path kills s1. Both paths reach the join. A back edge then feeds s2 to s3.
+    sequence = [at(0, 'a', '', 's1'), at(4, 'SCbranchScc0', 'scc', '', 12),
+                at(8, 'b', '', 's1'), at(12, 'c', 's1 s2', 's3'),
+                at(16, 'd', 's3', 's2'), at(20, 'SCbranchScc1', 'scc', '', 12),
+                at(24, 'e', '', 's3'), at(28, 'f', 's3', 's5'), at(32, 'SEndpgm')]
+    uses, gaps = progress.dependencies({s.pc:s for s in sequence}, {0,16})
+    assert uses[12] == {0,16} and uses[16] == {0,16} and not uses[28] and not gaps
+    uses, gaps = progress.dependencies({0:at(0, 'SBranch', jump=12)}, {0})
+    assert gaps == {0}
+    before = dict(direct_msl='failed', pc_bytes='4', opcode='a')
+    assert progress.compare(before, 'failed', '8', 'b', {('8', 'b')}) == 'predicted_later'
+    assert progress.compare(before, 'failed', '8', 'b', {('8', 'a')}) == 'later'
+    assert progress.compare(before, 'failed', '0', 'b', set()) == 'earlier'
+    assert progress.compare(dict(direct_msl='ok'), 'failed', '0', 'b', set()) == 'regression'
+    assert progress.compare(before, 'ok', '', '', set()) == 'translated'
+    item = progress.Step(0, 8, 'MUBUF', 'BufferLoadFormatX', True, (), (), None, '',
+                         'src2=ScalarRegister, idxen')
+    assert progress.risks(item) == ['scalar_buffer_offset']
+    # The linear scan keeps supporting evidence distinct from the real stop.
+    def mem(pc, family, op, reads=(), writes=(), form=''):
+        return progress.Step(pc, 4, family, op, True, reads, writes, None, '', form)
+    seq = [at(0, 'SCbranchExecz', 'exec', '', 24),
+           mem(4, 'SMEM', 'SLoadDwordx4', writes=('s0','s1','s2','s3')),
+           at(8, 'SCselectB32', 'scc', 's3'),
+           mem(12, 'MUBUF', 'BufferLoadFormatXy', writes=('v1','v2'), form='buffer=s0'),
+           mem(16, 'MIMG', 'ImageSample', writes=('v4',), form='sampler=s0'),
+           mem(20, 'SOPP', 'SWaitcnt', form='vmcnt=1'),
+           at(24, 'VMulF32', 'v1', 'v5'), mem(28, 'SOPP', 'SWaitcnt', form='vmcnt=0'),
+           at(32, 'VMulF32', 'v1', 'v5'), at(36, 'SEndpgm')]
+    steps = {s.pc:s for s in seq}
+    hints = {s.pc:h for s,h,_,_ in progress.contexts(steps)}
+    assert 'conditional_scalar_read' in hints[4] and 'buffer_descriptor_rewritten' in hints[12]
+    assert 'sampler_descriptor_rewritten' in hints[16]
+    assert hints[24] == ['mixed_vm_wait'] and not hints[32]
+    checks = {'direct_msl': [('failed', '4', 'SLoadDwordx4', 'unproven pixel scalar read path')]}
+    stops, events, skipped, context = progress.scan(steps, checks)
+    assert len(stops) == 1 and stops[0][3] == 'wave_activity' and skipped == 0
+    assert context[0][3] == 'SCbranchExecz@0->24'
+    assert any(row[0] == 12 and row[3] == 'buffer_descriptor_rewritten' for row in events)
+    for bad in ('', 'END\tx\n', 'END\ty', 'T\t4\t4\tEXP\tExp\t1\t\t\t\t\t'):
+        try:
+            list(progress.parse_stream(bad, ['x']))
+        except ValueError:
+            continue
+        raise AssertionError('accepted incomplete trace')
+
+
+def arithmetic():
+    # Compile the device-independent emitted expression as constant C++ expressions.
+    # The oracle extracts a Python integer field directly, including edge counts.
+    header = Path(__file__).parent / 'anyps5/archive_vertex.hpp'
+    body = header.read_text().split('inline uint vertex_extract64', 1)[1].split('\n}', 1)[0]
+    source = ['#include <algorithm>', 'using uint = unsigned; using std::min;',
+              'constexpr uint vertex_extract64' + body + '\n}']
+    for vector in (0x83fe00a5dc710fca, 0xffffffffffffffff):
+        for offset in (0, 1, 31, 32, 33, 63):
+            for count in (0, 1, 31, 32, 33, 63, 64, 127):
+                expected = (vector >> offset) & ((1 << count) - 1)
+                for upper in (0, 1):
+                    part = (expected >> (32 * upper)) & 0xffffffff
+                    source.append(f'static_assert(vertex_extract64({vector & 0xffffffff}u, '
+                                  f'{vector >> 32}u, {offset | count << 16}u, {upper}) == {part}u);')
+    subprocess.run(['c++', '-std=c++20', '-fsyntax-only', '-xc++', '-'],
+                   input='\n'.join(source), text=True, check=True)
+
+
+def fixtures(probe, tmp):
+    def shader(name, body):
+        code = program(body)
+        path = tmp / f'primitive-{name}.bin'
+        path.write_bytes(struct.pack(f'<{len(code)}I', *code))
+        return path
+
+    def decode(path):
+        def invoke(*modes):
+            return subprocess.run([probe, '--no-metal', *modes, path],
+                                  text=True, capture_output=True, check=True).stdout
+        trace = invoke('--steps')
+        rows = lambda stream: [s for s in stream.splitlines() if s.startswith('R\t')]
+        assert rows(re.sub(r" \[archive_\w+\.hpp:\d+\]", "", trace)) == rows(invoke())
+        return next(progress.parse_stream(trace, [path.name]))
+
+    setup = [mov(20,129), mov(21,130), mov(106,129)]
+    extract = sop(0x94800000,106,20,106)
+    finish = [sop(0x85000000,0,129,128),0x7e0a026a,0x7e10026b]
+    for i in range(4):
+        add = sop(0x80000000 | ((0x2e+i) << 23),106,106,255)
+        good = shader(str(i), setup + [add, 0x200000, extract] + finish)
+        steps, checks = decode(good)
+        assert all(checks[k][0][0] == 'ok' for k in ('ir32','ir64','direct_msl'))
+        x, y = [s for s in steps.values() if s.op in (f'SLshl{i+1}AddU32', 'SBfeU64')]
+        assert 's106' in x.writes and set(y.reads) == {'s20','s21','s106'}
+        assert set(y.writes) == {'scc','s106','s107'}
+        assert x.pc in progress.dependencies(steps, {x.pc})[0][y.pc]
+    bad = shader('partial', [mov(20,129), mov(106,129), extract])
+    for path in (bad, shader('undefined', [add, 0x200000]),
+                 shader('odd', setup + [sop(0x94800000,23,20,106)])):
+        assert decode(path)[1]['direct_msl'][0][0] == 'failed'
+
+    def analyze(name, *args, fails=False, status=0):
+        out = tmp/name
+        previous = (out/"summary.json").read_bytes() if (out/"summary.json").is_file() else None
+        cmd = [sys.executable, '-B', progress.__file__, '--probe', probe, '--out', out, *args]
+        result = subprocess.run(cmd, text=True, capture_output=True)
+        assert result.returncode == (2 if fails else status), result.stderr
+        if fails:
+            assert ((out/'summary.json').read_bytes() if (out/'summary.json').is_file() else None) == previous
+            return
+        return json.loads((out/'summary.json').read_text())
+
+    assert analyze('first', good, good, bad)['direct_msl'] == {'ok':1, 'failed':1}
+    assert analyze('second', bad, good, '--against', tmp/'first')['changes'] == {'same':1,'retained':1}
+    assert analyze('lost', bad, '--against', tmp/'first', '--fail-on-regression', status=3)['baseline_only'] == 1
+    analyze('first', bad, fails=True)
+    with (tmp/'first'/'allocations.csv').open() as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 2 and rows[1]['opcode'] == 'SBfeU64'
+    for kind, payload in (('ps5s', snapshot()), ('ps5c', request())):
+        path = tmp / ('sample.' + kind)
+        path.write_bytes(payload)
+        result = analyze(kind, '--snapshot', path)
+        assert result['snapshot']['request_shader_count'] == 1
+        assert result['allocations'] == int(kind == 'ps5s')
+        if kind == 'ps5s':
+            assert result['snapshot']['command_reduction']['status'] == 'blocked'
+        assert (tmp/kind/'request/records.csv').is_file()
+        analyze(kind+'-mixed', '--snapshot', path, good, fails=True)
+        path.write_bytes(payload[:-2] + b'xx')
+        analyze(kind+'-corrupt', '--snapshot', path, fails=True)
+    path.write_bytes(request(sequence=2))
+    analyze('mismatch', '--snapshot', path, '--against', tmp/'ps5c', fails=True)
+
+
+if __name__ == '__main__':
+    cli = argparse.ArgumentParser()
+    cli.add_argument('--probe', type=Path, required=True)
+    args = cli.parse_args()
+    graph()
+    arithmetic()
+    with tempfile.TemporaryDirectory() as tmp:
+        fixtures(args.probe.resolve(), Path(tmp))

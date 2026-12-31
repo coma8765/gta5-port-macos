@@ -12,7 +12,7 @@ inline std::string pixel_sdwa_move(const ShaderRecompiler::RdnaInstruction& i,
     const auto& src = i.source0;
     const auto& dst = i.destination;
     // V_MOV's decoder ignores CLAMP and OMOD. Check their encoded bits too.
-    require(!(i.rawWords[1] & 0xff70e000u) && src.sdwaSel <= 6 && dst.sdwaSel <= 6 &&
+    require(!(i.rawWords[1] & 0xff40e000u) && src.sdwaSel <= 6 && dst.sdwaSel <= 6 &&
             dst.sdwaDstUnused <= 2 && (!src.sdwaSext || src.sdwaSel < 6));
     auto offset = [](unsigned sel) { return sel < 4 ? sel * 8 : (sel - 4) * 16; };
     auto field = [](std::string bits, unsigned sel, bool sign) {
@@ -27,6 +27,9 @@ inline std::string pixel_sdwa_move(const ShaderRecompiler::RdnaInstruction& i,
     if (src.sdwaSel < 6)
         value = field("(" + value + " >> " + std::to_string(offset(src.sdwaSel)) + "u)",
                       src.sdwaSel, src.sdwaSext);
+    // V_MOV applies float source modifiers after SDWA extraction.
+    if (src.absolute) value = "(" + value + " & 0x7fffffffu)";
+    if (src.negate) value = "(" + value + " ^ 0x80000000u)";
     if (dst.sdwaSel == 6) return value;
     const unsigned shift = offset(dst.sdwaSel);
     value = "(" + field(value, dst.sdwaSel, dst.sdwaDstUnused == 1) +

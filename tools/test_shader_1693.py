@@ -1,0 +1,119 @@
+"""Generated vertex source checks. Run with --probe PATH_TO_SHADER_PROBE."""
+import argparse
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+from test_shader_1660 import LOAD_WAIT, PARAM, POSITION, mov, program, sop
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--probe", required=True, type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        shader = Path(tmp) / "primitive-generated.bin"
+        state = Path(tmp) / "state"
+        passed = rejected = 0
+
+        def inspect(body, *, base=0, users=(), exports=None, reject=None):
+            nonlocal passed, rejected
+            words = program(body, exports=exports)
+            shader.write_bytes(struct.pack(f"<{len(words)}I", *words))
+            state.write_bytes(struct.pack(f"<Q{len(users)}I", base, *users))
+            result = subprocess.check_output(
+                [args.probe, "--no-metal", "--vertex-inspect", state if base or users else "-", shader],
+                text=True)
+            assert "\tdecode\tok\t" in result, result
+            if reject:
+                row = next(line for line in result.splitlines() if "\tdirect_msl\t" in line)
+                assert "\tfailed\t" in row and reject in row, row
+                rejected += 1
+            else:
+                for phase in ("ir32", "ir64", "direct_msl"):
+                    assert f"\t{phase}\tok\t" in result, result
+                assert "\tmetal\tskipped\t" in result, result
+                passed += 1
+            return result
+
+        getpc = 0xBE801F00
+        addc = sop(0x82000000, 1, 128, 1)
+        select = sop(0x85000000, 2, 129, 128)
+        consume = [0x7E0A0200, 0x7E100201]
+        address = [getpc, sop(0x80000000, 0, 255, 0), 256, addc, select, *consume]
+        # Identical code, low word carries at only the second relocation.
+        for base in (0x200001000, 0xFFFFFF00):
+            out = inspect(address, base=base)
+            next_pc = base + 4 * (program(address).index(getpc) + 1)
+            assert f"r0 = 256u + {next_pc & 0xffffffff}u;" in out
+            assert f"r1 = 0u + {next_pc >> 32}u;" in out
+            assert "r2 = r1 + uint((r0 < 256u));" in out
+            assert "r3 = ((r1 < 0u) || (r2 < r1)) ? 1u : 0u;" in out
+            assert "r4 = r0;" in out and "r5 = r2;" in out
+        inspect(address, reject="missing vertex program base")
+        inspect(address, base=1 << 48, reject="invalid vertex program extent")
+        inspect(address, base=1, reject="invalid vertex program extent")
+        inspect([getpc, addc], base=0x1000, reject="SAddcU32")
+        # The computed pair is a value, never a descriptor or a host pointer.
+        inspect(address + [0xF4000300, 0xFA000100, LOAD_WAIT], base=0x1000, reject="SLoadDword")
+        out = inspect([getpc, mov(0, 130), *consume], base=0x100001000)
+        assert "r0 = 2u;" in out and "r1 = 1u;" in out
+        inspect([getpc] + [0xBF800000] * 64, base=(1 << 48)-256, reject="invalid vertex program extent")
+        for left, opcode in ((True, 0x8F800000), (False, 0x90800000)):
+            for n in (0, 1, 31, 32, 33, 63, 64, 65):
+                shift = [sop(opcode, 8, 8, 255), n]
+                out = inspect(shift + [select, 0x7E0A0208, 0x7E100209], users=(11, 29))
+                k = n % 64
+                a, b, op, rev = (11, 29, "<<", ">>") if left else (29, 11, ">>", "<<")
+                if not k:
+                    lo, hi = "11u", "29u"
+                elif k < 32:
+                    assert f"r0 = ({b}u {op} {k}u) | ({a}u {rev} {32-k}u);" in out
+                    assert f"r1 = {a}u {op} {k}u;" in out
+                    lo, hi = ("r1", "r0") if left else ("r0", "r1")
+                else:
+                    assert f"r0 = {a}u {op} {k-32}u;" in out
+                    lo, hi = ("0u", "r0") if left else ("r0", "0u")
+                assert f"(({lo} | {hi}) != 0u) ? 1u : 0u" in out
+                assert f"= {lo};" in out and f"= {hi};" in out
+        inspect(shift, reject="missing vertex user register s8")
+        inspect(shift, users=(11,), reject="missing vertex user register s9")
+        inspect([sop(0x8F800000, 0, 9, 129)], users=(1, 2, 3), reject="SLshlB64")
+
+        for bits in (0, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC12345, 0xBFC00000, 0x40200000):
+            x = f"as_type<float>({bits}u)"
+            out = inspect([0x7E0A54FF, bits, 0x7E1056FF, bits, 0x7E0C42FF, bits, 0x7E0E0EFF, bits])
+            assert out.count(f"as_type<uint>(1.0f / {x})") == 2
+            assert f"as_type<uint>(trunc({x}))" in out
+            assert f"!({x} > 0.0f) ? 0u : {x} >= 4294967296.0f ? 0xffffffffu : uint({x})" in out
+        out = inspect([0x7E0A6705, 0x7E105D05, 0x7E0A4505, 0x100A10F9, 0x06164605,
+                       0x7E0A02F9, 0x00160605])
+        for term in ("sqrt(", "rsqrt(", "ceil(", "-as_type<float>", "* 2.0f", "^ 0x80000000u"):
+            assert term in out
+        inspect([0x100A10F9, 0x06068605], reject="VMulF32")
+        for op in (0x1F, 0x20, 0x2B, 0x2C):
+            out = inspect([op << 25 | 5 << 17 | 8 << 9 | 261] + ([0x3F800000] if op % 2 == 0 else []))
+            assert ("fma(" in out) == (op >= 0x2B)
+            assert ("float p0 =" in out) == (op < 0x2B)
+        out = inspect([0xD5410005, 261 | 264 << 9 | 261 << 18 | 5 << 29])
+        assert "-as_type<float>(id) * as_type<float>(inst)" in out and "+ -as_type<float>(id)" in out
+        inspect([0xD5410005, 261 | 264 << 9 | 261 << 18 | 1 << 27], reject="VMadF32")
+        product = [0xD5766A05, 261 | 264 << 9 | 128 << 18]
+        out = inspect(product + [0xD5010008, 261 | 262 << 9 | 106 << 18])
+        assert "id * inst" in out and "mulhi(id, inst)" in out and "(false) ? r1 : r0" in out
+        inspect([product[0], product[1] | 1 << 18], reject="VMadU64U32")
+
+        other = [0xF800023F, POSITION[1]]
+        out = inspect([], exports=POSITION + other + PARAM)
+        assert "varying 0 15\nvarying 3 15" in out
+        assert out.index("attr3 [[user(locn3)]]") < out.index("attr0 [[user(locn0)]]")
+        for exports in (PARAM + POSITION, POSITION * 2, POSITION + PARAM * 2,
+                        POSITION + [0xF8000204, PARAM[1]], [0xF80008C4, POSITION[1]]):
+            inspect([], exports=exports, reject="Exp")
+        inspect([], exports=[0xF80000D4, 0x00080000] + POSITION, reject="POS1 consumer for mask 4")
+        print(f"{passed} translated, {rejected} rejected")
+
+
+if __name__ == "__main__":
+    main()

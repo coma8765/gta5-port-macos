@@ -35,6 +35,12 @@ A front or back allocation alone is only decoded. A PS5S capture can also includ
 
 The raw pixel probe reports the inferred export format. A proven packed pair can share its format with an all-zero pair. Two zero words alone cannot identify the format. Ambiguous packed or partial exports require recorded render state. For generated tests, `shader_probe --no-metal --pixel-inspect - pixel-generated.bin` prints the write mask and generated source. Keep source output private. The batch protocol omits it.
 
+For generated primitive fixtures, `shader_probe --no-metal --vertex-inspect STATE primitive-generated.bin` prints varying locations, masks and source. Use `-` for missing state. Otherwise supply a little-endian 64-bit program base (zero means unknown) followed by up to 32 little-endian 32-bit user words starting at s8. This is a single-fixture diagnostic. Ordinary raw allocations supply neither value. A computed address does not authorize a memory read. Run `python3 -B tools/test_shader_1693.py --probe build-shaders/shader_probe` to check relocation, shifts, arithmetic and exports without Metal.
+
+Use `--no-metal --pixel-draws` with an explicit `.ps5s` input to check up to 128 reduced draws per snapshot. The analyzer retains the raw allocation result and adds a separate `pixel_draw_word_N` layout in `records.csv` for each matched draw at command word N. Follow its shader ID to `shaders.csv` for the requested export formats and physical write mask, or to `translation_failures.csv` for the rejection. Unmatched program addresses make the source partial.
+
+The direct translator requires the draw's pixel program to match an exact registered allocation. It checks enabled masks, attachment base, dimensions and color info, and matches interpolation routes against the same draw's primitive exports. This establishes translation inputs only. It does not validate attachment storage or execution. IR still uses default inputs. Run inventory-only or live-index comparisons separately.
+
 ## Compute call evidence
 
 Pass a private `.ps5c` file explicitly. The opt-in `PS5_SCOPED_COMPUTE_REQUEST` diagnostic takes a new file path. On a ready direct compute queue it saves a single PS5S snapshot with a versioned header and SHA-256 over the commands, queue identity, sequence and resources. This catches accidental mixing of captures. Use only trusted local captures. A rejected caller may still yield a diagnostic. Capture does not imply execution.
@@ -62,3 +68,43 @@ Start with `summary.json` and `sources.csv`. Completed means the selected checks
 For translated pixel programs, `shaders.csv` shows the required direct scalar input prefix in `user_words` and the number of 3D texture slots in `volume_textures`. These are binding requirements. Archive replay checks the initialized prefix and its fragment buffer slot. It accepts single-level linear RGBA8Unorm volumes with nearest filtering and clamp-to-edge on all axes. One snapshot must cover all slices, including row padding. Successful Metal compilation does not verify the resources, pixel values or display output.
 
 Exit 0 means the requested checks completed. Exit 1 indicates missing inputs or incomplete checks, exit 2 indicates setup, usage or index verification errors, and `--fail-on-findings` selects exit 3 on a complete scan with shader rejections. Use `--help` for batching and timeout controls.
+
+## Find the next graphics failure
+
+Build the standalone probe above. Each invocation of `shader_progress.py` runs it with `--no-metal`, uses the pinned decoder and both IR passes, and preserves the first rejection from the direct translator. Run the second command after rebuilding a changed probe.
+
+```sh
+python3 -B tools/shader_progress.py --probe build-shaders/shader_probe \
+  --out "$PRIVATE/before" "$PRIVATE"/primitive-*.bin "$PRIVATE"/pixel-*.bin
+python3 -B tools/shader_progress.py --probe build-shaders/shader_probe \
+  --against "$PRIVATE/before" --fail-on-regression --out "$PRIVATE/after" \
+  "$PRIVATE"/primitive-*.bin "$PRIVATE"/pixel-*.bin
+```
+
+For larger sets, replace the positional files with `--manifest inventory.csv --root DIR`. Use a CSV with `shader_id,stage,sha256` and optionally `saved_resource`. The ID must start with `pixel-`, `primitive-` or `vertex-`. Each file must be named `<shader_id>.bin` and match the digest. Each report needs a fresh directory.
+
+* `failures.csv` records actual failures. Generic lowering errors include the check's source filename and line for this build. `context.csv` shows nearby register definitions and enclosing forward EXEC branches. The last textual definition can differ from the reaching definition at a join.
+* `steps.csv` separates the confirmed stop, later candidates and possible register consumers. PCs are byte offsets. Each candidate is a hypothesis. A stage's source may mention an opcode without supporting the specific form. Descriptor changes, guarded operations and vector waits use local instruction order. They cannot establish wave activity or captured memory contents.
+* Register dependencies follow local branch edges, union possible origins at joins and clear overwritten words. `many` represents more than 24 origins. Unknown registers, indirect transfers, divergent lanes, memory aliasing and dynamic addresses limit this approximation. A downstream use alone is insufficient to predict another failure.
+* `groups.csv` counts distinct allocations for each finding. The candidate counts overlap. `allocations.csv` compares stage and code digest with the previous report. `predicted_later` means a prior candidate matched the new stop at exactly the same PC and opcode. It does not prove the reason or runtime order. A later PC still counts as a failed translation.
+* `--fail-on-regression` exits 3 for a lost passing phase, a missing baseline allocation, a newly blocked command reduction or an increase in snapshot shader failures. Check `regressions.csv` and `summary.json`. Input or probe errors exit 2.
+
+### Replay a saved request offline
+
+```sh
+python3 -B tools/shader_progress.py --probe build-shaders/shader_probe \
+  --snapshot "$PRIVATE/next.ps5s" --out "$PRIVATE/request-check"
+```
+
+Use one PS5S resource capture or one PS5C compute request. The existing reader verifies exact resource pairs and writes ordinary checks into `request/`. Only registered graphics allocations enter the additional trace. Compute requests keep their dispatch identity and IR results. Comparisons require the same snapshot digest. The PS5S command reduction is a separate diagnostic. A blocked reduction can leave valid standalone programs. A successful reduction alone cannot establish which program a draw used. A command root with no recognized registrations is insufficient for this check.
+
+### Optional bounded CPU capture
+
+The following command executes guest CPU instructions. It requires an ordinary compatible native checkpoint made with the same binary, image, launch settings and host deadline. Diagnostic replay saves use a different identity. Use a new output file outside the source tree.
+
+```sh
+ps5_live "$IMAGE" --auto --native-checkpoint --checkpoint-load "$STATE" \
+  --capture-next-submission "$PRIVATE/next.ps5s" --step-events 1000
+```
+
+This headless mode counts dispatcher events after restore. It collects the first supported single submission and its verified resources before queue acceptance, graphics staging or retirement. Reaching the event limit, encountering an unsupported multi-submit or failing resource validation stops the step. The mode cannot save a new checkpoint or combine with another capture. It leaves the input checkpoint unchanged. Repeating the same restore can encounter the same submission. Progress beyond that boundary requires an independently verified later checkpoint. Treat PS5S files as private guest memory.

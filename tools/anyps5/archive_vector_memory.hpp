@@ -2,11 +2,12 @@
 #include "archive_bindings.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
 #include <bit>
+#include <optional>
 
 namespace archive_graphics {
 // Both graphics stages use VM_CNT. Partial waits establish issue order
 // within a class only. After mixing classes require a full drain.
-struct VectorMemory {
+struct ReadQueue {
     enum class Kind { sample, image, buffer, mixed };
     Kind kind{};
     std::array<unsigned,256> pending{};
@@ -23,6 +24,25 @@ struct VectorMemory {
         if (issued == retired) kind = next;
         else if (kind != next) kind = Kind::mixed;
         ++issued;
+    }
+};
+
+struct VectorMemory : ReadQueue {
+    // A forward skip may bypass both issues and waits. Before rejoining,
+    // drain any local reads and retain the skipped path's outstanding reads.
+    std::optional<ReadQueue> skipped;
+    void guard(bool guarded, auto require) {
+        if (guarded) {
+            if (!skipped) skipped = static_cast<const ReadQueue&>(*this);
+        } else if (skipped) {
+            require(issued == skipped->issued || issued == retired);
+            static_cast<ReadQueue&>(*this) = *skipped;
+            skipped.reset();
+        }
+    }
+
+    [[noreturn]] static void unsupported(const ShaderRecompiler::RdnaInstruction& i, const char* reason) {
+        throw std::runtime_error(std::string(reason) + " at byte " + std::to_string(i.programCounter));
     }
 
     static std::string texture(MetalStage& out, Sample pair, auto require) {
@@ -65,6 +85,8 @@ struct VectorMemory {
     void image_load(const ShaderRecompiler::RdnaInstruction& i, MetalStage& out,
                     std::string& body, ScalarMemory& sm, auto get, auto put, auto require) {
         using namespace ShaderRecompiler;
+        if (i.imageDimension == RdnaImageDimension::Dim2DMsaa)
+            unsupported(i,"unsupported multisample image load");
         require(i.family == RdnaInstructionFamily::MIMG &&
                 i.imageDimension == RdnaImageDimension::Dim2D && i.imageDmask &&
                 (i.rawWords[0] & ~0xf02u) == 0xf0000008u && !(i.rawWords[1] >> 21));
@@ -82,7 +104,8 @@ struct VectorMemory {
     }
 
     void buffer_load(const ShaderRecompiler::RdnaInstruction& i, MetalStage& out,
-                     std::string& body, ScalarMemory& sm, auto get, auto put, auto require) {
+                     std::string& body, ScalarMemory& sm, auto get, auto put, auto require,
+                     const std::string& active = {}) {
         using namespace ShaderRecompiler;
         const auto count = i.dataDwordCount, dst = i.destination.reg;
         // Index only, zero inline SOFFSET, aligned immediate byte offset.
@@ -105,11 +128,12 @@ struct VectorMemory {
         const auto shape = "shape" + id;
         const auto name = "word" + std::to_string(i.programCounter) + "_";
         issue(Kind::buffer,require);
+        const auto enabled = active.empty() ? "" : "(" + active + ") && ";
         // Evaluate the index before writing a possibly overlapping VDATA.
         // The binder proves stride, in-record extent and 32-bit arithmetic.
         for (unsigned n = 0; n < count; ++n) {
             const auto word = name + std::to_string(n);
-            body += "    uint " + word + " = " + index + " < " + shape + ".y ? data" + id +
+            body += "    uint " + word + " = " + enabled + index + " < " + shape + ".y ? data" + id +
                     "[" + index + " * " + shape + ".x + " + std::to_string(i.memoryOffset/4+n) +
                     "u] : 0u;\n";
             put(dst+n,word);

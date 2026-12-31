@@ -2,6 +2,7 @@
 
 #include "archive_pixel_inputs.hpp"
 #include <bitset>
+#include <vector>
 
 namespace archive_graphics {
 
@@ -24,17 +25,41 @@ struct PixelPredicates {
     unsigned saved = none; // outer EXEC snapshot for whole-quad mode
     bool compare_float{};
 
-    // One forward skip, or a narrowed EXEC range ending at its exact restore.
-    // Only register operations are legal inside. In particular, speculating a
-    // descriptor load would add a binding even on the path that skips it.
+    enum class Activity { inactive, active, unresolved };
     struct Region {
         std::string condition, entry_scc;
         unsigned start{}, target{}, restore = none;
         std::array<std::string,256> before;
         std::array<unsigned,256> packed_before;
         std::bitset<108> written;
-    } region;
-    bool guarded() const { return !region.condition.empty(); }
+        bool alternate{};
+    };
+    std::vector<Region> regions;
+    bool guarded() const { return !regions.empty(); }
+    bool narrowed() const {
+        for (const auto& r : regions)
+            if (r.restore != none && r.condition != "true") return true;
+        return false;
+    }
+    // An EXEC mask by itself does not suppress scalar instructions. Only
+    // an explicit branch can prove that the wave skips the instruction.
+    Activity activity() const {
+        bool uncertain = false;
+        for (const auto& r : regions) {
+            if (r.target && r.condition == "false") return Activity::inactive;
+            uncertain |= r.condition != "true";
+        }
+        return uncertain ? Activity::unresolved : Activity::active;
+    }
+    static std::string invert(const std::string& bit) {
+        if (bit == "true") return "false";
+        if (bit == "false") return "true";
+        return "!" + bit;
+    }
+    void forward(unsigned pc, unsigned target, auto require) const {
+        require(target > pc);
+        for (const auto& r : regions) require(!r.target || target <= r.target);
+    }
     std::bitset<256> conditional; // no reaching VGPR definition on the skipped path
 
     static bool pair(const Operand& operand) {
@@ -49,7 +74,7 @@ struct PixelPredicates {
     }
 
     PixelMask mask(const Operand& operand, auto require) const {
-        if (operand.kind == K::ExecLo) return {"true",true};
+        if (operand.kind == K::ExecLo) return {"true",!narrowed()};
         if (operand.kind == K::IntegerInlineConstant && !operand.value) return {"false",true};
         require(pair(operand));
         const auto& value = masks[physical(operand)];
@@ -59,10 +84,13 @@ struct PixelPredicates {
 
     void overwrite(unsigned reg, auto require) {
         const unsigned base = reg & ~1u;
-        require(reg < literals.size() && base != saved && base != region.restore);
+        require(reg < literals.size() && base != saved);
         masks[base] = {};
         literals[reg].clear();
-        if (guarded()) region.written.set(reg);
+        for (auto& r : regions) {
+            require(base != r.restore);
+            r.written.set(reg);
+        }
     }
 
     void write_pair(const Operand& operand, PixelMask value, ScalarMemory& sm, auto require) {
@@ -77,38 +105,76 @@ struct PixelPredicates {
 
     void enter(std::string condition, unsigned pc, unsigned target, unsigned restore,
                const PixelInputs& inputs, auto require) {
-        require(!guarded() && !condition.empty() && (!target || target > pc));
-        region = {std::move(condition),scc,pc,target,restore,inputs.regs,inputs.packed,{}};
+        require(regions.size() < 32 && !condition.empty());
+        if (target) forward(pc,target,require);
+        regions.push_back({std::move(condition),scc,pc,target,restore,inputs.regs,inputs.packed,{}});
     }
 
-    void join(unsigned pc, PixelInputs& inputs, std::string& body, auto require) {
-        require(!region.target || pc == region.target);
-        // All expressions are pure. Select only at the join so an intermediate
-        // register may be defined and consumed entirely inside the region.
-        for (unsigned r = 0; r < inputs.regs.size(); ++r) {
-            auto& value = inputs.regs[r];
-            const auto& old = region.before[r];
-            // Only a packing mode present on both paths is evidence at export.
-            if (inputs.packed[r] != region.packed_before[r]) inputs.packed[r] = 0;
-            if (value == old) continue;
-            if (old.empty()) {
-                value.clear();
-                conditional.set(r);
-                continue;
-            }
-            const auto name = "join" + std::to_string(pc) + "_" + std::to_string(r);
-            body += "    uint " + name + " = " + region.condition + " ? " + value + " : " + old + ";\n";
-            value = name;
-        }
-        // A scalar or predicate written on only one path cannot be used
-        // after reconvergence. ScalarMemory was invalidated by the writer.
+    void forget_writes(const Region& region) {
+        // ScalarMemory was invalidated by the writer. Do not resurrect
+        // either the original descriptor or a conditional replacement.
         for (unsigned r = 0; r < literals.size(); ++r) {
             if (!region.written[r]) continue;
             literals[r].clear();
             masks[r & ~1u] = {};
         }
         if (scc != region.entry_scc) scc.clear();
-        region = {};
+    }
+
+    void alternate(unsigned pc, unsigned target, PixelInputs& inputs, auto require) {
+        auto& r = regions.back();
+        require(!r.alternate);
+        r.alternate = true;
+        r.start = pc;
+        r.target = target;
+        if (target) forward(pc,target,require);
+        r.condition = invert(r.condition);
+        // Translate the other arm from the original VGPR state. Keep
+        // the first arm's definitions for the final select.
+        std::swap(r.before,inputs.regs);
+        std::swap(r.packed_before,inputs.packed);
+        if (r.condition != "false") forget_writes(r);
+    }
+
+    void join(unsigned pc, PixelInputs& inputs, std::string& body, auto require) {
+        auto& region = regions.back();
+        require(!region.target || pc == region.target);
+        if (region.condition == "false" && region.target) {
+            // The branch skipped every instruction in this arm. Restore
+            // even definitions which existed only in the first arm.
+            inputs.regs = std::move(region.before);
+            inputs.packed = region.packed_before;
+            regions.pop_back();
+            return;
+        }
+        if (region.condition == "true") {
+            regions.pop_back();
+            return;
+        }
+        // All expressions are pure. Select only at the join so an intermediate
+        // register may be defined and consumed entirely inside the region.
+        for (unsigned r = 0; r < inputs.regs.size(); ++r) {
+            auto& value = inputs.regs[r];
+            const auto& old = region.before[r];
+            // Only a packing mode present on both paths is evidence at export.
+            const auto mode = inputs.packed[r], other = region.packed_before[r];
+            if (mode != other) {
+                require(!mode || !other || mode == packed_zero || other == packed_zero);
+                inputs.packed[r] = mode == packed_zero ? other : other == packed_zero ? mode : 0;
+            }
+            if (value == old) continue;
+            if (old.empty() || value.empty()) {
+                value.clear();
+                conditional.set(r);
+                continue;
+            }
+            const auto name = "join" + std::to_string(pc) + "_" + std::to_string(r) +
+                              (regions.size() > 1 ? "_" + std::to_string(region.start) : "");
+            body += "    uint " + name + " = " + region.condition + " ? " + value + " : " + old + ";\n";
+            value = name;
+        }
+        forget_writes(region);
+        regions.pop_back();
     }
 
     static std::string integer(O op, std::string a, std::string b) {

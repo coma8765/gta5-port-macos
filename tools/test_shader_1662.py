@@ -111,8 +111,8 @@ def fixtures():
         'as_type<int>(4294967295u) < as_type<int>(1u)', 'p0 ? 1u : 0u', 'r8 = p4;']
     yield 'cselect', (scalar(9, 193, 129), sop2(11, 6, 126, 128), 0xBEEA0406, *select(VCC)), [
         '4294967295u >= 1u', 'p0 ? true : false', '(p4) ? 1u : 0u']
-    yield 'scc', (MOV0, scalar(7, 129, 129), 0xBF850001, MOV1), [
-        '1u != 1u', 'join16_0 = !p4 ? r12 : r0;']
+    yield 'scc', (MOV0, scalar(7, 0, 129), 0xBF850001, MOV1), [
+        'user_data[0] != 1u', 'join16_0 = !p4 ? r12 : r0;']
     yield 'modified', (*init, *vcc, 0x020002F9, 0x16060601), ['(p12) ? (r4 ^ 0x80000000u) : r4']
     yield 'legacy', (*init, compare(3, 128, 1), 0x02000280), ['(p12) ? r4 : 0u']
     yield 'outer', (0xBE88047E, 0xBEFE0A7E, *guarded, restore(8)), ['join40_0 = p20 ? r36 : r8;']
@@ -146,7 +146,7 @@ def fixtures():
     yield 'uninitialized', (*vcc, 0xBF860001, MOV1), 'Exp'
     yield 'conditional-position', (*vcc, 0xBF860001, 0x7E040281, 0x7E000302), 'VMovB32'
     yield 'conditional-load', (MOV0, *vcc, 0xBF860003, 0xF4240100, 0xFA000000, 0xBF8C0000), 'SBufferLoadDwordx2'
-    yield 'nested', (*init, *nlt, save(6, VCC), save(8, VCC), restore(8), restore(6)), 'SAndSaveexecB64'
+    yield 'nested', (*init, *nlt, save(6, VCC), save(8, VCC), restore(8), restore(6)), ['pixel_compare(r4, user_data[0], 14u)']
     yield 'conditional-scc', (MOV0, *vcc, 0xBF860001, scalar(6, 129, 128), sop2(10, 2, 129, 128)), 'SCselectB32'
     yield 'conditional-mask', (*init, *vcc, 0xBF860002, *pair, *select(6)), 'VCndmaskB32'
 

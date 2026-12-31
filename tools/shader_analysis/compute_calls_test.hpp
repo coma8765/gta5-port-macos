@@ -3,7 +3,7 @@
 #include "Translation/InstructionTranslator.hpp"
 
 namespace compute_calls {
-// Static check of the generated s6 = 42, return, s8 = s6 fixture only.
+// Static check of the generated s6 = immediate, return, s8 = s6 fixture only.
 inline void check_fixture(const std::filesystem::path& path) {
     std::ifstream stream(path, std::ios::binary | std::ios::ate);
     const std::streamoff size = stream.tellg();
@@ -19,13 +19,20 @@ inline void check_fixture(const std::filesystem::path& path) {
     check(Request::encode(packet) == bytes);
     RdnaProgram caller;
     DecodeRdnaProgram(request.programs.at(request.caller()), caller);
+    const bool copied = request.users() == 6;
+    const unsigned pc = copied ? 116 : 0;
+    const unsigned pair = copied ? 14 : 4;
+    const unsigned user = copied ? 4 : 0;
+    const auto& callee = request.programs.at(request.pointer(user));
+    check(callee.size() == 2 && (callee[0] == 0xbe8603aa || callee[0] == 0xbe8603ab));
+    const unsigned expected = callee[0] - 0xbe860380;
     for (unsigned wave : {32u, 64u}) {
         Link link;
         auto ir = link.translate(caller, request, wave, [&](const Site& site) {
-            check(site.call.programCounter == 0 && site.call.linkRegister == 4 &&
-                  site.source == 0 && site.call.userDataRegister == 0 && site.bytes == 8);
+            check(site.call.programCounter == pc && site.call.linkRegister == pair &&
+                  site.source == (copied ? pair : 0) && site.call.userDataRegister == user && site.bytes == 8);
         });
-        check(ir.WaveSize() == wave);
+        check(link.sites.size() == 1 && ir.WaveSize() == wave);
         // The translator creates a prologue followed by blocks in CFG
         // order. Follow the IR edges, not lexical instruction order.
         check(ir.Blocks().size() == 4);
@@ -37,14 +44,18 @@ inline void check_fixture(const std::filesystem::path& path) {
                 if (v->Opcode() != IrOpcode::SetScalarRegister) continue;
                 const auto dst = v->Argument(0)->Register().index;
                 const auto* value = v->Argument(1);
-                if (dst == 4 || dst == 5) {
+                if (dst == pair || dst == pair + 1) {
+                    if (copied && step == 1 && value->Opcode() == IrOpcode::GetScalarRegister) {
+                        check(value->Argument(0)->Register().index == user + dst - pair);
+                        continue;
+                    }
                     check(step == 1 && value->Opcode() == IrOpcode::CompositeExtractU64 &&
-                          value->Argument(1)->ImmediateU32() == dst - 4);
+                          value->Argument(1)->ImmediateU32() == dst - pair);
                     const auto* sum = value->Argument(0);
                     check(sum->Opcode() == IrOpcode::IAdd64 &&
                           sum->Argument(0)->Opcode() == IrOpcode::GetShaderBase &&
-                          sum->Argument(1)->ImmediateU64() == 4);
-                    links |= 1u << (dst - 4);
+                          sum->Argument(1)->ImmediateU64() == pc + 4);
+                    links |= 1u << (dst - pair);
                 } else if (dst == 6) {
                     check(step == 2 && value->HasImmediate());
                     returned = value->ImmediateU32();
@@ -60,7 +71,7 @@ inline void check_fixture(const std::filesystem::path& path) {
                 block = block->Successors().front();
             }
         }
-        check(links == 3 && observed == 42);
+        check(links == 3 && observed == expected);
     }
 }
 }

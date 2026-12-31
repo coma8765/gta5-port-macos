@@ -2,15 +2,25 @@
 #include "archive_vector_memory.hpp"
 #include <array>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include "archive_smem.hpp"
+#include <vector>
 #include "RdnaDecoder/RdnaProgram.hpp"
 
 namespace archive_graphics {
+// Optional per-allocation evidence. Values are specialized into the source
+// and must not be reused across relocations or user data changes.
+struct VertexState {
+    uint64_t base = 0;
+    std::span<const uint32_t> users{};
+};
+
 // Nonlegacy NGG Vertex ABI, no embedded fetch offsets. The pixel stage
 // must consume only components supplied in the varying masks.
 // The draw must provide the original topology and vertex indices.
-inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
+inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, VertexState state = {}) {
     using namespace ShaderRecompiler;
     using K = RdnaOperandKind;
     using F = RdnaInstructionFamily;
@@ -22,6 +32,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
     Value m0 = unknown;
     enum Phase { setup, allocated, prim_mask, exported, waited, body, position, finished };
     Phase phase = setup;
+    bool uses_extract64 = false;
     bool primitive_done = false;
     std::array<std::string, 256> vgpr;
     vgpr[5] = "id";
@@ -36,12 +47,19 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
     struct LaneMask {
         std::string condition;
         bool full_exec = false;
+        bool uniform = false;
     };
-    const LaneMask vertex_exec{"true", true};
+    const LaneMask vertex_exec{"true", true, true};
     std::array<LaneMask, 108> masks{};
     std::array<std::string, 108> words{};
-    std::string scc, active;
-    unsigned restore_pc = 0;
+    std::string scc;
+    struct Guard {
+        std::string condition;
+        unsigned target, restore;
+        decltype(vgpr) before;
+    };
+    constexpr unsigned no_restore = 108;
+    std::vector<Guard> guards;
     auto overwrite = [&](unsigned dst) {
         scalar.at(dst) = unknown;
         words.at(dst).clear();
@@ -49,11 +67,14 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
     };
     std::array<unsigned, 32> varying_masks{};
     std::string fields, attributes;
-    unsigned serial = 0, pc = 0, params = 0;
+    unsigned serial = 0, pc = 0;
     unsigned opcode = 0;
-    auto check = [&](bool ok) {
-        if (!ok) throw std::runtime_error("unsupported vertex dataflow at byte " + std::to_string(pc) +
-                                    " (RDNA op " + std::to_string(opcode) + ")");
+    auto check = [&](bool ok, std::source_location at = std::source_location::current()) {
+        if (!ok) throw LoweringError("unsupported vertex dataflow at byte " + std::to_string(pc) +
+                                    " (RDNA op " + std::to_string(opcode) + ")", at);
+    };
+    auto unsupported = [&](std::string reason) {
+        throw std::runtime_error(reason + " at byte " + std::to_string(pc));
     };
     auto physical = [&](Arg a) -> unsigned {
         if (a.kind == K::VccLo) return 106;
@@ -64,8 +85,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
     auto sgpr = [&](Arg a) -> Value& {
         return scalar[physical(a)];
     };
-    auto save = [&](unsigned dst, std::string value) {
-        sm.invalidate(dst);
+    auto save = [&](unsigned dst, std::string value, ScalarOffset offset = {}) {
+        sm.define(dst,std::move(offset));
         overwrite(dst);
         words[dst] = std::move(value);
     };
@@ -82,9 +103,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         return vgpr[a.reg];
     };
     auto word = [&](unsigned n) {
-        // Direct user words have no vertex argument. Only descriptor
-        // references or completed scalar loads may consume that bank.
-        check(!sm.direct(n, 1));
+        // Only untouched words can be specialized from a captured user bank.
+        if (sm.direct(n, 1)) {
+            if (n - 8 >= state.users.size()) unsupported("missing vertex user register s" + std::to_string(n));
+            return std::to_string(state.users[n - 8]) + "u";
+        }
         return words[n].empty() ? sm.read(n) : words[n];
     };
     auto read = [&](Arg a) {
@@ -95,7 +118,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         check(!reg(a).empty());
         return reg(a);
     };
-    auto as_float = [&](Arg a) { return "as_type<float>(" + read(a) + ")"; };
+    auto as_float = [&](Arg a) {
+        return (a.negate ? "-as_type<float>(" : "as_type<float>(") + read(a) + ")";
+    };
     auto emit = [&](const std::string& expr) {
         auto name = "r" + std::to_string(serial++);
         msl += "    uint " + name + " = " + expr + ";\n";
@@ -119,26 +144,57 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         check(!masks[n].condition.empty());
         return masks[n];
     };
+    auto join = [&] {
+        const auto& g = guards.back();
+        check(!g.target || g.target == pc);
+        for (unsigned n = 0; n < vgpr.size(); ++n) {
+            auto& value = vgpr[n];
+            const auto& old = g.before[n];
+            if (value == old) continue;
+            check(!old.empty() && !value.empty());
+            value = emit("(" + g.condition + ") ? " + value + " : " + old);
+        }
+        guards.pop_back();
+    };
+    auto forward = [&](unsigned target) {
+        check(target > pc && FindInstructionAtProgramCounter(program,target));
+        for (const auto& g : guards) check(!g.target || target <= g.target);
+    };
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         check(i.programCounter == pc && phase != finished && !i.clampResult && i.unsupportedReason.empty());
         const auto &a = i.source0, &b = i.source1, &c = i.source2, &d = i.destination;
+        const bool mad = i.family == F::VOP3 && i.op == VMadF32;
+        const bool move = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VMovB32;
+        const bool mul = d.explicitSdwaDst && i.family == F::VOP2 && i.op == VMulF32;
         for (const auto& x : {a,b,c,i.source3,d})
-            check(!x.absolute && !x.negate && !x.negateHi && !x.clamp && !x.omod &&
+            check(!x.absolute && (!x.negate || mad || move || mul) && !x.negateHi && !x.clamp &&
+                  (!x.omod || (mul && x.omod == 1)) &&
                   !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext && x.sdwaSel == 6);
         if (d.explicitSdwaDst) {
-            // Full DWORD, no modifiers. Either operand may select a scalar.
-            check(i.family == F::VOP2 && (i.rawWords[0] & 511) == 249 &&
-                  (i.rawWords[1] & 0x7f7fff00u) == 0x06060600u);
+            // Full DWORD only. Allow source NEG and MUL's x2 output scale.
+            check((i.rawWords[0] & 511) == 249 && i.wordCount == 2);
+            if (move) check((i.rawWords[1] & 0xff6fff00u) == 0x00060600u);
+            else check(i.family == F::VOP2 &&
+                       (i.rawWords[1] & (mul ? 0x6f6fbf00u : 0x7f7fff00u)) == 0x06060600u);
         }
         // Reject reserved modifier combinations ignored by the decoder too.
         if (i.family == F::VOP3)
-            check(!(i.rawWords[0] & 0xff00u) && !(i.rawWords[1] & 0xf8000000u));
+            check(!(i.rawWords[0] & (i.op == VMadU64U32 ? 0x8000u : 0xff00u)) &&
+                  !(i.rawWords[1] & (mad ? 0x18000000u : 0xf8000000u)));
         // Predicated VGPR writes have no effects on inactive lanes. In
         // particular, do not speculate scalar memory across an EXECZ skip.
-        if (!active.empty())
-            check(i.op == SCbranchExecz || (i.op == SMovB64 && d.kind == K::ExecLo) ||
-                  d.kind == K::VectorRegister);
+        while (!guards.empty() && guards.back().restore == no_restore && guards.back().target == pc)
+            join();
+        vm.guard(!guards.empty(),check);
+        if (!guards.empty()) {
+            for (const auto& g : guards)
+                check(!g.target || pc < g.target || (&g == &guards.back() && pc == g.target &&
+                      i.op == SMovB64 && d.kind == K::ExecLo));
+            check((i.op == SWaitcnt && !pending && guards.size()==1) || i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
+                  i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
+                  (i.op == SMovB64 && d.kind == K::ExecLo) || d.kind == K::VectorRegister);
+        }
         // Track the two counts independently, including register reuse.
         // Primitive connectivity must be the unmodified input v0.
         switch (i.op) {
@@ -151,6 +207,33 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         case SInstPrefetch:
             check(phase == setup && a.value <= 31);
             break;
+        case SLshl1AddU32: case SLshl2AddU32: case SLshl3AddU32: case SLshl4AddU32: {
+            check(phase == body && i.family == F::SOP2);
+            const unsigned shift = i.op == SLshl1AddU32 ? 1 : i.op == SLshl2AddU32 ? 2 :
+                                   i.op == SLshl3AddU32 ? 3 : 4;
+            const auto x = read(a), y = read(b);
+            const auto shifted = emit(x + " << " + std::to_string(shift) + "u");
+            const auto sum = emit(shifted + " + " + y);
+            save(physical(d), sum);
+            // Both a shift losing bits and an unsigned add carry set SCC.
+            scc = "((" + x + " >> " + std::to_string(32-shift) + "u) != 0u || " +
+                  sum + " < " + shifted + ")";
+            break;
+        }
+        case SBfeU64: {
+            check(phase == body && i.family == F::SOP2);
+            const auto src = pair(a), dst = pair(d);
+            // Snapshot all three source words before an overlapping SGPR/VCC write.
+            const auto low = word(src), high = word(src+1), field = read(b);
+            uses_extract64 = true;
+            const auto args = low + ", " + high + ", " + field;
+            const auto lo = emit("vertex_extract64(" + args + ", false)");
+            const auto hi = emit("vertex_extract64(" + args + ", true)");
+            save(dst, lo);
+            save(dst+1, hi);
+            scc = "(" + lo + " | " + hi + ") != 0u";
+            break;
+        }
         case SBfeU32: case SBfeI32: {
             if (phase == setup) {
                 check(i.op == SBfeU32 && sgpr(a) == counts);
@@ -200,8 +283,20 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
             else
                 expr = read(a) + (i.op == SLshlB32 ? " << (" : " >> (") + read(b) + " & 31u)";
             auto value = emit(expr);
-            save(physical(d), value);
+            save(physical(d), value, scalar_result(sm,i));
             scc = value + " != 0u";
+            break;
+        }
+        case VMadU64U32: {
+            // Quotient refinement uses an unsigned wide product with a zero
+            // addend. It cannot overflow 64 bits, so every active carry is false.
+            check(phase == body && guards.empty() && i.family == F::VOP3 &&
+                  c.kind == K::IntegerInlineConstant && immediate(c, 0) &&
+                  d.kind == K::VectorRegister && d.reg < 255 && !vm.pending[d.reg+1]);
+            const auto x = read(a), y = read(b);
+            reg(d) = emit(x + " * " + y);
+            vgpr[d.reg+1] = emit("mulhi(" + x + ", " + y + ")");
+            predicate(i.destination2, {"false"});
             break;
         }
         case SSendmsg:
@@ -217,30 +312,63 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
                 assign(d, vertex_shift);
             }
             break;
-        case SLshrB64:
-            // Whichever stream goes second requires an export wait. Never
-            // reuse a shift belonging to the stream that already finished.
-            check(d.kind == K::ExecLo && a.kind == K::IntegerInlineConstant &&
-                  immediate(a, ~0u) && (phase == allocated || phase == waited));
-            if (sgpr(b) == prim_shift && !primitive_done) phase = prim_mask;
-            else {
-                check(sgpr(b) == vertex_shift && result.empty());
-                phase = body;
-            }
+        case SGetpcB64: {
+            check(phase == body && i.family == F::SOP1 && i.wordCount == 1 && !i.sourceCount);
+            if (!state.base) unsupported("missing vertex program base");
+            constexpr uint64_t limit = uint64_t{1} << 48;
+            if ((state.base & 255) || state.base >= limit || program.code.size_bytes() > limit - state.base)
+                unsupported("invalid vertex program extent");
+            const auto next = state.base + pc + 4;
+            const auto dst = pair(d);
+            save(dst, std::to_string(uint32_t(next)) + "u");
+            save(dst+1, std::to_string(next >> 32) + "u");
             break;
-        case SLshlB64: {
-            // Split into uint words to avoid requiring Metal 64-bit integers.
-            // Read both halves before writing an overlapping destination.
-            check(phase == body && (b.kind == K::IntegerInlineConstant || b.kind == K::LiteralConstant));
+        }
+        case SAddU32: case SAddcU32: {
+            check(phase == body && i.family == F::SOP2);
+            const auto x = read(a), y = read(b);
+            const auto sum = emit(x + " + " + y);
+            auto carry = "(" + sum + " < " + x + ")";
+            auto value = sum;
+            if (i.op == SAddcU32) {
+                check(!scc.empty());
+                value = emit(sum + " + uint(" + scc + ")");
+                carry += " || (" + value + " < " + sum + ")";
+            }
+            save(physical(d), value);
+            scc = carry;
+            break;
+        }
+        case SLshrB64: case SLshlB64: {
+            if (i.op == SLshrB64 && d.kind == K::ExecLo) {
+                // Whichever stream goes second requires an export wait. Never
+                // reuse a shift belonging to the stream that already finished.
+                check(a.kind == K::IntegerInlineConstant &&
+                      immediate(a, ~0u) && (phase == allocated || phase == waited));
+                if (sgpr(b) == prim_shift && !primitive_done) phase = prim_mask;
+                else {
+                    check(sgpr(b) == vertex_shift && result.empty());
+                    phase = body;
+                }
+                break;
+            }
+            check(phase == body && i.family == F::SOP2 &&
+                  (b.kind == K::IntegerInlineConstant || b.kind == K::LiteralConstant));
             const unsigned src = pair(a), dst = pair(d), shift = b.value & 63;
+            // Read both words before an overlapping write. Mirror the word
+            // roles for right shifts and never shift a Metal uint by 32.
             auto lo = word(src), hi = word(src+1);
+            const bool left = i.op == SLshlB64;
+            auto& from = left ? lo : hi;
+            auto& to = left ? hi : lo;
+            const char* op = left ? " << " : " >> ";
             if (shift >= 32) {
-                hi = emit(lo + " << " + std::to_string(shift-32) + "u");
-                lo = "0u";
+                to = emit(from + op + std::to_string(shift-32) + "u");
+                from = "0u";
             } else if (shift) {
-                hi = emit("(" + hi + " << " + std::to_string(shift) + "u) | (" +
-                          lo + " >> " + std::to_string(32-shift) + "u)");
-                lo = emit(lo + " << " + std::to_string(shift) + "u");
+                to = emit("(" + to + op + std::to_string(shift) + "u) | (" +
+                          from + (left ? " >> " : " << ") + std::to_string(32-shift) + "u)");
+                from = emit(from + op + std::to_string(shift) + "u");
             }
             save(dst, lo);
             save(dst+1, hi);
@@ -259,7 +387,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
             check(phase == body && ((i.op == SMovB32 && i.family == F::SOP1) ||
                   (i.op == SMovkI32 && i.family == F::SOPK && a.kind == K::IntegerInlineConstant)));
             // SOPK immediates are already sign-extended by the decoder.
-            save(physical(d), read(a));
+            save(physical(d), read(a), scalar_result(sm,i));
             break;
         case SCmpEqU32: case SCmpLgU32:
             check(phase == body && i.family == F::SOPC);
@@ -273,34 +401,65 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
             // EXEC is true for this invocation. Do not expose a lane-local
             // predicate as a scalar word or as a resource descriptor.
             check(phase == body && !scc.empty());
-            if (a.kind == K::ExecLo && immediate(b, 0)) predicate(d, {scc});
+            if (a.kind == K::ExecLo && immediate(b, 0)) predicate(d, {scc,false,true});
             else {
                 check(immediate(a, 0) && b.kind == K::ExecLo);
-                predicate(d, {"!(" + scc + ")"});
+                predicate(d, {"!(" + scc + ")",false,true});
             }
             break;
+        case SOrB64: case SAndB64: case SAndn2B64: {
+            check(phase == body && i.family == F::SOP2);
+            const auto x = a.kind == K::ExecLo ? vertex_exec : mask(a);
+            const auto y = b.kind == K::ExecLo ? vertex_exec : mask(b);
+            const auto op = i.op == SOrB64 ? ") || (" : i.op == SAndB64 ? ") && (" : ") && !(";
+            const auto bit = "mask" + std::to_string(pc);
+            msl += "    bool " + bit + " = (" + x.condition + op + y.condition + ");\n";
+            predicate(d, {bit,false,x.uniform && y.uniform});
+            scc = x.uniform && y.uniform ? bit : "";
+            break;
+        }
         case SMovB64:
             check(phase == body && i.family == F::SOP1);
             if (d.kind == K::ExecLo) {
-                check(mask(a).full_exec && (!restore_pc || restore_pc == pc));
-                active.clear();
-                restore_pc = 0;
+                if (guards.empty()) check(mask(a).full_exec);
+                else {
+                    check(pair(a) == guards.back().restore);
+                    join();
+                }
             } else {
                 predicate(d, a.kind == K::ExecLo ? vertex_exec : mask(a));
             }
             break;
-        case SAndSaveexecB64:
-            check(phase == body && i.family == F::SOP1);
-            active = mask(a).condition;
-            predicate(d, vertex_exec);
-            scc.clear(); // Wave-wide nonempty EXEC cannot be inferred per lane.
+        case SAndSaveexecB64: {
+            check(phase == body && i.family == F::SOP1 && guards.size() < 32);
+            const auto saved = pair(d);
+            for (const auto& g : guards) check(saved != g.restore);
+            const auto bit = mask(a).condition;
+            // A nested snapshot cannot be reused as a full-wave predicate.
+            predicate(d, guards.empty() ? vertex_exec : LaneMask{});
+            guards.push_back({bit,0,saved,vgpr});
+            scc.clear();
             break;
-        case SCbranchExecz:
-            // A wave with no active lanes skips exactly the predicated
-            // region. Require its first restore to match this forward edge.
-            check(!active.empty() && !restore_pc && i.branchTarget > pc);
-            restore_pc = i.branchTarget;
+        }
+        case SCbranchExecz: {
+            check(!guards.empty() && !guards.back().target);
+            forward(i.branchTarget);
+            const auto* target = FindInstructionAtProgramCounter(program,i.branchTarget);
+            check(target->rawWords[0] == (0xbefe0400u | guards.back().restore));
+            guards.back().target = i.branchTarget;
             break;
+        }
+        case SCbranchVccz: case SCbranchVccnz: case SCbranchScc0: case SCbranchScc1: {
+            check(phase == body && i.family == F::SOPP && guards.size() < 32);
+            forward(i.branchTarget);
+            const bool vcc = i.op == SCbranchVccz || i.op == SCbranchVccnz;
+            check(!vcc || masks[106].uniform);
+            auto bit = vcc ? masks[106].condition : scc;
+            check(!bit.empty());
+            if (i.op == SCbranchVccnz || i.op == SCbranchScc1) bit = "!(" + bit + ")";
+            guards.push_back({bit,i.branchTarget,no_restore,vgpr});
+            break;
+        }
         case VCmpEqU32: case VCmpNeU32: case VCmpGtU32: case VCmpGeF32: {
             check(phase == body && i.family == F::VOPC);
             if ((i.rawWords[0] & 511) == 249) {
@@ -308,10 +467,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
                 check((mod & 0x7f7f0000u) == 0x06060000u &&
                       ((mod & 0x8000u) || !(mod & 0x7f00u)));
             }
-            if (i.op == VCmpGeF32) predicate(d, {as_float(a) + " >= " + as_float(b)});
+            const bool uniform = a.kind != K::VectorRegister && b.kind != K::VectorRegister;
+            if (i.op == VCmpGeF32) predicate(d, {as_float(a) + " >= " + as_float(b),false,uniform});
             else {
                 const char* op = i.op == VCmpEqU32 ? " == " : i.op == VCmpGtU32 ? " > " : " != ";
-                predicate(d, {read(a) + op + read(b)});
+                predicate(d, {read(a) + op + read(b),false,uniform});
             }
             break;
         }
@@ -319,11 +479,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         case SLoadDwordx8: case SLoadDwordx16:
         case SBufferLoadDword: case SBufferLoadDwordx2: case SBufferLoadDwordx4:
         case SBufferLoadDwordx8: case SBufferLoadDwordx16: {
-            // SMEM immediate byte offset and null SOFFSET only.
-            check(phase == body && a.kind == K::ScalarRegister && !(a.reg & 1) &&
-                  !(i.rawWords[0] & 0x3e000u) && (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
-            const bool buffer = i.op >= SBufferLoadDword && i.op <= SBufferLoadDwordx16;
-            sm.load(stage.reads, params_msl, buffer, a.reg, physical(d), i.dataDwordCount, i.memoryOffset);
+            check(phase == body);
+            scalar_load(sm,stage.reads,params_msl,i,physical(d));
             for (unsigned j = 0; j < i.dataDwordCount; ++j) overwrite(physical(d)+j);
             pending = true;
             break;
@@ -331,17 +488,22 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         case ImageLoad:
         case BufferLoadDword: case BufferLoadDwordx2: case BufferLoadDwordx3:
         case BufferLoadDwordx4: case BufferLoadFormatX: case BufferLoadFormatXyzw: {
-            check(phase == body && active.empty());
+            check(phase == body && (guards.empty() || (guards.size()==1 && i.op == BufferLoadFormatXyzw)));
+            const auto active = guards.empty() ? std::string{} : guards.front().condition;
             auto get = [&](unsigned r) {
                 check(r < vgpr.size() && !vm.pending[r] && !vgpr[r].empty());
                 return vgpr[r];
             };
             auto put = [&](unsigned r, auto x) {
                 check(r < vgpr.size() && !vm.pending[r]);
+                if (!active.empty()) {
+                    check(!vgpr[r].empty());
+                    x = emit("(" + active + ") ? " + x + " : " + vgpr[r]);
+                }
                 vgpr[r] = std::move(x);
             };
             if (i.op == ImageLoad) vm.image_load(i,stage,msl,sm,get,put,check);
-            else vm.buffer_load(i,stage,msl,sm,get,put,check);
+            else vm.buffer_load(i,stage,msl,sm,get,put,check,active);
             break;
         }
         case SWaitcnt:
@@ -364,6 +526,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
                 primitive_done = true;
                 phase = exported;
             } else {
+                if (i.exportTarget >= 13 && i.exportTarget <= 15)
+                    unsupported("unverified vertex POS" + std::to_string(i.exportTarget - 12) +
+                                " consumer for mask " + std::to_string(i.exportEnableMask));
                 check(i.exportEnableMask == 15 && i.sourceCount == 4);
                 for (auto src : {a,b,c,i.source3}) check(!reg(src).empty());
                 if (phase == body) {
@@ -372,10 +537,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
                              as_float(c) + ", " + as_float(i.source3) + ")";
                     phase = position;
                 } else {
-                    check(phase == position && !i.exportIsLast && i.exportTarget == 32 + params);
-                    check(params < varying_masks.size());
-                    varying_masks[params] = i.exportEnableMask;
-                    auto n = std::to_string(params++);
+                    check(phase == position && !i.exportIsLast && i.exportTarget >= 32);
+                    const unsigned location = i.exportTarget - 32;
+                    check(location < varying_masks.size() && !varying_masks[location]);
+                    varying_masks[location] = i.exportEnableMask;
+                    auto n = std::to_string(location);
                     fields += "    float4 attr" + n + " [[user(locn" + n + ")]];\n";
                     attributes += ", float4(" + as_float(a) + ", " + as_float(b) + ", " +
                                   as_float(c) + ", " + as_float(i.source3) + ")";
@@ -389,8 +555,25 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         default: {
             check(phase == body);
             std::string expr;
-            if (i.family == F::VOP1 && i.op == VMovB32) expr = read(a);
-            else if (i.family == F::VOP1 && i.op == VCvtF32U32)
+            if (i.family == F::VOP1 && i.op == VMovB32)
+                expr = read(a) + (a.negate ? " ^ 0x80000000u" : "");
+            else if (i.family == F::VOP1 && (i.op == VRcpF32 || i.op == VRcpIflagF32 ||
+                     i.op == VTruncF32 || i.op == VCvtU32F32 || i.op == VSqrtF32 ||
+                     i.op == VRsqF32 || i.op == VCeilF32)) {
+                const auto src = i.rawWords[0] & 511u;
+                check(src < 249 || src >= 255);
+                const auto x = as_float(a);
+                // AnyPS5 7251c7a emits the same default FDiv for both IR
+                // reciprocals. This value-only path has no exception flags.
+                if (i.op == VTruncF32) expr = "as_type<uint>(trunc(" + x + "))";
+                else if (i.op == VSqrtF32) expr = "as_type<uint>(sqrt(" + x + "))";
+                else if (i.op == VRsqF32) expr = "as_type<uint>(rsqrt(" + x + "))";
+                else if (i.op == VCeilF32) expr = "as_type<uint>(ceil(" + x + "))";
+                else if (i.op == VCvtU32F32)
+                    expr = "!(" + x + " > 0.0f) ? 0u : " + x +
+                           " >= 4294967296.0f ? 0xffffffffu : uint(" + x + ")";
+                else expr = "as_type<uint>(1.0f / " + x + ")";
+            } else if (i.family == F::VOP1 && i.op == VCvtF32U32)
                 expr = "as_type<uint>(float(" + read(a) + "))";
             else if (i.family == F::VOP1 && i.op == VCvtF32I32)
                 expr = "as_type<uint>(float(as_type<int>(" + read(a) + ")))";
@@ -421,18 +604,21 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
                 expr = "(" + condition + ") ? " + read(b) + " : " + read(a);
             } else if (i.family == F::VOP2 && (i.op == VSubF32 || i.op == VAddF32 || i.op == VMulF32)) {
                 const char* op = i.op == VSubF32 ? " - " : i.op == VAddF32 ? " + " : " * ";
-                expr = "as_type<uint>(" + as_float(a) + op + as_float(b) + ")";
-            } else if (i.family == F::VOP3 && i.op == VMadF32) {
-                // MAD rounds the product separately. Compile without fast math.
-                auto product = "p" + std::to_string(serial);
-                msl += "    float " + product + " = " + as_float(a) + " * " + as_float(b) + ";\n";
-                expr = "as_type<uint>(" + product + " + " + as_float(c) + ")";
+                auto value = as_float(a) + op + as_float(b);
+                if (d.omod) value = "(" + value + ") * 2.0f";
+                expr = "as_type<uint>(" + value + ")";
+            } else if (mad || (i.family == F::VOP2 && (i.op == VMacF32 || i.op == VMadmkF32))) {
+                // The decoder shares MAC/MK opcodes between separate and fused products.
+                const auto x = as_float(a), y = as_float(b), z = as_float(i.op == VMacF32 ? d : c);
+                if (!mad && i.opcodeId >= 0x2b)
+                    expr = "as_type<uint>(fma(" + x + ", " + y + ", " + z + "))";
+                else {
+                    auto product = "p" + std::to_string(serial);
+                    msl += "    float " + product + " = " + x + " * " + y + ";\n";
+                    expr = "as_type<uint>(" + product + " + " + z + ")";
+                }
             } else check(false);
             auto& dst = reg(d);
-            if (!active.empty()) {
-                check(!dst.empty());
-                expr = "(" + active + ") ? (" + expr + ") : " + dst;
-            }
             dst = emit(expr);
         }
         }
@@ -445,7 +631,20 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
     vm.textures(stage,params_msl);
     vm.buffers(stage,params_msl,check);
     std::string source = "#include <metal_stdlib>\nusing namespace metal;\n";
-    if (params) {
+    if (uses_extract64) source += R"(
+inline uint vertex_extract64(uint lo, uint hi, uint field, bool upper) {
+    const uint offset = field & 63u;
+    const uint count = min((field >> 16u) & 127u, 64u - offset);
+    const uint start = upper ? 32u : 0u;
+    if (count <= start) return 0u;
+    const uint width = min(count - start, 32u);
+    const uint bit = offset + start;
+    const uint word = bit >= 32u ? hi >> (bit - 32u) :
+                      bit == 0u ? lo : (lo >> bit) | (hi << (32u - bit));
+    return word & (0xffffffffu >> (32u - width));
+}
+)";
+    if (!fields.empty()) {
         source += "struct ArchiveVertexOut {\n    float4 pos [[position]];\n" + fields +
                   "};\nvertex ArchiveVertexOut ";
         result = "ArchiveVertexOut{" + result + attributes + "}";

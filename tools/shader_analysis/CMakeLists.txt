@@ -16,9 +16,10 @@ endif()
 find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
 find_package(ZLIB REQUIRED)
 set(headers "${front}/RdnaDecoder/include/RdnaDecoder")
+file(GLOB scan_headers CONFIGURE_DEPENDS "${direct}/archive_*.hpp")
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/names.hpp"
   COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/names.py" "${headers}" "${direct}" "${CMAKE_CURRENT_BINARY_DIR}/names.hpp"
-  DEPENDS names.py "${headers}/RdnaOpcode.hpp" "${headers}/RdnaInstruction.hpp" "${direct}/archive_vertex.hpp" "${direct}/archive_pixel.hpp" "${direct}/archive_pixel_inputs.hpp" VERBATIM)
+  DEPENDS names.py "${headers}/RdnaOpcode.hpp" "${headers}/RdnaInstruction.hpp" ${scan_headers} VERBATIM)
 # Match the compiler slice used by tools/anyps5/archive_ir.cpp.
 add_library(frontend STATIC
     "${front}/ControlFlow/src/ControlFlowGraph.cpp"
@@ -60,19 +61,21 @@ if(BUILD_TESTING)
     "${EMULATOR_ROOT}/tools/test_shader_1663.py")
   add_test(NAME gpu.shader_1662 COMMAND "${Python3_EXECUTABLE}" -B
     "${EMULATOR_ROOT}/tools/test_shader_1662.py" --probe "$<TARGET_FILE:shader_probe>" --source)
-  foreach(issue 1660 1661 1666)
+  foreach(issue 1660 1661 1666 1688 1689 1690 1691 1693)
     add_test(NAME gpu.shader_${issue} COMMAND "${Python3_EXECUTABLE}" -B
       "${EMULATOR_ROOT}/tools/test_shader_${issue}.py" --probe "$<TARGET_FILE:shader_probe>")
   endforeach()
-  foreach(issue 1667 1668 1669)
+  foreach(issue 1667 1668 1669 1692 1694 1695 1696 1697)
     add_test(NAME gpu.shader_${issue} COMMAND "${CMAKE_COMMAND}" -E env
       "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
       "${EMULATOR_ROOT}/tools/test_shader_${issue}.py")
   endforeach()
+  add_test(NAME gpu.shader_progress COMMAND "${Python3_EXECUTABLE}" -B
+    "${EMULATOR_ROOT}/tools/test_shader_progress.py" --probe "$<TARGET_FILE:shader_probe>")
   add_test(NAME gpu.shader_probe COMMAND "${CMAKE_COMMAND}" -E env
     "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
     "${EMULATOR_ROOT}/tools/test_analyze_shaders.py")
-  foreach(component bindings vertex pixel)
+  foreach(component bindings vertex pixel smem memory)
     set(test_target archive_${component}_test)
     add_executable(${test_target} "${direct}/${test_target}.cpp")
     target_include_directories(${test_target} PRIVATE "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include")
