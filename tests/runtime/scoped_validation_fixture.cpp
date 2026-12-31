@@ -12,6 +12,9 @@ using scoped_fixture::Elf;
 
 enum class Plugin { guest, other, importer, support, platform, dialogs, network };
 constexpr uint32_t support_log = 0x4120;
+bool scalar_mode(std::string_view mode) {
+    return mode == "scalar-ready" || mode == "scalar-mixed" || mode == "scalar-refused";
+}
 bool lookup_mode(std::string_view mode) {
     return mode == "lookup-optional" || mode == "lookup-required";
 }
@@ -241,7 +244,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     constexpr uint64_t entry = 0x1100, init = 0x1200;
     Elf elf(0xfe10);
     elf.put(24, entry);
-    elf.segment(1, 5, 0x1000, 4096, 4096);
+    const auto rx = scalar_mode(mode) ? 8192 : 4096; // checked RET requires executable lookahead
+    elf.segment(1, 5, 0x1000, rx, rx);
     elf.segment(1, 6, 0x4000, 4096, 4096);
     elf.segment(1, 4, 0x7000, 0x4000, 0x4000);
 
@@ -320,6 +324,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
                      bind(++slots, "vieBRwlh1Lw#E#C"), bind(++slots, "6UzEidRZwkg#F#D"),
                      bind(++slots, "+T8Xo6LtFJI#F#D"), bind(++slots, "HF3YllT3mXU#F#D")};
     }
+    const auto cosine = scalar_mode(mode) ? import(++slots, "-P6FNMzk2Kc") : 0;
     const auto fatal = mode == "lookup-required" ? import(++slots, "L1SBTkC+Cvw") : 0;
     std::array<uint64_t, 4> libc_threads{};
     if (libc_mode(mode)) {
@@ -470,6 +475,33 @@ Elf app(uint32_t iterations, std::string_view mode) {
     call(on_exit);
     call(init);
     elf.bytes[init] = 0xc3;
+
+    if (cosine) {
+        // Keep the instruction stream and call site identical. Alternate
+        // cosf(+0) and cosf(+inf) in the mixed control. Check every result,
+        // untouched EAX and sticky guest errno before the terminal marker.
+        const bool mixed = mode == "scalar-mixed", refused = mode == "scalar-refused";
+        auto imm = [&](uint32_t x) { elf.put(pc, x); pc += 4; };
+        constexpr uint32_t infinity = 0x7f800000, one = 0x3f800000, indefinite = 0xffc00000;
+        emit({0xb8}); imm(91); // eax
+        emit({0xb9}); imm(refused ? infinity : 0); // ecx
+        emit({0xba}); imm(refused ? indefinite : one); // edx
+        emit({0xbe}); imm(iterations); // esi
+        emit({0xbb}); imm(0x61003000); // scoped main errno
+        emit({0xc7,0x03}); imm(17);
+        const auto loop = pc;
+        emit({0xc5,0xf9,0x6e,0xc1}); // vmovd xmm0,ecx
+        call(cosine);
+        emit({0xc5,0xf9,0x7e,0xc7, 0x39,0xd7, 0x74,1,0xcc}); // vmovd edi,xmm0; cmp edi,edx
+        emit({0x83,0xf8,91, 0x74,1,0xcc});
+        emit({0x81,0xf1}); imm(mixed ? infinity : 0);
+        emit({0x81,0xf2}); imm(mixed ? indefinite ^ one : 0);
+        emit({0xff,0xce, 0x0f,0x85}); displacement(loop);
+        emit({0x83,0x3b,uint8_t(refused || (mixed && iterations > 1) ? 33 : 17), 0x74,1,0xcc});
+        call(missing);
+        emit({0xc3});
+        return elf;
+    }
 
     auto plugin_args = [&](uint64_t log, uint64_t result) {
         emit({0xbe,4,0,0,0, 0x48,0x8d,0x15}); displacement(log); // size and args
@@ -1264,7 +1296,7 @@ int main(int argc, char** argv) try {
     const bool bundled = mode == "plugin-bundled";
     const bool entry_overlap = mode == "entry-overlap";
     if (entry_overlap) mode = "dependencies";
-    if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
+    if (!mode.empty() && !scalar_mode(mode) && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
         mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
         mode != "core" && mode != "platform" && mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};

@@ -380,9 +380,12 @@ struct Machine {
         r[4] += 8;
         pc = scalar->target;
         ++scalar->calls.completed;
-        replenished += scalar->quantum - left;
+        // Scoped execution reserves the final poll and spends the first
+        // charge of the new slice on C3. Neither INT3 nor C3 is native work.
+        const auto next = scalar->quantum - bool(scalar->calls.scoped);
+        replenished += next - left;
         scalar->closed += scalar->quantum - left + 1;
-        left = scalar->quantum;
+        left = next;
     }
 
     template<bool Write, bool BP>
@@ -1030,10 +1033,10 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
             if (bank.fp_enabled) bank.mxcsr = status;
             bank.dirty |= modified;
             if (scalar) {
-                // A compiled INT3 closes this slice. Its checked RET is
-                // charged by Session, then the caller gets a new slice.
+                // DT-init charges RET in a separate dispatch. Scoped
+                // execution pays both the trap and RET here.
                 bank.left += scalar->closed - closed;
-                bank.left -= scalar->calls.completed - completed;
+                bank.left -= (scalar->calls.completed - completed) * (scalar->calls.scoped ? 2 : 1);
             }
             bank.left -= retired;
         }

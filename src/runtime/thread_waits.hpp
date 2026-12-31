@@ -9,6 +9,7 @@
 #include <set>
 #include <stdexcept>
 
+namespace ps5::cpu { struct NativeScalarService; }
 namespace ps5::runtime {
 struct Trap {
     uint64_t pc, resume_pc;
@@ -41,7 +42,7 @@ class ThreadWaits {
     }
     Pending resume_front();
     Event resume_timer();
-    Event next_impl(std::span<const Trap>, ServiceIndex*);
+    Event next_impl(std::span<const Trap>, ServiceIndex*, cpu::NativeScalarService* = nullptr);
     std::span<const unsigned> runnable_threads() const;
 public:
     ThreadWaits(const ThreadWaits&) = delete;
@@ -69,7 +70,9 @@ public:
 
     bool delay(const Event&, uint64_t caller, uint64_t micros);
     Event next(std::span<const Trap> traps) { return next_impl(traps, nullptr); }
-    Event next(ServiceIndex& index) { return next_impl({}, &index); }
+    Event next(ServiceIndex& index, cpu::NativeScalarService* scalar = nullptr) {
+        return next_impl({}, &index, scalar);
+    }
     uint32_t serialized_wait(const Event& event, uint64_t caller, auto&& attempt) {
         // Directed handoffs keep the parent suspended. Only the current
         // import may resume here, never dispatch another guest recursively.

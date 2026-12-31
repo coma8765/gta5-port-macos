@@ -1,5 +1,6 @@
 #pragma once
 #include "ps5/cpu.hpp"
+#include <atomic>
 #include <stop_token>
 
 namespace ps5::cpu {
@@ -12,11 +13,20 @@ struct NativeScalarService {
                     uint64_t ret, uint64_t slot, uint64_t plt){};
     std::stop_token cancel;
     uint64_t max_calls{}, completed{}, pending_ret{};
+    // Only scoped Automatic lends its outer interrupt flag. Its checked RET
+    // spends the first charge of the next finite quantum.
+    struct Scoped {
+        const std::atomic_bool& interrupted;
+        struct Stats {
+            uint64_t direct{}, stack{}, site{}, binding{}, cancelled{};
+            std::chrono::steady_clock::duration provider{};
+        }* stats{};
+    }* scoped{};
 };
 
 namespace arm_native {
-// A committed INT3 closes the current quantum. A checked RET owns a
-// separate dispatch, and the generated continuation gets a full quantum.
+// A committed INT3 closes the current quantum. DT-init dispatches RET
+// separately. Scoped Automatic charges it against the continuation.
 struct ScalarRun {
     NativeScalarService& calls;
     uint64_t quantum;

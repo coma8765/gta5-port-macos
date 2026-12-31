@@ -198,7 +198,8 @@ class Session {
     services::ThreadPad thread_pad;
     friend class ThreadWaits;
     Event dispatch_impl(std::span<const Trap>, uint64_t stop, const Event* checked_return,
-                        class ServiceIndex*, NativeScalarCalls*, ThreadWaits* timed);
+                        class ServiceIndex*, NativeScalarCalls*, ThreadWaits* timed,
+                        cpu::NativeScalarService* scoped = nullptr);
     void suspend(unsigned thread);
     void replace_thread(unsigned from, unsigned to);
     bool launching() const { return !joined_worker && waits.handoff_child.has_value(); }
