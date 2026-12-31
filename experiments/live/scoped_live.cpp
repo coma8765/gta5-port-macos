@@ -1842,11 +1842,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 value = *result;
                 if (!value && (nid == services::scoped_event_flag_nids[1] || nid == services::scoped_event_flag_nids[2]))
                     session.waits.notify_sleepers([&](uint64_t fs) { return flags.ready(fs); });
-            } else if (services::thread_pad_construct_binding(b, pc)) {
+            } else if (scoped_primary_binding<services::thread_pad_construct_nid>(b, pc)) {
                 thread_pad.construct(engine.memory(), regs.rdi);
                 pad_parent = regs.fs;
                 value = regs.rax;
-            } else if (services::thread_pad_launch_binding(b, pc)) {
+            } else if (scoped_primary_binding<services::thread_pad_launch_nid>(b, pc)) {
                 check(pad_parent == regs.fs, "thread_pad_wrong_owner");
                 if (!thread_pad.released()) {
                     const auto entry = thread_pad.launch_entry(engine.memory(), regs.rdi, regs.rsi);
@@ -1864,16 +1864,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 }
                 thread_pad.finish_launch(engine.memory(), regs.rdi);
                 value = regs.rax;
-            } else if (services::thread_pad_release_binding(b, pc)) {
+            } else if (scoped_primary_binding<services::thread_pad_release_nid>(b, pc)) {
                 thread_pad.child_release(engine.memory(), regs.rdi, regs.fs);
                 session.waits.notify_sleepers([&](uint64_t fs) { return fs == pad_parent; });
                 value = regs.rax;
-            } else if (services::thread_pad_destroy_binding(b, pc)) {
+            } else if (scoped_primary_binding<services::thread_pad_destroy_nid>(b, pc)) {
                 check(pad_parent == regs.fs, "thread_pad_wrong_owner");
                 thread_pad.destroy(engine.memory(), regs.rdi);
                 pad_parent = 0;
                 value = regs.rax;
-            } else if (services::thread_join_binding(b, pc)) {
+            } else if (scoped_primary_binding<services::thread_join_nid>(b, pc)) {
                 check(!regs.rsi, "unsupported_thread_join_result");
                 value = schedule.join(engine.memory(), regs.fs, regs.rdi, 0);
             } else if (const auto worker_op = scoped_worker_operation(nid);
@@ -1935,7 +1935,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 value = address_space.unreserve(regs.rdi, regs.rsi, mapper);
             else if (b.required.module == "libkernel.prx" && pc == scoped_services + 0x414 && nid == scoped_query_nid)
                 value = services::scoped_virtual_query(engine.memory(), regs, vm, mappings, direct);
-            else if (services::direct_map_binding(b, pc)) {
+            else if (scoped_primary_binding<services::direct_map_nid>(b, pc)) {
                 // sceKernelMapNamedDirectMemory passes the label after the
                 // return address. Validate it without using it for placement.
                 check(context.worker.top - regs.rsp >= 16 &&
@@ -2059,7 +2059,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 value = progress.platform.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceSystemService.prx" && nid == services::system_param_nid) {
                 value = scoped_system_param(engine.memory(), uint32_t(regs.rdi), regs.rsi);
-            } else if (services::save_dialog_initialize_binding(b, pc) || services::save_dialog_update_binding(b, pc))
+            } else if (scoped_primary_binding<services::save_dialog_initialize_nid>(b, pc) ||
+                       scoped_primary_binding<services::save_dialog_update_nid>(b, pc))
                 value = dialogs.save(nid, modules.loaded(services::ScopedDialogs::save_module_id));
             else if (b.required.module == "libSceCommonDialog.prx" && nid == services::common_dialog_initialize_nid)
                 value = dialogs.dispatch(nid, engine.memory(), regs.rdi);

@@ -1634,17 +1634,46 @@ int main() try {
             for (auto type : {1, 6, 7, 8}) {
                 b.type = type;
                 const bool valid = type != 8 && suffix[1] != '!' && suffix[3] != '?';
-                check(accepts() == valid, "driver binding local index or relocation validation");
+                check(accepts() == valid, "scoped binding local index or relocation validation");
             }
         }
         b = saved;
         b.selected->identity.identifier = b.symbol.substr(0, 11) + "#A#B";
-        check(!accepts(), "mismatched driver identity");
+        check(!accepts(), "mismatched scoped identity");
         b = saved;
         b.target = 0;
-        check(!accepts(), "missing driver relocation target");
+        check(!accepts(), "missing scoped relocation target");
         b = saved;
     };
+    auto primary = [&]<const auto& Nid>() {
+        constexpr auto slot = std::ranges::find(adapters, Nid, &Adapter::nid);
+        auto b = seed;
+        b.symbol = std::string(Nid) + "#a#Y";
+        b.target = slots + 4080;
+        b.required = {std::string(slot->module) + ".prx", 0x209, "257/1", SymbolKind::function, b.symbol};
+        b.value = slot->trap;
+        b.selected = Provider{b.required, ProviderSource::runtime, b.value};
+        auto matches = [&] { return scoped_primary_binding<Nid>(b, b.value); };
+        check(matches() && !slot->matches(b, b.value), "scoped and staged primary index rules");
+        local_indices(b, matches);
+        auto valid = b;
+        b.value = b.selected->address = slot->trap + 2;
+        check(!matches(), "wrong primary trap");
+        b = valid;
+        b.required.module = b.selected->identity.module = "other.prx";
+        check(!matches(), "wrong primary module");
+        b = valid;
+        b.selected->source = ProviderSource::guest;
+        check(!matches(), "wrong primary source");
+    };
+    primary.operator()<services::direct_map_nid>();
+    primary.operator()<services::thread_pad_construct_nid>();
+    primary.operator()<services::thread_pad_launch_nid>();
+    primary.operator()<services::thread_pad_release_nid>();
+    primary.operator()<services::thread_pad_destroy_nid>();
+    primary.operator()<services::thread_join_nid>();
+    primary.operator()<services::save_dialog_initialize_nid>();
+    primary.operator()<services::save_dialog_update_nid>();
     for (auto nid : multi_submit_nids) {
         auto b = driver_binding(nid);
         check(checked_fallback_offer(b.value, b).nid == nid, "multi-submit binding");

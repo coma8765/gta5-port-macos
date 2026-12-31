@@ -304,6 +304,19 @@ constexpr bool valid_registry(std::span<const Adapter> entries) {
     return true;
 }
 static_assert(valid_registry(adapters));
+
+// Use the primary catalog's exact slot and dependency for scoped calls.
+// Adapter::matches remains the staged launcher's uppercase PLT check.
+template<const auto& Nid>
+inline bool scoped_primary_binding(const loader::Binding& b, uint64_t pc) {
+    static_assert(std::ranges::count(adapters, Nid, &Adapter::nid) == 1);
+    constexpr auto entry = std::ranges::find(adapters, Nid, &Adapter::nid);
+    if (pc != entry->trap || !b.target || !b.required.module) return false;
+    const std::string_view dependency = *b.required.module;
+    return dependency.starts_with(entry->module) && dependency.substr(entry->module.size()) == ".prx" &&
+           services::resolved_function_binding(b, pc, dependency, Nid);
+}
+
 // Run once after the mode-specific native and stateful providers. Preserve
 // trap addresses even when a higher-priority provider owns an import.
 inline void offer_progression(loader::LinkOptions& options, bool scoped = false) {
