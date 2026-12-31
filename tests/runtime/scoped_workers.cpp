@@ -80,6 +80,92 @@ void address_waits() {
     check(!waits.notify_address(text, word, 1), "duplicate wake");
 }
 
+void timed_address_waits() {
+    constexpr uint64_t text = 0x400000, word = text + page, error = word + 16, timeout = word + 32;
+    auto engine = cpu::unicorn();
+    engine->map(text, page, 5);
+    engine->map(word, page, 6);
+    engine->write(text, std::array<uint8_t, 1>{0xcc});
+    auto& memory = engine->memory();
+    check(services::scoped_io::put(memory, word, uint64_t{7}), "timed word");
+    auto limit = [&](uint32_t us) { check(services::scoped_io::put(memory, timeout, us), "timeout input"); };
+    auto thread = [&](uint64_t fs, bool timed) {
+        return engine->create({.rip=text, .fs=fs, .rdi=word, .rsi=2, .rdx=7, .r8=timed ? timeout : 0});
+    };
+    const std::array ids{thread(word+64, true), thread(word+128, false), thread(word+192, true)};
+    runtime::Session session(*engine, std::array{ids[0], ids[1]}, 64, 16, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    auto& waits = session.waits;
+    const std::array traps{runtime::Trap{text, text+1}};
+    auto call = [&](const runtime::Event& e) { return services::scoped_umtx(memory, error, waits, e, 42); };
+    auto failed = [&](const runtime::Event& e, uint32_t expected) {
+        uint32_t code{};
+        check(call(e) == UINT32_MAX && services::scoped_io::get(memory, error, code) && code == expected,
+              "timed wait errno");
+    };
+    const auto first = waits.next(traps);
+    auto other = first;
+    other.exit.state.r8 = UINT64_MAX;
+    failed(other, 14);
+    limit(0);
+    other = first;
+    ++other.exit.state.rdx;
+    check(call(other) == 0, "word mismatch must precede timeout");
+    failed(first, 60);
+    limit(1000000);
+    check(!call(first), "timed wait must block");
+    const auto second = waits.next(traps);
+    check(second.thread == ids[1] && !call(second), "untimed worker cannot progress");
+    check(!waits.notify_address(text, word + 8, 1) && waits.notify_address(text, word, 1) == 1,
+          "timed wake identity");
+
+    waits.wake();
+    const auto resumed = waits.next(traps);
+    waits.validate(42);
+    check(resumed.thread == ids[0] && call(resumed) == 0, "timed FIFO wake");
+    check(waits.notify_address(text, word, 1) == 1, "untimed FIFO wake");
+    waits.wake();
+    const auto ordinary = waits.next(traps);
+    waits.validate(42);
+    check(ordinary.thread == ids[1] && call(ordinary) == 0, "untimed FIFO return");
+    check(!waits.notify_address(text, word, 1), "duplicate timed notification");
+
+    using namespace std::chrono_literals;
+    const services::GuestClock clock(4);
+    runtime::Session expiry(*engine, std::array{ids[2]}, 64, 16, std::chrono::steady_clock::now() + 2s);
+    auto& timer = expiry.waits;
+    const auto third = timer.next(traps);
+    limit(1000);
+    const auto before = services::GuestClock::steady_now();
+    check(!services::scoped_umtx(memory, error, timer, third, 42), "timer must block");
+    const auto expired = timer.next(traps);
+    timer.validate(42);
+    uint32_t code{};
+    check(expired.thread == ids[2] && services::GuestClock::steady_now() - before >= 1ms, "early timeout");
+    check(services::scoped_umtx(memory, error, timer, expired, 42) == UINT32_MAX &&
+          services::scoped_io::get(memory, error, code) && code == 60, "timeout errno");
+    check(!timer.notify_address(text, word, 1), "expired timer woke twice");
+
+    // A handler can wait on the same word while its original untimed
+    // wait still owns the first position. Only the nested wait can expire.
+    runtime::Session nested(*engine, std::array{ids[2]}, 64, 16, std::chrono::steady_clock::now() + 2s);
+    auto& interrupted = nested.waits;
+    auto original = third;
+    original.exit.state.r8 = 0;
+    original.exit.state.rsp = word + 256;
+    interrupted.sleep_until_ready(original, 11);
+    interrupted.interrupt_wait(ids[2], [](const auto&, uint64_t) {});
+    interrupted.sleep_on_address(third, 22, 1000);
+    check(interrupted.notify_address(text, word, 1) == 1, "original lost its wake");
+    const auto inner = interrupted.next(traps);
+    interrupted.validate(22);
+    check(inner.exit.state.r8 == timeout && interrupted.address_timed_out(), "nested deadline lost");
+    interrupted.finish_interrupt(ids[2]);
+    interrupted.wake();
+    const auto outer = interrupted.next(traps);
+    interrupted.validate(11);
+    check(!outer.exit.state.r8 && !interrupted.address_timed_out(), "outer wake became a timeout");
+}
+
 void scaled_timer() {
     using namespace std::chrono_literals;
     using Host = std::chrono::steady_clock;
@@ -141,6 +227,7 @@ void scaled_timer() {
 
 int main() try {
     address_waits();
+    timed_address_waits();
     scaled_timer();
     check(services::GuestClock::divisor() == 1, "scaled timer leaked");
     constexpr uint64_t text = 0x400000, data = text + page, slot = data + 64;

@@ -29,26 +29,33 @@ inline constexpr std::array scoped_kernel_core_nids{
     scoped_event_filter_nid, scoped_delete_user_event_nid, scoped_checked_release_nid, scoped_direct_query_nid,
     scoped_operation_mode_nid, scoped_umtx_nid};
 
-// AnyPS5 7251c7a8 libkernel/SyncOnAddress. Shared untimed word waits
+// AnyPS5 7251c7a8 libkernel/SyncOnAddress. Shared word waits
 // compare once on entry. A wake completes the saved call even if another
 // guest has already restored the original value.
 inline std::optional<uint32_t> scoped_umtx(cpu::GuestMemory& memory, uint64_t error_slot,
                                            auto& waits, const auto& event, uint64_t caller) {
     const auto& r = event.exit.state;
-    auto fault = [&]() -> uint32_t {
-        if (!scoped_io::put(memory, error_slot, uint32_t{14}))
+    auto fault = [&](uint32_t error = 14) -> uint32_t {
+        if (!scoped_io::put(memory, error_slot, error))
             throw std::runtime_error("scoped_errno_write_denied");
         return UINT32_MAX;
     };
     switch (uint32_t(r.rsi)) {
     case 2: { // UMTX_OP_WAIT
-        if (r.r8) throw std::runtime_error("unsupported_umtx_timeout");
-        if (waits.resumed()) return 0;
+        // A null size selects a relative uint32_t microsecond timeout.
+        // Retry the saved call without rereading a guest-owned timeout.
+        if (r.r8 && r.rcx) throw std::runtime_error("unsupported_umtx_timeout");
+        if (waits.resumed()) return waits.address_timed_out() ? fault(60) : 0;
+        uint32_t micros{};
+        if (r.r8 && !scoped_io::get(memory, r.r8, micros)) return fault();
         if (r.rdi & 7) throw std::runtime_error("unaligned_umtx_wait");
         uint64_t word{};
         if (!scoped_io::get(memory, r.rdi, word)) return fault();
         if (word != r.rdx) return 0;
-        waits.sleep_until_ready(event, caller);
+        if (r.r8) {
+            if (!micros) return fault(60); // ETIMEDOUT
+            waits.sleep_on_address(event, caller, micros);
+        } else waits.sleep_until_ready(event, caller);
         return std::nullopt;
     }
     case 3: { // UMTX_OP_WAKE wakes at least one if present.
