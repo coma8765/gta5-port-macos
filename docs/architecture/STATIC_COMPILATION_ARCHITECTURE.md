@@ -231,6 +231,10 @@ For example, a block ending before `CPUID` can run natively. Checked code
 answers the guest CPU query. If the following PC has a usable generated
 entry, the dispatcher can return to ARM64 without building a new worker.
 
+The [direct-call fusion study](STATIC_CALL_FUSION.md) measures how often a
+small leaf returns to a block ending in a direct jump and which frame
+proofs prevent the generator from fusing that path.
+
 ## Verification
 
 From the repository root, set `BUILD` to the configured static build.
