@@ -111,6 +111,24 @@ void lifetime(cpu::Engine& e) {
     check(!objects.handling(16) && objects.active() && !call(current, 0));
     rejects("invalid_guest_end_catch", [&] { objects.end(e.memory(), r, heap); });
     check(call(drop, primary) == 71 && !objects.active());
+
+    // A guest cleanup ends the old handler before resuming the new throw.
+    const auto old = call(create, 8);
+    r.rdi = old;
+    objects.raise(r, heap, transfer);
+    r.rdi = token;
+    check(objects.begin(r) == old);
+    rejects("invalid_guest_end_catch", [&] { objects.end(e.memory(), r, heap, true); });
+    const auto next = call(create, 8);
+    r.rdi = next;
+    objects.raise(r, heap, transfer);
+    objects.end(e.memory(), r, heap, true);
+    check(!heap.contains(old, 1) && objects.uncaught(16) && heap.contains(next, 8));
+    rejects("invalid_guest_end_catch", [&] { objects.end(e.memory(), r, heap, true); });
+    r.rdi = token;
+    check(objects.begin(r) == next);
+    objects.end(e.memory(), r, heap);
+    check(!objects.active() && !objects.handling(16));
     check(heap.owns(other, 32));
 }
 

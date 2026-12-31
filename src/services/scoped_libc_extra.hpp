@@ -8,9 +8,10 @@ namespace ps5::services {
 // ps5rs 6122a08e libc. AnyPS5 7251c7a8 libc/src/Process.cpp,
 // exception/{Runtime,StandardExceptions,Unwind}.cpp. No guest continuation:
 // preserve each reason without terminating the host or unwinding guest state.
+inline constexpr std::string_view unwind_resume_nid = "f1zwJ3jAI2k";
 inline constexpr std::array<std::string_view, 13> libc_stop_nids{
     "L1SBTkC+Cvw", "wZi5ly2guNw", "uMei1W9uyNo", "qdGFBoLVNKI", "XKRegsFpEpk",
-    "qYhnoevd9bI", "DuW5ZqZv-70", "f1zwJ3jAI2k", "eT2UsmTewbU", "xcc6DTcL8QA",
+    "qYhnoevd9bI", "DuW5ZqZv-70", unwind_resume_nid, "eT2UsmTewbU", "xcc6DTcL8QA",
     "MELi-cKqWq0", "tQIo+GIPklo", "ozMAr28BwSY"
 };
 inline constexpr std::array<std::string_view, 2> libc_extra_nids{"2gbcltk3swE", "fL3O02ypZFE"};

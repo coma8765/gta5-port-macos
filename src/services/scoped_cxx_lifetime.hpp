@@ -92,13 +92,16 @@ public:
         it->second.back().begun = true;
         return it->second.back().object;
     }
-    uint64_t end(cpu::GuestMemory& memory, const cpu::Registers& r, Heap& heap) {
+    uint64_t end(cpu::GuestMemory& memory, const cpu::Registers& r, Heap& heap, bool cleanup = false) {
         auto it = catches.find(r.fs);
-        if (it == catches.end() || !it->second.back().begun)
+        // A cleanup may close the previous handler while the new throw is in flight.
+        const size_t depth = cleanup ? 2 : 1;
+        if (it == catches.end() || it->second.size() < depth || cleanup != uncaught(r.fs))
             throw std::runtime_error("invalid_guest_end_catch");
+        auto handler = it->second.end() - depth;
         auto release = r;
-        release.rdi = it->second.back().object;
-        it->second.pop_back();
+        release.rdi = handler->object;
+        it->second.erase(handler);
         if (it->second.empty()) catches.erase(it);
         return dispatch(scoped_cxx_lifetime_nids[4], memory, release, heap);
     }

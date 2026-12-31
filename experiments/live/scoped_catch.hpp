@@ -7,7 +7,9 @@
 #include <array>
 #include <bit>
 #include <limits>
+#include <map>
 #include <optional>
+#include <vector>
 #include <stdexcept>
 
 namespace ps5::runtime::live_profile {
@@ -190,7 +192,8 @@ class ScopedCatchTable {
         // A covered call with no landing pad and no action can unwind
         // through this frame. A landing pad without an action is a cleanup.
         if (covered && !landing && !action) return std::nullopt;
-        if (!landing || !action) throw std::runtime_error("unsupported_guest_cleanup");
+        if (!landing) throw std::runtime_error("unsupported_guest_cleanup");
+        if (!action) return Handler{start + landing, 0};
         require(action <= types - actions);
         const auto filter = read<uint8_t>(actions + action - 1, types);
         require(filter > 0 && filter < 64 && types - actions >= action + 1 + 4 * filter);
@@ -213,10 +216,12 @@ public:
 
     // Restored SysV nonvolatiles, stack, handler and exception selector.
     struct Target { uint64_t sp, bp, bx, r12, r13, r14, r15, landing{}, selector{}; };
-    Target find(const cpu::Registers& r, const cpu::JumpState& j, uint64_t caller,
+    // Check the entire route before the first cleanup changes guest state.
+    std::vector<Target> find(const cpu::Registers& r, const cpu::JumpState& j, uint64_t caller,
                 uint64_t bottom, uint64_t top) const {
         require(r.rsp >= bottom && r.rsp < top && top - r.rsp >= 8 && r.rsp % 16 == 8 &&
                 read<uint64_t>(r.rsp, top) == caller);
+        std::vector<Target> route;
         Target t{r.rsp + 8, r.rbp, j.rbx, j.r12, j.r13, j.r14, j.r15};
         for (unsigned depth = 0; depth < 64; ++depth) {
             require(caller && ScopedThreadExit::executable(image, caller - 1));
@@ -240,10 +245,12 @@ public:
                 if (const auto selected = match(table, entry.start, length, pc, r.rsi)) {
                     require(ScopedThreadExit::executable(image, selected->pc) && row.args <= t.bp - t.sp &&
                             row.args % 16 == 0);
-                    t.sp += row.args;
-                    t.landing = selected->pc;
-                    t.selector = selected->selector;
-                    return t;
+                    auto landing = t;
+                    landing.sp += row.args;
+                    landing.landing = selected->pc;
+                    landing.selector = selected->selector;
+                    route.push_back(landing);
+                    if (landing.selector) return route;
                 }
             }
             auto restore = [&](uint64_t& value, unsigned index) {
@@ -275,18 +282,56 @@ struct ScopedCatch {
         0x58,0x5a,0x41,0x5b,0x5c,         // pop rax,rdx,r11,rsp
         0x41,0xff,0xe3                    // jmp r11
     };
-    static void transfer(cpu::Engine& engine, unsigned thread, const cpu::Registers& r,
-                         uint64_t caller, uint64_t bottom, uint64_t top, uint64_t token,
-                         uint64_t stub, const loader::Mapping& image, const loader::Plan& plan) {
+private:
+    using Target = ScopedCatchTable::Target;
+    struct Pending {
+        uint64_t fs, token, bottom, top;
+        const loader::Mapping* image;
+        std::vector<Target> route;
+        size_t current{};
+    };
+    std::map<unsigned, Pending> pending;
+
+    static void install(cpu::Engine& engine, unsigned thread, const cpu::Registers& r,
+                        uint64_t bottom, uint64_t token, uint64_t stub, const Target& t) {
         auto& memory = engine.memory();
-        const auto t = ScopedCatchTable(image, plan, memory).find(r, engine.jump_state(thread), caller, bottom, top);
         const std::array<uint64_t, 11> words{
             t.bx, t.bp, t.r12, t.r13, t.r14, t.r15, token, t.selector, t.landing, t.sp, stub};
         constexpr size_t scratch = sizeof(words) - sizeof(uint64_t);
-        if (r.rsp - bottom < scratch || memory.write(r.rsp - scratch,
+        if (r.rsp < bottom || r.rsp - bottom < scratch || memory.write(r.rsp - scratch,
                 std::bit_cast<std::array<uint8_t, sizeof(words)>>(words)) != cpu::CopyResult::ok)
             throw std::runtime_error("invalid_guest_catch_stack");
         engine.set_rax(thread, r.rsp - scratch);
+    }
+
+public:
+    bool cleaning(unsigned thread) const { return pending.contains(thread); }
+
+    void transfer(cpu::Engine& engine, unsigned thread, const cpu::Registers& r,
+                  uint64_t caller, uint64_t bottom, uint64_t top, uint64_t token,
+                  uint64_t stub, const loader::Mapping& image, const loader::Plan& plan) {
+        if (cleaning(thread)) throw std::runtime_error("unsupported_nested_guest_catch");
+        auto route = ScopedCatchTable(image, plan, engine.memory()).find(
+            r, engine.jump_state(thread), caller, bottom, top);
+        if (route.size() == 1)
+            return install(engine, thread, r, bottom, token, stub, route.front());
+        auto [it, inserted] = pending.emplace(thread, Pending{r.fs, token, bottom, top, &image, std::move(route)});
+        try { install(engine, thread, r, bottom, token, stub, it->second.route.front()); }
+        catch (...) { pending.erase(it); throw; }
+    }
+
+    void resume(cpu::Engine& engine, unsigned thread, const cpu::Registers& r,
+                uint64_t bottom, uint64_t top, uint64_t stub, const loader::Mapping& image) {
+        auto it = pending.find(thread);
+        if (it == pending.end()) throw std::runtime_error("unsupported_libc_unwind_resume");
+        auto& p = it->second;
+        const auto& frame = p.route[p.current];
+        if (r.fs != p.fs || r.rdi != p.token || &image != p.image || bottom != p.bottom ||
+            top != p.top || r.rbp != frame.bp || r.rsp >= frame.sp || r.rsp % 16 != 8)
+            throw std::runtime_error("invalid_guest_unwind_resume");
+        const auto& next = p.route[p.current + 1];
+        install(engine, thread, r, bottom, p.token, stub, next);
+        if (++p.current + 1 == p.route.size()) pending.erase(it);
     }
 };
 }
