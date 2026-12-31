@@ -19,6 +19,27 @@ def budget(rows, first, key, limit):
                 first_return_ms=rows[0][key]/1e6)
 
 
+def transfers(lines, dispatch, first, charges):
+    """Aggregate per-return edge counts separately from dispatch outcomes."""
+    fields = ('graph_local', 'fused_local', 'tails', 'dynamic', 'budget', 'refusals',
+              'graph_entries', 'graph_charges', 'resume_steps')
+    counts = dict.fromkeys(fields, 0)
+    records = (line.split()[1:] for line in lines if line.startswith('ARM_TRANSFERS '))
+    for record, (frame, local, tails, *_) in zip(records, dispatch, strict=True):
+        seq, *values = map(criteria.uint, record)
+        row = dict(zip(fields, values, strict=True))
+        require(seq == frame and row['graph_local'] + row['fused_local'] == local
+                and row['tails'] <= tails and row['graph_entries'] <= row['graph_charges'],
+                'invalid transfer counters')
+        if frame >= first:
+            for key in fields:
+                counts[key] += row[key]
+    leaving = counts['tails'] + counts['dynamic']
+    edges = leaving + counts['graph_local'] + counts['fused_local']
+    return dict(counts, leaving=leaving, leaving_per_million=1e6 * leaving / charges,
+                graph_local_pct=100 * counts['graph_local'] / edges if edges else 0)
+
+
 def evidence(run, candidate, diagnostic, first, last):
     options = decode((run / 'options.json').read_text())
     require(options.pop('PS5_FEX_TIMING', None) == str(int(diagnostic)), 'wrong timing mode')
@@ -52,8 +73,12 @@ def evidence(run, candidate, diagnostic, first, last):
             require(share['total_charges'], 'no guest work')
             share['fex_instruction_pct'] = 100 * share['fex_retired'] / share['total_charges']
             report[key] = share
+        if any(line.startswith('ARM_TRANSFERS ') for line in lines):
+            report['transfers'] = transfers(lines, rows['ARM_DISPATCH'], first,
+                                            report['window']['total_charges'])
     else:
-        require(not rows['ARM_DISPATCH'] and not rows['ARM_OWNER'], 'instrumented timing')
+        require(not rows['ARM_DISPATCH'] and not rows['ARM_OWNER'] and
+                not any(line.startswith('ARM_TRANSFERS ') for line in lines), 'instrumented timing')
         require(options.pop('PS5_EXPERIMENT_ARM_OUTER_UPPER', None) == '1', 'missing upper clock')
         timing = measure(lines, 1, last, rows=True, upper_only=True)
         require(timing['frame_lag'] == 1, 'invalid timing lag')
@@ -66,7 +91,7 @@ def evidence(run, candidate, diagnostic, first, last):
     return report, work, options, threads['workers'], steps
 
 
-def compare(trained, static, trained_diagnostic, static_diagnostic, *, window=None):
+def compare(trained, static, trained_diagnostic, static_diagnostic, *, window=None, static_pair=False):
     runs = trained, static, trained_diagnostic, static_diagnostic
     receipts = [(run / 'stderr.log').stat() for run in runs]
     require(len({(s.st_dev, s.st_ino) for s in receipts}) == 4, 'repeated replay')
@@ -97,7 +122,8 @@ def compare(trained, static, trained_diagnostic, static_diagnostic, *, window=No
                 samples = rendered if run == trained else frames(run / 'stderr.log')
                 with (run / 'load.jsonl').open() as monitor:
                     check_monitor(map(decode, monitor), samples[load-1]['resume_ns'], samples[0]['retire_ns'])
-            report, work, options, workers, steps = evidence(run, name == 'static', diagnostic, first, last)
+            report, work, options, workers, steps = evidence(
+                run, static_pair or name == 'static', diagnostic, first, last)
             # Different owner inventories may route the same work differently. Within
             # each inventory, require the traced path to reproduce the timing run.
             require(routes.setdefault(name, steps) == steps, 'instrumentation changed dispatch counts')
@@ -106,11 +132,18 @@ def compare(trained, static, trained_diagnostic, static_diagnostic, *, window=No
                 baseline = signature
             require(signature == baseline, 'guest work, options, workers or host changed')
             result[name].update(report)
+    if static_pair:
+        result['baseline'] = result.pop('trained')
+        result['candidate'] = result.pop('static')
+        require(all('transfers' in result[key] for key in ('baseline', 'candidate')),
+                'missing static transfer evidence')
     return result
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--static-pair', action='store_true',
+                        help='use two static workers, baseline first in each pair')
     for name in ('trained', 'static', 'trained_diagnostic', 'static_diagnostic'):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()

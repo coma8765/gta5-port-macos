@@ -243,6 +243,13 @@ def static_loop():
     return images
 
 
+def static_cycles():
+    # Enter either side of the INC/DEC cycle, then exit to checked UD2.
+    # The second program nests a DEC EDX self-loop in a DEC ECX loop.
+    return [(160, '85d2 7404 ffc0 eb00 ffc9 75f8 0f0b'),
+            (192, '89c2 eb00 ffca 75fc ffc9 75f4')]
+
+
 def program():
     # Three trips around CALL, RET and a conditional backedge. The callee
     # can rewrite its live return word through RSI. The next slot stays
@@ -251,7 +258,7 @@ def program():
     loop = [(0, '48890f eb01'), (6, 'e815000000 ffc9 75f1 e9ec000000'),
             (32, '4c8906 c3')]
     linked = [(0, '41ffe2'), (16, '488907 eb1b'), (32, 'e9e6feffff'), (48, 'ffc0')]
-    programs = (*PROGRAMS, loop, linked, static_loop())
+    programs = (*PROGRAMS, loop, linked, static_loop() + static_cycles())
     image = bytearray([0xcc] * (4096 * ((len(programs)+15)//16)))
     rows = []
     for j, fragments in enumerate(programs):
@@ -261,8 +268,11 @@ def program():
             image[start:start+len(code)] = code
             for i in arm.decoder.disasm(code, BASE+start):
                 rows.append(dict(pc=i.address, hex=code[i.address-BASE-start:].hex(), retired=100))
-    blocks, spans, observed = arm.inventory(rows, len(rows))
-    if sum(len(data) for _, data in spans) != sum(len(bytes.fromhex(raw)) for p in programs for _, raw in p):
+    stats = {}
+    blocks, spans, observed = arm.inventory(rows, len(rows), stats=stats)
+    # Only the checked UD2 after the irreducible cycle is absent.
+    total = sum(len(bytes.fromhex(raw)) for p in programs for _, raw in p)
+    if stats['ud2'] != 1 or sum(len(data) for _, data in spans) + 2 != total:
         raise ValueError('unlowered graph test instruction')
     graphs = []
     for j in range(len(PROGRAMS)+1):
@@ -292,7 +302,7 @@ def program():
         graphs.append(Graph(roots, tuple(nodes)))
     start = BASE + 256*(len(programs)-1)
     subset = {pc: seq for pc, seq in blocks.items() if pc >= start}
-    graphs.extend(select_static(subset, spans, arm.continuations(subset), start))
+    graphs.extend(select_static(subset, spans, arm.continuations(subset), start, policy='structural'))
     return image, blocks, spans, observed, graphs
 
 

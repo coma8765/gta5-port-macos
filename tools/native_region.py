@@ -210,17 +210,21 @@ def service_call(i):
             return f'm.try_service({literal(i.address)}, {literal(slot)});'
 
 
-def indirect_exit(i, commit, compiled_services):
+def indirect_exit(i, commit, compiled_services, dispatch_stats):
     # Publish all live state and retire the JMP before admission. Neither
     # a guard miss nor an accepted service can reuse this path's grants.
+    if dispatch_stats:
+        commit += ' m.transfer(false);'
     if compiled_services and (call := service_call(i)):
         return f'{{ {commit} {call} return; }}'
-    return 'return ' + commit
+    return f'{{ {commit} return; }}' if dispatch_stats else 'return ' + commit
 
 
 def tail(target, dispatch_stats):
     """Only guest edges count. Wrapper, guard and resume calls are plumbing."""
-    event = 'if (m.links) ++m.links->tails; ' if dispatch_stats else ''
+    if target is None:
+        return 'm.transfer(false); return;' if dispatch_stats else 'return;'
+    event = 'm.transfer(true); ' if dispatch_stats else ''
     return f'{event}[[clang::musttail]] return {target}(m);'
 
 
@@ -285,20 +289,18 @@ def emit(path, blocks, bind, lower, fuse, *, compiled_services=False, dispatch_s
                     # RET/indirect control has actually loaded and validated
                     # its target. On a mismatch exit with the observed target.
                     check = f'if (target != {literal(nxt)}) ' if nxt else ''
-                    leave = indirect_exit(i, save("target", index+1), compiled_services)
+                    leave = indirect_exit(i, save("target", index+1), compiled_services, dispatch_stats)
                     put(f'    {check}{leave}')
                 else:
                     target = nxt or edges[0]
                     if cc is not None:
                         cold = int(target == edges[0])
-                        put(f'    if (integer::cond(flags, {cc ^ cold})) '
-                            f'return {save(literal(edges[cold]), index+1)}')
+                        commit = save(literal(edges[cold]), index+1)
+                        leave = f'{{ {commit} m.transfer(false); return; }}' if dispatch_stats else 'return ' + commit
+                        put(f'    if (integer::cond(flags, {cc ^ cold})) {leave}')
                     if not nxt:
                         put('    '+save(literal(target), index+1))
-                        if target in blocks:
-                            put('    ' + tail(f'b{target}', dispatch_stats))
-                        else:
-                            put('    return;')
+                        put('    ' + tail(f'b{target}' if target in blocks else None, dispatch_stats))
             put('  }')
         put('}')
     used = sorted(set(map(int, GPR.findall('\n'.join(lines)))))

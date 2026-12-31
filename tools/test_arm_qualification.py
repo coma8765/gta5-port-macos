@@ -98,6 +98,33 @@ class Qualification(unittest.TestCase):
             rows = [dict(ns=limit + 1), dict(ns=limit), dict(ns=limit + 1)]
             self.assertEqual(budget(rows, 2, 'ns', limit)['violations'], 1)
 
+    def test_static_pair_transfers(self):
+        baseline, candidate, base_diag, trial_diag = self.runs
+        for dst, src in ((baseline, candidate), (base_diag, trial_diag)):
+            for filename in ('options.json', 'stderr.log'):
+                (dst / filename).write_bytes((src / filename).read_bytes())
+        with self.assertRaisesRegex(ValueError, 'missing static transfer'):
+            compare(*self.runs, static_pair=True)
+        for run in (base_diag, trial_diag):
+            path = run / 'stderr.log'
+            data = path.read_text().replace('ARM_DISPATCH 2 0 0 ', 'ARM_DISPATCH 2 5 4 ')
+            path.write_text(data + '\nARM_TRANSFERS 1 0 0 0 50 0 0 0 0 0\n'
+                            'ARM_TRANSFERS 2 3 2 3 1 2 1 1 7 12\n'
+                            'ARM_TRANSFERS 3 0 0 0 1 0 0 0 0 2\n')
+        result = compare(*self.runs, static_pair=True)
+        for key in ('baseline', 'candidate'):
+            report = result[key]['transfers']
+            self.assertEqual(report['leaving'], 5)
+            self.assertAlmostEqual(report['leaving_per_million'], 5e6 / 499)
+            self.assertEqual(report['graph_local_pct'], 30)
+            self.assertEqual(report['resume_steps'], 14)
+        for old, new in [('2 3 2 3', '2 3 1 3'), ('2 3 2 3', '2 3 2 5'),
+                         ('ARM_TRANSFERS 3', 'ARM_TRANSFERS 2'), ('ARM_TRANSFERS 1', 'missing')]:
+            path.write_text(path.read_text().replace(old, new))
+            with self.subTest(change=new), self.assertRaises(ValueError):
+                compare(*self.runs, static_pair=True)
+            path.write_bytes((base_diag / 'stderr.log').read_bytes())
+
     def test_mismatched_replays(self):
         for name, change in [('inputs.json', dict(image='different')),
                              ('options.json', dict(PS5_FEX_TIMING='1')),

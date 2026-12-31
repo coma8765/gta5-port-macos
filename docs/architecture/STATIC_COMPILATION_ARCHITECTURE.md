@@ -149,6 +149,17 @@ compare compiler changes separately from timed worker preparation.
    and blocks split at entry points, discontinuities or 64 instructions.
 3. **Select graphs and emit code.** [`select_static`][graphs] groups legal
    edges without a training trace. The [main image needs a graph][required].
+   Automatic builds rank groups by connectivity. For an offline comparison,
+   `arm_native.py --static` also accepts `--static-graph-policy pruned` or
+   `--static-graph-policy structural`. Both keep the entry group, consider up
+   to 48 groups and rank only blocks reachable after limiting return choices
+   and selecting roots. The structural policy reserves space for cycles
+   before the cutoff. Its [score][profit] estimates register reuse and the
+   cost of exits, refreshed proofs and duplicated instructions. These
+   estimates never populate observed edge counts or grant memory access.
+   Both policies retain at most 12 disjoint graphs with up to 64 nodes,
+   eight roots and four targets per return.
+
    A library can remain [entirely checked][library-rule]. Graphs optimize a
    subset of blocks. Other lowered blocks keep [ordinary or shared entry
    points][entries]. The [block planner][compact] keeps dedicated functions
@@ -303,8 +314,9 @@ An Automatic session may never reach a profiling report. Setting
 [switches]: ../../tools/arm_switches.py
 [inventory]: ../../tools/arm_native.py#L144-L209
 [lower]: ../../tools/arm_native.py#L32-L54
-[graphs]: ../../tools/native_graph.py#L166-L176
-[required]: ../../tools/arm_native.py#L855-L865
+[graphs]: ../../tools/native_graph.py#L228-L245
+[profit]: ../../tools/native_graph.py#L286-L310
+[required]: ../../tools/arm_native.py#L877-L881
 [library-rule]: ../../tools/arm_native.py#L794-L803
 [compact]: ../../tools/arm_prebuild.py#L193-L257
 [units]: ../../tools/arm_prebuild.py#L260-L304

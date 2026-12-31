@@ -96,6 +96,10 @@ public:
         uint64_t offset_probes{}, offset_refreshes{}, offset_misses{}, offset_reuses{}, offset_groups{};
 #ifdef PS5_ARM_DISPATCH_STATS
         uint64_t local{}, tails{}, lookup_hits{}, lookup_misses{};
+        struct Transfers {
+            uint64_t graph_local{}, fused_local{}, tails{}, dynamic{}, budget{}, refusals{};
+            uint64_t graph_entries{}, graph_charges{}, resume_steps{};
+        } transfers;
 #endif
     } links;
 #ifdef PS5_ARM_DISPATCH_STATS
