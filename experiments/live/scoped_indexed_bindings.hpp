@@ -10,9 +10,9 @@ enum class IndexedBindingScope { direct, independent };
 // to the synchronous request, or to the retained inventory for a batch.
 inline auto indexed_binding_reader(std::shared_ptr<const std::vector<gpu::Snapshot>> snapshots,
                                    size_t draw, auto read) {
-    return [snapshots=std::move(snapshots),draw,read](gpu::Address address,std::span<uint8_t> data) {
+    return [snapshots=std::move(snapshots),draw,read](gpu::Address address,std::span<uint8_t> data,auto... role) {
         const auto expected = gpu::resource_range(address,data.size(),*snapshots);
-        read(address,data);
+        read(address,data,role...);
         if (!std::ranges::equal(expected,data))
             throw gpu::Error{"changed_indexed_binding",draw,address,data.size(),"resource"};
     };
@@ -82,10 +82,12 @@ inline gpu::IndexedBindingInputs indexed_binding_inputs(const auto& request, con
     auto vertex = stage(true);
     auto fragment = stage(false);
     auto views = std::make_shared<const std::vector<gpu::Snapshot>>(std::move(snapshots));
-    gpu::IndexedBindingInputs::Read read_vertex;
-    if constexpr (requires { request.memory.read_ordered_vertex(gpu::Address{},std::span<uint8_t>{}); }) {
-        read_vertex = indexed_binding_reader(views,pass.draw,[&request](auto address,auto data) {
-            request.memory.read_ordered_vertex(address,data);
+    gpu::IndexedBindingInputs::VertexRead read_vertex;
+    if constexpr (requires {
+        request.memory.read_ordered_vertex(gpu::Address{},std::span<uint8_t>{},gpu::IndexedVertexRead::buffer);
+    }) {
+        read_vertex = indexed_binding_reader(views,pass.draw,[&request](auto address,auto data,auto role) {
+            request.memory.read_ordered_vertex(address,data,role);
         });
     }
     return {draw,pass.index,indexed_detail::get(pass.uc,0x24a),std::move(vertex),std::move(fragment),

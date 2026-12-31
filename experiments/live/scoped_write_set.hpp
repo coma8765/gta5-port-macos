@@ -801,13 +801,16 @@ public:
 
     // Only the vertex resolver may request a split input. A larger cached
     // backing, a register table or a coincident texture is not a vertex proof.
-    void read_ordered_vertex(uint64_t address, std::span<uint8_t> data, size_t offset) try {
+    void read_ordered_vertex(uint64_t address, std::span<uint8_t> data, size_t offset,
+                             gpu::IndexedVertexRead role = gpu::IndexedVertexRead::buffer) try {
         const size_t n = data.size();
         if (mappings.owns_virtual(address,n)) return read_ordered_image(address,data);
         verify_owners();
         exclude_agc_descriptor(submit_descriptor,address,n);
+        const bool matrix = role == gpu::IndexedVertexRead::matrix;
+        const auto source = matrix ? IndexedOperand::Source::split_matrix : IndexedOperand::Source::vertex_input;
         if (closed || !address || !n || address > UINT64_MAX-n || command_alias(address,n) ||
-            !indexed || !indexed->inventory.operands().contains({address,n,IndexedOperand::Source::vertex_input}) ||
+            (matrix && n != 64) || !indexed || !indexed->inventory.operands().contains({address,n,source}) ||
             !engine.gpu_readable(address,n))
             throw gpu::Error{"invalid_indexed_vertex_buffer",offset,address,n,"resource"};
         if (!reservations || !reservations->contains(address,n))

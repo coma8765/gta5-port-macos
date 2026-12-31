@@ -41,9 +41,9 @@ public:
         check_input(address,data.size());
         journal.read_ordered_image(address,data);
     }
-    void read_ordered_vertex(uint64_t address, std::span<uint8_t> data) const {
+    void read_ordered_vertex(uint64_t address, std::span<uint8_t> data, gpu::IndexedVertexRead role) const {
         check_input(address,data.size());
-        journal.read_ordered_vertex(address,data,draw);
+        journal.read_ordered_vertex(address,data,draw,role);
     }
 };
 

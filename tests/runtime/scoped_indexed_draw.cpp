@@ -1091,12 +1091,46 @@ void split_matrix(bool declared) {
             if (reason.ends_with("vertex_buffer")) check(e.offset == f.first);
         }
     };
+    // Exercise the production resolver with the exact descriptor proven
+    // by the compiler window. Generic image reads still require one owner.
+    auto resolve = [&](const auto& inputs, ScopedWriteSet& journal, gpu::IndexedAttachment attachment) {
+        IndexedCompilerWindows windows(inputs,target,width,height,true);
+        const auto window = windows.project(0,0,engine.memory(),registry,owned);
+        const auto& pass = window.pass;
+        gpu::CompiledDraw draw{root.queue_id,root.sequence,Word(pass.draw),0,pass.index.count};
+        draw.vertex={.stage=gpu::CompiledStage::vertex,.guest_entry=vs_code,.runtime_abi=14,
+            .bindings={{0,0,gpu::CompiledBindingKind::storage_buffer,gpu::CompiledBindingRole::guest_buffers,
+                        1,false,{words.begin()+f.pixel-8,words.begin()+f.pixel-4},{16},{0},{false},{false}}},
+            .push_constants=std::vector<uint8_t>(20),.memory_offset_dword=4,.shader_data_dwords=5};
+        draw.vertex.vertex_attributes={{0,4,0,4,{vertices,40u<<16,6,0x4dfac}}};
+        draw.vertex.shader_data_user_words={0,1,2,3};
+        std::memcpy(draw.vertex.push_constants.data(),words.data()+f.pixel-8,16);
+        draw.fragment={.stage=gpu::CompiledStage::fragment,.guest_entry=ps_code,.runtime_abi=14};
+        IndexedPassRequest request{window.capture,pass,0,attachment,{},{journal,attachment,pass.draw},{}};
+        return gpu::indexed_resources::Resolver(indexed_binding_inputs(request,draw)).resolve();
+    };
     {
         const auto matrix_input = capture(at);
         check(matrix_input.operands().contains({at,64,IndexedOperand::Source::split_matrix}));
         error("invalid_indexed_vertex_buffer",[&] {
             journal(matrix_input,vm).read_ordered_vertex(at,bytes,f.first);
         });
+        auto generic = journal(matrix_input,vm);
+        deny("invalid_scoped_image_input",[&] { generic.read_ordered_image(at,bytes); });
+        auto valid = journal(matrix_input,vm);
+        const auto bound = resolve(matrix_input,valid,{.color={target,256}});
+        check(bound.vertex.size()==1 && std::ranges::equal(bound.vertex.front(),expected_bytes));
+        valid.commit();
+
+        // A disjoint pending write is legal, but a stale matrix must
+        // invalidate the whole submission before the label is published.
+        auto stale = journal(matrix_input,vm);
+        stale.stage(label,value);
+        resolve(matrix_input,stale,{.color={target,256}});
+        write(at+63,uint8_t{0});
+        error("stale_indexed_dependency",[&] { stale.commit(); });
+        unchanged();
+        write(at+63,expected_bytes.back());
     }
     words[f.pixel-6] = 5;
     words[f.pixel-5] = 0x5204;
@@ -1159,27 +1193,11 @@ void split_matrix(bool declared) {
     }
     // Exercise the production resolver and ordered pass reader. A generic
     // image read would reject this exact vertex operand at the boundary.
-    IndexedCompilerWindows windows(inputs,target,width,height,true);
-    const auto window = windows.project(0,0,engine.memory(),registry,owned);
-    const auto& pass = window.pass;
-    gpu::CompiledDraw draw{root.queue_id,root.sequence,Word(pass.draw),0,pass.index.count};
-    draw.vertex={.stage=gpu::CompiledStage::vertex,.guest_entry=vs_code,.runtime_abi=14,
-        .bindings={{0,0,gpu::CompiledBindingKind::storage_buffer,gpu::CompiledBindingRole::guest_buffers,
-                    1,false,{words.begin()+f.pixel-8,words.begin()+f.pixel-4},{16},{0},{false},{false}}},
-        .push_constants=std::vector<uint8_t>(20),.memory_offset_dword=4,.shader_data_dwords=5};
-    draw.vertex.vertex_attributes={{0,4,0,4,{vertices,40u<<16,6,0x4dfac}}};
-    draw.vertex.shader_data_user_words={0,1,2,3};
-    std::memcpy(draw.vertex.push_constants.data(),words.data()+f.pixel-8,16);
-    draw.fragment={.stage=gpu::CompiledStage::fragment,.guest_entry=ps_code,.runtime_abi=14};
-    auto resolve = [&](ScopedWriteSet& journal, gpu::IndexedAttachment attachment) {
-        IndexedPassRequest request{window.capture,pass,0,attachment,{},{journal,attachment,pass.draw},{}};
-        return gpu::indexed_resources::Resolver(indexed_binding_inputs(request,draw)).resolve();
-    };
     auto feedback = journal(inputs,vm);
-    deny("indexed_pass_self_alias",[&] { resolve(feedback,{.color={at+40,8}}); });
-    deny("indexed_pass_self_alias",[&] { resolve(feedback,{.keys={at,8}}); });
+    deny("indexed_pass_self_alias",[&] { resolve(inputs,feedback,{.color={at+40,8}}); });
+    deny("indexed_pass_self_alias",[&] { resolve(inputs,feedback,{.keys={at,8}}); });
     auto success = journal(inputs,vm);
-    const auto resources = resolve(success,{.color={target,256}});
+    const auto resources = resolve(inputs,success,{.color={target,256}});
     check(resources.vertex.size()==1 && std::ranges::equal(resources.vertex.front(),expected));
     success.stage(label,value);
     unchanged();

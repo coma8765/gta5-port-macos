@@ -230,9 +230,9 @@ inline auto prepare_layers(id<MTLCommandQueue> queue, const auto& run,
                     memory.read_ordered_image(address,data);
                 });
             inputs.read_vertex = indexed_binding_reader(views,pass.draw,
-                [stop=run.stop,memory=r.memory](auto address,auto data) {
+                [stop=run.stop,memory=r.memory](auto address,auto data,auto role) {
                     active(stop);
-                    memory.read_ordered_vertex(address,data);
+                    memory.read_ordered_vertex(address,data,role);
                 });
             auto matches=[](const auto& a,const auto& b) {
                 return a.direct_buffers==b.direct_buffers && a.direct_images==b.direct_images &&
