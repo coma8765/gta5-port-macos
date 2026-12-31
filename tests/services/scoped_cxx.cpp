@@ -109,6 +109,32 @@ int main() {
     check(cxx.take_exit()->argument == 22 && cxx.take_exit()->argument == 21);
     auto plain = cxx.take_exit().value();
     check(plain.callback == hook && !plain.takes_argument && !cxx.take_exit());
+    {
+        loader::Plan plugin;
+        auto& owner = plugin.modules.emplace_back();
+        owner.bias = 0x20000;
+        owner.module.segments = {{0, 0x1000, 128, 256, 5}, {0, 0x2000, 128, 256, 7}};
+        const auto text = owner.bias + 0x1000;
+        auto add = [&](uint64_t pc) {
+            return cxx.dispatch(services::cxa_atexit_nid, memory, {.rdi = pc, .rdx = 9}, &owner);
+        };
+        reject("invalid_scoped_exit_callback", [&] { add(text); });
+        cxx.attach_plugin(plugin);
+        for (auto pc : {text - 1, text + 128, text + 0x1000})
+            reject("invalid_scoped_exit_callback", [&] { add(pc); });
+        check(!call(services::cxa_atexit_nid, code, 21, 9) && !add(text + 127));
+        reject("pending_plugin_exit", [&] { cxx.detach_plugin(plugin, false); });
+        check(cxx.exit_count() == 2 && cxx.finalize_next(9, [&](const auto& record) {
+            check(record.callback == text + 127);
+        }));
+        cxx.detach_plugin(plugin, false);
+        reject("invalid_scoped_exit_callback", [&] { add(text); });
+        cxx.attach_plugin(plugin);
+        check(!add(text));
+        cxx.detach_plugin(plugin, true);
+        check(cxx.exit_count() == 1 && cxx.take_exit()->callback == code);
+    }
+
     for (size_t i = 0; i < ScopedCxx::exit_limit; ++i) check(!call("tsvEmnenz48", code));
     reject("scoped_exit_limit", [&] { call("8G2LB+A3rzg", code); });
 

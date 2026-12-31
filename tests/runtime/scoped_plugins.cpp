@@ -4,6 +4,7 @@
 #include "runtime/service_index.hpp"
 #include "runtime/session.hpp"
 #include "services/scoped_system_extra.hpp"
+#include "services/scoped_cxx.hpp"
 
 #include <iostream>
 
@@ -42,7 +43,8 @@ int main(int argc, char** argv) try {
     ServiceRegistry providers(random, counter, system, intent, heap, startup.targets);
     ServiceIndex index;
     for (const auto& [pc, binding] : startup.targets) index.insert({pc, pc + 1});
-    ScopedPlugins plugins(*engine, *tree, plan, startup, objects, providers, index);
+    services::ScopedCxx cxx(plan, uint64_t{});
+    ScopedPlugins plugins(*engine, *tree, plan, startup, objects, providers, index, cxx);
 
     // Both generated PRXs call this import in DT_INIT. The main image does not.
     constexpr auto frequency = std::ranges::find(adapters, services::counter_frequency_nid, &Adapter::nid)->trap;
@@ -60,6 +62,16 @@ int main(int argc, char** argv) try {
     Session session(*engine, std::array{thread}, 1000, 100,
                     std::chrono::steady_clock::now() + std::chrono::seconds(5));
     unsigned calls{};
+    uint64_t previous{}, first{};
+    auto reject = [&](uint64_t target, const loader::Mapping* owner, auto nid) {
+        try {
+            cxx.dispatch(nid, engine->memory(), {.rdi = target}, owner);
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) == "invalid_scoped_exit_callback") return;
+            throw;
+        }
+        throw std::runtime_error("unchecked plugin callback");
+    };
     auto request = [&](std::string_view nid, uint64_t argument) {
         auto r = frame;
         r.rdi = argument;
@@ -71,6 +83,21 @@ int main(int argc, char** argv) try {
             check(exit.reason == cpu::Reason::service, "plugin callback dispatch");
             if (exit.trap_pc == frequency) {
                 ++calls;
+                // Simulate __cxa_atexit during this generated DT_INIT.
+                uint64_t pc{};
+                check(services::scoped_io::get(engine->memory(), exit.state.rsp, pc), "init return");
+                auto* owner = plugins.executable(pc);
+                check(owner && plugins.pending(thread) && plugins.loading(), "missing init owner");
+                const auto bias = owner->module().bias;
+                const auto* image = &owner->module();
+                reject(bias + 0x1100, nullptr, services::cxa_atexit_nid);
+                reject(bias + 0x1100, image, services::atexit_nid);
+                reject(bias + 0x2000, image, services::cxa_atexit_nid);
+                reject(bias + 0x4000, image, services::cxa_atexit_nid);
+                if (calls == 3) reject(first + 0x1100, image, services::cxa_atexit_nid);
+                previous = bias;
+                check(!cxx.dispatch(services::cxa_atexit_nid, engine->memory(),
+                                    {.rdi = bias + 0x1100, .rsi = log, .rdx = bias + 0x4000}, image), "register exit");
                 engine->set_rax(thread, services::Counter::frequency());
             } else {
                 check(exit.trap_pc == ScopedPlugins::finished, "unexpected plugin exit");
@@ -81,17 +108,34 @@ int main(int argc, char** argv) try {
     };
     auto load = [&](uint64_t path) { return request(services::load_start_nid, path); };
     auto unload = [&](uint32_t handle) { return request(services::stop_unload_nid, handle); };
+    auto drain = [&](uint64_t bias) {
+        const auto dso = bias + 0x4000;
+        check(cxx.finalize_next(dso, [&](const auto& record) {
+            check(record.callback == bias + 0x1100 && record.argument == log && record.dso == dso,
+                  "wrong plugin registration");
+        }), "missing plugin registration");
+        check(!cxx.finalize_next(dso, [](const auto&) {}), "duplicate plugin registration");
+    };
     check(load(guest) == 0x80020008 && calls == 1 && !index.find(frequency), "failed init left trap");
+    check(!cxx.exit_count() && !plugins.executable(previous + 0x1100), "failed init left callback");
+    first = previous;
     check(services::scoped_io::put(engine->memory(), log, 0u), "clear init failure");
     const auto handle = load(guest);
     check(int32_t(handle) > 0 && calls == 2 && index.find(frequency), "missing plugin service");
     check(load(guest) == handle && !unload(handle) && index.find(frequency), "lost retained handle trap");
+    check(previous == first && cxx.exit_count() == 1, "lost retained registration");
     const auto shared = load(other);
     check(int32_t(shared) > 0 && handle != shared && calls == 3, "second owner");
+    check(previous != first && cxx.exit_count() == 2, "missing independent registration");
+    drain(first);
     check(!unload(handle) && index.find(frequency), "lost shared trap");
+    check(!plugins.executable(first + 0x1100), "released plugin still mapped");
+    drain(previous);
     check(!unload(shared) && !index.find(frequency), "final unload left trap");
     const auto reloaded = load(guest);
     check(int32_t(reloaded) > 0 && reloaded != handle && calls == 4 && index.find(frequency), "reload lost trap");
+    check(previous == first && cxx.exit_count() == 1, "reused an old registration");
+    drain(previous);
     check(!unload(reloaded) && !index.find(frequency), "reloaded trap leaked");
 } catch (const std::runtime_error& error) {
     std::cerr << error.what() << '\n';

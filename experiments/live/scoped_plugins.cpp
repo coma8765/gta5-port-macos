@@ -100,9 +100,9 @@ const char* outcome(uint32_t status) {
 
 ScopedPlugins::ScopedPlugins(cpu::Engine& cpu, const content::Tree& files, const loader::Plan& plan,
                              const PreparedStartup& prepared, const services::NativeObjects& objects,
-                             ServiceRegistry& registry, ServiceIndex& traps)
+                             ServiceRegistry& registry, ServiceIndex& traps, services::ScopedCxx& lifetime)
     : engine(cpu), tree(files), base(plan), startup(prepared), objects(objects),
-      providers(registry), allowed(traps) {
+      providers(registry), allowed(traps), cxx(lifetime) {
     const auto* report = std::getenv("PS5_IMPORT_REPORT");
     if (report && std::string_view(report) == "lookups") lookup_sequence = 1;
     if (std::ranges::none_of(startup.targets, [](const auto& entry) {
@@ -292,8 +292,9 @@ void ScopedPlugins::install_traps(Image& image, const Targets& targets) {
     }
 }
 
-void ScopedPlugins::release(uint32_t handle) {
+void ScopedPlugins::release(uint32_t handle, bool rollback) {
     auto& image = images.at(handle);
+    cxx.detach_plugin(image.plan, rollback);
     for (const auto& [pc, b] : image.targets) {
         if (startup.targets.contains(pc) || --extra_traps.at(pc)) continue;
         extra_traps.erase(pc);
@@ -426,8 +427,9 @@ std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned th
                 auto& image = images.try_emplace(handle).first->second;
                 image.plan = std::move(plan);
                 map(image, files);
+                cxx.attach_plugin(image.plan);
             } catch (const std::exception&) {
-                if (images.contains(handle)) release(handle);
+                if (images.contains(handle)) release(handle, true);
                 return invalid_image;
             }
             ++next;
@@ -518,7 +520,7 @@ ScopedPlugins::Result ScopedPlugins::finish() {
         record(f.loading ? services::load_start_nid : services::stop_unload_nid, f.thread, f.caller,
                f.event, images.at(f.handle).module().name, f.handle, {}, result);
     if (keep) images.at(f.handle).references = 1;
-    else release(f.handle);
+    else release(f.handle, f.loading);
     return {f.event, result, f.loading};
 }
 }

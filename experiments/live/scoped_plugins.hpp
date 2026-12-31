@@ -5,6 +5,7 @@
 #include "runtime/service_index.hpp"
 #include "scoped_comparator.hpp"
 #include "services/native_objects.hpp"
+#include "services/scoped_cxx.hpp"
 
 namespace ps5::runtime::live_profile {
 // The guest loader, its callbacks and its handles live for one session. An
@@ -41,7 +42,7 @@ public:
     struct Result { uint64_t event; uint32_t value; bool loading; };
 
     ScopedPlugins(cpu::Engine&, const content::Tree&, const loader::Plan&, const PreparedStartup&,
-                  const services::NativeObjects&, ServiceRegistry&, ServiceIndex&);
+                  const services::NativeObjects&, ServiceRegistry&, ServiceIndex&, services::ScopedCxx&);
     static const loader::Mapping* resident_module(std::span<const loader::Mapping> libraries,
                                                   std::string_view path);
     Dispatch* executable(uint64_t pc);
@@ -72,6 +73,7 @@ private:
     const services::NativeObjects& objects;
     ServiceRegistry& providers;
     ServiceIndex& allowed;
+    services::ScopedCxx& cxx;
     std::map<uint32_t, Image> images;
     std::optional<Frame> frame;
     uint32_t next{1};
@@ -83,7 +85,7 @@ private:
                 uint32_t result, bool ambiguous = false);
     void map(Image&, const NativeDependencies&);
     void install_traps(Image&, const Targets&);
-    void release(uint32_t handle);
+    void release(uint32_t handle, bool rollback);
     void launch();
     Result finish();
 };
