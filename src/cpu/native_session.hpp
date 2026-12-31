@@ -21,6 +21,9 @@ std::vector<uint64_t> checkpoint_native(Engine&, ps5::checkpoint::Archive&);
 uint64_t native_reference_paths(const Engine&);
 bool native_checkpoint_view(const Engine&, uint64_t address, uint64_t size,
                             unsigned flags, bool gpu_read, bool gpu_write);
+// The validated sort has armed another comparison on this same guest slot.
+// This is only an execution placement hint. The scheduler still chooses when.
+void offer_comparison_resume(Engine&, unsigned thread, const Registers&);
 // Offer a completed scoped import for the next quantum only. No guest
 // state changes until the owner revalidates the live RET and stack slot.
 void offer_scoped_return(Engine&, unsigned thread, const Exit&, uint64_t caller);
