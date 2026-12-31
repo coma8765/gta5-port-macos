@@ -261,6 +261,48 @@ int main() try {
     }
     check(plan.dispatches.empty());
     {
+        // A DCB marker can enclose the flush following a direct grid.
+        std::vector<uint32_t> prefix{0xc0036300, 0x900000, 0, 0x80000000, 2, 0xc0087600, 0x240};
+        prefix.resize(15, 0xc0031500);
+        prefix.insert(prefix.end(), {0xc0031500, 4, 1, 1, 0x41,
+            0xc001102c, 0x64636261, 0, 0xc0004600, 0x410,
+            0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x380,
+            0xc0017904, 0x342, 0xc2000000});
+        auto marked = capture;
+        marked.commands.words.insert(marked.commands.words.begin(), prefix.begin(), prefix.end());
+        marked.commands.address -= prefix.size() * 4;
+        (void)scoped_feedback_offsets(marked);
+        const auto checked = plan_scoped_indexed(marked);
+        check(checked.dispatches == std::vector<size_t>{15} && checked.sync.acquires == 2 &&
+              checked.effects[0].kind == SyncStep::event && checked.effects[0].offset == 23 &&
+              checked.effects[1].kind == SyncStep::acquire && checked.effects[1].offset == 25 &&
+              checked.effects[1].value == 0x380 && checked.draws.front() == offsets.front() + prefix.size());
+        auto renamed = marked;
+        renamed.commands.words[21] = 0x78797a;
+        renamed.commands.words.erase(renamed.commands.words.begin() + 22);
+        renamed.commands.words[20] = 0xc000102c;
+        renamed.commands.address += 4;
+        check(plan_scoped_indexed(renamed).effects[1].offset == 24);
+        auto invalid = [&](const auto& bad) {
+            reject(bad);
+            try {
+                (void)scoped_feedback_offsets(bad);
+                throw std::logic_error("accepted invalid marked flush");
+            } catch (const gpu::Error&) {}
+        };
+        for (size_t pos : {1, 6, 16, 17, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}) {
+            auto bad = marked;
+            if (pos == 16) bad.commands.words[pos] = 0;
+            else bad.commands.words[pos] ^= pos == 22 ? UINT32_MAX : 1u;
+            invalid(bad);
+        }
+        for (size_t end = 21; end < prefix.size(); ++end) {
+            auto bad = marked;
+            bad.commands.words.resize(end);
+            invalid(bad);
+        }
+    }
+    {
         auto opening = capture;
         auto& commands = opening.commands;
         commands.address -= 16 * 4;
