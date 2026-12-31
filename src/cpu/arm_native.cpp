@@ -525,17 +525,23 @@ struct Machine {
         std::memset(high + 16 * dst, 0, 16);
     }
     // Only VMOVSS/SD loads and scalar or low-half stores reach here.
-    template<unsigned Width>
+    template<unsigned Width, bool Full = true>
     bool load_vec(auto addr, unsigned dst) {
-        return load_vec<Width>(modified, addr, dst);
+        return load_vec<Width, Full>(modified, addr, dst);
     }
-    template<unsigned Width>
+    template<unsigned Width, bool Full = true>
     bool load_vec(uint16_t& dirty, auto addr, unsigned dst) {
         static_assert(Width == 4 || Width == 8);
         uint64_t value;
         if (!read<Width>(addr, value)) return false;
-        publish_scalar(dst, value);
-        dirty |= 1u << dst;
+        if constexpr (Full) {
+            publish_scalar(dst, value);
+            dirty |= 1u << dst;
+        } else {
+            // An earlier successful scalar load already dirtied this register
+            // and cleared bits 255:64. Always replace 63:32, even for VMOVSS.
+            std::memcpy(xmm + 16 * dst, &value, sizeof(value));
+        }
         return true;
     }
     template<unsigned Width>

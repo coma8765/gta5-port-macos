@@ -215,9 +215,10 @@ TRANSFER_SLOT = len(PROGRAMS)
 PROGRAMS.append([(0, '89f8 83c001 eb19'),
                  (32, '4889c2 721b 488916 eb36'), (64, '48895608 eb1a')])
 
+# A VMOVSS reload must clear bits 63:32 from the preceding VMOVSD.
 # XMM8 stays pending across the disjoint XMM4 <- XMM0 copy. AX and BL
 # arrive dirty on different paths. SQRTSS preserves the upper lanes of XMM1.
-PROGRAMS.append([(0, '88d0 c57a1006 c5f810e0 7214 6689d0 eb2f'), (32, '88d3 eb1c'),
+PROGRAMS.append([(0, '88d0 c57b1007 c57a1006 c5f810e0 7210 6689d0 eb2b'), (32, '88d3 eb1c'),
                  (64, 'c57a1107 c5f251cb eb16'), (96, '48894708 c5f8114f10 eb15')])
 
 

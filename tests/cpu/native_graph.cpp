@@ -306,7 +306,7 @@ void transfer_cuts(bool vectors, bool taken) {
             std::memcpy(ref.hi[x],lanes+2,16);
         }
     };
-    const auto before_store = vectors ? 6u : 5u;
+    const auto before_store = vectors ? 7u : 5u;
     auto verify = [&](Run cfg, const State& expected, Observation exit = {}) {
         exit.left = cfg.budget - expected.retired;
         for (Runner run : {ordinary,transfer,combined_graph}) {
@@ -324,13 +324,17 @@ void transfer_cuts(bool vectors, bool taken) {
             ++checks;
         }
     };
-    const auto steps = vectors ? 12u : 7u;
+    const auto steps = vectors ? 13u : 7u;
     for (;;) {
         verify({.budget=ref.retired},ref);
-        if (ref.retired == (vectors ? 4 : 3)) {
+        if (ref.retired == (vectors ? 5 : 3)) {
             auto cancelled = ref;
             cancelled.cancel = 1;
             verify({.cancel_at=1},cancelled);
+        }
+        if (vectors && ref.retired == 2) {
+            // The first load from RDI committed. Refuse only the reload from RSI.
+            verify({.fence=start.r[6]},ref,{.refusal=Refusal::other});
         }
         if (ref.retired == steps) break;
         const auto offset = ref.pc - code - transfer_slot*256;
