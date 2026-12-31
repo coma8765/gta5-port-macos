@@ -15,7 +15,27 @@ class ScopedComputeSubmission {
     SyncStep wait{};
     ScopedWaveProgram program{};
     std::vector<uint64_t> timestamps;
-    bool prefix_published{};
+    // Retain ownership, never pre-wait input bytes. Another queue can supply
+    // both the signal and fresh data through an existing view.
+    std::optional<services::ScopedMap> deferred;
+    // The dispatcher polls a blocked wait before and after each service.
+    // Check the fixed operands once per table revision, but always read the signal.
+    mutable uint64_t validated_generation{};
+
+    void validate_owners(const services::ScopedMap& mappings) const {
+        if (mappings.generation() == mapping_generation ||
+            mappings.generation() == validated_generation) return;
+        auto require = [&](uint64_t address, size_t bytes) {
+            if (!deferred || !mappings.same_owner(*deferred,address,bytes))
+                throw std::runtime_error("stale_scoped_mapping");
+        };
+        require(descriptor,16);
+        require(packet.commands.address,packet.commands.words.size()*sizeof(uint32_t));
+        for (const auto& r : packet.resources) require(r.address,r.bytes.size());
+        for (const auto& step : plan.effects)
+            if (step.kind==SyncStep::wait || step.kind==SyncStep::release) require(step.address,8);
+        validated_generation = mappings.generation();
+    }
 
     static bool overlap(uint64_t a, size_t n, uint64_t b, size_t m) {
         return a>=b ? a-b<m : b-a<n;
@@ -68,10 +88,7 @@ public:
     auto queue() const { return packet.queue_id; }
 
     bool ready(cpu::Engine& engine,const services::ScopedMap& mappings) const {
-        // The post-wait journal is new. Do not let it adopt a replacement
-        // mapping even when the signal, descriptors and code are identical.
-        if (mapping_generation != mappings.generation())
-            throw std::runtime_error("stale_scoped_mapping");
+        validate_owners(mappings);
         std::array<uint8_t,8> value{};
         if (!mappings.gpu_readable(engine,wait.address,8) ||
             engine.memory().read(wait.address,value)!=cpu::CopyResult::ok)
@@ -82,7 +99,7 @@ public:
     // A blocked wait is a queue boundary. Publish only the timestamp
     // releases that precede it. No dispatch or completion signal can pass.
     size_t defer(cpu::Engine& engine,const services::ScopedMap& mappings) {
-        if (prefix_published || ready(engine,mappings))
+        if (deferred || ready(engine,mappings))
             throw std::runtime_error("invalid_scoped_compute_defer");
         ScopedWriteSet prefix(engine,mappings,packet,descriptor);
         size_t n=0;
@@ -90,8 +107,10 @@ public:
             if (step.offset>=wait.offset) break;
             prefix.stage(step.address,std::bit_cast<std::array<uint8_t,8>>(timestamps.at(n++)));
         }
+        // Complete the potentially allocating snapshot before publication.
+        auto owners = mappings;
         prefix.commit();
-        prefix_published=true;
+        deferred.emplace(std::move(owners));
         return n;
     }
 
@@ -102,13 +121,14 @@ public:
         for (size_t i=0;i<current.size();++i)
             if (current[i].address!=packet.resources[i].address || current[i].bytes!=packet.resources[i].bytes)
                 throw std::runtime_error("stale_scoped_compute_program");
-        ScopedWriteSet journal(engine,mappings,packet,descriptor);
+        const auto* prior_owners = deferred && mappings.generation()!=mapping_generation ? &*deferred : nullptr;
+        ScopedWriteSet journal(engine,mappings,packet,descriptor,nullptr,prior_owners);
         journal.protect_parent({wait.address,{uint32_t(wait.value),uint32_t(wait.value>>32)}});
         ScopedSyncResult result;
         size_t prior=0;
         bool dispatched=false;
         for (const auto& step:plan.effects) {
-            if (prefix_published && step.offset<wait.offset) continue;
+            if (deferred && step.offset<wait.offset) continue;
             if (!dispatched && step.offset>plan.dispatch.offset) {
                 journal.stage_between_releases(plan.effects,[&] {
                     stage_chain_dispatch(packet,plan.dispatch,program,journal);

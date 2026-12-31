@@ -39,6 +39,10 @@ class ScopedMap : public SessionMapping<ScopedMap> {
         // An unmodified view inherits its allocation's type. Aliases are
         // disallowed, so a retyped subrange has exactly one owning view.
         uint32_t type_override = UINT32_MAX;
+        // Copies retain identity. Splits, replacements and restores get fresh identities.
+        // Never let an archive supply a host ownership identity.
+        uint64_t identity = next_mapping_generation();
+        void checkpoint(auto& ar) { ar(address, physical, size, protection, flags, type_override); }
     };
     std::vector<Mapping> mappings;
     uint64_t used{};
@@ -136,6 +140,19 @@ public:
     uint64_t generation() const { return revision; }
     uint64_t mapped_bytes() const { return used; }
     std::span<const Mapping> query_mappings() const { return mappings; }
+
+    // Equal addresses and physical offsets can refer to recycled pages.
+    // Some submit descriptors and registered programs live outside direct memory.
+    bool same_owner(const ScopedMap& prior, uint64_t address, uint64_t bytes) const {
+        auto owner = [&](const ScopedMap& table) -> uint64_t {
+            for (const auto& m : table.mappings)
+                if (DirectView{m.address,m.size,m.protection}.contains(address,bytes)) return m.identity;
+            return 0;
+        };
+        const auto id = owner(*this);
+        if (id) return id == owner(prior);
+        return !overlaps_virtual(address,bytes) && !prior.overlaps_virtual(address,bytes);
+    }
 
     // One heap slab can span multiple adjacent physical allocations.
     // map() forbids virtual overlap, so disjoint intersections must sum

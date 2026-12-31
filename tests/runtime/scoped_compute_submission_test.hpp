@@ -1,5 +1,6 @@
 #pragma once
 #include "scoped_compute_submission.hpp"
+#include "checkpoint/archive.hpp"
 #include "scoped_stream.hpp"
 #include "queue_completion.hpp"
 #include <fstream>
@@ -111,6 +112,24 @@ static void submission() {
     expected_labels[1]=102;
     verify();
     denied("invalid_scoped_compute_defer",[&]{(void)pending.defer(*engine,mappings);});
+    // A different queue can allocate a disjoint view while the wait is blocked.
+    // The timestamp prefix must stay published exactly once.
+    store(slot,uint64_t(base+0x100000));
+    check(!mappings.map(*engine,{.rdi=slot,.rsi=16u<<20,.rdx=0xf2,.rcx=0x10,.r8=0x100000},all,all));
+    check(!pending.ready(*engine,mappings) && now==102);
+    verify();
+
+    // A checkpoint round trip must not revive owner identities for an
+    // in-flight job, even with the same physical and virtual layout.
+    char folder[]="compute-owners-XXXXXX";
+    check(mkdtemp(folder)!=nullptr);
+    const auto file=std::filesystem::path(folder)/"owners";
+    services::ScopedMap restored;
+    checkpoint::Archive{}.save(file.c_str(),{},[&](auto& ar){ ar(mappings); });
+    checkpoint::Archive{}.load(file.c_str(),{},[&](auto& ar){ ar(restored); });
+    std::filesystem::remove_all(folder);
+    check(restored.mapped_bytes()==mappings.mapped_bytes());
+    denied("stale_scoped_mapping",[&]{ (void)pending.ready(*engine,restored); });
     store(signal,uint64_t{0x100000001ull});
     check(!pending.ready(*engine,mappings) && now==102);
     store(signal,uint64_t{1});
@@ -235,15 +254,32 @@ static void submission() {
                               {.rdi=size,.rsi=page,.rdx=10,.rcx=slot}));
     };
     allocate(0x100000);
-    check(!mappings.release_direct(*engine,direct,offset,page));
-    allocate(page);
-    check(direct.contains(offset,page));
-    store(slot,uint64_t{image});
-    check(!mappings.map(*engine,{.rdi=slot,.rsi=page,.rdx=0x32,.rcx=0x10,.r8=offset},all,all));
-    store(image,expected_image);
+    auto replace_image=[&] {
+        check(!mappings.release_direct(*engine,direct,offset,page));
+        allocate(page);
+        check(direct.contains(offset,page));
+        store(slot,uint64_t{image});
+        check(!mappings.map(*engine,{.rdi=slot,.rsi=page,.rdx=0x32,.rcx=0x10,.r8=offset},all,all));
+        store(image,expected_image);
+    };
+    replace_image();
     store(signal,uint64_t{1});
     denied("stale_scoped_mapping",[&]{ (void)stale.ready(*engine,mappings); });
     denied("stale_scoped_mapping",[&]{ (void)stale.execute(*engine,mappings,shaders,owned,ticks); });
     check(now==204);
+
+    // The image is now a separate owner. Replacing it again leaves every
+    // command, program and label owner intact. Only the indirect store can
+    // discover the change, and it must reject before publishing the tail.
+    store(signal,uint64_t{0});
+    auto indirect=prepare(input,desc);
+    check(indirect.defer(*engine,mappings)==2);
+    expected_labels[0]=205;
+    expected_labels[1]=206;
+    replace_image();
+    store(signal,uint64_t{1});
+    check(indirect.ready(*engine,mappings));
+    denied("stale_scoped_mapping",[&]{ (void)indirect.execute(*engine,mappings,shaders,owned,ticks); });
+    check(now==207);
 }
 }
