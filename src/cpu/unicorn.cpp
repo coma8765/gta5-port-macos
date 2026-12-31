@@ -605,6 +605,7 @@ private:
         uint64_t resumed_service{};
 #ifdef PS5_NATIVE_SCOPED_RET
         uint64_t service_epoch{}, service_rsp{}, caller{};
+        bool comparison_pending{};
 #endif
 #endif
 #ifdef PS5_ARM_WORKER_SHADOW
@@ -2028,6 +2029,16 @@ private:
 
 public:
 #ifdef PS5_NATIVE_SCOPED_RET
+    void offer_comparison_resume(unsigned thread, const Registers& r) {
+        auto& t = threads.at(thread);
+        t.comparison_pending = admitted && require_admission && t.resumed_service &&
+                               t.resumed_service == r.rip && t.service_rsp == r.rsp && !t.caller;
+    }
+    bool consume_comparison(unsigned thread) {
+        auto& t = threads.at(thread);
+        return std::exchange(t.comparison_pending, false) && t.resumed_service && !t.caller &&
+               !t.service_stop && t.service_epoch == shared_memory->text_epoch();
+    }
     void offer_scoped_return(unsigned thread, const Exit& trap, uint64_t caller) {
         auto& t = threads.at(thread);
         if (admitted && t.resumed_service && t.resumed_service == trap.state.rip &&
@@ -2046,6 +2057,7 @@ public:
         slot.resumed_service = 0;
 #ifdef PS5_NATIVE_SCOPED_RET
         slot.caller = 0;
+        slot.comparison_pending = false;
 #endif
 #endif
         slot.service_stop = 0;
@@ -3543,6 +3555,12 @@ public:
             auto it = hosts.find(thread);
             if (it == hosts.end()) return run_owned(thread, budget, limit, stop);
             const bool pending_gpu = worker_gpu_pending();
+#if defined(PS5_NATIVE_SCOPED_RET) && !defined(PS5_ARM_WORKER_SHADOW) && !defined(PS5_ARM_SERVICE_PROBE)
+            // One ordinary quantum on the serialized owner. Do not batch
+            // comparisons or bypass any guest instructions, traps or budgets.
+            if (consume_comparison(thread) && !pending_gpu && !stop && budget && it->second)
+                return run_owned(thread, budget, limit, stop);
+#endif
             if (!pending_gpu || worker_fences) {
                 auto& host = it->second;
                 if (!host) {
@@ -3746,6 +3764,16 @@ std::vector<uint64_t> checkpoint_native(Engine& engine, ps5::checkpoint::Archive
     (void)ar;
 #endif
     throw std::runtime_error("checkpoint_native_owner");
+}
+
+void offer_comparison_resume(Engine& engine, unsigned thread, const Registers& r) {
+#ifdef PS5_NATIVE_SCOPED_RET
+    if (auto* fex = dynamic_cast<FexEngine*>(&engine)) fex->offer_comparison_resume(thread, r);
+#else
+    (void)engine;
+    (void)thread;
+    (void)r;
+#endif
 }
 
 void offer_scoped_return(Engine& engine, unsigned thread, const Exit& trap, uint64_t caller) {

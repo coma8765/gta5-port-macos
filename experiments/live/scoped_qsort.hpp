@@ -1,5 +1,6 @@
 #pragma once
 #include "scoped_comparator.hpp"
+#include "cpu/native_session.hpp"
 #include "services/scoped_sort.hpp"
 #include "services/compare.hpp"
 #include <unordered_map>
@@ -89,6 +90,7 @@ class ScopedQsort : private ScopedComparator {
             throw std::runtime_error("invalid_qsort_return");
         if (!s.state.resume(memory, int32_t(r.rax))) {
             compare(engine, thread, s);
+            cpu::offer_comparison_resume(engine, thread, r);
             return false;
         }
         if (memory.write(s.sp, std::bit_cast<Word>(s.caller)) != cpu::CopyResult::ok)

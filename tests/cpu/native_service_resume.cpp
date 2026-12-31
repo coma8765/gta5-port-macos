@@ -3,6 +3,7 @@
 #include "ps5/cpu.hpp"
 #ifdef PS5_ARM_SERVICE_RESUME
 #include "native_service_compiled.hpp"
+#include "cpu/native_threads.hpp"
 #endif
 #include <array>
 #include <bit>
@@ -170,7 +171,8 @@ enum class Return { normal, refill, changed, invalid, unmapped, opcode, pending,
 
 // The import lives outside the generated program. The same scheduler quantum
 // must cover its C3, the generated caller and the next service boundary.
-auto scoped(Engine& cpu, Return test, bool offer, unsigned rounds = 1) {
+enum class Hint { none, comparison, stale };
+auto scoped(Engine& cpu, Return test, bool offer, unsigned rounds = 1, Hint hint = Hint::none) {
     auto* native = native_service_text(cpu);
     if (native && test == Return::resident) enable_native_instruction_guard(cpu);
     constexpr uint64_t service = 0x70000000, alias = sp - 4096 + (1 << 20);
@@ -211,7 +213,11 @@ auto scoped(Engine& cpu, Return test, bool offer, unsigned rounds = 1) {
     cpu.set_scalar_result(id, -0.0f);
     const auto target = test == Return::invalid ? data+16384 : caller;
     if (test == Return::invalid) cpu.write(sp-8, std::bit_cast<Word>(target));
-    if (offer) offer_scoped_return(cpu, id, trap, target);
+    if (offer && hint != Hint::none) {
+        auto paused = trap.state;
+        if (hint == Hint::stale) ++paused.rsp;
+        offer_comparison_resume(cpu, id, paused);
+    } else if (offer) offer_scoped_return(cpu, id, trap, target);
     if (test == Return::changed) cpu.write(sp-8, std::bit_cast<Word>(code+0x40));
     // Replace the shared data TLB slot without touching the return word.
     if (test == Return::refill) cpu.read(alias, link);
@@ -225,8 +231,17 @@ auto scoped(Engine& cpu, Return test, bool offer, unsigned rounds = 1) {
               "wrong thread consumed return");
     }
     if (native) cpu.profile_frame(1);
+    const auto handoffs = [&] { return arm_native::thread_stats(cpu).handoffs; };
+    const auto before = hint == Hint::none ? 0 : handoffs();
+#if defined(PS5_ARM_WORKER_SHADOW) || defined(PS5_ARM_SERVICE_PROBE)
+    const auto expected = before + 1;
+#else
+    const auto expected = before + (hint == Hint::stale);
+#endif
     const auto first = cpu.run(id, test == Return::pending ? 0 : test == Return::limited ? 1 : 64,
                                forever, test == Return::stopped ? service+1 : 0);
+    if (hint != Hint::none)
+        check(handoffs() == expected, "wrong comparison host");
     auto last = first;
     // The generated loop decrements ECX and calls this same import again.
     for (unsigned i = 1; i < rounds; ++i) {
@@ -259,12 +274,22 @@ auto scoped(Engine& cpu, Return test, bool offer, unsigned rounds = 1) {
         last = cpu.run(id, 64, forever);
         check(last.reason == Reason::service && last.trap_pc == done+sizeof(service_dump), "scoped flags and YMM");
     }
+    if (hint != Hint::none)
+        check(handoffs() == expected + 1, "comparison hint leaked");
     std::array<uint8_t, 2048> memory;
     cpu.read(data, memory);
     const auto s = cpu.jump_state(id);
     if (rounds > 1) cpu.profile_frame(3); // Include the final spill.
     return std::tuple{observe(trap), observe(first), observe(last), memory,
                       s.rbx, s.r12, s.r13, s.r14, s.r15, s.fpcw, s.mxcsr};
+}
+
+void comparison_placement() {
+    configure();
+    const auto reference = scoped(*fexcore(), Return::worker, false);
+    for (auto hint : {Hint::comparison, Hint::stale})
+        check(reference == scoped(*native_arm64(), Return::worker, true, 1, hint),
+              "comparison continuation changed guest state");
 }
 
 void compare_scoped() {
@@ -302,6 +327,7 @@ int main(int argc, char** argv) try {
                           Test::finite_deadline, Test::stop_at_ret, Test::resume_disabled,
                           Test::checked_prefix, Test::unprepared})
             compiled_service::compare(test);
+        compiled_service::comparison_placement();
         return 0;
 #else
         return 77;
