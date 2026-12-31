@@ -1,10 +1,16 @@
 """Static discovery must retain exactly the facts used by native lowering."""
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import sys
 import unittest
+import weakref
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+import arm_entries
+import arm_native
 from arm_native import emit, inventory
 from arm_static import discover
 from fex_regions_aot import decoder
@@ -56,6 +62,71 @@ class DecodedImage(unittest.TestCase):
         for raw in ('4889', '4889c8c3', '4889d8c390'):
             with self.assertRaisesRegex(ValueError, 'stale static'):
                 inventory([dict(rows[0], hex=raw)], 1, instructions=instructions)
+
+
+class PlanningBoundary(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.image = self.root / 'image'
+
+    def plan(self, args, **kwargs):
+        class Marker:
+            pass
+
+        class Planned(Exception):
+            pass
+
+        live = weakref.WeakSet()
+        spans = []
+
+        def track(rows, *args, **kwargs):
+            for row in rows:
+                row['marker'] = Marker()
+                live.add(row['marker'])
+            self.assertTrue(live)
+            result = inventory(rows, *args, **kwargs)
+            spans.append(result[1])
+            return result
+
+        def check(blocks):
+            if '--static' in args:
+                self.assertEqual(len(live), 0)
+            raise Planned
+
+        # Use plain functions so mock call histories cannot retain the rows.
+        argv = ['arm_native', *map(str, args), '--output', str(self.root / 'out')]
+        with patch.object(sys, 'argv', argv), patch.object(arm_native, 'inventory', track), \
+                patch.object(arm_native, 'continuations', check), self.assertRaises(Planned):
+            arm_native.main(**kwargs)
+        return spans
+
+    def test_static_callbacks_and_checked_gap(self):
+        def provider(data, base, view):
+            view.callbacks[3].add(('qsort', 3, 0))
+            return [(3, 'callback')]
+
+        self.image.write_bytes(bytes.fromhex('90 0fa2 c3'))
+        units = SimpleNamespace(entries=arm_entries.Table(), library=False)
+        spans = self.plan(['--static', self.image, '--base', BASE, '--entry', BASE],
+                          providers=[provider], units=units)
+        self.assertEqual(spans, [[(BASE, b'\x90'), (BASE + 3, b'\xc3')]])
+        self.assertEqual(units.entries.callbacks, {BASE: [(3, 'qsort', 0)]})
+
+    def test_checked_only_library(self):
+        self.image.write_bytes(bytes.fromhex('0f0b'))
+        units = SimpleNamespace(entries=None, library=True, pages=[])
+        self.assertEqual(self.plan(['--static', self.image, '--base', BASE, '--entry', BASE],
+                                   units=units), [[]])
+
+    def test_trained_startup_keeps_ranked_rows(self):
+        row = dict(id=0, pc=BASE, insns=1, hex='90', retired=10)
+        (self.root / 'blocks.jsonl').write_text(json.dumps(row) + '\n')
+        sites = self.root / 'sites'
+        sites.write_text(f'0\t{BASE}\t1\t90\n1\t{BASE + 2}\t1\tc3\n')
+        spans = self.plan(['--profile', self.root, '--warm-sites', sites, '--include-startup'])
+        self.assertEqual(spans, [[(BASE, b'\x90')], [(BASE, b'\x90'), (BASE + 2, b'\xc3')]])
 
 
 if __name__ == '__main__':

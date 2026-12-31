@@ -887,6 +887,7 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
                                         instructions=instructions)
     del instructions
     if args.static:
+        del rows
         print('ARM_STATIC', json.dumps(stats, sort_keys=True))
     if startup is not None:
         print('additional startup shapes', len(startup))
