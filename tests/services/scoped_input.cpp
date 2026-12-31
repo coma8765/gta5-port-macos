@@ -74,6 +74,12 @@ int main() {
     check(pad.connected(1) && !pad.connected(special));
     int polls{};
     pad.bind([&] { ++polls; return Pad::Input{.buttons=1}; });
+    // A later client may initialize Pad again with both ports live.
+    check(!controller(pad_init_nid, 0) && !polls);
+    check(controller(pad_open_nid, user) == 0x80920004);
+    check(controller(pad_open_nid, user, 2) == 0x80920004);
+    check(pad.connected(1) && pad.known_handle(special));
+    settings(true, false, false);
     bytes.fill(0xaa);
     check(controller(extended, special, end-19) == invalid && bytes.back() == 0xaa);
     std::array<int32_t, 5> device{};

@@ -366,12 +366,12 @@ void pad_lifecycle(cpu::Engine& engine) {
           call(mode, 1, 1) == inactive, "Pad inactive state");
     stops("pad_not_initialized", [&] { call(services::pad_open_nid, user); });
     check(!call(services::pad_init_nid) && call(close_pad, 1) == bad_handle, "Pad initial handle");
-    stops("pad_already_initialized", [&] { call(services::pad_init_nid); });
+    check(!call(services::pad_init_nid) && call(close_pad, 1) == bad_handle, "Pad repeated init");
     stops("unsupported_pad_configuration", [&] { call(services::pad_open_nid, 1); });
     stops("unsupported_pad_configuration", [&] { call(services::pad_open_nid, 1, 2); });
     stops("unsupported_pad_configuration", [&] { call(services::pad_open_nid, user, 3); });
     check(call(services::pad_open_nid, user) == 1, "Pad virtual user");
-    stops("pad_already_open", [&] { call(services::pad_open_nid, user); });
+    check(call(services::pad_open_nid, user) == 0x80920004, "Pad duplicate open");
     check(call(state, 2, out) == bad_handle && load<Sample>(engine, out) == neutral &&
           call(state, 1, out + 1) == invalid && call(state, 1, text) == invalid &&
           load<Sample>(engine, out) == neutral, "Pad default state and checked copy");
@@ -411,7 +411,7 @@ void pad_lifecycle(cpu::Engine& engine) {
           !call(mode, 1, 1) && !call(mode, 1, 5) && call(mode, 1, 6) == invalid &&
           call(orient, 2) == bad_handle && !call(orient, 1), "Pad vibration and orientation");
     check(!call(close_pad, 1) && !call(close_pad, 1) && !call(orient, 1) &&
-          call(services::pad_open_nid, user) == 1, "Pad known handle and reopen");
+          !call(services::pad_init_nid) && call(services::pad_open_nid, user) == 1, "Pad known handle and reopen");
     stops("unsupported_pad_call", [&] { call("306mCg0ibh8"); });
     engine.write(out, original);
 }

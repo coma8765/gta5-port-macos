@@ -24,7 +24,7 @@ inline constexpr std::array<std::string_view, 5> scoped_pad_extra_nids{
 // One session-local standard controller, at rest unless a source is bound.
 class ScopedPad {
     static constexpr uint32_t invalid = 0x80920001, invalid_handle = 0x80920003,
-                              not_initialized = 0x80920005;
+                              already_open = 0x80920004, not_initialized = 0x80920005;
     // One offline user, so only the first special-device slot is needed.
     // This port is known while open but never has a connected input source.
     static constexpr uint32_t special_handle = 0x20;
@@ -76,18 +76,20 @@ public:
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         const auto& [close, state, reset, trigger, mode] = scoped_pad_nids;
-        if (nid == pad_init_nid) return pad.initialize();
+        // Multiple clients share a session. A repeated init keeps the open
+        // ports and their pending input, while a duplicate open is an error.
+        if (nid == pad_init_nid) return initialized() ? 0 : pad.initialize();
         if (nid == pad_open_nid) {
             if (r.rdi == ScopedUser::initial_user && r.rsi == 2 && !r.rcx) {
                 if (!initialized()) return not_initialized;
                 if (r.rdx) return 0x809b0003; // invalid port index
-                if (special_open) return 0x80920004; // already open
+                if (special_open) return already_open;
                 special_open = true;
                 return special_handle;
             }
             if (r.rdi != ScopedUser::initial_user || r.rsi || r.rdx || r.rcx)
                 throw std::runtime_error("unsupported_pad_configuration");
-            if (!closed) return pad.open(1, 0, 0, 0);
+            if (!closed) return connected(1) ? already_open : pad.open(1, 0, 0, 0);
             closed = false;
             return 1;
         }
