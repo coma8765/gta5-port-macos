@@ -86,6 +86,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
         // Track the two counts independently, including register reuse.
         // Primitive connectivity must be the unmodified input v0.
         switch (i.op) {
+        case SNop:
+            check(i.family == F::SOPP && i.wordCount == 1 && (i.rawWords[0] & ~15u) == 0xbf800000u);
+            break;
+        case VNop:
+            check(i.family == F::VOP1 && i.wordCount == 1 && i.rawWords[0] == 0x7e000000u);
+            break;
         case SInstPrefetch:
             check(phase == setup && a.value <= 31);
             break;
@@ -218,6 +224,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program) {
                 expr = read(a) + " & " + read(b);
             else if (i.family == F::VOP2 && i.op == VLshrrevB32)
                 expr = read(b) + " >> (" + read(a) + " & 31u)";
+            else if (i.family == F::VOP2 && i.op == VLshlrevB32)
+                expr = read(b) + " << (" + read(a) + " & 31u)";
             else if (i.family == F::VOP2 && i.op == VAddNcU32)
                 expr = read(a) + " + " + read(b);
             else if (i.family == F::VOP2 && i.op == VSubNcU32)

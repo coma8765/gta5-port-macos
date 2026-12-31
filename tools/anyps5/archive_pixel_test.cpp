@@ -11,6 +11,8 @@ static void check(bool condition) {
 static void reject(std::span<const uint32_t> code, unsigned mode) {
     try {
         pixel_msl(RdnaInstructionDecoder{}.Decode(code),mode);
+    } catch (const std::invalid_argument&) { // malformed modifier rejected by decoder
+        return;
     } catch (const std::runtime_error&) {
         return;
     }
@@ -154,7 +156,98 @@ static void scaled_arithmetic() {
     reject(code,9);
 }
 
+static void scalar_and_vector_bits() {
+    // Independently generated scalar constants and bit operations.
+    uint32_t code[]{
+        0xbe840381, 0xb005ffff, 0x92069788, 0xbe870b81, 0x8f088382,
+        0x7e000204, 0x7e020205, 0x7e040206, 0x7e060207,
+        0x36000008, 0x4a020281, 0xd54a0002, 0x040a0101,
+        0xd5690003, 0x00020683, 0xf800180f, 0x03020100, 0xbf810000
+    };
+    auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(code), 9);
+    check(p.source.contains("= 1u;") && p.source.contains("= 4294967295u;") &&
+          p.source.contains("= 2139095040u;") && p.source.contains("reverse_bits(1u)") &&
+          p.source.contains("16u & r20") && p.source.contains("1u + r24") &&
+          p.source.contains(" & ") && p.source.contains(" | (~") && p.source.contains("3u * r32"));
+    code[0] = 0xbefc0381; // M0 is not a writable literal SGPR
+    reject(code,9);
+    code[0] = 0xbe840381;
+    code[11] |= 0x8000; // VOP3 clamp on a bit operation
+    reject(code,9);
+    uint32_t pending[]{0xf4280100,0xfa000010,0xbe840380,0xbf8cc07f,0x7e000204,
+                       0xf800180f,0,0xbf810000};
+    reject(pending,9);
+}
+
+static void conversions() {
+    uint32_t code[]{
+        0x7e0002f2, 0x7e024700, 0x7e040f01, 0x7e061101, 0x7e080d02,
+        0x7e0a4504, 0x7e0c42f9, 0x00160605, 0xd5570000, 0x040a0300,
+        0xf800180f, 0x03020100, 0xbf810000
+    };
+    auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9);
+    check(p.source.contains("rint(") && p.source.contains("4294967296.0f ? 0xffffffffu") &&
+          p.source.contains("isnan(") && p.source.contains("0x80000000u") &&
+          p.source.contains("0x7fffffffu") && p.source.contains("float(r8)") &&
+          p.source.contains("ceil(") && p.source.contains("trunc(-as_type<float>(") &&
+          p.source.contains("med3_bits(r0, r4, r8)"));
+    code[7] ^= 1u << 16; // partial SDWA source
+    reject(code,9);
+}
+
+static void pixel_predicates() {
+    uint32_t code[]{0x7e0002f2, 0x7c0600f0, 0x02020080, 0xf800180f, 0x01010101, 0xbf810000};
+    auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9);
+    check(p.source.contains(" <= as_type<float>(r0)) ? r0 : 0u"));
+    std::vector<uint32_t> named{0x7e0002f2,0x7c0600f9,0x068684f0,
+                                0xd5010001,0x00120080,0xf800180f,0x01010101,0xbf810000};
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(named),9).source.contains(" <= as_type<float>(r0)) ? r0 : 0u"));
+    named.insert(named.begin()+3, 0xbe850380); // overwrite high mask word
+    reject(named,9);
+    code[1] = 0xbf800000; // undefined VCC
+    reject(code,9);
+}
+
+static void quad_and_volume() {
+    uint32_t code[]{
+        0xbeea047e,0xbefe0a7e,0x7e0002f2,0x7e0202fa,0xff08f500,
+        0x080202fa,0xff08a000,0xd5540502,0x04020301,
+        0xf09c0110,0x00400000,0xbf8c3f70,0xbefe046a,0xf800180f,0,0xbf810000
+    };
+    auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9);
+    check(p.samples.size() == 1 && p.samples[0].volume && p.source.contains("texture3d<float>") &&
+          p.source.contains("float3(") && p.source.contains("thread_index_in_quadgroup") &&
+          p.source.contains("quad_shuffle(r8") && p.source.contains("fmax(fmax(abs("));
+    code[4] ^= 1u << 24; // disabled bank
+    reject(code,9);
+    code[4] ^= 1u << 24;
+    code[9] = 0xf0900110; // explicit LOD additionally needs v3
+    reject(code,9);
+}
+
+static void user_data() {
+    uint32_t code[]{0xf4280100,0xfa000010,0xbf8cc07f,0x7e000201,0xf800180f,0,0xbf810000};
+    auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9);
+    check(p.user_words == 2 && p.reads.size() == 1 && p.user_slot != p.reads[0].slot &&
+          p.source.contains("user_data[1]"));
+    code[3] = 0x7e000220; // s32 is outside the direct user bank
+    reject(code,9);
+    code[3] = 0x7e000204; // s4 has been loaded
+    p = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9);
+    check(!p.user_words && p.source.contains("b0[4]"));
+    uint32_t interp[]{0xbefc0320,0x7e00021f,0xf800180f,0,0xbf810000};
+    p = pixel_msl(RdnaInstructionDecoder{}.Decode(interp),9);
+    check(p.m0 == 32 && p.user_words == 32);
+    interp[0] = 0xbefc031f; // s31 holds system data
+    reject(interp,9);
+}
+
 int main() {
+    user_data();
+    scalar_and_vector_bits();
+    conversions();
+    pixel_predicates();
+    quad_and_volume();
     scaled_arithmetic();
     float_forms();
     arithmetic();

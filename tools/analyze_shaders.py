@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline PS5 shader inventory using the project's extractor, AnyPS5 frontend and direct Metal translators.
 
-Inputs may be an explicit .ffpfsc image or eboot.bin with embedded graphics,
+Inputs may be an explicit .ffpfsc image, eboot.bin or .ps5s resource snapshot,
 directories of shaders, supported UE4 v9 .pak files, a
 GlobalShaderCache-SF_PS5.bin, or stage-labelled RDNA files (pixel-*.bin,
 primitive-*.bin, vertex-*.bin and compute-*.bin). No guest code is run.
@@ -112,8 +112,10 @@ def candidates(inputs, forced_stage):
             kind = file_kind(path)
             if path.name == "eboot.bin" or path.suffix.lower() == ".ffpfsc":
                 kind = "embedded"
+            elif path.suffix.lower() == ".ps5s":
+                kind = "submission"
             if forced_stage:
-                if kind in ("pak", "cache", "embedded") or path.name.lower() == "eboot.bin":
+                if kind in ("pak", "cache", "embedded", "submission") or path.name.lower() == "eboot.bin":
                     raise ValueError("--stage is for raw RDNA shader files only")
                 kind = forced_stage
             if path.resolve() not in seen:
@@ -159,13 +161,52 @@ def embedded(path, args):
     stream = io.BytesIO(result.stdout)
     while line := stream.readline(160):
         stage, layout, header, code, size = line.decode("ascii").split()
-        if (stage not in STAGES or layout not in ("embedded_elf", "paired_tables")
+        if (stage not in (*STAGES, "gs_front", "gs_back")
+                or layout not in ("embedded_elf", "paired_tables", "inline_program")
                 or not 0 < int(size) <= MAX_SHADER or not header.isdigit() or not code.isdigit()):
             raise ValueError("Invalid embedded allocation descriptor")
         payload = stream.read(int(size))
         if len(payload) != int(size):
             raise ValueError("Truncated embedded allocation")
         yield stage, "", payload, layout, int(header), int(code)
+
+
+def submission(path):
+    """Use only exact relocated header/code resource pairs in a verified PS5S snapshot."""
+    gpu = load_module(HERE / "analyze_gpu_submission.py")
+    data = read_small(path, gpu.MAX_BYTES)
+    _, _, _, resources = gpu.decode(data)
+    spans = {lo: (hi-lo, pos) for lo, hi, pos in resources}
+    stages = (("compute", 0x20c), ("pixel", 8), ("primitive", 0xc8))
+    rows = []
+    for address, (size, pos) in spans.items():
+        if size < 96 or data[pos:pos+8] != struct.pack("<II", 0x34333231, 24):
+            continue
+        stage, count = data[pos+90], data[pos+92]
+        length, n = struct.unpack_from("<II", data, pos+64)
+        code, = struct.unpack_from("<Q", data, pos+16)
+        sh, = struct.unpack_from("<Q", data, pos+32)
+        offset = sh - address
+        if (stage >= len(stages) or not address or address % 8 or length != size or size % 8
+                or size > 65536 or not code or code % 256 or code >= 1 << 48
+                or not 0 < n <= MAX_SHADER or n % 16 or count < 2 or offset % 4
+                or not 96 <= offset <= size - count*8):
+            raise ValueError("Invalid captured shader header")
+        name, reg = stages[stage]
+        pairs = list(struct.iter_unpack("<II", data[pos+offset:pos+offset+8*count]))
+        matches = [i for i, (r, _) in enumerate(pairs) if r in (reg, reg+1)]
+        if (len(matches) != 2 or matches[1] != matches[0]+1
+                or pairs[matches[0]] != (reg, (code >> 8) & 0xffffffff)
+                or pairs[matches[1]][0] != reg+1 or pairs[matches[1]][1] & 255 != code >> 40):
+            raise ValueError("Captured shader register pair does not match its code address")
+        if code not in spans or spans[code][0] != n:
+            raise ValueError("Missing or incomplete captured shader code")
+        start = spans[code][1]
+        body = memoryview(data)[start:start+n]
+        if not any(word == 0xbf810000 for word, in struct.iter_unpack("<I", body)):
+            raise ValueError("Missing captured shader end marker")
+        rows.append((name, "", body, "submission", pos, start))
+    return rows
 
 
 def discover(args, folder):
@@ -179,6 +220,8 @@ def discover(args, folder):
                 if not args.probe.is_file() or not os.access(args.probe, os.X_OK):
                     raise ValueError(NO_PROBE)
                 items = embedded(path, args)
+            elif kind == "submission":
+                items = submission(path)
             elif kind in ("pak", "cache"):
                 if extractor is None:
                     extractor = load_extractor(args.repo)
@@ -206,7 +249,9 @@ def discover(args, folder):
                     shaders[key] = Shader(sid, stage, digest, len(code), dest)
                 shader = shaders[key]
                 shader.refs += 1
-                records.append((tag, offset, shader.id, stage, len(code), digest, layout, header_pos, code_pos))
+                positions = (("", "", header_pos, code_pos) if kind == "submission" else
+                             (header_pos, code_pos, "", ""))
+                records.append((tag, offset, shader.id, stage, len(code), digest, layout, *positions))
             if len(records) == before:
                 note = "No recognized shader records"
         except (ValueError, OSError, ImportError, struct.error, KeyError, AttributeError) as exc:
@@ -220,6 +265,10 @@ def classify(phase, op, mentioned, detail):
     reason = detail.lower()
     if phase == "metal":
         return "metal_compilation"
+    if (phase in ("ir32", "ir64") and op == "SSwappcB64" and
+            "computed/data-dependent s_swappc_b64 call target" in reason and
+            "not statically resolvable" in reason):
+        return "unresolved_call_target"
     if re.search(r"unsupported (?:[\w-]+ ){0,4}(?:operand|modifier)\b|invalid operand kind", reason):
         return "unsupported_operand"
     if phase == "decode":
@@ -249,6 +298,10 @@ def parse_probe(stdout, batch):
         kind, name, *fields = parts
         if kind == "END" and not fields:
             complete.add(name)
+        elif kind == "B" and len(fields) == 2 and lookup[name].stage == "pixel":
+            if not all(n.isdigit() and int(n) <= limit for n, limit in zip(fields, (32, 16))):
+                raise ValueError("Invalid pixel binding requirements")
+            rows[name].append((kind, fields))
         elif kind == "I" and len(fields) == 4:
             if not fields[3].isdigit() or int(fields[3]) < 1:
                 raise ValueError("invalid instruction count")
@@ -265,6 +318,11 @@ def parse_probe(stdout, batch):
     for name, shader in lookup.items():
         checks, values, events, forms = {}, {}, [], Counter()
         for kind, fields in rows[name]:
+            if kind == "B":
+                if "user_words" in values:
+                    raise ValueError("Duplicate pixel binding requirements")
+                values["user_words"], values["volume_textures"] = map(int, fields)
+                continue
             if kind == "I":
                 family, op, shape, quantity = fields
                 forms[(family, op, shape)] += int(quantity)
@@ -343,11 +401,13 @@ def file_hash(path):
 def write_report(root, args, shaders, sources, records):
     write_csv(root, "sources.csv", ("source", "type", "records", "status", "detail"), sources)
     write_csv(root, "records.csv", ("source", "cache_record_offset", "shader_id", "stage",
-                                    "bytes", "sha256", "layout", "eboot_header_offset", "eboot_code_offset"), records)
+                                    "bytes", "sha256", "layout", "eboot_header_offset", "eboot_code_offset",
+                                    "submission_header_offset", "submission_code_offset"), records)
     write_csv(root, "shaders.csv", ("shader_id", "stage", "sha256", "bytes", "records",
-              *CHECKS, "instructions", "ir32_blocks", "ir64_blocks", "export_mode"),
+              *CHECKS, "instructions", "ir32_blocks", "ir64_blocks", "export_mode", "user_words", "volume_textures"),
               ((s.id, s.stage, s.digest, s.size, s.refs, *(s.checks[c] for c in CHECKS),
-                *(s.values.get(c, "") for c in ("decode", "ir32", "ir64", "direct_msl"))) for s in shaders))
+                *(s.values.get(c, "") for c in ("decode", "ir32", "ir64", "direct_msl",
+                                               "user_words", "volume_textures"))) for s in shaders))
 
     totals, affected, record_totals = Counter(), Counter(), Counter()
     for s in shaders:
@@ -407,11 +467,14 @@ def write_report(root, args, shaders, sources, records):
         decoded_instructions=sum(totals.values()), decoded_instruction_forms=len(totals),
         rejection_signatures=len(grouped), rejection_opcode_groups=len(opcode_groups),
         checks=states, report_rows={k:len(rows) for k,rows in views.items()},
+        shaders_requiring_volume_binding=sum(bool(s.values.get("volume_textures")) for s in shaders),
         unique_shaders_with_failures=len({e[0] for e in events if e[2] != "probe"}),
         limitations=[
-            "Discovery covers recognized raw files, unencrypted UE4 v9 global graphics caches, embedded AMDGPU ELF and supported AGC tables. Other layouts and runtime shaders can be missed.",
+            "Discovery covers recognized raw files, PS5S resource pairs, UE4 v9 global caches, embedded AMDGPU ELF and supported AGC tables or inline records. Other layouts and runtime shaders can be missed.",
             "Identity is (stage, SHA-256 of allocation bytes). Header and draw-time bindings are outside this diagnostic.",
             "IR uses default inputs for both wave sizes. Primitive is tested as vertex with user-data base 8. The separate direct MSL path tests pixel and vertex shaders only.",
+            "Split geometry front and back halves are decoded separately. Neither is a standalone program for IR or Metal.",
+            "Archive replay requires initialized user words and cannot bind 3D textures. Metal function creation alone does not check these requirements.",
             "Each backend may stop at its first failure per shader. Diagnostic views overlap. Source-mention hints are candidates, not proven opcode failures.",
             "Blocked means an earlier phase failed. Unavailable means no Metal device. A compiled function does not verify rendering."
         ])

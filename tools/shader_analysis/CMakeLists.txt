@@ -55,4 +55,11 @@ if(BUILD_TESTING)
   add_test(NAME gpu.shader_probe COMMAND "${CMAKE_COMMAND}" -E env
     "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
     "${EMULATOR_ROOT}/tools/test_analyze_shaders.py")
+  foreach(component bindings vertex pixel)
+    set(test_target archive_${component}_test)
+    add_executable(${test_target} "${direct}/${test_target}.cpp")
+    target_include_directories(${test_target} PRIVATE "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include")
+    target_link_libraries(${test_target} PRIVATE frontend)
+    add_test(NAME gpu.archive_${component} COMMAND ${test_target})
+  endforeach()
 endif()

@@ -31,6 +31,7 @@ struct DescriptorRef {
 
 struct Sample {
     DescriptorRef image, sampler;
+    bool volume = false;
     bool operator==(const Sample&) const = default;
 };
 
@@ -42,6 +43,7 @@ struct MetalStage {
     bool flat = false;
     bool position = false; // v2:v3 are float pixel XY; verify the input ABI
     std::vector<Sample> samples; // index == Metal texture and sampler slot
+    unsigned user_words{}, user_slot{}; // unmodified pixel user-data prefix
 };
 
 // Symbolic scalar memory for immediate-offset SMEM instructions. The stage
@@ -60,6 +62,11 @@ class ScalarMemory {
     }
 public:
     explicit ScalarMemory(unsigned user_base) : first(user_base) { check(first == 0 || first == 8); }
+    // The system SGPR following a full 32-word user bank is still a
+    // valid interpolation input. It must never become direct user data.
+    bool interpolation_input(unsigned reg) const {
+        return first == 0 && reg <= 32 && regs[reg].load == -1;
+    }
     bool direct(unsigned reg, unsigned count) const {
         if (reg < first || count > 32 || reg > first + 32 - count) return false;
         for (unsigned j = 0; j < count; ++j)

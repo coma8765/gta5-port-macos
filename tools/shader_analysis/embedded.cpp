@@ -7,6 +7,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <set>
 #include <string_view>
 
 namespace {
@@ -22,28 +23,47 @@ bool agc(View v) {
     return v.data.size() >= 96 && v.get<U32>(0) == 0x34333231 && v.get<U32>(4) == 24;
 }
 
+// AGC binary type, then the expected first SH register. Graphics halves
+// are only accepted in independently named ELF sections, for decode only.
+struct Stage { std::string_view name; U32 reg; };
+constexpr std::array<Stage, 7> stages{{
+    {"compute", 0x20c}, {"pixel", 8}, {"primitive", 0xc8}, {},
+    {"gs_front", 0x8a}, {}, {"gs_back", 0xc8}
+}};
+
 struct Programs {
     const View file;
     size_t total = 0;
     std::map<size_t, std::pair<std::string_view, View>> rows;
 
     void add(std::string_view layout, View header, View code) {
-        constexpr std::array<U32, 3> registers{0x20c, 8, 0xc8};
         require(agc(header) && !header.get<U64>(16) && header.data.size() % 8 == 0 &&
                 header.get<U32>(64) == header.data.size() && code.data.size() == header.get<U32>(68) &&
                 !code.data.empty() && code.data.size() <= 524288 && code.data.size() % 16 == 0,
                 "inconsistent shader allocation");
         const auto type = header.data[90], count = header.data[92];
         const auto rel = header.get<U64>(32);
-        require(type < registers.size() && count >= 2 && rel >= 64 && rel <= header.data.size() - 32,
+        require(type < stages.size() && !stages[type].name.empty() &&
+                (type < 3 || layout == "embedded_elf") &&
+                count >= 2 && rel >= 64 && rel <= header.data.size() - 32,
                 "unsupported shader registration");
         const auto pairs = header.slice(32 + rel, 8 * count);
-        const auto lo = registers[type];
-        require(pairs.get<U32>(0) == lo && !pairs.get<U32>(4) && pairs.get<U32>(8) == lo+1 &&
-                !pairs.get<U32>(12), "unsupported program register pair or entry offset");
+        const auto lo = stages[type].reg;
+        // A GS front starts with RSRC1/2 and transfers to the back half
+        // using the S6 handoff recognized by AnyPS5 ShaderFusion.
+        const bool front = type == 4;
+        require(pairs.get<U32>(0) == lo && pairs.get<U32>(8) == lo+1 &&
+                (front || (!pairs.get<U32>(4) && !pairs.get<U32>(12))),
+                "unsupported program register pair or entry offset");
         bool end = false;
-        for (size_t i = 0; i < code.data.size(); i += 4)
-            if (code.get<U32>(i) == 0xbf810000) end = true;
+        for (size_t i = 0; i < code.data.size(); i += 4) {
+            const auto op = code.get<U32>(i);
+            if (front ? ((op == 0xbefd2106 || op == 0xbe802006) && i+4 < code.data.size() &&
+                         code.get<U32>(i+4) == 0xbf9f0000) : op == 0xbf810000) {
+                end = true;
+                break;
+            }
+        }
         require(end, "missing end marker");
         total += code.data.size();
         const size_t offset = header.data.data() - file.data.data();
@@ -87,17 +107,21 @@ struct Programs {
         // This layout puts the header array at segment start. The next
         // relative pointer identifies a separate 256-byte aligned code array.
         if (!agc(segment)) return;
-        size_t start = 0;
+        // Distinct references may repeat the same pair, or also point at
+        // the exact end of the padded array. Verify that endpoint below.
+        std::set<size_t> offsets;
         for (const auto& [target, value] : relocations) {
             if (value != address || target > UINT64_MAX-8) continue;
             const auto next = relocations.find(target+8);
             if (next == relocations.end() || next->second <= address ||
                 next->second-address >= segment.data.size()) continue;
-            require(!start, "ambiguous shader tables");
-            start = next->second-address;
+            offsets.insert(next->second-address);
+            require(offsets.size() <= 2, "ambiguous shader tables");
         }
-        require(start && start % 256 == 0, "missing shader code table");
+        require(!offsets.empty() && *offsets.begin() % 256 == 0, "missing shader code table");
+        const auto start = *offsets.begin();
         size_t pos = 0, cursor = start;
+        std::optional<uint8_t> fill;
         while (pos < start) {
             const auto head = segment.slice(pos, start-pos);
             if (!agc(head)) {
@@ -111,10 +135,18 @@ struct Programs {
             cursor += size;
             const bool more = agc(segment.slice(pos, start-pos));
             const auto pad = segment.slice(cursor, (256 - (size % 256)) % 256);
-            require(std::ranges::all_of(pad.data, [more](auto b){ return b == (more ? 0xcc : 0); }),
+            // Interior alignment gaps use one fill convention throughout
+            // a table. The final gap must always be zero-filled.
+            if (more && !pad.data.empty() && !fill) {
+                fill = pad.data.front();
+                require(*fill == 0 || *fill == 0xcc, "unexpected shader code padding");
+            }
+            const auto expected = more ? fill.value_or(0) : 0;
+            require(std::ranges::all_of(pad.data, [expected](auto b){ return b == expected; }),
                     "unexpected shader code padding");
             cursor += pad.data.size();
         }
+        require(offsets.size() == 1 || *offsets.rbegin() == cursor, "ambiguous shader tables");
     }
 
     void scan() {
@@ -127,6 +159,17 @@ struct Programs {
             auto segment = file.slice(seg.offset, seg.filesz);
             tables(segment, seg.vaddr, relocations);
             std::string_view bytes(reinterpret_cast<const char*>(segment.data.data()), seg.filesz);
+            // Tagged inline records can start at any byte. Both lengths
+            // must agree with the AGC header and fit in the same segment.
+            constexpr std::string_view tag{"sgaProg\0", 8};
+            for (size_t i = 0; (i = bytes.find(tag, i)) != bytes.npos; i += tag.size()) {
+                if (bytes.size()-i < 16) continue;
+                const auto payload = segment.slice(i+16, bytes.size()-i-16);
+                if (!agc(payload)) continue;
+                const auto h = segment.get<U32>(i+8), n = segment.get<U32>(i+12);
+                add("inline_program", payload.slice(0, h), payload.slice(h, n));
+                i += 8 + size_t(h) + n;
+            }
             for (size_t i = 0; (i = bytes.find("\x7f" "ELF", i)) != bytes.npos; i += 4) {
                 auto image = segment.slice(i, seg.filesz-i);
                 if (image.data.size() >= 64 && image.get<uint16_t>(18) == 224) elf(image);
@@ -144,10 +187,9 @@ void scan_embedded(const std::filesystem::path& path) {
     Programs programs{View{bytes}};
     programs.scan();
     // Length-prefixed private pipe to the driver. No executable or shader dump on disk.
-    constexpr std::array stages{"compute", "pixel", "primitive"};
     for (const auto& [h, row] : programs.rows) {
         const auto& [layout, body] = row;
-        std::cout << stages[bytes[h+90]] << ' ' << layout << ' ' << h << ' '
+        std::cout << stages[bytes[h+90]].name << ' ' << layout << ' ' << h << ' '
                   << body.data.data()-bytes.data() << ' ' << body.data.size() << '\n';
         std::cout.write(reinterpret_cast<const char*>(body.data.data()), body.data.size());
     }

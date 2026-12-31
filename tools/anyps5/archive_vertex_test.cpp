@@ -60,6 +60,15 @@ void reject(Code code, unsigned offset, Word change) {
 int main() try {
     auto code = fixture(9, 7);
     auto src = translate(code);
+    auto delayed = code;
+    delayed.insert(delayed.begin(), {0xbf80000f, 0x7e000000});
+    if (translate(delayed) != src) throw std::runtime_error("NOP changed vertex output");
+    reject(delayed, 0, 16); // reserved wait count
+    reject(delayed, 1, 1);  // noncanonical V_NOP
+    auto left = code;
+    left[15] = 0x340e0a82; // v7 = v5 << 2
+    if (!translate(left).contains("id << (2u & 31u)"))
+        throw std::runtime_error("vertex shift mismatch");
     if (src != translate(fixture(14, 7)) || src == translate(fixture(9, 3)) ||
         !src.contains("7u & id") || !src.contains("id >> (3u & 31u)") ||
         !src.contains("as_type<float>(1073741824u) * as_type<float>(r2)") ||
