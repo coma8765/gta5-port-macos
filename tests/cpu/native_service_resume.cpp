@@ -336,6 +336,12 @@ int main(int argc, char** argv) try {
                           Test::finite_deadline, Test::stop_at_ret, Test::resume_disabled,
                           Test::checked_prefix, Test::unprepared})
             compiled_service::compare(test);
+        for (auto test : {Test::normal, Test::missing, Test::redirected, Test::after_cancel,
+                          Test::before_cancel, Test::short_budget, Test::exhausted, Test::bad_slot,
+                          Test::bad_stub, Test::stack_fence, Test::slot_fence, Test::checked_prefix})
+            compiled_service::compare(test, 0x3fa00000, true);
+        for (auto bits : {0x80000000u, 0x7f800000u, 0x7fc01234u})
+            compiled_service::compare(Test::normal, bits, true);
         compiled_service::continuation_placement();
         return 0;
 #else

@@ -198,7 +198,8 @@ class Session {
     services::ThreadPad thread_pad;
     friend class ThreadWaits;
     Event dispatch_impl(std::span<const Trap>, uint64_t stop, const Event* checked_return,
-                        class ServiceIndex*, NativeScalarCalls*, ThreadWaits* timed);
+                        class ServiceIndex*, NativeScalarCalls*, ThreadWaits* timed,
+                        cpu::NativeScalarService* scoped = nullptr);
     void suspend(unsigned thread);
     void replace_thread(unsigned from, unsigned to);
     bool launching() const { return !joined_worker && waits.handoff_child.has_value(); }
@@ -232,6 +233,8 @@ class Session {
 
 public:
     ThreadWaits waits{*this};
+    // Optional per-slot attribution of the existing measured engine intervals.
+    std::function<void(unsigned, std::chrono::steady_clock::duration)> engine_interval;
     WorkerEvidence* worker_evidence{}; // Borrowed for one validation pass only.
     bool runnable_thread(unsigned id) const { return std::ranges::find(runnable, id) != runnable.end(); }
     // The launch owns this flag through the last dispatch. Never archive it.

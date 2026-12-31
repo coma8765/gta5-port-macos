@@ -1,5 +1,6 @@
 """Link the production owner tables on synthetic images and read the C++ view."""
 from pathlib import Path
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -11,6 +12,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import arm_entries
 import arm_native
 import arm_prebuild as pre
+import arm_spans
 import linked_program
 import native_graph
 from arm_static import discover
@@ -29,6 +31,7 @@ DEFINITIONS
 }
 int main() {
     using namespace ps5::cpu::arm_native;
+    TABLE_CHECKS
     constexpr Program program{spans, entries};
     Machine machine{};
     constexpr unsigned target_ids[] = {TARGET_IDS};
@@ -59,6 +62,7 @@ class LinkedSpans(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         libraries, self.expected, self.rows = [], [], []
+        self.heads = {}
         for index, (base, raw) in enumerate(images):
             directory = root / 'libraries' / str(index) if index else root
             directory.mkdir(parents=True, exist_ok=True)
@@ -73,6 +77,7 @@ class LinkedSpans(unittest.TestCase):
             blocks, spans, _ = arm_native.inventory(rows, len(rows), allow_empty=bool(index))
             graphs = native_graph.select_static(blocks, spans, arm_native.continuations(blocks), base)
             compact = pre.compact_heads(blocks, graphs)
+            self.heads[base] = [f'r{base}' if pc in compact else f'b{pc}' for pc in blocks]
             for head, seq in blocks.items():
                 for i, *_ in seq:
                     target = f'r{base}' if head in compact or i.address != head else f'b{head}'
@@ -85,6 +90,7 @@ class LinkedSpans(unittest.TestCase):
         headers, payloads, digest = pre.generate_images(
             root / 'program.hpp', root / 'image', main, main, False, (), {}, libraries)
         self.assertEqual(pre.digest(root / 'entries.o'), digest)
+        self.assertEqual(sum(p.count for p in payloads), len(self.expected))
         self.assertFalse(list(root.rglob('entries.inc')))
         for path in root.rglob('program.hpp'):
             self.assertNotIn('static constexpr uint8_t', path.read_text())
@@ -107,8 +113,57 @@ class LinkedSpans(unittest.TestCase):
         targets = {name: i for i, name in enumerate(sorted({name for _, name in rows}), 1)}
         definitions = [f'PS5_ARM_BLOCK void {name}(Machine&) {{ called = {i}; }}'
                        for name, i in targets.items()]
+        # Link the generated definition separately from its declaration.
+        # The ordinary functions are replaced by the typed stubs above.
+        tables, checks = [], []
+        for payload in payloads:
+            unit = (payload.directory / 'image0.hpp').read_text()
+            steps = (payload.directory / 'image1.hpp').read_text()
+            resume = payload.directory / 'resumes.hpp'
+            if not resume.exists():
+                self.assertNotIn('extern constexpr Block ', unit)
+                self.assertNotIn('(*steps[]', steps)
+                continue
+            heads = self.heads[payload.base]
+            symbol = f'ps5_r{payload.base}_heads'
+            declaration = f'extern const Block {symbol}[{len(heads)}];'
+            handler = resume.read_text()
+            self.assertIn(declaration, handler)
+            self.assertIn(f'static constexpr auto& heads = {symbol};', handler)
+            self.assertNotIn('Block heads[]', handler)
+            definitions.append(declaration)
+            tables.append(f'#include "{payload.directory.relative_to(root)}/shared.hpp"')
+            definition = unit[unit.index('extern constexpr Block '):]
+            self.assertEqual(definition.splitlines(), [f'extern constexpr Block {symbol}[] = {{',
+                                                       *(f'  {target},' for target in heads), '};'])
+            tables.append(definition)
+            for i, target in enumerate(heads):
+                checks.append(f'if ({symbol}[{i}] != {target}) return 6;')
+
+            # Resolve the ordinal used by each packed site to the matching
+            # step function in this image, even for identical libraries.
+            sites = (payload.directory / 'sites.bin').read_bytes()
+            ordinals = {row[2] for row in struct.iter_unpack('<IIII', sites)}
+            self.assertEqual(ordinals, set(range(len(ordinals))))
+            ns = f'ps5_r{payload.base}_continuations'
+            declaration = f'extern Block (*const steps[{len(ordinals)}])(Machine&, unsigned);'
+            self.assertIn(f'namespace {ns} {{', handler)
+            self.assertIn(declaration, handler)
+            self.assertNotIn('(*steps[]', handler)
+            tables.append(steps[steps.index(f'namespace {ns} {{'):])
+            definitions.extend([f'namespace {ns} {{', declaration])
+            for i in sorted(ordinals):
+                self.assertIn(f'\nBlock step{i}(Machine& m, unsigned pos) {{', handler)
+                definitions.append(f'Block step{i}(Machine&, unsigned) {{ return nullptr; }}')
+                checks.append(f'if ({ns}::steps[{i}] != {ns}::step{i}) return 7;')
+            definitions.append('}')
+        if tables:
+            (root / 'tables.cpp').write_text('#include "arm_native.hpp"\nnamespace ps5::cpu::arm_native {\n'
+                                            + '\n'.join(tables) + '\n}\n')
+            objects.append(root / 'tables.cpp')
         expected = ', '.join(f'{{{pc}ULL, {name}}}' for pc, name in rows)
         source = PROBE.replace('PAYLOAD_POINTERS', pointers).replace('EXPECTED_ROWS', expected)
+        source = source.replace('TABLE_CHECKS', '\n'.join(checks))
         source = source.replace('TARGET_IDS', ', '.join(str(targets[name]) for _, name in rows))
         (root / 'read.cpp').write_text(source.replace('DEFINITIONS', '\n'.join(definitions)))
         compile_args = [*compiler, '-std=c++20', '-O3', '-I', ROOT / 'src/cpu', '-I', ROOT / 'include']
@@ -167,6 +222,29 @@ class LinkedSpans(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'differs at entries'):
                     control(self.expected, bad)
         return payloads
+
+    def test_large_constant_span_table(self):
+        # Apple Clang 21 exhausts its default constexpr budget at row 174,763.
+        # Compile an actual constant initializer, without depending on failure
+        # or diagnostic wording in other compiler versions.
+        count = 180_000
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+            with (root / 'large.cpp').open('w') as out:
+                print('#include "arm_native.hpp"', file=out)
+                print('using namespace ps5::cpu::arm_native;', file=out)
+                print(f'extern "C" const uint8_t ps5_spans_4096[{count}];', file=out)
+                print('static constexpr Span spans[] = {', file=out)
+                for i in range(count):
+                    print(f'  {{{4096 + 2*i}ULL, {{ps5_spans_4096+{i}, 1}}}},', file=out)
+                print('};', file=out)
+                print(f'static_assert(spans[{count-1}].bytes.data() == ps5_spans_4096+{count-1});', file=out)
+                print('const Span* get() { return spans; }', file=out)
+            subprocess.run(['/usr/bin/c++', '-isysroot', sdk, '-std=c++20', '-O3',
+                            '-I', ROOT / 'src/cpu', '-I', ROOT / 'include',
+                            '-c', 'large.cpp', '-o', 'large.o', *arm_spans.owner_flags(count)],
+                           cwd=root, check=True)
 
     def test_gaps_and_no_resume(self):
         payload, = self.check_link([(4096, bytes.fromhex('eb 02 cc cc c3'))])

@@ -29,7 +29,7 @@ using Block = void (PS5_ARM_BLOCK *)(Machine&);
 struct Entry { uint64_t pc; Block run; };
 
 // Index by guest page for both data and stack misses. A slot is only
-// a hint. Window::access still checks the full range, epoch and rights.
+// a hint. Window checks the full range, epoch and rights.
 template<size_t Count>
 class WindowTable {
     std::array<FexMemory::Window, Count> slots;
@@ -39,8 +39,33 @@ public:
     }
 };
 
-// Static blocks can keep grants 128 pages apart without displacing each other.
-using WindowCache = WindowTable<256>;
+// Static data accesses can use one spare slot on a conflict. Stack
+// misses still select a single window to borrow its writable range.
+class WindowCache : public WindowTable<256> {
+    using Window = FexMemory::Window;
+    template<bool Write>
+    [[gnu::noinline]] uint8_t* resolve(FexMemory& memory, uint64_t address, unsigned width,
+                                       uint64_t* refills) {
+        auto& primary = select(address);
+        if (primary.current(memory)) {
+            // XOR the low page byte with an odd displacement. Its upper
+            // seven bits come from the next page byte, so 256-page strides
+            // spread out without ever selecting the primary itself.
+            auto& other = select(address ^ ((address >> 7) | (1ULL << 12)));
+            if (auto* p = other.probe<Write>(memory, address, width)) return p;
+            // Never displace an unrelated live grant in the alternate.
+            if (!other.current(memory)) return other.miss<Write>(memory, address, width, refills);
+        }
+        return primary.miss<Write>(memory, address, width, refills);
+    }
+public:
+    template<bool Write>
+    [[nodiscard]] uint8_t* access(FexMemory& memory, uint64_t address, unsigned width,
+                                  uint64_t* refills=nullptr) {
+        if (auto* p = select(address).probe<Write>(memory, address, width)) return p;
+        return resolve<Write>(memory, address, width, refills);
+    }
+};
 
 // Trusted bindings for a linked program. Entry and span ordinals are
 // their indices in these tables. Machine is private to this adapter.

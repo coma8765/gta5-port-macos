@@ -269,7 +269,8 @@ Event ThreadWaits::resume_timer() {
     return std::move(pending.event);
 }
 
-Event ThreadWaits::next_impl(std::span<const Trap> traps, ServiceIndex* index) {
+Event ThreadWaits::next_impl(std::span<const Trap> traps, ServiceIndex* index,
+                             cpu::NativeScalarService* scoped) {
     for (;;) {
         if (session.cancelled()) throw std::runtime_error("cancelled");
         if (timers.empty()) break;
@@ -287,7 +288,10 @@ Event ThreadWaits::next_impl(std::span<const Trap> traps, ServiceIndex* index) {
     saved_caller.reset();
     if (!retries) {
         if (!session.has_runnable()) throw std::runtime_error("scoped_workers_blocked");
-        return session.dispatch_impl(traps, 0, nullptr, index, nullptr, timers.empty() ? nullptr : this);
+        // An ordinary completion can wake or retry a pending import.
+        if (handoff_child || !waiting.empty() || !sleeping.empty() || !queue_waits.empty() || !timers.empty())
+            scoped = nullptr;
+        return session.dispatch_impl(traps, 0, nullptr, index, nullptr, timers.empty() ? nullptr : this, scoped);
     }
     --retries;
     auto pending = resume_front();
@@ -318,7 +322,8 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
 }
 
 Event Session::dispatch_impl(std::span<const Trap> allowed, uint64_t stop, const Event* checked_return,
-                             ServiceIndex* index, [[maybe_unused]] NativeScalarCalls* scalar, ThreadWaits* timed) {
+                             ServiceIndex* index, [[maybe_unused]] NativeScalarCalls* scalar, ThreadWaits* timed,
+                             [[maybe_unused]] cpu::NativeScalarService* scoped) {
 #ifdef PS5_ARM_OUTER_CLOCK
     OuterClock::Scope dispatch_scope(OuterClock::dispatch, checked_return
         ? OuterClock::Kind::checked : OuterClock::Kind::regular);
@@ -330,6 +335,9 @@ Event Session::dispatch_impl(std::span<const Trap> allowed, uint64_t stop, const
     if (scalar && (checked_return || !fast_service_ret || runnable.size() != 1 ||
                    !trace_counts.empty() || scalar_trace || scoped_slice_sequence))
         scalar = nullptr;
+    if (scoped && (!scoped->scoped || runnable.size() != 1 || !trace_counts.empty() ||
+                   scalar_trace || scoped_slice_sequence || worker_evidence))
+        scoped = nullptr;
 #endif
     for (;;) {
         auto thread = runnable[next];
@@ -361,6 +369,14 @@ Event Session::dispatch_impl(std::span<const Trap> allowed, uint64_t stop, const
         auto exit = [&] {
             if (fast) return std::move(*fast);
 #ifdef PS5_ARM_NATIVE_SERVICES
+            if (scoped) {
+                // The scoped C3 and caller share one quantum. Reserve that
+                // quantum before allowing any irreversible provider effect.
+                scoped->max_calls = std::min<uint64_t>(scoped->max_calls, max_ticks - elapsed);
+                if (scoped->max_calls)
+                    if (auto* native = cpu::native_service_text(engine))
+                        return native->run_with_scalar(thread, quantum, deadline, stop, *scoped);
+            }
             if (scalar) {
                 auto& request = scalar->request;
                 // Each trap ends its quantum. Reserve both the checked RET and
@@ -376,6 +392,7 @@ Event Session::dispatch_impl(std::span<const Trap> allowed, uint64_t stop, const
         if (measured_engine_time) {
             const auto finished = Clock::now();
             *measured_engine_time += finished - started;
+            if (engine_interval) engine_interval(thread, finished - started);
 #ifdef PS5_ARM_OUTER_CLOCK
             engine_scope.finish(OuterClock::ns(finished), fast.has_value());
 #endif
@@ -384,6 +401,15 @@ Event Session::dispatch_impl(std::span<const Trap> allowed, uint64_t stop, const
         last_state = exit.state;
         if (fast) ++fast_service_returns;
 #ifdef PS5_ARM_NATIVE_SERVICES
+        if (scoped) {
+            if (scoped->completed + bool(scoped->pending_ret) > scoped->max_calls)
+                throw std::logic_error("invalid_scalar_budget");
+            elapsed += scoped->completed;
+            // The provider committed before the return check failed. Let
+            // the owner finish validation at C3 even on deadline expiry.
+            if (scoped->pending_ret) return {thread, std::move(exit)};
+            scoped = nullptr; // never replay a receipt on a budget retry
+        }
         if (scalar && (scalar->request.completed || scalar->request.pending_ret)) {
             const auto& request = scalar->request;
             if (request.completed > request.max_calls ||

@@ -315,8 +315,13 @@ def static_providers(callbacks, tables, frames):
     import arm_tables
     from arm_pointers import pointers
     from arm_switches import StrictSwitches
-    slots = {int(slot): reg for slot, reg in
-             (line.split() for line in callbacks.read_text().splitlines())}
+    slots = {}
+    for line in callbacks.read_text(encoding='ascii').splitlines():
+        address, kind = line.split()
+        slot = int(address)
+        if not 0 <= slot <= (1 << 64) - 8 or slot in slots:
+            raise ValueError('invalid callback slot')
+        slots[slot] = kind
     readonly = tuple(arm_tables.ranges(tables.read_bytes()))
     providers = (pointers(slots), partial(arm_tables.targets, readonly=readonly))
     if frames and readonly:
@@ -519,6 +524,7 @@ def compile_headers(headers, compile_unit, result):
 
 
 def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames, libraries, audit=None):
+    import arm_spans
     compile_args, link, macro = args
     header, worker = stage / 'program.hpp', stage / 'ps5_live'
     start = time.monotonic_ns()
@@ -542,6 +548,8 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
         command = compile_args.copy()
         command[command.index(macro)] = f'-DPS5_ARM_NATIVE_HEADER="{path}"'
         command[command.index('-o') + 1] = str(path.with_suffix('.o'))
+        if path == header:
+            command.extend(arm_spans.owner_flags(sum(p.count for p in span_data)))
         begin = time.monotonic_ns()
         compile_source(command, build)
         return elapsed(begin)

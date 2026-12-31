@@ -44,8 +44,8 @@ struct Outputs {
 
 std::string callbacks_for(const ps5::loader::Mapping& image, const ps5::loader::NativeImports& imports) {
     std::ostringstream rows;
-    for (const auto& [slot, reg] : ps5::runtime::callback_slots(image, imports))
-        rows << slot << ' ' << reg << '\n';
+    for (const auto& [slot, kind] : ps5::runtime::callback_slots(image, imports))
+        rows << slot << ' ' << kind << '\n';
     return rows.str();
 }
 

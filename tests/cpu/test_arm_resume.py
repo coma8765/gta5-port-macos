@@ -1,9 +1,11 @@
 """Check shared continuation data against small, independently decoded images."""
+from io import StringIO
 from pathlib import Path
 import struct
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 from arm_native import continuations, inventory, lower, verified_ret
@@ -69,6 +71,30 @@ class StaticResumes(unittest.TestCase):
             self.assertIn('values[1]', source)
             assembly = (root / 'resume_data.s').read_text()
             self.assertRegex(assembly, r'_ps5_r123_values:\s*\.incbin\s+"values\.bin"\s*\.byte\s+0\b')
+
+    def test_compact_heads_bind_directly_in_ordinal_order(self):
+        plan = compiled('eb 00 eb 00 eb 00 c3', compact={BASE + 2, BASE + 6})
+        for name in ('r4096', 'r8192'):
+            with self.subTest(name=name):
+                lines = list(plan.emit(name))
+                start = lines.index('static constexpr Block heads[] = {') + 1
+                self.assertEqual(lines[start:lines.index('};', start)],
+                                 [f'  b{BASE},', f'  {name},', f'  b{BASE + 4},', f'  {name},'])
+
+    def test_linked_step_table_preserves_handler_order(self):
+        plan = compiled('90 eb 00 c3', stats=True)
+        base, sites, values, functions = plan._plan()
+        # Function suffixes are names. Only insertion order gives site ordinals.
+        renamed = dict(zip(functions, (9, 3)))
+        unit = StringIO()
+        with patch.object(plan, '_plan', return_value=(base, sites, values, renamed)) as build:
+            handler = '\n'.join(plan.emit('r4096', step_unit=unit))
+            build.assert_called_once()
+        self.assertIn('  step9,\n  step3,\n};', unit.getvalue())
+        self.assertIn('extern Block (*const steps[2])(Machine&, unsigned);', handler)
+        self.assertIn('auto next = ps5_r4096_continuations::start(m);', handler)
+        self.assertIn('[[clang::musttail]] return steps[row.body](m, pos);', handler)
+        self.assertIn('[[clang::musttail]] return advance(m, pos + 1);', handler)
 
     def test_compact_singleton(self):
         plan = compiled('eb 00 c3', compact={BASE + 2})

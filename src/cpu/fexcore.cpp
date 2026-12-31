@@ -3111,9 +3111,9 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
     };
     // A bounded quantum was polled at entry. Its next wide poll is
     // immediately before the last charge when it fits one interval.
-    // Leave that charge (and larger or scalar slices) to the adapter.
+    // Leave that charge and larger slices to the adapter.
     const bool bounded = r.deadline != std::chrono::steady_clock::time_point::max();
-    if (bounded && (!x.deadline_500x || r.scalar || r.remaining <= 1 ||
+    if (bounded && (!x.deadline_500x || (r.scalar && !r.scalar->calls.scoped) || r.remaining <= 1 ||
                     r.remaining > Impl::deadline_interval)) return checked();
     if (!x.arm->current(x.memory, x.watch)) return checked();
     auto& cpu = x.thread->CurrentFrame->State;
@@ -3271,6 +3271,11 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
     r.pc = bank.pc;
     r.remaining = bank.left + bounded;
     x.native += x.arm->charges - before;
+    if (scalar && bounded) {
+        // Attribute checked C3s exactly as record_scoped_return() does.
+        x.jumps += scalar->calls.completed;
+        x.scoped_returns += scalar->calls.completed;
+    }
     // Count every committed helper as a service. Neither a checked RET
     // nor an internal edge is a new physical ARM dispatch.
     if (scalar) x.services += scalar->calls.completed + bool(scalar->calls.pending_ret);

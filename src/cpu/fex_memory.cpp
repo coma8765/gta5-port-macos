@@ -314,6 +314,10 @@ void FexMemory::replace_ranges(std::vector<GpuWriteRange>& current,
         rights->mark(next, mask, true);
     }
     current.assign(next.begin(), next.end());
+    // Every unmap, rollback or protection change advances code_epoch.
+    // While any GPU restriction is active, isolate each set of ranges.
+    // Once both sets are empty, unchanged mappings can reuse their windows.
+    data_epoch = gpu_ranges.empty() && watched_reads.empty() ? code_epoch : next_epoch();
     if (rights) refresh_segment();
 }
 
@@ -598,7 +602,6 @@ void FexMemory::watch_gpu_reads(std::span<const GpuWriteRange> sorted_union) {
     ++arena_activity.watches;
     arena_activity.read_ranges += watched_reads.size();
 #endif
-    data_epoch = next_epoch();
     for (auto& entry : tlb)
         if (entry.tag && watched_page(entry.tag)) entry = {};
 }
@@ -615,7 +618,6 @@ void FexMemory::fence_gpu_pages(std::span<const GpuWriteRange> ranges) {
     ++arena_activity.fences;
     arena_activity.write_ranges += gpu_ranges.size();
 #endif
-    data_epoch = next_epoch();
     for (auto& entry : tlb)
         if (entry.tag && gpu_page(entry.tag)) entry = {};
 }
@@ -626,7 +628,6 @@ void FexMemory::release_gpu_pages() {
     Invalidation timer{invalidation_ns};
     ++arena_activity.releases;
 #endif
-    data_epoch = next_epoch();
     replace_ranges(gpu_ranges, {}, Rights::fence);
 }
 

@@ -331,7 +331,7 @@ with tempfile.TemporaryDirectory() as scratch:
             assert providers[:len(images)] == [lib["base"] + 1 for lib in images]
             assert all(lib["entry"] == lib["base"] + 3 and lib["base"] - RX >= bias for lib in images)
             if not service:
-                assert (libs / "2.callbacks").read_text() == f"{images[1]['base'] - RX + DATA + 1016} rcx\n"
+                assert (libs / "2.callbacks").read_text() == f"{images[1]['base'] - RX + DATA + 1016} qsort\n"
         inner.unlink()
         return bias
 

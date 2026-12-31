@@ -79,7 +79,7 @@ template<bool Cold>
         return run([&](uint64_t at) { return access.resolve(at, 8, false); });
     } else {
         arm_native::WindowCache windows;
-        return run([&](uint64_t at) { return windows.select(at).access<false>(m, at, 8); });
+        return run([&](uint64_t at) { return windows.access<false>(m, at, 8); });
     }
 }
 

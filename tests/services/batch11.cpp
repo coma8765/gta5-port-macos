@@ -18,7 +18,15 @@ void check(bool ok, int line = __builtin_LINE()) {
 
 struct Memory final : cpu::GuestMemory {
     std::array<uint8_t, 8192> data{};
+    uint64_t denied_read = UINT64_MAX;
+    void reject(std::string_view reason, auto action) {
+        const auto original = data;
+        try { action(); }
+        catch (const std::runtime_error& e) { check(reason == e.what() && original == data); return; }
+        check(false);
+    }
     cpu::CopyResult read(uint64_t p, std::span<uint8_t> out) override {
+        if (p == denied_read) return cpu::CopyResult::protected_access;
         if (p > data.size() || out.size() > data.size() - p) return cpu::CopyResult::unmapped;
         std::memcpy(out.data(), data.data() + p, out.size());
         return cpu::CopyResult::ok;
@@ -32,6 +40,39 @@ struct Memory final : cpu::GuestMemory {
     }
 };
 
+void sort_failures() {
+    constexpr uint64_t base = 129;
+    for (size_t key : {2,4}) {
+        const cpu::Registers args{.rdi=base, .rsi=5, .rdx=key+1, .rcx=4096};
+        for (bool native : {false,true}) {
+            Memory m;
+            for (size_t i=0; i<args.rsi; ++i) m.data[base+i*args.rdx] = uint8_t(5-i);
+            services::ScopedSort sort;
+            auto finish = [&] {
+                if (native) return sort.finish_unsigned_key(m, key);
+                for (;;) {
+                    const auto [a,b] = sort.operands();
+                    if (sort.resume(m, int(m.data[a])-int(m.data[b]))) return;
+                }
+            };
+            sort.begin(m, args);
+            m.reject("invalid_sort_state", [&] { sort.finish_unsigned_key(m, 3); });
+            if (key == 2) m.reject("invalid_sort_state", [&] { sort.finish_unsigned_key(m, 4); });
+            ++m.data[base + args.rsi * args.rdx - 1];
+            m.reject("sort_input_changed", finish);
+            sort.begin(m, args);
+            m.denied_read = base;
+            m.reject("sort_read_denied", finish);
+            m.reject("sort_read_denied", [&] { sort.begin(m, args); });
+            m.denied_read = 0;
+            sort.begin(m, args);
+            m.denied = base;
+            m.reject("sort_write_denied", finish);
+            m.reject("invalid_sort_state", finish);
+        }
+    }
+}
+
 void checked_records() {
     Memory m;
     // Three-byte records with duplicate keys. Check the full permutation
@@ -41,15 +82,9 @@ void checked_records() {
     const Rows input{{{3,1,11}, {0,2,12}, {1,3,13}, {3,4,14}, {0,5,15}}};
     constexpr uint64_t base = 129;
     const cpu::Registers args{.rdi=base, .rsi=input.size(), .rdx=sizeof(Row), .rcx=4096};
-    auto reject = [&](std::string_view reason, auto action) {
-        const auto original = m.data;
-        try { action(); }
-        catch (const std::runtime_error& e) { check(reason == e.what() && original == m.data); return; }
-        check(false);
-    };
     auto invalid = [&](uint64_t at, uint64_t count, uint64_t width, uint64_t cmp, std::string_view why) {
         services::ScopedSort pending;
-        reject(why, [&] { pending.begin(m, {.rdi=at, .rsi=count, .rdx=width, .rcx=cmp}); });
+        m.reject(why, [&] { pending.begin(m, {.rdi=at, .rsi=count, .rdx=width, .rcx=cmp}); });
     };
     invalid(0,2,3,4096,"invalid_sort_extent");
     invalid(base,2,0,4096,"invalid_sort_extent");
@@ -75,17 +110,17 @@ void checked_records() {
     m.data.fill(0xa5);
     std::memcpy(m.data.data()+base,input.data(),sizeof(input));
     sort.begin(m,args);
-    reject("invalid_sort_state", [&] { sort.begin(m,args); });
+    m.reject("invalid_sort_state", [&] { sort.begin(m,args); });
     m.denied=base;
-    reject("sort_write_denied", finish);
+    m.reject("sort_write_denied", finish);
     m.denied=0;
     sort.begin(m,args);
     ++m.data[base+1];
-    reject("sort_input_changed", finish);
+    m.reject("sort_input_changed", finish);
     --m.data[base+1];
     sort.begin(m,args);
     finish();
-    reject("invalid_sort_state", [&] { sort.resume(m,0); });
+    m.reject("invalid_sort_state", [&] { sort.resume(m,0); });
     Rows sorted{};
     std::memcpy(sorted.data(),m.data.data()+base,sizeof(sorted));
     check(std::ranges::is_permutation(input,sorted) &&
@@ -97,6 +132,7 @@ void checked_records() {
 int main(int argc, char**) {
     using namespace services;
     checked_records();
+    sort_failures();
     Memory m;
     auto str = [&](size_t p) { return reinterpret_cast<char*>(&m.data.at(p)); };
     auto stops = [&](std::string_view reason, auto call) {
