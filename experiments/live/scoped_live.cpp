@@ -98,7 +98,7 @@ void native_identity(checkpoint::Hash& hash, const Checkpoints& options) {
     for (uint32_t i = 0; i < header->ncmds; ++i) {
         if (command->cmd == LC_UUID) {
             const auto& id = reinterpret_cast<const uuid_command*>(command)->uuid;
-            hash.string("PS5STATE/5/scoped-abi2/services53-video-metadata/arm64-checked-fex-v2/x86_64");
+            hash.string("PS5STATE/5/scoped-abi2/services54-exception-handlers/arm64-checked-fex-v2/x86_64");
             hash.add(id, sizeof(id));
             hash.scalar(options.automatic_direct);
             hash.scalar(options.automatic_allocations);
@@ -272,6 +272,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
     ScopedWaveCache wave_cache;
     services::ScopedAudio audio;
     services::ScopedAjm ajm;
+    services::ScopedExceptions exceptions;
+    auto owns_handler = [&](uint64_t address) {
+        return std::ranges::any_of(plan.modules, [&](const auto& owner) {
+            return ScopedThreadExit::executable(owner, address);
+        });
+    };
     services::ScopedPad pad;
     // Leave the pad unbound while the archive is being validated.
     if (host && !options.enabled()) pad.bind(host->pad_source());
@@ -647,6 +653,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         ar(video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, np, intent, json, json_init,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches, libc_core);
+        exceptions.checkpoint(ar, owns_handler);
         heap.checkpoint_usage(ar);
         ar(suspended_serial);
         if (pending) throw std::runtime_error("checkpoint_pending_dispatch");
@@ -1795,6 +1802,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 }
             } else if (pc == scoped_tls_trap && nid == tls_get_addr_nid && b.required.module == "libkernel.prx") {
                 value = tls_get_addr(engine.memory(), workers.tls_layout(), context.worker.fs, regs);
+            } else if (pc == install_exception_trap && b.required.module == "libkernel.prx" &&
+                       nid == services::install_exception_nid) {
+                value = exceptions.install(uint32_t(regs.rdi), regs.rsi, owns_handler);
             } else if (b.required.module == "libkernel.prx" && nid == posix_equal_nid) {
                 value = regs.rdi == regs.rsi;
             } else if (b.required.module == "libkernel.prx" && nid == posix_detach_nid) {

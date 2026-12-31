@@ -847,6 +847,37 @@ int main() try {
         check_trap(scoped_usleep_nid);
         const auto posix = std::ranges::find(actual.native_dependencies, "libScePosix", &NativeDependency::library);
         check(posix != actual.native_dependencies.end() && posix->dependency == "libkernel.prx", "POSIX worker library");
+        const auto unity = std::ranges::find(actual.native_dependencies, "libkernel_unity", &NativeDependency::library);
+        check(unity != actual.native_dependencies.end() && unity->dependency == "libkernel.prx" &&
+              unity->module == "libkernel" && unity->abi == 0x209 && unity->module_bits == 0x101 &&
+              unity->library_bits == 1 && unity->startup == NativeStartup::stateless &&
+              unity->exports.size() == 1 && unity->exports.front().nid == "WkwEd3N7w0Y" &&
+              unity->exports.front().address == scoped_services + 0x372 &&
+              locations.insert(unity->exports.front().address).second, "missing qualified exception install");
+        for (const auto& d : actual.native_dependencies)
+            if (&d != &*unity)
+                check(!std::ranges::count(d.exports, "WkwEd3N7w0Y", &NativeExport::nid), "leaked exception offer");
+        services::ScopedExceptions handlers, restored;
+        auto executable = [](uint64_t at) { return at == text || at == text + 4; };
+        for (auto signal : {1u, 4u, 8u, 10u, 11u, 30u}) {
+            check(handlers.install(signal, 0, executable) == 0x80020016 &&
+                  handlers.install(signal, slots, executable) == 0x80020016 &&
+                  !handlers.install(signal, text, executable) &&
+                  handlers.install(signal, text + 4, executable) == 0x80020023, "guest exception handler");
+        }
+        for (auto signal : {0u, 2u, 9u, 31u, UINT32_MAX})
+            check(handlers.install(signal, text, executable) == 0x80020016, "invalid guest signal");
+        check(!restored.install(30, text + 4, executable), "leaked guest handler");
+        auto save = [&](const auto& fields) {
+            check(std::ranges::all_of(fields, [](auto at) { return at == text; }), "replaced guest handler");
+            auto load = [&](auto& output) { output = fields; };
+            stops("checkpoint_exception_handler", [&] {
+                restored.checkpoint(load, [](auto) { return false; });
+            });
+            restored.checkpoint(load, executable);
+        };
+        handlers.checkpoint(save, executable);
+        check(restored.install(1, text, executable) == 0x80020023, "missing restored handler");
         auto binding = [&](bool kernel, std::string_view nid, uint64_t address) {
             const auto& entries = (kernel ? dep : posix)->exports;
             const auto& other = (kernel ? posix : dep)->exports;
