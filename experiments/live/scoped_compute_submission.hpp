@@ -1,5 +1,5 @@
 #pragma once
-#include "scoped_compute_queue.hpp"
+#include "scoped_compute_capture.hpp"
 #include "scoped_sync.hpp"
 #include "scoped_wave_dispatch.hpp"
 
@@ -75,7 +75,14 @@ public:
         gpu::validate_submission(packet);
         program={plan.pair[1],plan.pair[3],plan.dispatch.resource1};
         const auto code=program.code(packet);
-        (void)ScopedWave(code);
+        try {
+            (void)ScopedWave(code);
+        } catch (...) {
+            // Preserve the execution decoder's rejection. Never export
+            // pre-wait bytes, even when the caller is unsupported.
+            capture_compute_request(engine,shaders,packet,descriptor,owned,[&] { return ready(engine,mappings); });
+            throw;
+        }
         std::copy_n(code.begin(),std::min(code.size(),plan.dispatch.code.size()),plan.dispatch.code.begin());
         for (const auto& step:plan.effects) if (step.kind==SyncStep::release) {
             if (overlap(step.address,8,wait.address,8) || overlap(step.address,8,descriptor,16) ||
@@ -122,6 +129,10 @@ public:
             if (current[i].address!=packet.resources[i].address || current[i].bytes!=packet.resources[i].bytes)
                 throw std::runtime_error("stale_scoped_compute_program");
         const auto* prior_owners = deferred && mappings.generation()!=mapping_generation ? &*deferred : nullptr;
+        auto unchanged = [&](uint64_t at,size_t size,bool code) {
+            return (!prior_owners || mappings.same_owner(*prior_owners,at,size)) && owned(at,size,code);
+        };
+        capture_compute_request(engine,shaders,packet,descriptor,unchanged,[] { return true; });
         ScopedWriteSet journal(engine,mappings,packet,descriptor,nullptr,prior_owners);
         journal.protect_parent({wait.address,{uint32_t(wait.value),uint32_t(wait.value>>32)}});
         ScopedSyncResult result;

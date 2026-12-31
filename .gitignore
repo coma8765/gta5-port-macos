@@ -3,6 +3,7 @@
 /.cache/
 /captures/
 *.ps5s
+*.ps5c
 *.ps5g
 /reports/
 eboot-report/

@@ -36,6 +36,8 @@ target_include_directories(shader_probe PRIVATE "${direct}" "${EMULATOR_ROOT}/sr
 target_link_libraries(shader_probe PRIVATE frontend ZLIB::ZLIB)
 # Read embedded programs through the project content and module readers.
 target_sources(shader_probe PRIVATE embedded.cpp
+  "${EMULATOR_ROOT}/src/gpu/commands.cpp"
+  "${EMULATOR_ROOT}/src/gpu/submission.cpp"
   "${EMULATOR_ROOT}/src/loader/module.cpp"
   "${EMULATOR_ROOT}/src/content/directory.cpp"
   "${EMULATOR_ROOT}/src/content/exfat.cpp"
@@ -52,6 +54,10 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+  target_compile_definitions(shader_probe PRIVATE CHECK_COMPUTE_FIXTURE=1)
+  add_test(NAME gpu.compute_calls COMMAND "${CMAKE_COMMAND}" -E env
+    "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
+    "${EMULATOR_ROOT}/tools/test_shader_1663.py")
   add_test(NAME gpu.shader_probe COMMAND "${CMAKE_COMMAND}" -E env
     "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
     "${EMULATOR_ROOT}/tools/test_analyze_shaders.py")
