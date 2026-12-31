@@ -150,6 +150,13 @@ compare compiler changes separately from timed worker preparation.
    Unreachable bytes can remain gaps. Explicit diagnostic limits and the
    independent seed, provider and round limits can still stop discovery.
 
+   [Callback discovery](../../tools/arm_pointers.py) follows the declared
+   import kind to its argument register within one row. The final stable
+   pass keeps each distinct kind, target and call site in the target row's
+   `callbacks` tuple. Both offsets are relative to that image's RX base.
+   Older register-only slots still propose starts without typed evidence.
+   These records grant no permission to dispatch or specialize a callback.
+
    The worker and offline analyzer share a [strict relative switch
    recognizer][switches]. An unsigned guard, a low-bit mask or a zero-extended
    byte must bound the index. All slots must fit in one read-only range and

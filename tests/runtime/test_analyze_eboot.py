@@ -33,6 +33,24 @@ def program(code):
     return image
 
 
+def comparison_image():
+    """One shared comparator and one target reachable only through bsearch."""
+    raw = callback_image(names=("AEJdIVZTEmo", "NesIgTmfF0Q"))
+    code = bytearray.fromhex("eb 00")  # Entry graph for worker generation.
+    for arg, slot, target in (("48 8d 0d", DATA+1016, 48), ("4c 8d 05", DATA+1008, 48),
+                              ("4c 8d 05", DATA+1008, 51)):
+        code += bytes.fromhex(arg)
+        code += struct.pack("<i", target - len(code) - 4)
+        code += bytes.fromhex("ff 15")
+        code += struct.pack("<i", slot - RX - len(code) - 4)
+    code += b"\xc3"
+    code = code.ljust(48, b"\xcc") + bytes.fromhex("31 c0 c3 31 c9 c3")
+    struct.pack_into("<Q", raw, 24, RX)
+    struct.pack_into("<Q", raw, 64 + 32, len(code))
+    raw[512:512+len(code)] = code
+    return raw
+
+
 class EbootAudit(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -87,6 +105,31 @@ class EbootAudit(unittest.TestCase):
         report = self.invoke(self_image())
         self.assertEqual(report["images"][0]["default"]["metadata"]["format"], "self")
         self.assertEqual(report["totals"]["decoded"], 2)
+
+    def test_callback_evidence_matches_worker(self):
+        self.source.write_bytes(comparison_image())
+        img, = audit.extract(self.source, LOADER, self.root, False)
+        snapshots = []
+        discover = arm_static.discover
+
+        def record(*args, **kwargs):
+            rows = discover(*args, **kwargs)
+            snapshots.append(sorted(rows, key=lambda r: r["pc"]))
+            return rows
+
+        with patch.object(arm_static, "discover", record):
+            audit.discover(img, self.root / "rows")
+            frames = []
+            seeds, _ = arm_prebuild.read_seeds(img.seeds, frames=frames)
+            arm_prebuild.generate_images(self.root / "program.hpp", img.image, img.base,
+                                         img.entry, False, seeds, {}, [], frames=frames)
+        offline, worker = snapshots
+        self.assertEqual(offline, worker)
+        self.assertEqual(worker[-2]["callbacks"], (("bsearch", 48, 22), ("qsort", 48, 9)))
+        self.assertEqual(worker[-1]["callbacks"], (("bsearch", 51, 35),))
+        self.assertEqual(list(audit.ranges(self.root / "rows"))[-2:], [(48, 3), (51, 3)])
+        for pc in (48, 51):
+            self.assertIn(f", b{img.base + pc}}}", (self.root / "program.hpp").read_text())
 
     def test_masked_switch_reaches_analyzer_and_worker(self):
         # Append four relative slots to the generated ELF's read-only load.

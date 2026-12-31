@@ -1,5 +1,5 @@
 """Discover bounded x86-64 control flow in one loader-verified RX image."""
-from collections import deque
+from collections import defaultdict, deque
 from contextlib import contextmanager
 import ctypes as c
 from types import MappingProxyType
@@ -25,6 +25,7 @@ class _ProviderRows(tuple):
     def __new__(cls, rows, compatible):
         view = super().__new__(cls, rows)
         view.compatible = compatible
+        view.callbacks = defaultdict(set)
         return view
 
 
@@ -229,6 +230,12 @@ def discover(data, base, entry, limit=None, *, stats=None, seeds=(), providers=(
             extend((provider(data, base, view) for provider in providers), MAX_PROVIDER_PROPOSALS)
             updated = snapshot()
             if rows == updated:
+                # A late predecessor can split the row that supplied an argument.
+                # Only retain proofs from the stable pass, on accepted starts.
+                if view.callbacks and not counts['capped']:
+                    for row in rows:
+                        if facts := view.callbacks.get(row['pc'] - base):
+                            row['callbacks'] = tuple(sorted(facts))
                 break
             rows = updated
         else:

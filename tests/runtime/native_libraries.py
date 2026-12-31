@@ -99,7 +99,7 @@ def run(tool, root):
             {"index": 1, "base": base, "entry": base + (3 if init else 1),
              "sha256": hashlib.sha256(guest.read_bytes()).hexdigest()}]}
         assert (path / "1.image").read_bytes() == CODE
-        assert (path / "1.callbacks").read_text() == f"{base - RX + DATA + 1016} rcx\n"
+        assert (path / "1.callbacks").read_text() == f"{base - RX + DATA + 1016} qsort\n"
         assert not (path / "1.tables").read_bytes()
         assert "1 symbol" in (path / "1.seeds").read_text()
     invalid = library()
