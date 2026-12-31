@@ -2,7 +2,7 @@
 #include "scoped_feedback.hpp"
 #include "scoped_automatic.hpp"
 #include <iostream>
-#include "../gpu/observed_fixture.hpp"
+#include "../gpu/ordered_fixture.hpp"
 
 #include <algorithm>
 #include "scoped_chain_draw.hpp"
@@ -151,6 +151,18 @@ int main() try {
         check(scoped_queue_work(frame, fresh) == Work::indexed);
         words.insert(words.end(), {0xc0023f00, 0x700000, 0, 0x0f200003});
         check(scoped_queue_work(frame, fresh) == Work::chain);
+        // A WRITE_DATA barrier can also follow an indexed draw without
+        // a leading flip. Its second acquire is a separate packet.
+        words = {0xc0042700, 3, 0x1000, 0, 3, 0};
+        ordered_fixture::barrier(frame.commands);
+        check(scoped_queue_work(frame, fresh) == Work::indexed);
+        words.pop_back();
+        try {
+            (void)scoped_queue_work(frame, fresh);
+            throw std::logic_error("accepted truncated acquire");
+        } catch (const std::runtime_error& error) {
+            check(std::string_view(error.what()) == "unsupported_scoped_submission");
+        }
         words = {0xc004105c, 1, 0, 1, 0, 0, 0xc0064900, 0, 0, 0, 0, 0, 0, 0};
         check(scoped_queue_work(frame, fresh) == Work::sync);
         // Header-shaped data in a register write cannot select automatic work.
