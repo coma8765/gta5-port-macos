@@ -13,17 +13,6 @@ inline bool scoped_driver_binding(const loader::Binding& b, uint64_t pc, std::st
            services::resolved_function_binding(b, pc, "libSceAgcDriver.prx", nid);
 }
 
-// Resource registration and other ExtraDriver calls use progression traps.
-inline std::optional<size_t> scoped_driver_progression_index(const loader::Binding& b, uint64_t pc) {
-    if (pc < progression_base || (pc & 1)) return {};
-    const auto index = (pc - progression_base) / 2;
-    if (index >= services::progression_imports.size()) return {};
-    const auto& entry = services::progression_imports[index];
-    if (entry.group != services::ProviderGroup::driver || entry.module != "libSceAgcDriver.prx" ||
-        !scoped_driver_binding(b, pc, entry.nid)) return {};
-    return index;
-}
-
 // Primary driver adapters share the unavailable-registration profile with
 // ExtraDriver. No owner handles or guest name pointers survive a call.
 inline std::optional<uint32_t> scoped_driver_registration(const loader::Binding& binding, uint64_t pc,
