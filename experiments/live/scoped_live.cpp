@@ -460,8 +460,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
             const auto& saved = pending.exit.state;
             const auto binding = startup.targets.find(pending.exit.trap_pc);
             check(binding != startup.targets.end() && binding->second->required.module == "libkernel.prx" &&
-                  binding->second->symbol.substr(0, 11) == services::scoped_umtx_nid &&
-                  saved.fs == receiver.fs && uint32_t(saved.rsi) == 2 && !saved.r8,
+                  saved.fs == receiver.fs, "unsupported_guest_signal_target");
+            const auto nid = binding->second->symbol.substr(0, 11);
+            check((nid == services::scoped_umtx_nid && uint32_t(saved.rsi) == 2 && !saved.r8) ||
+                  services::scoped_posix::operation(nid) == services::scoped_posix::mutex_lock,
                   "unsupported_guest_signal_target");
             signals.enter(engine, receiver.thread, saved, link, receiver.bottom, receiver.top, signal_stub, handler);
         });
@@ -2194,6 +2196,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 session.waits.sleep_until_ready(event, progress.caller);
             } else if (reason == "scoped_lock_wait") {
                 session.waits.park(event, progress.caller);
+                if (b.required.module == "libkernel.prx" &&
+                    services::scoped_posix::operation(nid) == services::scoped_posix::mutex_lock)
+                    signals.parked(thread, regs.fs, [&](uint64_t target) { deliver_signal(context.worker, target); });
             } else throw;
             continue;
         }
