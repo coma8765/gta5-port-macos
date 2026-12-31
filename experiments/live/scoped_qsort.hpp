@@ -1,7 +1,8 @@
 #pragma once
 #include "scoped_comparator.hpp"
 #include "services/scoped_sort.hpp"
-#include "services/compare.hpp"
+#include "services/integer_comparator.hpp"
+#include "cpu/native_session.hpp"
 #include <unordered_map>
 
 namespace ps5::runtime::live_profile {
@@ -16,6 +17,38 @@ class ScopedQsort : private ScopedComparator {
     static void compare(cpu::Engine& engine, unsigned thread, const Sort& s) {
         const auto [lhs, rhs] = s.state.operands();
         invoke(engine, thread, s, lhs, rhs, "invalid_qsort_stack");
+    }
+
+    static size_t verified_key(cpu::Engine& engine, const loader::Mapping& image,
+                               const cpu::Registers& r, uint64_t bottom) {
+        if (r.rcx < image.bias) return 0;
+        const auto offset = r.rcx - image.bias;
+        const auto size = r.rsi * r.rdx; // Extent checked by ScopedSort::begin.
+        for (const auto& segment : image.module.segments) {
+            if ((segment.flags != 1 && segment.flags != 5) || segment.filesz > segment.memsz ||
+                offset < segment.vaddr || offset - segment.vaddr >= segment.filesz) continue;
+            std::array<uint8_t, services::IntegerComparator::max_bytes> body{};
+            const auto length = std::min<uint64_t>(body.size(), segment.filesz - (offset - segment.vaddr));
+            if (length > UINT64_MAX-r.rcx ||
+                (r.rcx < r.rdi ? r.rdi-r.rcx < length : r.rcx-r.rdi < size)) return 0;
+            auto code = std::span(body).first(length);
+            auto status = engine.memory().read(r.rcx, code);
+            if (status == cpu::CopyResult::protected_access && segment.flags == 1)
+                engine.read(r.rcx, code);
+            else if (status != cpu::CopyResult::ok) return 0;
+
+            // In addition to the bridge frame a leaf may spill into the
+            // 128-byte SysV red zone. It must be writable and disjoint.
+            constexpr uint64_t scratch = 32 + 128;
+            if (r.rsp - bottom < scratch ||
+                (r.rdi < r.rsp + 8 && r.rdi + size - 1 >= r.rsp - scratch)) return 0;
+            const auto low = r.rsp - scratch;
+            if (!cpu::native_checkpoint_view(engine, low, scratch+8, 6,
+                    engine.gpu_readable(low, scratch+8), engine.gpu_writable(low, scratch+8))) return 0;
+            const auto key = services::IntegerComparator::unsigned_key(code);
+            return key <= r.rdx ? key : 0;
+        }
+        return 0;
     }
 
   public:
@@ -45,28 +78,10 @@ class ScopedQsort : private ScopedComparator {
         // The guest array may be on the caller's stack, above our return address.
         if (r.rdi < r.rsp + 8 && r.rdi + (r.rsi * r.rdx - 1) >= r.rsp - 32)
             throw std::runtime_error("invalid_qsort_entry");
-        if (limit == services::ScopedSort::Limit::live && image && r.rdx >= 4 && r.rcx >= image->bias) {
-            const auto offset = r.rcx - image->bias;
-            constexpr auto length = services::ascending_u32_key.size();
-            const auto segment_it = std::ranges::find_if(image->module.segments, [&](const auto& segment) {
-                return (segment.flags == 1 || segment.flags == 5) && segment.filesz >= length &&
-                       segment.filesz <= segment.memsz && offset >= segment.vaddr &&
-                       offset - segment.vaddr <= segment.filesz - length;
-            });
-            if (segment_it != image->module.segments.end() &&
-                services::disjoint_u32_comparator(r.rcx, r.rdi, r.rsi * r.rdx)) {
-                // Inspect immutable instructions, including execute-only image text.
-                // Record and stack accesses still use checked guest data permissions.
-                std::array<uint8_t, length> body{};
-                auto status = engine.memory().read(r.rcx, body);
-                if (status == cpu::CopyResult::protected_access && segment_it->flags == 1) {
-                    engine.read(r.rcx, body);
-                    status = cpu::CopyResult::ok;
-                }
-                if (status == cpu::CopyResult::ok && body == services::ascending_u32_key) {
-                    s.state.finish_u32_key(engine.memory());
-                    return true;
-                }
+        if (limit != services::ScopedSort::Limit::standard && image && r.rdx >= 2) {
+            if (const auto key = verified_key(engine, *image, r, bottom)) {
+                s.state.finish_unsigned_key(engine.memory(), key);
+                return true;
             }
         }
         auto it = pending.emplace(thread, std::move(s)).first;
