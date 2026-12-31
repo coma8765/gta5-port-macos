@@ -111,7 +111,8 @@ ScopedPlugins::ScopedPlugins(cpu::Engine& cpu, const content::Tree& files, const
                    b.symbol.starts_with(services::load_start_nid);
         })) return;
     static_assert(finished + 1 < callbacks + page);
-    install(engine, stub, "invalid_plugin_stub");
+    install(engine, trampoline, "invalid_plugin_stub");
+    engine.write(stub, clear_override);
     allowed.insert({finished, finished + 1});
 }
 
@@ -146,7 +147,7 @@ void ScopedPlugins::record(std::string_view nid, unsigned thread, uint64_t calle
 
 ScopedPlugins::Dispatch* ScopedPlugins::caller(unsigned thread, const cpu::Registers& r, uint64_t pc) {
     // A tail call from the initializer returns to the checked callback stub.
-    if (pending(thread) && r.fs == frame->fs && r.rsp == frame->sp - 32 && pc == link(stub))
+    if (pending(thread) && r.fs == frame->fs && r.rsp == frame->sp - 32 && pc == link(trampoline))
         return &images.at(frame->handle).dispatch.at(frame->calls.front().owner);
     return executable(pc);
 }
@@ -476,7 +477,7 @@ void ScopedPlugins::launch() {
 std::optional<ScopedPlugins::Result> ScopedPlugins::resume(unsigned thread, const cpu::Registers& r) {
     check(pending(thread) && r.fs == frame->fs && r.rsp == frame->sp && r.rip == finished + 1 &&
           read(engine.memory(), r.rsp, "invalid_plugin_stack") == stub &&
-          read(engine.memory(), r.rsp - 32, "invalid_plugin_stack") == link(stub), "invalid_plugin_return");
+          read(engine.memory(), r.rsp - 32, "invalid_plugin_stack") == link(trampoline), "invalid_plugin_return");
     auto& f = *frame;
     const auto& image = images.at(f.handle);
     const auto& owner = image.dispatch.at(f.calls.front().owner);

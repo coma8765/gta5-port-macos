@@ -7,6 +7,8 @@
 #include "services/native_objects.hpp"
 #include "services/scoped_cxx.hpp"
 
+#include <array>
+
 namespace ps5::runtime::live_profile {
 // The guest loader, its callbacks and its handles live for one session. An
 // image participates in dispatch during start/stop but is only discoverable
@@ -38,7 +40,11 @@ public:
         const loader::Mapping& module() const { return resident ? *resident : plan.modules.front(); }
     };
     static constexpr uint64_t stub = callbacks + 0x300;
-    static constexpr uint64_t finished = stop(stub);
+    // DynamicLoader.cpp:274 (AnyPS5 7251c7a8) passes (size, data, nullptr).
+    // Clear the loader's RDX data pointer before the module reads an entry override.
+    static constexpr std::array<uint8_t, 2> clear_override{0x31, 0xd2}; // xor edx,edx
+    static constexpr uint64_t trampoline = stub + clear_override.size();
+    static constexpr uint64_t finished = stop(trampoline);
     struct Result { uint64_t event; uint32_t value; bool loading; };
 
     ScopedPlugins(cpu::Engine&, const content::Tree&, const loader::Plan&, const PreparedStartup&,

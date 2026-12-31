@@ -55,7 +55,9 @@ int main(int argc, char** argv) try {
     const auto log = base + 0x4100, guest = base + 0x4200, other = base + 0x42c0;
     // Enter at the callback stub's RET. Each completion leaves the guest
     // paused at that same RET, ready for the next loader request.
-    const cpu::Registers frame{.rip = ScopedPlugins::finished + 1, .rsp = top - page - 8, .fs = scoped_fs};
+    // At the loader trap RDX still holds the caller's data pointer.
+    const cpu::Registers frame{.rip = ScopedPlugins::finished + 1, .rsp = top - page - 8,
+                               .fs = scoped_fs, .rdx = log};
     const auto thread = engine->create(frame);
     const auto caller = startup.entry.rip;
     check(services::scoped_io::put(engine->memory(), frame.rsp, caller), "plugin return slot");
@@ -80,14 +82,22 @@ int main(int argc, char** argv) try {
         auto result = plugins.request(nid, thread, r, caller, top - scoped_stack_size, top, 0, true);
         while (!result) {
             const auto exit = session.waits.next(index).exit;
-            check(exit.reason == cpu::Reason::service, "plugin callback dispatch");
+            if (exit.reason != cpu::Reason::service) throw std::runtime_error(exit.detail);
             if (exit.trap_pc == frequency) {
+                check(exit.state.rdi == 4 && exit.state.rsi == log && !exit.state.rdx, "plugin start arguments");
                 ++calls;
                 // Simulate __cxa_atexit during this generated DT_INIT.
                 uint64_t pc{};
                 check(services::scoped_io::get(engine->memory(), exit.state.rsp, pc), "init return");
                 auto* owner = plugins.executable(pc);
                 check(owner && plugins.pending(thread) && plugins.loading(), "missing init owner");
+                // Check the link actually pushed by the guest trampoline.
+                auto tail = frame;
+                tail.rsp -= 32;
+                uint64_t link{};
+                check(services::scoped_io::get(engine->memory(), tail.rsp, link) &&
+                      plugins.caller(thread, tail, link) == owner &&
+                      !plugins.caller(thread, tail, link - 2), "plugin tail link");
                 const auto bias = owner->module().bias;
                 const auto* image = &owner->module();
                 reject(bias + 0x1100, nullptr, services::cxa_atexit_nid);

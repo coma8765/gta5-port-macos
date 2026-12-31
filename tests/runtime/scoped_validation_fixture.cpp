@@ -100,6 +100,9 @@ Elf plugin(Plugin kind = Plugin::guest) {
         elf.put(pc, 0x800000u + support_log);
         pc += 4;
     };
+    // A module may tail-call a non-null entry override. Never pass the
+    // loader's argument buffer as a function in the third register.
+    if (kind == Plugin::guest) emit({0x48, 0x85, 0xd2, 0x74, 2, 0xff, 0xe2}); // test rdx,rdx; jz +2; jmp rdx
     // Nested guest export or kernel service, before publication.
     emit({0x56, 0xff, 0x15});
     elf.put(pc, int32_t(0x4020 - pc - 4));

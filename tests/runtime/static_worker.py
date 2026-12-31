@@ -100,10 +100,11 @@ def check_trace(report, mode, iterations):
         # scoped_extensions.hpp places the kernel group after 83 two-byte slots.
         kernel = 0x70003e00 + 2 * 83
         call(11, 'wzvqT4UqKX8', kernel + 2 * 6, 0x80159d, [0x804200, 4, log, 0, 0, output], 1, 'libkernel.prx')
-        call(12, 'g3PNjYKWqnQ', 0x70003dd4, 0x100001207, [4, log, log, 0, 0, output], 0, remote)
+        # The module receives (size, data, nullptr) at both start and stop.
+        call(12, 'g3PNjYKWqnQ', 0x70003dd4, 0x100001207, [4, log, 0, 0, 0, output], 0, remote)
         call(15, 'QKd0qM58Qes', kernel + 2 * 8, 0x8015c7, [1, 4, log, 0, 0, output], 0, 'libkernel.prx')
         # The plugin leaves its private lifecycle count in ECX after fini.
-        stopped = [4, log, log, 1465, 0, output]
+        stopped = [4, log, 0, 1465, 0, output]
         call(19, 'BOwybKVa3Do', 0x70003dd6, 0x8015d4, stopped, 0, remote)
         call(20, 'g3PNjYKWqnQ', 0x70003dd4, 0x8015e1, stopped, 0x80fc0004, remote)
 
