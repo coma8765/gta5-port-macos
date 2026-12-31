@@ -146,6 +146,11 @@ public:
     uint64_t generation() const { return revision; }
     uint64_t mapped_bytes() const { return used; }
     bool has_gpu_aliases() const { return alias_bytes != 0; }
+    bool gpu_alias_overlaps(uint64_t address, uint64_t bytes) const {
+        return has_gpu_aliases() && std::ranges::any_of(mappings, [&](const auto& m) {
+            return m.alias_group && overlaps(address, bytes, m.address, m.size);
+        });
+    }
     std::span<const Mapping> query_mappings() const { return mappings; }
 
     // Equal addresses and physical offsets can refer to recycled pages.
