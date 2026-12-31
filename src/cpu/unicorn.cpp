@@ -605,7 +605,7 @@ private:
         uint64_t resumed_service{};
 #ifdef PS5_NATIVE_SCOPED_RET
         uint64_t service_epoch{}, service_rsp{}, caller{};
-        bool comparison_pending{};
+        bool owner_pending{};
 #endif
 #endif
 #ifdef PS5_ARM_WORKER_SHADOW
@@ -2031,19 +2031,21 @@ public:
 #ifdef PS5_NATIVE_SCOPED_RET
     void offer_comparison_resume(unsigned thread, const Registers& r) {
         auto& t = threads.at(thread);
-        t.comparison_pending = admitted && require_admission && t.resumed_service &&
-                               t.resumed_service == r.rip && t.service_rsp == r.rsp && !t.caller;
+        t.owner_pending = t.resumed_service && t.resumed_service == r.rip &&
+                          t.service_rsp == r.rsp && !t.caller;
     }
-    bool consume_comparison(unsigned thread) {
+    bool consume_owner_resume(unsigned thread) {
         auto& t = threads.at(thread);
-        return std::exchange(t.comparison_pending, false) && t.resumed_service && !t.caller &&
+        return std::exchange(t.owner_pending, false) && admitted && require_admission &&
                !t.service_stop && t.service_epoch == shared_memory->text_epoch();
     }
     void offer_scoped_return(unsigned thread, const Exit& trap, uint64_t caller) {
         auto& t = threads.at(thread);
         if (admitted && t.resumed_service && t.resumed_service == trap.state.rip &&
-            trap.reason == Reason::service && trap.detail == "int3" && trap.trap_pc == t.resumed_service - 1)
+            trap.reason == Reason::service && trap.detail == "int3" && trap.trap_pc == t.resumed_service - 1) {
             t.caller = caller;
+            t.owner_pending = caller != 0;
+        }
     }
 #endif
     void reset_thread(unsigned thread, Registers regs) override {
@@ -2057,7 +2059,7 @@ public:
         slot.resumed_service = 0;
 #ifdef PS5_NATIVE_SCOPED_RET
         slot.caller = 0;
-        slot.comparison_pending = false;
+        slot.owner_pending = false;
 #endif
 #endif
         slot.service_stop = 0;
@@ -2688,7 +2690,8 @@ public:
         if constexpr (PrimaryFex) {
             t.resumed_service = reason == Reason::service && std::string_view(detail) == "int3" ? regs.rip : 0;
 #ifdef PS5_NATIVE_SCOPED_RET
-            if (t.resumed_service) {
+            t.owner_pending = reason == Reason::budget && !stop && !scalar && !t.service_stop;
+            if (t.resumed_service || t.owner_pending) {
                 t.service_epoch = shared_memory->text_epoch();
                 t.service_rsp = regs.rsp;
             }
@@ -3556,9 +3559,10 @@ public:
             if (it == hosts.end()) return run_owned(thread, budget, limit, stop);
             const bool pending_gpu = worker_gpu_pending();
 #if defined(PS5_NATIVE_SCOPED_RET) && !defined(PS5_ARM_WORKER_SHADOW) && !defined(PS5_ARM_SERVICE_PROBE)
-            // One ordinary quantum on the serialized owner. Do not batch
-            // comparisons or bypass any guest instructions, traps or budgets.
-            if (consume_comparison(thread) && !pending_gpu && !stop && budget && it->second)
+            // A completed budget or offered service continuation can run one
+            // quantum here. run_owned still switches guest contexts and checks
+            // the live return. A first dispatch always starts the worker.
+            if (consume_owner_resume(thread) && !pending_gpu && !stop && budget && it->second)
                 return run_owned(thread, budget, limit, stop);
 #endif
             if (!pending_gpu || worker_fences) {
