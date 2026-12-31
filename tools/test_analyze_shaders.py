@@ -27,7 +27,11 @@ def raw(*words):
 def synthetic_pak():
     # Minimal literal-only LZ4 records following tools/test_extract_graphics.py.
     def record(stage):
-        header = bytearray(96)
+        header = bytearray(112 if stage == 0 else 96)
+        if stage == 0:
+            header[92] = 2
+            struct.pack_into("<Q", header, 32, 64)
+            struct.pack_into("<4I", header, 96, 0x20c, 0, 0x20d, 0)
         struct.pack_into("<II", header, 0, 0x34333231, 24)
         struct.pack_into("<II", header, 64, len(header), 16)
         header[90] = stage
@@ -35,7 +39,7 @@ def synthetic_pak():
         block = bytes((240, len(allocation)-15)) + allocation
         return raw(len(block)) + block
 
-    data = record(1)*2 + record(2)
+    data = record(1)*2 + record(2) + record(0)*2
     digest = hashlib.sha1(data).digest()
     entry = bytearray(53)
     struct.pack_into("<QQI20s", entry, 8, len(data), len(data), 0, digest)
@@ -195,7 +199,8 @@ class Audit(unittest.TestCase):
         self.source("broken.pak", archive)
         self.assertEqual(self.invoke(self.root, "--inventory-only"), 1)
         result = self.summary()
-        self.assertEqual((result["records"], result["unique_shaders"]), (3, 2))
+        self.assertEqual((result["records"], result["unique_shaders"]), (5, 3))
+        self.assertEqual(result["stages"], {"compute": 1, "pixel": 1, "primitive": 1})
         self.assertEqual(result["status"], "partial")
         self.assertIn("checksum", self.rows("sources")[0]["detail"])
 

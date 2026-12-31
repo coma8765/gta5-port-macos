@@ -185,8 +185,10 @@ def discover(args, folder):
                 if unpack is None:
                     unpack = extractor.lz4_decoder()
                 data = extractor.read_cache(path) if kind == "pak" else read_small(path, MAX_CACHE)
+                # Older --repo checkouts expose only graphics stages.
+                options = {"include_compute": True} if 0 in extractor.STAGES else {}
                 items = ((extractor.STAGES[s], pos, payload, "global_cache", "", "")
-                         for s, pos, _, payload in extractor.records(data, unpack))
+                         for s, pos, _, payload in extractor.records(data, unpack, **options))
             elif kind in STAGES:
                 items = [(kind, "", read_small(path, MAX_SHADER), "raw", "", "")]
             else:
@@ -206,7 +208,7 @@ def discover(args, folder):
                 shader.refs += 1
                 records.append((tag, offset, shader.id, stage, len(code), digest, layout, header_pos, code_pos))
             if len(records) == before:
-                note = "No recognized graphics records"
+                note = "No recognized shader records"
         except (ValueError, OSError, ImportError, struct.error, KeyError, AttributeError) as exc:
             note = tidy(exc)
         sources.append((tag, kind or "unknown", len(records)-before, "error" if note else "ok", note))
