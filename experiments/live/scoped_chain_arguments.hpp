@@ -18,6 +18,7 @@ struct ChainDrawPackets {
     uint64_t inherited_base{};
     gpu::DrawState inherited_indices{};
     std::optional<uint32_t> inherited_offset;
+    bool before_compute{};
     auto begin() const { return words.begin(); }
     auto end() const { return words.end(); }
 };

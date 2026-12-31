@@ -81,6 +81,84 @@ void test_wave_dispatch(cpu::Engine& engine, const services::ScopedMap& mappings
     std::copy(data.begin(),data.end(),expected.begin()+(image-base));
     check(snapshot() == expected);
 
+    // Dispatch two complete groups in thread units. Only X follows the
+    // two user SGPRs, so use that group ID as the destination slice.
+    {
+        auto grid=state;
+        grid.resource2=0x884;
+        auto kernel=program;
+        kernel[3]=mov(2,2);
+        grid.code[3]=kernel[3];
+        store(code,kernel);
+        auto raw=std::bit_cast<std::array<uint8_t,sizeof(kernel)>>(kernel);
+        capture.resources.front().bytes.assign(raw.begin(),raw.end());
+        std::array<uint32_t,5> packet{0xc0031500,16,8,1,0x61};
+        auto publish=[&] {
+            store(dcb,packet);
+            capture.commands.words.assign(packet.begin(),packet.end());
+        };
+        publish();
+        store(image,std::array<uint8_t,4096>{});
+        ScopedWaveCache reusable;
+        auto execute=[&] {
+            ScopedWriteSet batch(engine,mappings,capture,descriptor);
+            stage_chain_dispatch(capture,grid,binding,batch,&reusable);
+            batch.commit();
+            std::array<uint8_t,4096> observed{};
+            engine.read(image,observed);
+            for (unsigned y=0;y<16;++y)
+                for (unsigned x=0;x<8;++x) {
+                    auto at=256*y+4*x;
+                    check(observed[at]==255 && observed[at+3]==255);
+                }
+        };
+        execute();
+        store(image,std::array<uint8_t,4096>{});
+        execute();
+        check(reusable.hits()==1);
+        packet={0xc0031500,2,1,1,0x41};
+        publish();
+        execute();
+        check(reusable.hits()==2);
+        packet={0xc0031500,16,8,1,0x61};
+        publish();
+        // X-only dispatch has one trailing group ID. The preceding two
+        // SGPRs are both user inputs even on a cache hit.
+        std::array<uint8_t,sizeof(view)> saved{};
+        engine.read(table+64,saved);
+        auto smaller=view;
+        smaller[2]&=~1u;
+        store(table+64,smaller);
+        grid.user[0]=lo(table+64);
+        store(image,std::array<uint8_t,4096>{});
+        ScopedWriteSet resized(engine,mappings,capture,descriptor);
+        stage_chain_dispatch(capture,grid,binding,resized,&reusable);
+        resized.commit();
+        check(snapshot()[image-base]==255 && snapshot()[image-base+16]==0);
+        grid.user[0]=lo(table);
+        store(table+64,saved);
+        packet[1]=15;
+        publish();
+        reject(grid,"invalid_scoped_wave_grid");
+        packet[1]=4097*8;
+        publish();
+        reject(grid,"invalid_scoped_wave_grid");
+        packet[1]=16;
+        packet[4]=0x63;
+        publish();
+        reject(grid,"unsupported_scoped_wave_abi");
+        packet[4]=0x61;
+        publish();
+        grid.resource2|=1;
+        reject(grid,"unsupported_scoped_wave_abi");
+        store(code,program);
+        store(image,data);
+        store(dcb,dispatch);
+        capture.resources.front().bytes.assign(bytes.begin(),bytes.end());
+        capture.commands.words.assign(dispatch.begin(),dispatch.end());
+        check(snapshot()==expected);
+    }
+
     // A warm entry stages every store, even if the first evaluation wrote
     // identical bytes. Guest changes between texels are never cached writes.
     ScopedWaveCache cache;

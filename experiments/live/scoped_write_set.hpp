@@ -176,7 +176,8 @@ class ScopedWriteSet {
 
     void check_dispatch_labels(uint64_t address, size_t n) const {
         for (const auto& step : dispatch_effects)
-            if (step.kind == SyncStep::release && overlaps(address,n,step.address,8))
+            if (step.kind == SyncStep::release &&
+                overlaps(address,n,step.address,step.mask == UINT32_MAX ? 4 : 8))
                 throw std::runtime_error("scoped_write_input_alias");
     }
 

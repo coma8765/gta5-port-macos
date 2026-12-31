@@ -267,10 +267,11 @@ public:
     // Memory callbacks enforce ownership, extent, alias and rollback rules.
     // Initial scalar registers include the ABI's enabled workgroup IDs.
     void run(std::span<const Word> initial, std::array<Word,3> threads, unsigned components,
-             auto&& scalar, auto&& image, Provenance* inputs = nullptr) const {
+             auto&& scalar, auto&& image, Provenance* inputs = nullptr, unsigned group_ids = 3) const {
         if (inputs) {
-            require(initial.size() >= 3 && initial.size() <= 19);
-            inputs->begin(initial.size()-3);
+            require((group_ids == 1 || group_ids == 3) && initial.size() >= group_ids &&
+                    initial.size() - group_ids <= 16);
+            inputs->begin(initial.size() - group_ids);
         }
         require(initial.size() <= 104 && components && components <= 3 &&
                 std::ranges::all_of(threads, [](Word n) { return n && n <= lanes; }) &&
