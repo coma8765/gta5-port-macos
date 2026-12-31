@@ -98,7 +98,7 @@ void native_identity(checkpoint::Hash& hash, const Checkpoints& options) {
     for (uint32_t i = 0; i < header->ncmds; ++i) {
         if (command->cmd == LC_UUID) {
             const auto& id = reinterpret_cast<const uuid_command*>(command)->uuid;
-            hash.string("PS5STATE/5/scoped-abi2/services51-libc-mspace/arm64-checked-fex-v2/x86_64");
+            hash.string("PS5STATE/5/scoped-abi2/services52-special-pad/arm64-checked-fex-v2/x86_64");
             hash.add(id, sizeof(id));
             hash.scalar(options.automatic_direct);
             hash.scalar(options.automatic_allocations);
@@ -2101,7 +2101,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
               std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");
         engine.set_rax(thread, value);
         registry.commit();
-        if (menu.enabled() && b.required.module == "libScePad.prx" &&
+        if (menu.enabled() && b.required.module == "libScePad.prx" && pad.connected(uint32_t(regs.rdi)) &&
             ((nid == services::pad_read_nid && value == 1) ||
              (nid == services::scoped_pad_nids[1] && value == 0))) menu.delivered();
         if (validation) validation->returned(value);
