@@ -42,8 +42,24 @@ def producers(result, receipt, warm):
     check(all([arg for arg in cmd if arg.startswith('-O')] == ['-O3'] and '--no-default-config' in cmd
               for cmd in receipt['commands'] if '-o' in cmd))
     check('entries.o' not in rows or rows['entries.o']['origin'] == 'generate')
-    check(all(row['origin'] in ('compile', 'assemble') for k, row in common.items() if k.endswith('.o')))
+    check(all(row['origin'] in ('compile', 'assemble') for k, row in rows.items()
+              if k.endswith('.o') and k != 'entries.o'))
     return common
+
+
+def common_build(freeze, production, commands):
+    # The frozen paths are absolute and necessarily differ across checkouts.
+    # Limit exceptions to files changed by the two metadata PRs.
+    root, = [Path(p).parents[1] for p in freeze['compiler'] if p.endswith('/tools/arm_prebuild.py')]
+    sources = {str(Path(p).relative_to(root)): digest for p, digest in freeze['compiler'].items()}
+    for name in ('arm_entries', 'arm_native', 'arm_prebuild', 'arm_spans', 'cold_audit', 'cold_commands',
+                 'reference_static', 'test_arm_reference_static', 'test_cold_audit', 'test_cold_commands'):
+        sources.pop('tools/' + name + '.py', None)
+    deps = {row['path']: row['sha256'] for row in freeze['generic'].values() if row['path'].startswith('deps/')}
+    check('src/cpu/arm_native.cpp' in sources and 'tools/arm_resume.py' in sources
+          and {'deps/fex/lib/libFEXCore.a', 'deps/unicorn/lib/libunicorn.a'} <= deps.keys())
+    steps = [arg for cmd in commands for arg in cmd if arg.startswith('-fconstexpr-steps=')]
+    return dict(sources=sources, deps=deps, jobs=production['compile_cpu_limit'], steps=steps)
 
 
 def audit(folder):
@@ -71,6 +87,7 @@ def audit(folder):
                                             receipt['signed_sha256']))
     return dict(worker=worker, revision=freeze['revision'], linked='entries.o' in rows,
                 evidence=dict(selected=clock['selected'], inventory=counts, common=common,
+                              build=common_build(freeze, result['production'], receipt['commands']),
                               **{k: freeze[k] for k in ('inputs', 'hardware', 'toolchain', 'sdk',
                                                         'python', 'policy', 'profile')}))
 
@@ -158,7 +175,8 @@ def launch(worker, source, selected, mode, seed, lease):
                          entry_to_admission_ms=admission['entry_to_admission_ms'],
                          load1=host['before']['load1'], background_cores=host['background_cores'],
                          swapin_bytes=host['swapin_bytes'], samples=host['samples'])
-        hit = bool(re.search(r'"qualification_cache":\s*"hit"', log))
+        hit = log.count('"qualification_cache"') == 1 and bool(
+            re.search(r'^\s*"qualification_cache":\s*"hit"\s*,?$', log, re.M))
         if mode == 'draw':
             aggregate.update(draw(json.loads(run.stdout), log))
             aggregate['first_flip_ms'] = first

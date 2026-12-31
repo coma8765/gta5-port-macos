@@ -142,17 +142,35 @@ fixed. Do not import objects. If later work has landed, isolate the two
 metadata changes before measuring. In particular, keep scheduling changes
 out of this comparison.
 
-Apply only the audit instrumentation from this change to both revisions.
-From the checker checkout, set `CHECK` to the commit containing the audit
-changes and `CONTROL` and `LINKED` to those worktrees.
+Apply the same audit instrumentation to both clean trees. `CONTROL` and
+`LINKED` are their absolute paths. The patch ends at the original meter
+commit. Using the tip of the checker branch would also backport later
+production changes to the auditor.
 
 ```sh
+test "$(git -C "$CONTROL" rev-parse HEAD)" = "$(git rev-parse dba936e6)" || exit 1
+test "$(git -C "$LINKED" rev-parse HEAD)" = "$(git rev-parse 8f7b7464)" || exit 1
 for tree in "$CONTROL" "$LINKED"; do
-  git diff -U1 8f7b7464 "$CHECK" -- tools/cold_audit.py .github/cold_benchmark.py |
+  test -z "$(git -C "$tree" status --porcelain)" || exit 1
+  git diff -U1 8f7b7464 0c1ef207 -- tools/cold_audit.py .github/cold_benchmark.py |
     git -C "$tree" apply || exit 1
   git -C "$tree" diff --check || exit 1
 done
 ```
+
+This pair predates the large-owner constexpr budget (#1642) and resume
+table split (#1645). The linked owner failed the 410,649-row synthetic
+check with the original Clang budget. The same check passed with #1642
+and 13,140,768 steps. This only tests compilation of the typed span array.
+
+Leave full Pathless parity **unverified** until both private trees have
+the same prerequisites. Record both revisions and review the complete
+source delta. Require the same owner step budget at the same row count,
+the same resume definitions and placement, and identical unrelated
+runtime changes. A current linked build against the historical control
+cannot establish parity. Separately repeat the static and signed checks
+for that matched pair before collecting timings. Exclude partial builds,
+isolated objects and imported caches.
 
 Run [the static captures and stream comparison](STATIC_REFERENCE.md#static-comparison)
 from the respective trees before timing. Require the pinned version,
@@ -179,8 +197,9 @@ python3 -B .github/signed_workers.py "$A" "$B" "$SOURCE" --pairs 3 --wait 600
 
 Omit `--pairs` for just the [signed inventory](../../tools/linked_program.py).
 Both `passed` and clean `over_limit` attempts are eligible. The checker
-revalidates the source, receipts, common executable objects, worker
-identity and strict signatures. On a thin, unstripped Darwin arm64
+revalidates the source, receipts, compiler job limit, common generator
+and CPU sources, dependency headers and archives, common executable
+objects, worker identity and strict signatures. On a thin, unstripped Darwin arm64
 executable it reads the actual Program extents, resolves rebases with
 `dyld_info` and uses final Mach-O symbols to identify functions. It compares
 ordered span PCs, lengths and bytes and every entry PC and resolved block

@@ -182,6 +182,74 @@ class SignedComparison(unittest.TestCase):
         with self.assertRaises(ValueError):
             signed.producers(report, dict(receipt, commands=commands[1:]), reuse)
 
+        for obj in ('library/span_data.o', 'entries.o'):
+            with self.assertRaises(ValueError):
+                signed.producers(report, dict(receipt, inputs=cold_rows | {obj: dict(origin='recover')}), reuse)
+
+    def test_matching_attempts_across_private_trees(self):
+        def attempt(rev, linked):
+            folder = self.source.parent / rev / '000001'
+            build = folder / 'build'
+            folder.mkdir(mode=0o700, parents=True)
+            build.mkdir()
+            sources = {f'/{rev}/{name}': 'same' for name in
+                       ('tools/arm_prebuild.py', 'tools/arm_resume.py', 'src/cpu/arm_native.cpp')}
+            deps = {f'/{rev}/{lib}': dict(path='deps/' + lib, sha256='same')
+                    for lib in ('fex/lib/libFEXCore.a', 'unicorn/lib/libunicorn.a')}
+            image = dict(origin='extract')
+            rows = {'image': image, 'program.o': dict(origin='compile'), 'ps5_live': dict(origin='link')}
+            if linked:
+                sources[f'/{rev}/tools/arm_entries.py'] = 'new'
+                rows['entries.o'] = dict(origin='generate')
+            freeze = dict(self.inputs, revision=rev, compiler=sources, generic=deps, hardware={}, toolchain={},
+                          sdk='sdk', python='python', policy={})
+            cold.save(folder.parent / 'freeze.json', freeze)
+            cold.save(folder / 'generic.json', dict(freeze=cold.prebuild.digest(folder.parent / 'freeze.json')))
+            cold.save(folder / 'clock.json', dict(start_ns=1, stop_ns=3, selected='same'))
+            cold.save(folder / 'result.json', dict(revision=rev, profile='pathless', stage='complete',
+                status='over_limit', host=dict(contamination=[], samples=1), outer_ns=2, stages_ns=dict(total=2),
+                inventory=dict(decoded=10, lowered=9, invalid=0, skipped=0, capped=0, unsupported=0),
+                production=dict(compile_cpu_limit=12), helper=dict(cache_hit=False),
+                warm=dict(cache_hit=True, emit_ms=0, compile_ms=0, link_ms=0, sign_ms=0)))
+            cold.save(folder / 'worker.json', dict(key=rev, path=rev, inode=int(linked)))
+            cold.save(build / 'cold.json', dict(inputs=rows, signed_sha256='signed', commands=[
+                ['c++', '--no-default-config', '-O3', '-o', rev + '/' + name] for name in ('program.o', 'ps5_live')]))
+            cold.save(build / 'warm.json', dict(inputs=dict(image=image), signed_sha256=None, commands=[
+                ['ps5_native_text'], [cold.prebuild.CODESIGN, '--verify', '--strict', rev]]))
+            return folder
+
+        control, candidate = attempt('before', False), attempt('after', True)
+
+        def verify(build, *args):
+            return json.loads((build.parent / 'worker.json').read_bytes())
+
+        with patch.object(cold.cold_audit, 'verify', side_effect=verify), \
+                patch.object(signed.linked_program, 'compare', return_value=dict(entries=9)) as compare:
+            self.assertEqual(signed.ready(control, candidate, self.source)[2]['checked'], 1)
+            for file, key, change in [
+                    (candidate / 'result.json', 'production', dict(compile_cpu_limit=6)),
+                    (candidate / 'build/cold.json', 'commands', [['c++', '--no-default-config', '-O3',
+                        '-fconstexpr-steps=13140768', '-o', 'after/program.o'],
+                        ['c++', '--no-default-config', '-O3', '-o', 'after/ps5_live']])]:
+                saved = json.loads(file.read_bytes())
+                cold.save(file, saved | {key: change})
+                with self.assertRaises(ValueError):
+                    signed.ready(control, candidate, self.source)
+                cold.save(file, saved)
+            file = candidate.parent / 'freeze.json'
+            frozen = json.loads(file.read_bytes())
+            for group, key in [('compiler', '/after/tools/arm_resume.py'), ('generic', '/after/fex/lib/libFEXCore.a')]:
+                changed = json.loads(json.dumps(frozen))
+                if group == 'compiler':
+                    changed[group][key] = 'other'
+                else:
+                    changed[group][key]['sha256'] = 'other'
+                cold.save(file, changed)
+                cold.save(candidate / 'generic.json', dict(freeze=cold.prebuild.digest(file)))
+                with self.assertRaises(ValueError):
+                    signed.ready(control, candidate, self.source)
+            compare.assert_called_once()
+
     def test_draw_starts_after_flip_one(self):
         from test_static_benchmark import evidence
         info, lines = evidence()
@@ -233,6 +301,14 @@ class SignedComparison(unittest.TestCase):
             result = signed.series('AB', self.source, self.inputs, None, 3)
         self.assertEqual([c.args[3] for c in run.call_args_list], ['packet'] * 4 + ['draw'] * 6)
         self.assertEqual(result['change_pct']['p95_ms'], 0)
+
+    def test_reject_changed_packet_or_runtime_compilation(self):
+        self.inputs['profile'] = 'animal-well'
+        packet = (dict(packet='same'), {}, True)
+        for runs in ([packet] * 3 + [(dict(packet='different'), {}, True)],
+                     [packet] * 4 + [(None, dict(runtime_blocks=i), True) for i in (0, 1)]):
+            with patch.object(signed, 'launch', side_effect=runs), self.assertRaises(ValueError):
+                signed.series('AB', self.source, self.inputs, None, 3)
 
     def test_reject_cold_qualification_and_contamination(self):
         with patch.object(signed, 'launch', return_value=({}, {}, False)), self.assertRaises(ValueError):
