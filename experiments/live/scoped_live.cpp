@@ -593,12 +593,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 [&](auto packets, ScopedWriteSet& batch, uint32_t, uint32_t) {
                     stage_scoped_chain_draw(engine, mappings, shaders, state, pending_registers,
                                             packets, batch, owned);
+                    state.draw_seen = true;
                 }, [&](uint32_t handle, uint32_t index) {
                     check(!state.render_target && !state.last_target, "invalid_scoped_render_wait");
                     state.render_target = video.validate_render_wait(engine, mappings, handle, index);
                     state.render_handle = handle;
                     state.render_index = index;
-                }, compute ? &*compute : nullptr, &wave_cache);
+                }, compute ? &*compute : nullptr, &wave_cache, state.draw_seen);
             state.stage(journal);
         } catch (...) {
             dump_scoped_compute_isa(engine, mappings, shaders, descriptor, capture, owned);

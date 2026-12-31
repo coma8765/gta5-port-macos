@@ -17,7 +17,7 @@ template<class Wait = std::nullptr_t>
 inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& capture,
         const ScopedCommandChain& chain, ScopedWriteSet& journal, auto&& clock_ticks, auto&& draw,
         Wait render_wait = nullptr, const ScopedChainCompute* compute = nullptr,
-        ScopedWaveCache* wave_cache = nullptr) {
+        ScopedWaveCache* wave_cache = nullptr, bool draw_seen = false) {
     const auto terminal = std::span<const uint32_t>(capture.commands.words);
     auto words = terminal;
     const gpu::WordBuffer* parent_segment = nullptr;
@@ -186,9 +186,10 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         require(!inherited_base && !inherited_offset && !inherited_indices.base &&
                 !inherited_indices.capacity && !inherited_indices.type);
         // AnyPS5 Submission.cpp copyLink parks at REWIND even before the
-        // first draw. Require a release in the terminal sync prefix so
-        // barriers or padding alone cannot authorize an initial park.
-        require(chain.continuation || (chain.rewind && !compute && !result.sync.waits && !effects.empty()));
+        // first draw. A resume may follow another release-only park.
+        // Only a completed draw callback permits a trailing flip.
+        require((chain.continuation && draw_seen) ||
+                (chain.rewind && !compute && !result.sync.waits && !effects.empty()));
     }
     if (chain.rewind) {
         while (words.size() >= 2 && words[0] == 0xc0001000 && !words[1]) words = words.subspan(2);
