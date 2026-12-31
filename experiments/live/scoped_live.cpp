@@ -18,6 +18,7 @@
 #include "scoped_sync.hpp"
 #include "scoped_record.hpp"
 #include "scoped_growth.hpp"
+#include "scoped_signal.hpp"
 #include "scoped_bsearch.hpp"
 #include "scoped_finalize.hpp"
 #include "scoped_once.hpp"
@@ -423,6 +424,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
     static_assert(once_stub > ScopedPlugins::finished + 1 && ScopedOnce::stop(once_stub) + 1 < callbacks + page);
     ScopedOnce::install(engine, once_stub);
     allow(ScopedOnce::stop(once_stub));
+    ScopedSignal signals;
+    constexpr auto signal_stub = callbacks + 0x380;
+    static_assert(signal_stub > ScopedOnce::stop(once_stub) + 1 && ScopedSignal::stop(signal_stub) + 1 < callbacks + page);
+    ScopedSignal::install(engine, signal_stub);
+    allow(ScopedSignal::stop(signal_stub));
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
@@ -696,6 +702,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         if (pending_compute) throw std::runtime_error("checkpoint_pending_compute");
         if (parked) throw std::runtime_error("checkpoint_pending_scoped_rewind");
         if (json_init.active()) throw std::runtime_error("checkpoint_pending_json_allocator");
+        if (signals.active()) throw std::runtime_error("checkpoint_pending_guest_signal");
         if (notifications.active()) throw std::runtime_error("checkpoint_pending_np_callback");
         if (sorts.active()) throw std::runtime_error("checkpoint_pending_qsort");
         if (finalize.active()) throw std::runtime_error("checkpoint_pending_finalize");
@@ -841,6 +848,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         if (exit.reason != cpu::Reason::service) throw std::runtime_error(exit.detail);
         auto& context = schedule.select(event);
         auto& bridge = context.bridge;
+        if (pc == ScopedSignal::stop(signal_stub)) {
+            progress.nid = services::raise_exception_nid;
+            signals.finish(engine.memory(), thread, regs);
+            session.waits.finish_interrupt(thread);
+            session.waits.wake();
+            if (thread != main_thread) ++progress.worker_calls;
+            complete_service();
+            continue;
+        }
         if (pc == ScopedOnce::stop(once_stub)) {
             progress.nid = services::execute_once_nid;
             CallbackStep step(probe, thread, Family::once, true);
@@ -971,6 +987,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         // Keep TLS and the join claim live until all guest destructors return.
         auto finish_thread = [&](uint64_t value, bool via_ret) {
             check(!plugins.pending(thread), "unfinished_plugin_callback");
+            check(!signals.active(thread), "unfinished_guest_signal");
             check(!once.active(thread), "unfinished_once_callback");
             check(!notifications.active(thread), "unfinished_np_callback");
             check(!json_init.active(thread), "unfinished_json_allocator");
@@ -990,6 +1007,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
             ++progress.workers_exited;
         };
         if (pc == ScopedThreadExit::stop) {
+            check(!signals.active(thread), "unfinished_guest_signal");
             check(!once.active(thread), "unfinished_once_callback");
             check(!notifications.active(thread) && !json_init.active(thread) && !sorts.active(thread) && !searches.active(thread) && !finalize.active(thread) && !growing.contains(thread) && !bridge.active(),
                   "unfinished_thread_exit_callback");
@@ -1058,7 +1076,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         check(once.accepts(thread, regs, progress.caller) || finalize.accepts(thread, regs, progress.caller) ||
               notifications.accepts(thread, regs, progress.caller) || json_init.accepts(thread, regs, progress.caller) ||
               sorts.accepts(thread, regs, progress.caller) || context.exits.accepts(regs, progress.caller) ||
-              growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) ||
+              signals.accepts(thread, regs, progress.caller) || growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) ||
               (bridge.accepts_nested_call(regs) && (plugin || caller != plan.modules.end())), "invalid_scoped_return");
         const auto& b = [&]() -> const loader::Binding& {
             if (!aliases.empty() && caller != plan.modules.end() && caller->name != target.module)
@@ -1805,6 +1823,22 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
             } else if (pc == install_exception_trap && b.required.module == "libkernel.prx" &&
                        nid == services::install_exception_nid) {
                 value = exceptions.install(uint32_t(regs.rdi), regs.rsi, owns_handler);
+            } else if (pc == raise_exception_trap && b.required.module == "libkernel.prx" &&
+                       nid == services::raise_exception_nid) {
+                const auto* receiver = schedule.live_worker(regs.rdi);
+                value = exceptions.raise(uint32_t(regs.rsi), receiver != nullptr, [&](uint64_t handler) {
+                    const auto id = receiver->thread;
+                    if (signals.active(id)) return; // Coalesce another pending signal 30.
+                    session.waits.interrupt_wait(id, [&](const Event& pending, uint64_t link) {
+                        const auto& saved = pending.exit.state;
+                        const auto binding = startup.targets.find(pending.exit.trap_pc);
+                        check(binding != startup.targets.end() && binding->second->required.module == "libkernel.prx" &&
+                              binding->second->symbol.substr(0, 11) == services::scoped_umtx_nid &&
+                              saved.fs == receiver->fs && uint32_t(saved.rsi) == 2 && !saved.r8,
+                              "unsupported_guest_signal_target");
+                        signals.enter(engine, id, saved, link, receiver->bottom, receiver->top, signal_stub, handler);
+                    });
+                });
             } else if (b.required.module == "libkernel.prx" && nid == posix_equal_nid) {
                 value = regs.rdi == regs.rsi;
             } else if (b.required.module == "libkernel.prx" && nid == posix_detach_nid) {
@@ -2134,7 +2168,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
             caller == plan.modules.begin() && &b == &target && b.module == image.name &&
             !pending_compute && !parked && !initializers.pending() && !cxx.pending_initializer() &&
             !bridge.active() && !context.exits.active() && !once.active(thread) &&
-            !notifications.active(thread) && !json_init.active(thread) && !sorts.active(thread) &&
+            !signals.active(thread) && !notifications.active(thread) && !json_init.active(thread) && !sorts.active(thread) &&
             !finalize.active(thread) && !searches.active(thread) && growing.empty() &&
             scalars->offer(b, pc, progress.caller, std::min<unsigned>(
                 4096 - window, 1'000'000 - progress.calls % 1'000'000)))

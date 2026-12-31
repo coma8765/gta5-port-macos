@@ -63,6 +63,7 @@ inline constexpr std::string_view scoped_query_nid = "rVjRvHJ0X6c";
 inline constexpr uint64_t scoped_services = traps + 2 * page;
 inline constexpr uint64_t scoped_divide_trap = scoped_services + 0x140;
 inline constexpr uint64_t scoped_tls_trap = scoped_services + 0x342;
+inline constexpr uint64_t raise_exception_trap = scoped_services + 0x374;
 inline constexpr uint64_t install_exception_trap = scoped_services + 0x372;
 inline constexpr uint64_t audio_offset = 0x680, audio2_offset = 0x6a0;
 
@@ -450,7 +451,8 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
     // Keep this library separate from the kernel and POSIX export groups.
     catalog.push_back({"libkernel.prx", "libkernel", "libkernel_unity", 0x101, 1, 0x209,
                        NativeStartup::stateless,
-                       {{services::install_exception_nid, SymbolKind::function, install_exception_trap}}});
+                       {{services::install_exception_nid, SymbolKind::function, install_exception_trap},
+                        {services::raise_exception_nid, SymbolKind::function, raise_exception_trap}}});
     offer_missing_calls(options);
 }
 
