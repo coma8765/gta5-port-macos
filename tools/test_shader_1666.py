@@ -1,0 +1,206 @@
+"""Generated pixel ALU checks. Run with python3 -B tools/test_shader_1666.py --probe FILE.
+
+The standard --no-metal probe checks acceptance and the exact rejection site.
+Expected uint results refer to v0 at export. A test-only copy of the probe can
+also expose its emitted declarations for compile-time checks (see below).
+"""
+import argparse
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tempfile
+
+END = (0xF800180F, 0, 0xBF810000)  # export v0 in all channels
+ZERO = 0x7E000280
+
+
+def scalar(dst, bits):
+    return (0xBE8003FF | dst << 16, bits)
+
+
+def vector(dst, bits):
+    return (0x7E0002FF | dst << 17, bits)
+
+
+def vop3(op, dst, x, y, z=0):
+    return (0xD4000000 | op << 16 | dst, x | y << 9 | z << 18)
+
+
+def write(lane, src=4):
+    return vop3(0x361, 8, src, 128 + lane)
+
+
+def read(lane, dst=6):
+    return vop3(0x360, dst, 264, 128 + lane)
+
+
+def positive():
+    # Name, generated body, exact exported bits. Use the old destination
+    # as an operand so a write cannot discard the reaching definition.
+    for name, op, a, b, expected in [
+        ("add-wrap", 2, 0xffffffff, 1, 0),
+        ("add-sign", 2, 0x7fffffff, 1, 0x80000000),
+        ("sub", 3, 0, 1, 0xffffffff),
+        ("mul", 0x26, 0x80000001, 2, 2),
+        ("and", 0xe, 0xff00ffff, 0x12345678, 0x12005678),
+        ("lshr", 0x20, 0x80000001, 63, 1),
+        ("lshl", 0x1e, 3, 33, 6),
+    ]:
+        word = 0x80000000 | op << 23 | 4 << 16 | 5 << 8 | 4
+        yield name, (*scalar(4, a), *scalar(5, b), word, 0x7E000204), expected
+    yield "addk", (*scalar(4, 1), 0xB784FFFF, 0x7E000204), 0
+    yield "high-copy", (*scalar(105, 0x80000000), 0xBEE60369, 0x7E000266), 0x80000000
+    yield "extract", (*vector(1, 0x80000000), *vop3(0x148, 0, 257, 191, 132)), 1
+    yield "width-zero", (*vector(1, 0xffffffff), *vop3(0x148, 0, 257, 128, 160)), 0
+    yield "shift-add", (*vector(1, 0xffffffff), *vop3(0x346, 0, 257, 161, 131)), 1
+    yield "high-product", (*vector(1, 0xffffffff), *vop3(0x16a, 0, 255, 257), 0xffffffff), 0xfffffffe
+    yield "ashr", (*vector(1, 0x80000000), 0x300002BF), 0xffffffff
+    yield "lshr-sdwa", (*scalar(4, 0x80000000), 0x2C0008F9, 0x868606BF), 1
+    yield "sub-sdwa", (*vector(1, 0), *scalar(4, 1), 0x4C0008F9, 0x86060601), 0xffffffff
+    yield "mov-dword", (*scalar(4, 0x7fc01234), 0x7E0002F9, 0x00861604), 0x7fc01234
+    yield "mov-keep", (*vector(0, 0x12345678), 0x7E0002F9, 0x00031100), 0x12341278
+    yield "mov-pad", (*vector(1, 0x12345678), 0x7E0002F9, 0x00040501), 0x56780000
+    yield "mov-sext", (*vector(1, 0x80000000), 0x7E0002F9, 0x000B0601), 0xffffff80
+    yield "mov-fill", (*vector(1, 0x80), 0x7E0002F9, 0x00060901), 0xffff8000
+    yield "spill", (*scalar(4, 42), *write(31), *scalar(4, 9), *write(0),
+                    *read(31), *read(0, 7), 0x81860706, 0x7E000206), 33
+    yield "spill-replace", (*write(3, 129), *write(3, 130), *read(3), 0x7E000206), 2
+    for x, expected in [(0, 0), (7, 0x3ee00000), (8, 0xbf000000), (255, 0xbd800000)]:
+        yield f"offset-{x}", (*vector(1, x), 0x7E001D01), expected
+    for x, expected in [(0, 0), (0x80000000, 0), (0xbf800000, 0), (0x3fc00000, 1),
+                        (0x4f7fffff, 0xffffff00), (0x4f800000, 0xffffffff),
+                        (0x7f800000, 0xffffffff), (0x7fc01234, 0), (0xffc01234, 0)]:
+        yield f"uint-{x}", (*vector(1, x), 0x7E000F01), expected
+    yield "uint-abs", (*vector(1, 0xbfc00000), 0x7E000EF9, 0x00260601), 1
+    yield "mixed-mul", (*scalar(4, 0x40000000), *vector(1, 0xbfc00000), 0x10000204), 0xc0400000
+    # (1+2^-23)*(1-2^-23)-1 distinguishes two roundings from a fused operation.
+    args = (*vector(4, 0x3f800001), *scalar(5, 0x3f7ffffe), *scalar(6, 0xbf800000))
+    yield "mixed-mad", (*args, *vop3(0x141, 0, 260, 5, 6)), 0
+    yield "mixed-fma", (*args, *vop3(0x14b, 0, 260, 5, 6)), 0xa8800000
+    yield "fract-neg", (*vector(1, 0x3fa00000), 0x7E0040F9, 0x00160601), 0x3f400000
+    yield "fract-limit", (*vector(1, 0xb1000000), 0x7E004101), 0x3f7fffff
+    yield "fract-scale", (*vector(1, 0x3f400000), 0x7E0040F9, 0x00066601), 0x3f800000
+    yield "rsq-abs", (*vector(1, 0xc0800000), 0x7E005CF9, 0x00260601), 0x3f000000
+
+
+def negative():
+    # Prefix is known-good. Require rejection at the tested instruction,
+    # even if the later wait or full overwrite would conceal the error.
+    load = (0xF4280100, 0xFA000010)
+    sample = (0x7E0002F2, 0x7E0202F2, 0xF09C0108, 0x00400800)
+    saved = (0xBE84047E, 0xBEFE0A7E)
+    yield "undefined-mul", (), (0x10000804,)
+    yield "undefined-mad", (), vop3(0x141, 0, 260, 5, 6)
+    yield "undefined-preserve", (), (0x7E0002F9, 0x00801004)
+    yield "pending-scalar", load, (0x81058104,)
+    yield "pending-mul", load, (0x10000404,)
+    yield "pending-write", load, (0x81048181,)
+    yield "pending-lane", load, write(0)
+    yield "pending-mad", sample, vop3(0x141, 0, 264, 5, 6)
+    yield "pending-vgpr", sample, (0x30001081,)
+    yield "pending-lane-dst", sample, write(0)
+    yield "pending-preserve", sample, (0x7E1002F9, 0x00801004)
+    yield "saved-read", saved, write(0, 5)
+    yield "saved-write", saved, (0x81058181,)
+    yield "saved-restore", (*saved, *write(0, 130)), read(0, 4)
+    yield "unwritten-lane", write(1), read(0)
+    yield "wave-dependent", (), write(32)
+    yield "dynamic-lane", (), vop3(0x361, 8, 4, 5)
+    yield "varying-spill", (ZERO,), write(0, 256)
+    yield "whole-vgpr", write(1), (0x7E000308,)
+    yield "stale-lane", (*write(1), *vector(8, 0)), read(1)
+    yield "stale-mask", (ZERO, 0x7C0600F0, 0x816B8181), (0x02020080,)
+    yield "scc", (0x81048181,), (0xBE8503FD,)
+    yield "mov-clamp", (ZERO,), (0x7E0002F9, 0x00062600)
+    yield "mov-scale", (ZERO,), (0x7E0002F9, 0x00064600)
+    yield "mov-reserved", (ZERO,), (0x7E0002F9, 0x00460600)
+    yield "shift-scale", (ZERO,), (0x2C0000F9, 0x06064600)
+    yield "sub-neg", (ZERO,), (0x4C0000F9, 0x06160600)
+    yield "mulhi-extra", (ZERO,), vop3(0x16a, 0, 256, 129, 130)
+    yield "bfe-scale", (ZERO,), vop3(0x148, 0, 256, 129, 130 | 512)
+    yield "fract-reserved", (ZERO,), (0x7E0040F9, 0x01060600)
+    yield "uint-clamp", (ZERO,), (0x7E000EF9, 0x00062600)
+    yield "after-export", (ZERO, *END[:2]), (0x7E000F00,)
+
+
+def assertions(source, path):
+    """Emit static_asserts for inclusion in the next private analyzer build.
+
+    In a private probe.cpp copy, just before the direct_msl success line, add
+        std::cerr << file << '\\n' << stage.source;
+    Run this script with --probe <that probe> --assertions <fresh header>.
+    Include that header in the private probe.cpp and rebuild the probe.
+    Only use this variant with these generated fixtures.
+    """
+    # Constant-fold the actual emitted scalar expressions as C++23. The math
+    # references cover these finite inputs only. The fused test product and
+    # sum are both exact in double. No claim about Metal device rounding.
+    header = """#include <bit>
+namespace pixel_alu_fixture {
+using uint = unsigned;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+constexpr uint mulhi(uint x, uint y) { return (1ull * x * y) >> 32; }
+constexpr float abs(float x) { return x < 0 ? -x : x; }
+constexpr float fma(float x, float y, float z) { return float(double(x) * y + z); }
+constexpr bool isfinite(float x) { return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u; }
+constexpr float floor(float x) { return int(x) - float(x < int(x)); }
+constexpr float fmin(float x, float y) { return x < y ? x : y; }
+constexpr float saturate(float x) { return x < 0 ? 0 : fmin(x, 1); }
+constexpr float rsqrt(float x) {
+    double root = 1;
+    for (int n = 0; n < 12; ++n) root = (root + x / root) * 0.5;
+    return float(1 / root);
+}
+"""
+    parts = re.split(r"^pixel-([\w-]+)\.bin\n", source, flags=re.M)
+    stages = dict(zip(parts[1::2], parts[2::2]))
+    for name, _, bits in positive():
+        stage = stages[name]
+        body = re.search(r"#pragma clang fp contract\(off\)\n(.*?)    return as_type<float4>\(uint4\((r\d+),", stage, re.S)
+        if not body:
+            raise AssertionError(name)
+        header += ('static_assert([] {\n' + body[1] +
+                   f'    return {body[2]};\n}}() == {bits}u, "{name}");\n')
+    with path.open("x") as out:
+        out.write(header + "}\n")
+
+
+def check(probe, output):
+    cases = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, words, _ in positive():
+            cases[name] = (words, None)
+        for name, prefix, bad in negative():
+            cases[name] = ((*prefix, *bad, ZERO), 4 * len(prefix))
+        files = []
+        for name, (words, _) in cases.items():
+            path = Path(tmp) / f"pixel-{name}.bin"
+            path.write_bytes(struct.pack(f"<{len(words)+3}I", *words, *END))
+            files.append(path)
+        result = subprocess.run([probe, "--no-metal", *files], check=True, capture_output=True, text=True)
+    rows = {}
+    for line in result.stdout.splitlines():
+        row = line.split("\t")
+        if row[0] == "R" and row[2] in ("decode", "direct_msl"):
+            rows[row[1][6:-4]] = row
+    errors = []
+    for name, (_, pc) in cases.items():
+        row = rows.get(name)
+        if name == "bfe-scale" and row and row[2:4] == ["decode", "failed"] and "VOP3 source modifiers" in row[-1]:
+            continue
+        if not row or row[2] != "direct_msl" or (row[3:5] != (["ok", ""] if pc is None else ["failed", str(pc)])):
+            errors.append(f"{name}: {row}")
+    if errors:
+        raise AssertionError("\n".join(errors))
+    if output:
+        assertions(result.stderr, output)
+    print(f"{len(cases)} static translation checks passed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--probe", required=True, type=Path)
+    parser.add_argument("--assertions", type=Path, help="write compile-time checks using a test-only probe")
+    args = parser.parse_args()
+    check(args.probe, args.assertions)
