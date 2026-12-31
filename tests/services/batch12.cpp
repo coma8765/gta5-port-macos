@@ -222,7 +222,9 @@ void sort_records() {
 enum class ComparatorCase { exact, modified, truncated, writable, disabled, automatic, no_image };
 
 template<size_t Count>
-void verified_records(ComparatorCase mode, bool execute_only = false) {
+void verified_records(ComparatorCase mode, bool execute_only = false,
+                      std::span<const uint8_t> supplied = {}, size_t key_size = 4) {
+    constexpr auto stub = code + 512;
     auto engine = cpu::unicorn();
     auto& e = *engine;
     const auto flags = execute_only ? 1u : 5u;
@@ -233,7 +235,8 @@ void verified_records(ComparatorCase mode, bool execute_only = false) {
     e.write(service, std::array<uint8_t,2>{0xcc,0xc3});
     constexpr std::array<uint8_t,13> ascending{
         0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3};
-    auto body = ascending;
+    std::vector<uint8_t> body(ascending.begin(),ascending.end());
+    if (!supplied.empty()) body.assign(supplied.begin(),supplied.end());
     // Insert a NOP before RET to test exact validation of the last byte.
     if (mode == ComparatorCase::modified) {
         body.back() = 0x90;
@@ -256,7 +259,10 @@ void verified_records(ComparatorCase mode, bool execute_only = false) {
         source[i] = {keys[i%std::size(keys)], i};
     auto expected = source;
     std::stable_sort(expected.begin(), expected.end(),
-                     [](const Record& a, const Record& b) { return a.front() < b.front(); });
+                     [key_size](const Record& a, const Record& b) {
+                         if (key_size == 2) return uint16_t(a.front()) < uint16_t(b.front());
+                         return a.front() < b.front();
+                     });
     // Unaligned guest records, with 64-bit addresses and distinct duplicate payloads.
     constexpr auto base = top + 11;
     e.write(base, std::bit_cast<Bytes>(source));
@@ -273,7 +279,7 @@ void verified_records(ComparatorCase mode, bool execute_only = false) {
         return x.state;
     };
     const auto r = run(service);
-    if (mode == ComparatorCase::automatic) {
+    if (mode == ComparatorCase::automatic && supplied.empty()) {
         auto narrow = r;
         narrow.rdx = 4;
         narrow.rsi = 4096;
@@ -283,7 +289,7 @@ void verified_records(ComparatorCase mode, bool execute_only = false) {
     }
     const auto completed = sort.begin(e,t,r,code+5,data,top,stub,
                                       mode == ComparatorCase::no_image ? nullptr : &image);
-    check(completed == (mode == ComparatorCase::exact));
+    check(completed == (mode == ComparatorCase::exact || mode == ComparatorCase::automatic));
     check(sort.active(t) == !completed);
     for (size_t n=0; sort.active(t); ++n) {
         check(n < Count*std::bit_width(Count-1));
@@ -296,6 +302,57 @@ void verified_records(ComparatorCase mode, bool execute_only = false) {
     Bytes result{};
     e.read(base,result);
     check(done.rsp == top && done.rax == saved && std::bit_cast<Table>(result) == expected);
+}
+
+// Build two synthetic leaf functions. Vary the scratch locations, argument
+// order and branch layout independently of the compiler that built the host.
+void spilled_comparators() {
+    using services::IntegerComparator;
+    for (const unsigned width : {2,4}) {
+        std::vector<uint8_t> body{
+            0x48,0x89,0x74,0x24,0xd0, // Save RSI at RSP-48.
+            0x48,0x89,0x7c,0x24,0xe8, // Save RDI at RSP-24.
+            0x90
+        };
+        const auto compare_keys = [&] {
+            body.insert(body.end(), {0x48,0x8b,0x44,0x24,0xe8});
+            if (width == 2) {
+                body.insert(body.end(), {0x0f,0xb7,0x00,0x48,0x8b,0x4c,0x24,0xd0,
+                                         0x0f,0xb7,0x09,0x39,0xc8});
+            } else {
+                body.insert(body.end(), {0x8b,0x00,0x89,0x44,0x24,0xc0,
+                                         0x48,0x8b,0x44,0x24,0xd0,0x8b,0x00,0x89,0x44,0x24,0xbc,
+                                         0x8b,0x44,0x24,0xc0,0x3b,0x44,0x24,0xbc});
+            }
+        };
+        compare_keys();
+        const auto branch = body.size();
+        body.insert(body.end(), {0x0f,uint8_t(width==2 ? 0x8d : 0x83),6,0,0,0, // JGE or JAE
+                                 0xb8,0xff,0xff,0xff,0xff,0xc3}); // return -1
+        if (width==2) compare_keys();
+        else body.insert(body.end(), {0x8b,0x44,0x24,0xc0,0x3b,0x44,0x24,0xbc});
+        body.insert(body.end(), {0x0f,uint8_t(width==2 ? 0x9f : 0x97),0xc0,0x24,1,
+                                 0x0f,0xb6,0xc0,0x89,0x44,0x24,0x98,
+                                 0xe9,1,0,0,0,0xcc,0x8b,0x44,0x24,0x98,0xc3});
+        check(IntegerComparator::unsigned_key(body) == width);
+        verified_records<48>(ComparatorCase::automatic,true,body,width);
+        verified_records<48>(ComparatorCase::disabled,false,body,width);
+        for (size_t len = 0; len < body.size(); ++len)
+            check(!IntegerComparator::unsigned_key(std::span(body).first(len)));
+        auto reject = [&](size_t i, uint8_t value) {
+            auto bad = body;
+            bad[i] = value;
+            check(!IntegerComparator::unsigned_key(bad));
+        };
+        reject(4,0);             // Store over return address.
+        reject(4,0xe8);          // Overlapping scratch slots.
+        reject(4,0xe0);          // Uninitialized pointer reload.
+        reject(3,0x27);          // Store through guest argument.
+        reject(branch+2,0xff);   // Invalid forward edge.
+        reject(branch+7,0);      // Wrong negative constant.
+        reject(body.size()-8,1); // Out-of-range final branch.
+        if (width==4) reject(branch+1,0x8d); // Signed comparison.
+    }
 }
 
 void sort_limits(Limit limit, size_t width) {
@@ -360,7 +417,7 @@ void sort_limits(Limit limit, size_t width) {
     engine->read(data, actual);
     check(actual == bytes);
     begin();
-    sort.finish_u32_key(memory);
+    sort.finish_unsigned_key(memory, 4);
     engine->read(data, actual);
     // Every trailing payload byte must follow the stable leading key order.
     std::vector<size_t> order(args.rsi);
@@ -628,6 +685,7 @@ void math() {
 int main() try {
     finalize_callbacks();
     search();
+    spilled_comparators();
     sort_records<48,4>();
     sort_records<4990,2>();
     sort_limits(Limit::automatic, 16);
