@@ -17,6 +17,7 @@ generated headers. Both use the [same runtime](docs/architecture/README.md).
 | Find a guide or check compatibility | [Documentation](docs/README.md) and [project status](docs/STATUS.md) |
 | Launch a game or try a generated scene | [macOS interface](docs/user_interface/README.md) and [shader tools](docs/user_interface/SHADERS.md) |
 | Trace a selection from the picker to native execution | [Static compilation](docs/architecture/STATIC_COMPILATION_ARCHITECTURE.md) |
+| Follow a GPU submission from guest memory to the screen | [GPU architecture](docs/architecture/GPU_RUNTIME.md) |
 | Verify a change locally | [Testing](docs/testing/README.md) and [benchmarking](docs/benchmarking/README.md) |
 | Plan and review a contribution | [Agent instructions](AGENTS.md) and [reporting guidance](docs/SECURITY.md) |
 
