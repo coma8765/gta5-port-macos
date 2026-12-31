@@ -763,6 +763,56 @@ int main() try {
     check(call(unregister, {.rdi=handle}) == 0x80290009u);
     video.retire_blank(services::Counter::frequency());
     check(!call(unregister, {.rdi=handle}) && video.pins().empty());
+
+    // Each tiled display slot has its own color plane and DCC metadata.
+    // The metadata can be a subrange of a larger mapping.
+    constexpr auto keys = start + 4 * tile;
+    const auto colors_only = mappings;
+    map_tile(keys, tile);
+    auto compressed = [&](uint64_t last) {
+        store(entries, std::array<uint64_t, 12>{start, keys, 0, 0, start + tile, keys + 4096, 0, 0, third, last});
+    };
+    store(stack + 8, std::array<uint64_t, 2>{0x208, 0});
+    auto dcc_attr = set;
+    dcc_attr.rcx = dcc_attr.r8 = 8;
+    check(call(attr, dcc_attr) == dcc_attr.rax);
+    store(stack + 8, std::array<uint64_t, 2>{1, 0});
+    auto reject_metadata = [&](uint64_t last, std::string_view reason) {
+        compressed(last);
+        reject(group, reg, reason);
+        check(!video.registration(handle) && video.pins().empty());
+    };
+    reject_metadata(0, "unsupported_video_buffer_group");
+    reject_metadata(keys+1, "invalid_video_metadata");
+    reject_metadata(UINT64_MAX-4095, "invalid_video_metadata");
+    reject_metadata(start, "overlapping_video_buffers");
+    reject_metadata(keys, "overlapping_video_buffers");
+    reject_metadata(keys+tile, "video_metadata_unmapped");
+    compressed(keys+8192);
+    store(entries+16, uint64_t{1});
+    reject(group, reg, "unsupported_video_buffer");
+    store(entries+16, uint64_t{});
+    store(attribute+48, uint32_t{0xffffffff});
+    reject(group, reg, "unsupported_video_buffer_attribute");
+    store(attribute+48, uint32_t{0x208});
+    store(attribute+4, uint32_t{1});
+    reject(group, reg, "unsupported_video_buffer_attribute");
+    store(attribute+4, uint32_t{});
+    check(!call(group, reg));
+    const auto dcc_pins = video.pins();
+    check(dcc_pins.size() == 6);
+    for (uint32_t i = 0; i != 3; ++i) {
+        check(dcc_pins[i].address == expected[i] && dcc_pins[i].size == tile);
+        check(dcc_pins[i+3].address == keys + i*4096 && dcc_pins[i+3].size == 4096);
+    }
+    reject_wait(handle, 2, "unsupported_compressed_video_surface");
+    checkpoint::Archive{}.save(path, {}, [&](auto& ar) { ar(video); });
+    checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(restored); });
+    check(unlink(path) == 0);
+    check(restored.registration(handle) && *restored.registration(handle) == *video.registration(handle));
+    restored.validate_checkpoint(*engine, mappings);
+    bad_restore(colors_only, "unowned_scoped_surface");
+    check(!call(unregister, {.rdi=handle}) && video.pins().empty());
     return 0;
 } catch (const std::runtime_error& e) {
     if (std::string_view(e.what()) == "unicorn_host_cache_unavailable") return 77;

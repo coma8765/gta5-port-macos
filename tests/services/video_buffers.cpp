@@ -151,6 +151,22 @@ int main() {
     const auto* group = buffers.lookup(1);
     check(group && group->handle == 1 && group->addresses == std::vector{second, first}, "wrong slots");
     check(!buffers.lookup(0) && !buffers.lookup(2) && !VideoBuffers{}.lookup(1), "group escaped port");
+    // The partially filled right and bottom metadata blocks still need
+    // complete pages. The tiled color footprint alone underestimates this.
+    {
+        auto compressed = *group;
+        constexpr uint64_t metadata = second + footprint, bytes = 8 * 5 * 4096;
+        compressed.metadata = {metadata, metadata + bytes};
+        check(compressed.validate(VideoBuffers::Policy::scoped) == footprint &&
+              compressed.metadata_size() == bytes, "wrong display metadata extent");
+        compressed.metadata[1] -= 4096;
+        bool overlap = false;
+        try { compressed.validate(VideoBuffers::Policy::scoped); }
+        catch (const std::runtime_error& e) {
+            overlap = std::string_view(e.what()) == "overlapping_video_buffers";
+        }
+        check(overlap, "overlooked the last metadata page");
+    }
     // Submit a full-size draw to slot zero of the actual, reverse-ordered group.
     auto capture = ordered_fixture::Frame{}.capture;
     auto table = std::ranges::find(capture.resources, 0x37000, &gpu::Resource::address);

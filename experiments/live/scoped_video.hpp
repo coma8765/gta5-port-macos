@@ -88,8 +88,9 @@ public:
         std::vector<services::ScopedMap::Pin> result;
         if (const auto* group = registration(1)) {
             const auto size = group->surface_size();
-            result.reserve(group->addresses.size());
+            result.reserve(group->addresses.size() + group->metadata.size());
             for (auto base : group->addresses) result.push_back({base, size});
+            for (auto base : group->metadata) result.push_back({base, group->metadata_size()});
         }
         return result;
     }
