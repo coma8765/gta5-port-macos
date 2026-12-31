@@ -287,6 +287,35 @@ int main() try {
             check(call(nid, {.rdi = 1, .rsi = end - 128}) == handle_error);
         }
     };
+    // VideoOutOpen may take a 16-byte service-thread header with an
+    // optional eight-byte affinity mask. Failed opens leave the port free.
+    using Settings = std::array<uint32_t, 6>;
+    auto try_open = [&](uint64_t address) {
+        return cpu::Registers{.rdi=255, .rcx=address};
+    };
+    auto bad_open = [&](uint64_t address) {
+        reject(open, try_open(address), "unsupported_video_out_configuration");
+    };
+    for (auto address : std::array<uint64_t, 3>{end-15, UINT64_MAX-14, UINT64_MAX})
+        bad_open(address);
+    for (auto settings : {Settings{24}, Settings{16, 2}, Settings{16, 0, 0, 0x101},
+                          Settings{16, 1, 255}, Settings{16, 1, 768}, Settings{16, 0, 0, 1},
+                          Settings{16, 0, 0, 1, 0x2000}, Settings{16, 0, 0, 1, 0, 1}}) {
+        store(end-24, settings);
+        bad_open(end-24);
+    }
+    store(end-16, std::array<uint32_t, 4>{16, 0, 0, 1});
+    bad_open(end-16);
+    closed();
+    for (auto settings : {Settings{16, 1, 256, 1, 1}, Settings{16, 1, 767, 1, 0x1fff}}) {
+        store(end-24, settings);
+        check(call(open, try_open(end-24)) == 1);
+        reject(open, try_open(end-24), "video_out_already_open");
+        check(!call(close_port, {.rdi=1}));
+    }
+    store(end-16, std::array<uint32_t, 4>{16, 0, UINT32_MAX, 0});
+    check(call(open, try_open(end-16)) == 1);
+    check(!call(close_port, {.rdi=1}));
     closed();
     engine->protect_data(slot, 0x4000, 6);
     constexpr uint64_t buffer = slot + 512, words = slot + 768;
