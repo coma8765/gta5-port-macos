@@ -42,6 +42,9 @@ class ScopedMap : public SessionMapping<ScopedMap> {
         // Copies retain identity. Splits, replacements and restores get fresh identities.
         // Never let an archive supply a host ownership identity.
         uint64_t identity = next_mapping_generation();
+        bool ordinary() const {
+            return (flags == 0x10 || flags == 0x400010) && type_override == UINT32_MAX;
+        }
         void checkpoint(auto& ar) { ar(address, physical, size, protection, flags, type_override); }
     };
     std::vector<Mapping> mappings;
@@ -169,6 +172,23 @@ public:
         return covered == size;
     }
 
+    // Reasserting existing data permissions must not split or replace a
+    // live view. Check every page and its backing, including both edges.
+    bool unchanged_protection(const ScopedDirect& direct, uint64_t address, uint64_t length,
+                              uint64_t protection) const {
+        if (!address || !length || address >= limit || length > limit - address || (protection & 4))
+            return false;
+        const auto first = address & ~(page - 1);
+        const auto end = (address + length + page - 1) & ~(page - 1);
+        if (!covers_virtual(first, end - first)) return false;
+        for (const auto& m : mappings) {
+            if (!overlaps(first, end - first, m.address, m.size)) continue;
+            if (!m.ordinary() || m.protection != protection || !direct.contains(m.physical, m.size))
+                return false;
+        }
+        return true;
+    }
+
     // DirectMemory.cpp:1916-1925,2030-2049. Round outwards to 16 KiB.
     // Validate every physical owner and stage both possible edge splits
     // before asking the engine to change guest data permissions once.
@@ -288,8 +308,7 @@ public:
     // permissions are independent and must be checked at the time of use.
     std::optional<DirectView> direct_view(uint64_t address, uint64_t size) const {
         for (const auto& m : mappings) {
-            const bool ordinary = (m.flags == 0x10 || m.flags == 0x400010) && m.type_override == UINT32_MAX;
-            DirectView view{m.address, m.size, m.protection, ordinary};
+            DirectView view{m.address, m.size, m.protection, m.ordinary()};
             if (view.contains(address, size)) return view;
         }
         return std::nullopt;
