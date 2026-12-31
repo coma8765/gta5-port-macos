@@ -435,12 +435,21 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                     p[end+5] == 0xc0036400) {
                     table(end, 0xc0036300);
                     table(end+5, 0xc0036400);
-                    const auto bank = p.subspan(end+10);
+                    size_t user = end + 10;
+                    // Direct index state can override the UC table before
+                    // the user bank. The main scan applies and validates
+                    // both updates in order, including the draw budget.
+                    if (p[user] == 0xc0017a00) {
+                        require(p.size() - user > 5 && p[user+1] == 0x20000243 &&
+                                p[user+3] == 0xc0002f00, user);
+                        user += 5;
+                    }
+                    const auto bank = p.subspan(user);
                     const size_t len = 2 + ((bank.front() >> 16) & 0x3fff);
-                    require(len <= bank.size() && scoped_graphics_user_write(bank.first(len)),end+10);
-                    rebind = at + end + 10 + len;
+                    require(len <= bank.size() && scoped_graphics_user_write(bank.first(len)), user);
+                    rebind = at + user + len;
                     if (bank.size() > len && bank[len] == 0xc0039f00) {
-                        table(end+10+len, 0xc0039f00);
+                        table(user + len, 0xc0039f00);
                         rebind += 5;
                     }
                 }

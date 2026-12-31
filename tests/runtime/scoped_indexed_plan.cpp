@@ -909,6 +909,50 @@ int main() try {
               ordered.dispatches == std::vector<size_t>{grid} &&
               ordered.sync.waits == 3 && ordered.sync.acquires == 4 && ordered.sync.releases == 4);
         {
+            auto rebound = input;
+            constexpr uint32_t uc = 0x940000;
+            const std::array<uint32_t, 2> stale{0x243, UINT32_MAX};
+            rebound.resources.push_back({uc, std::vector<uint8_t>(8)});
+            std::memcpy(rebound.resources.back().bytes.data(), stale.data(), 8);
+            // Complete the CX/SH/UC rebind, replacing the indirect index
+            // type before the user bank. Preserve the physical scratch.
+            const auto pos = first + 10;
+            const std::vector<uint32_t> block{
+                0xc0036300, sh, 0, 0x80000000, 6, 0xc0036400, uc, 0, 0x80000000, 1,
+                0xc0017a00, 0x20000243, 0x400, 0xc0002f00, 2,
+                0xc0017600, 0x8c, 17, 0xc0033500, 3, 0, 3, 0};
+            auto& commands = rebound.commands;
+            commands.words.insert(commands.words.begin()+pos, block.begin(), block.end());
+            commands.address -= 4 * block.size();
+            (void)scoped_feedback_offsets(rebound);
+            check(plan_scoped_indexed(rebound).draws ==
+                  std::vector<size_t>{first, pos+18, second+block.size()});
+            auto malformed = [&](size_t index, uint32_t value) {
+                auto bad = rebound;
+                bad.commands.words[pos+index] = value;
+                reject(bad);
+                try { (void)scoped_feedback_offsets(bad); }
+                catch (const gpu::Error&) { return; }
+                throw std::logic_error("accepted malformed rebind");
+            };
+            malformed(11, 0x10000242);
+            malformed(12, UINT32_MAX);
+            malformed(13, 0xc0004600);
+            malformed(14, 0);
+            malformed(14, UINT32_MAX);
+            malformed(16, 0x240);
+            malformed(18, 0xc0031500);
+            auto swapped = rebound;
+            auto it = swapped.commands.words.begin()+pos+10;
+            std::rotate(it, it+3, it+5);
+            reject(swapped);
+            auto missing = rebound;
+            missing.resources.pop_back();
+            reject(missing);
+            commands.words.resize(pos+14);
+            reject(rebound);
+        }
+        {
             std::vector<uint32_t> prefix{0xc0036300, 0x900000, 0, 0x80000000, 2};
             for (auto groups : {2u, 3u}) {
                 prefix.insert(prefix.end(), {0xc00c7600, 0x240});
