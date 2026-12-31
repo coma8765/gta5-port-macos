@@ -281,6 +281,20 @@ bool ThreadWaits::delay(const Event& event, uint64_t caller, uint64_t micros) {
     return true;
 }
 Event ThreadWaits::resume_timer() {
+    if (!address_timers.empty() && address_timers.begin()->first == first_timer()) {
+        const auto id = address_timers.begin()->second;
+        const auto it = std::ranges::find_if(sleeping, [&](const Pending& p) {
+            return p.event.thread == id && !original(p);
+        });
+        if (it == sleeping.end()) throw std::runtime_error("missing_timed_address_wait");
+        auto pending = std::move(*it);
+        sleeping.erase(it);
+        address_timers.erase(address_timers.begin());
+        session.enqueue(id);
+        saved_caller = pending.caller;
+        address_expired = true;
+        return std::move(pending.event);
+    }
     const auto first = timers.begin();
     auto pending = std::move(first->second);
     timers.erase(first);
@@ -291,17 +305,18 @@ Event ThreadWaits::resume_timer() {
 
 Event ThreadWaits::next_impl(std::span<const Trap> traps, ServiceIndex* index,
                              cpu::NativeScalarService* scoped) {
+    address_expired = false;
     for (;;) {
         if (session.cancelled()) throw std::runtime_error("cancelled");
-        if (timers.empty()) break;
+        if (!has_timer()) break;
         const auto now = Clock::now();
         if (now >= session.current_deadline()) throw std::runtime_error("deadline");
-        const auto first = timers.begin();
-        if (first->first <= services::GuestClock::steady_at(now)) return resume_timer();
+        const auto first = first_timer();
+        if (first <= services::GuestClock::steady_at(now)) return resume_timer();
         if (retries || session.has_runnable()) break;
         // Timers use guest time. Cancellation polling and execution limits
         // stay on the host clock, including when every worker is asleep.
-        const auto wake = services::GuestClock::host_deadline(first->first);
+        const auto wake = services::GuestClock::host_deadline(first);
         std::this_thread::sleep_until(std::min({wake, session.current_deadline(),
                                                 now + std::chrono::milliseconds(10)}));
     }
@@ -309,9 +324,9 @@ Event ThreadWaits::next_impl(std::span<const Trap> traps, ServiceIndex* index,
     if (!retries) {
         if (!session.has_runnable()) throw std::runtime_error("scoped_workers_blocked");
         // An ordinary completion can wake or retry a pending import.
-        if (handoff_child || !waiting.empty() || !sleeping.empty() || !queue_waits.empty() || !timers.empty())
+        if (handoff_child || !waiting.empty() || !sleeping.empty() || !queue_waits.empty() || has_timer())
             scoped = nullptr;
-        return session.dispatch_impl(traps, 0, nullptr, index, nullptr, timers.empty() ? nullptr : this, scoped);
+        return session.dispatch_impl(traps, 0, nullptr, index, nullptr, has_timer() ? this : nullptr, scoped);
     }
     --retries;
     auto pending = resume_front();
@@ -371,7 +386,7 @@ Event Session::dispatch_impl(std::span<const Trap> allowed, uint64_t stop, const
         }
         // Only cooperative dispatch can deliver a pending import. Recheck
         // after budget exits before charging or rotating another quantum.
-        if (timed && timed->timers.begin()->first <= services::GuestClock::steady_now())
+        if (timed && timed->first_timer() <= services::GuestClock::steady_now())
             return timed->resume_timer();
         ++elapsed;
         if (previous && *previous != thread) ++changes;

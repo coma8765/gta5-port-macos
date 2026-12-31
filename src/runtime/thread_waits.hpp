@@ -41,6 +41,19 @@ class ThreadWaits {
     void start_interrupt(unsigned thread, uint64_t sp);
     using Clock = std::chrono::steady_clock;
     std::multimap<Clock::time_point, Pending> timers;
+    // The event stays in sleeping for FIFO ordering with untimed waits.
+    // Only its deadline and owner belong in the timer index.
+    std::multimap<Clock::time_point, unsigned> address_timers;
+    bool address_expired{};
+    bool has_timer() const { return !timers.empty() || !address_timers.empty(); }
+    Clock::time_point first_timer() const {
+        if (timers.empty()) return address_timers.begin()->first;
+        if (address_timers.empty()) return timers.begin()->first;
+        return std::min(timers.begin()->first, address_timers.begin()->first);
+    }
+    auto address_timer(unsigned thread) {
+        return std::ranges::find_if(address_timers, [=](const auto& item) { return item.second == thread; });
+    }
     // A directed handoff can only be completed by the selected child.
     std::optional<unsigned> handoff_child;
     size_t retries{};
@@ -60,6 +73,7 @@ public:
 
     template<class A> void checkpoint(A& ar, std::set<unsigned>& active, auto fs) {
         if (!interrupted.empty()) throw std::runtime_error("checkpoint_interrupted_wait");
+        if (!address_timers.empty()) throw std::runtime_error("checkpoint_timed_address_wait");
         ar(waiting, sleeping, queue_waits, timers, retries, saved_caller);
         if (retries > waiting.size()) throw std::runtime_error("checkpoint_wait_count");
 
@@ -88,7 +102,7 @@ public:
         // Directed handoffs keep the parent suspended. Only the current
         // import may resume here, never dispatch another guest recursively.
         const auto active = runnable_threads();
-        if (active.size() != 1 || active.front() != event.thread || retries || !timers.empty() || saved_caller)
+        if (active.size() != 1 || active.front() != event.thread || retries || has_timer() || saved_caller)
             throw std::runtime_error("invalid_serialized_wait");
         if (auto result = attempt()) return *result;
         const auto resumed = next({});
@@ -114,6 +128,14 @@ public:
         if (saved_caller && caller != *saved_caller) throw std::runtime_error("changed_scoped_return");
     }
     bool resumed() const { return saved_caller.has_value(); }
+    bool address_timed_out() const { return resumed() && address_expired; }
+    void sleep_on_address(const Event& event, uint64_t caller, uint32_t micros) {
+        const auto now = services::GuestClock::steady_now();
+        const auto span = std::chrono::microseconds(micros);
+        sleep_until_ready(event, caller);
+        address_timers.emplace(now > Clock::time_point::max() - span ? Clock::time_point::max() : now + span,
+                               event.thread);
+    }
 
     bool runnable_for_signal(unsigned thread) const {
         return !handoff_child && !interrupted.contains(thread) &&
@@ -122,7 +144,8 @@ public:
 
     void interrupt_wait(unsigned thread, auto&& prepare) {
         const auto it = std::ranges::find_if(sleeping, [=](const Pending& p) { return p.event.thread == thread; });
-        if (it == sleeping.end() || handoff_child || interrupted.contains(thread))
+        if (it == sleeping.end() || handoff_child || interrupted.contains(thread) ||
+            address_timer(thread) != address_timers.end())
             throw std::runtime_error("unsupported_guest_signal_target");
         prepare(it->event, it->caller);
         start_interrupt(thread, it->event.exit.state.rsp);
@@ -146,6 +169,13 @@ public:
                 ++it;
                 continue;
             }
+            if (auto timer = address_timer(it->event.thread); timer != address_timers.end()) {
+                if (timer->first <= services::GuestClock::steady_now()) {
+                    ++it;
+                    continue;
+                }
+                address_timers.erase(timer);
+            }
             waiting.push_back(std::move(*it));
             it = sleeping.erase(it);
             ++moved;
@@ -162,7 +192,8 @@ public:
             it = timers.erase(it);
         }
         for (auto it = sleeping.begin(); it != sleeping.end();) {
-            if (original(*it) || !ready(it->event.exit.state.fs)) {
+            if (original(*it) || address_timer(it->event.thread) != address_timers.end() ||
+                !ready(it->event.exit.state.fs)) {
                 ++it;
                 continue;
             }
