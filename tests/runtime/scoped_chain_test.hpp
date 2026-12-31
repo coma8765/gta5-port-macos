@@ -500,7 +500,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
         cx.insert({{0x318,W(surface.address>>8)},{0x390,0},{0x3b0,(15<<14)|15},
                    {0x31c,0x8028},{0x31e,0x48},{0x3b8,0x4dc6c000},{0x8e,15},{0x8f,15},
                    {0x206,0x43f},{0x1c5,4},{0x203,0x10},{0x204,0x80000}});
-        for (W key : {0x31b,0x31d,0x31f,0x321,0x398,0x3a0,0x323,0x324,0x325,0x200,0x205})
+        for (W key : {0x31b,0x31d,0x31f,0x321,0x398,0x3a0,0x323,0x324,0x325,0x3a8,0x200,0x205})
             cx[key]=0;
         constexpr auto context=base+0x2000, shader=base+0x2800;
         auto table=[&](uint64_t at,const auto& bank) {
@@ -557,6 +557,31 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
         --sh[8];
         render();
         check(signals()==std::array<uint64_t,2>{9,8} && pixels()==expected);
+
+        // The same draw over a DCC clear must keep the packed alpha
+        // outside the scissor and publish expanded metadata with color.
+        const auto keys=surface.address+surface.size;
+        store(slot,keys);
+        check(!maps.map(engine,{.rdi=slot,.rsi=guest_page,.rdx=0x32,.rcx=0x10,.r8=guest_page+surface.size},all,all));
+        store(slot,base);
+        cx[0x31c]=0x10008028;
+        cx[0x31e]=0x180028;
+        cx[0x325]=W(keys>>8);
+        table(context,cx);
+        auto rerun=[&] {
+            engine.write(surface.address,original);
+            engine.write(keys,std::vector<uint8_t>(4096,0x40));
+            store(labels,std::array<uint64_t,2>{});
+            render();
+        };
+        rerun();
+        auto cleared=expected;
+        for (size_t i=0;i<cleared.size();++i)
+            if (cleared[i]==original[i]) cleared[i]=i%4==3 ? 0xff : 0;
+        std::vector<uint8_t> metadata(4096);
+        engine.read(keys,metadata);
+        check(signals()==std::array<uint64_t,2>{9,8} && pixels()==cleared);
+        check(std::ranges::all_of(metadata,[](auto v) { return v==0xff; }));
     });
 
     // Inherit SET_BASE and GE_INDX_OFFSET, then override both in the child.

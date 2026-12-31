@@ -239,11 +239,16 @@ public:
 
     void stage() {
         if (buffer) {
+            const auto start = journal.pending.size();
             for (auto [at,len] : buffer->parts) {
                 const auto offset = at-buffer->address;
                 journal.stage_wave_image(at,std::span(buffer->data).subspan(offset,len),
                                          std::span(buffer->original).subspan(offset,len));
             }
+            // Untouched records belong to the original snapshot. Only a
+            // complete dispatch may produce a later attachment's keys.
+            if (std::ranges::all_of(buffer->written,[](bool v) { return v; }))
+                journal.wave_stores.push_back({{buffer->address,buffer->data.size()},start});
         }
         for (auto& b : images)
             if (b.store && !b.texels.empty()) prepare_dcc(b,b.written);

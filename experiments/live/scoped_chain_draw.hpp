@@ -153,6 +153,7 @@ struct ScopedChainState {
         std::span<const uint8_t> original;
         bool zero_base{};
         std::optional<ScopedChainTriangle> deferred;
+        uint64_t dcc_keys{};
 
         // A first flat primitive can be overwritten before anyone samples
         // it. A read, blend or partial overwrite must see its exact pixels.
@@ -190,7 +191,7 @@ struct ScopedChainState {
         for (auto& [base, prior] : images) {
             const auto size = prior.pixels.empty() ? prior.original.size() : prior.pixels.size();
             if (at >= base + size || at + n <= base) continue;
-            if (target == base || at < base || n > size - (at-base))
+            if (prior.dcc_keys || target == base || at < base || n > size - (at-base))
                 throw std::runtime_error("scoped_chain_input_alias");
             prior.materialize();
             const auto source = prior.pixels.empty() ? prior.original : std::span<const uint8_t>(prior.pixels);
@@ -202,7 +203,8 @@ struct ScopedChainState {
     void stage(ScopedWriteSet& journal) {
         for (auto& [address,image] : images) {
             image.materialize();
-            if (image.pixels.empty() && image.zero_base) journal.stage_unchanged_zero(address);
+            if (image.dcc_keys) journal.finish_chain_dcc(address,image.pixels);
+            else if (image.pixels.empty() && image.zero_base) journal.stage_unchanged_zero(address);
             else {
                 if (image.pixels.empty()) image.pixels.assign(image.original.begin(), image.original.end());
                 journal.stage_owned_chain_surface(address, std::move(image.pixels));
@@ -318,7 +320,7 @@ inline ChainDrawRange reduce_chain_draw(ScopedChainState& state, ScopedQueueRegi
 inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedChainState& state, ScopedQueueRegisters& registers,
         ChainDrawPackets packets, ScopedWriteSet& journal,
-        auto&& owned) {
+        auto&& owned, std::span<const services::ScopedMap::Pin> scanout = {}) {
     auto& words = packets.words;
     const auto total = words.size();
     auto require = [&](bool ok, unsigned line = __builtin_LINE()) {
@@ -361,7 +363,7 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
         return operand(at,bytes);
     };
     auto c = [&](W key) { return get(cx,key); };
-    // GFX10 CB_COLOR0, SW_64KB_R_X, uncompressed RGBA8, full target.
+    // GFX10 CB_COLOR0, SW_64KB_R_X, single-level RGBA8, full target.
     const auto width = 1 + (c(0x3b0) >> 14), height = 1 + (c(0x3b0) & 0x3fff);
     require(c(0x390) < 256);
     const auto address = (uint64_t(c(0x390)) << 40) | (uint64_t(c(0x318)) << 8);
@@ -369,11 +371,20 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     // The first draw after a render wait must use the validated slot.
     // Later draws may switch to offscreen attachments.
     if (state.render_target && !state.last_target) require(address == state.render_target);
-    require(surface.size <= (64u << 20) && mappings.owns_virtual(address, surface.size) &&
-            engine.gpu_readable(address, surface.size) && engine.gpu_writable(address, surface.size));
-    require(!c(0x31b) && c(0x31c) == 0x8028 && !c(0x31d) && c(0x31e) == 0x48 &&
-            !c(0x31f) && !c(0x321) && !c(0x398) && !c(0x3a0) && !c(0x323) && !c(0x324) && !c(0x325) &&
-            c(0x3b8) == 0x4dc6c000 && c(0x3b0) == (((width-1)<<14) | (height-1)));
+    uint64_t keys = 0;
+    if (c(0x31c) == 0x10008028) {
+        // State.cpp DecodeColorBuffer, single-sample, pipe-aligned DCC.
+        require(c(0x31e) == 0x180028 && c(0x3a8) < 256);
+        keys = (uint64_t(c(0x3a8)) << 40) | (uint64_t(c(0x325)) << 8);
+        require(keys != 0);
+    } else {
+        require(surface.size <= (64u << 20) && mappings.owns_virtual(address, surface.size) &&
+                engine.gpu_readable(address, surface.size) && engine.gpu_writable(address, surface.size));
+        require(c(0x31c) == 0x8028 && c(0x31e) == 0x48 && !c(0x325));
+    }
+    require(!c(0x31b) && !c(0x31d) && !c(0x31f) && !c(0x321) && !c(0x398) && !c(0x3a0) &&
+            !c(0x323) && !c(0x324) && c(0x3b8) == 0x4dc6c000 &&
+            c(0x3b0) == (((width-1)<<14) | (height-1)));
     require(c(0x8e) == 15 && c(0x8f) == 15 && !(c(0x200) & 7) &&
             c(0x206) == 0x43f && c(0x1c5) == 4 && c(0x203) == 0x10);
     auto draw = resolve_chain_draw(c, [&](W reg) { return get(sh,reg); },
@@ -392,13 +403,15 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     };
     const auto vs = program(0xc8), ps = program(8);
     auto& image = state.images[address];
-    if (image.original.empty()) {
+    if (!image.surface.size) {
         require(surface.size <= (64u << 20) - state.bytes);
         state.bytes += surface.size;
         image.surface = surface;
-        image.original = journal.capture_chain_surface(address, surface.size, &image.zero_base);
+        image.dcc_keys = keys;
+        if (keys) image.pixels = journal.capture_chain_dcc(gpu::rgba8_dcc_layout(address,keys,width,height),scanout);
+        else image.original = journal.capture_chain_surface(address, surface.size, &image.zero_base);
     }
-    require(image.surface == surface);
+    require(image.surface == surface && image.dcc_keys == keys);
     // Each shader load consumes its input before the next one. Prior
     // private images are borrowed, guest reads use the protected snapshot.
     std::vector<uint8_t> scratch;
