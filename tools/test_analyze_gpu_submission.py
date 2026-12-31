@@ -158,6 +158,21 @@ class PacketTests(unittest.TestCase):
         w += scratch(BASE + 4*(len(w)+1)) + GRID
         self.assertEqual(inspect(w)["dispatch_shapes"], {"leading_16": 1, "delayed_16": 1})
 
+    def test_independent_direct_grids(self):
+        def direct(n):
+            return [0xc0007600 | n << 16, 0x240] + [ag.GRID]*n + [ag.GRID, 2, 1, 1, 0x41]
+
+        w = VALID + direct(14) + EVENTS
+        w += scratch(BASE + 4*(len(w)+1))
+        w += VALID + direct(8) + VALID + direct(4) + VALID + direct(4) + VALID
+        event = len(w)
+        w += [ag.EVENT, 0x2c, ag.ACQUIRE, 0x4000, 0xfffffffe, 0xff, 1, 0, 0x19, 0]
+        w += direct(8) + VALID + direct(12)
+        self.assertEqual(inspect(w)["dispatch_shapes"],
+                         {"direct_14": 1, "direct_8": 2, "direct_4": 2, "direct_12": 1})
+        w[event+1] = 0x410
+        self.assertIn("dispatch_binding", codes(inspect(w)))
+
     def test_bad_sync(self):
         for slot in [1, 10+1, 17+3, 25+8, 39+7]:
             w, cut = terminal()

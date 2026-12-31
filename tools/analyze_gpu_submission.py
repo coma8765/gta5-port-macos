@@ -224,10 +224,21 @@ def dispatch_shapes(stream, barriers):
     for at, p in stream.items():
         if p[0] != GRID:
             continue
-        if packet(at - 10)[:2] == (0xc0087600, 0x240) and packet(at - 15)[:1] == (SH,):
-            shapes[at] = "direct_8"
+        if (packet(at - 6)[:2] == (0xc0047600, 0x240) and packet(at - 11)[:1] == (SH,)
+                and shapes.get(at - 16) in ("direct_8", "direct_4")):
+            shapes[at] = "direct_4"
+        elif packet(at - 10)[:2] == (0xc0087600, 0x240):
+            if packet(at - 15)[:1] == (SH,):
+                shapes[at] = "direct_8"
+            elif (packet(at - 25)[:1] == (SH,) and packet(at - 20) == (EVENT, 0x2c)
+                  and packet(at - 18) == (ACQUIRE, 0x4000, 0xfffffffe, 0xff, 1, 0, 0x19, 0)
+                  and shapes.get(at - 30) == "direct_4"):
+                shapes[at] = "direct_8"
         elif packet(at - 14)[:2] == (0xc00c7600, 0x240):
             shapes[at] = "direct_12"
+        elif (packet(at - 16)[:2] == (0xc00e7600, 0x240) and packet(at - 21)[:1] == (SH,)
+              and at + len(p) in barriers):
+            shapes[at] = "direct_14"
         elif (packet(at - 18)[:2] == (0xc0107600, 0x240)
               and packet(at - 23)[:1] == (SH,) and at + len(p) in delayed):
             shapes[at] = "leading_16"

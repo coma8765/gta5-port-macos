@@ -244,12 +244,15 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
             }
             break;
         }
+        case 0xc0047600:
+            require(!handle && passes);
+            [[fallthrough]];
         case 0xc0087600: case 0xc00c7600: case 0xc00e7600: case 0xc0107600:
             require(!flipped && !child && (!waited || op == 0xc0107600) && p[1] == 0x240);
             for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
-            // Only the direct 8/12-slot forms can supply their own grid.
-            // A post-acquire bank updates values for the already bound grid.
-            if ((op == 0xc0087600 || op == 0xc00c7600) &&
+            // Direct launches must also match the planner's dispatch list.
+            if ((op == 0xc0087600 || op == 0xc00c7600 ||
+                 (!handle && (op == 0xc0047600 || op == 0xc00e7600))) &&
                 i+n < words.size() && words[i+n] == 0xc0031500)
                 delayed = i+n;
             break;
@@ -287,11 +290,13 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
             waited = true;
             break;
         case 0xc0022000: {
-            require(!child && !flipped && !draws.empty() && words.size() - i >= 12);
+            require(!child && !flipped && words.size() - i >= 12);
+            require(handle ? !draws.empty() : passes != nullptr);
             const auto jump = scoped_predicated_jump(words.subspan(i, 12));
             require(load<A>(fetch(jump.predicate, 8), 0) == 0);
             n = 12;
-            child = true;
+            // Only the display call restricts the remaining stream to a flip.
+            child = handle != 0;
             break;
         }
         case 0xc004105c:

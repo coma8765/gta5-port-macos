@@ -14,6 +14,8 @@
 #include "scoped_write_set.hpp"
 
 #include <cstring>
+#include <optional>
+#include <set>
 #include <string_view>
 
 namespace ps5::runtime::live_profile {
@@ -37,6 +39,56 @@ struct ScopedIndexedPlan {
 // Structural planning only. The caller must prove the register bindings,
 // attachment, resource ownership and successful draws before publication.
 namespace scoped_detail {
+// Additional independent compute runs, beginning at the bank after a fresh
+// SH list. Match packet boundaries only. The planner still visits every
+// table, grid and sync unit, and the executor still checks producer ordering.
+struct DirectRun {
+    enum Flush { full, partial, buffer };
+    size_t end{};
+    Flush flush{};
+};
+
+inline DirectRun independent_direct_run(std::span<const uint32_t> p) {
+    if (p.empty()) return {};
+    size_t pos = 0;
+    auto take = [&](uint32_t header, std::optional<uint32_t> control = {}) {
+        const size_t length = 2 + ((header >> 16) & 0x3fff);
+        if (length > p.size() - pos || p[pos] != header) return false;
+        if (control && p[pos+1] != *control) return false;
+        pos += length;
+        return true;
+    };
+    auto launch = [&](uint32_t bank) {
+        return take(bank,0x240) && take(0xc0031500);
+    };
+    // Two image launches can share the structural flush envelope. This
+    // does not grant the buffer-store exception to the acquire requirement.
+    if (p.front() == 0xc00c7600) {
+        if (launch(0xc00c7600) && take(0xc0036300) && launch(0xc00c7600))
+            return {pos,DirectRun::partial};
+        return {};
+    }
+    // A direct launch may precede a full barrier. The opposite order
+    // remains a delayed grid with its own binding proof.
+    if ((p.front() != 0xc0087600 && p.front() != 0xc00e7600) || !launch(p.front())) return {};
+    if (p.size()-pos >= 4 && p[pos] == 0xc0004600 && p[pos+2] == 0xc0004600)
+        return {pos,DirectRun::full};
+
+    // An eight-slot launch followed by shorter updates. The final SH list
+    // precedes a cache event and acquire, then a full buffer and image pair.
+    if (p.front() != 0xc0087600 || !take(0xc0036300) || !launch(0xc0047600)) return {};
+    while (take(0xc0036300)) {
+        if (pos < p.size() && p[pos] == 0xc0004600) {
+            if (take(0xc0004600,0x2c) && take(0xc0065800,0x4000) &&
+                launch(0xc0087600) && take(0xc0036300) && launch(0xc00c7600))
+                return {pos,DirectRun::buffer};
+            return {};
+        }
+        if (!launch(0xc0047600)) break;
+    }
+    return {};
+}
+
 inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capture, bool preliminary,
                                                const IndexedLiveInventory* inventory, const IndexedCommandChain* chain) {
     size_t at = 0;
@@ -63,7 +115,9 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         for (const auto& r : capture.resources) snapshots.push_back({r.address, r.bytes});
     const auto memory = inventory ? inventory->memory() : std::span<const gpu::Snapshot>(snapshots);
     size_t indices_left = gpu::generic_vertex_budget, pairs_left = gpu::max_submission_bytes / 8;
-    uint64_t predicate = 0;
+    std::set<uint64_t> predicates;
+    bool independent_only = false;
+    DirectRun run;
     size_t buffer_acquire = SIZE_MAX;
     bool flipped = false, fresh_sh = false, pending_type = false;
     auto table = [&](size_t relative, uint32_t header) {
@@ -79,6 +133,15 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         const auto rest = words.subspan(at + relative);
         require(rest.size() >= 2 && rest[0] == 0xc0004600 && rest[1] == 0x407, relative);
         require(rest.size() >= 10 && rest[2] == 0xc0065800 && !rest[3], relative + 2);
+    };
+    // Only a buffer flush can use the stronger global acquire. Leave
+    // the optional CX restore and both sync packets for normal validation.
+    auto buffer_flush = [&](size_t relative) {
+        const auto tail = words.subspan(at + relative);
+        const size_t cx = !tail.empty() && tail[0] == 0xc0039f00 ? 5 : 0;
+        require(tail.size() >= cx, relative);
+        partial_flush(relative + cx);
+        buffer_acquire = at + relative + cx + 2;
     };
     // Verify the complete graphics barrier envelope. The sync decoder still
     // checks and journals every event, scratch operation and acquire in order.
@@ -171,7 +234,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             at+=n;
             continue;
         }
-        require(!flipped && (!predicate || p[0] == 0xc004105c));
+        require(!flipped && (!plan.handle || predicates.empty() || p[0] == 0xc004105c));
         require(n <= p.size());
         if (restoring || (p[0] == 0xc0017a00 && p[1] == 0x10000242) ||
             (p[0] == 0xc0017900 && p[1] == 0x24a) || graphics_user) {
@@ -184,9 +247,32 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             at += n;
             continue;
         }
+        if (after_sh && at >= run.end && !plan.handle && delayed == SIZE_MAX) {
+            run = independent_direct_run(p);
+            run.end += at;
+        }
+        if (at < run.end && (p[0] & 0xffff) == 0x7600) {
+            // Keep each grid in submission order. These mixed runs never
+            // grant the buffer-only exception to the acquire requirement.
+            require(p.size() >= n+5 && p[n] == 0xc0031500, n);
+            require(p[n+1] && p[n+2] && p[n+3] && p[n+4] == 0x41, n);
+            if (p[0] == 0xc0047600 || p[0] == 0xc0087600)
+                require(p[n+2] == 1 && p[n+3] == 1, n);
+            if (at+n+5 == run.end) {
+                if (run.flush == DirectRun::full) barrier(n+5);
+                else if (run.flush == DirectRun::partial) awaiting_flush = true;
+                else buffer_flush(n+5);
+            }
+            order_pair();
+            require(plan.dispatches.size() < gpu::max_submission_resources, n);
+            plan.dispatches.push_back(at+n);
+            independent_only = true;
+            at += n+5;
+            continue;
+        }
         switch (p[0]) {
         case 0xc0021018:
-            require(!plan.handle && (plan.draws.empty() || at == expected_wait) &&
+            require(!independent_only && !plan.handle && (plan.draws.empty() || at == expected_wait) &&
                     p[1] && p[2] < gpu::video_slot_count && !p[3]);
             plan.render_wait = at;
             plan.handle = p[1];
@@ -253,14 +339,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 require(tail.size() >= 5, 15);
                 require(tail.size() >= 10 && tail[5] == 0xc0087600 && tail[6] == 0x240, 20);
                 plan.buffer_continuations.push_back(at + 15 + 5 + 10);
-            } else {
-                // One CX restore may precede the flush without changing SH.
-                // Leave the table and both sync packets for normal validation.
-                const size_t cx = tail[0] == 0xc0039f00 ? 5 : 0;
-                require(tail.size() >= cx, 15);
-                partial_flush(15 + cx);
-                buffer_acquire = at + 15 + cx + 2;
-            }
+            } else buffer_flush(15);
             order_pair();
             require(plan.dispatches.size() < gpu::max_submission_resources, 10);
             plan.dispatches.push_back(at + 10);
@@ -382,11 +461,23 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             continue;
         }
         case 0xc0022000: {
-            require(plan.handle && plan.draws.size() > plan.pre_wait_count && p.size() >= 12);
+            require(p.size() >= 12);
+            if (plan.handle) {
+                require(plan.draws.size() > plan.pre_wait_count);
+            } else {
+                // Independent calls can follow work in groups. A complete
+                // barrier must close the group before any further work.
+                require(!plan.dispatches.empty() || !plan.draws.empty());
+                independent_only = true;
+                if (p.size() == 12 || p[12] != 0xc0022000) barrier(12);
+            }
             const auto jump = decode("invalid_scoped_jump", [&] { return scoped_predicated_jump(p.first(12)); });
-            predicate = jump.predicate;
+            const auto predicate = jump.predicate;
+            predicates.insert(predicate);
             if (!preliminary) {
                 // The journal treats these eight predicate bytes as immutable.
+                if (inventory)
+                    require(inventory->operands().contains({predicate,8,IndexedOperand::Source::mapping}));
                 const auto it = std::ranges::find(memory, predicate, &gpu::Snapshot::address);
                 require(it != memory.end() && it->data.size() == 8 &&
                         std::ranges::all_of(it->data, [](auto b) { return b == 0; }));
@@ -407,6 +498,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
     if (plan.offscreen_draw && !plan.dispatches.empty())
         throw gpu::Error{"unsupported_scoped_indexed_submission",
                          std::max(plan.offscreen_draw, plan.dispatches.front())};
+    if (independent_only) require(!plan.draws.empty());
     if (plan.handle) require(flipped && plan.sync.interrupt);
     else if (!plan.draws.empty() && !terminal_pair) {
         require(!plan.effects.empty());
@@ -414,10 +506,10 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         require(last.kind == SyncStep::release && last.address && !last.timestamp &&
                 last.mask == UINT64_MAX && last.offset + last.length == words.size());
     } else require(plan.offscreen_draw || !plan.dispatches.empty());
-    if (predicate)
-        for (const auto& step : plan.effects)
-            if (step.kind == SyncStep::release && step.address == predicate)
-                throw gpu::Error{"unsupported_scoped_indexed_submission", step.offset};
+    // Both 64-bit releases and 32-bit scratch stores can alias a predicate.
+    for (const auto& step : plan.effects)
+        if (step.kind == SyncStep::release && predicates.contains(step.address & ~uint64_t{7}))
+            throw gpu::Error{"unsupported_scoped_indexed_submission", step.offset};
     return plan;
 }
 
