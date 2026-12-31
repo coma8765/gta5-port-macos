@@ -20,6 +20,7 @@ inline constexpr std::string_view munmap_nid = "cQke9UuBQOk";
 // records unbacked reservations only. The session must keep this high arena
 // disjoint from all engine mappings. No range here grants guest access.
 class ScopedVm {
+    static constexpr uint32_t fixed = 0x10, no_overwrite = 0x80, no_coalesce = 0x400000;
 public:
     template<class A> void checkpoint(A& ar) {
         // Preserve the original fixed prefix. Older readers reject larger
@@ -90,7 +91,6 @@ public:
         Word bytes{};
         if (!slot || slot > UINT64_MAX - 7 || (slot < end && slot + 7 >= base) ||
             memory.read(slot, bytes) != cpu::CopyResult::ok) return fault;
-        constexpr uint32_t fixed = 0x10, no_overwrite = 0x80, no_coalesce = 0x400000;
         if (!alignment) alignment = page;
         if (!length || length % page || alignment < page || !std::has_single_bit(alignment) ||
             (flags & ~(fixed | no_overwrite | no_coalesce))) return invalid;
@@ -137,16 +137,20 @@ public:
         return 0;
     }
 
+    // No-coalesce affects the resulting view, not the choice of address.
+    static bool can_place_direct(uint32_t flags) { return !(flags & ~no_coalesce); }
+
     // Non-fixed direct mappings need a fresh reservation. The guest is
     // paused while the fixed mapper checks physical ownership and access.
     // Restore both the address slot and the arena on a rejected request.
     uint32_t map_anywhere(cpu::GuestMemory& memory, cpu::Registers args, auto&& install) {
-        if (uint32_t(args.rcx)) return invalid;
+        const auto flags = uint32_t(args.rcx);
+        if (!can_place_direct(flags)) return invalid;
         std::array<uint8_t, 8> hint{};
         if (!args.rdi || memory.read(args.rdi, hint) != cpu::CopyResult::ok) return fault;
         const auto before = *this;
-        if (auto result = reserve(memory, args.rdi, args.rsi, 0, args.r9)) return result;
-        args.rcx = 0x10;
+        if (auto result = reserve(memory, args.rdi, args.rsi, flags, args.r9)) return result;
+        args.rcx = fixed | flags;
         const auto result = install(args);
         if (result) {
             *this = before;
