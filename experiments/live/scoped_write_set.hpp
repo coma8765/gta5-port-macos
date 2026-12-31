@@ -226,10 +226,48 @@ class ScopedWriteSet {
         }
     }
 
-    void check_target(uint64_t address, size_t n) const {
+    // Ordered forwarding and rollback are keyed by virtual address. Until
+    // they can forward across views, reject a second view of the same bytes
+    // whenever either access writes. A wave or attachment can take its
+    // private output snapshot before append() reserves the final write.
+    enum class Access { read, write, load_output };
+    std::vector<gpu::BufferRange> alias_loads;
+    void check_gpu_alias(uint64_t address, size_t n, Access access) try {
+        if (!mappings.has_gpu_aliases()) return;
+        if (mapping_generation != mappings.generation())
+            throw std::runtime_error("stale_scoped_mapping");
+        const auto views = mappings.query_mappings();
+        for (const auto& view : views) {
+            if (!view.alias_group || !overlaps(address,n,view.address,view.size)) continue;
+            const auto offset = address - view.address;
+            if (offset >= view.size || n > view.size-offset)
+                throw std::runtime_error("scoped_write_physical_alias");
+            for (const auto& peer : views) {
+                if (!peer.alias_group || peer.physical != view.physical || peer.address == view.address) continue;
+                const auto at = peer.address + offset;
+                const auto next = spans.lower_bound(at);
+                if ((next != spans.end() && next->first-at < n) ||
+                    (next != spans.begin() && at-std::prev(next)->first < std::prev(next)->second))
+                    throw std::runtime_error("scoped_write_physical_alias");
+                for (auto r : alias_loads)
+                    if (overlaps(at,n,r.address,r.bytes))
+                        throw std::runtime_error("scoped_write_physical_alias");
+                if (access == Access::read) check_dispatch_labels(at,n);
+                else {
+                    if (command_alias(at,n)) throw std::runtime_error("scoped_write_command_alias");
+                    check_input_alias(at,n);
+                }
+            }
+            if (access == Access::load_output) alias_loads.push_back({address,n});
+            return;
+        }
+    } catch (...) { discard(); throw; }
+
+    void check_target(uint64_t address, size_t n, Access access = Access::write) {
         if (!address || !n || address > UINT64_MAX - n || !engine.gpu_readable(address, n) ||
             !mappings.gpu_writable(engine, address, n))
             throw std::runtime_error("invalid_scoped_write_target");
+        check_gpu_alias(address,n,access);
     }
 
     void check_compute_part(uint64_t address, size_t n) const {
@@ -252,7 +290,8 @@ class ScopedWriteSet {
         return mappings.device_only(address, n) && engine.gpu_readable(address, n) &&
                engine.gpu_writable(address, n);
     }
-    bool read_target(uint64_t address, std::span<uint8_t> bytes) const {
+    bool read_target(uint64_t address, std::span<uint8_t> bytes) {
+        check_gpu_alias(address,bytes.size(),Access::read);
         // Indirect scalar reads, images and rollback snapshots are first
         // resolved after the wait. Check their original owner before access.
         if (deferred_owners && !mappings.same_owner(*deferred_owners,address,bytes.size()))
@@ -411,6 +450,7 @@ public:
         if (closed || !writes.empty() || !bytes || !mappings.gpu_readable(engine, address, bytes) ||
             command_alias(address,bytes))
             throw std::runtime_error("invalid_scoped_image_input");
+        check_gpu_alias(address,bytes,Access::read);
         immutable.push_back({address, bytes});
     }
 
@@ -512,6 +552,7 @@ public:
             !mappings.gpu_readable(engine, address, bytes) ||
             command_alias(address,bytes))
             throw std::runtime_error("invalid_scoped_draw_input");
+        check_gpu_alias(address,bytes,Access::read);
         for (const auto& write : writes)
             if (overlaps(address, bytes, write.address, write.size))
                 throw std::runtime_error("scoped_draw_read_after_write");
@@ -883,7 +924,7 @@ public:
     // store. A later store must also pass append's full alias and stale checks.
     void read_wave_range(uint64_t address, std::span<uint8_t> data, bool output) {
         if (output) {
-            check_target(address, data.size());
+            check_target(address, data.size(), Access::load_output);
             if (closed || command_alias(address,data.size()))
                 throw std::runtime_error("invalid_scoped_wave_output");
             check_input_alias(address,data.size());
@@ -1330,7 +1371,7 @@ public:
         if (!n || n > (64u << 20) - attachment_bytes - captured_bytes ||
             address % 65536 || n % 65536 || captured.contains(address))
             throw std::runtime_error("invalid_scoped_attachment");
-        check_target(address, n);
+        check_target(address, n, Access::load_output);
         std::unique_ptr<uint8_t[]> data;
         std::span<const uint8_t> result;
         if (zero) *zero = matches_zero(address, n);

@@ -430,6 +430,100 @@ void device_storage(Engine& cpu) {
     check(run(code,base+3*gpu).state.rax==0,"stale backing after CPU reuse");
 }
 
+void device_aliases() {
+    constexpr auto size = 4*gpu, second = base+size, third = second+size, other = base-size;
+    constexpr std::array group{third,base,second};
+    Word data{1,2,3,4,5,6,7,8}, got{};
+    auto plain = unicorn();
+    plain->map_gpu_only(base,size);
+    check(!plain->map_gpu_alias(second,base,size) &&
+          !plain->unmap_gpu_aliases(std::array{base,second},size) &&
+          plain->gpu_writable(base,size) && !plain->gpu_readable(second,1),"unsupported alias");
+
+    FexMemory memory(2*size+page);
+    auto cpu = shared_unicorn(memory);
+    cpu->map(code,page,5);
+    cpu->write(code,std::array<uint8_t,4>{0x48,0x8b,0x07,0xcc});
+    cpu->map_gpu_only(base,size);
+    cpu->map_gpu_only(other,size);
+    check(!cpu->map_gpu_alias(second,base,gpu) && !cpu->map_gpu_alias(second,base+gpu,size) &&
+          !cpu->map_gpu_alias(base+gpu,base,size) && !cpu->map_gpu_alias(other,base,size) &&
+          !cpu->map_gpu_alias(second+page,base,size) && !cpu->map_gpu_alias(second,base,0) &&
+          !cpu->gpu_readable(second,1),"invalid alias admitted");
+    cpu->set_prt_ranges(std::array{PrtRange{second+gpu,gpu}});
+    check(!cpu->map_gpu_alias(second,base,size) && !cpu->gpu_writable(second+gpu,gpu),
+          "alias displaced sparse range");
+    cpu->set_prt_ranges({});
+    unsigned joins = 0;
+    check(cpu->defer_gpu_writes(std::array{GpuWriteRange{base,8}},[&] {
+        ++joins;
+        cpu->write(base,data);
+    }),"original fence");
+    check(cpu->map_gpu_alias(second,base,size) && joins==1,"device alias did not join");
+    check(cpu->map_gpu_alias(third,second,size) && memory.mapped_bytes()==2*size+page,
+          "alias chain charged duplicate backing");
+    check(!cpu->map_gpu_alias(second,other,size),"alias replaced live view");
+    cpu->read(third,got);
+    check(got==data,"missing original bytes");
+    cpu->write(second+size-8,data);
+    for (auto at : group) {
+        cpu->read(at+size-8,got);
+        check(got==data && cpu->gpu_writable(at,size) && cpu->gpu_readable(at,size),"incoherent alias");
+        check(cpu->memory().read(at,got)==CopyResult::protected_access &&
+              cpu->memory().write(at,Word{})==CopyResult::protected_access &&
+              cpu->memory().fill(at,1,size)==CopyResult::protected_access &&
+              !memory.lookup(at,1,4) && !memory.lookup(at,1,2) && !memory.text(at) &&
+              !pin_gpu(*cpu,at,8,true),"alias guest access");
+        auto id = cpu->create({.rip=code,.rdi=at});
+        auto fault = cpu->run(id,64,std::chrono::steady_clock::now()+3s);
+        check(fault.reason==Reason::fault && fault.fault_address==at,"guest loaded device alias");
+        reject([&]{ cpu->protect_data(at,gpu,6); });
+        reject([&]{ cpu->protect_gpu_readonly(at,size); });
+        reject([&]{ cpu->unmap_data(at,size); });
+        reject([&]{ cpu->unmap_data(at+gpu,gpu); });
+        check(!cpu->defer_gpu_writes(std::array{GpuWriteRange{at+1,1}},[]{}),"alias fence");
+    }
+    check(cpu->gpu_writable(base-1,2) &&
+          !cpu->defer_gpu_writes(std::array{GpuWriteRange{base-1,2}},[]{}),"crossing alias fence");
+    constexpr auto extra = third+size, last = extra+size;
+    check(cpu->map_gpu_alias(extra,other,size) && cpu->map_gpu_alias(last,extra,size),"second group");
+    check(!cpu->unmap_gpu_aliases(std::array{base,second},size) &&
+          !cpu->unmap_gpu_aliases(std::array{base,second,second},size) &&
+          !cpu->unmap_gpu_aliases(std::array{base,other,third},size) &&
+          !cpu->unmap_gpu_aliases(group,gpu),"incomplete alias release");
+    const auto epoch = memory.text_epoch();
+    bool failed = false;
+    try { memory.unmap_gpu_aliases(group,size,[]{ throw std::runtime_error("detach"); }); }
+    catch (const std::runtime_error&) { failed = true; }
+    check(failed && memory.text_epoch()==epoch && memory.mapped_bytes()==2*size+page,
+          "failed detach mutated device storage");
+    check(cpu->unmap_gpu_aliases(std::array{other,extra,last},size) && memory.has_gpu_aliases() &&
+          memory.mapped_bytes()==size+page && !cpu->gpu_readable(other,1),"independent release");
+    cpu->map_gpu_only(other,size);
+    check(cpu->defer_gpu_writes(std::array{GpuWriteRange{other,8}},[&] {
+        ++joins;
+        check(!cpu->unmap_gpu_aliases(group,size),"retirement detached aliases");
+        for (auto at : group) {
+            cpu->read(at,got);
+            check(got==data,"failed release changed alias");
+        }
+    }),"unrelated device fence");
+    check(cpu->unmap_gpu_aliases(group,size) && joins==2 && !memory.has_gpu_aliases() &&
+          memory.mapped_bytes()==size+page && cpu->gpu_writable(other,size),"group release");
+    for (auto at : group)
+        check(!cpu->gpu_readable(at,1) && cpu->memory().read(at,got)==CopyResult::unmapped,
+              "stale device alias");
+    check(!cpu->map_gpu_alias(second,base,size) && !cpu->unmap_gpu_aliases(group,size),
+          "retired alias reused");
+    cpu->map(second,size,6);
+    check(cpu->memory().read(second,got)==CopyResult::ok && got==Word{} &&
+          !cpu->map_gpu_alias(base,second,size),"stale backing on CPU reuse");
+    cpu->protect_gpu_only(second,size);
+    check(!cpu->map_gpu_alias(base,second,size),"aliased attached CPU storage");
+    cpu->unmap_data(other+gpu,size-gpu);
+    check(!cpu->map_gpu_alias(base,other,gpu),"aliased surviving fragment");
+}
+
 void module_segments(Engine& cpu) {
     constexpr auto first = base + 2 * page, second = first + 2 * page;
     cpu.map(code, page, 5);
@@ -578,6 +672,7 @@ int main() try {
     shared_views();
     device_storage(*unicorn());
     device_storage(*fexcore());
+    device_aliases();
     module_segments(*unicorn());
     module_segments(*fexcore());
     guest(*unicorn());

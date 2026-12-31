@@ -105,7 +105,7 @@ separate tool settings.
 
 ## When results become visible
 
-**Guest memory.** The [write set](../../experiments/live/scoped_write_set.hpp#L1394-L1486)
+**Guest memory.** The [write set](../../experiments/live/scoped_write_set.hpp)
 checks that mappings and captured inputs still match before committing
 staged writes. On cancellation or a write failure, it tries to restore
 the original bytes and reports `scoped_write_rollback_failed` if restoration
@@ -113,6 +113,14 @@ fails. [Queue completion](../../experiments/live/queue_completion.hpp)
 publishes writes before advancing a display slot. The [queue test](../../tests/runtime/queue_completion.cpp)
 checks that a failed write leaves the slot unretired and sends no flip
 notification.
+
+**GPU-only direct memory.** On Automatic, the [mapping owner](../../src/services/scoped_map.hpp)
+can share one whole physical range across disjoint virtual views when the
+[engine](../../src/cpu/fex_memory.cpp) supports it. All views must be
+GPU-only and unpinned. Writes through either view reach the same bytes.
+The guest CPU cannot access them. The write set rejects conflicting
+accesses through different views before publication. Release the whole
+group together. Checkpoints cannot represent a live alias group.
 
 **Guest progress.** A queue can accept work before it finishes (retires).
 For example, a compute submission waiting on an external label can advance

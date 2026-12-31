@@ -1550,6 +1550,61 @@ public:
         Engine::map_gpu_only(address,size);
     }
 
+#ifdef PS5_FEXCORE
+    bool map_gpu_alias(uint64_t address, uint64_t source, uint64_t size) override {
+        if (!shared_memory || executing || retirement_depth || !size ||
+            size > UINT64_MAX-std::max(address,source)) return false;
+        join_gpu("mapping");
+        auto& layout = checked.mappings;
+        const auto original = layout.find(source+size);
+        if (original == layout.end() || original->second.start != source || !original->second.device)
+            return false;
+        const auto next = layout.upper_bound(address);
+        if (next != layout.end() && next->second.start < address+size) return false;
+        const auto sparse = checked.next_prt(address);
+        if (sparse != checked.prt.end() && sparse->address < address+size) return false;
+
+        // Stage the checked node first. Only an unattached device mapping
+        // can share bytes without installing a guest CPU view in Unicorn.
+        decltype(checked.mappings) staged;
+        staged.emplace(address+size,CheckedMemory::Mapping{address,0,CheckedMemory::gpu_only,
+                                                          original->second.device});
+        if (!shared_memory->map_gpu_alias(address,source,size)) return false;
+        layout.merge(staged);
+        checked.device_begin = std::min(checked.device_begin,address);
+        checked.device_end = std::max(checked.device_end,address+size);
+#ifdef PS5_ARM_SERVICE_PROBE
+        ++service_mutations;
+#endif
+        return true;
+    }
+
+    bool unmap_gpu_aliases(std::span<const uint64_t> addresses, uint64_t size) override {
+        if (!shared_memory || executing || retirement_depth || !shared_memory->has_gpu_aliases()) return false;
+        join_gpu("mapping");
+        auto& layout = checked.mappings;
+        for (auto at : addresses) {
+            const auto it = layout.find(at+size);
+            if (it == layout.end() || it->second.start != at || !it->second.device) return false;
+        }
+        return shared_memory->unmap_gpu_aliases(addresses,size,[&] {
+            // These pages never had Unicorn translations. Retire all
+            // consumers together while the FEX allocation is still live.
+            if (executor) executor->invalidate_jump_pages();
+            if (uma_reads)
+                for (auto at : addresses) uma_reads->access(at,size,true);
+#ifdef PS5_ARM_NATIVE_HEADER
+            checked.clear_grants();
+#endif
+            checked.invalidate_text();
+            for (auto at : addresses) layout.erase(at+size);
+#ifdef PS5_ARM_SERVICE_PROBE
+            ++service_mutations;
+#endif
+        });
+    }
+#endif
+
 private:
     void ensure_gpu_hook(std::span<const GpuWriteRange> ranges) {
         // Hook ranges are inclusive and test the start of an operand. Include
@@ -1669,6 +1724,12 @@ public:
     bool defer_gpu_writes(std::span<const GpuWriteRange> ranges, std::function<void()> callback) override {
         if (gpu_failure) std::rethrow_exception(gpu_failure);
         if (retire || !callback || ranges.empty()) return false;
+#ifdef PS5_FEXCORE
+        // VA fences cannot observe a conflicting access through another view.
+        if (shared_memory && shared_memory->has_gpu_aliases())
+            for (const auto& r : ranges)
+                if (shared_memory->overlaps_gpu_alias(r.address,r.size)) return false;
+#endif
         fenced.clear();
         std::optional<GpuWriteRange> next_ticket;
         std::vector<GpuLease> readers;
@@ -1802,6 +1863,11 @@ private:
 private:
     void protect_pages(uint64_t address, uint64_t size, unsigned flags, CheckedMemory::GpuAccess gpu) {
         join_gpu("mapping");
+#ifdef PS5_FEXCORE
+        // Decline before protect_data can attach even one device page to Unicorn.
+        if (shared_memory && shared_memory->overlaps_gpu_alias(address,size))
+            throw std::invalid_argument("invalid_data_range");
+#endif
         checked.protect_data(engine.get(), address, size, flags, gpu);
 #ifdef PS5_ARM_SERVICE_PROBE
         ++service_mutations;
