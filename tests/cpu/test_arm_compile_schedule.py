@@ -69,6 +69,27 @@ class CompileSchedule(unittest.TestCase):
         self.assertEqual(starts, [(0, 0), (0, 2), (3, 3), (4, 1)])
         self.assertEqual(end, 8)
 
+    def test_all_fit_keeps_input_order(self):
+        sizes = [1, 8, 2, 6]
+        end, starts = self.simulate(sizes, sizes, 4, 8 * GIB)
+        self.assertEqual(starts, [(0, i) for i in range(4)])
+        self.assertEqual(end, 8)
+
+    def test_balanced_work_does_not_cluster_heavy_jobs(self):
+        # Largest-first runs three 4 MiB units together for a 1920 MiB
+        # reservation. Header order finishes just as early with a lower peak.
+        sizes = [1, 4, 4, 1, 2, 4, 4]
+        end, starts = self.simulate(sizes, sizes, 3, 8 * GIB)
+        peak = max(sum(512 + 32 * sizes[i] for start, i in starts
+                       if start <= tick < start + sizes[i]) for tick in range(end))
+        self.assertEqual(peak, 1856)
+        self.assertEqual(end, 8)
+
+    def test_memory_only_block_preserves_earlier_eligible_jobs(self):
+        sizes = [1, 48, 48, 1]
+        _, starts = self.simulate(sizes, [2, 4, 4, 3], 4, 7 * GIB)
+        self.assertEqual(starts, [(0, 0), (0, 1), (0, 3), (4, 2)])
+
     def test_expensive_tail(self):
         # Starting the last job after two waves of cheap work takes 10 ticks.
         end, starts = self.simulate([1] * 6 + [8], [1] * 6 + [8], 3, 8 * GIB)

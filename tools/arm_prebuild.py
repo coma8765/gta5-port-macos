@@ -510,11 +510,13 @@ def compile_headers(headers, compile_unit, result):
     cpus = os.cpu_count() or 1
     available = available_memory()
     groups, active = [], {}
-    # Start larger units early, keeping ties in header order. A skipped job
-    # keeps its priority and the finite queue only shrinks between refills.
-    order = range(len(headers))
-    if available and cpus > 1:
-        order = sorted(order, key=sizes.__getitem__, reverse=True)
+    # Only promote a unit if its text alone exceeds one CPU's share of
+    # the queue. Sorting every unit by size clusters large allocations.
+    # Preserve header order within each group and when all CPUs suffice.
+    order = list(range(len(headers)))
+    if available and 1 < cpus < len(headers):
+        share = sum(sizes) // cpus
+        order.sort(key=lambda i: sizes[i] > share, reverse=True)
     pending = dict.fromkeys(order)
     peak = 0
     times = [None] * len(headers)
