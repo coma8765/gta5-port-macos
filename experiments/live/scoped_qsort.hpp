@@ -1,8 +1,8 @@
 #pragma once
 #include "scoped_comparator.hpp"
+#include "cpu/native_session.hpp"
 #include "services/scoped_sort.hpp"
 #include "services/integer_comparator.hpp"
-#include "cpu/native_session.hpp"
 #include <unordered_map>
 
 namespace ps5::runtime::live_profile {
