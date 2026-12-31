@@ -1,114 +1,30 @@
 # FEXCore execution on Apple Silicon
 
-> **Archived instructions**
-> Live execution now requires an admitted ARM64 dispatcher. FEXCore and Unicorn only handle fallback work. The standalone selectors and benchmark commands below are historical. See the [current launcher instructions](../../README.md#reproduce-the-experiments).
-
-On macOS ARM64 with the checked FEX frontend, Automatic and
-`ps5_live IMAGE --execute-launch` select the primary continuous FEX JIT.
-This includes the window and shared runtime channel. FEX translates guest
-code to ARM64 and retains checked Unicorn fallback. The worker logs
-`CPU_BACKEND fexcore` when it constructs the engine. Prepare and diagnostic
-stops do not opt into automatic FEX.
-
-Use a separate build without a generated header to request reference
-execution or collect coverage, N0 and edge-training traces. Generated
-builds reject backend overrides on normal launches. Checkpoint diagnostics
-retain the Unicorn state format.
+These experiments used standalone FEXCore and Unicorn execution. The
+[current launcher](../architecture/README.md) requires an admitted ARM64
+dispatcher and can call both engines for checked fallback. The old CPU
+selectors and standalone JIT recipes below apply only to historical builds.
 
 ## Prepare generated ARM64 blocks
 
-With a trusted `PS5_ARM_NATIVE_HEADER`, normal and fresh scoped launches
-using checked primary FEX try generated ARM64 blocks first. FEX hosts the
-shared CPU state and continues at the current guest PC on a miss, declined
-guard or unsupported instruction. Generated primary launches use the
-[combined runtime](arm-native.md#default-combined-runtime) automatically.
-Regenerate old headers with matching startup text and graph trace and
-rebuild the FEX prefix with the current code-buffer patch.
-
-Use Python 3.10+ with Capstone 5, a checked FEX prefix and a [reduced N0
-profile](fex-n0.md) containing `blocks.jsonl` for the authorized guest build.
-Choose a fresh absolute private directory outside the checkout. The header
-is executable C++ source. Keep it, the profile, logs and binaries local.
-
-```sh
-set -eu
-umask 077
-mkdir "$PRIVATE"
-python3 -B tools/arm_native.py --profile "$REDUCED" --blocks 16000 --arm-runtime \
-  --startup-text "$RX_BASE" "$RX_TEXT" --graph-trace "$TRAIN_TRACE" \
-  --output "$PRIVATE/program.hpp"
-cmake -S . -B "$PRIVATE/build" -DCMAKE_BUILD_TYPE=Release \
-  -DFEX_ROOT="$FEX_ROOT" -DUNICORN_ROOT="$UNICORN_ROOT" \
-  -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON -DPS5_CPU_AUTO_PGO=OFF \
-  -DPS5_ARM_NATIVE_HEADER="$PRIVATE/program.hpp"
-cmake --build "$PRIVATE/build" --target ps5_live --parallel 2
-```
-
-To embed multiple programs in one executable, use a fresh build directory
-and replace the single header option with a quoted list of absolute paths.
-
-```sh
-cmake -S . -B "$PRIVATE/multi" -DCMAKE_BUILD_TYPE=Release \
-  -DFEX_ROOT="$FEX_ROOT" -DUNICORN_ROOT="$UNICORN_ROOT" \
-  -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON -DPS5_CPU_AUTO_PGO=OFF \
-  -DPS5_ARM_NATIVE_HEADERS="$PRIVATE/a.hpp;$PRIVATE/b.hpp"
-cmake --build "$PRIVATE/multi" --target ps5_live --parallel 2
-```
-
-Each session checks every candidate against immutable executable bytes
-before using its entry table or warm hints. Exactly one program must match.
-After a text change the dispatcher checks again. If two profiles cover the
-same executable, combine their inputs before generating a header. Listing
-both headers can create an ambiguous match and force checked fallback.
-A missing PC in the selected program also falls back, even if another
-program contains that PC. No headers are loaded at runtime.
-
-Use the original single-header option for `PS5_ARM_FIXED_PAGES`, which
-specializes one page table at compile time. The plural option cannot be
-combined with the single-header option or the generated test fixture.
-
-To cover a missing block, regenerate from an expanded profile or replace
-`--profile "$REDUCED" --blocks 6000` with `--raw "$TEXT" --base "$PC"`
-for a known executable byte range starting at its loaded guest address.
-Rebuild in a fresh directory. The launcher cannot add generated blocks
-during execution. See [startup coverage](arm-native.md#include-code-published-before-the-gameplay-window)
-for additional eligible sites.
-
-The dispatcher checks all compiled spans against immutable guest text
-after each text generation change. Any mismatch disables the program until
-revalidation. In frame reports, positive guest charges (the fourth number
-after `ARM_NATIVE`) confirm generated execution. `CPU_BACKEND fexcore` and
-`FEX_STATS` alone cannot distinguish it from JIT execution.
+Use [pretrained ARM64 programs](../architecture/PRETRAINED.md) for the
+single-header and registry workflows. At admission exactly one linked
+program must match the loaded executable. A missing or ambiguous match
+blocks execution. After admission, a missing block in that program can
+return to checked execution. [Static compilation](../architecture/STATIC_COMPILATION_ARCHITECTURE.md)
+can prepare a worker without a private training trace.
 
 ## Scoped ARM64 startup
 
-Fresh scoped launches also select checked primary FEX automatically. Without
-the checked frontend, with `PS5_FEX_AUTO=0`, or with incompatible primary
-settings, automatic selection falls back to plain Unicorn. Compare fresh
-processes using the same application tree.
+For a [scoped check](../benchmarking/README.md#time-the-prepared-worker),
+verify `CPU_BACKEND native-arm64` and a single `ARM_STATIC_OWNER admitted=1`
+or `ARM_COLD_OWNER admitted=1`. Admission alone cannot prove a compiled
+instruction ran. The [live setup](../../experiments/live/arm_launch.hpp)
+rejects attempts to disable the primary continuous configuration or to
+request coverage, N0, edge training or the inversion experiment.
 
-```sh
-build/ps5_live "$GAME" --execute-scoped --unicorn --validate-runtime
-build/ps5_live "$GAME" --execute-scoped --experimental-fexcore --validate-runtime
-ctest --test-dir build -R '^runtime[.]scoped_fex$' --output-on-failure
-```
-
-The explicit scoped FEX selector requires the checked continuous primary frontend and keeps
-Unicorn fallback. Conflicting continuous, primary or coverage settings
-fail before execution. Check stderr for `CPU_BACKEND fexcore` and a
-positive `native_instructions` value in `FEX_STATS`. Engine construction alone
-does not prove native retirement. The generated test compares the terminal
-import, service counts and retained call history against Unicorn.
-
-For scoped Unicorn, `--experimental-arm64-batching` enables checked loops and
-`--experimental-native-blocks` adds native blocks. Both `--unicorn` and
-`--unset-experimental-arm64-batching` select plain Unicorn. Rosetta and FEX
-AOT remain compatibility launch options.
-
-Checkpoint save, load and observation automatically use plain Unicorn.
-Explicit acceleration requests fail with `checkpoint_requires_unicorn`
-before qualification or file access. The FEX engine supports
-[scoped data unmapping and address reuse](fex-memory.md) during fresh execution.
+See [scoped data unmapping and address reuse](fex-memory.md) for the checked
+fallback implementation.
 
 Rebuild older FEX dependencies in a **fresh prefix** before qualifying
 continuous execution. The `FEXCORE_CHECKED_VEX_MOVE_HIGH_V1` marker in
@@ -123,8 +39,9 @@ All other values leave timing off. Stderr carries cumulative `SCOPED_CPU`
 JSON records every million completed services (`progress`), at committed
 indexed or chain flips (`indexed` or `chain`) before presentation, and on
 exit from scoped execution (`summary`), including guest failures. Initial
-and blank flips have no markers. The generated tests are
-`runtime.scoped_validation_live` and `runtime.scoped_fex`.
+and blank flips have no markers. First-touch test builds register
+[generated tests](../../experiments/live/targets.cmake) including
+`runtime.scoped_validation_live` and `runtime.scoped_native`.
 
 The monotonic `elapsed_ns` clock covers scoped execution after loading and
 engine construction. `dispatches` counts calls to the scheduler, including
@@ -143,13 +60,13 @@ gameplay or a frame rate. Timing and logging add overhead.
 
 ## Build and selection
 
-Use the normal Release CPU prerequisites and the same private collector as
-for the control. To provide a prebuilt dependency, build it outside the checkout.
+Use the [Release prerequisites](../../README.md#build-and-test). This example
+uses the same private collector as the original control. To provide a prebuilt dependency, build it outside the checkout.
 
 ```sh
 experiments/fex/build.sh "$PREFIX"
 cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=ON \
-  -DPS5_FEXCORE=ON -DFEX_ROOT="$PREFIX" \
+  -DPS5_FEXCORE=ON -DPS5_FEX_CHECKED_IR=ON -DFEX_ROOT="$PREFIX" \
   -DPS5_PRIVATE_SMEM_COLLECTOR="$COLLECTOR"
 cmake --build "$BUILD" --parallel 4
 ctest --test-dir "$BUILD" --output-on-failure
@@ -166,15 +83,10 @@ take the exclusive lock themselves. Unwrapped jobs can still contend.
 python3 tools/bench_peer.py --wait 300 -- cmake --build "$BUILD" --parallel 8
 ```
 
-To override automatic selection, put one selector immediately after
-`--execute-launch`. Explicit FEX requests on a build without FEX fail before
-guest startup. The original FEX flags retain their explicit mode behavior.
-
-* `--experimental-fexcore` translates on demand.
-* `--experimental-fexcore-aot` calls FEXCore CompileRIP ahead of the first
-  dispatch. Give PS5_FEX_AOT_CACHE a dedicated private file path to reuse
-  entry profiles. Leave it unset to use only static seeding. A miss at run
-  time can still enter the FEX JIT.
+The former `--experimental-fexcore` selector translated on demand.
+`--experimental-fexcore-aot` used CompileRIP before the first dispatch
+and could reuse entry profiles from `PS5_FEX_AOT_CACHE`. Misses could
+still enter the FEX JIT. Neither selector is accepted by `ps5_live` today.
 
 The static library uses the MIT-licensed [Darwin port](https://github.com/JackTYM/FEX/tree/f11af159d180c7f906b43c4fa3fd660f493ee18f)
 with pinned submodules and the existing allow-jit entitlement. No Linux
@@ -336,29 +248,13 @@ is a local optimization and does not enable cross-branch allocation.
 
 ## Reproducing the comparison
 
-Configure an otherwise identical control build with PS5_FEXCORE disabled.
-Run on an idle Apple Silicon host with the same power settings. Specify the
-observed loading marker and dispatch range for the workload. The example
-uses the recorded local workload. The benchmark tool never uses SSH.
-
-```bash
-common=(--image "$IMAGE" --shaders "$SHADERS" --load 1804 \
-        --marker 88015,29619,27707 --skip 17 --frames 120 --dispatches 28000 31000)
-export PS5_TCG_REGISTER_REUSE=1
-python3 -B tools/fex_bench.py "${common[@]}" --build "$CONTROL" \
-  --backend unicorn --output "$PRIVATE/control"
-candidate=("${common[@]}" --reference "$PRIVATE/control" --build "$BUILD")
-python3 -B tools/fex_bench.py "${candidate[@]}" \
-  --backend fexcore --output "$PRIVATE/jit"
-for phase in cold warm; do
-  python3 -B tools/fex_bench.py "${candidate[@]}" --backend fexcore-aot \
-    --plan "$PRIVATE/entries.plan" --output "$PRIVATE/$phase"
-done
-```
-
-Use a new private directory for each series. The plan is published once
-without overwriting an existing file. To train a different workload select
-a fresh path. Keep the plan, captures and benchmark folders out of Git.
+The [current tool](../../tools/fex_bench.py) reads logs offline. The
+original procedure scored the JIT and both AOT runs (cold and warm)
+against a Unicorn control built with `PS5_FEXCORE` disabled. It called
+for an idle Apple silicon host with the same power settings. The example
+used `--load 1804`, marker `88015,29619,27707`, 17 skipped frames and
+120 measured frames with a dispatch range of 28,000–31,000. Keep plans, captures and logs private.
+For new comparisons use the [benchmark guide](../benchmarking/README.md).
 
 The existing unicorn_us timer measures the entire engine interval. FEX_FRAME
 contains cumulative counters at each submission. The tool differences
@@ -379,7 +275,7 @@ refer to the entry plan, not OS file caches.
 
 ### Host timing and contention
 
-On macOS, `tools/fex_bench.py` stamps each completed host poll in
+On macOS, the former benchmark stamped each completed host poll in
 `load.jsonl` with `clock=CLOCK_MONOTONIC_RAW`. Its `monotonic_ns` field
 uses the same clock as the live launcher's C++ `steady_clock`. Both
 include system sleep. The separate `uptime_ns` field excludes sleep.
@@ -398,17 +294,9 @@ fresh logs to score them with these checks. Input manifests are unchanged.
 
 ## Measuring checked instruction coverage
 
-Use a scored Unicorn control with the same inputs. From the comparison
-above, run this diagnostic separately from performance trials.
-
-```bash
-PS5_FEX_MULTIBLOCK=1 PS5_FEX_PROFIT=1 PS5_FEX_VEX_PROFILE=1 \
-PS5_FEX_FAST_DISPATCH=1 PS5_FEX_TCG_SPANS=1 \
-python3 -B tools/fex_bench.py "${candidate[@]}" --coverage-only \
-  --backend fexcore --output "$PRIVATE/coverage"
-```
-
-The tool enables the continuous frontend and sets
+The separate historical coverage run used the same scored Unicorn control
+with multiblock, profit, VEX profiling, fast dispatch and TCG spans enabled.
+The benchmark enabled the continuous frontend and set
 `PS5_FEX_COVERAGE_AFTER` to the last warmup submission. After this boundary
 the adapter disables profitability filtering, allows one charged guest
 instruction per Unicorn resume and retries FEX. Precise polls invalidate
@@ -609,9 +497,10 @@ production choice.
 
 ### In-memory region diagnostic
 
-For an isolated diagnostic build, add `-DPS5_FEX_REPLAY=ON`. Set
+The original isolated build enabled `PS5_FEX_REPLAY` and set
 `PS5_FEX_REPLAY_AFTER` to the sequence immediately preceding a representative
-steady frame and launch the FEX JIT workload. The diagnostic ranks quantum
+steady frame. [Live admission](../../src/cpu/unicorn.cpp) now excludes
+replay builds. The diagnostic ranks quantum
 entry PCs by instructions in budget-exhausting runs during that frame. On
 the next frame it tries the hottest matching entry using up to 1,024 guest
 instructions and 32 ordinary mapped pages, skipping pending GPU writes.
@@ -637,12 +526,11 @@ A mismatched wrapper can fail before the first frame is submitted.
 
 ## Checked runtime experiments
 
-To reproduce the automatic primary JIT with an explicit selector, use `PS5_FEX_CONTINUOUS=1 PS5_FEX_PRIMARY=1` and `--experimental-fexcore`.
-This enables `PS5_FEX_MULTIBLOCK`, `PS5_FEX_PREFIX_POLLS` and the switches
-below except `PS5_FEX_LARGE_REGIONS`. It leaves the TCG configuration unchanged.
-
-Set any switch to `0` to disable it, or set `PS5_FEX_PRIMARY_DEFAULTS=0` to
-disable the launch preset. Explicit settings take precedence.
+The original JIT preset enabled `PS5_FEX_MULTIBLOCK`,
+`PS5_FEX_PREFIX_POLLS` and the switches below except `PS5_FEX_LARGE_REGIONS`.
+The [current fallback defaults](../../experiments/live/arm_launch.hpp)
+allow individual optimizations to be disabled. Setting
+`PS5_FEX_PRIMARY_DEFAULTS=0` conflicts with live execution.
 Disabling prefix polls restores precise instruction polls and disables fast
 interior guards. Restart after changing translation settings. The preset does
 not apply to AOT, coverage, retained execution or standalone CPU tests.
@@ -824,7 +712,7 @@ builds omit the entire patch and ignore these runtime settings. Both training an
 checked FEX with multiblock and either precise or prefix polling. Keep the
 same guest layout for both runs.
 
-1. Set `PS5_FEX_TRAIN_EDGES=1` for a separate diagnostic run. The adapter
+1. The historical diagnostic used `PS5_FEX_TRAIN_EDGES=1`. The adapter
    reports the more frequent destination of each observed direct Jcc or JMP
    at engine destruction. Training adds native counters and takes precedence
    over profile input. Exclude it from timings.
@@ -856,8 +744,8 @@ on the next engine construction.
 
 ### Profiling backward branches in a steady window
 
-Use the hot-region training build above. In an unscored continuous run with
-CPU frame reports enabled, set `PS5_FEX_TRAIN_EDGES=1`,
+The original unscored run used the hot-region training build with
+CPU frame reports enabled, `PS5_FEX_TRAIN_EDGES=1`,
 `PS5_FEX_LOOP_AFTER=1820` and `PS5_FEX_LOOP_THROUGH=1940` to isolate frames
 1821 through 1940. Choose boundaries from the validated replay. Both must
 produce frame reports. Keep the log private and let the engine shut down
@@ -924,7 +812,7 @@ test compares all 305 boundaries for three different initial states.
 
 ### Per-frame gameplay export
 
-After scoring and reference comparisons, `tools/fex_bench.py` writes
+After scoring and reference comparisons, the original benchmark wrote
 `frames.csv` in the private run directory. Use it alongside the successful
 `gameplay.json` and the matching inputs and context. The first measured row
 uses the final warmup frame as its predecessor. `frame_ns` is the change in
@@ -942,10 +830,9 @@ skip this export. Exclude instrumented diagnostics from timing comparisons.
 
 ### Restored primary FEX experiments
 
-Use a fresh process and the integrated FEXCore prefix. The live launcher
-expands `PS5_FEX_GOAL30=1` only with primary continuous JIT defaults.
-The ordinary preset is unchanged. AOT, coverage and
-`PS5_FEX_PRIMARY_DEFAULTS=0` do not expand this preset. Standalone CPU
+The [ARM64 launcher](../../experiments/live/arm_launch.hpp) expands
+`PS5_FEX_GOAL30=1` for checked fallback. Combining the preset with
+`PS5_FEX_ADMIT=1` fails configuration. Standalone CPU
 tests set individual options directly. An explicit value takes precedence,
 including `0` to disable one experiment. Set the preset to `0` and unset
 all fourteen overrides to run the original configuration.
@@ -960,10 +847,9 @@ all fourteen overrides to run the original configuration.
 | VECTOR_PROOFS | Reuse vector checks and dirty updates within a block under primary prefix polling. |
 | INLINE_DIVSS | Translate eligible scalar memory divisions with FP_HELPER enabled. |
 
-For matched runs start with a clean FEX environment and the same signed
-Release binary, guest, frame window and launch arguments. Include
-`--execute-launch --experimental-fexcore` on the live JIT route. Keep the
-same workload-specific verification and contention checks for both arms.
+The original comparison used the same signed Release binary, guest,
+frame window and launch arguments for both arms. These settings describe
+the historical JIT runs.
 
 ```sh
 export PS5_FEX_CONTINUOUS=1 PS5_FEX_PRIMARY=1 PS5_FEX_PRIMARY_DEFAULTS=1

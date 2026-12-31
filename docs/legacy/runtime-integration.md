@@ -1,5 +1,11 @@
 # Runtime integration on Apple silicon
 
+> **Historical integration notes.** Standalone FEXCore and Unicorn execution
+> is deprecated. See [runtime architecture](../architecture/README.md) for
+> their remaining roles, [testing](../testing/README.md) for static ARM64
+> checks and [the picker](../user_interface/README.md#start-the-static-picker)
+> for the unified Automatic launch path.
+
 Start with a clean FEX prefix. Follow [FEXCore setup](fexcore.md) to build the pinned dependency with this checkout's patches. Point a Release build at that prefix and a compatible Unicorn installation. Enable BUILD_TESTING, PS5_FEXCORE and PS5_FEX_CHECKED_IR. Use a host with Metal and permission to run signed JIT binaries. Keep old prefixes for comparisons.
 
 ## Unified window timing

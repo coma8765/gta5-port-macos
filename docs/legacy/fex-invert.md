@@ -1,8 +1,12 @@
 # Experimental native loop bridge
 
-Use this only with the checked continuous FEX JIT on a single-owner guest with private ordinary RAM. The experiment is disabled by default. No title, hash, function number, address list or trace is required. It recognizes one 15-instruction counted complement-copy loop using the existing decoder. Matching is exact apart from validated operands. Other compiler layouts, the function prologue and epilogue, and other functions stay on the normal execution path.
+The [live launcher](../../experiments/live/arm_launch.hpp) rejects nonzero
+`PS5_FEX_EXPERIMENT_INVERT` settings. This experiment used the checked
+continuous FEX JIT on a single-owner guest with private ordinary RAM. No title, hash, function number, address list or trace is required. It recognizes one 15-instruction counted complement-copy loop using the existing decoder. Matching is exact apart from validated operands. Other compiler layouts, the function prologue and epilogue, and other functions stay on the normal execution path.
 
-Set PS5_FEX_CONTINUOUS=1 and PS5_FEX_PRIMARY=1 with the usual checked multiblock configuration. Keep training, N0 collection, coverage and plan caches separate. PS5_FEX_EXPERIMENT_INVERT selects the mode.
+The historical configuration used primary continuous multiblock execution
+without training, N0 collection, coverage or plan caches.
+`PS5_FEX_EXPERIMENT_INVERT` selected one of these modes.
 
 | Value | Effect |
 |---|---|
@@ -21,10 +25,13 @@ Shadow compares retirement, RIP, 16 integer registers, the six arithmetic flags,
 
 ## Replay procedure
 
-1. Use tools/fex_bench.py to score a Unicorn control with the chosen image, shader inputs, load marker, skip, dispatch band, lag and at least 120 steady frames. Use a fresh private directory per launch.
-2. Run the same replay with --backend fexcore --reference pointing at that control. Collect shadow first. Inspect invert-shadow.json and require exercised=true and checks=chunks greater than zero before interpreting the experiment.
-3. Collect profile, native, native, profile with the same binary and detailed timers. Then collect off and native with --counters-only. Keep the same runtime options across pairs.
-4. Compare the scored directories. The tool checks the oracle, file hashes, normalized guest state, frame identities, steady guest work and binary identity. It requires complete, monotone experiment reports and matching terminal totals. A run with exercised=false provides no evidence of native coverage.
+The former runner used a scored Unicorn control with matching image, shaders,
+marker, skip count, dispatch band, lag and at least 120 steady frames. The
+shadow check required `exercised=true` and `checks=chunks` greater than zero
+in `invert-shadow.json`. The timed order was profile, native, native, profile,
+followed by off and native with counters only.
+
+[The current tool](../../tools/fex_bench.py) reads logs offline. Compare existing scored directories with `fex_compare.py`. The tool checks the oracle, file hashes, normalized guest state, frame identities, steady guest work and binary identity. It requires complete, monotone experiment reports and matching terminal totals. A run with exercised=false provides no evidence of native coverage.
 
 ```sh
 python3 -B tools/fex_compare.py "$ORACLE" "$SHADOW" "$A1" "$B1" "$B2" "$A2" "$OFF" "$FAST"

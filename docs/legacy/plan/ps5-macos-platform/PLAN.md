@@ -1,5 +1,9 @@
 # A PS5 compatibility platform for macOS
 
+> **Early roadmap.** The milestones and next steps below describe the
+> original platform work. Use [project status](../../../STATUS.md) to find
+> current issues and the latest recorded results.
+
 Build one macOS runtime for multiple PS5 games. ANIMAL WELL is the first private integration fixture. Select behavior by capability and keep title-specific expectations in tests.
 
 **Current milestone** — Master at `513dee8` includes [Launch #58](https://github.com/coma8765/gta5-port-macos/pull/58) and [the integration of #71–75 and #77](https://github.com/coma8765/gta5-port-macos/pull/78). The checked decoder dispatch boundary in #58 and #71 covers the outstanding #76 case.

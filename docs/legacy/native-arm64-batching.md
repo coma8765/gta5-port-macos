@@ -1,22 +1,16 @@
 # Native ARM64 batching and caching
 
-The live launcher enables native ARM64 loop batching by default. Real-time
-launches also enable the extended paths described below. Use
-`--experimental-arm64-batching` for the two byte loops alone. Set at most
-one CPU selector immediately after `--execute-launch`. Preparation modes do not
-enable batching. The low-level engine API still requires explicit activation.
+The [live ARM64 engine](../../src/cpu/unicorn.cpp) enables batching and
+native blocks internally. The former CPU selectors are no longer accepted
+by `ps5_live`. Use the [generated controls](#generated-controls) to compare
+the loop implementations in isolation.
 
-```sh
-BUILD/ps5_live "$IMAGE" --execute-launch --experimental-arm64-batching \
-  --experimental-realtime "$LIBRARY" --headless-audio \
-  --realtime-frames 963 --realtime-samples "$NEW_DIRECTORY"
-```
-
-Use `--unset-experimental-arm64-batching` for the original Unicorn control. The ARM64 option is mutually exclusive with `--experimental-rosetta`. Both use the same preflight, 4 KiB windows, engine-local 32-entry cache, operand equality checks, guest scheduling boundaries and commit rules. The ARM64 path computes the results from checked snapshots in the parent process. It creates no helper, socket or guest executable mapping. The Release object contains vectorized 16-byte complement and comparison instructions. Unicorn executes all other guest code. Metal stays on the host.
+The original experiment compared ARM64 batching with a Unicorn control.
+The ARM64 and Rosetta implementations share the same preflight, 4 KiB windows, engine-local 32-entry cache, operand equality checks, guest scheduling boundaries and commit rules. The ARM64 path computes the results from checked snapshots in the parent process. It creates no helper, socket or guest executable mapping. The Release object contains vectorized 16-byte complement and comparison instructions. In this experiment Unicorn executed the remaining guest code. Metal stays on the host.
 
 ## Offscreen measurements
 
-Both modes run on Apple Silicon. The control already uses Unicorn’s small loop batches. The flag adds native execution and result reuse for two x86-64 instruction patterns. One copies bytes with every bit inverted. The other updates differing bytes and records whether it wrote anything. Neither check depends on a title identifier or a fixed guest address.
+Both modes ran on Apple silicon. The control already used Unicorn’s small loop batches. The experimental flag added native execution and result reuse for two x86-64 instruction patterns. One copies bytes with every bit inverted. The other updates differing bytes and records whether it wrote anything. Neither check depends on a title identifier or a fixed guest address.
 
 These measurements used the experimental Release build before integration with the current launcher. All six runs used the same binary and shader index, headless audio and 963 consecutive Metal frames through the first visible menu. The retained order was ARM64 then Unicorn in each pair. Two additional Unicorn runs were excluded for overlapping processes or GPU work. Sampling Metal client activity once per second showed no competing game or probe submissions in the measured windows. macOS desktop activity and background CPU work continued. Another launcher started near the end of the final control, with no observed Metal submissions during that run. The CPU outlier was already present through frame 800 (77.76 ms p95).
 
@@ -44,8 +38,7 @@ Run `ctest --test-dir BUILD -R 'cpu\.(arm64_batches|complement_copy|rosetta)$'` 
 
 ## Experimental platform paths
 
-Real-time mode enables the following operations on immutable guest code.
-Use `--experimental-native-blocks` to select them explicitly, including in legacy mode.
+The experimental real-time mode enabled these operations on immutable guest code.
 
 * The engine profiles short backward JNZ edges. After eight visits it decodes
   a register-only body of up to twelve 32-bit operations ending in SUB by one.
@@ -71,7 +64,7 @@ A zero count means the corresponding path did no work for that workload.
 
 ## Profile-guided compilation
 
-Use Apple Clang and a configured Release build. Keep the training directory
+Use Apple Clang and a separate Release test build with `PS5_CPU_AUTO_PGO=OFF`. Keep the training directory
 private and fresh. The following trains on generated inputs. To include a
 representative workload, also run the instrumented launcher with a separate
 profile path using `%p` for the process ID. Merge only the launcher profile

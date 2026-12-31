@@ -1,6 +1,6 @@
 # Cold register PUSH and POP (#1165)
 
-The opt-in cold compiler emits one isolated leaf per 64-bit register
+The first-touch compiler emits one isolated leaf per 64-bit register
 stack access. Compact opcodes 50–5F and register forms FF /6 and 8F /0
 honor REX.B with or without REX.W. PUSH RSP reads the old value. POP RSP
 keeps the loaded value. Neither operation modifies arithmetic flags.

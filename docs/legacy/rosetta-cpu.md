@@ -1,17 +1,17 @@
 # Experimental Rosetta 2 CPU acceleration
 
-On Apple silicon with Rosetta installed, use the signed Release build with the adjacent x86_64 helper.
+The [live launcher](../../experiments/live/main.cpp) no longer accepts
+`--experimental-rosetta`. The timings below used the earlier launcher.
+To test the helper on Apple silicon with Rosetta installed, use the
+[generated CPU controls](../../src/cpu/targets.cmake) in a Release test build.
 
 ```sh
-cmake --build BUILD --target ps5_live complement_copy_test
+cmake --build BUILD --target complement_copy_test
 ctest --test-dir BUILD -R '^cpu\.(complement_copy|rosetta)$' --output-on-failure
 BUILD/complement_copy_test --benchmark
-BUILD/ps5_live "$IMAGE" --execute-launch --experimental-rosetta --dynamic-agc
-BUILD/ps5_live "$IMAGE" --execute-launch --experimental-rosetta --legacy-gpu-support
-BUILD/ps5_live "$IMAGE" --execute-launch --experimental-rosetta --shader-library CACHE --realtime-frames 1
 ```
 
-Place the flag immediately after the launch mode. Omit it to run the normal Unicorn path. Metal remains on the arm64 side. The helper checks that it is translated. A missing helper or failed handshake stops the requested experiment. Keep both binaries in a trusted directory. The helper is a trusted, hardened process, without a general OS sandbox.
+The helper checks that it is translated. A missing helper or failed handshake stops the requested experiment. Keep both binaries in a trusted directory. The helper is a trusted, hardened process, without a general OS sandbox.
 
 ## Scope and isolation
 
@@ -40,4 +40,4 @@ A separate local realtime integration based on 703edec used this helper and cach
 | p95 CPU ms, frames 31–963 | 53.358 | 53.309 |
 | Median GPU ms, frames 31–963 | 61.707 | 58.939 |
 
-CPU p95 uses nearest rank on the 933 measured CPU intervals. The hybrid recorded 26 requests, 84,759 validated hits and zero helper failures. GPU times and concurrent host load varied. CPU p95 barely changed. Changing copy was slower than small batches. The results include batching and reuse, so this pair cannot isolate a translation speedup. The flag stays opt-in.
+CPU p95 uses nearest rank on the 933 measured CPU intervals. The hybrid recorded 26 requests, 84,759 validated hits and zero helper failures. GPU times and concurrent host load varied. CPU p95 barely changed. Changing copy was slower than small batches. The results include batching and reuse, so this pair cannot isolate a translation speedup. The flag was opt-in for this comparison.

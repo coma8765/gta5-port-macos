@@ -1,5 +1,10 @@
 # Diagnosing scoped runtime failures
 
+> **Archived instructions**
+> See [Runtime validation and checkpoints](../testing/RUNTIME.md) for the
+> Automatic launch command and a generated failure. The checkpoint flags
+> and failure search below describe an older interface.
+
 Use `--validate-runtime` with `--execute-scoped` to see which guest operation
 failed, what arguments it supplied, and what happened immediately beforehand.
 It runs the same providers and preserves their return values and stop rules.

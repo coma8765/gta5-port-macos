@@ -1,5 +1,9 @@
 # ARM64 cold-start evidence
 
+> **Historical cold-start probe.** This study measured on-demand compilation.
+> For current signed-worker preparation and reuse, use the
+> [cold build audit](../architecture/COLD_BUILD_AUDIT.md).
+
 [C0, #1120](https://github.com/coma8765/gta5-port-macos/issues/1120) separates a fresh process, an empty title-code cache and a build with no prelinked game. A CPU qualification cache hit says nothing about the title-code cache. The normal launch and the six-session menu matrix keep their existing behavior.
 
 ## Reproduce the probe

@@ -1,5 +1,8 @@
 # Animal Well on Apple silicon — first playable session and platform performance
 
+> **Original title milestone.** For later [playability evidence](../../../STATUS.md#reported-results)
+> and the [shared launcher](../../../user_interface/README.md), use the current guides.
+
 ## Goal and starting point
 
 A user selects their own readable Animal Well image in the macOS app, sees the game's menu, starts a new game and controls the character. The same launcher must stop and start a fresh session without a process restart of the UI. Use the existing platform libraries. Keep title-specific addresses and revision checks in the validation profile.

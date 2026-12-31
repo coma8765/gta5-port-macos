@@ -14,12 +14,13 @@ after the change and report the actual result against the target.
 
 - Use the [project status](docs/STATUS.md) to find the relevant issue and
   prior results. Check the latest discussion before repeating an experiment.
-- Read the [architecture notes](docs/architecture/) for the component you
-  are changing. Check older plans in `docs/legacy/` against the current code.
+- Use the [documentation index](docs/README.md) to find the relevant
+  [architecture notes](docs/architecture/README.md). Check any procedures
+  from the [archive](docs/legacy/README.md) against the current code.
 - Use the [testing guide](docs/testing/README.md) to choose checks, the
   [benchmarking guide](docs/benchmarking/README.md) for performance claims
   and the [UI guide](docs/user_interface/README.md) for launcher behavior.
-- Follow the [security and reporting guidance](docs/legacy/SECURITY.md).
+- Follow the [security and reporting guidance](docs/SECURITY.md).
   Keep game images, keys, proprietary binaries, raw captures and private
   logs out of Git and public reports.
 

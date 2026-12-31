@@ -1,6 +1,6 @@
 # Scalar loads with register consumers
 
-In the opt-in cold owner a linked MOV, MOVZX, MOVSX or MOVSXD from RAM
+In the first-touch compiler, a linked MOV, MOVZX, MOVSX or MOVSXD from RAM
 can share a generated call with the following straight-line register
 instructions. The normal scalar decoder emits the suffix. Another
 memory operation, stack operation or vector instruction still needs a

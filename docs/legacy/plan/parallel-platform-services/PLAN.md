@@ -1,5 +1,9 @@
 # Parallel PS5 service development on macOS
 
+> **Service development history.** Check [current results](../../../STATUS.md)
+> before choosing work. For a new failing call, collect a
+> [runtime report](../../../testing/RUNTIME.md#read-a-validation-report).
+
 The goal is to cover every imported function with an explicit policy, develop service families in parallel, and advance one bounded guest run at a time toward the first live game frame. This plan extends [Step 5D and Step 6 Live](../ps5-macos-platform/PLAN.md). Follow the [isolation and review process](../ps5-macos-platform/PROCESS.md) for each PR.
 
 ## Automatic launch after #54

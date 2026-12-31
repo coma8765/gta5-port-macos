@@ -1,6 +1,10 @@
 # Experimental native ARM64 dispatcher
 
-This is a research backend for the checked CPU runtime on Apple silicon. Automatic checked launches with a generated program try compiled guest blocks before FEX translation. It still uses the shared register bank, checked memory, and service scheduler. An ordinary build has no generated program.
+**Historical experiments.** For a current build, use the
+[pretrained program guide](../architecture/PRETRAINED.md) with matched
+training data or the [static compiler](../architecture/STATIC_COMPILATION_ARCHITECTURE.md)
+for a new selection. Both use the [Automatic session](../architecture/README.md).
+The measurements below apply to the recorded configurations.
 
 [Cold-start probes and replay evidence](arm-cold-start.md)
 
@@ -12,19 +16,16 @@ This is a research backend for the checked CPU runtime on Apple silicon. Automat
 
 [Direct memory experiments and replay results](arm-direct-memory.md)
 
-A generated build runs the optimized native path automatically. Use automatic
-selection or the checked FEX selector. Other execution selectors fail with
-`arm_runtime_requires_native`. A conflicting component setting fails with
-`arm_runtime_configuration`. Checkpoint diagnostics use their own state format.
-Use a separate no-header build for reference backends and training traces.
-The diagnostic `PS5_EXPERIMENT_ARM_SERVICE_RESUME=verify` remains available.
+Use **Automatic**. Standalone FEXCore and Unicorn launch strategies are
+deprecated. The admitted native dispatcher can still request checked
+execution. The older selectors and training configurations below describe
+the experiments that produced these results.
 
-Rebuild the FEX prefix with the updated code-buffer patch. It reserves the
-large JIT buffer at startup so prepared fallback blocks survive growth.
+This experiment used a patched FEX prefix to reserve a large JIT buffer
+at startup so prepared fallback blocks could survive growth.
 
-Regenerate private headers before rebuilding. Version 2 emits one optimized
-graph per root. Startup text and a graph trace select combined generation.
-Use `--arm-runtime` to require both inputs explicitly.
+The following example records the original combined build. For current
+flags and prerequisites use the [link and launch steps](../architecture/PRETRAINED.md#link-and-launch).
 
 ```sh
 umask 077
@@ -47,8 +48,8 @@ at first configuration. Existing CMake caches preserve previous settings.
 For such caches, set `-DPS5_ARM_SERVICE_RESUME=ON -DPS5_ARM_FIXED_PAGES=ON`
 when compatible. Multi-program registries still require explicit service
 resume and must keep fixed pages disabled. Every program in a production registry must
-support the owner path. A missing owner graph stops the generated primary
-launch with `arm_runtime_unavailable`. Fixture and diagnostic builds can
+support the owner path. A registry containing a non-owner program
+is unavailable to the normal native launcher. Fixture and diagnostic builds can
 exercise isolated programs with the same positive launch settings.
 The combined generator accepts images without qualifying page bridges.
 Only verified bridges enter the supplemental table.
@@ -58,9 +59,9 @@ Only verified bridges enter the supplemental table.
 A fresh shared session admits the combined program after installing its
 executable mappings and before dispatch. The existing ARM owner runs a
 bounded quantum up to the next deadline poll. The adapter handles the last
-charge of a short quantum, including the poll. Longer slices and
-unadmitted images retain checked dispatch. The session scheduler still
-owns cancellation, actual waits and wakeups. A worker with an admitted
+charge of a short quantum, including the poll. The current launcher stops
+before execution if it cannot admit the selected program. The session
+scheduler still owns cancellation, actual waits and wakeups. A worker with an admitted
 context parks on a wait. Checkpoint operations retain the previous path.
 Compiled scalar helpers still require their original caller, stack, slot,
 stub and scheduling proofs. A finite session does not grant those proofs.
