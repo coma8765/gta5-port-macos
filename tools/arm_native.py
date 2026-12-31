@@ -19,6 +19,7 @@ from fex_regions_aot import (decoder, REG, LIMIT, RETURNS, valid_text_range, lit
                              X86_OP_MEM, X86_OP_REG)
 from native_integer import lower as integer
 from native_fp import lower as floating
+import graph_scalar
 import native_legacy
 import native_masked
 import native_moves
@@ -574,6 +575,9 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             yield f'    if (budget && budget < {len(seq)}) {{ [[clang::musttail]] return {target}(m); }}'
         yield '    return;'
         yield '  }'
+        # Only a full block entry executes the entire preceding prefix.
+        # Interior and short-budget resumes must publish both banks.
+        scalar = 0
         for j, (i, body, edges, cc) in enumerate(seq):
             if split:
                 yield f'at_{i.address}:'
@@ -602,6 +606,15 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 body, _, _ = lower(i, operands[j])
             elif arm_runtime and (fixed := native_graph_emit.fixed_read(i)) is not None and (fixed & ~4095) in pages:
                 body, _, _ = lower(i, f'm.fixed_read<{literal(fixed)}, true>()')
+            if graph_scalar.vector_instruction(i):
+                access = graph_scalar.move(i, body)
+                if access is None:
+                    scalar = 0
+                elif access.load:
+                    bit = 1 << access.reg
+                    if scalar & bit:
+                        body = [f'if (!m.load_vec<{access.width}, {resume}>({access.address}, {access.reg})) return;']
+                    scalar |= bit
             for line in body:
                 # Materialize PC and remaining budget only at an edge or a
                 # guard failure. A resume path includes only its own prefix.

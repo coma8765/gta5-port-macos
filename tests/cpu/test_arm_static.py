@@ -127,6 +127,22 @@ class StaticProgram(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     inventory([dict(pc=pc, hex='90', retired=1)], 1, image=image)
 
+    def test_scalar_reload_publication(self):
+        def render(middle, split=False):
+            rows = self.rows('c57b1006 ' + middle + ' c57a1007 c3')
+            return '\n'.join(emit(*inventory(rows, len(rows)), resume_all=split))
+
+        # A scalar store and a load to another register preserve the proof.
+        self.assertIn('m.load_vec<4, false>', render('c57b1107 c5fa1006'))
+        self.assertIn('m.load_vec<4, Resume>', render('90', split=True))
+        # Full-width writes, legacy SSE, a VEX register merge, FXRSTOR and
+        # independent block entry all require a complete new publication.
+        for middle in ('c57c1006', '440f1006', 'c53a10c0', '0fae0e', 'eb00'):
+            with self.subTest(middle=middle):
+                text = render(middle)
+                self.assertIn('m.load_vec<4>(', text)
+                self.assertNotIn('m.load_vec<4,', text)
+
     def test_bounded_details_and_repeatable_emission(self):
         # More than two full blocks. Verify eviction across repeated emission
         # and the same PCs with different memory operands.
