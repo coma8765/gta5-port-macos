@@ -14,6 +14,7 @@
 
 namespace ps5::cpu {
 struct GpuLease;
+namespace arm_native { class WindowCache; }
 #ifdef PS5_ARM_WINDOW_REPLAY
 namespace arm_native { class WindowReplay; }
 #endif
@@ -178,6 +179,10 @@ public:
     // changes the epoch at paused-engine boundaries, so a retained window
     // can survive a call to a service but cannot retain stale permissions.
     class Window {
+        friend class arm_native::WindowCache;
+        bool current(const FexMemory& memory) const {
+            return (grant & ~read_only) == memory.data_epoch;
+        }
         uint64_t start{}, size{};
         uint8_t* host{};
         uint64_t grant{}; // The high bit narrows this grant to reads.
@@ -204,19 +209,27 @@ public:
         // A read proof may span pages with different write permissions.
         // Its extent is valid only for reads within this exclusive run.
         template<class Visitor> void borrow_current(const FexMemory& owner, Visitor visit) const {
-            if ((grant & ~read_only) == owner.data_epoch)
+            if (current(owner))
                 visit(start, size, host, grant == owner.data_epoch);
         }
         // Borrow only for this operation. access<false> grants reads only.
         template<bool Write>
         [[nodiscard]] uint8_t* access(FexMemory& memory, uint64_t address, unsigned width,
                                       uint64_t* refills=nullptr) {
-            if (auto* result = hit<Write>(memory, address, width)) {
+            if (auto* p = probe<Write>(memory, address, width)) return p;
+            return miss<Write>(memory, address, width, refills);
+        }
+    private:
+        template<bool Write>
+        uint8_t* probe(FexMemory& memory, uint64_t address, unsigned width) const {
+            auto* result = hit<Write>(memory, address, width);
 #ifdef PS5_ARM_MEMORY_STATS
-                if (memory.native_stats) ++memory.native_stats->window_hits;
+            if (result && memory.native_stats) ++memory.native_stats->window_hits;
 #endif
-                return result;
-            }
+            return result;
+        }
+        template<bool Write>
+        uint8_t* miss(FexMemory& memory, uint64_t address, unsigned width, uint64_t* refills) {
             if (refills) ++*refills;
             auto* p = refill(memory, address, width, Write);
 #ifdef PS5_ARM_MEMORY_STATS
