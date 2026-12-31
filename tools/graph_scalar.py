@@ -1,8 +1,7 @@
-"""Keep one low XMM value in a graph local. No guest accesses are elided."""
+"""Forward low XMM values in graph locals. No guest accesses are elided."""
 from dataclasses import dataclass
 from functools import reduce
 from operator import and_
-from typing import Optional
 import re
 
 from fex_regions_aot import X86_OP_MEM, X86_OP_REG
@@ -83,8 +82,8 @@ def barrier(i, body, transfer):
 
 @dataclass(frozen=True)
 class Plan:
-    reg: Optional[int] = None
-    incoming: frozenset[int] = frozenset()
+    regs: tuple[int, ...]
+    incoming: tuple[int, ...]  # Pending register mask per node.
 
 
 def plan(graph, blocks, hits, *, transfer=False):
@@ -105,6 +104,8 @@ def plan(graph, blocks, hits, *, transfer=False):
             outgoing[u] += weight
             incoming[v] += weight
 
+    replaced = set()
+
     def walk(k, mask, score=None):
         for access in events[k]:
             if isinstance(access, int):
@@ -114,6 +115,8 @@ def plan(graph, blocks, hits, *, transfer=False):
             if score is not None and mask & bit:
                 # A new load supersedes the old bank write. A store
                 # forwards its source while still writing guest memory.
+                if access.load:
+                    replaced.add(access.reg)
                 score[access.reg] += max(1, incoming[k], outgoing[k])
             if access.load:
                 mask |= bit
@@ -131,7 +134,14 @@ def plan(graph, blocks, hits, *, transfer=False):
     score = [0]*16
     for k, mask in enumerate(before):
         walk(k, mask, score)
-    if not any(score):
-        return Plan()
-    reg = score.index(max(score))
-    return Plan(reg, frozenset(k for k, mask in enumerate(before) if mask & (1 << reg)))
+    # Keep the existing winner, including the low-register tie break.
+    # Spend a second local only when it can suppress a bank publication.
+    regs = ()
+    if any(score):
+        first = score.index(max(score))
+        regs = (first,)
+        replaced.discard(first)
+        if replaced:
+            regs += (min(replaced, key=lambda r: (-score[r], r)),)
+    selected = sum(1 << r for r in regs)
+    return Plan(regs, tuple(mask & selected for mask in before))

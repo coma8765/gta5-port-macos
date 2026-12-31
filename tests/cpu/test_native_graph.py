@@ -610,8 +610,8 @@ class GraphTest(unittest.TestCase):
         graph, = choose(blocks, spans, [0, 6, None]*3)
         graph = replace(graph, roots=(0,))
         # A disjoint XMM copy can run while XMM8 is pending.
-        self.assertIsNone(graph_scalar.plan(graph, blocks, {}).reg)
-        self.assertEqual(graph_scalar.plan(graph, blocks, {}, transfer=True).reg, 8)
+        self.assertFalse(graph_scalar.plan(graph, blocks, {}).regs)
+        self.assertEqual(graph_scalar.plan(graph, blocks, {}, transfer=True).regs, (8,))
         copy, store, legacy = blocks[BASE+6]
         lanes = graph_scalar.lanes
         self.assertEqual(graph_state.effects(*copy), (lanes(1, 4), lanes(0)))
@@ -792,7 +792,34 @@ class GraphTest(unittest.TestCase):
             path = [0, 2, 22, None]*left + [0, 12, 22, None]*right
             hits = {}
             graph, = choose(blocks, spans, path, weights=hits)
-            self.assertEqual(graph_scalar.plan(graph, blocks, hits).reg, expected)
+            self.assertEqual(graph_scalar.plan(graph, blocks, hits).regs, (expected,))
+
+    def test_scalar_pair(self):
+        # Each stream has a superseding load. A tie selects the two lowest
+        # indices. A copy observing only XMM0 leaves XMM8 pending.
+        loads = 'c5fa1006 c57a1006 c57a100e '
+        blocks, spans = inventory([(0, loads*2 + 'c5f810e0 eb00 c5791307 ffe0')])
+        graph, = choose(blocks, spans, [0, 30, None]*3)
+        graph = replace(graph, roots=(0,))
+        plan = graph_scalar.plan(graph, blocks, {}, transfer=True)
+        self.assertEqual(plan, graph_scalar.Plan((8, 0), (0, 1 << 8)))
+        self.assertEqual(graph_scalar.plan(graph, blocks, {}), graph_scalar.Plan((0, 8), (0, 0)))
+        lines = list(native_graph_emit.emit(graph, blocks, arm.bind, arm.lower, arm.fuse,
+                                            offsets={}, state_transfer=True))
+        copy = next(j for j, line in enumerate(lines) if 'fp::copy' in line)
+        self.assertEqual(lines[copy-1].strip(), 'm.publish_scalar(0, scalar1);')
+        self.assertTrue(any('m.write<8>' in line and ', scalar)' in line for line in lines[copy:]))
+
+    def test_scalar_partial_join(self):
+        # Only the first root supplies XMM9. Its repeated load qualifies
+        # locally, but only XMM8 can cross both edges into the store.
+        blocks, spans = inventory([(0, 'c57a1006 c57a100b c57b100b eb06 c57b1006 eb00 c5791307 c57b114f08 ffe0')])
+        graph, = choose(blocks, spans, [0, 20, None, 14, 20, None]*3)
+        graph = replace(graph, roots=(0, 1))
+        self.assertEqual(graph_scalar.plan(graph, blocks, {}), graph_scalar.Plan((8, 9), (0, 0, 256)))
+        text = '\n'.join(native_graph_emit.emit(graph, blocks, arm.bind, arm.lower, arm.fuse, offsets={}))
+        self.assertIn('m.publish_scalar(9, scalar1); goto L2;', text)
+        self.assertIn('m.store_vec<8>', text.split('L2:')[1])
 
     def test_scalar_cyclic_join(self):
         # Two external roots load XMM8 at different widths. Both reach
@@ -801,22 +828,22 @@ class GraphTest(unittest.TestCase):
         graph, = choose(blocks, spans, [0, 12, 6, 12, 18, 0, None]*3)
         graph = replace(graph, roots=(0, 1))
         self.assertEqual(graph_scalar.plan(graph, blocks, {}),
-                         graph_scalar.Plan(8, frozenset({2, 3})))
+                         graph_scalar.Plan((8,), (0, 0, 256, 256)))
         # An external entry at the store, or a different lowering on
         # just one predecessor, prevents forwarding at the join.
         direct = replace(graph, roots=(0, 1, 2))
-        self.assertIsNone(graph_scalar.plan(direct, blocks, {}).reg)
+        self.assertFalse(graph_scalar.plan(direct, blocks, {}).regs)
         i, _, out, cc = blocks[BASE+6][0]
         blocks[BASE+6][0] = (i, ['other_vector_helper();'], out, cc)
-        self.assertIsNone(graph_scalar.plan(graph, blocks, {}).reg)
+        self.assertFalse(graph_scalar.plan(graph, blocks, {}).regs)
 
     def test_scalar_barrier(self):
         # An independent XMM0 load preserves XMM8. A vector helper in
         # the same position must force publication before the last store.
-        for middle, expected in [('c5fa1006', 8), ('c5ba58d3', None)]:
+        for middle, expected in [('c5fa1006', (8,)), ('c5ba58d3', ())]:
             blocks, spans = inventory([(0, f'c57a1006 {middle} c5791307 eb00 ffe0')])
             graph, = choose(blocks, spans, [0, 14, None]*3)
-            self.assertEqual(graph_scalar.plan(graph, blocks, {}).reg, expected)
+            self.assertEqual(graph_scalar.plan(graph, blocks, {}).regs, expected)
 
     def test_legacy_xmm_barrier(self):
         # A pending VMOVSS must reach XMM8 before destructive PXOR. A store
@@ -824,7 +851,7 @@ class GraphTest(unittest.TestCase):
         for transfer in (False, True):
             blocks, spans = inventory([(0, 'c57a1006 66450fefc0 c5791307 eb00 ffe0')])
             graph, = choose(blocks, spans, [0, 15, None]*3)
-            self.assertIsNone(graph_scalar.plan(graph, blocks, {}, transfer=transfer).reg)
+            self.assertFalse(graph_scalar.plan(graph, blocks, {}, transfer=transfer).regs)
             read, _ = graph_state.effects(*blocks[BASE][1])
             self.assertTrue(read & graph_scalar.lanes(8))
 

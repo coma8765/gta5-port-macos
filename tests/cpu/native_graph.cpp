@@ -277,6 +277,7 @@ void transfer_cuts(bool vectors, bool taken) {
         start.r[7] = taken ? UINT64_MAX : 0x123456787fffffffull;
         start.r[6] = data+4480;
     }
+    if (vectors) put(start,start.r[7]+16,0x7fc12345);
     auto ref = start;
     uc_engine* u{};
     check(uc_open(UC_ARCH_X86,UC_MODE_64,&u));
@@ -306,7 +307,7 @@ void transfer_cuts(bool vectors, bool taken) {
             std::memcpy(ref.hi[x],lanes+2,16);
         }
     };
-    const auto before_store = vectors ? 7u : 5u;
+    const auto before_store = vectors ? 9u : 5u;
     auto verify = [&](Run cfg, const State& expected, Observation exit = {}) {
         exit.left = cfg.budget - expected.retired;
         for (Runner run : {ordinary,transfer,combined_graph}) {
@@ -324,16 +325,16 @@ void transfer_cuts(bool vectors, bool taken) {
             ++checks;
         }
     };
-    const auto steps = vectors ? 13u : 7u;
+    const auto steps = vectors ? 16u : 7u;
     for (;;) {
         verify({.budget=ref.retired},ref);
-        if (ref.retired == (vectors ? 5 : 3)) {
+        if (ref.retired == (vectors ? 7 : 3)) {
             auto cancelled = ref;
             cancelled.cancel = 1;
             verify({.cancel_at=1},cancelled);
         }
-        if (vectors && ref.retired == 2) {
-            // The first load from RDI committed. Refuse only the reload from RSI.
+        if (vectors && ref.retired == 3) {
+            // Both loads from RDI committed. Refuse only the reload from RSI.
             verify({.fence=start.r[6]},ref,{.refusal=Refusal::other});
         }
         if (ref.retired == steps) break;
@@ -1224,6 +1225,76 @@ void object_paths() {
             "denied second write lost committed prefix");
 }
 
+void scalar_pairs() {
+    for (unsigned root : {0,32}) for (unsigned rounding = 0; rounding < 4; ++rounding) {
+        auto s = seed(scalar_slot);
+        s.pc += root;
+        s.mxcsr |= rounding << 13;
+        put(s,s.r[3],0x7ff800007fc12345ull);
+        auto complete = s;
+        const auto stats = combined_graph(complete,{});
+        const auto rounded = rounding == 1 || rounding == 3 ? 0x3f800000u : 0x40000000u;
+        require(stats.blocks == 4 && stats.steps == 13 && complete.retired == 13 &&
+                complete.modified == 0x304 && complete.lo[8][0] == 0x3fc00000 &&
+                complete.lo[9][0] == word(s,s.r[3]) && !complete.lo[8][1] && !complete.lo[9][1] &&
+                cleared(complete,8) && cleared(complete,9) && cleared(complete,2) &&
+                complete.lo[2][0] == rounded && complete.lo[2][1] == s.lo[3][1] &&
+                complete.mxcsr == (s.mxcsr | 32), "incorrect scalar pair or VEX merge");
+        for (auto dest : {s.r[7],s.r[6]-8,s.r[3],data+8184}) {
+            auto initial = s;
+            initial.r[7] = dest;
+            for (unsigned cut = 0; cut <= complete.retired; ++cut) {
+                compare(combined_graph,initial,{.budget=cut});
+                if (cut && cut < complete.retired && dest != data+8184) {
+                    auto resumed = initial;
+                    combined_graph(resumed,{.budget=cut});
+                    compare(combined_graph,resumed,{});
+                }
+            }
+            for (unsigned n = 1; n <= 5; ++n) compare(combined_graph,initial,{.cancel_at=n});
+        }
+        compare(combined_graph,s,{.protect=true});
+        compare(combined_graph,s,{.fence=s.r[7]});
+        auto miss = s;
+        miss.r[4] = data+4;
+        compare(combined_graph,miss,{});
+        require(combined_graph(miss,{}).misses && miss.retired == 3 && miss.modified == 0x300,
+                "lost pair before failed CALL proof");
+        if (!root) {
+            // The first 4-byte read fits. Its 8-byte replacement must fail.
+            s.r[3] = data+8188;
+            compare(combined_graph,s,{});
+            combined_graph(s,{});
+            require(s.retired == 7 && s.lo[9][0] == word(s,s.r[3],4) && cleared(s,9),
+                    "failed replacement lost the previous scalar");
+        }
+    }
+}
+
+void benchmark_scalars() {
+    constexpr unsigned loops = 2000003;
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        auto initial = seed(scalar_slot+1+mode);
+        initial.r[1] = loops;
+        Run cfg{.budget=UINT64_MAX,.trace_links=false};
+        auto expected = initial;
+        checked(expected,cfg);
+        require(expected.retired == (mode == 2 ? 25 : 21)*loops && expected.blocks == 4*loops,
+                "incomplete scalar loop");
+        for (unsigned round = 0; round < 2; ++round) {
+            auto state = initial;
+            using Clock = std::chrono::steady_clock;
+            const auto start = Clock::now();
+            combined_graph(state,cfg);
+            const auto elapsed = std::chrono::duration<double,std::nano>(Clock::now()-start);
+            require(state == expected,"scalar timing state mismatch");
+            if (round) std::printf("%s %llu steps %.0f ns\n",
+                mode == 0 ? "single" : mode == 1 ? "interleaved" : "barrier",
+                state.retired,elapsed.count());
+        }
+    }
+}
+
 void benchmark_data(bool object) {
     constexpr unsigned loops = 200003;
     constexpr Runner runners[]{accounted_frame_flow_offset,accounted_frame_flow_data_offset};
@@ -1308,12 +1379,14 @@ void offset_paths() {
 }
 
 int main(int argc, char** argv) try {
-    if (argc == 2 && (std::string_view(argv[1]) == "--benchmark-data" ||
+    if (argc == 2 && (std::string_view(argv[1]) == "--benchmark-scalars" ||
+                      std::string_view(argv[1]) == "--benchmark-data" ||
                       std::string_view(argv[1]) == "--benchmark-objects")) {
 #if defined(PS5_ARM_MEMORY_STATS) || defined(PS5_ARM_MEMORY_SAMPLE) || !defined(NDEBUG)
         throw std::runtime_error("benchmark requires Release without memory diagnostics");
 #else
-        benchmark_data(std::string_view(argv[1]) == "--benchmark-objects");
+        if (std::string_view(argv[1]) == "--benchmark-scalars") benchmark_scalars();
+        else benchmark_data(std::string_view(argv[1]) == "--benchmark-objects");
         return 0;
 #endif
     }
@@ -1373,6 +1446,7 @@ int main(int argc, char** argv) try {
     flag_paths();
     offset_paths();
     scalar_paths();
+    scalar_pairs();
     fixed_reads();
     std::printf("%u ordinary/graph comparisons\n",checks);
 } catch (const std::exception& e) {
