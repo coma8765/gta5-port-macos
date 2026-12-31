@@ -118,6 +118,8 @@ struct VectorMemory : ReadQueue {
                                i.op == RdnaOpcode::BufferLoadFormatXyzw;
         if (formatted && i.source2.kind == RdnaOperandKind::ScalarRegister)
             unsupported(i,"unproven formatted buffer scalar offset");
+        if (formatted && (i.source2.kind == RdnaOperandKind::VccLo || i.source2.kind == RdnaOperandKind::VccHi))
+            unsupported(i,"unproven formatted buffer VCC offset");
         require((i.rawWords[1] >> 24) == 128);
         const auto source = sm.reference(i.source1.reg,4);
         auto it = std::ranges::find(out.buffers,source,&IndexedBuffer::descriptor);

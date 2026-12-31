@@ -25,6 +25,8 @@ def run(probe):
         vertex(f'offset{width}', [opcode, 0x08030505, wait],
                'unproven formatted buffer scalar offset at byte 56')
 
+    vertex('vcc-offset', [0xE0082004, 0x6A030505, wait],
+           'unproven formatted buffer VCC offset at byte 56')
     vertex('upper', [0x7E0A02F9, 0x00050605], contains=['((id >> 16u) & 65535u)'])
     vertex('low-byte', [0x7E0A02F9, 0x00000605], contains=['((id >> 0u) & 255u)'])
     vertex('partial-destination', [0x7E0A02F9, 0x00050505], 'VMovB32')
