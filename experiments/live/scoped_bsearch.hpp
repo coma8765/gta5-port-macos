@@ -1,11 +1,13 @@
 #pragma once
 #include "scoped_comparator.hpp"
+#include "scoped_thread_exit.hpp"
+#include <span>
 #include <unordered_map>
 
 namespace ps5::runtime::live_profile {
 // AnyPS5 7251c7a8 libc/src/FileAndHeap.cpp:1706-1725. Guest comparators
-// run as ordinary scheduled guest code. The live dispatcher qualifies the
-// callback against the executable image before begin(). Like ScopedGrowth,
+// run as ordinary scheduled guest code. Validate callbacks against file-backed
+// executable text in the resident startup images. Like ScopedGrowth,
 // resume at the service RET, preserving the outer link until completion.
 class ScopedBsearch : private ScopedComparator {
     struct Search {
@@ -22,9 +24,12 @@ class ScopedBsearch : private ScopedComparator {
     bool active() const { return !pending.empty(); }
     bool active(unsigned thread) const { return pending.contains(thread); }
     void begin(cpu::Engine& engine, unsigned thread, const cpu::Registers& r, uint64_t caller, uint64_t bottom,
-               uint64_t top, uint64_t stub) {
+               uint64_t top, uint64_t stub, std::span<const loader::Mapping> images) {
+        if (!std::ranges::any_of(images, [&](const auto& image) {
+                return ScopedThreadExit::executable(image, r.r8);
+            })) throw std::runtime_error("invalid_bsearch_target");
         if (active(thread)) throw std::runtime_error("unsupported_nested_bsearch");
-        if (!r.r8 || !r.rsi || !r.rdx || !r.rcx || r.rdx > UINT64_MAX / r.rcx ||
+        if (!r.rsi || !r.rdx || !r.rcx || r.rdx > UINT64_MAX / r.rcx ||
             r.rsi > UINT64_MAX - (r.rdx * r.rcx - 1))
             throw std::runtime_error("invalid_bsearch_range");
         if (!valid_stack(r.rsp, bottom, top) || !caller || read(engine.memory(), r.rsp, "invalid_bsearch_stack") != caller)

@@ -1544,12 +1544,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                     const bool search = nid == services::bsearch_nid;
                     CallbackStep step(search ? probe : nullptr, thread, Family::bsearch);
                     if (search && regs.rdx) {
-                        check(regs.r8 >= image.bias && std::ranges::any_of(image.module.segments, [&](const auto& s) {
-                            const auto address = regs.r8 - image.bias;
-                            return (s.flags & 3) == 1 && address >= s.vaddr && address - s.vaddr < s.filesz;
-                        }), "invalid_bsearch_target");
                         searches.begin(engine, thread, regs, progress.caller, context.worker.bottom,
-                                       context.worker.top, search_stub);
+                                       context.worker.top, search_stub, plan.modules);
                         step.finish(false);
                         continue;
                     }
