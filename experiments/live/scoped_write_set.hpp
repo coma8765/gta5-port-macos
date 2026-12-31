@@ -47,6 +47,8 @@ class ScopedWriteSet {
     const services::ScopedMap& mappings;
     const uint64_t mapping_generation;
     const services::ScopedVm* reservations;
+    const services::ScopedVm* wave_vm{};
+    std::vector<gpu::BufferRange> wave_buffers;
     const services::ScopedMap* deferred_owners{};
     uint64_t submit_descriptor{};
     gpu::WordBuffer commands;
@@ -423,6 +425,15 @@ public:
         for (const auto& r : capture.resources) immutable.push_back({r.address, r.bytes.size()});
     }
 
+    // A chained dispatch can use the session VM for typed buffer stores
+    // without enabling split copies, fills or attachments on the chain.
+    struct WaveBufferVm { const services::ScopedVm* vm; };
+    ScopedWriteSet(cpu::Engine& cpu, const services::ScopedMap& owners,
+                   const gpu::SubmissionCapture& capture, uint64_t descriptor, WaveBufferVm scope)
+        : ScopedWriteSet(cpu,owners,capture,descriptor) {
+        wave_vm = scope.vm;
+    }
+
     // The paused caller retains the inventory and VM through commit. This
     // overload protects the complete inventory, including diagnostic overflow.
     ScopedWriteSet(cpu::Engine& cpu, const services::ScopedMap& owners,
@@ -615,6 +626,9 @@ public:
 
 private:
     void verify_reservations() const {
+        for (auto r : wave_buffers)
+            if (!wave_vm || !wave_vm->contains(r.address,r.bytes))
+                throw std::runtime_error("stale_scoped_wave_reservation");
         for (const auto& image : compute_images)
             if (image.end - image.first > 1 &&
                 (!reservations || !reservations->contains(image.range.address,image.range.bytes)))
@@ -968,6 +982,42 @@ public:
         if (!read_target(address, data))
             throw std::runtime_error("unreadable_scoped_wave_range");
     }
+
+    // A typed Wave64 buffer can span ordinary device views in one
+    // reservation. Keep the same slices for the snapshot and publication
+    // so physical aliases and stale bytes are checked for every view.
+    std::vector<gpu::BufferRange> read_wave_buffer(uint64_t address, std::span<uint8_t> data) try {
+        verify_owners();
+        const auto n = data.size();
+        if (!address || address % 256 || !n || n % 16 || n > (4u<<20) || address > UINT64_MAX-n)
+            throw std::runtime_error("invalid_scoped_write_target");
+        if (mappings.owns_virtual(address,n)) {
+            read_wave_range(address,data,true);
+            return {{address,n}};
+        }
+        constexpr auto page = services::ScopedVm::page;
+        if (!wave_vm || !wave_vm->contains(address,n))
+            throw std::runtime_error("invalid_scoped_write_target");
+        const auto pages = (address % page + n + page - 1) / page;
+        std::vector<gpu::BufferRange> parts;
+        for (const auto& m : mappings.query_mappings()) {
+            const auto lo = std::max(address,m.address), hi = std::min(address+n,m.address+m.size);
+            if (lo >= hi) continue;
+            if (!m.ordinary() || m.protection != 0x30 || parts.size() >= pages)
+                throw std::runtime_error("invalid_scoped_write_target");
+            parts.push_back({lo,hi-lo});
+        }
+        std::ranges::sort(parts,{},&gpu::BufferRange::address);
+        auto cursor = address;
+        for (auto [at,len] : parts) {
+            if (at != cursor) throw std::runtime_error("invalid_scoped_write_target");
+            read_wave_range(at,data.subspan(at-address,len),true);
+            cursor += len;
+        }
+        if (cursor != address+n) throw std::runtime_error("invalid_scoped_write_target");
+        wave_buffers.push_back({address,n});
+        return parts;
+    } catch (...) { discard(); throw; }
 
     // A scattered store may leave gaps. Keep the original full buffer
     // used to initialize Metal as the stale check and rollback snapshot.

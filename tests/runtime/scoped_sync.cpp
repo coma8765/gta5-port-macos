@@ -1,4 +1,5 @@
 #include "scoped_sync.hpp"
+#include "scoped_wave_memory.hpp"
 #include "scoped_compute_queue_test.hpp"
 #include "scoped_compute_submission_test.hpp"
 #include "scoped_submit.hpp"
@@ -106,6 +107,114 @@ void gpu_alias_journal(cpu::Engine& engine) {
         check(source==value);
     }
     inputs.commit();
+
+    // A structured buffer spanning independent device views. Each view
+    // also has an alias outside the destination.
+    constexpr uint64_t slab=services::ScopedVm::base, peer=slab+16*guest_page;
+    using WaveVm=ScopedWriteSet::WaveBufferVm;
+    services::ScopedVm combined, split;
+    auto reserve = [&](auto& vm, uint64_t at, uint64_t bytes) {
+        engine.write(slot,std::bit_cast<Bytes>(at));
+        check(!vm.reserve(engine.memory(),slot,bytes,0x10,guest_page));
+    };
+    reserve(combined,slab,3*guest_page);
+    auto stage = [&](ScopedWriteSet& batch, uint64_t at=services::ScopedVm::base, unsigned pages=3) {
+        ScopedWaveMemory memory(batch);
+        const std::array<uint32_t,4> dst{uint32_t(at),uint32_t(at>>32)|(16u<<16),
+                                          uint32_t(pages*guest_page/16),(75u<<12)|0xfac};
+        for (unsigned i=0;i<pages;++i) memory.store_buffer(dst,i*guest_page/16,{i+1,2,3,4});
+        memory.stage();
+    };
+    for (unsigned i : {2,0,1}) {
+        reserve(split,slab+i*guest_page,guest_page);
+        map(slab+i*guest_page,(16+i)*guest_page,0x30);
+        map(peer+i*guest_page,(16+i)*guest_page,0x30);
+        engine.write(peer+i*guest_page+16,value);
+    }
+    // A rejected range must not publish even an earlier, unrelated label.
+    auto refused = [&](std::string_view reason, auto action) {
+        try { action(); }
+        catch (const std::runtime_error& e) {
+            if (reason!=e.what()) throw;
+            check(read(labels)==Bytes{});
+            for (unsigned i=0;i<3;++i) {
+                check(read(peer+i*guest_page)==Bytes{} && read(peer+i*guest_page+8)==Bytes{});
+                check(read(peer+i*guest_page+16)==value);
+            }
+            return;
+        }
+        throw std::runtime_error("expected " + std::string(reason));
+    };
+    constexpr auto invalid="invalid_scoped_write_target";
+    auto bad_range = [&](const services::ScopedVm* vm, uint64_t at, unsigned pages, std::string_view reason) {
+        ScopedWriteSet bad(engine,mappings,capture,descriptor,WaveVm{vm});
+        bad.stage(labels,value);
+        refused(reason,[&] { stage(bad,at,pages); });
+    };
+    bad_range(nullptr,slab,3,invalid);
+    bad_range(&split,slab,3,invalid);
+    // Reuse the first two physical pages so the same peer checks apply.
+    constexpr auto hole=slab+4*guest_page;
+    reserve(combined,hole,4*guest_page);
+    map(hole,16*guest_page,0x30);
+    map(hole+2*guest_page,17*guest_page,0x30);
+    bad_range(&combined,hole,3,invalid);
+    map(hole+guest_page,19*guest_page,3);
+    bad_range(&combined,hole,3,invalid);
+    check(read(hole+guest_page)==Bytes{} && read(hole+guest_page+8)==Bytes{});
+    map(hole+3*guest_page,17*guest_page,0x30);
+    bad_range(&combined,hole+2*guest_page,2,"scoped_write_physical_alias");
+
+    // The buffer reservation does not authorize other split stores.
+    constexpr auto tile=slab+32*guest_page;
+    reserve(combined,tile,2*65536);
+    for (unsigned i=0;i<2;++i) {
+        engine.write(slot,std::bit_cast<Bytes>(tile+i*65536));
+        check(!mappings.map(engine,{.rdi=slot,.rsi=65536,.rdx=0x30,.rcx=0x10,
+                                    .r8=(8+i)*65536},all,all));
+    }
+    ScopedWriteSet fill(engine,mappings,capture,descriptor,WaveVm{&combined});
+    refused("unowned_scoped_fill",[&] { fill.stage_strided_fill(tile,8192,16,value); });
+    ScopedWriteSet image(engine,mappings,capture,descriptor,WaveVm{&combined});
+    refused(invalid,[&] { image.stage_dense_image(tile,std::vector<uint8_t>(2*65536)); });
+
+    auto stale_parts = [&](std::string_view reason, auto change) {
+        auto vm=combined;
+        ScopedWriteSet pending(engine,mappings,capture,descriptor,WaveVm{&vm});
+        pending.stage(labels,value);
+        stage(pending);
+        change(vm);
+        refused(reason,[&] { pending.commit(); });
+    };
+    constexpr auto tail=peer+3*guest_page-8;
+    stale_parts("stale_scoped_write_target",[&](auto&) { engine.write(tail,value); });
+    check(read(tail)==value);
+    stale_parts("stale_scoped_wave_reservation",[&](auto& vm) { check(!vm.munmap(slab,3*guest_page)); });
+    stale_parts("stale_scoped_mapping",[&](auto&) { map(peer+4*guest_page,18*guest_page,0x30); });
+
+    ScopedWriteSet batch(engine,mappings,capture,descriptor,WaveVm{&combined});
+    stage(batch);
+    check(batch.size()==3);
+    for (unsigned i=0;i<3;++i) check(read(peer+i*guest_page)==Bytes{});
+    batch.commit();
+    check(read(tail)==value);
+    for (unsigned i=0;i<3;++i) {
+        check(read(peer+i*guest_page)==Bytes{uint8_t(i+1),0,0,0,2,0,0,0});
+        check(read(peer+i*guest_page+16)==value);
+    }
+    // A view boundary may fall one record before the end of the buffer.
+    constexpr auto edge=slab+guest_page-256;
+    const std::array<uint32_t,4> dst{uint32_t(edge),uint32_t(edge>>32)|(16u<<16),17,(75u<<12)|0xfac};
+    ScopedWriteSet clipped(engine,mappings,capture,descriptor,WaveVm{&combined});
+    ScopedWaveMemory memory(clipped);
+    memory.store_buffer(dst,0,{6,7,8,9});
+    memory.store_buffer(dst,16,{7,8,9,10});
+    memory.stage();
+    check(clipped.size()==2);
+    clipped.commit();
+    check(read(peer+guest_page-256)==Bytes{6,0,0,0,7,0,0,0});
+    check(read(peer+guest_page)==Bytes{7,0,0,0,8,0,0,0});
+    check(read(peer+guest_page+16)==value);
 }
 
 constexpr uint32_t lo(uint64_t value) { return uint32_t(value); }

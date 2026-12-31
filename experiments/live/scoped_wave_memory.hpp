@@ -57,6 +57,7 @@ private:
     struct Buffer {
         std::array<uint32_t,4> descriptor;
         uint64_t address;
+        std::vector<gpu::BufferRange> parts;
         std::vector<uint8_t> original, data;
         std::vector<bool> written;
     };
@@ -223,7 +224,7 @@ public:
             b.address = address;
             b.original.resize(records * 16);
             b.written.resize(records);
-            journal.read_wave_range(address,b.original,true);
+            b.parts = journal.read_wave_buffer(address,b.original);
             b.data = b.original;
         }
         if (!std::ranges::equal(descriptor,buffer->descriptor))
@@ -237,7 +238,13 @@ public:
     bool has_buffer() const { return buffer.has_value(); }
 
     void stage() {
-        if (buffer) journal.stage_wave_image(buffer->address,buffer->data,buffer->original);
+        if (buffer) {
+            for (auto [at,len] : buffer->parts) {
+                const auto offset = at-buffer->address;
+                journal.stage_wave_image(at,std::span(buffer->data).subspan(offset,len),
+                                         std::span(buffer->original).subspan(offset,len));
+            }
+        }
         for (auto& b : images)
             if (b.store && !b.texels.empty()) prepare_dcc(b,b.written);
         for (auto& b : images)
