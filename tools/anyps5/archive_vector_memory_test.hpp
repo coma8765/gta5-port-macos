@@ -1,0 +1,72 @@
+#pragma once
+#include "archive_sample_view.hpp"
+#include "archive_pixel.hpp"
+
+namespace archive_graphics {
+// Generated allocations only. Check the requests emitted by the translator
+// against the actual archive binder and an independent nearest-texel oracle.
+inline int check_vector_bindings() {
+    using namespace ps5::gpu;
+    auto check = [](bool ok) {
+        if (!ok) throw std::runtime_error("incorrect vector memory fixture");
+    };
+    auto reject = [&](std::string_view reason, auto operation) {
+        try { operation(); }
+        catch (const Error& error) { check(error.reason == reason); return; }
+        throw std::runtime_error("accepted invalid vector memory binding");
+    };
+    auto translate = [](std::initializer_list<uint32_t> words) {
+        ShaderRecompiler::RdnaProgram program;
+        ShaderRecompiler::DecodeRdnaProgram(std::span(words),program);
+        return pixel_msl(program,PixelRequest{});
+    };
+
+    // 4x4, RGBA8, 256-byte pitch. UV=(.5,.5), offset=(-1,+1).
+    std::array<uint8_t,1024> pixels{};
+    pixels[3*256+4+1] = 73;
+    pixels[3*256+4+3] = 91;
+    pixels[256+4+1] = 42;
+    const Snapshot memory[]{{0x1000,pixels}};
+    std::array<Word,12> user{0x10,0xc3800000,0x8000c000,0x90000fac,63,0,0,0,0x92,0,0,0};
+    auto sample = translate({0x7e0802f0,0x7e0a02f0,0x7e1202ff,0x013f,0xf0dc0a0a,
+                             0x00400009,0x0504,0xbf8c3f70,0xf800180f,0x01000100,0xbf810000});
+    auto resolve = [&] {
+        return resolve_sample(sample.samples.at(0),sample.reads,{},user,memory).image;
+    };
+    const auto view = resolve();
+    check(view.width == 4 && view.height == 4 && view.row_bytes == 256);
+    const auto pos = (view.height/2+1)*view.row_bytes + (view.width/2-1)*4;
+    check(view.bytes[pos+1] == 73 && view.bytes[pos+3] == 91);
+    check(sample.source.contains("uint4(as_type<uint>(texel16.y), as_type<uint>(texel16.w)"));
+    user[8] = 0;
+    reject("unsupported_sampler",resolve);
+    const auto load = translate({0x7e080281,0x7e0a0281,0xf0000a08,4,0xbf8c3f70,
+                                 0xf800180f,0x01000100,0xbf810000});
+    const auto plain = resolve_sample(load.samples.at(0),load.reads,{},std::span(user).first(8),memory);
+    check(plain.image.bytes[plain.image.row_bytes+5] == 42);
+
+    // Two records with a leading word and trailing padding.
+    const auto stage = translate({0x7e080281,0xe00c2004,0x80030004,0xbf8c3f70,
+                                  0xf800180f,0x03020100,0xbf810000});
+    const auto& request = stage.buffers.at(0);
+    check(request.formatted_words == 4 && request.formatted_offset == 4 && request.extent == 20);
+    const std::array<Word,12> data{0,1,2,3,4,0,0,11,12,13,14,0};
+    const Snapshot records[]{{0x2000,{reinterpret_cast<const uint8_t*>(data.data()),sizeof(data)}}};
+    std::array<Word,4> words{0x2000,24u<<16,2,0x4dfac};
+    auto bind = [&] { return indexed_view(request,words,records); };
+    const auto buffer = bind();
+    check(buffer.records == 2 && buffer.stride == 24);
+    for (unsigned n = 0; n < 4; ++n) {
+        const auto last = (buffer.records-1)*buffer.stride + request.formatted_offset + 4*n;
+        check(buffer.bytes[last] == 11+n);
+        check(stage.source.contains("r0 < shape0.y ? data0[r0 * shape0.x + " +
+                                    std::to_string(n+1) + "u] : 0u"));
+    }
+    words[1] = 16u<<16;
+    reject("buffer_bounds",bind);
+    words[1] = 24u<<16;
+    words[2] = 3;
+    reject("missing_range",bind);
+    return 0;
+}
+}

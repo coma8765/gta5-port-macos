@@ -7,14 +7,40 @@
 #include <string>
 
 namespace archive_graphics {
-// Pixel ABI: I,J initially occupy v0,v1. P1 is only meaningful as the
-// reaching definition of a matching P2. P0 requires verified flat routing.
+// P1 must reach a matching P2. P0 requires verified flat routing.
 // Linked requests validate vertex masks and interpolation routes. The caller owns primitive order.
 struct PixelInputs : VectorMemory {
     std::array<std::string,256> regs{};
     std::array<unsigned,256> partial{};
     std::array<unsigned,256> packed{}; // reaching 16-bit conversion, cleared by every other write
     unsigned smooth_inputs{};
+    unsigned center = 256, allocated{};
+    std::array<char,256> position{};
+
+    explicit PixelInputs(const PixelRequest& request) {
+        // Raw analysis retains the archive's center + XY profile. Additional
+        // components require draw state. Disabled address slots still count.
+        const unsigned address = request.linked ? request.input_address : 0x302u;
+        const unsigned enabled = request.linked ? request.input_enable : 0x302u;
+        if ((enabled & ~address) || (address >> 16))
+            throw std::runtime_error("unsupported_pixel_inputs");
+
+        // AnyPS5 7251c7a PixelInputVgprCount, in SPI_PS_INPUT_ADDR order.
+        // The archive decoder target does not depend on Recompiler.hpp.
+        constexpr unsigned widths[]{2,2,2,3,2,2,2,1,1,1,1,1,1,1,1,1};
+        for (unsigned n = 0; n < std::size(widths); ++n) {
+            const auto bit = 1u << n;
+            if (!(address & bit)) continue;
+            if (enabled & bit) {
+                if (n == 1 || n == 5) {
+                    if (center != 256) throw std::runtime_error("unsupported_pixel_inputs");
+                    center = allocated;
+                }
+                if (n >= 8 && n <= 10) position[allocated] = "xyz"[n-8];
+            }
+            allocated += widths[n];
+        }
+    }
 
     std::string get(unsigned r, auto require) const {
         require(r < regs.size() && !pending[r] && !partial[r] && !regs[r].empty());
@@ -42,12 +68,12 @@ struct PixelInputs : VectorMemory {
         if (flat) {
             require((i.rawWords[0] & 255) == 2); // P0
         } else if (i.op == RdnaOpcode::VInterpP1F32) {
-            require(!i.source0.reg && regs[0].empty() && !partial[0] &&
-                    reg != 1 && !partial[reg]);
+            require(i.source0.reg == center && regs[center].empty() && !partial[center] &&
+                    reg != center+1 && !partial[reg]);
             partial[reg] = id;
             return;
         } else {
-            require(i.source0.reg == 1 && regs[1].empty() && !partial[1] && partial[reg] == id);
+            require(i.source0.reg == center+1 && regs[center+1].empty() && !partial[center+1] && partial[reg] == id);
             partial[reg] = 0;
         }
         out.varyings[attr] |= 1u << lane;
@@ -57,16 +83,25 @@ struct PixelInputs : VectorMemory {
     // The archive binding accepts only normalized clamp-to-edge, single
     // level RGBA8. Gather returns four neighbours of one channel in the
     // pinned frontend's order, irrespective of the sampler's min/mag filter.
-    static void gather(std::string& body, const std::string& image, const std::string& uv,
-                       const std::string& offset, const std::string& value, unsigned mask) {
+    static void base_texels(std::string& body, const std::string& image, const std::string& uv,
+                            const std::string& offset, const std::string& value, unsigned mask,
+                            bool gathering, const std::string& active) {
         const auto size = value + "Size", origin = value + "Origin";
         body += "    int2 " + size + " = int2(" + image + ".get_width(), " + image + ".get_height());\n";
         body += "    int2 " + origin + " = int2(clamp(floor(" + uv + " * float2(" + size +
-                ") - 0.5f), float2(-64.0f), float2(" + size + ") + 64.0f));\n";
+                ")" + (gathering ? " - 0.5f" : "") + "), float2(-64.0f), float2(" + size + ") + 64.0f));\n";
         if (!offset.empty()) {
             // Sign-extend the low six bits of each of the first two bytes.
             body += "    " + origin + " += int2((uint2(" + offset + ", " + offset +
                     " >> 8u) & 63u) ^ 32u) - 32;\n";
+        }
+        // The binder requires nearest XY. Apply the signed displacement in
+        // integer texels before clamping, without rounding a UV adjustment.
+        if (!gathering) {
+            auto read = image + ".read(uint2(clamp(" + origin + ", int2(0), " + size + " - 1)), 0u)";
+            if (!active.empty()) read = "(" + active + ") ? " + read + " : float4(0.0f)";
+            body += "    float4 " + value + " = " + read + ";\n";
+            return;
         }
         body += "    float4 " + value + " = float4(";
         constexpr const char* corners[]{"0,1","1,1","1,0","0,0"};
@@ -79,16 +114,24 @@ struct PixelInputs : VectorMemory {
     }
 
     void sample(const ShaderRecompiler::RdnaInstruction& i, MetalStage& out, std::string& body,
-                bool wqm, ScalarMemory& sm, auto require) {
+                bool wqm, ScalarMemory& sm, auto require, const std::string& active = {}) {
         using namespace ShaderRecompiler;
-        const bool offset = i.op == RdnaOpcode::ImageGather4LzO;
-        const bool gathering = offset || i.op == RdnaOpcode::ImageGather4Lz;
-        const bool lz = i.imageSampleFlags == RdnaImageSampleFlagLevelZero;
+        const bool sample_offset = i.op == RdnaOpcode::ImageSampleLzO;
+        const bool offset = sample_offset || i.op == RdnaOpcode::ImageGather4LzO;
+        const bool gathering = i.op == RdnaOpcode::ImageGather4LzO || i.op == RdnaOpcode::ImageGather4Lz;
+        const bool lz = i.imageSampleFlags == (RdnaImageSampleFlagLevelZero |
+                                              (sample_offset ? RdnaImageSampleFlagOffset : 0u));
         const bool lod = i.imageSampleFlags == RdnaImageSampleFlagLod;
         const bool volume = i.imageDimension == RdnaImageDimension::Dim3D;
         const auto image = i.source1.reg, sampler = i.source2.reg;
         const auto mask = i.imageDmask, dst = i.destination.reg;
-        const auto opcode = offset ? 0xf15c0000u : gathering ? 0xf11c0000u :
+        if (i.imageDimension == RdnaImageDimension::Dim2DArray)
+            unsupported(i,"unsupported array or cube sampling");
+        if (!active.empty()) require(sample_offset);
+        if ((sample_offset && (volume || !lz)) || (!offset && (i.imageSampleFlags & RdnaImageSampleFlagOffset)))
+            unsupported(i,"unsupported offset sample mode");
+        if (!gathering && !lz && !lod && !wqm) unsupported(i,"implicit derivatives require whole-quad mode");
+        const auto opcode = sample_offset ? 0xf0dc0000u : offset ? 0xf15c0000u : gathering ? 0xf11c0000u :
                             lod ? 0xf0900000u : lz ? 0xf09c0000u : 0xf0800000u;
         require(i.family == RdnaInstructionFamily::MIMG && mask &&
                 (volume ? !i.imageNsaDwordCount : i.imageDimension == RdnaImageDimension::Dim2D) &&
@@ -96,7 +139,17 @@ struct PixelInputs : VectorMemory {
                 (i.rawWords[0] & ~0xf02u) == (opcode | (volume ? 16u : 8u)) &&
                 !(i.rawWords[1] >> 26) && (image+8 <= sampler || sampler+4 <= image) &&
                 dst + i.dataDwordCount <= regs.size());
-        const Sample pair{sm.reference(image,8),sm.reference(sampler,4),volume};
+        Sample pair{{},{},volume};
+        try {
+            pair.image = sm.reference(image,8);
+        } catch (const ScalarMemory::DataflowError&) {
+            unsupported(i,"unresolved or modified image descriptor");
+        }
+        try {
+            pair.sampler = sm.reference(sampler,4);
+        } catch (const ScalarMemory::DataflowError&) {
+            unsupported(i,"unresolved or modified sampler descriptor");
+        }
         const auto suffix = texture(out,pair,require);
         const auto value = "texel" + std::to_string(i.programCounter);
         // Offset precedes U,V. Explicit LOD follows all coordinates and
@@ -107,8 +160,8 @@ struct PixelInputs : VectorMemory {
         const auto coords = std::string(volume ? "float3(" : "float2(") +
                 "as_type<float>(" + arg(offset) + "), as_type<float>(" + arg(offset+1) + ")" +
                 (volume ? ", as_type<float>(" + arg(2) + ")" : "") + ")";
-        if (gathering) {
-            gather(body,"image"+suffix,coords,offset ? arg(0) : "",value,mask);
+        if (gathering || sample_offset) {
+            base_texels(body,"image"+suffix,coords,offset ? arg(0) : "",value,mask,gathering,active);
         } else {
             const std::string level = lod ? ", level(as_type<float>(" + arg(2+volume) + "))" :
                                       lz ? ", level(0.0f)" : "";
@@ -121,14 +174,7 @@ struct PixelInputs : VectorMemory {
 
     void finish(PixelStage& out, const PixelRequest& request, std::string& args, auto require) const {
         require(issued == retired && std::ranges::all_of(partial, [](unsigned n){ return !n; }));
-        bool linear = false;
-        if (request.linked && (out.position || out.m0 != 128)) {
-            // Exactly one center pair at v0:v1, optionally followed by position.xy.
-            linear = (request.input_enable & 32) != 0;
-            const unsigned mask = (linear ? 32u : 2u) | (out.position ? 0x300u : 0u);
-            if (request.input_enable != mask || request.input_address != mask)
-                throw std::runtime_error("unsupported_pixel_inputs");
-        }
+        const bool linear = request.linked && (request.input_enable & 32u);
         if (smooth_inputs || out.flat_inputs) {
             out.source += "struct ArchivePixelIn {\n";
             for (unsigned a = 0; a < out.varyings.size(); ++a) {

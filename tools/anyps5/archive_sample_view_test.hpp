@@ -72,10 +72,20 @@ inline void check_pixel_bindings() {
     invalid(3, 0xd0000fac, "unsupported_volume_binding"); // array
     invalid(3, 0xa0100fac, "unsupported_volume_binding"); // tiled
     invalid(3, 0xa0010fac, "unsupported_volume_binding"); // multiple mips
+    invalid(3, 0x90000fac, "unsupported_volume_binding"); // 2D cannot stand in for 3D
+    invalid(4, 1u << 16, "unsupported_volume_extent"); // BASE_ARRAY
+    invalid(5, 1, "unsupported_volume_binding"); // UAV array pitch
+    invalid(8, 0x12, "unsupported_volume_sampler"); // wrap Z, clamp XY
     invalid(4, 2048, "unsupported_volume_extent");
     invalid(4, UINT32_MAX, "unsupported_volume_extent");
     invalid(4, 2, "missing_range");
     invalid(10, 0x06000000, "unsupported_volume_sampler"); // linear Z
+    reject("invalid_graphics_descriptor", [&] {
+        resolve_sample(ps.samples[0], {}, {}, std::span(user).first(11), memory);
+    });
+    user[0] = UINT32_MAX;
+    invalid(1, 0x438000ff, "buffer_overflow"); // last 256 bytes of the 48-bit address space
+    user[0] = 0x10;
     user[9] = 0;
     user[10] = 0x01000000;
     check(sample().depth == 2);

@@ -1,16 +1,25 @@
 #pragma once
-#include "gpu/scalar_views.hpp"
+#include "archive_scalar_offset.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <source_location>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace archive_graphics {
+// Preserve what() for normal callers. The optional offline probe can also
+// identify which operand, readiness or control-flow check rejected the form.
+struct LoweringError final : std::runtime_error {
+    std::source_location site;
+    LoweringError(const std::string& message, std::source_location at)
+        : std::runtime_error(message), site(at) {}
+};
+
 // Offset and width are bytes. The root is a stage user-data register index.
 // A child reads its pointer (raw S_LOAD) or V# (S_BUFFER_LOAD) from an
 // earlier load, preserving the definition even after register reuse.
@@ -20,6 +29,8 @@ struct Read {
     int parent = -1;
     unsigned parent_word = 0;
     unsigned slot = sgpr;
+    ScalarOffset soffset{};
+    bool prefix() const { return !raw && parent < 0 && !soffset; }
 };
 struct Bound { unsigned slot; std::span<const uint8_t> data; };
 
@@ -73,7 +84,7 @@ inline std::span<const uint32_t> pixel_user_prefix(const MetalStage& ps, uint32_
     return user.first(ps.user_words);
 }
 
-// Symbolic scalar memory for immediate-offset SMEM instructions. The stage
+// Symbolic scalar memory for SMEM instructions. The stage
 // validates instruction encoding and calls wait() only on LGKMCNT(0).
 class ScalarMemory {
     struct Definition {
@@ -81,6 +92,7 @@ class ScalarMemory {
         unsigned word{};
         bool pending{};
         std::string expression;
+        ScalarOffset value{};
     };
     // GFX10 SGPRs s0..s105 precede the VCC pair. An ordinary
     // descriptor or load may end at s105 but must not straddle VCC.
@@ -114,7 +126,8 @@ public:
         descriptor_limit = reg;
     }
     DescriptorRef reference(unsigned base, unsigned width) {
-        check((width == 2 || width == 4 || width == 8) && base <= general-width);
+        check((width == 2 || width == 4 || width == 8) &&
+              (base <= general-width || (width == 2 && base == general)));
         if (direct(base, width)) {
             descriptor_end = std::max(descriptor_end,base-first+width);
             check(descriptor_end <= descriptor_limit);
@@ -127,10 +140,19 @@ public:
                   regs[base+j].word == src.word+j);
         return {src.load,src.word};
     }
-    void invalidate(unsigned reg) {
+    ScalarOffset value(unsigned reg) const {
         check(reg < regs.size() && !regs[reg].pending);
-        regs[reg].load = -2;
+        const auto& r = regs[reg];
+        if (direct(reg,1) && reg-first < descriptor_limit)
+            return {{{ScalarOffset::user,reg-first}}};
+        if (r.load >= 0) return {{{ScalarOffset::loaded,unsigned(r.load),r.word}}};
+        return r.value;
     }
+    void define(unsigned reg, ScalarOffset value) {
+        check(reg < regs.size() && !regs[reg].pending);
+        regs[reg] = {-2,0,false,{},std::move(value)};
+    }
+    void invalidate(unsigned reg) { define(reg,{}); }
     void wait() {
         for (auto& r : regs) r.pending = false;
     }
@@ -140,9 +162,19 @@ public:
     }
 
     void load(std::vector<Read>& reads, std::string& args, bool buffer, unsigned base,
-              unsigned dst, unsigned count, unsigned offset) {
+              unsigned dst, unsigned count, unsigned offset, unsigned soffset = 125) {
+        ScalarOffset dynamic;
+        if (soffset != 125) { // GFX10 null
+            dynamic = value(soffset);
+            check(bool(dynamic));
+            // A later M0 move can narrow the initialized pixel user bank.
+            for (const auto& term : dynamic.terms)
+                if (term.op == ScalarOffset::user)
+                    descriptor_end = std::max(descriptor_end,term.value+1);
+            check(descriptor_end <= descriptor_limit);
+        }
         const unsigned width = buffer ? 4 : 2;
-        check(!(base % 2) && base <= general-width && !(offset % 4) &&
+        check(!(base % 2) && !(offset % 4) &&
               (count == 1 || count == 2 || count == 4 || count == 8 || count == 16) &&
               (dst <= general-count || (dst >= 106 && dst <= 108-count)) &&
               !(dst % std::min(count,4u)));
@@ -152,9 +184,10 @@ public:
         check(root || unsigned(src.load) < reads.size());
         Read request{root ? src.word : reads[src.load].sgpr, offset, count*4, !buffer,
                      src.load, root ? 0 : src.word};
-        // Bind raw and indirect requests as exact subspans. No preceding
+        request.soffset = std::move(dynamic);
+        // Bind raw, register-offset and indirect requests as exact subspans. No preceding
         // table bytes or guest pointers are needed by the Metal function.
-        const bool prefix = root && buffer;
+        const bool prefix = request.prefix();
         std::array<bool,31> used{};
         check(request.slot < used.size());
         bool reuse = false;
@@ -163,6 +196,7 @@ public:
             used[previous.slot] = true;
             if (previous.sgpr == request.sgpr && previous.parent == request.parent &&
                 previous.parent_word == request.parent_word && previous.raw == request.raw &&
+                previous.soffset == request.soffset &&
                 (prefix || (previous.offset == offset && previous.bytes == request.bytes))) {
                 request.slot = previous.slot;
                 reuse = true;
@@ -194,7 +228,14 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
     std::array<Range,31> slots{};
     std::vector<std::span<const uint8_t>> resolved;
     for (const auto& r : reads) {
-        const auto [slot, offset, bytes, raw, parent, word, output] = r;
+        const auto& [slot, displacement, bytes, raw, parent, word, output, dynamic] = r;
+        unsigned offset = displacement;
+        if (dynamic) {
+            const int64_t sum = int64_t(dynamic.resolve(user_data,resolved)) + int32_t(displacement);
+            if (sum < 0 || sum + bytes > int64_t(UINT32_MAX) + 1)
+                throw Error{"scalar_offset_overflow",slot,0,bytes,"resource"};
+            offset = unsigned(sum);
+        }
         const unsigned width = raw ? 2 : 4;
         if (output >= slots.size() || parent < -1 || slot % 2 || slot >= 32)
             throw Error{"invalid_scalar_descriptor_slot", slot, 0, 0, "resource"};
@@ -227,7 +268,7 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
         if (offset % 4)
             throw Error{"unaligned_buffer", slot, base+offset, bytes, "resource"};
 
-        const bool prefix = !raw && parent < 0;
+        const bool prefix = r.prefix();
         const Address start = prefix ? base : base+offset;
         const std::size_t length = (prefix ? std::size_t(offset) : 0)+bytes;
         auto& range = slots[output];
@@ -262,7 +303,7 @@ inline std::array<uint32_t,N> descriptor(DescriptorRef ref, std::span<const Read
         const auto& r = reads[ref.load];
         check(ref.word <= 16-N && (ref.word+N)*4 <= r.bytes);
         const auto binding = std::ranges::find(bindings, r.slot, &Bound::slot);
-        const std::size_t start = (r.raw || r.parent >= 0 ? 0 : r.offset) + std::size_t(ref.word)*4;
+        const std::size_t start = (r.prefix() ? r.offset : 0) + std::size_t(ref.word)*4;
         check(binding != bindings.end() && start+sizeof(result) <= binding->data.size());
         std::memcpy(result.data(), binding->data.data()+start, sizeof(result));
     }

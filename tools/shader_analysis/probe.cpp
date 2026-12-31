@@ -19,6 +19,7 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "archive_vertex.hpp"
 #include "archive_pixel.hpp"
+#include "pixel_draws.hpp"
 using namespace ShaderRecompiler;
 #include "names.hpp"
 
@@ -101,7 +102,31 @@ static archive_graphics::PixelRequest inspect_pixel(const std::string& path) {
     return archive_graphics::pixel_request(get,varyings);
 }
 
+static archive_graphics::MetalStage inspect_vertex(const RdnaProgram& program, const char* vertex_state) {
+    uint64_t base{};
+    std::vector<uint32_t> users;
+    if (std::string_view(vertex_state) != "-") {
+        std::ifstream state(vertex_state, std::ios::binary | std::ios::ate);
+        const std::streamoff bytes = state.tellg();
+        if (bytes < 8 || bytes > 8 + 32*4 || bytes % 4)
+            throw std::runtime_error("invalid vertex state length");
+        users.resize((bytes-8)/4);
+        state.seekg(0);
+        if (!state.read(reinterpret_cast<char*>(&base),8) ||
+            (!users.empty() && !state.read(reinterpret_cast<char*>(users.data()),bytes-8)))
+            throw std::runtime_error("short vertex state");
+    }
+    auto stage = archive_graphics::vertex_msl(program, {base, users});
+    for (unsigned n = 0; n < stage.varyings.size(); ++n)
+        if (stage.varyings[n]) std::cout << "varying " << n << ' ' << stage.varyings[n] << '\n';
+    std::cout << stage.source;
+    return stage;
+}
+
+#include "steps.hpp"
+
 struct Shader {
+    bool steps = false;
     std::string file;
     bool pixel, compute;
     std::vector<uint32_t> words;
@@ -115,6 +140,13 @@ struct Shader {
         std::string pc, op, family, args, mentioned;
         if (error) {
             detail = clean(error->what());
+            if (steps) {
+                if (auto rejection = dynamic_cast<const archive_graphics::LoweringError*>(error)) {
+                    const auto& site = rejection->site;
+                    detail += " [" + std::filesystem::path(site.file_name()).filename().string() +
+                              ":" + std::to_string(site.line()) + "]";
+                }
+            }
             static const std::regex at(R"((?:at byte |program counter |pc=)(0x[0-9a-fA-F]+|[0-9]+))");
             std::smatch match;
             if (std::regex_search(detail,match,at)) {
@@ -180,13 +212,16 @@ struct Shader {
         } catch (const std::exception& e) { line(phase,"failed","",&e,nullptr,&link); }
     }
 
-    void analyze(const std::filesystem::path& input, bool metal, const char* inspect = nullptr) {
+    void analyze(const std::filesystem::path& input, bool metal, const char* inspect = nullptr,
+                 bool vertex = false) {
         file = input.filename().string();
         pixel = file.starts_with("pixel-");
-        if (inspect && !pixel) throw std::runtime_error("pixel stage required");
+        const bool primitive = file.starts_with("primitive-") || file.starts_with("vertex-");
+        if (inspect && !(vertex ? primitive : pixel))
+            throw std::runtime_error(vertex ? "vertex stage required" : "pixel stage required");
         compute = file.starts_with("compute-");
         const bool half = file.starts_with("gs_front-") || file.starts_with("gs_back-");
-        if (!pixel && !compute && !half && !file.starts_with("primitive-") && !file.starts_with("vertex-"))
+        if (!pixel && !compute && !half && !primitive)
             throw std::runtime_error("stage missing");
         std::ifstream stream(input, std::ios::binary | std::ios::ate);
         auto bytes = static_cast<std::streamoff>(stream.tellg());
@@ -202,7 +237,8 @@ struct Shader {
         analyze_words(metal,half,inspect);
     }
 
-    void analyze_words(bool metal, bool half, const char* inspect = nullptr) {
+    void analyze_words(bool metal, bool half, const char* inspect = nullptr,
+                       const pixel_draws::Draw* draw = nullptr) {
         try {
             DecodeRdnaProgram(words,program);
             if (program.instructions.empty()) throw std::runtime_error("empty shader");
@@ -218,7 +254,8 @@ struct Shader {
                 line("decode","failed",why,nullptr,&i);
                 rejected = true;
             }
-            counts[{name(i.family),name(i.op),signature(i)}]++;
+            if (steps) shader_steps::describe(i, pixel);
+            else counts[{name(i.family),name(i.op),signature(i)}]++;
         }
         if (rejected) return;
         for (const auto& [key,count] : counts) {
@@ -228,7 +265,9 @@ struct Shader {
         line("decode","ok",std::to_string(program.instructions.size()));
         if (half) {
             for (auto phase : {"ir32", "ir64", "direct_msl", "metal"})
-                line(phase, "not_applicable", "split geometry allocation requires verified fusion");
+                line(phase, "not_applicable", "split geometry allocation requires verified fusion"
+                     " in one PS5S snapshot (front/back headers, fused primitive header and code,"
+                     " RSRC1/RSRC2 and USER_SGPR counts, relocated ES/GS entries, S6 handoff and padding)");
             return;
         }
         translate(32);
@@ -243,13 +282,16 @@ struct Shader {
         try {
             std::string mode = "0";
             if (pixel) {
-                const auto request = inspect ? inspect_pixel(inspect) : archive_graphics::PixelRequest{};
+                const auto request = draw ? draw->request() : inspect ? inspect_pixel(inspect) : archive_graphics::PixelRequest{};
                 auto ps = archive_graphics::pixel_msl(program,request);
                 mode = (request.formats ? "requested " : "inferred ") + std::to_string(ps.formats);
+                if (draw) mode += " write_mask " + std::to_string(ps.write_mask);
                 if (inspect) std::cout << "write_mask " << ps.write_mask << '\n' << ps.source;
                 stage = std::move(ps);
                 const auto volumes = std::ranges::count_if(stage.samples, [](auto& s){ return s.volume; });
                 std::cout << "B\t" << file << '\t' << stage.user_words << '\t' << volumes << '\n';
+            } else if (inspect) {
+                stage = inspect_vertex(program,inspect);
             } else stage = archive_graphics::vertex_msl(program);
             line("direct_msl","ok",mode);
         } catch (const std::exception& e) { line("direct_msl","failed","",&e); return; }
@@ -268,6 +310,42 @@ namespace geometry { std::vector<uint32_t> link(uint32_t& user_words); }
 #endif
 
 int main(int argc,char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--no-metal" &&
+        std::string_view(argv[2]) == "--steps-submission") {
+        try { shader_steps::check_submission(); }
+        catch (const std::exception& e) { std::cerr << clean(e.what()) << '\n'; return 2; }
+        return std::cout ? 0 : 2;
+    }
+    if (argc >= 4 && std::string_view(argv[1]) == "--no-metal" &&
+        std::string_view(argv[2]) == "--steps") {
+        for (int n = 3; n < argc; ++n) {
+            try {
+                Shader shader;
+                shader.steps = true;
+                shader.analyze(argv[n], false);
+                std::cout << "END\t" << shader.file << std::endl;
+            } catch (const std::exception& e) {
+                std::cerr << clean(e.what()) << '\n';
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (argc == 4 && std::string_view(argv[1]) == "--no-metal" &&
+        std::string_view(argv[2]) == "--pixel-draws") {
+        try {
+            pixel_draws::analyze(argv[3], [](const auto& draw, size_t index) {
+                Shader shader{};
+                shader.file = "pixel-" + std::to_string(index) + "-" + std::to_string(draw.event.offset);
+                shader.pixel = true;
+                shader.words = draw.code(index);
+                shader.analyze_words(false,false,nullptr,&draw);
+                std::cout << "END\t" << shader.file << '\n';
+            });
+            return std::cout ? 0 : 2;
+        } catch (const ps5::gpu::Error& e) { std::cerr << e.reason << '\n'; return 2; }
+          catch (const std::exception& e) { std::cerr << clean(e.what()) << '\n'; return 2; }
+    }
 #ifdef CHECK_COMPUTE_FIXTURE
     if (argc == 4 && std::string_view(argv[1]) == "--no-metal" &&
         std::string_view(argv[2]) == "--check-compute-fixture") {
@@ -300,11 +378,12 @@ int main(int argc,char** argv) {
     }
     if (argc < 3 || (std::string_view(argv[1]) != "--metal" &&
                      std::string_view(argv[1]) != "--no-metal")) return 2;
+    const bool vertex = std::string_view(argv[2]) == "--vertex-inspect";
     const bool inspect = argc == 5 && std::string_view(argv[1]) == "--no-metal" &&
-                         std::string_view(argv[2]) == "--pixel-inspect";
+                         (vertex || std::string_view(argv[2]) == "--pixel-inspect");
     for (int i=inspect ? 4 : 2; i<argc; ++i) {
         try {
-            Shader{}.analyze(argv[i],std::string_view(argv[1]) == "--metal",inspect ? argv[3] : nullptr);
+            Shader{}.analyze(argv[i],std::string_view(argv[1]) == "--metal",inspect ? argv[3] : nullptr,vertex);
             std::cout << "END\t" << std::filesystem::path(argv[i]).filename().string() << std::endl;
         } catch (const std::exception& e) { std::cerr << clean(e.what()) << '\n'; return 2; }
     }

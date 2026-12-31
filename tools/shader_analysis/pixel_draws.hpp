@@ -1,0 +1,84 @@
+#pragma once
+
+#include "gpu/submission.hpp"
+#include "archive_pixel.hpp"
+#include "archive_vertex.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include <iostream>
+#include <cstring>
+
+namespace pixel_draws {
+using namespace ps5::gpu;
+
+// The inventory reader labels only exact relocated header/code pairs.
+// Indices refer to resources in the very same immutable PS5S byte stream.
+struct Draw {
+    const SubmissionCapture& capture;
+    std::string_view stages;
+    const CommandEvent& event;
+
+    std::optional<size_t> program(Word reg, char stage) const {
+        const auto lo = event.get(reg), hi = event.get(reg+1);
+        if (lo && hi && *hi <= 255) {
+            const Address address = (Address(*hi) << 40) | (Address(*lo) << 8);
+            for (size_t n = 0; n < stages.size(); ++n)
+                if (stages[n] == stage && capture.resources[n].address == address) return n;
+        }
+        return std::nullopt;
+    }
+
+    std::vector<Word> code(size_t index) const {
+        const auto& bytes = capture.resources.at(index).bytes;
+        if (bytes.empty() || bytes.size() % 4 || bytes.size() > 524288)
+            throw std::runtime_error("invalid draw program extent");
+        std::vector<Word> words(bytes.size()/4);
+        std::memcpy(words.data(), bytes.data(), bytes.size());
+        return words;
+    }
+
+    archive_graphics::PixelRequest request() const {
+        auto get = [&](Word reg) { return event.get(reg); };
+        std::array<unsigned,32> masks{};
+        if (get(0xa1b6).value_or(0) & ~0x8000u) {
+            const auto primitive = program(0x2cc8,'v');
+            if (!primitive) throw std::runtime_error("unmatched primitive program");
+            auto words = code(*primitive);
+            try {
+                ShaderRecompiler::RdnaProgram vertex;
+                ShaderRecompiler::DecodeRdnaProgram(words,vertex);
+                masks = archive_graphics::vertex_msl(vertex).varyings;
+            } catch (const std::exception&) {
+                throw std::runtime_error("unproven primitive varying masks");
+            }
+        }
+        return archive_graphics::draw_pixel_request(get,masks);
+    }
+};
+
+inline void analyze(std::string_view stages, auto emit) {
+    std::vector<uint8_t> bytes(max_submission_bytes + 1);
+    std::cin.read(reinterpret_cast<char*>(bytes.data()),bytes.size());
+    bytes.resize(std::cin.gcount());
+    const auto capture = decode_submission(bytes);
+    if (stages.size() != capture.resources.size()) throw std::runtime_error("invalid draw inventory");
+    std::vector<Snapshot> snapshots;
+    for (const auto& r : capture.resources) snapshots.push_back({r.address,r.bytes});
+    const auto& commands = capture.commands;
+    const Submission input{commands.words,snapshots};
+    CommandReducer reducer;
+    const auto first = commands.words.front();
+    const auto events = first == 0xc0001200 || first == 0xc004105c
+        ? reducer.reduce_frame(input,commands.address,FramePolicy::generic).events
+        : reducer.reduce_ordered(input,commands.address,DrawSupport::mixed);
+    size_t count = 0;
+    for (const auto& item : events) {
+        const auto* event = std::get_if<CommandEvent>(&item);
+        if (!event || !event->is_reduced_draw()) continue;
+        if (++count > 128) throw std::runtime_error("pixel draw limit exceeded");
+        Draw draw{capture,stages,*event};
+        if (auto index = draw.program(0x2c08,'p')) emit(draw,*index);
+        else std::cout << "UNMATCHED\t" << event->offset << '\n';
+    }
+    if (!count) throw std::runtime_error("no reduced pixel draws");
+}
+}

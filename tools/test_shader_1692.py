@@ -1,0 +1,95 @@
+"""PS5_TEST_SHADER_PROBE=/path/to/probe python3 -B tools/test_shader_1692.py"""
+import re
+import subprocess
+import unittest
+
+from test_shader_1662 import sop2
+from test_shader_1666 import ZERO, read, scalar, vector, vop3, write
+import test_shader_1667 as pixel
+
+
+def mac(dst, scale):
+    op, args = vop3(0x11f, dst, 257, 258)
+    return op, args | scale << 27
+
+
+def arithmetic():
+    for r in (4, 28):
+        for count, expected in ((32, 0x80000001), (33, 0xc0000000), (63, 0xffffffff)):
+            yield (*scalar(r, 0x80000001), sop2(0x22, r, r, 128+count), 0x7e000200 | r), expected
+            yield (*vector(r, 3), 0x34000000 | r << 9 | (128+count)), (3 << (count & 31)) & 0xffffffff
+        for x, y, carry in ((0x80000000, 1, 1), (0x7fffffff, 2, 1), (2, 3, 0)):
+            add = (*scalar(r, x), sop2(0x2e, r, r, 128+y))
+            yield (*add, 0x7e000200 | r), (2*x+y) & 0xffffffff
+            yield (*add, sop2(10, r, 129, 128), 0x7e000200 | r), carry
+        yield (*vector(r, 0x7fc00007), 0x7e0002f9, 0x00160600 | r), 0xffc00007
+        yield (*vector(r, 0x12345678), *vector(0, 0xabcdef01),
+               0x7e0002f9, 0x00031100 | r), 0xabcd1201
+        yield (*vector(r, 0x3f800001), *scalar(6, 0x3f7ffffe), *scalar(7, 0xbf800000),
+               *vop3(0x141, 0, 256+r, 6, 7)), 0
+        # First MAC computes (2*3 + 1)*2, second reads that result.
+        yield (*vector(1, 0x40000000), *vector(2, 0x40400000), *vector(r, 0x3f800000),
+               *mac(r, 1), *mac(r, 3), 0x7e000300 | r), 0x41200000
+
+
+class PixelOperands(unittest.TestCase):
+    probe = pixel.PixelTest.probe
+
+    def test_bits(self):
+        # Constant-evaluate the actual emitted expressions, without a device.
+        source = """#include <bit>
+using uint = unsigned;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+"""
+        for words, expected in arithmetic():
+            stage = self.probe([*words, pixel.FULL, 0])
+            body = re.search(r"    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((r\d+),",
+                             stage, re.S)
+            self.assertIsNotNone(body)
+            source += f"static_assert([] {{\n{body[1]}return {body[2]};}}() == {expected}u);\n"
+        subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
+                       input=source, text=True, check=True)
+
+    def test_layout(self):
+        for address, center, z in ((0x702, 0, 4), (0x703, 2, 6), (0x72a, 5, 9)):
+            linear = address == 0x72a
+            regs = {**pixel.state(9), 0xa1b3: 0x720 if linear else 0x702, 0xa1b4: address,
+                    0xa1b6: 1, 0xa191: 0}
+            code = [0xbefc0308, 0xc8300000 | center, 0xc8310000 | (center+1),
+                    *vop3(0x141, 0, 256+z, 4, 5), pixel.FULL, 0x0c000000]
+            stage = self.probe(code, regs, {0: 1})
+            self.assertIn("as_type<uint>(position.z)", stage)
+            mul = self.probe([0x10000004 | z << 9, pixel.FULL, 0], regs)
+            self.assertIn("as_type<uint>(position.z)", mul)
+            self.assertIn("user_data[4]", mul)
+            self.assertIn("center_no_perspective" if linear else "center_perspective", stage)
+            self.probe(code, {**regs, 0xa1b3: regs[0xa1b3] & ~0x400}, {0: 1}, "undefined v")
+            self.probe([*code[:1], code[1]+1, *code[2:]], regs, {0: 1}, "at byte 4")
+        self.probe([0x10000804, pixel.FULL, 0], reject="undefined v4")
+        self.probe([*vector(1, 0), *vector(2, 0), *mac(0, 1), pixel.FULL, 0], reject="undefined v0")
+        self.probe([0x10000804, pixel.FULL, 0], {**pixel.state(9), 0xa1b3: 0x702, 0xa1b4: 0x302},
+                   reject="unsupported_pixel_inputs")
+
+    def test_spills(self):
+        # Save EXEC, spill both halves, reuse the entire pair for a load,
+        # then restore through a different pair.
+        prefix = (0xbe84047e, 0xbefe0a7e, *write(3, 5), *write(2, 4),
+                  0xf4280100, 0xfa000010, 0xbf8cc07f)
+        suffix = (*read(3, 11), ZERO, *read(2, 10), 0xbefe040a, pixel.FULL, 0)
+        self.probe([*prefix, *suffix])
+        for bad in ((*vector(8, 1), *read(3, 11)), write(3, 130), read(2, 10),
+                    (*read(3, 11), *scalar(11, 0)), (*read(3, 11), *read(2, 12))):
+            self.probe([*prefix, *bad, *suffix], reject="unsupported pixel")
+        # Neither a stale spill nor one half of a clobbered VCC is a definition.
+        self.probe([*write(0, 129), ZERO, 0x7e100300, *read(0), pixel.FULL, 0], reject="at byte 16")
+        self.probe([ZERO, 0x7c0600f0, sop2(0x22, 107, 129, 129), 0x02020080, pixel.FULL, 0],
+                   reject="at byte 12")
+        self.probe([*write(37, 129), ZERO, pixel.FULL, 0], reject="wave size")
+
+    def test_modifiers(self):
+        self.probe([ZERO, 0x7e0002f9, 0x00560600, pixel.FULL, 0], reject="at byte 4")
+        self.probe([ZERO, 0x340000f9, 0x06160600, pixel.FULL, 0], reject="at byte 4")
+
+
+if __name__ == "__main__":
+    unittest.main()

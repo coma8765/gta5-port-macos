@@ -477,7 +477,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
             engine.cancel();
         }
     });
-    if (options.prepare_render) options.prepare_render(session_token);
+    if (options.prepare_render && !options.next_submission) options.prepare_render(session_token);
     // End before the cancellation watcher joins, including on errors.
     struct FinishTiming {
         std::optional<ScopedCpuTiming>& timing;
@@ -785,6 +785,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         }
     }
 #endif
+    // The restored counter may be non-zero. Bound this continuation alone.
+    auto events_left = options.step_events;
     bool save_pending = options.save != nullptr;
     if (options.gpu_directory) {
         // A save continues with the same writer. A restore never imports a journal.
@@ -794,6 +796,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                                 options.native_checkpoint ? ScopedCapture::native_limit : SIZE_MAX, gap);
     }
     while (!interrupted && !cancelled) {
+        if (options.next_submission) {
+            if (!events_left) throw std::runtime_error("submission_step_event_limit");
+            --events_left;
+            if (pending_compute || parked) throw std::runtime_error("submission_step_pending_gpu");
+        }
         if (validation) validation->boundary();
         if (pending_compute) resume_compute();
         if (parked) resume_graphics();
@@ -1191,10 +1198,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                     if (validation) engine.profile_frame(0);
                     return;
                 }
-                if (progress.capture_path) {
+                if (options.next_submission || progress.capture_path) {
                     std::vector<ScopedDispatchState> states;
                     capture_scoped_state(engine, mappings, shaders, descriptor, capture, owned, &states);
                     std::cerr << "scoped_capture_resources=" << capture.resources.size() << '\n';
+                    if (options.next_submission) {
+                        // No command staging, guest writes, queue acceptance or retirement.
+                        // An empty resource list is evidence of a gap, never a usable shader.
+                        gpu::save_capture(options.next_submission, gpu::encode_submission(capture));
+                        progress.submission = compute ? "compute" : "graphics";
+                        progress.saved = true;
+                        std::cerr << "submission_step_events=" << options.step_events - events_left << '\n';
+                        return;
+                    }
                     if (!compute && !capture.resources.empty()) {
                         try {
                             const auto units = plan_scoped_graphics(capture.commands.words, capture.commands.address);
@@ -1403,7 +1419,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                         return;
                     }
                     // Single-descriptor captures cannot describe the pointer and size arrays.
-                    if (progress.capture_path || progress.stream)
+                    if (options.next_submission || progress.capture_path || progress.stream)
                         throw std::runtime_error("unsupported_multi_submit_capture");
                     auto ticket = completions.reserve();
                     completions.publish(ticket, [&] {
@@ -2238,6 +2254,8 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             if (!dir || !*dir || (changes && std::string_view(changes) == "1"))
                 throw std::runtime_error("menu_probe_requires_readback");
         }
+        if (!options.valid_submission_step() || (options.next_submission && host))
+            throw std::runtime_error("invalid_submission_step");
         if (!options.valid_seconds())
             throw std::runtime_error("invalid_scoped_seconds");
         if ((options.large_mappings && (options.enabled() || options.extended_mappings)) ||
@@ -2392,8 +2410,11 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         }
     }
     if (options.observe || options.stop_after_checkpoint) progress.report_trace();
+    if (!failure && options.next_submission && !progress.saved)
+        failure = "submission_step_no_capture";
     if (!failure) {
-        progress.print(options.prepare_only ? "prepared" :
+        progress.print(options.next_submission ? "submission_captured" :
+                       options.prepare_only ? "prepared" :
                        options.stop_after_checkpoint ? "checkpoint_saved" :
                        options.skip_draw_flips ? "skip_draw_complete" :
                        progress.menu.complete() ? "menu_probe_complete" : "submission_ready");

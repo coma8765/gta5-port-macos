@@ -6,6 +6,18 @@ import struct
 import subprocess
 
 
+MISSING_FUSION = (
+    "no verified fused registration in the same PS5S snapshot "
+    "(need fused primitive header and code, RSRC1/RSRC2 including USER_SGPR, "
+    "back user_data table counts if present, relocated ES 0xc8/0xc9 and GS 0x88/0x89 entries, "
+    "S6 handoff and NOP padding)"
+)
+
+
+def user_count(r2):
+    return ((r2 >> 1) & 31) | ((r2 >> 22) & 32)
+
+
 def allocations(data, spans, limit):
     # The resource descriptor bounds the decode even if a declared program
     # extent is wrong. Only the native verifier can promote it to a link.
@@ -53,7 +65,7 @@ def verify(data, spans, rows, args, shader, parse_probe):
         address, _ = headers[pos]
         sh = pos + struct.unpack_from("<Q", data, pos+32)[0] - address
         # A standalone primitive without a back program register is not a witness.
-        if not any(struct.unpack_from("<I", data, sh+8*i)[0] == 0x88 for i in range(data[pos+92])):
+        if not any(struct.unpack_from("<I", data, sh+8*i)[0] in (0x88, 0x89) for i in range(data[pos+92])):
             continue
         request = struct.pack("<I", len(halves)) + resource(row) + payload
         try:
@@ -68,14 +80,23 @@ def verify(data, spans, rows, args, shader, parse_probe):
             reason = re.sub(r" raw word 0x[0-9a-fA-F]+", "", line[9:])
             results.append((pos, None, None, reason))
             continue
-        front, back, offset, blocks, r1, r2 = map(int, line.split())
+        front, back, offset, blocks, r1, r2, *trace = map(int, line.split())
+        # Older probes provide only the six original proof fields.
+        if trace and (len(trace) != 5 or not 0 < trace[-1] <= offset or trace[-1] % 4):
+            raise ValueError("Invalid geometry resource trace")
         if (not any(r[4] == front and r[0] == "gs_front" for r in halves)
                 or not any(r[4] == back and r[0] == "gs_back" for r in halves)
                 or not 0 < offset < len(code) or offset % 256 or blocks < 1):
             raise ValueError("Invalid geometry verification result")
         linked = shader("gs_linked", "gs_linked", "", len(code), Path("gs_linked"))
         parse_probe(output, [linked])
-        results.append((pos, (front, back, offset, blocks, r1, r2), linked, ""))
+        results.append((pos, (front, back, offset, blocks, r1, r2, *trace), linked, ""))
+    if not results:
+        missing = [stage for stage in ("gs_front", "gs_back") if not any(r[0] == stage for r in halves)]
+        detail = MISSING_FUSION
+        if missing:
+            detail += " | missing " + missing[0] + " registration"
+        results.append((None, None, None, detail))
     return results
 
 
@@ -88,7 +109,12 @@ def report(root, records, proofs, write_csv, event_fields, inventory_only):
             if not evidence:
                 reasons.setdefault(tag, set()).add(reason)
                 continue
-            front, back, offset, blocks, r1, r2 = evidence
+            front, back, offset, blocks, r1, r2, *trace = evidence
+            fields = [""] * 8
+            if trace:
+                f1, f2, b1, b2, transfer = trace
+                fields = [hex(f1), hex(f2), user_count(f2), hex(b1), hex(b2), user_count(b2),
+                          transfer, offset-transfer]
             matched.update(((tag, front), (tag, back)))
             sid = f"gs_linked-{len(links)+1:06}"
             for phase, counts in checks.items():
@@ -96,7 +122,7 @@ def report(root, records, proofs, write_csv, event_fields, inventory_only):
             links.append((tag, sid, pos, by_pos[tag, pos], front, by_pos[tag, front], back,
                           by_pos[tag, back], 0, offset, blocks, hex(r1), hex(r2),
                           *(linked.checks[p] for p in checks),
-                          *(linked.values.get(p, "") for p in checks)))
+                          *(linked.values.get(p, "") for p in checks), user_count(r2), *fields))
             errors.extend((sid, *event[1:]) for event in linked.errors)
     halves = []
     for tag, _, sid, stage, _, _, layout, h, _, pos, _ in records:
@@ -104,17 +130,22 @@ def report(root, records, proofs, write_csv, event_fields, inventory_only):
             continue
         if (tag, pos) in matched:
             continue
-        detail = "inventory only" if inventory_only else "no verified fused registration"
+        detail = "inventory only" if inventory_only else MISSING_FUSION
+        if not inventory_only and layout != "submission":
+            detail += " | missing PS5S gs_front and gs_back registrations"
         if layout == "submission" and tag in reasons:
             detail = " | ".join(sorted(reasons[tag]))
         halves.append((tag, sid, stage, layout, h, pos, detail))
     write_csv(root, "geometry_links.csv", ("source", "link_id", "fused_header_offset", "fused_shader_id",
               "front_header_offset", "front_shader_id", "back_header_offset", "back_shader_id",
               "entry_bytes", "back_entry_bytes", "cfg_blocks", "rsrc1", "rsrc2", "decode", "ir32",
-              "ir64", "instructions", "ir32_blocks", "ir64_blocks"), links)
+              "ir64", "instructions", "ir32_blocks", "ir64_blocks", "user_sgprs",
+              "front_rsrc1", "front_rsrc2", "front_user_sgprs", "back_rsrc1", "back_rsrc2",
+              "back_user_sgprs", "handoff_bytes", "padding_bytes"), links)
     write_csv(root, "geometry_unlinked.csv", ("source", "shader_id", "stage", "layout",
               "eboot_header_offset", "submission_header_offset", "detail"), halves)
     write_csv(root, "geometry_failures.csv", event_fields, errors)
-    return dict(linked_programs=len(links), unlinked_allocations=len(halves),
+    return dict(half_allocations=len(matched)+len(halves), linked_programs=len(links),
+                unlinked_allocations=len(halves), linked_errors=len(errors),
                 programs_with_failures=len({r[0] for r in errors}),
                 checks=checks)

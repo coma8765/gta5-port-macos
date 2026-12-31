@@ -214,19 +214,20 @@ std::vector<uint32_t> link(uint32_t& user_words) {
     const auto linked = allocation();
     const auto& result = linked.entry;
     const auto expected = relative(result);
-    unique_registers(result);
+    require_registers(result);
     const auto base = result.record.code;
     require(result.record.type == 2 && program(result,0xc8) == base, "invalid linked entry");
     const auto offset = program(result,0x88)-base;
     require(offset && offset < result.code_size, "invalid linked back offset");
 
     std::vector<Allocation> fronts, backs;
-    std::string reason = "missing matching geometry half";
+    std::string front_error = "missing gs_front registration";
+    std::string back_error = "missing gs_back registration";
     for (unsigned i=0; i<count; ++i) {
         auto a = allocation();
         try {
             relative(a.entry);
-            unique_registers(a.entry);
+            require_registers(a.entry);
             if (a.entry.record.type == 4) {
                 const auto end = handoff(a);
                 require(((end+63)&~size_t{63}) == offset/4 &&
@@ -237,15 +238,22 @@ std::vector<uint32_t> link(uint32_t& user_words) {
                 a.words.resize(end);
                 fronts.push_back(std::move(a));
             } else {
-                require(a.entry.record.type == 6 && program(a.entry,0x88) == a.entry.record.code &&
-                        program(a.entry,0xc8) == 0 && a.entry.code_size == result.code_size-offset &&
-                        std::equal(a.words.begin(),a.words.end(),linked.words.begin()+offset/4),
-                        "back entry or extent mismatch");
+                require(a.entry.record.type == 6 && program(a.entry,0x88) == a.entry.record.code,
+                        "GS entry mismatch");
+                require(program(a.entry,0xc8) == 0, "nonzero ES entry");
+                require(a.entry.code_size == result.code_size-offset, "back extent mismatch");
+                require(std::equal(a.words.begin(),a.words.end(),linked.words.begin()+offset/4),
+                        "back code mismatch");
                 backs.push_back(std::move(a));
             }
-        } catch (const std::exception& e) { reason = e.what(); }
+        } catch (const std::exception& e) {
+            if (a.entry.record.type == 4) front_error = std::string("gs_front ") + e.what();
+            else back_error = std::string("gs_back ") + e.what();
+        }
     }
-    require(!fronts.empty() && !backs.empty(), reason.c_str());
+    if (fronts.empty() && backs.empty()) throw std::runtime_error(front_error + " | " + back_error);
+    require(!fronts.empty(), front_error.c_str());
+    require(!backs.empty(), back_error.c_str());
     require(fronts.size() == 1 && backs.size() == 1, "ambiguous geometry partners");
     const auto& front = fronts.front().entry;
     const auto& back = backs.front().entry;
@@ -253,21 +261,26 @@ std::vector<uint32_t> link(uint32_t& user_words) {
     auto sh = Fusion::merge(front,back,true);
     Fusion::address_pair(sh,0x88,base+offset);
     Fusion::address_pair(sh,0xc8,base);
+    check_resources(result,sh);
+    check_user_data(back,result);
     require(Fusion::metadata(front,back,sh,result.code_size) == expected,
             "fused register or metadata mismatch");
     // Rebuild the program from both sources, preserving the original branch
     // PCs. Only the decoded transfer and code-end padding are replaced.
     auto& words = fronts.front().words;
+    const auto transfer = words.size()*4;
     words.resize(offset/4,0xbf800000);
     words.insert(words.end(),backs.front().words.begin(),backs.front().words.end());
     require(words == linked.words, "linked code mismatch");
     const auto blocks = control_flow(words,offset);
     const auto r2 = get(sh,Fusion::reg(sh,0x8b));
     // AGC RSRC2 splits USER_SGPR between bits 1..5 and bit 27.
-    user_words = ((r2>>1)&31) | ((r2>>22)&32);
+    user_words = users(r2);
     std::cout << fronts.front().position << ' ' << backs.front().position << ' '
               << offset << ' ' << blocks << ' ' << get(sh,Fusion::reg(sh,0x8a)) << ' '
-              << r2 << '\n';
+              << r2 << ' ' << resource(front,0x8a) << ' ' << resource(front,0x8b)
+              << ' ' << resource(back,0x8a) << ' ' << resource(back,0x8b)
+              << ' ' << transfer << '\n';
     return std::move(words);
 }
 } // namespace geometry
