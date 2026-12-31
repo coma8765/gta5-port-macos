@@ -1804,7 +1804,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 value = services::scoped_posix_io(nid, files, engine.memory(), regs, context.error_slot);
             } else if ((b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_kernel_core_nids, nid)) ||
                        (b.required.module == "libc.prx" && nid == services::scoped_clock_nid)) {
-                if (nid == services::scoped_sleep_nid) {
+                if (nid == services::scoped_umtx_nid) {
+                    auto result = services::scoped_umtx(engine.memory(), context.error_slot, session.waits,
+                                                        event, progress.caller);
+                    if (!result) continue;
+                    value = *result;
+                } else if (nid == services::scoped_sleep_nid) {
                     if (session.waits.delay(event, progress.caller, uint64_t(uint32_t(regs.rdi)) * 1000000)) continue;
                     value = 0;
                 } else if (nid == services::scoped_checked_release_nid) {

@@ -19,6 +19,61 @@ void check(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
 }
 
+void address_waits() {
+    constexpr uint64_t text = 0x400000, word = text + page, error = word + 16;
+    auto engine = cpu::unicorn();
+    engine->map(text, page, 5);
+    engine->map(word, page, 6);
+    engine->write(text, std::array<uint8_t, 1>{0xcc});
+    auto& memory = engine->memory();
+    check(services::scoped_io::put(memory, word, uint64_t{1} << 32), "address word");
+    std::array<unsigned, 3> threads{};
+    for (unsigned i = 0; i < threads.size(); ++i) {
+        cpu::Registers r{.rip=text, .fs=word+64*(i+1)};
+        r.rdi = word;
+        r.rsi = 2;
+        r.rdx = uint64_t{1} << 32;
+        threads[i] = engine->create(r);
+    }
+    runtime::Session session(*engine, threads, 64, 16, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    auto& waits = session.waits;
+    const std::array traps{runtime::Trap{text, text+1}};
+    auto call = [&](const runtime::Event& event) {
+        return services::scoped_umtx(memory, error, waits, event, 42);
+    };
+    runtime::Event action{};
+    for (auto id : threads) {
+        auto pending = waits.next(traps);
+        check(pending.thread == id && !call(pending), "word wait must block");
+        action = pending;
+    }
+    auto& r = action.exit.state;
+    r.rdx = 0;
+    check(call(action) == 0, "word comparison truncated");
+    r.rdi = 0;
+    uint32_t code{};
+    check(call(action) == UINT32_MAX && services::scoped_io::get(memory, error, code) && code == 14,
+          "null wait errno");
+    r.rsi = 3;
+    check(call(action) == UINT32_MAX, "null wake");
+    r.rdi = word;
+    check(!waits.notify_address(text+1, word, 1) && !waits.notify_address(text, word+8, 1),
+          "unrelated address or import woke waiter");
+    auto resume = [&](unsigned expected) {
+        waits.wake();
+        const auto event = waits.next(traps);
+        waits.validate(42);
+        check(event.thread == expected && call(event) == 0, "wait not completed in order");
+    };
+    check(call(action) == 0, "zero count wake");
+    resume(threads[0]);
+    check(waits.notify_address(text, word, 1) == 1, "bounded wake");
+    resume(threads[1]);
+    check(waits.notify_address(text, word, 5) == 1, "remaining waiter");
+    resume(threads[2]);
+    check(!waits.notify_address(text, word, 1), "duplicate wake");
+}
+
 void scaled_timer() {
     using namespace std::chrono_literals;
     using Host = std::chrono::steady_clock;
@@ -79,6 +134,7 @@ void scaled_timer() {
 }
 
 int main() try {
+    address_waits();
     scaled_timer();
     check(services::GuestClock::divisor() == 1, "scaled timer leaked");
     constexpr uint64_t text = 0x400000, data = text + page, slot = data + 64;

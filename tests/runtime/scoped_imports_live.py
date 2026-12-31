@@ -43,6 +43,12 @@ def check(build, fixture):
     rejected, _ = run_guest(build, fixture, "agc-multi", "unsupported_submit_packet", "6UzEidRZwkg", iterations=2)
     assert rejected["retired_submissions"] == rejected["retired_releases"] == 0
 
+    info, address = run_guest(build, fixture, "address-wait")
+    assert info["workers_started"] == info["workers_exited"] == 1
+    calls = [r for r in address["history"] if r["nid"] == "04AjkP0jO9U"]
+    assert [(r["thread"], r["args"][1], r["result"]) for r in calls] == [
+        (0, 2, None), (1, 3, 0), (0, 2, 0), (0, 2, 0)], calls
+
     # Initializers and the executable must resolve their own module's TLS.
     _, linked = run_guest(build, fixture, "dependencies")
     assert linked["current"]["args"][:4] == [12, 77, 19, 0]

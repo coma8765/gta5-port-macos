@@ -294,7 +294,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const bool reopen = mode == "reopen-dependency";
     const bool dependencies = mode == "dependencies" || heap || reopen;
     const bool tls = mode == "tls" || dependencies;
-    const bool recycle = mode == "recycle" || mode == "tls";
+    const bool address_wait = mode == "address-wait";
+    const bool recycle = mode == "recycle" || mode == "tls" || address_wait;
     const auto join = recycle ? import(5, "onNY9Byn-W8", true) : 0;
     const auto access = dependencies ? bind(5, "AccessOuter#E#C") : 0;
     const auto tls_get_addr = tls ? import(6, "vNe1w4diLCs", true) : 0;
@@ -431,6 +432,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
         plugin_load = import(++slots, "wzvqT4UqKX8", true);
         plugin_stop = import(++slots, "QKd0qM58Qes", true);
     }
+    const auto umtx = address_wait ? import(++slots, "04AjkP0jO9U", true) : 0;
     const auto resolve = reopen ? import(++slots, "LwG8g3niqwA", true) : 0;
     if (reopen) {
         plugin_load = import(++slots, "wzvqT4UqKX8", true);
@@ -1339,6 +1341,12 @@ Elf app(uint32_t iterations, std::string_view mode) {
             lookup();
             emit({0x49, 0x89, 0xc5, 0xc6, 0x00, 77}); // save pointer in r13, change main tdata
         }
+        constexpr uint64_t word = 0x4220;
+        auto sync = [&](uint8_t op, uint8_t value) {
+            emit({0x48,0x8d,0x3d}); displacement(word);
+            emit({0xbe,op,0,0,0, 0xba,value,0,0,0, 0x31,0xc9, 0x45,0x31,0xc0});
+            expect(umtx, 0);
+        };
         const auto parent = pc;
         pc = worker;
         if (tls) {
@@ -1350,6 +1358,11 @@ Elf app(uint32_t iterations, std::string_view mode) {
         } else {
             // In the single-child control, keep the parent parked across budgets.
             if (iterations == 1) emit({0xb9,0,0,2,0, 0xff,0xc9, 0x75,0xfc});
+            if (address_wait) {
+                emit({0x57, 0x48,0xff,0x05}); displacement(word); // save arg and publish one
+                sync(3, 1); // wake one matching waiter
+                emit({0x5f});
+            }
             emit({0x48, 0x89, 0xf8, 0xc3}); // mov rax,rdi; ret
         }
         pc = parent;
@@ -1362,6 +1375,13 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0x4c, 0x89, 0xe1, 0x45, 0x31, 0xc0}); // mov rcx,r12; xor r8d,r8d
         call(create);
         check_zero();
+        if (address_wait) {
+            sync(2, 0);
+            emit({0x48,0x8b,0x05}); displacement(word);
+            emit({0x48,0x83,0xf8,1}); // publication must precede return
+            emit({0x0f,0x85}); displacement(fail);
+            sync(2, 0); // the value now differs, so this cannot block
+        }
         emit({0x48, 0x8b, 0x3d}); displacement(handle); // mov rdi,[handle]
         emit({0x48, 0x8d, 0x35}); displacement(result); // lea rsi,[result]
         call(join);
@@ -1377,6 +1397,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
             emit({0x48, 0x8b, 0x3d}); displacement(handle);
         }
         call(missing);
+        if (address_wait) emit({0x0f,0x0b}); // no fallthrough into DT_INIT
         return elf;
     }
     if (archive) {
@@ -1458,7 +1479,7 @@ int main(int argc, char** argv) try {
     const bool entry_overlap = mode == "entry-overlap";
     if (entry_overlap) mode = "dependencies";
     if (!mode.empty() && !scalar_mode(mode) && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "heap-dependency" && mode != "reopen-dependency" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
+        mode != "indirect" && mode != "recycle" && mode != "address-wait" && mode != "tls" && mode != "dependencies" && mode != "heap-dependency" && mode != "reopen-dependency" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
         mode != "sort-native" && mode != "sort-effects" && mode != "search" &&
         mode != "core" && mode != "platform" && mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
