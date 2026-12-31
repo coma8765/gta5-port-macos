@@ -715,7 +715,8 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     std::ranges::copy(words,terminal.begin());
     // A failed parser must not sample a clock, invoke a draw or publish any
     // write. A draw rejection may follow staged releases, never a commit.
-    auto check_failure=[&](const auto& capture, const auto& chain, bool fail_draw=false) {
+    auto check_failure=[&](const auto& capture, const auto& chain, bool fail_draw=false,
+                           bool draw_seen=false) {
         auto original=capture;
         const auto before=snapshot();
         ScopedWriteSet journal(engine,mappings,capture,descriptor);
@@ -729,7 +730,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
                     ScopedQueueRegisters pending_registers;
                     stage_scoped_chain_draw(engine,mappings,services::ScopedShader{},state,
                         pending_registers,packets,writes,[](auto...) {return false;});
-                });
+                },nullptr,nullptr,nullptr,draw_seen);
         } catch (const std::runtime_error& e) {
             check(std::string_view(e.what())==(fail_draw ? "unsupported_scoped_chain_draw" :
                   "unsupported_scoped_submission"));
@@ -940,18 +941,236 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     store(continuation,invalid_tail);
     auto failed=pending;
     const auto continuation_chain=resume_scoped_chain(engine,mappings,paused,failed,descriptor);
-    check_failure(failed,continuation_chain);
+    check_failure(failed,continuation_chain,false,draws!=0);
     store(continuation,tail);
     auto resume=pending;
     auto resumed=resume_scoped_chain(engine,mappings,paused,resume,descriptor);
     check(resumed.continuation && !resumed.rewind && resume.commands.address==continuation);
     ScopedWriteSet tail_writes(engine,mappings,resume,descriptor);
     const auto flip=stage_scoped_chain(resume,resumed,tail_writes,[] {return tick+3;},
-                                       [&](auto,auto&,auto,auto) {++draws;});
+                                       [&](auto,auto&,auto,auto) {++draws;},nullptr,nullptr,nullptr,draws!=0);
     check(draws==2 && flip.handle==5 && !flip.index && flip.argument==9 && tail_writes.size()==1);
     tail_writes.commit();
     engine.read(labels,bytes);
     check(std::bit_cast<std::array<uint64_t,6>>(bytes)==std::array<uint64_t,6>{
         0xffffffff00000000,tick+2,0xffffffff00000004,0xffffffff00000002,tick+1,2});
+
+    // A first segment can publish synchronization before the first draw.
+    // Relocate both linked buffers and leave the target unpublished.
+    for (uint64_t prefix : {base+0x1600,base+0x2600,base+0x3200}) {
+        const auto target=prefix+0x400, label=prefix+0x800;
+        const std::array<uint32_t,30> sync{
+            0xc0064900,0x528,0x60010000,lo(label),hi(label),0,0,0,
+            0xc0065800,0,guest_page>>8,0,lo(base>>8),hi(base>>8),0x19,0x9000,
+            0xc0064900,0x528,0x40010000,lo(label+8),hi(label+8),7,0,0,
+            0xc0005900,0,0xc0023f00,0,0,0x2f300000};
+        auto head=parent;
+        std::ranges::copy(jump(prefix,sync.size()),head.end()-4);
+        store(label,std::array<uint64_t,4>{});
+        auto invalid_park=[&](auto root) {
+            auto input=submit(root);
+            const auto linked=resolve(input);
+            check_failure(input,linked);
+        };
+        store(prefix,sync);
+        invalid_park(jump(prefix+24*4,6)); // empty
+        invalid_park(jump(continuation,tail.size())); // initial flip without a draw
+        auto inherited=head;
+        inherited[0]=0xc0001300;
+        inherited[1]=4;
+        invalid_park(inherited);
+        auto bad_sync=sync;
+        bad_sync[23]=1; // reserved release word
+        store(prefix,bad_sync);
+        invalid_park(head);
+        bad_sync=sync;
+        bad_sync[25]=1; // reserved rewind control
+        store(prefix,bad_sync);
+        reject(head);
+        std::array<uint32_t,14> acquire_only{};
+        std::copy_n(sync.begin()+8,8,acquire_only.begin());
+        std::copy_n(sync.begin()+24,6,acquire_only.begin()+8);
+        store(prefix,acquire_only);
+        invalid_park(jump(prefix,acquire_only.size()));
+
+        // No render wait or compute work may be consumed by a sync-only park.
+        auto reject_wait=[&](bool dispatch) {
+            std::vector<uint32_t> parts(sync.begin(),sync.begin()+8);
+            if (dispatch) parts.insert(parts.end(),{0xc0031500,1,1,1,0x41});
+            parts.insert(parts.end(),{0xc0021018,5,1,0});
+            parts.insert(parts.end(),sync.begin()+24,sync.end());
+            engine.write(prefix,{reinterpret_cast<const uint8_t*>(parts.data()),parts.size()*4});
+            auto input=submit(jump(prefix,parts.size()));
+            const auto linked=resolve(input);
+            ScopedChainCompute compute{input,8};
+            compute.dispatch.offset=8;
+            ScopedWriteSet writes(engine,mappings,input,descriptor);
+            const auto before=snapshot();
+            auto unexpected=[](auto&&...) -> uint64_t { throw std::logic_error("unexpected_park_effect"); };
+            try {
+                stage_scoped_chain(input,linked,writes,unexpected,unexpected,unexpected,
+                                   dispatch ? &compute : nullptr);
+            } catch (const std::runtime_error& e) {
+                check(e.what()==std::string_view(unsupported) && !writes.size() && snapshot()==before);
+                return;
+            }
+            throw std::logic_error("accepted_wait_only_park");
+        };
+        reject_wait(false);
+        reject_wait(true);
+
+        auto reject_publication=[&](uint64_t destination,std::string_view reason,bool stale=false) {
+            auto packets=sync;
+            packets[19]=lo(destination);
+            packets[20]=hi(destination);
+            store(prefix,packets);
+            auto input=submit(head);
+            const auto linked=resolve(input);
+            ScopedWriteSet writes(engine,mappings,input,descriptor);
+            if (stale) store(prefix,0u);
+            const auto before=snapshot();
+            try {
+                stage_scoped_chain(input,linked,writes,[] {return tick;},
+                    [](auto&&...) { throw std::logic_error("unexpected_park_draw"); });
+                writes.commit();
+            } catch (const std::runtime_error& e) {
+                check(reason==e.what() && snapshot()==before);
+                return;
+            }
+            throw std::logic_error("accepted_invalid_park");
+        };
+        reject_publication(dcb,"scoped_write_input_alias");
+        reject_publication(prefix,"scoped_write_command_alias");
+        reject_publication(label+8,"stale_scoped_commands",true);
+
+        store(prefix,sync);
+        auto capture=submit(head);
+        check(scoped_queue_work(capture,true)==ScopedQueueWork::chain);
+        const auto park=resolve(capture);
+        auto available=[&] { return scoped_rewind_ready(engine,mappings,park,capture); };
+        check(park.rewind==prefix+24*4 && !available());
+        const auto untouched=snapshot();
+        ScopedWriteSet batch(engine,mappings,capture,descriptor);
+        unsigned clocks=0, count=0;
+        auto clock=[&] { return tick+clocks++; };
+        auto draw=[&](auto packets,auto&,uint32_t handle,uint32_t index) {
+            check(handle==5 && index==1 && packets.words.size()==3);
+            ++count;
+        };
+        const auto prefix_result=stage_scoped_chain(capture,park,batch,clock,draw);
+        check(!count && !prefix_result.handle && !prefix_result.sync.interrupt &&
+              prefix_result.sync.releases==2 && prefix_result.sync.acquires==2 &&
+              clocks==1 && batch.size()==2 && snapshot()==untouched);
+        batch.commit();
+        auto value=[&](uint64_t at) {
+            std::array<uint8_t,8> bytes{};
+            engine.read(at,bytes);
+            return std::bit_cast<uint64_t>(bytes);
+        };
+        check(value(label)==tick && value(label+8)==7 && !available());
+        // A release-only prefix cannot authorize a later render wait or flip.
+        const std::array<uint32_t,18> wait_tail{
+            0xc0064900,0x528,0x40010000,lo(label+24),hi(label+24),9,0,0,
+            0xc0021018,5,1,0,0xc0005900,0,0xc0023f00,0,0,0x2f300000};
+        auto reject_tail=[&](const auto& packets) {
+            store(target,packets);
+            store(park.rewind+8,jump(target,packets.size()));
+            store(park.rewind+4,0x80000000u);
+            auto input=capture;
+            const auto linked=resume_scoped_chain(engine,mappings,park,input,descriptor);
+            check(linked.continuation);
+            ScopedWriteSet writes(engine,mappings,input,descriptor);
+            const auto before=snapshot();
+            unsigned callbacks=0;
+            auto effect=[&](auto&&...) -> uint64_t { return ++callbacks; };
+            try { stage_scoped_chain(input,linked,writes,effect,effect,effect); }
+            catch (const std::runtime_error& e) {
+                check(unsupported==std::string_view(e.what()) && snapshot()==before &&
+                      !writes.size() && !callbacks);
+                return;
+            }
+            throw std::logic_error("accepted_predraw_tail");
+        };
+        reject_tail(wait_tail);
+        reject_tail(tail);
+        reject_tail(acquire_only);
+        store(park.rewind+4,0u);
+
+        // Resume directly, through a second release, or through a bare
+        // REWIND with no work of its own.
+        auto prior=park;
+        if (prefix==base+0x2600) {
+            const std::array<uint32_t,14> releases{
+                0xc0064900,0x528,0x40010000,lo(label+24),hi(label+24),9,0,0,
+                0xc0005900,0,0xc0023f00,0,0,0x2f300000};
+            store(prefix+0x200,releases);
+            store(park.rewind+8,jump(prefix+0x200,releases.size()));
+            store(park.rewind+4,0x80000000u);
+            prior=resume_scoped_chain(engine,mappings,park,capture,descriptor);
+            ScopedWriteSet middle(engine,mappings,capture,descriptor);
+            const auto again=stage_scoped_chain(capture,prior,middle,clock,draw);
+            check(prior.continuation && prior.rewind && !again.handle && !count &&
+                  again.sync.releases==1 && middle.size()==1 && !value(label+24));
+            middle.commit();
+            check(value(label+24)==9 && value(label)==tick && value(label+8)==7);
+        }
+        if (prefix==base+0x3200) {
+            const auto relay=prefix+0x200;
+            const std::array<uint32_t,6> idle{0xc0005900,0,0xc0023f00,0,0,0x2f300000};
+            store(relay,idle);
+            reject_tail(std::array<uint32_t,8>{0xc0001000,0,0xc0005900,0,0xc0023f00,0,0,0x2f300000});
+            // A bare terminal cannot hide work in a newly linked parent.
+            for (auto packet : {0xc0004600u,0xc0001300u})
+                reject_tail(std::array<uint32_t,6>{packet,0x407,0xc0023f00,lo(relay),hi(relay),0x2f300006});
+            store(park.rewind+8,jump(relay,idle.size()));
+            store(park.rewind+4,0x80000000u);
+            prior=resume_scoped_chain(engine,mappings,park,capture,descriptor);
+            check(prior.continuation && prior.rewind==relay);
+            auto unexpected=[](auto&&...) -> uint64_t { throw std::logic_error("unexpected_relay_effect"); };
+            const auto before=snapshot();
+            // Even an empty journal must recheck its command snapshot.
+            ScopedWriteSet stale(engine,mappings,capture,descriptor);
+            stage_scoped_chain(capture,prior,stale,unexpected,unexpected,unexpected);
+            store(relay+8,jump(target,4));
+            try { stale.commit(); throw std::logic_error("accepted_stale_relay"); }
+            catch (const std::runtime_error& e) { check(std::string_view(e.what())=="stale_scoped_commands"); }
+            store(relay,idle);
+            ScopedWriteSet empty(engine,mappings,capture,descriptor);
+            const auto idle_result=stage_scoped_chain(capture,prior,empty,unexpected,unexpected,unexpected);
+            check(!idle_result.handle && !idle_result.sync.releases && !idle_result.sync.acquires &&
+                  !idle_result.sync.waits && !idle_result.sync.interrupt && !empty.size());
+            empty.commit();
+            check(snapshot()==before && !scoped_rewind_ready(engine,mappings,prior,capture));
+            // A released relay cannot jump outside its owners or back
+            // into the initial segment, even with a shorter extent.
+            for (auto invalid : {jump(slot,4),jump(prefix,24)}) {
+                store(relay+8,invalid);
+                store(relay+4,0x80000000u);
+                auto input=capture;
+                try {
+                    resume_scoped_chain(engine,mappings,prior,input,descriptor);
+                    throw std::logic_error("accepted_invalid_relay_target");
+                } catch (const std::runtime_error& e) {
+                    check(std::string_view(e.what())=="invalid_scoped_rewind" && input==capture);
+                }
+            }
+            store(relay,idle);
+        }
+        const std::array<uint32_t,17> finish{
+            0xc0012d00,3,2,0xc004105c,5,1,1,9,0,
+            0xc0064900,0x528,0x40010000,lo(label+16),hi(label+16),11,0,0};
+        store(target,finish);
+        store(prior.rewind+8,jump(target,finish.size()));
+        check(!scoped_rewind_ready(engine,mappings,prior,capture));
+        store(prior.rewind+4,0x80000000u);
+        check(scoped_rewind_ready(engine,mappings,prior,capture));
+        const auto next=resume_scoped_chain(engine,mappings,prior,capture,descriptor);
+        ScopedWriteSet final(engine,mappings,capture,descriptor);
+        const auto frame=stage_scoped_chain(capture,next,final,clock,draw);
+        check(next.continuation && count==1 && clocks==1 && frame.handle==5 &&
+              frame.sync.releases==1 && final.size()==1 && !value(label+16));
+        final.commit();
+        check(value(label)==tick && value(label+8)==7 && value(label+16)==11);
+    }
 }
 }

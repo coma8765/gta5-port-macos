@@ -141,6 +141,7 @@ struct ScopedChainState {
     gpu::DrawState indices;
     uint64_t last_target{}, render_target{};
     uint32_t render_handle{}, render_index{};
+    bool draw_seen{}; // Includes validated inactive indirect draws across REWIND.
     size_t remaining = gpu::max_submission_bytes;
     size_t tables{};
     // The chain parser allows 64 draws of up to 64 MiB each. Preserve

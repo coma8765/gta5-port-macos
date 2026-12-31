@@ -5,6 +5,7 @@
 #include "scoped_graphics.hpp"
 #include "scoped_gpu_failure.hpp"
 
+#include <algorithm>
 #include <map>
 
 namespace ps5::runtime::live_profile {
@@ -17,7 +18,7 @@ template<class Wait = std::nullptr_t>
 inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& capture,
         const ScopedCommandChain& chain, ScopedWriteSet& journal, auto&& clock_ticks, auto&& draw,
         Wait render_wait = nullptr, const ScopedChainCompute* compute = nullptr,
-        ScopedWaveCache* wave_cache = nullptr) {
+        ScopedWaveCache* wave_cache = nullptr, bool draw_seen = false) {
     const auto terminal = std::span<const uint32_t>(capture.commands.words);
     auto words = terminal;
     const gpu::WordBuffer* parent_segment = nullptr;
@@ -151,13 +152,11 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         // A later wait must be proven by a new release after the dispatch.
         labels.clear();
     }
+    std::span<const uint32_t> wait;
     if (!words.empty() && words[0] == 0xc0021018) {
         require(words.size() >= 4 && words[1] && !words[3]);
         if constexpr (std::is_same_v<Wait, std::nullptr_t>) require(false);
-        else {
-            try { render_wait(words[1], words[2]); }
-            catch (...) { trace(__LINE__); throw; }
-        }
+        wait = words.first(4);
         ++result.sync.waits;
         words = words.subspan(4);
         barriers();
@@ -184,8 +183,18 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         draws.push_back({effects.size(), start.first(start.size() - words.size())});
         barriers();
     }
-    require(!draws.empty() || (chain.continuation && !inherited_base && !inherited_offset &&
-            !inherited_indices.base && !inherited_indices.capacity && !inherited_indices.type));
+    if (draws.empty()) {
+        require(!inherited_base && !inherited_offset && !inherited_indices.base &&
+                !inherited_indices.capacity && !inherited_indices.type);
+        // AnyPS5 Submission.cpp copyLink parks at REWIND even before the
+        // first draw. A released jump can lead straight to another
+        // REWIND. Such a relay has only jumps in its parents and the
+        // exact six-word tail checked below, without even NOP padding.
+        const bool relay = chain.continuation && terminal.size() == 6 &&
+            std::ranges::all_of(chain.parents, [](const auto& p) { return p.words.size() == 4; });
+        require((chain.continuation && draw_seen) ||
+                (chain.rewind && !compute && !result.sync.waits && (!effects.empty() || relay)));
+    }
     if (chain.rewind) {
         while (words.size() >= 2 && words[0] == 0xc0001000 && !words[1]) words = words.subspan(2);
         require(words.size() == 6 && words[0] == 0xc0005900 && !(words[1] & 0x7fffffffu) &&
@@ -202,6 +211,13 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         require(words.empty() && effects.size() > before_flip);
     }
 
+    // Do not reserve a render target for a rejected synchronization prefix.
+    if constexpr (!std::is_same_v<Wait, std::nullptr_t>) {
+        if (!wait.empty()) {
+            try { render_wait(wait[1], wait[2]); }
+            catch (...) { words = wait; trace(__LINE__); throw; }
+        }
+    }
     auto stage = [&](const SyncStep& step) {
         const auto value = step.timestamp ? uint64_t(clock_ticks()) : step.value;
         const auto bytes = std::bit_cast<std::array<uint8_t, 8>>(value);
