@@ -1,11 +1,12 @@
 #include "services/scoped_time.hpp"
 
 #include <cstring>
+#include <string>
 
 using namespace ps5;
 namespace {
-void check(bool ok) {
-    if (!ok) throw std::runtime_error("scoped_time_test_failed");
+void check(bool ok, int line = __builtin_LINE()) {
+    if (!ok) throw std::runtime_error("scoped_time_test_failed line " + std::to_string(line));
 }
 
 struct Memory final : cpu::GuestMemory {
@@ -87,10 +88,18 @@ int main() {
         m.bytes[error] = 7;
     };
     prepare({60, -1, 24, 28, 13, 99, 55, 77, 1});
+    // The caller keeps its timestamp beside the aligned calendar, then
+    // compares it with mktime's result to find a UTC offset.
+    check(m.write(arg + 40, std::bit_cast<std::array<uint8_t, 8>>(int64_t{951782400})) == cpu::CopyResult::ok);
+    const auto before_make = m.bytes;
     check(call(make, arg, child_fs) == 951782400 && m.load<Fields>(arg) == leap);
-    const auto zone = m.load<uint64_t>(arg + 48);
-    check(zone == child_fs + 0xff8 && !m.load<int64_t>(arg + 40) && m.bytes[arg + 56] == 0xff);
-    check(m.load<std::array<char, 4>>(zone) == std::array<char, 4>{'U','T','C',0});
+    check(m.load<int64_t>(arg + 40) == 951782400);
+    for (size_t i = sizeof(Fields); i <= 56; ++i) check(m.bytes[arg + i] == before_make[arg + i]);
+    check(m.load<Fields>(c) == leap && m.load<uint64_t>(c + 48) == c + 56);
+    // A nine-field object at the end of a mapping must need no extra storage.
+    const auto end = m.bytes.size() - sizeof(Fields);
+    check(m.write(end, std::bit_cast<std::array<uint8_t, 36>>(leap)) == cpu::CopyResult::ok);
+    check(call(make, end) == 951782400 && m.load<Fields>(end) == leap && m.load<uint32_t>(error) == 7);
     check(call(make, b) == 0 && m.load<Fields>(b) == epoch && m.load<uint64_t>(b + 48) == b + 56);
     prepare({-1, 0, 0, 32, -1, 70, 0, 0, -1});
     check(call(make, arg) == UINT64_MAX && m.load<Fields>(arg) == prior && m.load<uint32_t>(error) == 7);
@@ -99,6 +108,7 @@ int main() {
     const auto overflow = m.bytes;
     check(call(make, arg) == UINT64_MAX && overflow == m.bytes);
     prepare(epoch);
+    const auto zone = child_fs + 0xff8;
     m.bytes[zone] = 'X';
     auto failed = [&](uint64_t input, uint64_t deny) {
         m.bytes[error] = 7;
@@ -110,7 +120,10 @@ int main() {
     };
     failed(0, UINT64_MAX);
     failed(UINT64_MAX - 10, UINT64_MAX);
-    failed(zone - 48, UINT64_MAX);
-    failed(arg, zone);
+    failed(end + 1, UINT64_MAX);
+    failed(zone - 32, UINT64_MAX);
+    m.denied = zone;
+    check(call(make, arg, child_fs) == 0 && m.bytes[zone] == 'X');
+    m.denied = UINT64_MAX;
     failed(arg, arg);
 }
