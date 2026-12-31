@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native
 from arm_native import candidates, continuations, emit, inventory
 from native_warm import StartupText
+from arm_pointers import Callback
 from arm_static import discover
 from audit_static_candidates import audit
 import arm_prebuild
@@ -54,6 +55,69 @@ class StaticProgram(unittest.TestCase):
             pc = row['pc']
             self.assertNotIn(pc+1, blocks)
             self.assertIn(pc + len(row['hex'])//2 - 1, blocks)
+
+    def test_provider_snapshot_counts(self):
+        data = b'\x90' * 8191 + b'\xc3'
+        for roots, expected in [(None, [128]), ([], [128]), ('callback', [128]),
+                                ([(0, 'entry')], [128]),
+                                ([(len(data), 'outside')], [128]),
+                                ([(0, 'extra')], [128, 128]), ([(3, 'late')], [128, 129])]:
+            with self.subTest(roots=roots):
+                snapshots, rounds = [], []
+
+                def record(frame, event, result):
+                    if event == 'return' and frame.f_code.co_name == 'snapshot':
+                        snapshots.append((len(result), sum(len(r['hex']) for r in result)))
+
+                def provider(data, base, rows):
+                    rounds.append(len(rows))
+                    if roots == 'callback':
+                        rows.callbacks[0].add(Callback('qsort', 0, 1))
+                        return []
+                    return roots
+
+                previous = sys.getprofile()
+                try:
+                    sys.setprofile(record)
+                    rows = discover(data, BASE, BASE, providers=() if roots is None else (provider,))
+                finally:
+                    sys.setprofile(previous)
+                self.assertEqual(snapshots, [(n, 16384) for n in expected])
+                self.assertEqual(rounds, [] if roots is None else expected)
+                self.assertEqual(''.join(r['hex'] for r in rows), data.hex())
+                if roots == 'callback':
+                    self.assertEqual(rows[0]['callbacks'], (Callback('qsort', 0, 1),))
+                if roots == [(0, 'extra')]:
+                    self.assertEqual(rows[0]['sources'], ('entry', 'extra'))
+                if roots == [(3, 'late')]:
+                    self.assertEqual([r['pc']-BASE for r in rows[:3]], [0, 3, 67])
+
+    def test_only_converged_callback_facts_survive(self):
+        for roots, rounds in [([], 1), ([(1, 'invalid')], 1), ([(0, 'extra')], 2)]:
+            seen = []
+
+            def provider(data, base, rows):
+                fact = Callback('qsort', 0, len(seen))
+                seen.append(fact)
+                rows.callbacks[0].add(fact)
+                return roots
+
+            stats = {}
+            rows = self.rows('c3 0f', providers=[provider], stats=stats)
+            self.assertEqual(len(seen), rounds)
+            self.assertEqual(rows[0]['callbacks'], (seen[-1],))
+            self.assertEqual(stats['invalid'], int(roots == [(1, 'invalid')]))
+
+    def test_provider_caps_discard_callback_facts(self):
+        def provider(data, base, rows):
+            rows.callbacks[0].add(Callback('qsort', 0, 1))
+            return [(len(rows), 'next')]
+
+        for limit, count in [(1, 1), (2, 2), (None, 9)]:
+            stats = {}
+            rows = self.rows('c3 ' * 10, limit=limit, providers=[provider], stats=stats)
+            self.assertEqual((len(rows), stats['decoded'], stats['capped']), (count, count, 1))
+            self.assertNotIn('callbacks', rows[0])
 
     def test_providers_share_reachable_snapshot(self):
         image = bytes.fromhex('90 90 c3 cc ff e0 cc 31 c0 c3')

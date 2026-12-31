@@ -203,14 +203,22 @@ def discover(data, base, entry, limit=None, *, stats=None, seeds=(), providers=(
                 roots.add((offset, source))
         # Exhaust the mandatory paths first. A later optional start must
         # never reserve an interior byte ahead of an established instruction.
+        changed = False
         for offset, source in sorted(roots):
             if mark[offset] in (interior, invalid):
                 counts['skipped'] += 1
                 continue
-            follow(base + offset, source)
+            pc = base + offset
+            # Existing roots have already drained. A new source alone can
+            # change a row, even when no new instructions are decoded.
+            if source in leaders.get(pc, ()):
+                continue
+            changed = True
+            follow(pc, source)
             drain(optional=True)
             if counts['capped']:
                 break
+        return changed
 
     providers = tuple(providers)
     with _reader(data, base) as read:
@@ -227,17 +235,20 @@ def discover(data, base, entry, limit=None, *, stats=None, seeds=(), providers=(
             hints = (MappingProxyType(dict(r, branch=branches.get(r['pc'] + len(r['hex']) // 2)))
                      for r in rows)
             view = _ProviderRows(hints, compatible)
-            extend((provider(data, base, view) for provider in providers), MAX_PROVIDER_PROPOSALS)
-            updated = snapshot()
-            if rows == updated:
-                # A late predecessor can split the row that supplied an argument.
-                # Only retain proofs from the stable pass, on accepted starts.
-                if view.callbacks and not counts['capped']:
-                    for row in rows:
-                        if facts := view.callbacks.get(row['pc'] - base):
-                            row['callbacks'] = tuple(sorted(facts))
-                break
-            rows = updated
+            batches = (provider(data, base, view) for provider in providers)
+            if extend(batches, MAX_PROVIDER_PROPOSALS):
+                # A new root can fail to decode and leave the rows unchanged.
+                updated = snapshot()
+                if rows != updated:
+                    rows = updated
+                    continue
+            # A late predecessor can split the row that supplied an argument.
+            # Only retain proofs from the stable pass, on accepted starts.
+            if view.callbacks and not counts['capped']:
+                for row in rows:
+                    if facts := view.callbacks.get(row['pc'] - base):
+                        row['callbacks'] = tuple(sorted(facts))
+            break
         else:
             counts['capped'] = 1
     if stats is not None:
