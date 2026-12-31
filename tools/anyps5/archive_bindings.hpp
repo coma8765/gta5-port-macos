@@ -46,6 +46,20 @@ struct MetalStage {
     unsigned user_words{}, user_slot{}; // unmodified pixel user-data prefix
 };
 
+// RSRC2 describes the entire initialized bank, including descriptors.
+// Only the prefix referenced directly by the pixel function goes to Metal.
+inline std::span<const uint32_t> pixel_user_prefix(const MetalStage& ps, uint32_t rsrc2,
+                                                  std::span<const uint32_t> user, size_t offset) {
+    const unsigned count = ((rsrc2 >> 1) & 31) | ((rsrc2 >> 22) & 32);
+    if (count > 32 || user.size() != count || ps.user_words > count ||
+        (ps.m0 != 128 && ps.m0 != count))
+        throw ps5::gpu::Error{"unsupported_pixel_inputs", offset};
+    if (ps.user_words && (ps.user_slot >= 31 ||
+        std::ranges::find(ps.reads, ps.user_slot, &Read::slot) != ps.reads.end()))
+        throw ps5::gpu::Error{"invalid_pixel_user_slot", offset};
+    return user.first(ps.user_words);
+}
+
 // Symbolic scalar memory for immediate-offset SMEM instructions. The stage
 // validates instruction encoding and calls wait() only on LGKMCNT(0).
 class ScalarMemory {

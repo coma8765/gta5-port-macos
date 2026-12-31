@@ -1,4 +1,5 @@
 #include "archive_bindings.hpp"
+#include "archive_sample_view_test.hpp"
 #include <array>
 #include <iostream>
 #include <stdexcept>
@@ -75,6 +76,7 @@ static void indirect_loads() {
 }
 
 int main() try {
+    check_pixel_bindings();
     indirect_loads();
     constexpr Address base = 0x1200001000;
     constexpr std::array<Word, 8> users{0x1000, 0x100012, 8, 0x4dfac,

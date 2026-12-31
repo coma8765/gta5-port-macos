@@ -2,9 +2,9 @@
 #include "archive_replay.hpp"
 #include "archive_vertex.hpp"
 #include "archive_pixel.hpp"
+#include "archive_sample_view.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "gpu/submission.hpp"
-#include "gpu/image_view.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -83,13 +83,9 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
         if (draw.require(0xa1b3) != mask || draw.require(0xa1b4) != mask)
             throw Error{"unsupported_pixel_inputs", draw.offset};
     }
-    if (ps.m0 != 128 || ps.user_words) {
-        const auto rsrc = draw.require(0x2c0b);
-        const auto count = ((rsrc >> 1) & 31) | ((rsrc >> 22) & 32);
-        if (count > 32 || ps.user_words > count || pixel_user.size() != count ||
-            (ps.m0 != 128 && ps.m0 != count))
-            throw Error{"unsupported_pixel_inputs", draw.offset};
-    }
+    std::span<const Word> prefix;
+    if (ps.m0 != 128 || ps.user_words)
+        prefix = pixel_user_prefix(ps, draw.require(0x2c0b), pixel_user, draw.offset);
     if (ps.m0 != 128) {
         const auto attrs = draw.require(0xa1b6);
         for (unsigned i = 0; i < ps.varyings.size(); ++i) {
@@ -101,14 +97,9 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
     }
     const auto vertex_buffers = archive_graphics::bind(vs.reads, vertex_user, memory);
     const auto pixel_buffers = archive_graphics::bind(ps.reads, pixel_user, memory);
-    std::vector<ImageView> images;
-    for (const auto& sample : ps.samples) {
-        // The archive uploader currently constructs only 2D textures.
-        if (sample.volume) throw Error{"unsupported_volume_binding", draw.offset};
-        const auto image = descriptor<8>(sample.image, ps.reads, pixel_buffers, pixel_user);
-        const auto sampler = descriptor<4>(sample.sampler, ps.reads, pixel_buffers, pixel_user);
-        images.push_back(resolve_image(image, sampler, memory));
-    }
+    std::vector<SampleView> images;
+    for (const auto& sample : ps.samples)
+        images.push_back(resolve_sample(sample, ps.reads, pixel_buffers, pixel_user, memory));
     @autoreleasepool {
         auto device = MTLCreateSystemDefaultDevice();
         if (!device) throw Error{"metal_unavailable", draw.offset};
@@ -141,8 +132,8 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
             if (!buffer) throw Error{"graphics_buffer", draw.offset};
             [encoder setVertexBuffer:buffer offset:0 atIndex:slot];
         }
-        if (ps.user_words)
-            [encoder setFragmentBytes:pixel_user.data() length:sizeof(Word)*ps.user_words atIndex:ps.user_slot];
+        if (!prefix.empty())
+            [encoder setFragmentBytes:prefix.data() length:prefix.size_bytes() atIndex:ps.user_slot];
         for (const auto& [slot, bytes] : pixel_buffers) {
             // Small read-only bindings fit in the command itself. No staging
             // blit or private copy of the full guest descriptor allocation.
@@ -156,9 +147,14 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
             }
         }
         for (size_t slot = 0; slot < images.size(); ++slot) {
-            const auto& view = images[slot];
+            const auto& view = images[slot].image;
+            const bool volume = ps.samples[slot].volume;
             auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                         width:view.width height:view.height mipmapped:NO];
+            if (volume) {
+                desc.textureType = MTLTextureType3D;
+                desc.depth = images[slot].depth;
+            }
             desc.storageMode = MTLStorageModeShared;
             desc.usage = MTLTextureUsageShaderRead;
             auto texture = [device newTextureWithDescriptor:desc];
@@ -166,10 +162,17 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
             state.normalizedCoordinates = YES;
             state.minFilter = state.magFilter = MTLSamplerMinMagFilterNearest;
             state.sAddressMode = state.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            if (volume) state.rAddressMode = MTLSamplerAddressModeClampToEdge;
             auto sampler = [device newSamplerStateWithDescriptor:state];
             if (!texture || !sampler) throw Error{"graphics_texture", draw.offset};
-            [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
-                         withBytes:view.bytes.data() bytesPerRow:view.row_bytes];
+            if (volume) {
+                [texture replaceRegion:MTLRegionMake3D(0,0,0,view.width,view.height,images[slot].depth)
+                           mipmapLevel:0 slice:0 withBytes:view.bytes.data()
+                           bytesPerRow:view.row_bytes bytesPerImage:images[slot].slice_bytes()];
+            } else {
+                [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
+                             withBytes:view.bytes.data() bytesPerRow:view.row_bytes];
+            }
             [encoder setFragmentTexture:texture atIndex:slot];
             [encoder setFragmentSamplerState:sampler atIndex:slot];
         }
