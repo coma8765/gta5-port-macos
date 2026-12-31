@@ -28,6 +28,8 @@ class ScopedSignal {
         Context snapshot;
     };
     std::map<unsigned, Frame> frames;
+    struct Pending { uint64_t fs, handler; };
+    std::map<unsigned, Pending> pending;
 
     // AnyPS5 7251c7a8 System/include/UserContext.hpp. Supply the service
     // ABI state and preserved GPRs only. No FP image, no guest redirection.
@@ -61,8 +63,23 @@ public:
             throw std::runtime_error("invalid_guest_signal_stub");
         engine.write(stub, code);
     }
-    bool active() const { return !frames.empty(); }
-    bool active(unsigned id) const { return frames.contains(id); }
+    bool active() const { return !frames.empty() || !pending.empty(); }
+    bool active(unsigned id) const { return frames.contains(id) || pending.contains(id); }
+
+    // A runnable worker has no saved service frame. Coalesce signal 30 until
+    // that worker parks, then use the same checked frame as a parked target.
+    void request(unsigned id, uint64_t fs, uint64_t handler, bool runnable, auto&& deliver) {
+        if (active(id)) return;
+        if (runnable) pending.emplace(id, Pending{fs, handler});
+        else deliver(handler);
+    }
+    void parked(unsigned id, uint64_t fs, auto&& deliver) {
+        const auto it = pending.find(id);
+        if (it == pending.end()) return;
+        if (it->second.fs != fs) throw std::runtime_error("invalid_guest_signal_owner");
+        deliver(it->second.handler);
+        pending.erase(it);
+    }
     bool accepts(unsigned id, const cpu::Registers& r, uint64_t caller) const {
         auto it = frames.find(id);
         return it != frames.end() && it->second.sp - depth == r.rsp &&
@@ -71,7 +88,10 @@ public:
     void enter(cpu::Engine& engine, unsigned id, const cpu::Registers& r, uint64_t caller,
                uint64_t bottom, uint64_t top, uint64_t stub, uint64_t target) {
         auto& memory = engine.memory();
-        if (active(id) || !target || !caller || r.rsp % 16 != 8 || r.rsp < bottom ||
+        if (const auto it = pending.find(id); it != pending.end() &&
+            (it->second.fs != r.fs || it->second.handler != target))
+            throw std::runtime_error("invalid_guest_signal_owner");
+        if (frames.contains(id) || !target || !caller || r.rsp % 16 != 8 || r.rsp < bottom ||
             r.rsp - bottom < depth || r.rsp >= top || top - r.rsp < 8 || read(memory, r.rsp) != caller)
             throw std::runtime_error("invalid_guest_signal_entry");
         Frame frame{r.rsp, r.fs, caller, stub, &memory, snapshot(r, engine.jump_state(id))};
