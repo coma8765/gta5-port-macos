@@ -67,8 +67,8 @@ def run(tool, root):
     env.pop(PIN, None)
     image = root / "main"
 
-    def invoke(directory, error=None):
-        result = subprocess.run([tool, folder, image, "--libraries", directory],
+    def invoke(directory, error=None, *, selection=folder):
+        result = subprocess.run([tool, selection, image, "--libraries", directory],
                                 capture_output=True, text=True, env=env, timeout=10)
         if error:
             assert result.returncode == 1 and not result.stdout and not image.exists(), result
@@ -111,6 +111,27 @@ def run(tool, root):
     (folder / "guest.prx").write_bytes(library())
     invoke(root / "ambiguous", "unverified_application_library")
     assert not (root / "ambiguous").exists()
+
+    # A split installation can contain an asset copy of the same library.
+    # The worker identity must use the executable copy, even if both qualify.
+    split = root / "split"
+    app, source = split / "app0", split / "source"
+    (app / "sce_sys").mkdir(parents=True)
+    (app / "sce_sys/param.json").write_text("{}")
+    (source / "sce_module").mkdir(parents=True)
+    (source / "eboot.bin").write_bytes((folder / "eboot.bin").read_bytes())
+    asset = app / "Media/Modules/guest.prx"
+    asset.parent.mkdir(parents=True)
+    asset.write_bytes(library())
+    executable = source / "Media/Modules/guest.prx"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(library(init=False))
+    manifest = invoke(root / "split-libraries", selection=split)
+    assert manifest["libraries"] == [
+        {"index": 1, "base": base, "entry": base + 1,
+         "sha256": hashlib.sha256(executable.read_bytes()).hexdigest()}]
+    executable.write_bytes(b"unverified")
+    invoke(root / "invalid-source", "unverified_application_library", selection=split)
 
 
 if __name__ == "__main__":

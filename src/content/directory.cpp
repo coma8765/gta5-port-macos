@@ -83,6 +83,14 @@ int child(int dir, const std::string& name) {
     return openat(dir, name.c_str(), flags);
 }
 
+// macOS may silently case-fold a direct openat lookup.
+bool descend_exact(Handle& file, const std::string& name) {
+    auto entries = names(file.fd);
+    if (!std::binary_search(entries.begin(), entries.end(), name)) return false;
+    file.descend(child(file.fd, name));
+    return true;
+}
+
 bool same_file(const struct stat& initial, const struct stat& current) {
     auto same = [](timespec a, timespec b) {
         return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
@@ -122,8 +130,7 @@ class Directory final : public Tree {
     Handle root;
     std::optional<Handle> modules, lower;
 
-    // A split install exports exactly two names from source. Never fall
-    // back to the other directory if a lookup fails.
+    // Only these root entries are supplied exclusively by source.
     static bool from_source(std::string_view path) {
         auto name = path.substr(0, path.find('/'));
         return name == "eboot.bin" || name == "sce_module";
@@ -132,9 +139,34 @@ class Directory final : public Tree {
         return modules && from_source(path) ? modules->fd : root.fd;
     }
 
+    // app0 defines the visible names. A matching application library takes
+    // its bytes from source, with the same exact-name checks as an asset.
+    // Scan the source directory at most once per listing.
+    struct SplitLibraries {
+        std::optional<Handle> dir;
+        std::vector<std::string> files;
+
+        void select(int source, std::string_view parent, Handle& file, Entry& item) {
+            if ((parent != "Media/Modules" && parent != "Media/Plugins") ||
+                item.directory || item.name.size() <= 4 || !item.name.ends_with(".prx"))
+                return;
+            if (!dir) {
+                dir.emplace(dup(source));
+                const std::string folder(parent.substr(parent.find('/') + 1));
+                if (descend_exact(*dir, "Media") && descend_exact(*dir, folder))
+                    files = names(dir->fd);
+            }
+            if (!std::binary_search(files.begin(), files.end(), item.name)) return;
+            file.descend(child(dir->fd, item.name));
+            item = attributes(file.fd, std::move(item.name));
+            if (item.directory) throw std::runtime_error("not_regular_file");
+        }
+    };
+
     std::optional<Entry> resolve(Handle& file, std::string_view path,
                                  std::optional<Handle>* inherited = nullptr) const {
         detail::validate(path);
+        const auto parent = path.substr(0, path.rfind('/'));
         std::optional<Handle> app;
         if (lower) app.emplace(dup(lower->fd));
         std::string name;
@@ -153,18 +185,15 @@ class Directory final : public Tree {
                     app->descend(child(location.lower, name));
                     if (!attributes(app->fd, name).directory) app.reset();
                 } else app.reset();
-            } else {
-                // macOS may silently case-fold a direct openat lookup.
-                auto entries = names(file.fd);
-                if (!std::binary_search(entries.begin(), entries.end(), name)) return {};
-                file.descend(child(file.fd, name));
-            }
+            } else if (!descend_exact(file, name)) return {};
             if (slash == path.npos) break;
             if (lower && !attributes(file.fd, name).directory) return {};
             path.remove_prefix(slash + 1);
         }
         if (inherited && app) inherited->emplace(dup(app->fd));
-        return attributes(file.fd, name);
+        auto item = attributes(file.fd, name);
+        if (modules) SplitLibraries{}.select(modules->fd, parent, file, item);
+        return item;
     }
 
 public:
@@ -244,11 +273,14 @@ public:
             }
             return entries;
         }
+        SplitLibraries libraries;
         for (const auto& name : names(dir.fd)) {
             if (modules && path.empty() && from_source(detail::fold(name)))
                 throw std::runtime_error("duplicate_name");
             Handle file(child(dir.fd, name));
-            entries.push_back(attributes(file.fd, name));
+            auto item = attributes(file.fd, name);
+            if (modules) libraries.select(modules->fd, path, file, item);
+            entries.push_back(std::move(item));
         }
         if (modules && path.empty()) {
             for (auto name : {"eboot.bin", "sce_module"})
