@@ -84,7 +84,6 @@ void check_transfer(bool copy) {
     if (copy) {
         reject(9, 8, 8, "memcpy_overlap");
         reject(8, 9, 8, "memcpy_overlap");
-        reject(8, 8, 8, "memcpy_overlap");
     }
     require(!memory.reads && !memory.writes, "unnecessary guest access");
     for (uint64_t src : std::array<uint64_t, 3>{0, 57, UINT64_MAX - 2})
@@ -92,9 +91,11 @@ void check_transfer(bool copy) {
     require(!memory.writes, "write after failed read");
     for (uint64_t dst : std::array<uint64_t, 3>{0, 49, UINT64_MAX - 2})
         reject(dst, 16, 8, copy ? "memcpy_write_denied" : "memmove_write_denied");
+    reject(57, 57, 8, copy ? "memcpy_read_denied" : "memmove_read_denied");
+    reject(49, 49, 8, copy ? "memcpy_write_denied" : "memmove_write_denied");
 
     for (unsigned dst : {8, 9, 16, 23, 24, 48}) {
-        if (copy && dst > 8 && dst < 24) continue;
+        if (copy && dst != 16 && dst > 8 && dst < 24) continue;
         auto expected = original;
         std::memmove(expected.data() + dst, expected.data() + 16, 8);
         memory.bytes = original;
@@ -137,6 +138,9 @@ void check_bulk_copy(size_t length) {
     reject(dst, src + 2, length, "memcpy_read_denied"); // last byte unmapped
     require(!memory.writes, "bulk write after failed read");
     reject(dst + 1, src, length, "memcpy_write_denied"); // last byte protected
+    reject(src, src, length, "memcpy_write_denied");
+    require(guest_bulk_memcpy(memory, dst, dst, length) == dst && memory.bytes == expected,
+            "bulk self-copy changed memory");
 
     memory.reads = memory.writes = 0;
     std::copy_n(expected.data() + src, length, expected.data() + dst);

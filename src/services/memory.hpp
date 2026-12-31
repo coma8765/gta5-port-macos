@@ -33,8 +33,9 @@ inline uint64_t transfer(cpu::GuestMemory& memory, uint64_t dst, uint64_t src, u
     const bool copy = operation != Transfer::move;
     const uint64_t limit = operation == Transfer::bulk_copy ? 2 * 1024 * 1024 : 1024 * 1024;
     if (length > limit) throw std::runtime_error(copy ? "memcpy_limit" : "memmove_limit");
-    // Check overlap without forming a potentially wrapping end address.
-    if (copy && (dst > src ? dst - src : src - dst) < length)
+    // Exact self-copies still validate both accesses. Reject partial overlap
+    // without forming a potentially wrapping end address.
+    if (copy && dst != src && (dst > src ? dst - src : src - dst) < length)
         throw std::runtime_error("memcpy_overlap");
 
     // Snapshot first for both directions of overlap. GuestMemory validates
