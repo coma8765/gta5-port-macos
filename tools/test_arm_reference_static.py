@@ -53,6 +53,13 @@ class StaticReference(unittest.TestCase):
         self.assertEqual(ref.compare(self.options)['status'], 'match')
         with self.assertRaises(FileExistsError):
             self.record(self.left)
+        for name in ('spans.bin', 'span_data.s'):
+            path = self.root / name
+            data = path.read_bytes()
+            path.write_bytes(data[:-1])
+            with self.assertRaisesRegex(ref.Difference, 'retained span'):
+                self.record(self.root / ('corrupt-' + name), self.root)
+            path.write_bytes(data)
         owner = self.root / 'program.hpp'
         owner.write_text(owner.read_text().replace('  {0x', '  {0y', 1))
         with self.assertRaisesRegex(ref.Difference, 'retained owner'):
