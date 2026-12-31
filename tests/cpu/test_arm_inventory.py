@@ -1,5 +1,7 @@
 """Synthetic inventory records, no guest inputs."""
+from importlib.util import find_spec
 from pathlib import Path
+from random import Random
 import sys
 import unittest
 
@@ -28,6 +30,74 @@ ARM_GRAPH_ACCESS {seq} 3 object 1 8
 ARM_CHECK_NS {seq} 22 23
 ARM_ARENA_ACTIVITY {seq} maps=1 unmaps=0 rollbacks=0 protects=0 fences={seq} releases=0 watches=0 write_ranges=0 read_ranges=0
 """
+
+
+@unittest.skipUnless(find_spec('capstone'), 'native inventory requires Capstone')
+class InstructionBoundaries(unittest.TestCase):
+    def test_byte_oracle(self):
+        from arm_native import ordered_sites
+
+        def check(sizes, targets):
+            overlap = any(pc+j in sizes or pc+j in targets
+                          for pc, size in sizes.items() for j in range(1, size))
+            if overlap:
+                with self.assertRaisesRegex(ValueError, '^overlapping instructions$'):
+                    ordered_sites(sizes, targets)
+            else:
+                self.assertEqual(ordered_sites(sizes, targets), sorted(sizes))
+
+        far = 1 << 46
+        sizes = {far: 15, 101: 1, 100: 1, 102: 15}
+        check(sizes, {0, 100, 101, 102, 117, 119, far, far+15, far+99})
+        for offset in range(1, 15):
+            check(sizes, {far+offset})
+            check({**sizes, 102+offset: 1}, set())
+
+        rng = Random(1732)
+        for _ in range(2048):
+            pcs = rng.sample(range(100, 356), rng.randrange(12))
+            check({pc: rng.randint(1, 15) for pc in pcs},
+                  set(rng.sample(range(80, 380), rng.randrange(12))))
+
+    def test_interior_publications_and_branches(self):
+        from arm_native import inventory
+
+        def row(pc, data):
+            return dict(pc=pc, hex=data, sources=['fixture'])
+
+        for data in ('0fa2', '0f31', '66'*7 + '0f1f840000000000'):
+            # CPUID, unsupported RDTSC and a 15-byte NOP all reserve their bytes.
+            for extra in (row(101, ''), row(98, 'eb01')):
+                with self.subTest(data=data, extra=extra), self.assertRaisesRegex(
+                        ValueError, '^overlapping instructions$'):
+                    inventory([row(100, data), extra], 2, allow_empty=True)
+        # The truncated second publication decodes nothing but still has an entry.
+        with self.assertRaisesRegex(ValueError, '^overlapping instructions$'):
+            inventory([row(100, 'b80f000000'), row(101, '0f')], 2)
+        with self.assertRaisesRegex(ValueError, '^overlapping instructions$'):
+            inventory([row(100, '6690'), row(101, '90')], 2)
+
+    def test_checked_gap_and_duplicate_output(self):
+        from arm_native import emit, inventory
+        from arm_static import discover
+
+        data = bytes.fromhex('90900fa290c3')
+        retained = {}
+        discover(data, 100, 100, instructions=retained)
+        for trained in (False, True):
+            source = dict(retired=1) if trained else dict(sources=['fixture'])
+            row = dict(pc=100, hex=data.hex(), **source)
+            rows = [dict(row, pc=101, hex='90'), row, row]
+            outputs = []
+            for instructions in (None, retained):
+                stats = {}
+                blocks, spans, observed = inventory(rows, len(rows), instructions=instructions, stats=stats)
+                self.assertEqual(stats, dict(lowered=4, cpuid=1, ud2=0, unsupported=0))
+                self.assertEqual(list(blocks), [100, 104] if trained else [100, 101, 104])
+                self.assertEqual(spans, [(100, data[:2]), (104, data[4:])])
+                self.assertEqual(observed, {100, 101})
+                outputs.append(list(emit(blocks, spans, observed)))
+            self.assertEqual(*outputs)
 
 
 class InventoryTest(unittest.TestCase):
