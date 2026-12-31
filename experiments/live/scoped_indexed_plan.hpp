@@ -44,10 +44,14 @@ namespace scoped_detail {
 // SH list. Match packet boundaries only. The planner still visits every
 // table, grid and sync unit, and the executor still checks producer ordering.
 struct DirectRun {
-    enum Flush { full, partial, buffer };
+    enum Flush { full, partial, buffer, marked };
     size_t end{};
     Flush flush{};
 };
+
+inline bool dcb_marker(std::span<const uint32_t> p) {
+    return !p.empty() && (p.front() & 0xc000ffff) == 0xc000102c;
+}
 
 inline DirectRun independent_direct_run(std::span<const uint32_t> p) {
     if (p.empty()) return {};
@@ -65,13 +69,20 @@ inline DirectRun independent_direct_run(std::span<const uint32_t> p) {
     // Two image launches can share the structural flush envelope. This
     // does not grant the buffer-store exception to the acquire requirement.
     if (p.front() == 0xc00c7600) {
-        if (launch(0xc00c7600) && take(0xc0036300) && launch(0xc00c7600))
-            return {pos,DirectRun::partial};
+        if (!launch(0xc00c7600)) return {};
+        if (take(0xc0036300))
+            return launch(0xc00c7600) ? DirectRun{pos,DirectRun::partial} : DirectRun{};
+        // A second complete user bank can reuse the same SH table.
+        // Require both events and the acquire before any further work.
+        if (launch(0xc00c7600) && dcb_marker(p.subspan(pos)))
+            return {pos,DirectRun::marked};
         return {};
     }
     // A direct launch may precede a full barrier. The opposite order
     // remains a delayed grid with its own binding proof.
     if ((p.front() != 0xc0087600 && p.front() != 0xc00e7600) || !launch(p.front())) return {};
+    if (p.front() == 0xc00e7600 && dcb_marker(p.subspan(pos)))
+        return {pos,DirectRun::marked};
     if (p.size()-pos >= 4 && p[pos] == 0xc0004600 && p[pos+2] == 0xc0004600)
         return {pos,DirectRun::full};
 
@@ -146,17 +157,23 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
     };
     // scoped_copy emits the DCB push as a NUL-terminated NOP and
     // the pop as a register tag. Only the enclosed packets order work.
-    auto marked_buffer_flush = [&](size_t relative) {
+    auto marked_flush = [&](size_t relative, bool partial) {
         const auto tail = words.subspan(at + relative);
         const size_t push = 2 + ((tail.front() >> 16) & 0x3fff);
         require(push <= tail.size() && !(tail[push-1] >> 24), relative);
-        const auto event = relative + push;
+        size_t event = relative + push;
+        auto body = tail.subspan(push);
+        if (partial) {
+            require(body.size() >= 2 && body[0] == 0xc0004600 && body[1] == 0x407, event);
+            plan.effects.push_back({SyncStep::event, at + event, 2, 0, 0x407});
+            event += 2;
+            body = body.subspan(2);
+        }
         constexpr std::array<uint32_t, 13> flush{
             0xc0004600, 0x410,
             0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x380,
             0xc0017904, 0x342, 0xc2000000};
-        require(tail.size() - push >= flush.size() &&
-                std::ranges::equal(tail.subspan(push, flush.size()), flush), event);
+        require(body.size() >= flush.size() && std::ranges::equal(body.first(flush.size()), flush), event);
         plan.effects.push_back({SyncStep::event, at + event, 2, 0, flush[1]});
         plan.effects.push_back({SyncStep::acquire, at + event + 2, 8, 0, flush[9]});
         ++plan.sync.acquires;
@@ -279,16 +296,29 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             require(p[n+1] && p[n+2] && p[n+3] && p[n+4] == 0x41, n);
             if (p[0] == 0xc0047600 || p[0] == 0xc0087600)
                 require(p[n+2] == 1 && p[n+3] == 1, n);
+            size_t consumed = n + 5;
             if (at+n+5 == run.end) {
                 if (run.flush == DirectRun::full) barrier(n+5);
                 else if (run.flush == DirectRun::partial) awaiting_flush = true;
-                else buffer_flush(n+5);
+                else if (run.flush == DirectRun::marked) {
+                    do {
+                        consumed = marked_flush(consumed, true);
+                    } while (dcb_marker(p.subspan(consumed)));
+                    // Only an immediate full replacement of the same bank
+                    // can reuse the SH table across these flushes.
+                    const auto next = p.subspan(consumed);
+                    if (p.front() == 0xc00e7600 && !next.empty() && next.front() == p.front()) {
+                        const auto following = independent_direct_run(next);
+                        if (following.flush == DirectRun::marked)
+                            run.end = at + consumed + following.end;
+                    }
+                } else buffer_flush(n+5);
             }
             order_pair();
             require(plan.dispatches.size() < gpu::max_submission_resources, n);
             plan.dispatches.push_back(at+n);
             independent_only = true;
-            at += n+5;
+            at += consumed;
             continue;
         }
         switch (p[0]) {
@@ -357,8 +387,8 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             const auto tail = p.subspan(15);
             require(!tail.empty(), 15);
             size_t consumed = 15;
-            if ((tail[0] & 0xc000ffff) == 0xc000102c) {
-                consumed = marked_buffer_flush(15);
+            if (dcb_marker(tail)) {
+                consumed = marked_flush(15, false);
             } else if (tail[0] == 0xc0036300) {
                 require(tail.size() >= 5, 15);
                 require(tail.size() >= 10 && tail[5] == 0xc0087600 && tail[6] == 0x240, 20);
