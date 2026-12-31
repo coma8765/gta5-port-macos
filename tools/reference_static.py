@@ -10,9 +10,11 @@ import gzip
 import hashlib
 from itertools import zip_longest
 import json
+import mmap
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -161,8 +163,44 @@ def snapshot(image, directory, *, main, retained=None):
     return dict(inputs=image.identity(), stats=stats, pages=pages, streams=streams)
 
 
+def check_entries(path, base, blocks, compact):
+    """Resolve each retained unsigned relocation independently of the writer."""
+    import arm_entries
+    count = sum(map(len, blocks.values()))
+    check(path.stat().st_size >= 312, 'retained entries differ')
+    with path.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as obj:
+        def require(condition):
+            check(condition, 'retained entries differ')
+
+        # Single section in the first segment, followed by build version
+        # and symbol commands. Check bounds before following any offsets.
+        data, alignment, relocs, rows = struct.unpack_from('<4I', obj, 32 + 72 + 48)
+        symbols, total, strings, length = struct.unpack_from('<4I', obj, 32 + 152 + 24 + 8)
+        require(data == 312 and alignment == 3 and rows == count and relocs == data + 16 * count)
+        require(symbols == relocs + 8 * count and strings == symbols + 16 * total and
+                strings + length == len(obj) and total > 1)
+        require(obj[:data] == arm_entries.prefix(count, total, length))
+        require(obj[strings:strings+14] == b'\0_ps5_entries\0')
+        require(struct.unpack_from('<IBBHQ', obj, symbols) == (1, 0x1f, 1, 0, 0))
+        index = 0
+        for head, seq in blocks.items():
+            for insn, *_ in seq:
+                pc, addend = struct.unpack_from('<QQ', obj, data + 16 * index)
+                offset, flags = struct.unpack_from('<II', obj, relocs + 8 * (count - index - 1))
+                ordinal = flags & 0xffffff
+                require(pc == insn.address and addend == 0 and offset == 16 * index + 8)
+                require(flags >> 24 == 0x0e and 0 < ordinal < total)
+                name, kind, section, desc, value = struct.unpack_from('<IBBHQ', obj, symbols + 16 * ordinal)
+                require((kind, section, desc, value) == (1, 0, 0, 0))
+                target = f'b{head}' if pc == head and head not in compact else f'r{base}'
+                expected = f'__ZN3ps53cpu10arm_native{len(target)}{target}ERNS1_7MachineE\0'.encode()
+                require(obj[strings+name:strings+name+len(expected)] == expected)
+                index += 1
+
+
 def check_owner(root, base, blocks, spans, compact):
     """Optional exact pin of an existing single-image control before comparing layouts."""
+    import arm_entries
     from fex_regions_aot import literal
 
     with (root / 'program.hpp').open('r') as owner:
@@ -182,13 +220,10 @@ def check_owner(root, base, blocks, spans, compact):
                 check(payload.read(len(data)) == data, 'retained span bytes differ')
             check(not payload.read(1), 'extra retained span bytes')
         expect('};')
-        expect('static constexpr Entry entries[] = {')
-        for pc, seq in blocks.items():
-            for i, *_ in seq:
-                name = f'b{pc}' if i.address == pc else f'r{base}'
-                expect(f'  {{{literal(i.address)}, {name}}},')
-        expect('};')
+        for line in arm_entries.declaration(sum(map(len, blocks.values()))).splitlines():
+            expect(line)
         check(not owner.read(1), 'unexpected retained tables')
+    check_entries(root / 'entries.o', base, blocks, compact)
     with (root / 'shared.hpp').open() as shared:
         aliases = (line for line in shared if line.startswith('inline constexpr Block '))
         for pc in sorted(compact):
@@ -239,7 +274,7 @@ def capture(args):
             manifest['images'].append(result)
         if args.retained:
             manifest['retained'] = {p.name: pre.digest(p) for p in sorted(args.retained.iterdir())
-                                    if p.suffix in ('.bin', '.hpp', '.s')}
+                                    if p.suffix in ('.bin', '.hpp', '.s') or p.name == 'entries.o'}
     with (root / 'manifest.json').open('x') as out:
         json.dump(manifest, out, indent=2)
     return summary(manifest)
