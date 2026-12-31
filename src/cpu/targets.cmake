@@ -470,6 +470,8 @@ if(PS5_FEXCORE)
             add_test(NAME cpu.native_window_replay COMMAND native_window_replay_test)
         endif()
         if(PS5_ARM_STATIC_LAUNCH OR PS5_ARM_NATIVE_FIXTURE)
+            add_test(NAME cpu.native_static_spans COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_spans.py")
             foreach(suite IN ITEMS reference_static reference_graph reference_resume replay)
                 add_test(NAME cpu.arm_${suite} COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tools/test_arm_${suite}.py")

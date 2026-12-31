@@ -390,7 +390,7 @@ class LibraryInputs(unittest.TestCase):
         self.write('image', bytes.fromhex('90 eb 00 c3'))
         self.write('1.image', bytes.fromhex('90 c3'))
         images = self.parse([dict(self.row, entry=self.row['base'])])
-        parts = arm_prebuild.generate_images(self.root / 'program.hpp', self.root / 'image',
+        parts, _ = arm_prebuild.generate_images(self.root / 'program.hpp', self.root / 'image',
                                              BASE, BASE, False, (), {}, images)
         for index, base in enumerate((BASE, images[0].base)):
             directory = self.root / str(index)

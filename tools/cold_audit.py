@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -56,18 +57,32 @@ class Audit:
             require(name not in self.artifacts)
             self.artifacts[name] = dict(origin=origin, sha256=prebuild.digest(path))
 
-    def generated(self, headers):
-        require(self.phase == 'cold')
-        # Derive the link inventory before a single compile has run. Resume
-        # tables are assembled separately from their executable handlers.
+    def generated(self, headers, assembly):
+        require(self.phase == 'cold' and headers[0] == self.stage / 'program.hpp')
+        # Reconstruct the complete private inventory, including files read
+        # through #include and .incbin. Never discover link inputs by glob.
+        require(all(h.name == 'resumes.hpp' or re.fullmatch(r'image[0-9]+[.]hpp', h.name)
+                    for h in headers[1:]))
+        expected = {*headers, self.stage / 'shared.hpp'}
+        data = []
+        for directory in dict.fromkeys(h.parent for h in headers[1:]):
+            if directory != self.stage:
+                expected.update(directory / name for name in
+                                ('program.hpp', 'shared.hpp', 'entries.inc', 'spans.inc'))
+            if directory == self.stage or (directory / 'spans.inc').stat().st_size:
+                data.append(directory / 'span_data.s')
+                expected.add(directory / 'spans.bin')
+        for header in headers[1:]:
+            if header.name == 'resumes.hpp':
+                data.append(header.with_name('resume_data.s'))
+                expected.update(header.with_name(name + '.bin') for name in ('sites', 'values', 'pages', 'chunks'))
+        require(assembly == data)
         inputs = [p for p in files(self.stage) if str(p.relative_to(self.stage)) not in self.artifacts]
-        require(all(p.suffix in ('.hpp', '.inc', '.bin', '.s') for p in inputs))
+        require(set(inputs) == expected.union(data))
         self.record('generate', inputs)
-        sources = [*headers, *(h.with_name('resume_data.s') for h in headers if h.name == 'resumes.hpp')]
+        sources = [*headers, *data]
         self.units = {p.with_suffix('.o'): p for p in sources}
-        require(len(sources) == len(self.units) and set(sources) <= set(inputs))
-        require({p for p in inputs if p.name.startswith('image') or p.name in
-                 ('resumes.hpp', 'resume_data.s')} == set(sources[1:]))
+        require(len(sources) == len(self.units))
 
     def compile(self, command, cwd):
         obj = Path(command[command.index('-o') + 1])

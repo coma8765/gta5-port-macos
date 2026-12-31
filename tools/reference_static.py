@@ -169,11 +169,18 @@ def check_owner(root, base, blocks, spans, compact):
         def expect(line):
             check(owner.readline() == line + '\n', 'retained owner differs')
         expect('#include "shared.hpp"')
-        for j, (_, data) in enumerate(spans):
-            expect(f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};')
+        symbol = f'ps5_spans_{base}'
+        size = sum(len(data) for _, data in spans)
+        expect(f'extern "C" const uint8_t {symbol}[{size}];')
+        check((root / 'span_data.s').read_text() ==
+              f'.section __DATA_CONST,__const\n.private_extern _{symbol}\n_{symbol}:\n.incbin "spans.bin"\n',
+              'retained span assembly differs')
         expect('static constexpr Span spans[] = {')
-        for j, (pc, _) in enumerate(spans):
-            expect(f'  {{{literal(pc)}, bytes_{j}}},')
+        with (root / 'spans.bin').open('rb') as payload:
+            for pc, data in spans:
+                expect(f'  {{{literal(pc)}, {{{symbol}+{payload.tell()}, {len(data)}}}}},')
+                check(payload.read(len(data)) == data, 'retained span bytes differ')
+            check(not payload.read(1), 'extra retained span bytes')
         expect('};')
         expect('static constexpr Entry entries[] = {')
         for pc, seq in blocks.items():
