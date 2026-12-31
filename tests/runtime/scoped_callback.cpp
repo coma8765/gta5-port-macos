@@ -95,13 +95,13 @@ void limits() {
     }
 }
 
-void typed_catch() {
+void typed_catch(bool empty_site) {
     using namespace runtime::live_profile;
     using services::Heap;
     constexpr uint64_t meta = entry + 8192, child = entry + 256, pad = entry + 64, trampoline = entry + 512;
     constexpr uint64_t type = meta + 512, type_slot = meta + 544, personality = meta + 552;
     constexpr uint64_t simple = meta + 64, typed = meta + 96, inner_fde = meta + 160;
-    constexpr uint64_t outer_fde = meta + 208, table = meta + 288;
+    constexpr uint64_t outer_fde = meta + 208, table = meta + 288, inner_table = meta + 320;
     auto e = cpu::unicorn();
     e->map(entry, 4096, 5);
     e->map(meta, 4096, 4);
@@ -147,13 +147,14 @@ void typed_catch() {
     bytes(typed+23, {0x1b,0x1b,12,7,8,0x90,1});
     for (bool handler : {false, true}) {
         const auto fde = handler ? outer_fde : inner_fde;
+        const bool lsda = handler || empty_site;
         dword(fde, 28);
-        dword(fde+4, fde+4-(handler ? typed : simple));
+        dword(fde+4, fde+4-(lsda ? typed : simple));
         dword(fde+8, uint32_t((handler ? entry : child)-fde-8));
         dword(fde+12, 96);
-        bytes(fde+16, {uint8_t(handler ? 4 : 0)});
-        if (handler) dword(fde+17, table-fde-17);
-        bytes(fde+(handler ? 21 : 17), {0x41,14,16,0x86,2,0x43,13,6,0x83,3});
+        bytes(fde+16, {uint8_t(lsda ? 4 : 0)});
+        if (lsda) dword(fde+17, (handler ? table : inner_table)-fde-17);
+        bytes(fde+(lsda ? 21 : 17), {0x41,14,16,0x86,2,0x43,13,6,0x83,3});
     }
     bytes(table, {0xff,0x9b,13,1,4,0,48,64,1,1,0,0});
     dword(table+12, type_slot-table-12);
@@ -174,6 +175,18 @@ void typed_catch() {
     auto find = [&](auto regs) {
         return ScopedCatchTable(image, plan, memory).find(regs, e->jump_state(thread), child+19, stack, top);
     };
+    if (empty_site) {
+        // No coverage, a real cleanup and an action with no landing pad
+        // must all stop before an otherwise valid outer catch.
+        bytes(inner_table, {0xff,0x9b,13,1,4,24,24,0,0});
+        reject("unsupported_guest_cleanup", [&] { find(r); });
+        bytes(inner_table+5, {0,48,64,0});
+        reject("unsupported_guest_cleanup", [&] { find(r); });
+        bytes(inner_table+7, {0,1});
+        reject("unsupported_guest_cleanup", [&] { find(r); });
+        // Only the explicit no-action range covers this call.
+        bytes(inner_table+7, {0,0});
+    }
     const auto selected = find(r);
     check(selected.sp == top-48 && selected.bp == top-16 && selected.bx == 42 && selected.landing == pad &&
           selected.selector == 1, "bad guest exception restore");
@@ -587,7 +600,8 @@ int main() try {
     limits();
     execute(false);
     execute(true);
-    typed_catch();
+    typed_catch(false);
+    typed_catch(true);
     signal_wait(false);
     signal_wait(true);
     signal_wait(false, true);
