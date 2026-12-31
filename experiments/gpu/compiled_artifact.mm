@@ -3473,6 +3473,10 @@ static void bind_retained_draw(id<MTLCommandQueue> queue, const RetainedIndexedD
         disjoint({address,bytes.size()});
         draw.inputs.read(address,bytes);
     };
+    if (inputs.read_vertex) inputs.read_vertex = [&](Address address, std::span<uint8_t> bytes, IndexedVertexRead role) {
+        disjoint({address,bytes.size()});
+        draw.inputs.read_vertex(address,bytes,role);
+    };
     if (inputs.dcc_sample) inputs.dcc_sample = [&] {
         auto sample = draw.inputs.dcc_sample();
         disjoint(sample.layout.color);

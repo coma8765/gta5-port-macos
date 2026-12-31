@@ -799,6 +799,38 @@ public:
         closed = false;
     }
 
+    // Only the vertex resolver may request a split input. A larger cached
+    // backing, a register table or a coincident texture is not a vertex proof.
+    void read_ordered_vertex(uint64_t address, std::span<uint8_t> data, size_t offset,
+                             gpu::IndexedVertexRead role = gpu::IndexedVertexRead::buffer) try {
+        const size_t n = data.size();
+        if (mappings.owns_virtual(address,n)) return read_ordered_image(address,data);
+        verify_owners();
+        exclude_agc_descriptor(submit_descriptor,address,n);
+        const bool matrix = role == gpu::IndexedVertexRead::matrix;
+        const auto source = matrix ? IndexedOperand::Source::split_matrix : IndexedOperand::Source::vertex_input;
+        if (closed || !address || !n || address > UINT64_MAX-n || command_alias(address,n) ||
+            (matrix && n != 64) || !indexed || !indexed->inventory.operands().contains({address,n,source}) ||
+            !engine.gpu_readable(address,n))
+            throw gpu::Error{"invalid_indexed_vertex_buffer",offset,address,n,"resource"};
+        if (!reservations || !reservations->contains(address,n))
+            throw gpu::Error{"unreserved_indexed_vertex_buffer",offset,address,n,"resource"};
+        check_dispatch_labels(address,n);
+        for (const auto& w : writes)
+            if (overlaps(address,n,w.address,w.size))
+                throw std::runtime_error("scoped_draw_read_after_write");
+
+        // verify_indexed checks every mapping's GPU read bit, full coverage
+        // and the original bytes at construction and commit. verify_owners
+        // pins that generation here. Never read a device-only target as CPU
+        // input, or combine pending writes with an old vertex snapshot.
+        const auto expected = gpu::resource_range(address,n,indexed->ranges);
+        if (engine.memory().read(address,data) != cpu::CopyResult::ok ||
+            !std::ranges::equal(expected,data))
+            throw gpu::Error{"stale_indexed_vertex_buffer",offset,address,n,"resource"};
+        split_reservations.push_back({address,n});
+    } catch (...) { discard(); throw; }
+
     // A copy can consume an entire earlier image without publishing it to
     // guest memory. Never fill a partial dependency from a stale snapshot.
     void read_ordered_image(uint64_t address, std::span<uint8_t> data,
