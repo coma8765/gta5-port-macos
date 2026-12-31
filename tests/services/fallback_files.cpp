@@ -15,7 +15,8 @@ constexpr uint64_t length = (1ull << 32) + 17;
 struct Tree final : content::Tree {
     mutable unsigned stats{};
     mutable std::stop_source cancel;
-    bool interrupt_read{};
+    uint64_t interrupt_at = UINT64_MAX;
+    uint64_t fail_at = UINT64_MAX;
     bool fail{}, truncated{};
     std::vector<content::Entry> list(std::string_view path) const override {
         if (path.empty()) return {{"dir", 0, true}, {"huge", UINT64_MAX}};
@@ -34,8 +35,8 @@ struct Tree final : content::Tree {
     content::Bytes read(std::string_view path, uint64_t offset, size_t n) const override {
         check(path == "dir/data" && offset < length && n <= length - offset);
         check(n > 0 && n <= (1u << 20));
-        if (fail) throw std::runtime_error("read");
-        if (interrupt_read) cancel.request_stop();
+        if (fail || offset >= fail_at) throw std::runtime_error("read");
+        if (offset >= interrupt_at) cancel.request_stop();
         content::Bytes data(n - truncated);
         for (size_t i = 0; i < data.size(); ++i)
             data[i] = uint8_t((offset + i) ^ ((offset + i) >> 32));
@@ -248,7 +249,29 @@ int main() {
     check(call(sk, fd, 1ull << 63, 1) == io + 22);
     check(call(sk, fd, 0, 3) == io + 22);
     check(call(sk, fd, 0, 1) == INT64_MAX);
+    // A full regular-file request can span several bounded source reads.
+    constexpr uint64_t chunk = 1u << 20, request = 2*chunk + 17;
+    memory.data.resize(4096 + request, 0x55);
+    check(call(sk, fd, 5) == 5);
+    check(call(rd, fd, out, request) == request);
+    check(call(sk, fd, 0, 1) == 5 + request);
+    for (auto at : {chunk-1, chunk, 2*chunk, request-1})
+        check(memory.data[4096 + at] == uint8_t(5 + at));
+    check(call(pr, fd, out, request, length - chunk - 7) == chunk + 7);
+    check(memory.data[4096 + chunk + 6] == (16 ^ 1) && call(sk, fd, 0, 1) == 5 + request);
+
+    // Only the committed prefix advances the position on a later error.
+    tree.fail_at = chunk;
+    check(call(sk, fd) == 0 && call(rd, fd, out, request) == chunk);
+    check(call(sk, fd, 0, 1) == chunk && call(rd, fd, out, 1) == io + 5);
+    tree.fail_at = UINT64_MAX;
+    constexpr uint64_t limit = 64*chunk;
+    memory.data.resize(4096 + limit + 1);
+    check(call(sk, fd) == 0 && call(rd, fd, out, limit + 1) == limit);
+    check(call(sk, fd, 0, 1) == limit && call(rd, fd, out, 1) == 1);
+    memory.data.resize(4096 + chunk);
     check(call(sk, fd) == 0 && call(rd, fd, out, length) == (1u << 20));
+    check(call(sk, fd, 0, 1) == chunk);
     check(call(cl, fd) == 0 && call(cl, fd) == err + 9);
     const auto& [fo, fc, fr, line, get, fs, fs2, ft, ft2, eof, failed] = services::fallback_stdio_nids;
     memory.data[128] = 'w';
@@ -269,11 +292,25 @@ int main() {
     for (unsigned i = 0; i < 64; ++i) check(call(op, base) <= INT32_MAX);
     check(call(op, base) == err + 24);
     check(call(rd, fd, out, 1) == io + 9);
+    // Cancellation in a later chunk cannot publish that chunk.
+    Tree delayed;
+    delayed.interrupt_at = chunk;
+    services::GuestFiles partial(delayed, delayed.cancel.get_token());
+    const auto input = partial.dispatch(op, memory, {.rdi = base});
+    memory.data.resize(4096 + chunk + 1, 42);
+    memory.data[4096] = 42;
+    try {
+        partial.dispatch(rd, memory, {.rdi = input, .rsi = out, .rdx = chunk + 1});
+        check(false);
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()) == "cancelled");
+    }
+    check(!memory.data[4096] && memory.data[4096 + chunk] == 42);
     // A stop during the source read must win before guest copy-out.
     services::GuestFiles interrupted(tree, tree.cancel.get_token());
     const auto handle = interrupted.dispatch(op, memory, {.rdi = base});
     check(handle == 3);
-    tree.interrupt_read = true;
+    tree.interrupt_at = 0;
     memory.data[4096] = 42;
     try {
         interrupted.dispatch(rd, memory, {.rdi = handle, .rsi = out, .rdx = 1});

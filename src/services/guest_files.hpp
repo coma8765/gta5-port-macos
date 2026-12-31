@@ -299,17 +299,25 @@ public:
         if (!r.rdx) return 0;
         if (!r.rsi || r.rsi > UINT64_MAX - (r.rdx - 1)) return io_error(14);
         if (at >= file.size) return 0;
-        // Return a short read for large requests. Never buffer the entire file.
-        const auto count = std::min<uint64_t>({r.rdx, file.size - at, 1u << 20});
-        content::Bytes bytes;
-        try { bytes = tree.read(file.path, at, count); }
-        catch (const std::runtime_error&) { return io_error(5); }
-        check_cancel();
-        if (bytes.size() != count) return io_error(5);
-        if (memory.write(r.rsi, bytes) != cpu::CopyResult::ok) return io_error(14);
-        archive_probe(memory, file.path, at, r.rsi, bytes);
-        if (nid == read_id) file.position += count;
-        return count;
+        // Keep each source transfer bounded without ending a regular-file
+        // read at the first chunk. Limit work per dispatch to 64 MiB.
+        constexpr uint64_t chunk = 1u << 20, limit = 64u << 20;
+        const auto size = std::min({r.rdx, file.size - at, limit});
+        uint64_t done = 0;
+        while (done < size) {
+            const auto count = std::min(size - done, chunk);
+            content::Bytes bytes;
+            try { bytes = tree.read(file.path, at + done, count); }
+            catch (const std::runtime_error&) { return done ? done : io_error(5); }
+            check_cancel();
+            if (bytes.size() != count) return done ? done : io_error(5);
+            if (memory.write(r.rsi + done, bytes) != cpu::CopyResult::ok)
+                return done ? done : io_error(14);
+            archive_probe(memory, file.path, at + done, r.rsi + done, bytes);
+            done += count;
+            if (nid == read_id) file.position += count;
+        }
+        return done;
     }
 };
 }
