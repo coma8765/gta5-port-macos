@@ -1082,7 +1082,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         });
         check(once.accepts(thread, regs, progress.caller) || finalize.accepts(thread, regs, progress.caller) ||
               notifications.accepts(thread, regs, progress.caller) || json_init.accepts(thread, regs, progress.caller) ||
-              sorts.accepts(thread, regs, progress.caller) || context.exits.accepts(regs, progress.caller) ||
+              sorts.accepts(thread, regs, progress.caller) || searches.accepts(thread, regs, progress.caller) ||
+              context.exits.accepts(regs, progress.caller) ||
               signals.accepts(thread, regs, progress.caller) || growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) ||
               (bridge.accepts_nested_call(regs) && (plugin || caller != plan.modules.end())), "invalid_scoped_return");
         const auto& b = [&]() -> const loader::Binding& {
