@@ -59,9 +59,15 @@ def _pin(plan, packed, directory, image_base):
             target = f'r{image_base}' if pc in plan.compact else f'b{pc}'
             image.write(f'  {target},\n')
         image.write('};\n')
-    with (retained / 'resumes.hpp').open('x') as header:
+    with (retained / 'image1.hpp').open('x') as steps, (retained / 'resumes.hpp').open('x') as header:
+        # Compare every declaration and pointer in ordinal order from the
+        # start of the generated namespace through the end of the image.
+        start = next((line for line in steps.source if line.startswith(b'namespace ps5_')), None)
+        if not start:
+            raise ValueError('missing retained resume steps')
+        steps.source.seek(-len(start), 1)
         header.write('#define PS5_ARM_IMAGE_UNIT 1\n#include "shared.hpp"\n')
-        for line in probe.emit(f'r{image_base}', directory=retained, linked=True):
+        for line in probe.emit(f'r{image_base}', directory=retained, step_unit=steps):
             header.write(line + '\n')
 
 
