@@ -23,6 +23,30 @@ NSWindow* live_window() {
     return nil;
 }
 
+bool pad_matches(const services::Pad::Source& poll, uint32_t buttons = 0, uint8_t y = 128) {
+    const auto input = poll();
+    return input.buttons == buttons && input.left_y == y && input.left_x == 128 &&
+           input.right_x == 128 && input.right_y == 128 && !input.l2 && !input.r2;
+}
+
+// Deliver events to this window only. Keep one guest cursor across focus changes.
+bool arrow(const services::Pad::Source& poll, unichar key, NSEventType type) {
+    const bool down = key == NSDownArrowFunctionKey;
+    __block bool sent = false;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        NSWindow* host = live_window();
+        if (!host.isKeyWindow || host.firstResponder != host.contentView) return;
+        NSString* text = [NSString stringWithCharacters:&key length:1];
+        NSEvent* event = [NSEvent keyEventWithType:type
+            location:NSZeroPoint modifierFlags:NSEventModifierFlagFunction | NSEventModifierFlagNumericPad
+            timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:host.windowNumber
+            context:nil characters:text charactersIgnoringModifiers:text isARepeat:NO keyCode:(down ? 125 : 126)];
+        [host sendEvent:event];
+        sent = true;
+    });
+    return sent && (type == NSEventTypeKeyDown ? pad_matches(poll, down ? 0x40 : 0x10, down ? 255 : 0) : pad_matches(poll));
+}
+
 // A generated guest registration uses two tiled BGRA slots. Exercise
 // retirement and scanout from guest memory, including reuse after submit.
 struct Guest {
@@ -102,9 +126,24 @@ int main() {
     @autoreleasepool {
         for (int attempt = 0; attempt < 2; ++attempt) {
             int status = run_window([&](Window& window) {
-                if (window.closed || window.shown || window.pad_source()().buttons) return 3;
+                auto poll = window.pad_source();
+                if (window.closed || window.shown || !pad_matches(poll)) return 3;
                 Guest guest;
                 if (!guest.display(window)) return 4;
+                if (!arrow(poll, NSDownArrowFunctionKey, NSEventTypeKeyDown) ||
+                    !arrow(poll, NSDownArrowFunctionKey, NSEventTypeKeyUp)) return 8;
+                if (!arrow(poll, NSUpArrowFunctionKey, NSEventTypeKeyDown) ||
+                    !arrow(poll, NSUpArrowFunctionKey, NSEventTypeKeyUp)) return 9;
+                if (!arrow(poll, NSDownArrowFunctionKey, NSEventTypeKeyDown)) return 10;
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    NSWindow* host = live_window();
+                    [host orderOut:nil];
+                    [host makeKeyAndOrderFront:nil];
+                });
+                if (!pad_matches(poll)) return 11;
+                // The same key must be accepted again without an intervening key-up.
+                if (!arrow(poll, NSDownArrowFunctionKey, NSEventTypeKeyDown) ||
+                    !arrow(poll, NSDownArrowFunctionKey, NSEventTypeKeyUp)) return 12;
                 __block bool resized = false;
                 dispatch_sync(dispatch_get_main_queue(), ^{
                     NSWindow* host = live_window();
@@ -120,8 +159,9 @@ int main() {
                 if (!resized || !guest.display(window)) return 5;
                 // Exercise both user cancellation and automatic close on return.
                 if (!attempt) {
+                    if (!arrow(poll, NSUpArrowFunctionKey, NSEventTypeKeyDown)) return 13;
                     dispatch_sync(dispatch_get_main_queue(), ^{ [live_window() performClose:nil]; });
-                    if (!window.closed) return 6;
+                    if (!window.closed || !pad_matches(poll)) return 6;
                 }
                 return 0;
             });
