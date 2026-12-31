@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import resource
 import sys
 import tempfile
+import time
 
 import arm_prebuild as prebuild
 import cold_commands
@@ -34,6 +36,7 @@ class Audit:
         self.build, self.phase = build, phase
         self.clock = Clock()
         self.artifacts = {}
+        self.assembly_ns = 0
         self.invocations = []
         self.spawned = []
         self.signed = None
@@ -52,6 +55,9 @@ class Audit:
                     name.startswith('libraries/') for name in self.artifacts))
 
     def record(self, origin, paths):
+        if origin == 'generate':
+            self.generated_bytes = sum(p.stat().st_size for p in paths)
+            self.cpp_bytes = sum(p.stat().st_size for p in paths if p.suffix in ('.hpp', '.inc'))
         for path in paths:
             name = str(path.relative_to(self.stage))
             require(name not in self.artifacts)
@@ -100,7 +106,10 @@ class Audit:
         require(cwd == (source.parent if source.suffix == '.s' else self.build))
         effective = cold_commands.check_compile(self.recipe, command, source, span_count=self.span_count)
         require(not os.path.lexists(obj))
+        start = time.monotonic_ns()
         prebuild.run(effective, cwd, 'static_compile_failed')
+        if source.suffix == '.s':  # Serial after the C++ queue drains.
+            self.assembly_ns += time.monotonic_ns() - start
         prebuild.private(obj, directory=False)
         require(obj.stat().st_size > 0)
         self.record('assemble' if source.suffix == '.s' else 'compile', [obj])
@@ -147,6 +156,14 @@ class Audit:
         require(Counter(map(tuple, expected)) == Counter(map(tuple, self.spawned)))
         receipt = dict(events=self.clock.finish(), inputs=self.artifacts, commands=self.spawned,
                        signed_sha256=self.signed)
+        if not warm:
+            # Darwin reports bytes. Child maxrss is a single-process high
+            # water mark, distinct from the sampled simultaneous footprint.
+            receipt['production'] = dict(
+                generated_bytes=self.generated_bytes, cpp_bytes=self.cpp_bytes,
+                assembly_ns=self.assembly_ns, worker_bytes=worker.stat().st_size,
+                peak_rss_bytes=max(resource.getrusage(who).ru_maxrss for who in
+                                   (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)))
         with (self.build / (self.phase + '.json')).open('x') as stream:
             json.dump(receipt, stream)
 
