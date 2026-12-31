@@ -387,8 +387,8 @@ def page_plan(pages, storage):
     yield '#endif'
 
 
-def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=False, dispatch_stats=False,
-         stack=False, offsets=None, call_events=False,
+def emit(blocks, spans, observed, regions=None, graphs=(), *, shortcuts=None,
+         compiled_services=False, dispatch_stats=False, stack=False, offsets=None, call_events=False,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
          flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, bridges=(),
          arm_runtime=False, image=None, units=None, resume_all=False, mark=lambda stage: None):
@@ -499,7 +499,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         return native_region.tail(f'b{target}' if target in blocks else None, dispatch_stats)
 
     mark('planning')
-    shortcuts = continuations(blocks)
+    if shortcuts is None:
+        shortcuts = continuations(blocks)
     # Dispatcher::validate checks these executable spans byte-for-byte.
     # Every shortcut must be covered by that proof, including the target
     # placed in a host hint by a direct CALL. No hint crosses a dispatch.
@@ -952,19 +953,21 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
             raise ValueError('overlapping startup span')
         if args.arm_runtime and not all(text.match(pc, data) for pc, data in checked):
             raise ValueError('native span outside startup text')
+    # The image inventory is final. Selection and emission share even an empty map.
+    shortcuts = continuations(blocks)
     regions = {}
     graphs = []
     weights = {} if args.graph_offsets else None
     if has_graph:
         import native_graph
         if args.static:
-            graphs = native_graph.select_static(blocks, spans, continuations(blocks), args.entry,
+            graphs = native_graph.select_static(blocks, spans, shortcuts, args.entry,
                                                 policy=args.static_graph_policy or 'baseline')
             if not graphs and not library:
                 cli.error('no reachable native graph in static image')
         else:
             words = native_region.trace_words(args.graph_trace)
-            graphs = native_graph.select(blocks, spans, words, continuations(blocks), weights=weights)
+            graphs = native_graph.select(blocks, spans, words, shortcuts, weights=weights)
         print('experimental graphs', len(graphs), 'blocks', sum(len(g.nodes) for g in graphs))
         if args.arm_runtime:
             import graph_offsets
@@ -982,7 +985,6 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
     if args.region_trace:
         if not 1 <= args.regions <= 512:
             cli.error('--regions must be between 1 and 512')
-        shortcuts = continuations(blocks)
         eligible = {pc:seq for pc, seq in blocks.items() if not native_frame.trace(seq, blocks, shortcuts)}
         regions = native_region.select(eligible, native_region.trace_words(args.region_trace), args.regions)
         print('experimental regions', len(regions), 'cloned instructions',
@@ -991,7 +993,8 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
     with args.output.open('x') as f:
         if units:
             units.start(f, blocks, graphs)
-        for line in emit(blocks, spans, observed, regions, graphs, compiled_services=args.compiled_services,
+        for line in emit(blocks, spans, observed, regions, graphs, shortcuts=shortcuts,
+                         compiled_services=args.compiled_services,
                          dispatch_stats=args.dispatch_stats, stack=args.graph_stack_ranges, call_events=args.call_events,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,
