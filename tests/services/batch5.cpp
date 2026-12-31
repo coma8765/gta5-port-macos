@@ -121,8 +121,14 @@ int main(int argc,char**) {
         CHECK(!call(id,{.rdi=user,.rsi=288}) && m.get(288)==(id==115 || id==116 || id==118));
         CHECK(call(id,{.rsi=288})==0x80960009 && call(id,{.rdi=user,.rsi=4000})==0x80960005);
     }
+    // The single connected offline profile has a 32-bit age-level field.
+    m.set(288,0xdeadbeef00000000ull);
+    const auto untouched=m.bytes;
     CHECK(call(386)==0x80960009);
-    stop(386,{.rdi=user,.rsi=288},"missing_user_age_level");
+    CHECK(call(386,{.rdi=user+1,.rsi=288})==0x80960009 && m.bytes==untouched);
+    for (auto ptr:std::array<uint64_t,4>{0,4000,8189,UINT64_MAX})
+        CHECK(call(386,{.rdi=user,.rsi=ptr})==0x80960005 && m.bytes==untouched);
+    CHECK(!call(386,{.rdi=user,.rsi=288}) && m.get(288)==0xdeadbeefffffffffull);
 
     CHECK(call(232)==0x80bc0031 && call(234)==0x80bc0002);
     CHECK(!call(232,{.rdi=user,.rsi=320}) && call(232,{.rdi=user,.rsi=320})==0x80bc0001);

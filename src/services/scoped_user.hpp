@@ -30,6 +30,9 @@ public:
     template<class A> void checkpoint(A& ar) { ar(initialized, login_pending); }
 
     static constexpr uint32_t initial_user = 0x10000000;
+    // AnyPS5 7251c7a8 libSceUserService/Export.cpp:360-374. The connected
+    // offline profile reports the unrestricted sentinel.
+    static constexpr uint32_t age_level = UINT32_MAX;
 
     uint32_t dispatch(std::string_view nid, cpu::GuestMemory& memory, const cpu::Registers& r) {
         static_assert(std::endian::native == std::endian::little);

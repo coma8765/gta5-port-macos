@@ -234,8 +234,7 @@ private:
         if ((op>=113 && op<=118) || op==386) {
             if (uint32_t(r.rdi)!=ScopedUser::initial_user) return 0x80960009;
             if (!r.rsi) return 0x80960005;
-            if (op==386) throw std::runtime_error("missing_user_age_level");
-            const uint32_t value=op==115 || op==116 || op==118;
+            const uint32_t value=op==386 ? ScopedUser::age_level : uint32_t(op==115 || op==116 || op==118);
             return batch5_detail::write(m,r.rsi,value) ? 0 : 0x80960005;
         }
         if (op==222) return save ? save->event(m,r.rsi) : (r.rsi ? 0x809f0008 : 0x809f0000);
