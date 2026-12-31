@@ -260,6 +260,12 @@ int main() try {
         diagnostic(bad, preflight, bad.commands.words.size(), unsupported);
     }
     check(plan.dispatches.empty());
+    auto reject_marked = [&](const auto& bad) {
+        reject(bad);
+        try { (void)scoped_feedback_offsets(bad); }
+        catch (const gpu::Error&) { return; }
+        throw std::logic_error("accepted invalid marked flush");
+    };
     {
         // A DCB marker can enclose the flush following a direct grid.
         std::vector<uint32_t> prefix{0xc0036300, 0x900000, 0, 0x80000000, 2, 0xc0087600, 0x240};
@@ -283,23 +289,16 @@ int main() try {
         renamed.commands.words[20] = 0xc000102c;
         renamed.commands.address += 4;
         check(plan_scoped_indexed(renamed).effects[1].offset == 24);
-        auto invalid = [&](const auto& bad) {
-            reject(bad);
-            try {
-                (void)scoped_feedback_offsets(bad);
-                throw std::logic_error("accepted invalid marked flush");
-            } catch (const gpu::Error&) {}
-        };
         for (size_t pos : {1, 6, 16, 17, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}) {
             auto bad = marked;
             if (pos == 16) bad.commands.words[pos] = 0;
             else bad.commands.words[pos] ^= pos == 22 ? UINT32_MAX : 1u;
-            invalid(bad);
+            reject_marked(bad);
         }
         for (size_t end = 21; end < prefix.size(); ++end) {
             auto bad = marked;
             bad.commands.words.resize(end);
-            invalid(bad);
+            reject_marked(bad);
         }
     }
     {
@@ -909,6 +908,68 @@ int main() try {
               ordered.draws == std::vector<size_t>{first,second} &&
               ordered.dispatches == std::vector<size_t>{grid} &&
               ordered.sync.waits == 3 && ordered.sync.acquires == 4 && ordered.sync.releases == 4);
+        {
+            std::vector<uint32_t> prefix{0xc0036300, 0x900000, 0, 0x80000000, 2};
+            for (auto groups : {2u, 3u}) {
+                prefix.insert(prefix.end(), {0xc00c7600, 0x240});
+                prefix.resize(prefix.size() + 12, 0xc0031500);
+                prefix.insert(prefix.end(), {0xc0031500, groups, 2, 1, 0x41});
+            }
+            prefix.insert(prefix.end(), {0xc000102c, 0x747374,
+                0xc0004600, 0x407, 0xc0004600, 0x410,
+                0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x380,
+                0xc0017904, 0x342, 0xc2000000});
+            auto paired = input;
+            paired.commands.words.insert(paired.commands.words.begin(), prefix.begin(), prefix.end());
+            paired.commands.address -= 4 * prefix.size(); // Preserve physical scratch labels.
+            (void)scoped_feedback_offsets(paired);
+            const auto checked = plan_scoped_indexed(paired);
+            check(checked.dispatches == std::vector<size_t>{19, 38, grid + prefix.size()} && checked.buffer_continuations.empty() &&
+                  checked.effects[0].offset == 45 && checked.effects[0].value == 0x407 &&
+                  checked.effects[1].offset == 47 && checked.effects[1].value == 0x410 &&
+                  checked.effects[2].offset == 49 && checked.effects[2].value == 0x380 &&
+                  checked.sync.acquires == 5 && checked.draws.front() == prefix.size() + first);
+            for (size_t pos : {0, 1, 6, 19, 20, 21, 22, 23, 24, 25, 38, 39, 40, 41, 42,
+                               43, 45, 46, 47, 48, 49, 56, 57, 58, 59}) {
+                auto bad = paired;
+                bad.commands.words[pos] = 0;
+                reject_marked(bad);
+            }
+            for (size_t end = 25; end < prefix.size(); ++end) {
+                auto bad = paired;
+                bad.commands.words.resize(end);
+                reject_marked(bad);
+            }
+            // A single wider bank can finish with the same two-event flush.
+            auto single = paired;
+            auto& words = single.commands.words;
+            words.erase(words.begin() + 5, words.begin() + 24);
+            words[5] = 0xc00e7600;
+            words.insert(words.begin() + 19, 2, 0);
+            single.commands.address += 17 * 4;
+            const auto wide = plan_scoped_indexed(single);
+            check(wide.dispatches == std::vector<size_t>{21, grid + prefix.size() - 17} && wide.effects[2].offset == 32);
+            // Repeated flushes must not drop an effect or authorize an
+            // unrelated bank. Only a complete same-width update follows.
+            auto repeated = single;
+            auto& group = repeated.commands;
+            const size_t end = prefix.size() - 17;
+            group.words.insert(group.words.begin() + end, words.begin() + 5, words.begin() + end);
+            group.words.insert(group.words.begin() + end, words.begin() + 26, words.begin() + end);
+            group.address -= (group.words.size() - words.size()) * 4;
+            const auto more = plan_scoped_indexed(repeated);
+            check(more.dispatches.size() == 3 && more.dispatches[0] == 21 && more.dispatches[1] == 76 &&
+                  more.effects[5].offset == 49 && more.effects[8].offset == 87 && more.sync.acquires == 7);
+            auto bad = repeated;
+            bad.commands.words[46] = 0x410; // missing partial flush
+            reject_marked(bad);
+            bad = repeated;
+            bad.commands.words[61] = 0x241; // incomplete replacement
+            reject_marked(bad);
+            words.erase(words.begin(), words.begin() + 5);
+            single.commands.address += 5 * 4;
+            reject_marked(single);
+        }
         {
             // Move only the final scratch unit and releases into a physical
             // child. User restores must survive reduction but not alter draws.
