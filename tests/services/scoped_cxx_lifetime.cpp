@@ -74,6 +74,38 @@ void lifetime(cpu::Engine& e) {
     rejects("invalid_guest_end_catch", [&] { objects.end(e.memory(), r, heap); });
     check(objects.begin(r) == primary && !objects.uncaught(16) && objects.handling(16));
     rejects("invalid_guest_begin_catch", [&] { objects.begin(r); });
+    const auto outer_token = token;
+    r.rdi = primary;
+    rejects("invalid_guest_throw", [&] { objects.raise(r, heap, transfer); });
+    const auto inner = call(create, 8);
+    r.rdi = inner;
+    rejects("no_handler", [&] {
+        objects.raise(r, heap, [](auto) { throw std::runtime_error("no_handler"); });
+    });
+    check(!objects.uncaught(16) && call(current, 0) == primary);
+    check(call(drop, primary) == 71);
+    objects.raise(r, heap, transfer);
+    check(token != outer_token && objects.uncaught(16) && !objects.handling(32));
+    rejects("invalid_guest_end_catch", [&] { objects.end(e.memory(), r, heap); });
+    r.rdi = outer_token;
+    rejects("invalid_guest_begin_catch", [&] { objects.begin(r); });
+    r.rdi = token;
+    check(objects.begin(r) == inner && call(current, 0) == inner);
+    // A separate thread can finish a handler without disturbing either frame.
+    const auto parallel = call(create, 8, 32);
+    cpu::Registers other_thread{.fs=32, .rdi=parallel, .rsi=32};
+    objects.raise(other_thread, heap, transfer);
+    other_thread.rdi = token;
+    check(objects.begin(other_thread) == parallel);
+    objects.end(e.memory(), other_thread, heap);
+    check(!objects.handling(32) && !heap.contains(parallel, 1));
+    rejects("exception_still_caught", [&] { call(drop, primary); });
+    r.rdi = primary;
+    rejects("invalid_guest_throw", [&] { objects.raise(r, heap, transfer); });
+    check(!call(current, 0, 32));
+    objects.end(e.memory(), r, heap);
+    check(objects.handling(16) && !objects.uncaught(16) && heap.contains(inner, 8));
+    check(call(drop, inner) == 71 && !heap.contains(inner, 1));
     check(!call(current, 0, 32) && call(current, 0) == primary);
     objects.end(e.memory(), r, heap);
     check(!objects.handling(16) && objects.active() && !call(current, 0));
