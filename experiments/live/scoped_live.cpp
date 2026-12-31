@@ -1671,7 +1671,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
             else if (b.required.module == "libSceUserService.prx" && std::ranges::count(services::scoped_user_nids, nid))
                 value = users.dispatch(nid, engine.memory(), regs);
             else if (pc == user_trap + 64 && b.required.module == "libkernel.prx" && nid == services::mprotect_nid)
-                value = scoped_detail::protect_image(engine, plan, regs);
+                value = scoped_detail::protect_memory(engine, plan, mappings, direct, regs);
             else if (pc == user_trap + 66 && b.required.module == "libSceAgc.prx" && nid == services::agc_init_nid) {
                 value = agc.initialize(engine.memory(), regs.rdi, regs.rsi);
                 if (!value) progress.agc_version = uint32_t(regs.rsi);

@@ -69,6 +69,7 @@ void sparse_memory(cpu::Engine& engine) {
     check(Batch4::write(memory, commands + 72, uint64_t{1} << 32));
     check(!submit() && maps.mapped_bytes() == 14*page && batch.counters[0] == 1);
     check(submit() == Batch4::busy && maps.mapped_bytes() == 14*page);
+    check(!maps.unchanged_protection(direct, backed, page, 0xf2));
     check(engine.gpu_readable(base, 18*page) && !engine.gpu_writable(base, 1) &&
           engine.gpu_writable(backed, 14*page) && !engine.gpu_writable(backed - 1, 2));
     std::array<uint8_t, 2> bytes{42, 23};
@@ -657,6 +658,7 @@ void memory_types(cpu::Engine& engine) {
     // Round both ends out to pages. The CPU can still write 0x12 memory,
     // while the GPU can only read it. The adjacent pages keep both writes.
     check(!change(mid+1,3*page-2,11,0x12));
+    check(!mappings.unchanged_protection(direct, mid, 3*page, 0x12));
     verify(base,page,3,0x33);
     check(mappings.generation() != before && mappings.gpu_readable(engine,mid,page) &&
           !mappings.gpu_writable(engine,mid,page));

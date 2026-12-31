@@ -5,6 +5,7 @@
 #include "loader/internal.hpp"
 #include "services/runtime_object.hpp"
 #include "services/protection.hpp"
+#include "services/scoped_map.hpp"
 #include "runtime/generated_startup.hpp"
 #include "runtime/native_startup.hpp"
 
@@ -22,9 +23,13 @@ inline void check(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
 }
 
-// Restrict the existing data-only protection service to one verified
-// application segment. The engine independently checks every rounded page.
-inline uint32_t protect_image(cpu::Engine& engine, const loader::Plan& plan, const cpu::Registers& r) {
+inline uint32_t protect_memory(cpu::Engine& engine, const loader::Plan& plan,
+                               const services::ScopedMap& mappings, const services::ScopedDirect& direct,
+                               const cpu::Registers& r) {
+    if (mappings.unchanged_protection(direct, r.rdi, r.rsi, r.rdx)) return 0;
+
+    // Only a verified application data segment can change permissions.
+    // The engine independently checks every rounded page.
     constexpr uint64_t mask = 0x3fff;
     const auto& image = plan.modules.front();
     check(r.rdi >= image.bias && r.rsi && r.rsi <= UINT64_MAX - mask, "invalid_image_protection");
