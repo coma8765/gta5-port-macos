@@ -107,7 +107,15 @@ def discover(data, base, entry, limit=None, *, stats=None, seeds=(), providers=(
             counts['external'] += 1
             return
         pos = pc - base
-        leaders.setdefault(pc, set()).add(source)
+        # Most leaders have one or two sources. Bound tuple scans for
+        # leaders with many distinct metadata or provider labels.
+        sources = leaders.get(pc)
+        if sources is None:
+            leaders[pc] = (source,)
+        elif isinstance(sources, set):
+            sources.add(source)
+        elif source not in sources:
+            leaders[pc] = (*sources, source) if len(sources) == 1 else {*sources, source}
         if not mark[pos]:
             pending.append(pc)
             mark[pos] = queued

@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native
 from arm_native import candidates, continuations, emit, inventory
 from native_warm import StartupText
+from arm_pointers import Callback
 from arm_static import discover
 from audit_static_candidates import audit
 import arm_prebuild
@@ -79,6 +80,30 @@ class StaticProgram(unittest.TestCase):
         self.assertEqual([r['pc']-BASE for r in rows], [0, 1, 4, 7])
         self.assertTrue(all(c.weight is None for c in candidates(rows, 1)[1]))
         self.assertEqual(set(inventory(rows, 1)[0]), {r['pc'] for r in rows})
+
+    def test_sources_change_until_callback_proof_is_stable(self):
+        seen = []
+
+        def provider(data, base, rows):
+            sources = rows[0]['sources']
+            seen.append(sources)
+            rows.callbacks[0].add(Callback('atexit', 0, len(sources)))
+            label = 'symbol' if len(sources) == 1 else 'callback'
+            return [(0, 'entry'), (0, label), (0, label)]
+
+        rows = self.rows('c3', seeds=[(0, 'entry')], providers=[provider])
+        self.assertEqual(seen, [('entry',), ('entry', 'symbol'), ('callback', 'entry', 'symbol')])
+        self.assertEqual(rows[0]['sources'], seen[-1])
+        self.assertEqual(rows[0]['callbacks'], (Callback('atexit', 0, 3),))
+
+    def test_many_sources_at_one_direct_target(self):
+        labels = [f'label-{i:04}' for i in range(1024)]
+        seeds = [(2, label) for label in reversed(labels)]
+        stats = {}
+        rows = self.rows('75 00 c3 0f', seeds=seeds + [(3, 'invalid'), (4, 'outside')],
+                         providers=[lambda *_: seeds], stats=stats)
+        self.assertEqual(rows[1]['sources'], ('continuation', 'direct', *labels))
+        self.assertEqual((stats['decoded'], stats['invalid'], stats['skipped']), (2, 1, 1))
 
     def test_terminal_branch_follows_late_split(self):
         rounds = []
