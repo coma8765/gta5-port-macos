@@ -1497,7 +1497,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 if (b.required.module == "libSceVideoOut.prx") session.waits.notify_queues(queues);
             } else if (pc >= extended_first && pc < extended_end) {
                 const auto& ext = extended_import(pc, b.required.module.value_or(""), nid);
-                if (ext.gate) check(np.supports(ext.gate) ? np.count(ext.gate) != 0 : modules.loaded(ext.gate),
+                if (ext.gate) check(np.supports(ext.gate) ? np.loaded(ext.gate) : modules.loaded(ext.gate),
                                     "extended_module_not_loaded");
                 auto& memory = engine.memory();
                 switch (ext.service) {
@@ -1616,7 +1616,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                                     regs.rdi == services::ScopedPlayGo::module_id ? playgo.load_count() != 0 :
                                     regs.rdi == services::ScopedAppContent::module_id ? app.load_count() != 0 :
                                     regs.rdi == services::ScopedDialogs::module_id ? dialogs.load_count() != 0 :
-                                    np.supports(regs.rdi) ? np.count(regs.rdi) != 0 :
+                                    np.supports(regs.rdi) ? np.loaded(regs.rdi) :
                                     regs.rdi == services::uds_module_id ? uds.loaded() : modules.loaded(regs.rdi);
                 value = loaded ? 0 : 0x805a1001;
             } else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::unload_nid) {
@@ -1631,11 +1631,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                         std::get<services::Batch6>(batches.handlers).reset_share();
                 }
                 else if (np.supports(regs.rdi)) {
+                    const bool had_json = np.json_loaded();
                     value = np.unload(regs.rdi, !json_values.empty() || json_init.live() || json_init.active());
-                    if (!value && !np.count(regs.rdi)) {
-                        if (regs.rdi == 0xe7) json = {};
-                        if (regs.rdi == 0x9d) media.reset(0x9d);
-                    }
+                    if (!value && had_json && !np.json_loaded()) json = {};
+                    if (!value && regs.rdi == 0x9d && !np.loaded(regs.rdi)) media.reset(0x9d);
                 }
                 else {
                     value = modules.unload(regs.rdi);
