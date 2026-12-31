@@ -20,6 +20,7 @@ if __name__ == "__main__" and not find_spec("capstone"):
     sys.exit(77)
 
 import analyze_eboot as audit
+import arm_entries
 import arm_native
 import arm_prebuild
 import arm_static
@@ -106,6 +107,49 @@ class EbootAudit(unittest.TestCase):
         self.assertEqual(report["images"][0]["default"]["metadata"]["format"], "self")
         self.assertEqual(report["totals"]["decoded"], 2)
 
+    def check_worker_heads(self, img, offsets, libraries=()):
+        frames = []
+        seeds, _ = arm_prebuild.read_seeds(img.seeds, frames=frames)
+        # A compact head shares a resume target with interior instructions.
+        # Check head membership before that distinction is lost in entries.o.
+        with patch.object(arm_entries.Table, "add", autospec=True,
+                          side_effect=arm_entries.Table.add) as add:
+            arm_prebuild.generate_images(self.root / "program.hpp", img.image, img.base,
+                                         img.entry, False, seeds, {}, libraries, frames=frames)
+        expected = {}
+        self.assertCountEqual([call.args[1] for call in add.call_args_list],
+                              [image.base for image in (img, *libraries)])
+        for call in add.call_args_list:
+            _, base, _, blocks, compact = call.args
+            for offset in offsets:
+                pc = base + offset
+                self.assertIn(pc, blocks)
+                expected[pc] = f"r{base}" if pc in compact else f"b{pc}"
+
+        # Resolve the selected PCs in the combined Mach-O table. Each image
+        # has its own resume symbol, even for identical instruction bytes.
+        obj = (self.root / "entries.o").read_bytes()
+        section = arm_entries.HEADER.size + arm_entries.SEGMENT.size
+        data, _, relocs, count = arm_entries.SECTION.unpack_from(obj, section)[4:8]
+        # LC_BUILD_VERSION (24 bytes) precedes LC_SYMTAB.
+        symtab = section + arm_entries.SECTION.size + 24
+        symbols, total, strings, _ = struct.unpack_from("<4I", obj, symtab + 8)
+        for index in range(count):
+            pos = index * arm_entries.ENTRY.size
+            pc, addend = struct.unpack_from("<QQ", obj, data + pos)
+            if pc not in expected:
+                continue
+            offset, flags = struct.unpack_from("<II", obj, relocs + 8 * (count - index - 1))
+            self.assertEqual((offset, addend), (pos + arm_entries.RUN, 0))
+            ordinal = flags & 0xffffff
+            self.assertTrue(0 < ordinal < total)
+            self.assertEqual(flags, arm_entries.EXTERNAL_POINTER | ordinal)
+            name, *_ = arm_entries.SYMBOL.unpack_from(obj, symbols + ordinal * arm_entries.SYMBOL.size)
+            target = expected.pop(pc)
+            self.assertEqual(obj[strings+name:].split(b"\0", 1)[0],
+                             f"__ZN3ps53cpu10arm_native{len(target)}{target}ERNS1_7MachineE".encode())
+        self.assertFalse(expected)
+
     def test_callback_evidence_matches_worker(self):
         self.source.write_bytes(comparison_image())
         img, = audit.extract(self.source, LOADER, self.root, False)
@@ -119,17 +163,12 @@ class EbootAudit(unittest.TestCase):
 
         with patch.object(arm_static, "discover", record):
             audit.discover(img, self.root / "rows")
-            frames = []
-            seeds, _ = arm_prebuild.read_seeds(img.seeds, frames=frames)
-            arm_prebuild.generate_images(self.root / "program.hpp", img.image, img.base,
-                                         img.entry, False, seeds, {}, [], frames=frames)
+            self.check_worker_heads(img, (48, 51))
         offline, worker = snapshots
         self.assertEqual(offline, worker)
         self.assertEqual(worker[-2]["callbacks"], (("bsearch", 48, 22), ("qsort", 48, 9)))
         self.assertEqual(worker[-1]["callbacks"], (("bsearch", 51, 35),))
         self.assertEqual(list(audit.ranges(self.root / "rows"))[-2:], [(48, 3), (51, 3)])
-        for pc in (48, 51):
-            self.assertIn(f", b{img.base + pc}}}", (self.root / "program.hpp").read_text())
 
     def test_masked_switch_reaches_analyzer_and_worker(self):
         # Append four relative slots to the generated ELF's read-only load.
@@ -153,8 +192,6 @@ class EbootAudit(unittest.TestCase):
         rows = self.root / "rows"
         self.assertEqual(audit.discover(img, rows)["decoded"], 11)
         self.assertEqual(list(audit.ranges(rows))[-2:], [(pc, 3) for pc in cases])
-        frames = []
-        seeds, _ = arm_prebuild.read_seeds(img.seeds, frames=frames)
 
         # Relocate a second copy as a library. Each image can spend four slots.
         delta = 0x100000
@@ -166,12 +203,7 @@ class EbootAudit(unittest.TestCase):
         lib = arm_prebuild.Library(img.base + delta, img.entry + delta, img.digest, img.image,
                                   img.callbacks, library_tables, img.seeds)
         with patch("arm_switches.MAX_SLOTS", 4):
-            arm_prebuild.generate_images(self.root / "combined.hpp", img.image, img.base, img.entry,
-                                         False, seeds, {}, [lib], frames=frames)
-        for index, base in enumerate((img.base, lib.base)):
-            entries = (self.root / str(index) / "entries.inc").read_text()
-            for pc in cases:
-                self.assertIn(f", b{base + pc}}}", entries)
+            self.check_worker_heads(img, cases, [lib])
 
         # A legacy extractor supplies the same starts without extents.
         img.seeds.write_text("elf unwind-index\n8 unwind\n")
