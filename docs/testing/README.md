@@ -39,9 +39,34 @@ ctest --test-dir build --no-tests=error --output-on-failure \
   -R '^macos[.](selection|display_drain|interactive[.]reports)$'
 ```
 
-Omit `-R` and its argument to run the full registered suite. For visible
-input and presentation, run the [desktop checks](../../README.md#generated-interactive-desktop-checks)
-separately on an active Metal desktop.
+Omit `-R` and its argument to run the full registered suite.
+
+## Local parallel checks
+
+After the build finishes, use one CTest process to schedule independent
+checks. For example, these five tests can share up to four workers.
+
+```sh
+ctest --test-dir build --parallel 4 --no-tests=error --output-on-failure \
+  -R '^(fixture_digests|content|loader|macos[.](selection|interactive[.]reports))$'
+```
+
+Check that all five names appear in the results. `--no-tests=error` catches
+an empty selection but cannot detect one missing test. A single CTest
+process respects `RUN_SERIAL` across its selection. Separate CTest processes
+cannot coordinate those tests with one another.
+
+Run the offscreen display check on a Mac with Metal access.
+
+```sh
+ctest --test-dir build --parallel 1 --no-tests=error --output-on-failure \
+  -R '^macos[.]display_drain$'
+```
+
+Run [desktop checks](../../README.md#generated-interactive-desktop-checks),
+the serialized CPU experiment and [timed benchmarks](../benchmarking/README.md)
+one at a time, without other builds or tests on the host. Report the commit,
+build options, worker count, selected tests and any missing coverage.
 
 ## Interpret the result
 
