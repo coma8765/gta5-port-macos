@@ -5,6 +5,7 @@
 #include "runtime/tls_resolver.hpp"
 #include "scoped_fallback.hpp"
 #include "scoped_extensions.hpp"
+#include "scoped_backtrace.hpp"
 #include "scoped_batches.hpp"
 #include "scoped_video.hpp"
 #include "scoped_schedule.hpp"
@@ -317,6 +318,8 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             install(services::scoped_vsnprintf_nid);
             install(services::memalign_nid);
             if (core && dep.module == "libc" && dep.library == "libc") {
+                install_group(backtrace_nids, 0x114);
+                static_assert(0x114 + 2 * backtrace_nids.size() <= 0x120);
                 install_group(std::array{services::scoped_clock_nid, services::mutex_try_nid,
                     services::timed_condition_nid, services::thread_sleep_nid}, 0x120);
                 install_group(services::scoped_cxx_lifetime_nids, 0x130);

@@ -28,6 +28,79 @@ void rejects(std::string_view why, auto fn) {
 
 constexpr uint64_t code = 0x400000, service = code + 64, compare = code + 96, stub = code + 128;
 constexpr uint64_t data = 0x1234560000ull, key = data + 64, array = data + 128, top = data + 4096;
+void guest_backtrace() {
+    auto engine = cpu::unicorn();
+    engine->map(data, 4096, 6);
+    engine->map(code, 4096, 5);
+    auto& memory = engine->memory();
+    constexpr auto lib = code + 8192, fp = data + 256, count = data + 384, total = data + 392, out = data + 512;
+    std::array<loader::Mapping, 2> images{};
+    images[0].name = "main.elf";
+    images[0].module.segments = {{0, code, 256, 4096, 5}};
+    images[1].name = "Modules/example.prx";
+    images[1].bias = lib;
+    images[1].module.segments = {{0, 0, 64, 128, 5}, {0, 128, 64, 128, 7}};
+    auto put = [&](uint64_t at, uint64_t v) {
+        engine->write(at, std::bit_cast<std::array<uint8_t, 8>>(v));
+    };
+    auto word = [&](uint64_t at) {
+        std::array<uint8_t, 8> bytes{};
+        check(memory.read(at, bytes) == cpu::CopyResult::ok);
+        return std::bit_cast<uint64_t>(bytes);
+    };
+    auto run = [&](bool query, int limit, uint64_t buffer, uint64_t bytes, uint64_t n, uint64_t frame = data + 256) {
+        cpu::Registers regs{.rsp=data+8, .rdi=uint32_t(limit), .rsi=query ? n : buffer,
+                            .rdx=query ? buffer : bytes, .rcx=n, .rbp=frame};
+        return scoped_backtrace(backtrace_nids[!query], memory, regs, lib + 7, data, top, images);
+    };
+    put(fp, fp); // Stop on a cycle after consuming this frame's return.
+    put(fp + 8, code + 42);
+    put(count, UINT64_MAX);
+    for (int limit : {0, 1, 2, -1, 500}) {
+        const auto expected = limit == 0 ? 0u : limit == 1 ? 1u : 2u;
+        check(!run(true, limit, total, 0, count));
+        check(uint32_t(word(count)) == expected && word(count) >> 32 == UINT32_MAX && word(total) == 32 * expected);
+        check(!run(false, limit, out, word(total), count) && uint32_t(word(count)) == expected);
+    }
+    check(word(out) == out + 32 && word(out + 8) == 7 && word(out + 32) == 0 && word(out + 40) == 42);
+    std::array<uint8_t, 16> bytes{};
+    check(memory.read(out + 16, bytes) == cpu::CopyResult::ok &&
+          std::string_view(reinterpret_cast<const char*>(bytes.data()), 11) == "example.prx" &&
+          std::ranges::all_of(bytes.begin() + 11, bytes.end(), [](auto b) { return !b; }));
+    put(out + 32, UINT64_MAX);
+    check(!run(false, -1, out, 63, count) && uint32_t(word(count)) == 1 &&
+          !word(out) && word(out + 32) == UINT64_MAX);
+    put(out, UINT64_MAX);
+    check(!run(false, -1, out, 31, count) && !uint32_t(word(count)) && word(out) == UINT64_MAX);
+    for (auto frame : {data, fp+1, top-8, top, UINT64_MAX})
+        check(!run(true, -1, total, 0, count, frame) && uint32_t(word(count)) == 1);
+    for (auto pc : {data, lib+64, lib+128, code+256}) {
+        put(fp + 8, pc);
+        check(!run(true, -1, total, 0, count) && uint32_t(word(count)) == 1);
+    }
+    put(count, 1234);
+    put(top - 8, 2345);
+    for (bool query : {true, false}) {
+        check(run(query, -1, 0, 32, count) == 1 && run(query, -1, out, 32, 0) == 1);
+        rejects("invalid_backtrace_count", [&] { run(query, -1, out, 32, code); });
+        rejects("invalid_backtrace_output", [&] { run(query, -1, top - 4, 32, count); });
+        check(word(count) == 1234 && word(top-8) == 2345 && word(out) == UINT64_MAX);
+    }
+    rejects("invalid_backtrace_output", [&] { run(false, -1, UINT64_MAX - 3, 32, count); });
+    check(word(count) == 1234);
+    engine->map(top, 8192, 6);
+    for (unsigned i = 0; i != 260; ++i) {
+        put(top + 16*i, top + 16*i + 16);
+        put(top + 16*i + 8, code + 42);
+    }
+    const cpu::Registers deep{.rsp=data+8, .rdi=UINT32_MAX, .rsi=count, .rdx=total, .rbp=top};
+    check(!scoped_backtrace(backtrace_nids[0], memory, deep, lib+7, data, top+8192, images));
+    check(word(count) == 256 && word(total) == 256 * 32);
+    rejects("unsupported_backtrace_caller", [&] {
+        scoped_backtrace(backtrace_nids[0], memory, deep, data, data, top+8192, images);
+    });
+}
+
 void finalize_callbacks() {
     auto engine = cpu::unicorn();
     auto& e = *engine;
@@ -700,6 +773,7 @@ void math() {
 }
 } // namespace
 int main() try {
+    guest_backtrace();
     finalize_callbacks();
     search(false);
     search(true);
