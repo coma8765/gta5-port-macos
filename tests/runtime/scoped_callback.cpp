@@ -202,7 +202,7 @@ void typed_catch() {
           e->jump_state(thread).rbx == 42, "wrong guest landing state");
 }
 
-void signal_wait(bool during) {
+void signal_wait(bool during, bool runnable = false) {
     using namespace runtime::live_profile;
     constexpr uint64_t trampoline = first + 0x380, stop = ScopedSignal::stop(trampoline);
     auto engine = cpu::unicorn();
@@ -232,9 +232,28 @@ void signal_wait(bool during) {
     };
     auto start = run(first);
     reject("unsupported_guest_signal_target", [&] { waits.interrupt_wait(thread, enter); });
+    unsigned deliveries{};
+    auto deliver = [&](uint64_t handler) {
+        check(handler == outer && ++deliveries == 1, "wrong or duplicate signal");
+        waits.interrupt_wait(thread, enter);
+    };
+    auto request = [&] {
+        signals.request(thread, stack, outer, waits.runnable_for_signal(thread), deliver);
+    };
+    if (runnable) {
+        request();
+        request();
+        check(!deliveries && signals.active() && signals.active(thread), "runnable signal lost");
+        signals.parked(thread + 1, stack, deliver);
+        reject("invalid_guest_signal_owner", [&] { signals.parked(thread, stack + 4096, deliver); });
+        check(!deliveries && signals.active(thread), "signal owner changed");
+    }
     waits.sleep_until_ready(start, entry + 5);
     reject("invalid_guest_signal_entry", [&] { enter(start, entry); });
-    waits.interrupt_wait(thread, enter);
+    if (!runnable) request();
+    signals.parked(thread, stack, deliver);
+    request();
+    check(deliveries == 1, "signal not delivered at wait");
     reject("unsupported_guest_signal_target", [&] { waits.interrupt_wait(thread, enter); });
     std::set<unsigned> active{thread};
     auto archive = [](auto&...) {};
@@ -571,6 +590,8 @@ int main() try {
     typed_catch();
     signal_wait(false);
     signal_wait(true);
+    signal_wait(false, true);
+    signal_wait(true, true);
     np_notifications();
     growth(false);
     growth(true);

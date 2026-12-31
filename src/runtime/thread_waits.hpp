@@ -115,6 +115,11 @@ public:
     }
     bool resumed() const { return saved_caller.has_value(); }
 
+    bool runnable_for_signal(unsigned thread) const {
+        return !handoff_child && !interrupted.contains(thread) &&
+               std::ranges::find(runnable_threads(), thread) != runnable_threads().end();
+    }
+
     void interrupt_wait(unsigned thread, auto&& prepare) {
         const auto it = std::ranges::find_if(sleeping, [=](const Pending& p) { return p.event.thread == thread; });
         if (it == sleeping.end() || handoff_child || interrupted.contains(thread))

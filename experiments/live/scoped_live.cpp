@@ -455,6 +455,17 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
     if (const char* trace = std::getenv("PS5_TRACE_SCOPED_SLICES"); trace && std::string_view(trace) == "1")
         session.enable_scoped_slice_trace();
     session.bind_cancellation(cancelled);
+    auto deliver_signal = [&](const ScopedWorkers::Worker& receiver, uint64_t handler) {
+        session.waits.interrupt_wait(receiver.thread, [&](const Event& pending, uint64_t link) {
+            const auto& saved = pending.exit.state;
+            const auto binding = startup.targets.find(pending.exit.trap_pc);
+            check(binding != startup.targets.end() && binding->second->required.module == "libkernel.prx" &&
+                  binding->second->symbol.substr(0, 11) == services::scoped_umtx_nid &&
+                  saved.fs == receiver.fs && uint32_t(saved.rsi) == 2 && !saved.r8,
+                  "unsupported_guest_signal_target");
+            signals.enter(engine, receiver.thread, saved, link, receiver.bottom, receiver.top, signal_stub, handler);
+        });
+    };
     // Also interrupt a CPU slice already running on the backend.
     std::jthread cancel([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted && !(host && host->closed))
@@ -1834,16 +1845,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 const auto* receiver = schedule.live_worker(regs.rdi);
                 value = exceptions.raise(uint32_t(regs.rsi), receiver != nullptr, [&](uint64_t handler) {
                     const auto id = receiver->thread;
-                    if (signals.active(id)) return; // Coalesce another pending signal 30.
-                    session.waits.interrupt_wait(id, [&](const Event& pending, uint64_t link) {
-                        const auto& saved = pending.exit.state;
-                        const auto binding = startup.targets.find(pending.exit.trap_pc);
-                        check(binding != startup.targets.end() && binding->second->required.module == "libkernel.prx" &&
-                              binding->second->symbol.substr(0, 11) == services::scoped_umtx_nid &&
-                              saved.fs == receiver->fs && uint32_t(saved.rsi) == 2 && !saved.r8,
-                              "unsupported_guest_signal_target");
-                        signals.enter(engine, id, saved, link, receiver->bottom, receiver->top, signal_stub, handler);
-                    });
+                    signals.request(id, receiver->fs, handler, session.waits.runnable_for_signal(id),
+                                    [&](uint64_t target) { deliver_signal(*receiver, target); });
                 });
             } else if (pc == kernel_posix_clock_trap && b.required.module == "libkernel.prx" &&
                        nid == posix_clock_gettime_nid) {
@@ -1860,7 +1863,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 if (nid == services::scoped_umtx_nid) {
                     auto result = services::scoped_umtx(engine.memory(), context.error_slot, session.waits,
                                                         event, progress.caller);
-                    if (!result) continue;
+                    if (!result) {
+                        signals.parked(thread, regs.fs, [&](uint64_t target) { deliver_signal(context.worker, target); });
+                        continue;
+                    }
                     value = *result;
                 } else if (nid == services::scoped_sleep_nid) {
                     if (session.waits.delay(event, progress.caller, uint64_t(uint32_t(regs.rdi)) * 1000000)) continue;
