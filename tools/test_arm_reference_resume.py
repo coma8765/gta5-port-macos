@@ -40,6 +40,33 @@ class ResumeRecords(unittest.TestCase):
             with patch.object(plan, '_plan', wraps=plan._plan) as build:
                 self.assertEqual(read(), expected)
                 build.assert_called_once()
+            unit = root / 'image0.hpp'
+            original = unit.read_text()
+            first = f'  b{BASE},'
+            second = f'  b{BASE+3},'
+            for corrupt in (original.replace(first, second), original.replace(second, first),
+                            original.replace(first, ''), original + '};\n'):
+                unit.write_text(corrupt)
+                with self.assertRaisesRegex(ValueError, 'retained'):
+                    read()
+                self.assertEqual(unit.read_text(), corrupt)
+            unit.write_text(original)
+            unit = root / 'image1.hpp'
+            original = unit.read_text()
+            for corrupt in (original.replace('  step0,', '  step1,'),
+                            original.replace('  step1,', ''), original + '};\n',
+                            original.replace('step0(Machine&, unsigned)', 'step0(Machine&, int)')):
+                unit.write_text(corrupt)
+                with self.assertRaisesRegex(ValueError, 'retained'):
+                    read()
+                self.assertEqual(unit.read_text(), corrupt)
+            unit.write_text(original)
+            handler = root / 'resumes.hpp'
+            original = handler.read_text()
+            handler.write_text(original.replace('steps[2]', 'steps[3]'))
+            with self.assertRaisesRegex(ValueError, 'retained'):
+                read()
+            handler.write_text(original)
             for name in ('sites.bin', 'values.bin', 'pages.bin', 'chunks.bin', 'resumes.hpp', 'resume_data.s'):
                 path = root / name
                 data = path.read_bytes()

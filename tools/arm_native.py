@@ -694,10 +694,19 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         yield '};'
     if units and (split_blocks or compact):
         from arm_resume import Resumes
+        resumes = Resumes(blocks, shortcuts, pages, predicted, dispatch_stats, lower, verified_ret,
+                          compact=compact)
+        if linked:
+            # Keep the initializer out of the handlers' unit. Otherwise LLVM
+            # walks every target for each step that indexes the table.
+            units.stream = units.parts[0]
+            yield from resumes.heads(shared_resume, linked=True)
+        # Every image has at least two ordinary units. Separate the step
+        # pointers from advance() so LLVM cannot expand the dispatch cycle.
+        step_unit = units.parts[1] if linked else None
         units.stream = units.image('resumes.hpp')
         units.parts.insert(0, units.stream)
-        yield from Resumes(blocks, shortcuts, pages, predicted, dispatch_stats, lower, verified_ret,
-                           compact=compact).emit(shared_resume, directory=units.table_directory, mark=mark)
+        yield from resumes.emit(shared_resume, directory=units.table_directory, step_unit=step_unit, mark=mark)
         units.stream = units.owner
     if bridges:
         yield '#define PS5_ARM_PAGE_BRIDGES 1'

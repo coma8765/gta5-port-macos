@@ -58,7 +58,7 @@ The [Prepare button](../../apps/macos/StartupModes.hpp) checks the session
 layout without running guest code. **Launch** requests the signed worker.
 A [profile-guided build](README.md#how-the-arm64-code-is-prepared) uses a
 separate build directory. Static launch excludes prelinked program headers
-and the [static generator](../../tools/arm_native.py#L781-L792) rejects
+and the [static generator](../../tools/arm_native.py#L790-L801) rejects
 training traces.
 
 The initial build links an [empty program registry][unbound]. Two entry
@@ -204,6 +204,16 @@ compare compiler changes separately from timed worker preparation.
    for sites, operands, pages and chunks as raw binary files. This keeps
    their hexadecimal expansion out of Clang's source-location space.
    Each image has distinct symbols derived from its validated base address.
+
+   For each image with resume sites, the first ordinary unit defines the
+   immutable block targets in ordinal order. Dedicated heads name their
+   block function. Compact heads name that image's shared resume function
+   directly. The second ordinary unit defines the step function pointers
+   in the order used by the packed sites. Each image has its own namespace
+   for step handlers. The resume unit indexes both arrays through typed
+   declarations. This keeps LLVM from traversing the initializers while
+   optimizing each handler.
+
    The [emitter][units] targets 18,432 dedicated instructions per ordinary
    compilation unit, with 2 to 24 units per image. It rotates groups of up
    to 128 adjacent blocks across units and keeps graph wrappers together.
@@ -378,13 +388,13 @@ An Automatic session may never reach a profiling report. Setting
 [lower]: ../../tools/arm_native.py#L33-L56
 [graphs]: ../../tools/native_graph.py#L228-L245
 [profit]: ../../tools/native_graph.py#L286-L310
-[required]: ../../tools/arm_native.py#L949-L953
-[library-rule]: ../../tools/arm_native.py#L883-L892
+[required]: ../../tools/arm_native.py#L958-L962
+[library-rule]: ../../tools/arm_native.py#L892-L901
 [compact]: ../../tools/arm_prebuild.py#L196-L261
 [units]: ../../tools/arm_prebuild.py#L264-L309
 [entries]: ../../tools/arm_native.py#L430-L446
-[resume-unit]: ../../tools/arm_native.py#L695-L701
-[resume]: ../../tools/arm_resume.py#L149-L249
+[resume-unit]: ../../tools/arm_native.py#L695-L710
+[resume]: ../../tools/arm_resume.py#L149-L275
 [tables]: ../../tools/arm_resume.py#L46-L64
 [combined]: ../../tools/arm_prebuild.py#L356-L410
 [compile]: ../../tools/arm_prebuild.py#L521-L600

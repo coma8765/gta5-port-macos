@@ -1,5 +1,6 @@
 """Link the production owner tables on synthetic images and read the C++ view."""
 from pathlib import Path
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -28,6 +29,7 @@ DEFINITIONS
 }
 int main() {
     using namespace ps5::cpu::arm_native;
+    TABLE_CHECKS
     constexpr Program program{spans, entries};
     Machine machine{};
     constexpr unsigned target_ids[] = {TARGET_IDS};
@@ -58,6 +60,7 @@ class LinkedSpans(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         libraries, self.expected, self.rows = [], [], []
+        self.heads = {}
         for index, (base, raw) in enumerate(images):
             directory = root / 'libraries' / str(index) if index else root
             directory.mkdir(parents=True, exist_ok=True)
@@ -72,6 +75,7 @@ class LinkedSpans(unittest.TestCase):
             blocks, spans, _ = arm_native.inventory(rows, len(rows), allow_empty=bool(index))
             graphs = native_graph.select_static(blocks, spans, arm_native.continuations(blocks), base)
             compact = pre.compact_heads(blocks, graphs)
+            self.heads[base] = [f'r{base}' if pc in compact else f'b{pc}' for pc in blocks]
             for head, seq in blocks.items():
                 for i, *_ in seq:
                     target = f'r{base}' if head in compact or i.address != head else f'b{head}'
@@ -107,8 +111,57 @@ class LinkedSpans(unittest.TestCase):
         targets = {name: i for i, name in enumerate(sorted({name for _, name in rows}), 1)}
         definitions = [f'PS5_ARM_BLOCK void {name}(Machine&) {{ called = {i}; }}'
                        for name, i in targets.items()]
+        # Link the generated definition separately from its declaration.
+        # The ordinary functions are replaced by the typed stubs above.
+        tables, checks = [], []
+        for payload in payloads:
+            unit = (payload.directory / 'image0.hpp').read_text()
+            steps = (payload.directory / 'image1.hpp').read_text()
+            resume = payload.directory / 'resumes.hpp'
+            if not resume.exists():
+                self.assertNotIn('extern constexpr Block ', unit)
+                self.assertNotIn('(*steps[]', steps)
+                continue
+            heads = self.heads[payload.base]
+            symbol = f'ps5_r{payload.base}_heads'
+            declaration = f'extern const Block {symbol}[{len(heads)}];'
+            handler = resume.read_text()
+            self.assertIn(declaration, handler)
+            self.assertIn(f'static constexpr auto& heads = {symbol};', handler)
+            self.assertNotIn('Block heads[]', handler)
+            definitions.append(declaration)
+            tables.append(f'#include "{payload.directory.relative_to(root)}/shared.hpp"')
+            definition = unit[unit.index('extern constexpr Block '):]
+            self.assertEqual(definition.splitlines(), [f'extern constexpr Block {symbol}[] = {{',
+                                                       *(f'  {target},' for target in heads), '};'])
+            tables.append(definition)
+            for i, target in enumerate(heads):
+                checks.append(f'if ({symbol}[{i}] != {target}) return 6;')
+
+            # Resolve the ordinal used by each packed site to the matching
+            # step function in this image, even for identical libraries.
+            sites = (payload.directory / 'sites.bin').read_bytes()
+            ordinals = {row[2] for row in struct.iter_unpack('<IIII', sites)}
+            self.assertEqual(ordinals, set(range(len(ordinals))))
+            ns = f'ps5_r{payload.base}_continuations'
+            declaration = f'extern Block (*const steps[{len(ordinals)}])(Machine&, unsigned);'
+            self.assertIn(f'namespace {ns} {{', handler)
+            self.assertIn(declaration, handler)
+            self.assertNotIn('(*steps[]', handler)
+            tables.append(steps[steps.index(f'namespace {ns} {{'):])
+            definitions.extend([f'namespace {ns} {{', declaration])
+            for i in sorted(ordinals):
+                self.assertIn(f'\nBlock step{i}(Machine& m, unsigned pos) {{', handler)
+                definitions.append(f'Block step{i}(Machine&, unsigned) {{ return nullptr; }}')
+                checks.append(f'if ({ns}::steps[{i}] != {ns}::step{i}) return 7;')
+            definitions.append('}')
+        if tables:
+            (root / 'tables.cpp').write_text('#include "arm_native.hpp"\nnamespace ps5::cpu::arm_native {\n'
+                                            + '\n'.join(tables) + '\n}\n')
+            objects.append(root / 'tables.cpp')
         expected = ', '.join(f'{{{pc}ULL, {name}}}' for pc, name in rows)
         source = PROBE.replace('PAYLOAD_POINTERS', pointers).replace('EXPECTED_ROWS', expected)
+        source = source.replace('TABLE_CHECKS', '\n'.join(checks))
         source = source.replace('TARGET_IDS', ', '.join(str(targets[name]) for _, name in rows))
         (root / 'read.cpp').write_text(source.replace('DEFINITIONS', '\n'.join(definitions)))
         compile_args = [*compiler, '-std=c++20', '-O3', '-I', ROOT / 'src/cpu', '-I', ROOT / 'include']
