@@ -57,8 +57,10 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         }
         if (p[0] == 0xc0065800) {
             // ACQUIRE_MEM addresses and lengths are in 256-byte blocks.
-            // A cache barrier does not authorize a memory read or write.
-            require(p.size() >= 8 && !(p[1] & ~0x82000000u) && p[3] <= 0xff && p[5] <= 0xff &&
+            // On the graphics queue both cache actions (bits 25 and 26)
+            // order synchronous work without authorizing any memory access.
+            constexpr uint32_t graphics_controls = (1u << 31) | (1u << 25) | (1u << 26);
+            require(p.size() >= 8 && !(p[1] & ~graphics_controls) && p[3] <= 0xff && p[5] <= 0xff &&
                     p[6] <= 0xffff && !(p[7] & ~0x3dfffu));
             require(join(p[2], p[3]) <= (1ull << 40) - join(p[4], p[5]));
             ++result.sync.acquires;
