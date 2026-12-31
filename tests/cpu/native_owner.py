@@ -93,7 +93,9 @@ def generate_units(header, include, flags=()):
         source = (root / 'shared.hpp').read_text()
         for part in parts:
             body = part.read_text().removeprefix('#define PS5_ARM_IMAGE_UNIT 1\n')
-            source += body.removeprefix('#include "shared.hpp"\n')
+            # The combined fixture already has every declaration.
+            include = part.with_suffix('.inc').name if part.stem.startswith('image') else 'shared.hpp'
+            source += body.removeprefix(f'#include "{include}"\n')
         header.write_text(source)
     write_image(include, image, loop_only=True)
 

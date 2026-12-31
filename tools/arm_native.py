@@ -356,7 +356,8 @@ def bind(seq, resume, *, data=False, retry=None):
     return guards, operands
 
 
-def verified_ret(slot, options, refusal, remaining, dispatch_stats, *, tail=native_region.tail):
+def verified_ret(slot, options, refusal, remaining, dispatch_stats, *,
+                 tail=native_region.tail, block=native_region.block_name):
     """RET to a compiled continuation in this validated immutable epoch."""
     # Only inventory-produced block entries can be predicted. The ordinary
     # slot read is authoritative, including a pivot or a changed target.
@@ -370,7 +371,7 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats, *, tail=nati
         for pc in sorted(options):
             yield f'if (target == {literal(pc)}) {{'
             yield f'  regs[4] += 8; m.commit(target, {remaining});'
-            yield '  ' + tail(f'b{pc}', dispatch_stats)
+            yield '  ' + tail(block(pc), dispatch_stats)
             yield '}'
     # Without an exact match, require the ordinary canonical address and
     # executable mapping before committing anything, including RSP.
@@ -419,7 +420,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, shortcuts=None,
             # Bind the digest of the exact snapshot used for discovery and lowering.
             units.stream = units.owner
             yield f'static constexpr Image library_{base}{{{literal(base)}, {size}ULL, {{{digest}}}}};'
-            units.stream = units.shared
+            units.stream = units.preamble
         else:
             yield f'#define PS5_ARM_IMAGE_RANGE {literal(base)}, {size}ULL'
             yield '#define PS5_ARM_PROGRAM_ABI 1'
@@ -472,17 +473,16 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, shortcuts=None,
             yield f'  {{{literal(pc)}, bytes_{j}}},'
         yield '};'
     if units:
-        units.stream = units.shared
+        units.stream = units.preamble
         if split_blocks or compact:
             yield f'PS5_ARM_BLOCK void {shared_resume}(Machine&);'
-    for pc in blocks:
-        if pc in compact:
-            yield f'inline constexpr Block b{pc} = {shared_resume};'
-        else:
+    else:
+        for pc in blocks:
             yield f'{linkage}PS5_ARM_BLOCK void b{pc}(Machine&);'
+    block = units.block if units else native_region.block_name
 
     def go(target):
-        return native_region.tail(f'b{target}' if target in blocks else None, dispatch_stats)
+        return native_region.tail(block(target) if target in blocks else None, dispatch_stats)
 
     mark('planning')
     if shortcuts is None:
@@ -523,13 +523,13 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, shortcuts=None,
             units.function(graph=True)
         yield from native_graph_emit.emit(graph, blocks, bind, lower, fuse, compiled_services=compiled_services,
                                           arm_runtime=arm_runtime, ordinal=ordinal, linkage=linkage, call_events=call_events,
-                                          dispatch_stats=dispatch_stats,
+                                          block=block, dispatch_stats=dispatch_stats,
                                           stack=stack, offsets=offsets,
                                           lazy_flags=lazy_flags, edge_accounting=edge_accounting,
                                           flag_flow=flag_flow, frame_offsets=frame_offsets,
                                           data_offsets=data_offsets, state_transfer=state_transfer)
     if units:
-        units.stream = units.shared
+        units.stream = units.page_plan
     mark('planning')
     pages = native_graph_emit.fixed_pages(graphs, blocks, offsets) if graphs and offsets is not None else []
     if arm_runtime:
@@ -557,7 +557,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, shortcuts=None,
         resume = 'Resume' if split else 'false'
         retry = set()
         guards, operands = bind(seq, resume, data=data_offsets, retry=retry)
-        ordinary = f'ordinary{pc}' if pc in regions or pc in graph_roots else f'b{pc}'
+        ordinary = f'ordinary{pc}' if pc in regions or pc in graph_roots else block(pc)
         # Machine::r is fixed for the dispatch. Snapshot only the host
         # pointer, never the guest registers. A guest store or helper call
         # cannot rebind it. Guest memory operands remain free to alias.
@@ -587,7 +587,9 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, shortcuts=None,
             yield '  const auto budget = m.left;'
             for name, _ in guards.values():
                 yield f'  uint8_t* {name} = nullptr;'
-        fast = native_frame.trace(seq, blocks, shortcuts, call_events=call_events, dispatch_stats=dispatch_stats, data_offsets=data_offsets)
+        fast = native_frame.trace(seq, blocks, shortcuts, call_events=call_events,
+                                  dispatch_stats=dispatch_stats, data_offsets=data_offsets,
+                                  references=units.references[units.stream] if units else None)
         if fast and split:
             yield '  if constexpr (!Resume) {'
         yield from fast
@@ -626,7 +628,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, shortcuts=None,
             options = shortcuts.get(i.address)
             if options:
                 slot = operands.get(j, 'regs[4]')
-                for line in verified_ret(slot, options, exit_at, f'budget - {j+1}', dispatch_stats):
+                for line in verified_ret(slot, options, exit_at, f'budget - {j+1}', dispatch_stats, block=block):
                     yield '    '+line
                 yield '  }'
                 continue
@@ -663,7 +665,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, shortcuts=None,
                 yield f'    m.commit({literal(edges[1])}, budget - {j+1}); {go(edges[1])}'
             elif i is last:
                 if i.mnemonic == 'call' and len(edges) == 2 and edges[1] in predicted:
-                    yield f'    m.predict(regs[4], {literal(edges[1])}, b{edges[1]});'
+                    yield f'    m.predict(regs[4], {literal(edges[1])}, {block(edges[1])});'
                 yield f'    m.commit({literal(edges[0])}, budget - {j+1});'
                 yield '    '+go(edges[0])
             yield '  }'
@@ -687,7 +689,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, shortcuts=None,
             # Keep the initializer out of the handlers' unit. Otherwise LLVM
             # walks every target for each step that indexes the table.
             units.stream = units.parts[0]
-            yield from resumes.heads(shared_resume, linked=True)
+            yield from resumes.heads(shared_resume, linked=True, block=block)
         # Every image has at least two ordinary units. Separate the step
         # pointers from advance() so LLVM cannot expand the dispatch cycle.
         step_unit = units.parts[1] if linked else None
@@ -695,6 +697,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, shortcuts=None,
         units.parts.insert(0, units.stream)
         yield from resumes.emit(shared_resume, directory=units.table_directory, step_unit=step_unit, mark=mark)
         units.stream = units.owner
+    if units:
+        units.declarations(blocks, bridges, shared_resume)
     if bridges:
         yield '#define PS5_ARM_PAGE_BRIDGES 1'
         for pc, seq in bridges:

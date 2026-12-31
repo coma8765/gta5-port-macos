@@ -148,7 +148,7 @@ class Resumes:
                 sites.extend(_SITE.pack(i.address - base, end - i.address, *cache[code]))
         return base, sites, values, functions
 
-    def heads(self, name, *, linked):
+    def heads(self, name, *, linked, block=native_region.block_name):
         if linked:
             yield f'extern constexpr Block ps5_{name}_heads[] = {{'
         else:
@@ -156,7 +156,7 @@ class Resumes:
         # Compact heads alias this image's resume function. Naming it
         # directly avoids quadratic alias conversion in large Clang initializers.
         for pc in self.ordinals:
-            target = name if pc in self.compact else f'b{pc}'
+            target = name if pc in self.compact else block(pc)
             yield f'  {target},'
         yield '};'
 

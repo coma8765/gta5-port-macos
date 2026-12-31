@@ -71,6 +71,7 @@ class Audit:
         require(all(h.name == 'resumes.hpp' or re.fullmatch(r'image[0-9]+[.]hpp', h.name)
                     for h in headers[1:]))
         expected = {*headers, self.stage / 'shared.hpp'}
+        expected.update(h.with_suffix('.inc') for h in headers[1:] if h.name != 'resumes.hpp')
         data = []
         for directory in dict.fromkeys(h.parent for h in headers[1:]):
             if directory != self.stage:

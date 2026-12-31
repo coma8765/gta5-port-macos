@@ -3,7 +3,7 @@ from collections import Counter
 from functools import partial
 
 from fex_regions_aot import LIMIT, RETURNS, X86_OP_MEM, X86_OP_REG, literal
-from native_region import call_event, indirect_exit, inventory_marker, local, tail
+from native_region import block_name, call_event, indirect_exit, inventory_marker, local, tail
 
 
 def fixed_read(i):
@@ -53,7 +53,7 @@ def ordinary_pages(pages, graphs, blocks, hits):
 
 
 def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm_runtime=False, compiled_services=False, dispatch_stats=False, stack=False, offsets=None, lazy_flags=False,
-         edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, linkage="static ", call_events=False):
+         edge_accounting=False, flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, linkage="static ", call_events=False, block=block_name):
     if data_offsets:
         if offsets is None:
             raise ValueError('data offsets require graph offsets')
@@ -67,8 +67,8 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
         yield f'{linkage}PS5_ARM_BLOCK void ordinary{pc}(Machine&);'
 
     def ordinary(pc):
-        target = 'ordinary' if pc in roots else 'b'
-        return f'[[clang::musttail]] return {target}{pc}(m);'
+        target = f'ordinary{pc}' if pc in roots else block(pc)
+        return f'[[clang::musttail]] return {target}(m);'
 
     # A conservative stop/service overlap only declines the graph. No
     # fallback may re-enter this wrapper without advancing the guest.
@@ -289,7 +289,7 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
         def jump(target):
             if target in edges:
                 return ingress(k, edges[target])
-            link = tail(f'b{target}' if target in blocks else None, dispatch_stats)
+            link = tail(block(target) if target in blocks else None, dispatch_stats)
             stmt = finish(f'{save(literal(target), len(seq))} {link}')
             return plan_flags.edge(k, None, stmt) if plan_flags else stmt
 
@@ -471,4 +471,4 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
     # targets b<pc>. A checked caller must enter its exact ordinary block.
     for pc in roots:
         fallback = f'if (!m.owned) {{ {ordinary(pc)} }} ' if arm_runtime else ''
-        yield f'{linkage}PS5_ARM_BLOCK void b{pc}(Machine& m) {{ {fallback}[[clang::musttail]] return {name}(m); }}'
+        yield f'{linkage}PS5_ARM_BLOCK void {block(pc)}(Machine& m) {{ {fallback}[[clang::musttail]] return {name}(m); }}'

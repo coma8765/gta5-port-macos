@@ -102,6 +102,104 @@ class Startup(unittest.TestCase):
         self.assertEqual(out.stat().st_mode & 0o077, 0)
         return out.read_text()
 
+    def check_declarations(self, root):
+        # Read the emitted C++ independently of the generator's dependency sets.
+        symbol = re.compile(r'\bb\d+\b')
+        parts = sorted(root.rglob('image*.hpp'))
+        self.assertTrue(parts)
+        for part in parts:
+            body = part.read_text()
+            include = part.with_suffix('.inc')
+            self.assertIn(f'#include "{include.name}"', body)
+            shared = part.with_name('shared.hpp').read_text().splitlines()
+            used = set(symbol.findall(body))
+            scoped = include.read_text()
+            self.assertCountEqual(symbol.findall(scoped), used)
+            expected = [line for line in shared
+                        if not (match := symbol.search(line)) or match[0] in used]
+            self.assertEqual(scoped.splitlines(), expected)
+
+    def test_graph_exit_frame_shortcuts_and_bridge(self):
+        # The graph exits to a compact head. Its non-root budget fallback
+        # and the bridge's tail run in different units from their targets.
+        rows = [dict(pc=4096, hex='7502 eb02 eb00 ffe0', retired=1),
+                dict(pc=4128, hex='5059 525b e801000000 c3 c3', retired=1),
+                dict(pc=4144, hex='c3', retired=1), dict(pc=4160, hex='c3', retired=1)]
+        graph = native_graph.Graph((0,), (native_graph.Block(4096, 1, 2, 'branch', (1,)),
+                                         native_graph.Block(4098, 1, 2, 'direct', ())))
+        bridge, _, _ = arm_native.inventory([dict(pc=4192, hex='eb9e', retired=1)], 1)
+        # Force one-block stripes and a compact continuation to expose
+        # dependencies independently of the cost-based head selection.
+        for index, order in enumerate((rows, rows[::-1])):
+            root = self.root / str(index)
+            root.mkdir()
+            blocks, spans, observed = arm_native.inventory(order, len(rows))
+            with contextlib.ExitStack() as files:
+                owner = files.enter_context((root / 'program.hpp').open('x'))
+                units = ImageUnits(files)
+                units.start(owner, blocks, [graph])
+                units.width = 1
+                units.compact = {4100, 4160}
+                for line in arm_native.emit(blocks, spans, observed, graphs=[graph], units=units,
+                                            arm_runtime=True, image=(4096, bytes(128)), resume_all=True,
+                                            shortcuts={4137: {4160}, 4138: {4137}}, bridges=bridge.items()):
+                    units.stream.write(line + '\n')
+            self.check_declarations(root)
+            body = (root / 'image0.hpp').read_text()
+            self.assertIn('return b4100(m)', body.split('void b4096(Machine& m)')[0])
+            self.assertIn('return b4098(m)', body)
+            other = (root / 'image1.hpp').read_text()
+            self.assertIn('++m.links->frames', other)
+            self.assertIn('return b4160(m)', other)
+            self.assertIn('return b4137(m)', other)
+            alias = (root / 'image1.inc').read_text()
+            self.assertLess(alias.index('void r4096(Machine&);'), alias.index('Block b4160 = r4096;'))
+            self.assertIn('void b4192(Machine&);', (root / 'shared.hpp').read_text())
+            self.assertIn('return b4096(m)', other)
+
+        def generated(root):
+            return {p.name: p.read_bytes() for p in root.iterdir()}
+        self.assertEqual(generated(self.root / '0'), generated(self.root / '1'))
+
+    def test_predicted_call_continuations(self):
+        # Five CALLs to the same RET use the host hint instead of a ladder.
+        rx = self.root / 'rx'
+        rx.write_bytes(b''.join(b'\xe8' + (21 - 5*i).to_bytes(4, 'little') for i in range(5))
+                       + b'\xc3\xc3')
+        with contextlib.ExitStack() as files:
+            self.cli('--static', rx, '--base', 4096, '--entry', 4096, units=ImageUnits(files))
+        self.check_declarations(self.root)
+        bodies = ''.join(p.read_text() for p in self.root.glob('image*.hpp'))
+        self.assertEqual(bodies.count('m.predict('), 5)
+        self.assertIn('m.recall(', bodies)
+
+    def test_compact_alias_alone_needs_resume_prototype(self):
+        # No local split block or explicit resume tail in this unit.
+        blocks, spans, observed = arm_native.inventory([dict(pc=4096, hex='c3 c3', retired=1)], 1)
+        bridge, _, _ = arm_native.inventory([dict(pc=4100, hex='ebfb', retired=1)], 1)
+        with contextlib.ExitStack() as files:
+            units = ImageUnits(files)
+            owner = files.enter_context((self.root / 'program.hpp').open('x'))
+            units.start(owner, blocks, [])
+            for line in arm_native.emit(blocks, spans, observed, units=units, arm_runtime=True,
+                                        image=(4096, bytes.fromhex('c3 c3 cc cc eb fb')), bridges=bridge.items()):
+                units.stream.write(line + '\n')
+        self.check_declarations(self.root)
+        include = (self.root / 'image0.inc').read_text()
+        self.assertNotIn('Block b4096', include)
+        self.assertLess(include.index('void r4096(Machine&);'), include.index('Block b4097 = r4096;'))
+        self.assertNotIn('r4096', (self.root / 'image0.hpp').read_text())
+
+    def test_missing_block_is_not_an_implicit_external(self):
+        with contextlib.ExitStack() as files:
+            units = ImageUnits(files)
+            owner = files.enter_context((self.root / 'program.hpp').open('x'))
+            units.start(owner, {}, [])
+            units.function()
+            units.block(4096)
+            with self.assertRaisesRegex(ValueError, 'undeclared block target'):
+                units.declarations({}, (), 'r4096')
+
     def test_parallel_owner_matches_single_unit(self):
         rx = self.root / 'rx'
         rx.write_bytes(bytes.fromhex('85c0 7404 01d0 eb02 29d0 c3 90 c3'))
@@ -110,7 +208,8 @@ class Startup(unittest.TestCase):
         with contextlib.ExitStack() as files:
             units = ImageUnits(files)
             owner = self.cli(*args, units=units)
-        shared = Path(units.shared.name).read_text()
+        self.check_declarations(self.root)
+        shared = (self.root / 'shared.hpp').read_text()
         self.assertEqual(entries(owner), entries(single))
         self.assertEqual(spans(owner), spans(single))
         self.assertIn('PS5_ARM_DISPATCH_PLAN', shared)
@@ -152,6 +251,7 @@ class Startup(unittest.TestCase):
             report = io.StringIO()
             with contextlib.redirect_stderr(report):
                 arm_prebuild.generate_images(root / 'program.hpp', main, 4096, 4096, False, (), {}, libraries)
+            self.check_declarations(root)
             files = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
             return files, report.getvalue()
 

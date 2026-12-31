@@ -47,6 +47,7 @@ class Provenance(unittest.TestCase):
         audit = self.attempt('cold')
         headers = [write(self.stage / name) for name in ('program.hpp', 'image0.hpp')]
         write(self.stage / 'shared.hpp')
+        include = write(self.stage / 'image0.inc')
         source = write(self.stage / 'span_data.s')
         for assembly in ([], [source, source], [source]):
             with self.assertRaises(ValueError):
@@ -62,7 +63,12 @@ class Provenance(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit.generated(headers, [source])
         write(self.stage / 'spans.o')
+        include.unlink()
+        with self.assertRaises(ValueError):
+            audit.generated(headers, [source])
+        write(include)
         audit.generated(headers, [source])
+        self.assertEqual(audit.artifacts['image0.inc']['origin'], 'generate')
         self.assertEqual(list(audit.units.values()), [*headers, source])
         obj = source.with_suffix('.o')
         audit.recipe[0].extend(['-c', str(prebuild.ROOT / 'src/cpu/arm_native.cpp')])
@@ -85,6 +91,7 @@ class Provenance(unittest.TestCase):
             directory = self.stage / str(index)
             directory.mkdir(mode=0o700)
             headers.append(write(directory / 'image0.hpp'))
+            write(directory / 'image0.inc')
             write(directory / 'shared.hpp')
             header = write(directory / 'program.hpp')
             if index != 1:

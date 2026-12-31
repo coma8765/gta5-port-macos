@@ -220,6 +220,10 @@ def indirect_exit(i, commit, compiled_services, dispatch_stats):
     return f'{{ {commit} return; }}' if dispatch_stats else 'return ' + commit
 
 
+def block_name(pc):
+    return f'b{pc}'
+
+
 def tail(target, dispatch_stats):
     """Only guest edges count. Wrapper, guard and resume calls are plumbing."""
     if target is None:

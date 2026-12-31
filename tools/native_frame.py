@@ -19,6 +19,7 @@ class Frame:
         self.saved = {}
         self.forwarded = 0
         self.lines = []
+        self.targets = ()
         # Each scalar lane points at an immutable local spill snapshot,
         # independent of subsequent writes to its original stack slot.
         self.lanes = {}
@@ -253,7 +254,8 @@ class Frame:
                 self.emit('  '+self.flags.rstrip())
             options = (outer,) if outer else shortcuts.get(last.address, ())
             if len(options) <= 4:
-                for pc in sorted(options):
+                self.targets = sorted(options)
+                for pc in self.targets:
                     self.emit(f'  if (target == {literal(pc)}) {{ {tail(f"b{pc}", dispatch_stats)} }}')
             self.emit('  ' + tail(None, dispatch_stats))
         self.emit('}')
@@ -274,7 +276,7 @@ class Frame:
         return out+['    }', '  }']
 
 
-def trace(seq, blocks, shortcuts, *, dispatch_stats=False, data_offsets=False, call_events=False):
+def trace(seq, blocks, shortcuts, *, dispatch_stats=False, data_offsets=False, call_events=False, references=None):
     """Probe the entire fast path before touching architectural state.
     A miss runs the original guarded code, including its precise resumes.
     """
@@ -312,6 +314,10 @@ def trace(seq, blocks, shortcuts, *, dispatch_stats=False, data_offsets=False, c
             # Require a single, statically-derived stack grant for the
             # larger specialization to repay the additional code size.
             require(len(frame.grants) == 1 and frame.forwarded >= 4)
-        return frame.render(count)
+        lines = frame.render(count)
+        # A rejected specialization contributes no direct return edges.
+        if references is not None:
+            references.update(frame.targets)
+        return lines
     except Unsupported:
         return []

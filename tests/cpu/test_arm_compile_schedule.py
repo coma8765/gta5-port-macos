@@ -29,6 +29,8 @@ class CompileSchedule(unittest.TestCase):
             (root / 'shared.hpp').touch()
             headers = [root / f'unit{i}.hpp' for i in range(len(sizes))]
             for path, size in zip(headers, sizes):
+                if path != headers[0]:
+                    path.with_suffix('.inc').touch()
                 with path.open('wb') as stream:
                     stream.truncate(size * MIB)
 
@@ -120,6 +122,7 @@ class CompileSchedule(unittest.TestCase):
                     with (directory / part).open('wb') as stream:
                         stream.truncate((16 if part == 'program.hpp' else 8) * MIB)
                 headers.append(directory / 'image0.hpp')
+                headers[-1].with_suffix('.inc').touch()
                 with headers[-1].open('wb') as stream:
                     stream.truncate(9 * MIB)
             # The owner fills the 2 GiB budget. Each image costs 1056 MiB with local declarations.
@@ -148,6 +151,9 @@ class CompileSchedule(unittest.TestCase):
             headers = [root / name for name in ('program.hpp', 'image0.hpp', 'image1.hpp')]
             for header in headers:
                 header.touch()
+            # Empty scoped inputs must not let more compilers run.
+            for header in headers[1:]:
+                header.with_suffix('.inc').touch()
             with (root / 'shared.hpp').open('wb') as shared:
                 shared.truncate(20 * MIB)
             result = {}
@@ -157,6 +163,11 @@ class CompileSchedule(unittest.TestCase):
             memory.return_value = 8 * GIB
             self.assertEqual(prebuild.compile_headers(headers, headers.index, result), [0, 1, 2])
             self.assertEqual(result['compile_batches'], [3])
+            # Charge the actual include if it ever exceeds the floor.
+            with headers[2].with_suffix('.inc').open('wb') as scoped:
+                scoped.truncate(64 * MIB)
+            prebuild.compile_headers(headers, headers.index, result)
+            self.assertEqual(result['compile_batches'], [2, 1])
             memory.return_value = 0
             calls = []
 

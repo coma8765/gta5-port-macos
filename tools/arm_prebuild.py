@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import fcntl
 import gc
 import hashlib
+from io import StringIO
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -278,7 +280,8 @@ class ImageUnits:
         self.owner = owner
         stage = Path(owner.name).parent
         self.table_directory = stage if self.span_data is not None else None
-        self.shared = self.stream = self.files.enter_context((stage / 'shared.hpp').open('x'))
+        self.preamble = self.stream = StringIO()
+        self.page_plan = StringIO()
         # Bound simultaneous Clang memory and avoid launching idle compilers
         # for small fixtures. Keep graph wrappers together with their graph.
         self.compact = compact_heads(blocks, graphs)
@@ -292,13 +295,41 @@ class ImageUnits:
         self.width = min(BLOCKS_PER_STRIPE, width)
         print('#include "shared.hpp"', file=owner)
         self.parts = [self.image(f'image{index}.hpp') for index in range(count)]
+        self.references = {part: set() for part in self.parts}
         self.next = self.graph = 0
 
     def image(self, name):
         path = Path(self.owner.name).with_name(name)
         part = self.files.enter_context(path.open('x'))
-        print('#define PS5_ARM_IMAGE_UNIT 1\n#include "shared.hpp"', file=part)
+        include = 'shared.hpp' if name == 'resumes.hpp' else path.with_suffix('.inc').name
+        print(f'#define PS5_ARM_IMAGE_UNIT 1\n#include "{include}"', file=part)
         return part
+
+    def block(self, pc):
+        self.references[self.stream].add(pc)
+        return f'b{pc}'
+
+    def declarations(self, blocks, bridges, resume):
+        # Only buffer the common definitions. The owner and resume unit
+        # still get the full inventory, including standalone fixture tables.
+        extra = {pc for pc, _ in bridges}
+
+        def write(path, targets):
+            with path.open('x') as out:
+                out.write(self.preamble.getvalue())  # Declares resume before any alias.
+                for pc in targets:
+                    if pc in self.compact:
+                        out.write(f'inline constexpr Block b{pc} = {resume};\n')
+                    elif pc in blocks or pc in extra:
+                        out.write(f'PS5_ARM_BLOCK void b{pc}(Machine&);\n')
+                    else:
+                        raise ValueError('undeclared block target')
+                out.write(self.page_plan.getvalue())
+
+        write(Path(self.owner.name).with_name('shared.hpp'), chain(blocks, sorted(extra)))
+        for part, targets in self.references.items():
+            # Static inventory order is ascending guest address.
+            write(Path(part.name).with_suffix('.inc'), sorted(targets))
 
     def function(self, *, graph=False):
         # Keep adjacent blocks together. Distribute larger graphs separately.
@@ -539,16 +570,22 @@ def next_batch(sizes, cpus, available, pending, active):
 
 
 def compile_headers(headers, compile_unit, result):
-    shared = headers[0].with_name('shared.hpp').stat().st_size
-    sizes = [path.stat().st_size + shared for path in headers]
+    owner = headers[0]
+    common = owner.with_name('shared.hpp').stat().st_size
+    sizes = [owner.stat().st_size + common]
     # The combined owner includes each image's declarations and descriptor.
-    directories = {path.parent for path in headers[1:] if path.parent != headers[0].parent}
-    for directory in directories:
-        sizes[0] += sum((directory / name).stat().st_size
-                        for name in ('program.hpp', 'shared.hpp'))
-    for i, path in enumerate(headers[1:], 1):
-        if path.parent in directories:
-            sizes[i] += path.with_name('shared.hpp').stat().st_size
+    full = {}
+    for path in headers[1:]:
+        if path.parent not in full:
+            full[path.parent] = path.with_name('shared.hpp').stat().st_size
+            if path.parent != owner.parent:
+                sizes[0] += path.with_name('program.hpp').stat().st_size + full[path.parent]
+        # Keep the old full-header charge as a floor. Smaller includes
+        # alone are not evidence of a smaller peak compiler working set.
+        charge = full[path.parent]
+        if path.name != 'resumes.hpp':
+            charge = max(charge, path.with_suffix('.inc').stat().st_size)
+        sizes.append(path.stat().st_size + charge + (common if path.parent != owner.parent else 0))
     cpus = os.cpu_count() or 1
     available = available_memory()
     groups, active = [], {}

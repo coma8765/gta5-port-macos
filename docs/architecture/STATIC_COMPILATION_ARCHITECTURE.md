@@ -217,6 +217,15 @@ compare compiler changes separately from timed worker preparation.
    The [emitter][units] targets 18,432 dedicated instructions per ordinary
    compilation unit, with 2 to 24 units per image. It rotates groups of up
    to 128 adjacent blocks across units and keeps graph wrappers together.
+   Each ordinary unit includes a private `imageN.inc` with the common
+   definitions, the page plan and just the block names it defines or
+   references. The emitter records graph exits, ordinary tails, return
+   shortcuts and the first unit's target table as it writes code. It orders
+   declarations by guest address and declares the resume function before
+   compact aliases. The owner and resume unit retain the full `shared.hpp`.
+   The [cold audit](../../tools/cold_audit.py) checks each include against
+   the unit list and verifies its digest again before linking.
+
    The [owner unit][combined] combines the images' address tables and
    descriptors into a single program. For each image with native spans,
    the [generator](../../tools/arm_spans.py) streams their bytes in guest
@@ -245,9 +254,13 @@ compare compiler changes separately from timed worker preparation.
    `std::span` representation with the same compiler, headers and flags as
    the owner. An unknown layout stops preparation before signing.
 
-   The [Clang job queue](../../tools/arm_prebuild.py#L518-L580) estimates
+   The [Clang job queue](../../tools/arm_prebuild.py#L549-L617) estimates
    512 MiB plus 32 times the generated source bytes per job and budgets
-   half of available memory. A unit larger than the budget can run alone.
+   half of available memory. For an ordinary unit it charges the larger of
+   the scoped include and that image's full header. The combined page plan
+   counts once per job. This retains the previous memory allowance until
+   simultaneous resident memory and swap have been measured. A unit larger
+   than the budget can run alone.
    With more units than CPUs, the scheduler can bring forward units
    larger than one CPU's share of the text, preserving order within each
    group. It fills free slots as jobs finish. The [queue tests](../../tests/cpu/test_arm_compile_schedule.py)
@@ -389,14 +402,14 @@ An Automatic session may never reach a profiling report. Setting
 [ci]: ../../.github/static-build.sh#L7-L20
 [local]: ../../apps/macos/CMakeLists.txt#L23-L34
 [unbound]: ../../src/cpu/static_unbound.hpp#L1-L8
-[main]: ../../tools/arm_prebuild.py#L731-L838
+[main]: ../../tools/arm_prebuild.py#L768-L875
 [inspect]: ../../apps/macos/SourceSession.mm#L47-L64
 [standby]: ../../apps/macos/Runner.mm#L74-L99
 [request]: ../../apps/macos/Runner.mm#L150-L172
 [pin]: ../../src/runtime/selected_executable.hpp#L41-L56
 [extract-error]: ../../tools/arm_prebuild.py#L55-L59
 [verify]: ../../experiments/live/scoped_live.cpp#L2158-L2173
-[prepare]: ../../tools/arm_prebuild.py#L674-L728
+[prepare]: ../../tools/arm_prebuild.py#L711-L765
 [extract]: ../../src/cli/native_text.cpp#L90-L108
 [ranges]: ../../src/runtime/native_text.hpp#L23-L102
 [seeds]: ../../src/runtime/native_seeds.hpp#L12-L69
@@ -404,24 +417,24 @@ An Automatic session may never reach a profiling report. Setting
 [manifest]: ../../tools/arm_prebuild.py#L155-L193
 [fingerprint]: ../../tools/arm_prebuild.py#L98-L112
 [library-id]: ../../tools/arm_prebuild.py#L140-L153
-[valid]: ../../tools/arm_prebuild.py#L479-L493
+[valid]: ../../tools/arm_prebuild.py#L512-L525
 [discover]: ../../tools/arm_static.py#L68-L245
-[providers]: ../../tools/arm_prebuild.py#L312-L329
+[providers]: ../../tools/arm_prebuild.py#L344-L361
 [switches]: ../../tools/arm_switches.py
 [inventory]: ../../tools/arm_native.py#L145-L210
 [lower]: ../../tools/arm_native.py#L33-L56
 [graphs]: ../../tools/native_graph.py#L228-L245
 [profit]: ../../tools/native_graph.py#L286-L310
-[required]: ../../tools/arm_native.py#L958-L962
-[library-rule]: ../../tools/arm_native.py#L892-L901
+[required]: ../../tools/arm_native.py#L954-L957
+[library-rule]: ../../tools/arm_native.py#L885-L893
 [compact]: ../../tools/arm_prebuild.py#L196-L261
-[units]: ../../tools/arm_prebuild.py#L264-L309
+[units]: ../../tools/arm_prebuild.py#L269-L341
 [entries]: ../../tools/arm_native.py#L430-L451
-[resume-unit]: ../../tools/arm_native.py#L695-L721
+[resume-unit]: ../../tools/arm_native.py#L682-L703
 [resume]: ../../tools/arm_resume.py#L151-L277
 [tables]: ../../tools/arm_resume.py#L46-L66
-[combined]: ../../tools/arm_prebuild.py#L390-L445
-[compile]: ../../tools/arm_prebuild.py#L583-L670
+[combined]: ../../tools/arm_prebuild.py#L421-L476
+[compile]: ../../tools/arm_prebuild.py#L620-L708
 [launch]: ../../experiments/live/main.cpp#L386-L431
 [admission]: ../../experiments/live/scoped_live.cpp#L698-L710
 [validation]: ../../src/cpu/arm_native.cpp#L922-L971
