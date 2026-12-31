@@ -240,15 +240,14 @@ def writes_memory(op, index):
             op not in ('cmp', 'test', 'bt', 'idiv', 'div', 'mul', 'imul', 'jmp', 'clflush', 'clwb'))
 
 
-def fuse(seq, stack_singles=False, *, data_singles=False):
+def fuse(seq, stack_singles=False, *, data_singles=False, join_data=False):
     """Group fixed offsets from an unchanged GPR. Never infer alias freedom."""
     # Track ordinary PUSH/POP changes algebraically. Close a group on
     # any explicit register use (even a read) or implicit clobber. REG
     # canonicalizes partial registers, including ESP, BP and SPL.
     active, groups = {}, []
-    # Explicit reads end ordinary fusion, but do not revoke checked stack
-    # ranges. Associate each group with the proofs for that definition.
-    stack_ranges = {4: [], 5: []}
+    # Explicit reads split groups without changing the base definition.
+    ranges = {4: [], 5: []}
     delta = 0
     for j, (i, body, *_) in enumerate(seq):
         op, args = i.mnemonic, i.operands
@@ -271,7 +270,9 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
             if not group or max(group['end'], pos+width) - min(group['start'], pos) > 256:
                 group = active[base] = dict(base=base, start=pos, end=pos+width,
                                             write=False, uses=[])
-                groups.append((group, stack_ranges.get(base)))
+                if join_data and base not in ranges:
+                    ranges[base] = []
+                groups.append((group, ranges.get(base)))
             group['start'] = min(group['start'], pos)
             group['end'] = max(group['end'], pos + width)
             group['write'] |= write
@@ -291,14 +292,28 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
             explicit.discard(4)
         for reg in changed | explicit:
             active.pop(reg, None)
-            if reg in stack_ranges and (reg in changed or native_region.modified(i, body) & (1 << reg)):
-                stack_ranges[reg] = []
+            if reg in ranges and (reg in changed or native_region.modified(i, body) & (1 << reg)):
+                ranges[reg] = []
 
-    # Wait for the last use and rights of each group. Never widen an
-    # earlier check or move a possible refusal ahead of a guest store.
+    # Wait for the last use and rights of each group. Only retryable data
+    # probes may widen. Keep the same span limit and never bridge a gap
+    # or ask a read-only group for write access.
     retained = []
     for group, prior in groups:
         if prior is None:
+            retained.append(group)
+            continue
+        if group['base'] not in (4, 5):
+            if prior:
+                proof = prior[-1]
+                lo = min(proof['start'], group['start'])
+                hi = max(proof['end'], group['end'])
+                if (proof['write'] == group['write'] and hi - lo <= 256 and
+                        proof['start'] <= group['end'] and group['start'] <= proof['end']):
+                    proof.update(start=lo, end=hi, joined=True)
+                    proof['uses'].extend(group['uses'])
+                    continue
+            prior.append(group)
             retained.append(group)
             continue
         for proof in reversed(prior):
@@ -313,9 +328,10 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
             (stack_singles if g['base'] in (4, 5) else data_singles)]
 
 
-def bind(seq, resume, *, data=False):
+def bind(seq, resume, *, data=False, retry=None):
+    """Ordinary callers supply a set to collect probes requiring ordered retry."""
     guards, operands = {}, {}
-    for g in fuse(seq, stack_singles=True):
+    for g in fuse(seq, stack_singles=True, join_data=data and retry is not None):
         j, disp, pos, _ = g['uses'][0]
         name = f'window{j}'
         lo, reg, write = g['start'], g['base'], int(g['write'])
@@ -327,6 +343,8 @@ def bind(seq, resume, *, data=False):
         affine = data and reg not in (4, 5)
         if affine:
             guards[j] = name, f'm.affine_ram<{write}>(regs[{reg}], {lo}LL, {size})'
+            if g.get('joined'):
+                retry.add(j)
         else:
             # Distinguish graph admissions from singleton and fused group checks.
             uses = f", {len(g['uses'])}" if data and reg in (4, 5) else ''
@@ -531,7 +549,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         end = last.address + last.size
         split = pc in split_blocks and not units
         resume = 'Resume' if split else 'false'
-        guards, operands = bind(seq, resume, data=data_offsets)
+        retry = set()
+        guards, operands = bind(seq, resume, data=data_offsets, retry=retry)
         ordinary = f'ordinary{pc}' if pc in regions or pc in graph_roots else f'b{pc}'
         # Machine::r is fixed for the dispatch. Snapshot only the host
         # pointer, never the guest registers. A guest store or helper call
@@ -589,8 +608,11 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 name, probe = guards[j]
                 yield f'    if constexpr (!{resume}) {{'
                 yield f'      {name} = {probe};'
-                refuse = ' && !m.data_offsets' if probe.startswith('m.affine_ram<') else ''
-                yield f'      if (!{name}{refuse}) {exit_at}'
+                # A wider probe must fall back to each original access even
+                # on a finite dispatch with runtime data offsets disabled.
+                if j not in retry:
+                    refuse = ' && !m.data_offsets' if probe.startswith('m.affine_ram<') else ''
+                    yield f'      if (!{name}{refuse}) {exit_at}'
                 yield '    }'
             # Fixed pages are required for split workers and exclude memory stats.
             if not units and data_offsets and (j not in operands or split):

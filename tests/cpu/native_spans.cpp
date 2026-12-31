@@ -157,8 +157,8 @@ int main() try {
         std::array<uint8_t,8192> before, expected;
         std::copy_n(host, before.size(), before.begin());
         for (unsigned i = 0; i < retired; ++i) check(resume(1) == 1, "checked data step");
-        check(pc == code + which * 32 + end, "checked data PC");
         if (dispatch.lookup(pc)) check(!resume(1), "checked data refusal");
+        check(pc == code + which * 32 + end, "checked data PC");
         const auto next = pc;
         const auto regs = std::to_array(r);
         const auto result = flags;
@@ -171,16 +171,21 @@ int main() try {
               flags == result && regs == std::to_array(r) &&
               std::equal(expected.begin(), expected.end(), host), "data span differential");
     };
-    dispatch.data_offsets = true;
     const uint64_t seed = 0x1122334455667788ULL;
     std::memcpy(host, &seed, sizeof(seed));
-    compare(16, data+4094, 5, 13);  // unaligned INC straddles pages
     memory.map(data+12288,4096,6);
-    compare(16, data+8188, 3, 7);  // second pair in a hole
-    memory.protect(data,4096,4);
-    compare(17, data+4088, 5, 14);  // read-only prefix, writable tail
-    compare(17, data+128, 3, 8);    // no write upgrade
-    memory.protect(data,4096,6);
+    for (bool offsets : {false, true}) {
+        dispatch.data_offsets = offsets;
+        compare(16, data+4094, 5, 13);  // unaligned INC straddles pages
+        compare(16, data+8188, 3, 7);   // second pair in a hole
+        memory.protect(data+4096,4096,4);
+        compare(16, data+4092, 3, 7);   // valid INC before a protected store
+        memory.protect(data+4096,4096,6);
+        memory.protect(data,4096,4);
+        compare(17, data+4088, 5, 14);  // read-only prefix, writable tail
+        compare(17, data+128, 3, 8);    // no write upgrade
+        memory.protect(data,4096,6);
+    }
     r[6] = data+128;
     r[3] = 0x12345678;
     compare(19, r[6], 4, 9);

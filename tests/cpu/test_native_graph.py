@@ -240,12 +240,42 @@ class GraphTest(unittest.TestCase):
         self.assertTrue(markers[-1].endswith(', true);'))
         self.assertEqual(text.count('#ifdef PS5_ARM_MEMORY_STATS'), len(markers))
 
+    def test_ordinary_data_proofs(self):
+        def emitted(raw):
+            blocks, spans = inventory([(0, raw)])
+            return '\n'.join(arm.emit(blocks, spans, set(), offsets={}, data_offsets=True))
+
+        # Two writable groups meet in reverse address order.
+        body = emitted('894704 8b4f04 4889fa 8907 8b1f')
+        self.assertEqual(body.count('m.affine_ram<'), 1)
+        self.assertIn('m.affine_ram<1>(regs[7], 0LL, 8)', body)
+        self.assertEqual(body.count('window0, 4, 4, 1)'), 2)
+        self.assertEqual(body.count('window0, 0, 4, 1)'), 2)
+        self.assertNotIn('if (!window0', body)
+        self.assertIn('m.affine_ram<0>(regs[7], -4LL, 8)', emitted('8b47fc 4889fa 8b0f'))
+        # Two touching groups would exceed the 256-byte bound together.
+        wide = emitted('8b07 8b8ffc000000 4889fa 8b8f00010000')
+        self.assertIn('m.affine_ram<0>(regs[7], 0LL, 256)', wide)
+        self.assertEqual(wide.count('m.affine_operand<'), 2)
+
+        # A read-only prefix remains eligible on a protected page.
+        mixed = emitted('8b07 8b4f04 4889fa 894f08 8b5f08')
+        self.assertIn('m.affine_ram<0>(regs[7], 0LL, 8)', mixed)
+        self.assertIn('m.affine_ram<1>(regs[7], 8LL, 4)', mixed)
+
+        # Partial, helper, implicit and pointer-replacing writes all kill
+        # the prior definition. Indexed operands and gaps stay independent.
+        for raw in ('8b07 40b780 8b0f', '8b07 c5fa2cf9 8b0f', '8b38 41f7f1 8b08',
+                    '488b3f 488b3f', '8b07 4889fa 8b0c57', '8b07 4889fa 8b4f05'):
+            with self.subTest(raw=raw):
+                self.assertNotIn('m.affine_ram<', emitted(raw))
+
     def test_data_offsets(self):
         # A copy reads RSI without changing it. The final load can
         # overwrite RSI after using its old value to address the operand.
         blocks, spans = inventory([(0, '488b4608 4889f2 488b7610 eb00 ebf1')])
         graph, = choose(blocks, spans, [0, 13, 0, None]*3)
-        self.assertFalse(arm.fuse(blocks[BASE]))  # Two ordinary checks.
+        self.assertFalse(arm.fuse(blocks[BASE]))  # No retry capability.
 
         def render(**options):
             return '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], **options))

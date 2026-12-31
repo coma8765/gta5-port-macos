@@ -25,6 +25,15 @@ def rows(blocks, *graphs, compact=(), bridges=()):
 
 
 class ExecutionVariants(unittest.TestCase):
+    def test_ordinary_retry_keeps_each_operand(self):
+        blocks, _ = inventory('8907 4889fa 894704')
+        first, _, last = rows(blocks)
+        self.assertEqual(first[6][0], ('retry-each', 'm.affine_ram<1>(regs[7], 0LL, 8)'))
+        self.assertIn('@guard0, 0, 4, 1)', first[6][1])
+        self.assertIsNone(last[6][0])
+        self.assertIn('@guard0, 4, 4, 1)', last[6][1])
+        self.assertEqual(last[4], 2)
+
     def test_join_preserves_both_predecessors_and_ordered_choices(self):
         blocks, graph = plan('7502 eb02 eb00 ffe0')
         reference = rows(blocks, graph)

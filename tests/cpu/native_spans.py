@@ -61,8 +61,8 @@ def generate(path):
         observed.update(i.address for i, *_ in blocks[0x100000 + j * 32])
     # A guarded absolute table points into an existing straight-line path.
     # The first ADD straddles the page. Its interior bytes are never legal entries.
-    base, table = 0x100000, 1056
-    image.extend(b'\xcc' * (1024-len(image)))
+    base, start = 0x100000, len(image)
+    table = start + 32
     image.extend(bytes.fromhex('89 c1 48 89 4d f8 83 e8 01 77 0e 48 8b 7d f8 48 8d 15'))
     image.extend((table - len(image) - 4).to_bytes(4, 'little', signed=True))
     image.extend(bytes.fromhex('ff 24 fa cc'))
@@ -71,7 +71,7 @@ def generate(path):
         image.extend((base+offset).to_bytes(8, 'little'))
     image.extend(b'\xcc' * (4094-len(image)))
     image.extend(bytes.fromhex('90 83 c0 01 83 c0 02 cc'))
-    static = discover(image, base, base+4094, seeds=[(1024, 'symbol')], providers=(targets,))
+    static = discover(image, base, base+4094, seeds=[(start, 'symbol')], providers=(targets,))
     extra, ranges, starts = inventory(static, len(static))
     blocks.update(extra)
     spans.extend(ranges)
