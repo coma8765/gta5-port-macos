@@ -314,8 +314,13 @@ def static_providers(callbacks, tables, frames):
     import arm_tables
     from arm_pointers import pointers
     from arm_switches import StrictSwitches
-    slots = {int(slot): reg for slot, reg in
-             (line.split() for line in callbacks.read_text().splitlines())}
+    slots = {}
+    for line in callbacks.read_text(encoding='ascii').splitlines():
+        address, kind = line.split()
+        slot = int(address)
+        if not 0 <= slot <= (1 << 64) - 8 or slot in slots:
+            raise ValueError('invalid callback slot')
+        slots[slot] = kind
     readonly = tuple(arm_tables.ranges(tables.read_bytes()))
     providers = (pointers(slots), partial(arm_tables.targets, readonly=readonly))
     if frames and readonly:
