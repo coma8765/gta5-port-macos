@@ -748,6 +748,8 @@ int main() try {
     };
     core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}},
                services::udivti3_nid);
+    for (auto nid : {"-hn1tcVHq5Q", "W6SiVSiCDtI", "mfHdJTIvhuo", "k04jLXu3+Ic"})
+        core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}}, nid);
     for (auto nid : {services::worker_nids.back(), services::assert_failure.nid, services::cpp_error.nid})
         core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}}, nid);
     core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},

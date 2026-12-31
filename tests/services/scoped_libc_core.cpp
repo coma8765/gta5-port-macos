@@ -101,6 +101,52 @@ void check_libc() {
     get(data+24, uint64_t{96});
     get(data+32, uint64_t{0});
 
+    // A guest replacement allocator may query libc about a different arena.
+    // A mapped pointer is not a handle until this session creates the mspace.
+    constexpr uint64_t arena = data+2048;
+    constexpr std::string_view create = "-hn1tcVHq5Q", destroy = "W6SiVSiCDtI";
+    auto query = [&](std::string_view nid, uint64_t base, uint64_t record) {
+        return libc.dispatch(nid, engine, thread, {.rdi=base, .rsi=record}, heap, slot, true);
+    };
+    for (auto nid : {"k04jLXu3+Ic", "mfHdJTIvhuo"}) {
+        put(slot, 77u);
+        put(data, uint64_t{0x1234567800010028});
+        put(data+8, uint64_t{111});
+        check(query(nid, arena, data) == 22);
+        get(data+8, uint64_t{111});
+        get(slot, 77u);
+        check(call(create, 0, arena, 513, 5) == arena);
+        check(query(nid, arena, 0) == 22);
+        put(data, uint16_t{39});
+        check(query(nid, arena, data) == 22);
+        get(data+8, uint64_t{111});
+        put(data, uint16_t{48});
+        put(data+40, uint64_t{222});
+        check(!query(nid, arena, data));
+        get(data, uint64_t{0x1234567800010030});
+        get(data+8, uint64_t{513});
+        get(data+16, uint64_t{513});
+        get(data+24, uint64_t{0});
+        get(data+32, uint64_t{0});
+        get(data+40, uint64_t{222});
+        get(slot, 77u);
+        reject("libc_core_read_denied", [&] { query(nid, arena, end-1); });
+        put(end-16, uint16_t{40});
+        put(end-8, uint64_t{999});
+        reject("libc_core_write_denied", [&] { query(nid, arena, end-16); });
+        get(end-8, uint64_t{999});
+        check(!call(destroy, arena));
+        check(query(nid, arena, data) == 22);
+        get(slot, 77u);
+    }
+    check(!call(create, 0, arena+1, 128) && !call(create, 0, arena, 95));
+    check(!call(create, 0, arena, 128, 2) && !call(create, 0, arena, UINT64_MAX));
+    check(call(destroy, arena) == UINT32_MAX);
+    get(slot, 22u);
+    check(call(create, 0, arena, 128) == arena);
+    check(!call(create, 0, arena-16, 96) && !call(create, 0, arena+16, 128));
+    check(call(create, 0, arena+128, 96) == arena+128);
+
     put(data, 0x006425u); // %d
     check(call("3BytPOQgVKc", data+8, 3, data, 1234) == 4);
     get(data+8, uint16_t{0x3231});
@@ -143,7 +189,12 @@ void check_libc() {
     check(call("5IpoNfxu84U") == 890194426);
     heap = {};
     libc = {};
+    put(data, uint16_t{40});
+    check(query("k04jLXu3+Ic", arena, data) == 22);
     checkpoint::Archive().load(path, key, state);
+    check(!query("k04jLXu3+Ic", arena, data));
+    get(data+8, uint64_t{128});
+    check(!call(destroy, arena+128));
     check(!unlink(path) && heap.owns(live, 1) && heap.peak_in_use() == 96 && heap.in_use() == 16);
     check(call("5IpoNfxu84U") == 890194426);
     reject("unsupported_libc_core", [&] { call("unregistered"); });
