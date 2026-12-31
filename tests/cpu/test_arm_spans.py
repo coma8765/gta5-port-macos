@@ -8,21 +8,35 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
+import arm_entries
 import arm_native
 import arm_prebuild as pre
+import native_graph
 from arm_static import discover
 
 
-# Nothing calls a guest block. The real owner header supplies the typed table.
+# Use distinguishable typed stubs to check indirect calls through the linked owner.
 PROBE = r"""
 #include "arm_native.hpp"
 #include <cstdio>
 namespace ps5::cpu::arm_native {
 #include "program.hpp"
+struct Machine {};
+volatile unsigned called;
+DEFINITIONS
 }
 int main() {
     using namespace ps5::cpu::arm_native;
-    constexpr Program program{spans, {}};
+    constexpr Program program{spans, entries};
+    Machine machine{};
+    constexpr unsigned target_ids[] = {TARGET_IDS};
+    constexpr Entry rows[] = {EXPECTED_ROWS};
+    if (program.code.size() != std::size(rows)) return 3;
+    for (size_t i = 0; i < program.code.size(); ++i) {
+        if (program.code[i].pc != rows[i].pc || program.code[i].run != rows[i].run) return 4;
+        program.code[i].run(machine);
+        if (called != target_ids[i]) return 5;
+    }
     // Check binding independently of byte equality across images.
     constexpr const uint8_t* expected[] = {PAYLOAD_POINTERS};
     if (program.text.size() != std::size(expected)) return 1;
@@ -42,7 +56,7 @@ class LinkedSpans(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        libraries, self.expected = [], []
+        libraries, self.expected, self.rows = [], [], []
         for index, (base, raw) in enumerate(images):
             directory = root / 'libraries' / str(index) if index else root
             directory.mkdir(parents=True, exist_ok=True)
@@ -54,16 +68,25 @@ class LinkedSpans(unittest.TestCase):
             if index:
                 libraries.append(pre.Library(base, base, 'a'*64, rx, callbacks, tables, seeds))
             rows = discover(raw, base, base)
-            _, spans, _ = arm_native.inventory(rows, len(rows), allow_empty=bool(index))
+            blocks, spans, _ = arm_native.inventory(rows, len(rows), allow_empty=bool(index))
+            graphs = native_graph.select_static(blocks, spans, arm_native.continuations(blocks), base)
+            compact = pre.compact_heads(blocks, graphs)
+            for head, seq in blocks.items():
+                for i, *_ in seq:
+                    target = f'r{base}' if head in compact or i.address != head else f'b{head}'
+                    self.rows.append((i.address, target))
             offset = 0
             for pc, data in spans:
                 self.expected.append((pc, len(data), data.hex(), f'ps5_spans_{base}+{offset}'))
                 offset += len(data)
         main = images[0][0]
-        headers, payloads = pre.generate_images(root / 'program.hpp', root / 'image', main, main,
-                                                False, (), {}, libraries)
+        headers, payloads, digest = pre.generate_images(
+            root / 'program.hpp', root / 'image', main, main, False, (), {}, libraries)
+        self.assertEqual(pre.digest(root / 'entries.o'), digest)
+        self.assertFalse(list(root.rglob('entries.inc')))
         for path in root.rglob('program.hpp'):
             self.assertNotIn('static constexpr uint8_t', path.read_text())
+            self.assertNotIn('Entry entries[]', path.read_text())
         return root, headers, payloads
 
     def check_link(self, images):
@@ -72,16 +95,33 @@ class LinkedSpans(unittest.TestCase):
         pre.verify_spans(payloads)
         sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
         compiler = ['/usr/bin/c++', '-isysroot', sdk]
-        objects = []
+        objects = [root / 'entries.o']
         for source in sources:
             obj = source.with_suffix('.o')
             subprocess.run([*compiler, '-c', source.name, '-o', obj], cwd=source.parent, check=True)
             objects.append(obj)
         pointers = ', '.join(row[-1] for row in sorted(self.expected))
-        (root / 'read.cpp').write_text(PROBE.replace('PAYLOAD_POINTERS', pointers))
-        subprocess.run([*compiler, '-std=c++20', '-O3', '-I', ROOT / 'src/cpu', '-I', ROOT / 'include',
-                        'read.cpp', *objects, '-o', 'read'], cwd=root, check=True)
+        rows = sorted(self.rows)
+        targets = {name: i for i, name in enumerate(sorted({name for _, name in rows}), 1)}
+        definitions = [f'PS5_ARM_BLOCK void {name}(Machine&) {{ called = {i}; }}'
+                       for name, i in targets.items()]
+        expected = ', '.join(f'{{{pc}ULL, {name}}}' for pc, name in rows)
+        source = PROBE.replace('PAYLOAD_POINTERS', pointers).replace('EXPECTED_ROWS', expected)
+        source = source.replace('TARGET_IDS', ', '.join(str(targets[name]) for _, name in rows))
+        (root / 'read.cpp').write_text(source.replace('DEFINITIONS', '\n'.join(definitions)))
+        compile_args = [*compiler, '-std=c++20', '-O3', '-I', ROOT / 'src/cpu', '-I', ROOT / 'include']
+        subprocess.run([*compile_args, 'read.cpp', *objects, '-o', 'read'], cwd=root, check=True)
+        # Only the data object requests a handler here. Missing generated
+        # definitions must fail to link even without a C++ reference.
+        (root / 'missing.cpp').write_text('int main() {}')
+        missing = subprocess.run([*compiler, 'missing.cpp', 'entries.o', '-o', 'missing'],
+                                 cwd=root, capture_output=True, text=True)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('Undefined symbols', missing.stderr)
         symbols = subprocess.check_output(['nm', '-m', root / 'read'], text=True).splitlines()
+        line, = [s for s in symbols if s.endswith(' _ps5_entries')]
+        self.assertIn('(__DATA_CONST,__const)', line)
+        self.assertIn('non-external', line)
         for payload in payloads:
             line, = [s for s in symbols if s.endswith(' _' + payload.symbol)]
             self.assertIn('(__DATA_CONST,__const)', line)
@@ -103,7 +143,39 @@ class LinkedSpans(unittest.TestCase):
                                     (4096, raw), (4094, bytes.fromhex('0f 0b'))])
         self.assertEqual([p.base for p in payloads], [8192, 4098, 4096])
 
-    def test_assembly_failure_never_publishes_partial_worker(self):
+        self.assertIn((4096, 'r4096'), self.rows)
+        self.assertIn((4097, 'r4096'), self.rows)
+        self.assertIn((4098, 'r4098'), self.rows)
+        self.assertIn((4099, 'r4098'), self.rows)
+
+    def test_page_boundary_and_holes(self):
+        self.check_link([(4095, bytes.fromhex('90 eb 02 cc cc c3'))])
+        self.assertEqual(self.rows, [(4095, 'b4095'), (4096, 'r4095'), (4100, 'b4100')])
+
+    def test_invalid_sites_and_object_extents(self):
+        def block(*pcs):
+            return [(arm_native.Instruction(pc, b'X', 'nop'),) for pc in pcs]
+        for blocks in ({1: block(1, 1)}, {1: block(1, 2), 2: block(2)},
+                       {1: block(2)}, {1: block(1, 3)}, {0: block(0)}):
+            with self.assertRaises(ValueError):
+                arm_entries.Table().add(1, 2, blocks, set())
+        with self.assertRaises(ValueError):
+            arm_entries.Table().add(1, 2, {1: block(1)}, {2})
+        for count in (0, (1 << 27) + 1):
+            with self.assertRaises(ValueError):
+                arm_entries.prefix(count, 2, 16)
+        table = arm_entries.Table()
+        table.add(1, 2, {1: block(1)}, set())
+        table.add(2, 1, {2: block(2)}, set())
+        with TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+            table.write(Path(tmp) / 'entries.o')
+
+    def test_build_failure_never_publishes_partial_worker(self):
+        for failure in ('failed assembly', 'truncated', 'changed target'):
+            with self.subTest(failure=failure):
+                self.check_failure(failure)
+
+    def check_failure(self, failure):
         with TemporaryDirectory() as tmp:
             build = Path(tmp)
 
@@ -121,13 +193,18 @@ class LinkedSpans(unittest.TestCase):
                     return b'4096 4096'
                 self.assertEqual(reason, 'static_compile_failed')
                 if 'span_data.s' in command:
-                    raise pre.Failure('failed assembly')
+                    if failure == 'failed assembly':
+                        raise pre.Failure(failure)
+                    obj = cwd / 'entries.o'
+                    data = obj.read_bytes()
+                    obj.write_bytes(data[:-1] if failure == 'truncated' else data.replace(b'b4096', b'b4098'))
 
             recipe = (['c++', 'macro', '-o', 'out', '-c', str(ROOT / 'src/cpu/arm_native.cpp')], [], 'macro')
             with patch.object(pre, 'recipe', return_value=recipe), patch.object(pre, 'run', side_effect=run), \
                     patch.object(pre, 'fingerprint', return_value='fixture'), \
                     patch.object(pre, 'available_memory', return_value=0):
-                with self.assertRaisesRegex(pre.Failure, 'failed assembly'):
+                reason = failure if failure == 'failed assembly' else 'invalid_static_entries'
+                with self.assertRaisesRegex(pre.Failure, reason):
                     pre.prepare(build, build / 'fixture', {})
             lock, = (build / '.arm-static').iterdir()
             self.assertEqual(lock.suffix, '.lock')

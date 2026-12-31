@@ -68,7 +68,7 @@ class Audit:
         for directory in dict.fromkeys(h.parent for h in headers[1:]):
             if directory != self.stage:
                 expected.update(directory / name for name in
-                                ('program.hpp', 'shared.hpp', 'entries.inc', 'spans.inc'))
+                                ('program.hpp', 'shared.hpp', 'spans.inc'))
             if directory == self.stage or (directory / 'spans.inc').stat().st_size:
                 data.append(directory / 'span_data.s')
                 expected.add(directory / 'spans.bin')
@@ -78,7 +78,10 @@ class Audit:
                 expected.update(header.with_name(name + '.bin') for name in ('sites', 'values', 'pages', 'chunks'))
         require(assembly == data)
         inputs = [p for p in files(self.stage) if str(p.relative_to(self.stage)) not in self.artifacts]
-        require(set(inputs) == expected.union(data))
+        # The entry object is emitted directly, without a compiler process.
+        self.entries = self.stage / 'entries.o'
+        require(set(inputs) == expected.union(data, [self.entries]))
+        require(self.entries.stat().st_size > 0)
         self.record('generate', inputs)
         sources = [*headers, *data]
         self.units = {p.with_suffix('.o'): p for p in sources}
@@ -98,9 +101,10 @@ class Audit:
 
     def link(self, command, cwd):
         require(cwd == self.build and not os.path.lexists(self.stage / 'ps5_live'))
-        effective = cold_commands.check_link(self.recipe, command, list(self.units), self.stage / 'ps5_live')
+        effective = cold_commands.check_link(self.recipe, command, [*self.units, self.entries], self.stage / 'ps5_live')
         # A miss is insufficient. Every object must have a producer in this
         # attempt, and its bytes must still match at the point of consumption.
+        require(self.artifacts['entries.o']['origin'] == 'generate')
         for obj in self.units:
             require(self.artifacts[str(obj.relative_to(self.stage))]['origin'] in ('compile', 'assemble'))
         for name, row in self.artifacts.items():

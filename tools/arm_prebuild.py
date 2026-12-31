@@ -264,11 +264,12 @@ def compact_heads(blocks, graphs):
 class ImageUnits:
     """Route complete graph and block definitions to private C++ units."""
 
-    def __init__(self, files, pages=None, library=False, *, span_data=None):
+    def __init__(self, files, pages=None, library=False, *, span_data=None, entries=None):
         self.files = files
         self.pages = pages
         self.library = library
         self.span_data = span_data
+        self.entries = entries
 
     def start(self, owner, blocks, graphs):
         self.owner = owner
@@ -277,7 +278,6 @@ class ImageUnits:
         self.shared = self.stream = self.files.enter_context((stage / 'shared.hpp').open('x'))
         if self.pages is not None:
             self.spans = self.files.enter_context((stage / 'spans.inc').open('x'))
-            self.entries = self.files.enter_context((stage / 'entries.inc').open('x'))
         # Bound simultaneous Clang memory and avoid launching idle compilers
         # for small fixtures. Keep graph wrappers together with their graph.
         self.compact = compact_heads(blocks, graphs)
@@ -325,7 +325,7 @@ def static_providers(callbacks, tables, frames):
 
 
 def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timings, frames=(),
-             pages=None, library=False, span_data=None):
+             pages=None, library=False, span_data=None, entries=None):
     import arm_native
     original = sys.argv
     # The request-local instruction inventory is acyclic. Repeatedly scanning
@@ -342,7 +342,7 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timing
                 clock.mark('discovery')
             providers = static_providers(callbacks, tables, frames)
             with contextlib.ExitStack() as files:
-                units = ImageUnits(files, pages, library, span_data=span_data)
+                units = ImageUnits(files, pages, library, span_data=span_data, entries=entries)
                 arm_native.main(seeds=seeds, providers=providers, units=units, timings=timings)
                 return [header, *(Path(out.name) for out in units.parts)]
     except (SystemExit, ValueError) as exc:
@@ -356,11 +356,19 @@ def generate(rx, base, entry, header, stats, callbacks, tables, *, seeds, timing
 def generate_images(header, rx, base, entry, stats, seeds, timings, libraries, *, frames=()):
     """Stream disjoint inventories one at a time. No image consumes another's decode budget."""
     stage = header.parent
+    import arm_entries
+    entries = arm_entries.Table()
     span_data = []
+
+    def finish(headers):
+        with header.open('a') as owner:
+            print(arm_entries.declaration(entries.count), file=owner)
+        return headers, span_data, entries.write(stage / 'entries.o')
+
     if not libraries:
         headers = generate(rx, base, entry, header, stats, stage / 'callbacks', stage / 'tables',
-                           seeds=seeds, timings=timings, frames=frames, span_data=span_data)
-        return headers, span_data
+                           seeds=seeds, timings=timings, frames=frames, span_data=span_data, entries=entries)
+        return finish(headers)
     pages, headers, ranges = [], [header], []
     discovery = 0
     with header.open('x') as owner:
@@ -376,17 +384,16 @@ def generate_images(header, rx, base, entry, stats, seeds, timings, libraries, *
                 callbacks, tables = stage / 'callbacks', stage / 'tables'
             parts = generate(rx, base, entry, directory / 'program.hpp', stats, callbacks,
                              tables, seeds=seeds, timings=timings, frames=frames, pages=pages,
-                             library=bool(image), span_data=span_data)
+                             library=bool(image), span_data=span_data, entries=entries)
             discovery += timings['discovery_ms']
             headers.extend(parts[1:])
             ranges.append((base, index))
             print(f'#include "{index}/program.hpp"', file=owner)
         # Array order follows guest addresses, independent of dependency order.
-        for kind, name in [('Span', 'spans'), ('Entry', 'entries')]:
-            print(f'static constexpr {kind} {name}[] = {{', file=owner)
-            for _, index in sorted(ranges):
-                print(f'#include "{index}/{name}.inc"', file=owner)
-            print('};', file=owner)
+        print('static constexpr Span spans[] = {', file=owner)
+        for _, index in sorted(ranges):
+            print(f'#include "{index}/spans.inc"', file=owner)
+        print('};', file=owner)
         print('#define PS5_ARM_LIBRARY_IMAGES 1', file=owner)
         print('static constexpr Image library_images[] = {', file=owner)
         for image in libraries:
@@ -400,7 +407,7 @@ def generate_images(header, rx, base, entry, stats, seeds, timings, libraries, *
             print(line, file=shared)
     timings['discovery_ms'] = discovery
     timings['library_images'] = len(libraries)
-    return headers, span_data
+    return finish(headers)
 
 
 def assembly_sources(headers, span_data):
@@ -484,7 +491,7 @@ def compile_headers(headers, compile_unit, result):
     directories = {path.parent for path in headers[1:] if path.parent != headers[0].parent}
     for directory in directories:
         sizes[0] += sum((directory / name).stat().st_size
-                        for name in ('program.hpp', 'shared.hpp', 'spans.inc', 'entries.inc'))
+                        for name in ('program.hpp', 'shared.hpp', 'spans.inc'))
     for i, path in enumerate(headers[1:], 1):
         if path.parent in directories:
             sizes[i] += path.with_name('shared.hpp').stat().st_size
@@ -515,7 +522,7 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
     compile_args, link, macro = args
     header, worker = stage / 'program.hpp', stage / 'ps5_live'
     start = time.monotonic_ns()
-    headers, span_data = generate_images(header, rx, base, entry, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
+    headers, span_data, entry_digest = generate_images(header, rx, base, entry, '-DPS5_ARM_DISPATCH_STATS' in compile_args,
                                          seeds, result, libraries, frames=frames)
     assembly = assembly_sources(headers, span_data)
     if audit:
@@ -554,6 +561,11 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
         command[command.index('-o') + 1] = str(obj)
         compile_source(command, path.parent)
         objects.append(obj)
+    entries = stage / 'entries.o'
+    private(entries, directory=False)
+    if digest(entries) != entry_digest:
+        raise Failure('invalid_static_entries')
+    objects.append(entries)
     images = [t for t, path in zip(times, headers[1:]) if path.name != 'resumes.hpp']
     resumes = [t for t, path in zip(times, headers[1:]) if path.name == 'resumes.hpp']
     result.update(owner_ms=owner, slowest_resume_ms=max(resumes, default=0),
