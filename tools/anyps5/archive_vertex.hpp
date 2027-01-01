@@ -1811,8 +1811,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         // untouched. Validated indexed formatted reads write
         // only VGPRs, even when they snapshot VCC_HI before pair reuse.
         // A constant high-word write also preserves the VCC_LO comparison.
+        // Plain vector-to-vector RSQ cannot touch the scalar inputs or SCC.
         const bool parameter_gap = parameters &&
             ((i.op == SBfmB32 && d.kind == K::VccHi) ||
+             (i.family == F::VOP1 && i.op == VRsqF32 && i.wordCount == 1 &&
+              a.kind == K::VectorRegister && d.kind == K::VectorRegister) ||
              (i.op == SWaitcnt && i.rawWords[0] == 0xbf8cff0fu) ||
              (i.family == F::MUBUF && i.op == BufferLoadFormatXy && i.source2.kind == K::ScalarRegister));
         const bool preserves_comparison = parameter_gap || i.op == SNop || neg_mac ||
