@@ -53,6 +53,12 @@ def graph():
     assert 'conditional_scalar_read' in hints[4] and 'buffer_descriptor_rewritten' in hints[12]
     assert 'sampler_descriptor_rewritten' in hints[16]
     assert hints[24] == ['mixed_vm_wait'] and not hints[32]
+    for a, b in [('ImageLoad', 'ImageSample'), ('ImageSample', 'ImageLoad')]:
+        images = [mem(0, 'MIMG', a, writes=('v0',)), mem(8, 'MIMG', b, writes=('v1',)),
+                  mem(16, 'SOPP', 'SWaitcnt', form='vmcnt=1'),
+                  at(20, 'VMulF32', 'v0', 'v2'), at(24, 'VMulF32', 'v1', 'v2')]
+        waits = {s.pc:h for s,h,_,_ in progress.contexts({s.pc:s for s in images})}
+        assert not waits[20] and waits[24] == ['pending_vm_read']
     checks = {'direct_msl': [('failed', '4', 'SLoadDwordx4', 'unproven pixel scalar read path')]}
     stops, events, skipped, context = progress.scan(steps, checks)
     assert len(stops) == 1 and stops[0][3] == 'wave_activity' and skipped == 0

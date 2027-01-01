@@ -88,6 +88,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         exec_spill.check(i,require);
         if (entry_spill.high != entry_spill.none && entry_spill.low == entry_spill.none)
             require(!wqm && !pred.guarded() && i.op != O::SWqmB64 && i.op != O::SAndSaveexecB64 &&
+                    i.op != O::SAndn1SaveexecB64 &&
                     i.op != O::SMovB64 && (i.family != F::SOPP || i.op == O::SWaitcnt || i.op == O::SNop));
         if (entry_spill.restoring != entry_spill.none) require(i.op == O::VReadlaneB32);
         require(i.programCounter == pc && !ended && (!exports.done || i.op == O::SEndpgm));
@@ -249,7 +250,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         }
         case O::SAddI32: case O::SSubI32: case O::SMulI32:
         case O::SAshrI32: case O::SLshl1AddU32:
-        case O::SAndB32: case O::SLshrB32: case O::SLshlB32: {
+        case O::SAndB32: case O::SOrB32: case O::SLshrB32: case O::SLshlB32: {
             // Unsigned operations preserve the low 32 bits on overflow.
             const bool addk = i.op == O::SAddI32 && i.family == F::SOPK && i.wordCount == 1 &&
                               physical(i.source0) == dst && i.source1.kind == K::IntegerInlineConstant;
@@ -259,7 +260,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 pred.scc = define("bool", literals[dst] + " != 0u");
                 break;
             }
-            const auto x = read(i.source0), y = read(i.source1);
+            auto scalar_operand = [&](const RdnaOperand& op) {
+                if (op.kind != K::Scc) return read(op);
+                require(i.op == O::SOrB32 && !pred.scc.empty());
+                return "(" + pred.scc + " ? 1u : 0u)";
+            };
+            const auto x = scalar_operand(i.source0), y = scalar_operand(i.source1);
             const auto name = "s" + std::to_string(pc);
             std::string value;
             switch (i.op) {
@@ -267,6 +273,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             case O::SSubI32: value = x + " - " + y; break;
             case O::SMulI32: value = x + " * " + y; break;
             case O::SAndB32: value = x + " & " + y; break;
+            case O::SOrB32: value = x + " | " + y; break;
             case O::SAshrI32: value = "as_type<uint>(as_type<int>(" + x + ") >> (" + y + " & 31u))"; break;
             case O::SLshl1AddU32: value = "(" + x + " << 1u) + " + y; break;
             case O::SLshrB32: value = x + " >> (" + y + " & 31u)"; break;
@@ -372,10 +379,11 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             pred.scc = "true";
             wqm = true;
             break;
-        case O::SAndSaveexecB64: {
+        case O::SAndSaveexecB64: case O::SAndn1SaveexecB64: {
             require(i.family == F::SOP1);
             // Source may alias the saved pair. Snapshot it before invalidation.
-            const auto active = pred.mask(i.source0,require);
+            auto active = pred.mask(i.source0,require);
+            if (i.op == O::SAndn1SaveexecB64) active.bit = pred.invert(active.bit);
             pred.write_pair(i.destination,{"true",!pred.narrowed()},sm,require);
             pred.scc = !pred.narrowed() && active.uniform ? active.bit : "";
             pred.enter(active.bit,pc,0,dst,inputs,require);
@@ -502,12 +510,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             case O::VRndneF32: emit_float("rint(" + x + ")"); break;
             case O::VTruncF32: emit_float("trunc(" + x + ")"); break;
             case O::VCeilF32: emit_float("ceil(" + x + ")"); break;
-            case O::VFractF32:
-                // A tiny negative fraction can round up to 1. Keep NaNs
-                // out of fmin, which would select the numeric operand.
-                emit_float("(!isfinite(" + x + ") ? " + x + " - " + x +
-                           " : fmin(abs(" + x + " - floor(" + x + ")), as_type<float>(0x3f7fffffu)))");
-                break;
+            case O::VFractF32: emit_float(fract_f32(x)); break;
             // Match the vertex value path. Neither stage exposes exception flags.
             case O::VRcpF32: case O::VRcpIflagF32: emit_float("1.0f / " + x); break;
             case O::VSqrtF32: emit_float("sqrt(" + x + ")"); break;
@@ -648,11 +651,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             else emit_bits("as_type<uint>(as_type<int>(" + y + ") >> " + count + ")");
             break;
         }
-        case O::VMinU32: case O::VMaxI32: case O::VAndB32: case O::VAddNcU32: {
+        case O::VMinU32: case O::VMaxU32: case O::VMaxI32: case O::VAndB32: case O::VAddNcU32: {
             const auto src = i.rawWords[0] & 511u;
             require(i.family == F::VOP2 && (src < 249 || src >= 255));
             const auto x = read(i.source0), y = read(i.source1);
             if (i.op == O::VMinU32) emit_bits("min(" + x + ", " + y + ")");
+            else if (i.op == O::VMaxU32) emit_bits("max(" + x + ", " + y + ")");
             else if (i.op == O::VMaxI32)
                 emit_bits("as_type<uint>(max(as_type<int>(" + x + "), as_type<int>(" + y + ")))");
             else emit_bits(x + (i.op == O::VAndB32 ? " & " : " + ") + y);

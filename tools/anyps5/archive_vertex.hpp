@@ -163,7 +163,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             auto& value = vgpr[n];
             const auto& old = g.before[n];
             if (value == old) continue;
-            check(!old.empty() && !value.empty());
+            // A temporary may exist only within the active arm. Do not
+            // let such a definition reach any unguarded consumer.
+            if (old.empty() || value.empty()) {
+                value.clear();
+                continue;
+            }
             value = emit("(" + g.condition + ") ? " + value + " : " + old);
         }
         guards.pop_back();
@@ -568,7 +573,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         case BufferLoadDword: case BufferLoadDwordx2: case BufferLoadDwordx3:
         case BufferLoadDwordx4: case BufferLoadFormatX: case BufferLoadFormatXy:
         case BufferLoadFormatXyz: case BufferLoadFormatXyzw: {
-            check(phase == body && (guards.empty() || (guards.size()==1 && i.op == BufferLoadFormatXyzw)));
+            const bool formatted = i.op == BufferLoadFormatXy || i.op == BufferLoadFormatXyz ||
+                                   i.op == BufferLoadFormatXyzw;
+            check(phase == body && (guards.empty() || (guards.size() == 1 && formatted)));
             const auto active = guards.empty() ? std::string{} : guards.front().condition;
             auto get = [&](unsigned r) {
                 check(r < vgpr.size() && !vm.pending[r] && !vgpr[r].empty());
@@ -576,10 +583,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             };
             auto put = [&](unsigned r, auto x) {
                 check(r < vgpr.size() && !vm.pending[r]);
-                if (!active.empty()) {
-                    check(!vgpr[r].empty());
-                    x = emit("(" + active + ") ? " + x + " : " + vgpr[r]);
-                }
+                // The load itself is guarded. Select old values once at join.
                 vgpr[r] = std::move(x);
             };
             if (i.op == ImageLoad) vm.image_load(i,stage,msl,sm,get,put,check);
@@ -644,10 +648,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             std::string expr;
             if (i.family == F::VOP1 && i.op == VMovB32)
                 expr = move ? sdwa_move(i,read,check) : read(a);
-            else if (i.family == F::VOP1 && i.op == VLogF32) {
+            else if (i.family == F::VOP1 && (i.op == VLogF32 || i.op == VFractF32 || i.op == VExpF32)) {
                 const auto src = i.rawWords[0] & 511u;
                 check(log || src < 249 || src >= 255);
-                expr = float_result(d,"log2(" + as_float(a) + ")");
+                const auto x = as_float(a);
+                expr = float_result(d,i.op == VFractF32 ? fract_f32(x) :
+                                    i.op == VExpF32 ? "exp2(" + x + ")" : "log2(" + x + ")");
             }
             else if (i.family == F::VOP1 && (i.op == VRcpF32 || i.op == VRcpIflagF32 ||
                      i.op == VTruncF32 || i.op == VCvtU32F32 || i.op == VCvtI32F32 || i.op == VSqrtF32 ||

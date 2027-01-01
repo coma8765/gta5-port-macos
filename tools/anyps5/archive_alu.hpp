@@ -16,6 +16,13 @@ inline std::string float_result(const ShaderRecompiler::RdnaOperand& dst, std::s
     return "as_type<uint>(" + value + ")";
 }
 
+// A tiny negative input can round up to 1. Keep non-finite results
+// out of fmin, which would select the numeric operand.
+inline std::string fract_f32(const std::string& x) {
+    return "(!isfinite(" + x + ") ? " + x + " - " + x +
+           " : fmin(abs(" + x + " - floor(" + x + ")), as_type<float>(0x3f7fffffu)))";
+}
+
 // VOP2 uses VCC implicitly. VOP3B encodes the destination mask pair in
 // bits 8..14. Accept only unmodified, unclamped forms with a mask input.
 inline bool plain_addc(const ShaderRecompiler::RdnaInstruction& i) {
