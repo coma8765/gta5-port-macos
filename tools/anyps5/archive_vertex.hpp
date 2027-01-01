@@ -593,9 +593,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             break;
         }
         case VCmpEqU32: case VCmpNeU32: case VCmpGtU32: case VCmpGeU32: case VCmpLtU32: case VCmpLeU32:
-        case VCmpGeF32: case VCmpLeF32: case VCmpLtF32: case VCmpGtF32: {
+        case VCmpNeqF32: case VCmpGeF32: case VCmpLeF32: case VCmpLtF32: case VCmpGtF32: {
             check((phase == body || (phase == position && primitive_done)) && i.family == F::VOPC);
-            if ((i.rawWords[0] & 511) == 249) {
+            if (i.op == VCmpNeqF32) {
+                // Only full-width SDWA inline/SGPR with implicit VCC is proven uniform here.
+                check(i.wordCount == 2 && (i.rawWords[0] & 511) == 249 &&
+                      (i.rawWords[1] & 0xffffff00u) == 0x86860000u &&
+                      a.kind == K::IntegerInlineConstant && b.kind == K::ScalarRegister &&
+                      d.kind == K::VccLo && i.opcodeId == 13);
+            } else if ((i.rawWords[0] & 511) == 249) {
                 const auto mod = i.rawWords[1];
                 check((mod & 0x7f7f0000u) == 0x06060000u &&
                       ((mod & 0x8000u) || !(mod & 0x7f00u)));
