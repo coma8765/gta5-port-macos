@@ -148,6 +148,23 @@ void host_input() {
                         R"({"event":"release","button":"down","surface":3},)"
                         R"({"event":"press","button":"cross","surface":5},)"
                         R"({"event":"release","button":"cross","surface":7}])");
+
+    // A separate probe can navigate back. Its event names must survive
+    // the argument storage and match the actual guest-visible samples.
+    probe = {};
+    check(probe.parse("1,2,3") && probe.parse_buttons(std::string("down,up")));
+    check(probe.select(1));
+    poll(read, 0x40, 255);
+    poll(state, 0, 128);
+    check(probe.select(2));
+    poll(state, 0x10, 0);
+    poll(read, 0, 128);
+    check(probe.select(3) && probe.complete());
+    check(evidence() == R"("menu_deliveries":4,"menu_events":[)"
+                        R"({"event":"press","button":"down","surface":1},)"
+                        R"({"event":"release","button":"down","surface":1},)"
+                        R"({"event":"press","button":"up","surface":2},)"
+                        R"({"event":"release","button":"up","surface":2}])");
 }
 
 void output_bounds(Memory& memory, size_t length, auto query) {
