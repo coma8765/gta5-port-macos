@@ -119,6 +119,101 @@ void parameter_exports() {
     reject(code,25,0);        // repeated location
 }
 
+void conditional_scalar_read() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    constexpr Word load = 0xf4200004u | (40u << 6), wait = 0xbf8cc07f;
+    constexpr Word raw = 0xf4000006u | (40u << 6), consume = 0x7e0a0228;
+    const Code body{
+        load, 0xfa000008, wait,             // s40 = buffer(s8)[2]
+        0x7c1a50f9, 0x86860080,             // VCC = 0 != s40
+        0xbea80381, 0xbf870003,             // reuse s40 = 1, branch if VCCNZ
+        raw, 0xfa000014, wait, consume      // s40 = *(s12:13 + 20), v5 = s40
+    };
+    std::array<Word,6> users{0x1000,16u<<16,1,0x4dfac,0x2000,0};
+    std::array<Word,4> data{};
+    const std::array<uint8_t,4> bytes{7,8,9,10};
+    const Snapshot memory[]{
+        {0x1000,{reinterpret_cast<const uint8_t*>(data.data()),sizeof(data)}},
+        {0x2014,bytes}};
+    const VertexState draw{0,users,memory};
+    const VertexState limited{0,std::span(users).first(4),std::span(memory).first(1)};
+    auto lower = [](const Code& arm, VertexState state) {
+        auto words = fixture(16,7);
+        words.insert(words.begin()+14,arm.begin(),arm.end());
+        return vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(words),state);
+    };
+    auto reject_binding = [](std::string_view reason, auto run) {
+        try { run(); }
+        catch (const Error& e) { if (e.reason == reason) return; throw; }
+        throw std::runtime_error("accepted invalid conditional binding");
+    };
+    for (Word bits : {0u,0x80000000u,1u,0x3f800000u,0x7fc00000u}) {
+        const bool active = bits == 0 || bits == 0x80000000u;
+        data[2] = bits;
+        const auto state = active ? draw : limited;
+        auto stage = lower(body,state);
+        auto buffers = archive_graphics::bind(stage.reads,state.users,state.memory);
+        if (stage.reads.size() != 1u+active || buffers.size() != stage.reads.size() ||
+            stage.reads.front().expected_zero_f32 != active ||
+            stage.source.contains("[[buffer(4)]]") != active ||
+            !stage.source.contains(active ? "r0 = b4[0];" : "r0 = 1u;") ||
+            (active && (buffers.back().slot != 4 || buffers.back().data.data() != bytes.data())))
+            throw std::runtime_error("incorrect conditional scalar path");
+        if (active) reject_binding("missing_range",[&]{
+            archive_graphics::bind(stage.reads,users,limited.memory);
+        });
+        data[2] = active ? 1 : 0;
+        reject_binding("stale_scalar_predicate",[&]{
+            archive_graphics::bind(stage.reads,users,memory);
+        });
+    }
+    auto reject_at = [&](Code arm, unsigned index, VertexState state) {
+        try { (void)lower(arm,state); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()).contains("at byte " + std::to_string(4*(14+index)) + " ")) return;
+            throw;
+        }
+        throw std::runtime_error("accepted unverified scalar path");
+    };
+    data[2] = 0;
+    reject_at(body,7,{});
+    reject_at(body,7,{0,users}); // user words alone cannot authorize a read
+    const Snapshot overlap[]{memory[0],memory[0]};
+    reject_binding("overlapping_snapshot",[&]{ lower(body,{0,users,overlap}); });
+    reject_binding("missing_range",[&]{ lower(body,{0,users,std::span(memory).last(1)}); });
+    for (Word reg : {106u,107u}) {
+        auto arm = body;
+        arm[5] = 0xbe800381 | (reg << 16);
+        reject_at(arm,6,draw);
+    }
+    auto arm = body;
+    arm[2] |= 0x100;
+    reject_at(arm,3,draw); // predicate still pending
+    arm = body;
+    arm[9] |= 0x100;
+    reject_at(arm,10,draw); // raw consumer before retirement
+    arm = body;
+    std::rotate(arm.begin()+3,arm.begin()+5,arm.begin()+6);
+    reject_at(arm,7,draw); // source replaced before comparison
+    arm = body;
+    arm[3] = 0x7d840a83; // varying id == 3
+    arm[4] = 0xbf800000;
+    reject_at(arm,6,draw);
+    arm = body;
+    arm.insert(arm.begin()+6,0xbe982414); // narrow EXEC using saved varying mask
+    arm.insert(arm.begin(),{0x7d840a83,0xbe94046a}); // s20:21 = (id == 3)
+    reject_at(arm,10,draw); // even intact uniform VCC cannot prove wave activity here
+    data[2] = 1;
+    arm = body;
+    arm.insert(arm.begin()+6,{load,0xfa000008});
+    reject_at(arm,12,draw); // skipped wait cannot retire earlier work
+    arm = body;
+    arm[7] += 1u << 6;
+    arm[10]++;
+    reject_at(arm,10,draw); // skipped s41 definition
+}
+
 void formatted_offsets() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -212,6 +307,7 @@ void formatted_offsets() {
 }
 
 int main() try {
+    conditional_scalar_read();
     parameter_exports();
     formatted_offsets();
     auto code = fixture(9, 7);

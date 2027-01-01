@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -20,6 +21,8 @@ namespace archive_graphics {
 struct VertexState {
     uint64_t base = 0;
     std::span<const uint32_t> users{};
+    // Only a draw can authorize specialization. Rebind its reads on every use.
+    std::span<const ps5::gpu::Snapshot> memory{};
 };
 
 // Nonlegacy NGG Vertex ABI, no embedded fetch offsets. The pixel stage
@@ -73,7 +76,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     };
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
+    std::optional<bool> vcc_zero;
     auto overwrite = [&](unsigned dst) {
+        if (dst >= 106) vcc_zero.reset();
         scalar.at(dst) = unknown;
         words.at(dst).clear();
         masks.at(dst & ~1u) = {};
@@ -596,6 +601,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             check(!vcc || masks[106].uniform);
             auto bit = vcc ? masks[106].condition : scc;
             check(!bit.empty());
+            // With full EXEC the verified comparison sets every active bit
+            // or none. Lower just the executed path, including its waits.
+            if (i.op == SCbranchVccnz && guards.empty() && vcc_zero) {
+                if (!*vcc_zero) skip_until = i.branchTarget;
+                break;
+            }
             if (i.op == SCbranchVccnz || i.op == SCbranchScc1) bit = "!(" + bit + ")";
             guards.push_back({{bit},i.branchTarget,no_restore,vgpr});
             break;
@@ -636,6 +647,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                     result = empty_exec;
             }
             predicate(d, result);
+            // Snapshot the comparison now. Its SGPR may be reused before
+            // the branch. Only a direct, retired buffer DWORD qualifies.
+            if (i.op == VCmpNeqF32 && immediate(a,0) && guards.empty() &&
+                !state.memory.empty() && words[b.reg].empty() && !sm.direct(b.reg,1)) {
+                const auto src = sm.value(b.reg);
+                if (src.terms.size() == 1 && src.terms.front().op == ScalarOffset::loaded &&
+                    stage.reads.at(src.terms.front().value).zero_f32_source())
+                    vcc_zero = sm.specialize_zero_f32(b.reg,stage.reads,state.users,state.memory);
+            }
             break;
         }
         case VReadfirstlaneB32: {

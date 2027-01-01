@@ -64,14 +64,6 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
         throw Error{"unsupported_graphics_range", draw.offset};
     entry(draw, 0x2cc8, vertex);
     entry(draw, 0x2c08, fragment);
-    auto vs = vertex_msl(RdnaInstructionDecoder{}.Decode(vertex.words));
-    const auto request = pixel_request([&](unsigned reg){ return draw.get(reg); },vs.varyings,true);
-    auto ps = pixel_msl(RdnaInstructionDecoder{}.Decode(fragment.words),request);
-    // This diagnostic owns one RGBA32Float texture. Never bind an integer
-    // output, a second attachment or a different recorded destination to it.
-    if (ps.formats > 9 || *request.shader_mask > 15 || !request.color_info[0] ||
-        ((*request.color_info[0] >> 2) & 31) != 14 || ((*request.color_info[0] >> 8) & 7) != 7)
-        throw Error{"unsupported_pixel_destination",draw.offset};
     auto user_words = [&](Word base) {
         std::vector<Word> user;
         for (Word i = 0; i < 32; ++i) {
@@ -82,6 +74,15 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
         return user;
     };
     const auto vertex_user = user_words(0x2c8c);
+    auto vs = vertex_msl(RdnaInstructionDecoder{}.Decode(vertex.words),
+                         {.users = vertex_user, .memory = memory});
+    const auto request = pixel_request([&](unsigned reg){ return draw.get(reg); },vs.varyings,true);
+    auto ps = pixel_msl(RdnaInstructionDecoder{}.Decode(fragment.words),request);
+    // This diagnostic owns one RGBA32Float texture. Never bind an integer
+    // output, a second attachment or a different recorded destination to it.
+    if (ps.formats > 9 || *request.shader_mask > 15 || !request.color_info[0] ||
+        ((*request.color_info[0] >> 2) & 31) != 14 || ((*request.color_info[0] >> 8) & 7) != 7)
+        throw Error{"unsupported_pixel_destination",draw.offset};
     const auto pixel_user = user_words(0x2c0c);
     std::span<const Word> prefix;
     if (ps.m0 != 128 || ps.user_words)
