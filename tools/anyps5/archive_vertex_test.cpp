@@ -1801,6 +1801,121 @@ void counter_loop() {
         catch (const Error& e) { if (why == e.reason) return; throw; }
         throw std::runtime_error("accepted invalid counter binding");
     };
+    {
+        // Independent oracle: each component is constant across records,
+        // so the reference is an integer arithmetic series times 1/2.
+        Word vectors[1536*4]{};
+        for (unsigned j = 0; j < 1536*4; ++j)
+            vectors[j] = std::bit_cast<Word>(float(j%12+1));
+        const Snapshot ranges[]{memory[0],memory[1],memory[2],{0x8000,bytes(vectors)}};
+        auto linked = draw;
+        linked.memory = ranges;
+        const auto prior = plan.validate(linked);
+        const auto result = plan.evaluate_wave(linked,prior,0,32,0);
+        if (result.exec != 7 || result.counter != 255 || result.saved_exec != 22 ||
+            result.scc != false || result.vcc_lo != 3*254 || result.pending.any())
+            throw std::runtime_error("counter EXEC or scalar exit mismatch");
+        constexpr unsigned components[]{0,1,2,4,5,6,7,8,9,10,11,3};
+        for (unsigned n = 0; n < 3; ++n) {
+            const auto& lane = result.lanes[n];
+            const unsigned sum = n == 0 ? 0 : n == 1 ? 1 : (700+954)*255/2;
+            for (unsigned j = 0; j < 12; ++j) {
+                const auto expected = std::bit_cast<Word>(float(sum*(1+components[j]))/2);
+                if (!lane.written[64+j] || lane.vgpr[64+j] != expected)
+                    throw std::runtime_error("wrong record component or counter weight");
+            }
+            if (lane.written.count() != (n ? 25 : 12) || lane.written[50] ||
+                lane.written[51] || lane.written[52] || lane.written[32] != bool(n) ||
+                (n && (lane.vgpr[33] != std::bit_cast<Word>(2.f) ||
+                       lane.vgpr[60] != std::bit_cast<Word>(n == 1 ? .5f : 477.f))))
+                throw std::runtime_error("wrong counter live registers");
+        }
+        if (result.lanes[3].written.any()) throw std::runtime_error("inactive lane written");
+        fails("invalid_loop_float_mode",[&]{ plan.evaluate_wave(linked,prior,0,32,{}); });
+        fails("invalid_loop_float_mode",[&]{ plan.evaluate_wave(linked,prior,0,32,1); });
+        fails("unproven_counter_wave",[&]{ plan.evaluate_wave(linked,prior,1,32,0); });
+        fails("unproven_counter_wave",[&]{ plan.evaluate_wave(linked,prior,0,16,0); });
+        vectors[1533*4-1]++;
+        fails("stale_counter_draw",[&]{ plan.evaluate_wave(linked,prior,0,32,0); });
+        vectors[1533*4-1]--;
+        for (Word bad : {1u,0x7f800000u,0x7fc00000u,0x7f7fffffu}) {
+            const auto old = vectors[1533*4-1];
+            vectors[1533*4-1] = bad;
+            const auto evidence = plan.validate(linked);
+            fails("invalid_counter_float",[&]{ plan.evaluate_wave(linked,evidence,0,32,0); });
+            vectors[1533*4-1] = old;
+        }
+
+        // A normal input can still produce a mode-sensitive product.
+        vectors[768*4] = 0x00800000;
+        const auto tiny = plan.validate(linked);
+        fails("invalid_counter_float",[&]{ plan.evaluate_wave(linked,tiny,0,32,0); });
+        vectors[768*4] = std::bit_cast<Word>(1.f);
+
+        // Swap the first and final destinations and reverse the first
+        // operands. A positional implementation would still write v64.
+        const auto mac = second+delta+7;
+        auto shuffled = exact;
+        shuffled[mac] = 0x3e000100 | (75u << 17) | (32u << 9) | 60u;
+        shuffled[edge+delta-1] ^= (75u ^ 64u) << 17;
+        const auto alt = request(shuffled);
+        fails("stale_counter_draw",[&]{ alt.evaluate_wave(linked,prior,0,32,0); });
+        const auto mapped = alt.evaluate_wave(linked,alt.validate(linked),0,64,0);
+        if (mapped.lanes[1].vgpr[75] != std::bit_cast<Word>(.5f) ||
+            mapped.lanes[1].vgpr[64] != std::bit_cast<Word>(2.f))
+            throw std::runtime_error("lost MAC operand mapping");
+        for (auto pos : {mac,seed+delta-1}) {
+            auto altered = exact;
+            altered[pos] ^= pos == mac ? 0x68000000u : 1u; // FMAC or nonzero seed
+            const auto other = request(altered);
+            const auto evidence = other.validate(linked);
+            fails("unproven_counter_wave",[&]{ other.evaluate_wave(linked,evidence,0,32,0); });
+        }
+
+        // Binary32 1/255. The rounded second product exactly cancels
+        // the first. Fusing it with the accumulator leaves a residual.
+        auto normalized = exact;
+        normalized[first+delta+12] = 0x3b808081;
+        const auto scaled = request(normalized);
+        fails("stale_counter_draw",[&]{ scaled.evaluate_wave(linked,prior,0,32,0); });
+        linked.vertex_count = 1;
+        packed[0] = 0x402;
+        table[10] = 255;
+        table[11] = 3;
+        vectors[768*4] = 0xbc54073c;
+        vectors[771*4] = 0x3f8ccccd;
+        const auto rounded = scaled.evaluate_wave(linked,scaled.validate(linked),0,32,0);
+        if (rounded.lanes[0].vgpr[64] != 0 || rounded.lanes[0].vgpr[60] != 0x3c40c0c2)
+            throw std::runtime_error("contracted MAC or wrong scale");
+        packed[0] = 0x401;
+        for (auto [weight,expected] : {std::pair{0x1000001u,0x47808081u},
+                                       {0x1000003u,0x47808083u},{0xffffffffu,0x4b808081u}}) {
+            table[7] = weight;
+            const auto converted = scaled.evaluate_wave(linked,scaled.validate(linked),0,32,0);
+            if (converted.lanes[0].vgpr[60] != expected)
+                throw std::runtime_error("weight was not rounded as unsigned before scaling");
+        }
+        table[7] = 1;
+        table[10] = 2;
+        table[11] = 1;
+        packed[0] = 0;
+        vectors[768*4] = std::bit_cast<Word>(1.f);
+        // Exercise bit 63, then advance over the first wave's transcript
+        // to a partial wave with the same selected input.
+        Word counts[65]{};
+        counts[63] = counts[64] = 0x401;
+        auto roots = users;
+        roots[22] = 65;
+        const Snapshot waves[]{memory[0],{0x2000,bytes(counts)},memory[2],ranges[3]};
+        VertexState two{.users=roots,.memory=waves,.vertex_count=65};
+        const auto pair = plan.validate(two);
+        const auto head = plan.evaluate_wave(two,pair,0,64,0);
+        const auto tail = plan.evaluate_wave(two,pair,64,64,0);
+        if (head.exec != UINT64_MAX || tail.exec != 1 || head.counter != 1 || tail.counter != 1 ||
+            head.lanes[62].written[32] || head.lanes[63].vgpr[64] != std::bit_cast<Word>(.5f) ||
+            head.lanes[63].vgpr != tail.lanes[0].vgpr || tail.lanes[1].written.any())
+            throw std::runtime_error("wrong counter wave boundary");
+    }
     // A single early step cannot establish safety at the end of the draw.
     // The 0/1/255 lanes select one packed word each plus 256 sets of
     // three scalar words and three full records, in issue order.
@@ -1871,6 +1986,7 @@ void counter_loop() {
     early.memory = std::span(memory).first(2);
     scalar[0] = 1;
     const auto stride_skip = plan.validate(early);
+    fails("unproven_counter_wave",[&]{ plan.evaluate_wave(early,stride_skip,0,32,0); });
     if (!plan.bypass(early,&stride_skip,arms) || arms[0].before != 9 || arms[1].before != 9)
         throw std::runtime_error("stride bypass ran initializers");
     arms = incoming;
@@ -1963,6 +2079,11 @@ void counter_loop() {
         const auto zero = plan.validate(many);
         if (zero.iterations || zero.active_vertices || zero.selected.size() != 130)
             throw std::runtime_error("inactive draw accessed conditional views");
+        const auto full = plan.evaluate_wave(many,zero,0,64,0);
+        const auto tail = plan.evaluate_wave(many,zero,128,64,0);
+        if (full.exec != UINT64_MAX || full.counter || full.scc || full.vcc_lo ||
+            full.lanes[63].written.count() != 12 || tail.exec != 3 || tail.lanes[2].written.any())
+            throw std::runtime_error("empty counter wave changed state");
         counts[129] = 0x400;
         fails("stale_counter_draw",[&]{ plan.recheck(many,zero); });
         counts[129] = 0x4ff;
@@ -2142,6 +2263,14 @@ void counter_loop() {
                 throw std::runtime_error("wrong interleaved key");
             check.recheck(state,result);
             const auto overlap_draw = check.validate(state);
+            auto mixed = state;
+            mixed.vertex_count = 2;
+            for (unsigned j = 768*4; j < 771*4; ++j) records[j] = std::bit_cast<Word>(2.f);
+            const auto active = check.evaluate_wave(mixed,check.validate(mixed),0,32,0);
+            if (active.pending.any() || active.lanes[0].written[32] ||
+                active.lanes[1].vgpr[64] != std::bit_cast<Word>(1.f))
+                throw std::runtime_error("mixed wave did not retire earlier reads");
+            for (unsigned j = 768*4; j < 771*4; ++j) records[j] = j+900;
             xyz[8]++;
             fails("stale_counter_draw",[&]{ check.recheck(state,overlap_draw); });
             fails("stale_counter_step",[&]{ check.recheck(state,result); });
@@ -2168,6 +2297,11 @@ void counter_loop() {
                     stream[3] = stride > 1 ? 0x400 : 0x401;
                     stream[5] = stride > 1 ? 0x400 : 0x4ff;
                     const auto prior = check.validate(linked);
+                    if (stride > 1) {
+                        const auto empty = check.evaluate_wave(linked,prior,0,32,0);
+                        if (empty.pending.count() != 3*pending || !empty.pending[12] || empty.counter)
+                            throw std::runtime_error("empty wave drained earlier reads");
+                    }
                     const auto stage = lower_counter(wait,linked,&prior);
                     if (stage.buffers.size() != 1+pending)
                         throw std::runtime_error("empty loop added conditional views");
