@@ -442,6 +442,100 @@ void vertex_descriptor_pressure() {
     reject(stale,issue+1,0);
 }
 
+void vcc_paired_reads() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    constexpr Word wait = 0xbf8cc07f, raw = 0xf4080004;
+    // s48:49 = 0 != s44. Both the source and the pair are recycled
+    // after the copy to VCC. Only the selected x8 record is available.
+    Code body{raw | (40u << 6),0xfa000000,wait,0xf4200014u | (44u << 6),0xfa000010,wait,
+              0x7c1a58f9,0x8686b080,0xbeea0430,0xbeb00380,0xbeac0380,0xbf86000f};
+    auto arm = [&](Word d, Word offset, Word source) {
+        const Word base = d/2;
+        body.insert(body.end(),{0x7e0c02f2,raw | (d << 6),0xfa000020,
+            raw | ((d+4) << 6),0xfa000030,wait,
+            0xf4280000u | ((d+8) << 6) | base,0xfa000000,
+            0xf4241a80u | base,0xfa000040,0xf42c0000u | base,0xfa000000u | offset,wait,
+            0x7e0a0200u | source});
+    };
+    arm(12,160,0);
+    body.push_back(0xbf82000e);
+    arm(24,96,7);
+    auto code = fixture(16,7);
+    code.insert(code.begin()+14,body.begin(),body.end());
+    const auto stage = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+    if (stage.reads.size() != 12 || !stage.source.contains("r1 = b6[0];") ||
+        !stage.source.contains("r3 = b9[7];") ||
+        !stage.source.contains("(!(rdna_compare(0u, b1[0], 13u))) ? r3 : r1;"))
+        throw std::runtime_error("wrong VCCZ scalar join");
+
+    std::array<Word,2> users{0x1000,0};
+    std::array<Word,4> control{0x2000,16u<<16,2,0x4dfac}, data{0x3000,16u<<16,12,0x4dfac};
+    std::array<Word,1> test{};
+    std::array<uint8_t,16> common{};
+    std::array<uint8_t,32> selected{};
+    auto bytes = [](const auto& a) {
+        return std::span{reinterpret_cast<const uint8_t*>(a.data()),sizeof(a)};
+    };
+    Snapshot memory[]{{0x1000,bytes(control)},{0x2010,bytes(test)},{0x1020,bytes(data)},
+                      {0x1030,common},{0x3000,common},{0x3040,bytes(common).first(8)},{0x30a0,selected}};
+    auto bind_now = [&]{ return archive_graphics::bind(stage.reads,users,memory); };
+    auto bad = [&](std::string_view why) {
+        try { (void)bind_now(); }
+        catch (const Error& e) { if (e.reason == why) return; throw; }
+        throw std::runtime_error("unproven paired scalar range");
+    };
+    for (Word bits : {0u,0x80000000u,1u,0xbf800000u,0x7fc00000u}) {
+        test[0] = bits;
+        memory[6].address = std::bit_cast<float>(bits) != 0.0f ? 0x30a0 : 0x3060;
+        const auto bound = bind_now();
+        for (unsigned slot : {6u,9u})
+            if (bound.at(slot).data.data() != selected.data() || bound.at(slot).data.size() != 32)
+                throw std::runtime_error("wrong VCCZ-selected payload");
+        memory[6].address ^= 0xc0;
+        bad("missing_range");
+    }
+    memory[6].address = 0x30a0;
+    for (unsigned index : {2u,3u,4u,6u}) {
+        const auto view = memory[index].data;
+        memory[index].data = view.first(view.size()-1);
+        bad("missing_range");
+        memory[index].data = view;
+    }
+    data[2] = 11;
+    bad("buffer_bounds");
+    users = {0xfffffff4u,0xffffu};
+    bad("buffer_overflow");
+
+    for (unsigned n : {16u,19u,31u,38u,46u,53u}) reject(code,n,0x100);
+    reject(code,21,1); // nonzero immediate
+    reject(code,22,2); // wrong pair
+    for (Word write : {0xbeb00380u,0xbeb10380u}) {
+        auto stale = code;
+        stale.insert(stale.begin()+22,write);
+        reject(stale,23,0); // compare pair clobbered before the VCC copy
+    }
+    reject(code,23,0xbeb00380u ^ 0xbeea0380u); // stale VCC
+    reject(code,24,0xbeac0380u ^ 0xbe890380u); // stale table pointer
+    reject(code,27,1); // different pointer
+    reject(code,43,16); // different raw range
+    reject(code,48,4); // different common child
+    reject(code,51,2); // wrong descriptor
+    reject(code,52,1); // misaligned offset
+    reject(code,40,2); // join cuts the alternate
+    auto inner = code;
+    inner.insert(inner.begin()+40,{0xbeea247e,0xbf880001,0x7e0a0281,0xbefe046a});
+    inner[25] += 4;
+    (void)translate(inner);
+    reject(inner,41,2); // nested skip escapes the arm
+    reject(inner,43,2); // wrong EXEC restore
+    for (Word reg : {0u,12u,24u,106u,107u}) {
+        auto escaped = code;
+        escaped.insert(escaped.begin()+55,0x7e0a0200u | reg);
+        reject(escaped,55,0);
+    }
+}
+
 void vcc_target_read() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -1724,6 +1818,96 @@ void counter_loop() {
         stale = selected;
         stale[18] ^= 13; // use the vertex on both edges
         reject_request(stale);
+        if (vote) continue;
+        // Issue X during the next selector, and optionally XYZ during
+        // the third. The packed key can be word one of a paired read.
+        for (Word pending : {1u,2u}) {
+            Code multi{pending == 1 ? 0xf4000ad0u : 0xf4040a90u,
+                       pending == 1 ? 0xfa000004u : 0xfa000000u,
+                       0xf4000b10,0xfa000008}; // s43 (or s42:43), s44
+            multi.insert(multi.end(),selected.begin()+2,selected.begin()+8);
+            multi[9] = 0xfa000004; // stride at byte four, not word zero
+            multi.insert(multi.end(),{0xf428040a,0xfa000040}); // s16:19
+            if (pending == 1) // same prefix slot, lower offset
+                multi.insert(multi.end(),{0xf4300c0a,0xfa000000});
+            multi.push_back(0xbf8cc07f);
+            auto control = [&](Word reg) {
+                const auto start = multi.size();
+                multi.insert(multi.end(),selected.begin()+drain,selected.begin()+vm_wait-3);
+                for (auto j : {3,7}) multi[start+j] += reg-7;
+            };
+            const auto start = multi.size();
+            multi.insert(multi.end(),selected.begin()+9,selected.begin()+drain);
+            for (auto j : {0,2,4}) multi[start+j] += 43-7;
+            control(43);
+            const auto second_key = multi.size();
+            multi.insert(multi.end(),{0x93a6ff2c,0xc000e,0x93ebff2c,0x1001a,0x87279f2c,
+                0xbf066b80,0xe0002000,0x06000a0a,0x8580807e,0x8f6b8427,
+                0xd5010001,0x20b08,0xf4080011,0xd6000000});
+            const auto table_wait = multi.size();
+            control(44);
+            if (pending == 2) {
+                multi.insert(multi.end(),{0x93a7ff2a,0xc000e,0xe0082000,0x26000c01,
+                    0x93ebff2a,0x1001a,0x872d9f2a,0xbf066b80,0x85ea807e,
+                    0x8f2e842d,0x02020b08,0xf4080011,0x5c000000});
+                control(42);
+            }
+            multi.insert(multi.end(),{0xbf088104,0xe0082000,pending == 1 ? 0x26000c01u : 0x27000f01u});
+            const auto partial = multi.size();
+            multi.insert(multi.end(),exact.begin()+6,exact.end());
+            multi[partial] |= pending;
+            const auto check = request(multi);
+            Word keys[]{4,key[1],3};
+            Word extra[20]{}, xyz[12]{}, other[12]{};
+            scalar[0] = 1;
+            scalar[1] = 3;
+            Word entries[]{0x2400,16u << 16,3,0x4dfac,0x2800,16u << 16,3,0x4dfac};
+            bank[12] = 0x1400;
+            bank[13] = 16u << 16;
+            bank[14] = 5;
+            bank[15] = 0x4dfac;
+            const Snapshot ranges[]{memory[0],{0x1800,bytes(keys)},regions[2],regions[3],
+                {0x1930,bytes(entries)},{0x1400,bytes(extra)},{0x2400,bytes(xyz)},
+                {0x2800,bytes(other)},memory[2],memory[3]};
+            VertexState state{.users=bank,.memory=ranges,.vertex_count=3};
+            const auto result = check.step(state,2,254);
+            if (!result.active || result.indices != proof.indices || result.selection != proof.selection ||
+                result.later.size() != pending || result.later.front().table_offset != 48 ||
+                (pending == 2 && result.later.back().key_offset != 0))
+                throw std::runtime_error("wrong interleaved key");
+            check.recheck(state,result);
+            xyz[8]++;
+            fails("stale_counter_step",[&]{ check.recheck(state,result); });
+            xyz[8]--;
+            const auto changed = pending == 1 ? 0 : 16;
+            extra[changed]++;
+            fails("stale_counter_step",[&]{ check.recheck(state,result); });
+            extra[changed]--;
+            keys[2] |= 1u << 26;
+            fails("unproven_counter_instance",[&]{ check.step(state,0,0); });
+            keys[2] ^= 1u << 26;
+            state.memory = state.memory.first(6+pending);
+            if (check.step(state,0,0).active) throw std::runtime_error("zero count entered loop");
+            fails("missing_range",[&]{ check.step(state,1,0); });
+            state.memory = state.memory.first(5+pending);
+            fails("missing_range",[&]{ check.step(state,0,0); });
+            for (auto pos : {partial,table_wait,second_key+2,second_key+7,second_key+10}) {
+                auto bad = multi;
+                if (pos == partial) ++bad[pos]; // X still outstanding
+                else if (pos == table_wait) bad[pos] |= 0x100;
+                else if (pos == second_key+2) --bad[pos]; // flag from s43, index from s44
+                else if (pos == second_key+7) bad[pos] ^= 1; // wrong address VGPR
+                else bad[pos] = 0xd501000a; // overwrite outstanding packed v10
+                auto program = fixture(16,7);
+                program.insert(program.begin()+14,bad.begin(),bad.end());
+                try { (void)translate(program); }
+                catch (const VertexCounterRequest&) { throw; }
+                catch (const std::runtime_error&) { continue; }
+                throw std::runtime_error("accepted stale overlapping input");
+            }
+            scalar[0] = 3;
+            scalar[1] = 0;
+        }
     }
     auto limited = draw;
     limited.memory = limited.memory.first(2);
@@ -1827,6 +2011,7 @@ int main() try {
     vertex_typed_bytes();
     vertex_pc();
     vertex_descriptor_pressure();
+    vcc_paired_reads();
     vcc_target_read();
     conditional_scalar_read();
     scalar_sdwa_min();

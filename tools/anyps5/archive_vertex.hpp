@@ -5,6 +5,7 @@
 #include "archive_exec_suffix.hpp"
 #include "archive_vertex_exec.hpp"
 #include "archive_vertex_vcc_read.hpp"
+#include "archive_vertex_vcc_arms.hpp"
 #include "archive_vertex_counter_request.hpp"
 #include "archive_alu.hpp"
 #include <algorithm>
@@ -237,7 +238,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         Extent extent = Extent::unknown;
         bool saved_exec = false;
         ScalarOffset exec_if{}; // captured comparison for SCC ? EXEC : 0
-        int gt_word = -1;
+        int gt_word = -1, neq_read = -1;
     };
     const LaneMask vertex_exec{"true", true, Extent::full};
     const LaneMask empty_exec{"false", true, Extent::empty};
@@ -263,6 +264,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         bool clobbers_scc{};
         bool local_exec{};
         VertexVccRead target_read{};
+        std::optional<VertexVccArms> paired{};
     };
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
@@ -372,7 +374,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         scc.clear();
     };
     auto join = [&] {
-        const auto& g = guards.back();
+        auto& g = guards.back();
         check(!g.waiting_pair && (!g.target || g.target == pc));
         for (unsigned n = 0; n < vgpr.size(); ++n) {
             auto& value = vgpr[n];
@@ -391,6 +393,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         if (g.clobbers_vcc) {
             save(106, {});
             save(107, {});
+        }
+        if (g.paired) {
+            check(!pending);
+            g.paired->discard(save);
         }
         if (g.target_read.test >= 0) {
             check(!pending);
@@ -537,7 +543,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         while (!guards.empty() && guards.back().restore == no_restore && guards.back().target == pc)
             join();
         vm.guard(guards.size(),check);
-        bool guarded_pair = false, target_read = false;
+        bool guarded_pair = false, target_read = false, paired = false;
         bool local_save = false;
         bool local_product = false, local_increment = false;
         if (!guards.empty()) {
@@ -605,6 +611,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                     check(dst + count <= g.restore || dst >= g.restore + 2);
             }
             auto& arm = guards.back();
+            paired = guards.size() == 1 && arm.paired && arm.paired->accepts(pc);
+            // The matched scalar prefix does not prove any indexed binding.
+            if (guards.front().paired) check(i.family != F::MUBUF);
+            if (paired && d.kind == K::VccLo) arm.clobbers_vcc = true;
             target_read = guards.size() == 1 && arm.target_read.accepts(i,arm.target,check);
             // A scalar branch leaves the incoming EXEC intact. Inside its
             // CMPX region keep the product private to active vector consumers.
@@ -653,7 +663,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
             const bool target_compare = guards.size() == 1 && arm.target_read.compare(i,sm);
             check(local_save || local_product || local_increment || (i.op == SBranch && arm.alternate_end) ||
-                  private_compare || target_read || target_compare || guarded_pair || scalar_arm || local_vcc || nested_vote ||
+                  private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
@@ -1090,6 +1100,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 }
             } else {
                 auto source = a.kind == K::ExecLo ? vertex_exec : mask(a);
+                if (d.kind != K::VccLo || a.kind != K::ScalarRegister || i.wordCount != 1 ||
+                    i.rawWords[0] != (0xbeea0400u | a.reg)) source.neq_read = -1;
                 source.saved_exec = guards.empty() && a.kind == K::ExecLo;
                 predicate(d,source);
             }
@@ -1183,6 +1195,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             // Restart from the incoming definitions. The ordinary join
             // now selects the alternate against the completed first arm.
             vgpr.swap(g.before);
+            if (g.paired) {
+                check(!pending);
+                g.paired->discard(save);
+            }
             if (g.clobbers_scc) scc.clear();
             if (g.clobbers_vcc) {
                 save(106, {});
@@ -1211,7 +1227,13 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 break;
             }
             if (i.op == SCbranchVccnz || i.op == SCbranchScc1) bit = "!(" + bit + ")";
-            const auto end = i.op == SCbranchVccz ? vcc_forward_join(program,i,check) : 0;
+            auto end = i.op == SCbranchVccz ? vcc_forward_join(program,i,check) : 0;
+            std::optional<VertexVccArms> arms;
+            if (i.op == SCbranchVccz && guards.empty() && masks[106].neq_read >= 0 &&
+                !pending && !required_prefix && !partition) {
+                arms = VertexVccArms::prove(program,i,masks[106].neq_read,sm,check);
+                if (arms) end = arms->join;
+            }
             if (end) {
                 forward(end);
                 for (const auto& g : guards)
@@ -1219,6 +1241,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             guards.push_back({end ? masks[106] : LaneMask{bit},i.branchTarget,no_restore,vgpr});
             guards.back().alternate_end = end;
+            guards.back().paired = std::move(arms);
             break;
         }
         case VCmpEqU32: case VCmpNeU32: case VCmpGtU32: case VCmpGeU32: case VCmpLtU32: case VCmpLeU32:
@@ -1287,6 +1310,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                          (immediate(a,~0u) && i.op == VCmpLtU32))
                     result = empty_exec;
             }
+            if (guards.empty() && i.op == VCmpNeqF32 && d.kind == K::ScalarRegister &&
+                b.kind == K::ScalarRegister && immediate(a,0)) result.neq_read = vertex_neq_read(sm,stage.reads,b.reg);
             if (guards.empty() && uniform) result.gt_word = vertex_gt_word(i,sm);
             predicate(d, result);
             // Snapshot the comparison now. Its SGPR may be reused before
@@ -1402,6 +1427,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                     throw;
                 return std::nullopt;
             }
+            if (paired) guards.back().paired->record(stage.reads.back(),physical(d),i.dataDwordCount);
             if (target_read) guards.back().target_read.validate(stage.reads,check);
             const auto& r = stage.reads.back();
             if (required_prefix && guards.empty() && r.prefix() &&

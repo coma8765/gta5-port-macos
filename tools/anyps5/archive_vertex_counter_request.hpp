@@ -19,6 +19,9 @@ struct VertexCounterRequest final : std::runtime_error {
         uint64_t allocation;
         std::array<unsigned,7> inputs{}; // SGPR roots and exact scalar word
         std::optional<Selection> selection;
+        std::vector<Selection> later;
+        std::vector<Words> prefix_descriptors, pending_descriptors, pending_data;
+        std::vector<uint32_t> prefix_words;
         uint32_t packed{}, stride{};
         std::array<Words,4> descriptors{}; // scalar, packed, indices, records
         std::array<unsigned,6> indices{};
@@ -26,6 +29,121 @@ struct VertexCounterRequest final : std::runtime_error {
         bool active{};
         bool operator==(const Step&) const = default;
     };
+
+    // A table pointer and its view displacement must depend on the
+    // same retired DWORD, including the word number of a paired load.
+    static bool selected_view(const MetalStage& stage, unsigned n) {
+        using E = ScalarOffset;
+        const unsigned t = stage.reads.size()-stage.buffers.size()+n;
+        const auto& table = stage.reads[t];
+        const auto& input = stage.buffers[n];
+        if (!table.raw || table.parent != -1 || table.program || table.bytes != 16 ||
+            !table.soffset || input.descriptor.computed.size() != 4) return false;
+        const auto source = table.soffset.terms.front();
+        if (source.op != E::loaded || source.value >= stage.reads.size()-stage.buffers.size()) return false;
+        const auto& meta = stage.reads[source.value];
+        if (!meta.raw || meta.parent != -1 || meta.program || meta.soffset ||
+            source.word >= meta.bytes/4) return false;
+        for (unsigned j = 0; j < 3; ++j)
+            if (input.descriptor.computed[j] != E{{{E::loaded,t,j}}}) return false;
+        const E key{{source}};
+        const auto literal = [](unsigned n) { return E{{{E::literal,n}}}; };
+        const auto offset = E::combine(E::shr,key,literal(14));
+        const auto index = E::combine(E::bit_and,key,literal(31));
+        return input.base_offset == E::combine(E::bit_and,offset,literal(4095)) &&
+               table.soffset == E::combine(E::shl,index,literal(4));
+    }
+
+    // Each additional selector interleaves one earlier VM issue. Only
+    // the oldest (packed X) retires before the count is extracted.
+    static bool overlapping_inputs(std::span<const ShaderRecompiler::RdnaInstruction> before,
+                                   unsigned stride, unsigned stride_read, const MetalStage& stage,
+                                   unsigned& packed_reg) {
+        using namespace ShaderRecompiler;
+        using enum RdnaOpcode;
+        using K = RdnaOperandKind;
+        const unsigned count = stage.buffers.size();
+        const auto tail = before.last(8);
+        if (count < 2 || count > 3 || stage.reads.size() <= count ||
+            tail[0].rawWords[0] != (0xbf088100u | stride) || tail[7].op != SCbranchScc0 ||
+            tail[2].rawWords[0] != 0xbf8c3f70u+count-1) return false;
+        const auto first = std::ranges::find_if(before,[](const auto& i) {
+            return i.op == SLoadDword || i.op == SLoadDwordx2;
+        });
+        auto ops = before.subspan(first-before.begin());
+        std::vector<ScalarOffset::Term> keys;
+        unsigned r = 0;
+        while (!ops.empty() && ops.front().op != SWaitcnt) {
+            const auto& i = ops.front();
+            ops = ops.subspan(1);
+            if (i.op == SNop || (i.op == SMovB32 && i.source0.kind == K::LiteralConstant &&
+                                 i.destination.kind == K::ScalarRegister)) continue;
+            if (r >= stage.reads.size()-count) return false;
+            const auto& read = stage.reads[r];
+            if (read.raw) {
+                if ((i.op != SLoadDword && i.op != SLoadDwordx2) || read.program ||
+                    read.parent != -1 || read.soffset) return false;
+                for (unsigned word = 0; word < read.bytes/4; ++word)
+                    keys.push_back({ScalarOffset::loaded,r,word});
+            } else if (!read.prefix() || (i.op != SBufferLoadDword && i.op != SBufferLoadDwordx4 &&
+                       i.op != SBufferLoadDwordx16)) return false;
+            if ((r == stride_read) != (i.op == SBufferLoadDword && i.destination.reg == stride))
+                return false;
+            ++r;
+        }
+        if (r != stage.reads.size()-count || stride_read >= r || keys.size() != count ||
+            ops.size() != 20*count+8 || ops.front().rawWords[0] != 0xbf8cc07fu) return false;
+        ops = ops.subspan(1);
+        for (unsigned n = 0; n < count; ++n) {
+            if (!selected_view(stage,n)) return false;
+            const auto key_word = stage.reads[r+n].soffset.terms.front();
+            if (std::erase(keys,key_word) != 1) return false;
+            // Seven selector instructions, table load, LGKM drain and
+            // ten scalar control operations. X issues after the next
+            // compare, the first XYZ after the next offset extraction.
+            const auto group = ops.first(n ? 20 : 19);
+            ops = ops.subspan(group.size());
+            const unsigned gap = n == 1 ? 4 : 1;
+            auto at = [&](unsigned k) -> const auto& { return group[k+(n && k >= gap)]; };
+            const auto& load = n+1 == count ? tail[1] : ops[n ? 1 : 4];
+            const auto& view = stage.buffers[n];
+            if (load.rawWords[0] != (n ? 0xe0082000u : 0xe0002000u) ||
+                view.typed != TypedFormat::none || view.formatted_words != (n ? 3u : 1u) ||
+                view.extent != 4*view.formatted_words || view.formatted_offset) return false;
+            if (!n) packed_reg = load.destination.reg;
+            const unsigned index = load.source0.reg;
+            const unsigned key = at(1).source0.reg;
+            const unsigned flag = n ? 107 : 106;
+            const unsigned mask = (at(4).rawWords[0] >> 16) & 127;
+            const unsigned low = (at(2).rawWords[0] >> 16) & 127;
+            const unsigned shift = (at(5).rawWords[0] >> 16) & 127;
+            // The shift must consume the same low bits that follow
+            // the flag extraction. The select may not kill that source.
+            if (at(0).op != SBfeU32 || at(0).source0.reg != key || at(0).rawWords[1] != 0xc000eu ||
+                at(0).destination.reg == key || at(1).source0.kind != K::ScalarRegister ||
+                at(1).rawWords[0] != (0x9380ff00u | (flag << 16) | key) ||
+                at(1).rawWords[1] != 0x1001au || low == flag ||
+                at(2).rawWords[0] != (0x87009f00u | (low << 16) | key) ||
+                at(3).rawWords[0] != (0xbf060080u | (flag << 8)) ||
+                at(4).rawWords[0] != (0x8580807eu | (mask << 16)) ||
+                (mask & 1) || (low & ~1u) == mask || (shift & ~1u) == mask ||
+                at(5).rawWords[0] != (0x8f008400u | (shift << 16) | low) ||
+                at(7).op != SLoadDwordx4 || (at(7).rawWords[1] >> 25) != shift ||
+                at(8).rawWords[0] != 0xbf8cc07fu) return false;
+            if (mask == 106) {
+                if (at(6).rawWords[0] != (0x02000b08u | (index << 17))) return false;
+            } else if (at(4).destination.kind != K::ScalarRegister ||
+                       at(6).rawWords[0] != (0xd5010000u | index) ||
+                       at(6).rawWords[1] != (0x20b08u | (mask << 18))) return false;
+            for (unsigned j = 9; j < 19; ++j) {
+                const auto op = at(j).op;
+                if (op != SAndB32 && op != SBfeU32 && op != SLshlB32 && op != SOrB32 &&
+                    op != SLshl4AddU32 && op != SBfeU64 && op != SCmpEqU32 &&
+                    op != SCselectB32) return false;
+            }
+        }
+        return true;
+    }
 
     // Follow an EXEC/zero select through CNDMASK before the descriptor
     // load reuses the saved predicate pair. The metadata DWORD drives
@@ -35,25 +153,7 @@ struct VertexCounterRequest final : std::runtime_error {
         using namespace ShaderRecompiler;
         using enum RdnaOpcode;
         using K = RdnaOperandKind;
-        using E = ScalarOffset;
-        const auto& meta = stage.reads[0];
-        const auto& table = stage.reads[2];
-        const auto& input = stage.buffers.front();
-        const auto raw = [](const Read& r, unsigned bytes) {
-            return r.raw && r.parent == -1 && !r.program && r.bytes == bytes;
-        };
-        if (!raw(meta,4) || meta.soffset || !raw(table,16) ||
-            input.descriptor.computed.size() != 4) return false;
-        const auto& words = input.descriptor.computed;
-        for (unsigned j = 0; j < 3; ++j)
-            if (words[j] != E{{{E::loaded,2,j}}}) return false;
-        const E key{{{E::loaded,0}}};
-        const auto literal = [](unsigned n) { return E{{{E::literal,n}}}; };
-        const auto offset = E::combine(E::shr,key,literal(14));
-        const auto index = E::combine(E::bit_and,key,literal(31));
-        if (input.base_offset != E::combine(E::bit_and,offset,literal(4095)) ||
-            table.soffset != E::combine(E::shl,index,literal(4))) return false;
-
+        if (!selected_view(stage,0) || stage.reads[0].bytes != 4) return false;
         const auto load = std::ranges::find(before,SLoadDword,&RdnaInstruction::op);
         if (load == before.end()) return false;
         const auto ops = before.subspan(load-before.begin());
@@ -113,10 +213,11 @@ struct VertexCounterRequest final : std::runtime_error {
             const ScalarMemory& sm, const auto& incoming, unsigned pc) {
         using namespace ShaderRecompiler;
         using enum RdnaOpcode;
+        const bool overlap = stage.buffers.size() > 1;
         const bool computed = stage.reads.size() == 3;
-        if (before.size() < VertexCounterLoop::prefix_size || (!computed && stage.reads.size() != 1) ||
-            !stage.reads[computed].prefix() || stage.buffers.size() != 1 || incoming[5] != "id" ||
-            (computed && incoming[8] != "inst")) return {};
+        if (before.size() < VertexCounterLoop::prefix_size || stage.buffers.empty() ||
+            (!overlap && !computed && stage.reads.size() != 1) || incoming[5] != "id" ||
+            ((computed || overlap) && incoming[8] != "inst")) return {};
         const auto prefix = before.last(VertexCounterLoop::prefix_size);
         before = before.first(before.size()-prefix.size());
         while (!before.empty() && before.back().op == VMovB32) {
@@ -133,20 +234,27 @@ struct VertexCounterRequest final : std::runtime_error {
                 (op.family == RdnaInstructionFamily::SOPP && op.op != SWaitcnt &&
                  op.op != SInstPrefetch && op.op != SSendmsg && op.op != SNop)) return {};
         const auto ops = before.last(8);
-        const unsigned stride = prefix[5].source0.reg, packed = ops[1].destination.reg;
+        const unsigned stride = prefix[5].source0.reg;
+        unsigned packed = ops[1].destination.reg;
+        const auto src = sm.value(stride);
+        if (src.terms.size() != 1 || src.terms[0].op != ScalarOffset::loaded ||
+            src.terms[0].value >= stage.reads.size() || !stage.reads[src.terms[0].value].prefix() ||
+            (!overlap && src.terms[0].value != unsigned(computed))) return {};
         const unsigned element = loop.element_base, weight = loop.weight_base;
         const auto& input = stage.buffers.front();
         // stride > 1, packed[id], wait, count = packed & 255,
         // element = packed >> 8, weight = element + stride * count.
-        if (computed) {
+        if (overlap) {
+            if (!overlapping_inputs(before,stride,src.terms[0].value,stage,packed)) return {};
+        } else if (computed) {
             if (!computed_input(before,stride,stage)) return {};
         } else if (ops[0].rawWords[0] != (0xbf088100u | stride) || ops[7].op != SCbranchScc0 ||
                    ops[1].source0.reg != 5 || input.base_offset || !sm.direct(ops[1].source1.reg,4) ||
                    input.descriptor != DescriptorRef{-1,ops[1].source1.reg-8u}) return {};
-        if (ops[1].op != BufferLoadFormatX || ops[1].rawWords[0] != 0xe0002000u ||
+        if ((!overlap && (ops[1].op != BufferLoadFormatX || ops[1].rawWords[0] != 0xe0002000u ||
+                          ops[2].rawWords[0] != 0xbf8c3f70u)) ||
             input.typed != TypedFormat::none || input.formatted_words != 1 ||
             input.extent != 4 || input.formatted_offset ||
-            ops[2].rawWords[0] != 0xbf8c3f70u ||
             ops[3].rawWords[0] != (0x360000ffu | (loop.bound << 17) | (packed << 9)) ||
             ops[3].rawWords[1] != 255 || packed == loop.bound || packed == element ||
             ops[4].rawWords[0] != (0x2c000088u | (element << 17) | (packed << 9)) ||
@@ -154,10 +262,7 @@ struct VertexCounterRequest final : std::runtime_error {
             ops[5].rawWords[1] != (stride | ((256u+loop.bound) << 9)) ||
             ops[6].rawWords[0] != (0x4a000100u | (weight << 17) | (packed << 9) | element) ||
             weight == element) return {};
-        const auto src = sm.value(stride);
-        if (src.terms.size() != 1 || src.terms[0].op != ScalarOffset::loaded ||
-            src.terms[0].value != unsigned(computed)) return {};
-        return VertexCounterRequest(pc,stage.reads,src,input,loop);
+        return VertexCounterRequest(pc,stage.reads,src,stage.buffers,loop);
     }
 
     Step step(const auto& state, unsigned id, unsigned iteration) const {
@@ -165,6 +270,7 @@ struct VertexCounterRequest final : std::runtime_error {
         if (!state.fixture.empty() || id >= state.vertex_count || state.memory.empty())
             throw Error{"invalid_counter_draw",id};
         Step out{state.vertex_count,id,iteration,state.base};
+        const auto& packed = views.front();
         const auto& scalar = reads[multiplier.terms.front().value];
         out.inputs = {scalar.sgpr,scalar.offset,scalar.bytes,multiplier.terms.front().word,
                       packed.descriptor.word,indices.descriptor.word,records.descriptor.word};
@@ -182,27 +288,45 @@ struct VertexCounterRequest final : std::runtime_error {
         auto address = [](const Words& d) {
             return d[0] | (Address(d[1]&65535) << 32);
         };
-        claim(address(out.descriptors[0]),size_t(scalar.offset)+scalar.bytes);
-        if (reads.size() == 3) {
-            auto pointer = [&](const Read& r) {
-                return state.users[r.sgpr] | (Address(state.users[r.sgpr+1]) << 32);
-            };
-            const auto& key = reads[0];
-            const auto& table = reads[2];
-            const auto value = resolve_word({{{ScalarOffset::loaded,0}}},reads,bound,state.users);
-            const auto displacement = resolve_word(table.soffset,reads,bound,state.users);
-            // bind already checked the signed immediate plus register offset.
-            const auto offset = unsigned(int64_t(displacement)+int32_t(table.offset));
-            claim(pointer(key)+key.offset,key.bytes);
-            claim(pointer(table)+offset,table.bytes);
-            out.selection = Selection{key.sgpr,table.sgpr,key.offset,offset,
-                pointer(key),pointer(table),value,descriptor<4>({2,0},reads,bound,state.users)};
-            // V_CNDMASK chooses v5 only for bit 26 clear. This draw
-            // contract supplies no independently validated instance ID.
-            if (value & (1u << 26)) throw Error{"unproven_counter_instance",id};
+        // Reused prefix slots have a single borrowed range. Preserve
+        // the actual requested words, not unused bytes in the prefix.
+        std::bitset<32> claimed;
+        auto pointer = [&](const Read& r) {
+            return state.users[r.sgpr] | (Address(state.users[r.sgpr+1]) << 32);
+        };
+        for (const auto& r : reads) {
+            if (r.raw) {
+                if (!r.soffset) claim(pointer(r)+r.offset,r.bytes);
+                continue;
+            }
+            const auto desc = descriptor<4>({-1,r.sgpr},reads,bound,state.users);
+            const auto b = std::ranges::find(bound,r.slot,&Bound::slot);
+            if (b == bound.end() || size_t(r.offset)+r.bytes > b->data.size())
+                throw Error{"invalid_scalar_offset_source",r.slot};
+            if (!claimed.test(r.slot)) claim(address(desc),b->data.size());
+            claimed.set(r.slot);
+            out.prefix_descriptors.push_back(desc);
+            const auto start = out.prefix_words.size();
+            out.prefix_words.resize(start+r.bytes/4);
+            std::memcpy(out.prefix_words.data()+start,b->data.data()+r.offset,r.bytes);
         }
-        auto view = [&](unsigned slot, const IndexedBuffer& request) {
-            auto& words = out.descriptors[slot];
+        if (reads.size() > 1) {
+            for (unsigned t = reads.size()-views.size(); t < reads.size(); ++t) {
+                const auto& table = reads[t];
+                const auto source = table.soffset.terms.front();
+                const auto& key = reads[source.value];
+                const auto value = resolve_word({{source}},reads,bound,state.users);
+                const auto displacement = resolve_word(table.soffset,reads,bound,state.users);
+                const auto offset = unsigned(int64_t(displacement)+int32_t(table.offset));
+                claim(pointer(table)+offset,table.bytes);
+                Selection selected{key.sgpr,table.sgpr,key.offset+4*source.word,offset,
+                    pointer(key),pointer(table),value,descriptor<4>({int(t),0},reads,bound,state.users)};
+                if (!out.selection) out.selection = selected;
+                else out.later.push_back(selected);
+                if (value & (1u << 26)) throw Error{"unproven_counter_instance",id};
+            }
+        }
+        auto view = [&](Words& words, const IndexedBuffer& request) {
             words = descriptor<4>(request.descriptor,reads,bound,state.users);
             const auto v = indexed_view(request,words,state.memory,reads,bound,state.users,state.vertex_count);
             claim(address(words),size_t(v.records)*v.stride);
@@ -212,14 +336,21 @@ struct VertexCounterRequest final : std::runtime_error {
             if (index >= v.records) throw Error{"counter_index_bounds",id};
             std::memcpy(data,v.bytes.data()+index*v.stride,4*words);
         };
-        const auto input = view(1,packed);
+        const auto input = view(out.descriptors[1],packed);
         if (state.vertex_count > input.records) throw Error{"counter_index_bounds",id};
         fetch(input,id,1,&out.packed);
+        // These reads precede the branch even on a zero-trip lane.
+        // Snapshot evidence only, without retiring the pending VGPRs.
+        for (unsigned n = 1; n < views.size(); ++n) {
+            const auto v = view(out.pending_descriptors.emplace_back(),views[n]);
+            if (state.vertex_count > v.records) throw Error{"counter_index_bounds",id};
+            fetch(v,id,3,out.pending_data.emplace_back().data());
+        }
         const unsigned count = out.packed & 255;
         if (out.stride <= 1 || iteration >= count) return out;
         // Keep the widened address calculations through the record checks.
         // A wrapped product or shift must never select a smaller valid index.
-        const auto x = view(2,indices);
+        const auto x = view(out.descriptors[2],indices);
         const uint64_t base = out.packed >> 8;
         const uint64_t element = base + uint64_t(out.stride)*iteration;
         auto read = [&](unsigned n, uint64_t index, const BufferView& v, unsigned width) {
@@ -230,7 +361,7 @@ struct VertexCounterRequest final : std::runtime_error {
         read(1,base + uint64_t(out.stride)*count + iteration,x,1);
         read(2,element+1,x,1);
         const uint64_t first = 3ull * ((uint64_t(out.data[2][0]) << 8) | out.data[0][0]);
-        const auto xyzw = view(3,records);
+        const auto xyzw = view(out.descriptors[3],records);
         for (unsigned j = 0; j < 3; ++j) read(j+3,first+j,xyzw,4);
         out.active = true;
         return out;
@@ -244,12 +375,14 @@ struct VertexCounterRequest final : std::runtime_error {
 private:
     std::vector<Read> reads;
     ScalarOffset multiplier;
-    IndexedBuffer packed, indices, records;
-    VertexCounterRequest(unsigned pc, std::vector<Read> source, ScalarOffset factor, IndexedBuffer input,
+    std::vector<IndexedBuffer> views;
+    IndexedBuffer indices, records;
+    VertexCounterRequest(unsigned pc, std::vector<Read> source, ScalarOffset factor, std::vector<IndexedBuffer> input,
                          const VertexCounterLoop& loop)
-        : std::runtime_error((source.size() == 3 ? "computed counter request requires linked draw at byte " :
+        : std::runtime_error((input.size() > 1 ? "overlapping counter request requires linked draw at byte " :
+                              source.size() == 3 ? "computed counter request requires linked draw at byte " :
                              "guarded counter loop requires conditional buffer binding at byte ") +
-                             std::to_string(pc)), reads(std::move(source)), multiplier(factor), packed(input),
+                             std::to_string(pc)), reads(std::move(source)), multiplier(factor), views(std::move(input)),
           indices{{-1,loop.descriptors[0]-8},4,1}, records{{-1,loop.descriptors[1]-8},16,4} {}
 };
 }
