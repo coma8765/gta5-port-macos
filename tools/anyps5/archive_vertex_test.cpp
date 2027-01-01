@@ -1,4 +1,5 @@
 #include "archive_vertex.hpp"
+#include "archive_sample_view.hpp"
 #include "archive_pixel.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
@@ -59,6 +60,56 @@ void reject(Code code, unsigned offset, Word change) {
         return;
     }
     throw std::runtime_error("accepted malformed fixture at " + std::to_string(offset));
+}
+
+void volume_sample() {
+    using namespace archive_graphics;
+    constexpr Word rgb = 0xf09c0710, binding = 0x00820504; // s8:15, s16:19
+    auto code = fixture(20,7); // keep s8:19 intact
+    // XYZ = (0, 0.5, 1). The result overwrites Y and Z after reading both.
+    code.insert(code.begin()+14,{0x7e080280,0x7e0a02f0,0x7e0c02f2,rgb,binding,
+                                0xbf8c3f70,0x7e0a0305,0x7e0c0306,0x7e0e0307});
+    const auto stage = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+    if (stage.samples.size() != 1 || stage.samples[0] != Sample{{-1,0},{-1,8},true})
+        throw std::runtime_error("incorrect volume descriptors");
+    for (auto part : {"texture3d<float> image0 [[texture(0)]]", "sampler state0 [[sampler(0)]]",
+                      "r0 = 0u;", "r1 = 1056964608u;", "r2 = 1065353216u;",
+                      "image0.sample(state0, float3(as_type<float>(r0), as_type<float>(r1), as_type<float>(r2)), level(0.0f))",
+                      "r3 = as_type<uint>(texel68.x)", "r4 = as_type<uint>(texel68.y)",
+                      "r5 = as_type<uint>(texel68.z)"})
+        if (!stage.source.contains(part)) throw std::runtime_error(part);
+    std::array<Word,12> user{0x10,0x43800012,0x80004000,0xa0000fac,1,0,0,0,
+                             0x92,0,0x01000000,0};
+    std::array<uint8_t,1024> bytes{};
+    bytes[768] = 91; // nearest, clamp to edge in a padded 2x2x2 view
+    std::array memory{ps5::gpu::Snapshot{0x120000001000,bytes}};
+    auto resolve = [&] { return resolve_sample(stage.samples[0],stage.reads,{},user,memory); };
+    const auto view = resolve();
+    if (view.depth != 2 || view.image.bytes[view.slice_bytes()+view.image.row_bytes] != 91)
+        throw std::runtime_error("incorrect volume slice");
+    for (unsigned index : {1,3,8}) { // format, dimension, sampler
+        const Word original = user[index];
+        user[index] ^= index == 1 ? 1u << 20 : index == 3 ? 1u << 28 : 1u;
+        bool rejected = false;
+        try { (void)resolve(); } catch (const ps5::gpu::Error&) { rejected = true; }
+        user[index] = original;
+        if (!rejected) throw std::runtime_error("accepted unknown volume view");
+    }
+    auto planar = code;
+    planar[17] = 0xf09c0708;
+    if (!translate(planar).contains("image0.sample(state0, float2(as_type<float>(r0), as_type<float>(r1)), level(0.0f))"))
+        throw std::runtime_error("changed 2D sample");
+    for (Word op : {0xf0800710u,0xf0900710u,0xf09c0f10u,0xf09c0718u,0xf09c1710u})
+        reject(code,17,rgb ^ op);
+    reject(code,18,1u << 26);
+    reject(code,18,binding ^ 0x00620504u); // overlap
+    reject(code,19,1); // read before retirement
+    for (Word replacement : {0xbf800000u,0xbe880380u,0xbe900380u}) {
+        auto bad = code;
+        if (replacement == 0xbf800000) bad[16] = replacement; // missing Z
+        else bad.insert(bad.begin()+17,replacement); // stale image or sampler
+        reject(bad,17,0);
+    }
 }
 
 void parameter_exports() {
@@ -342,6 +393,7 @@ int main() try {
     vertex_pc();
     conditional_scalar_read();
     parameter_exports();
+    volume_sample();
     formatted_offsets();
     auto code = fixture(9, 7);
     auto src = translate(code);
@@ -526,6 +578,30 @@ int main() try {
         if (std::bit_cast<Word>(result) != expected)
             throw std::runtime_error("clamped maximum mismatch");
     }
+    constexpr Word exp5 = 0x7e0a4af9, neg5 = 0x00160605;
+    const auto exponential = guarded({exp5,neg5});
+    if (!translate(exponential).contains("r0 = as_type<uint>(exp2(-as_type<float>(id)));") ||
+        !translate(exponential).contains("7u & r0") ||
+        !translate(guarded({0x7e0a4b05})).contains("exp2(as_type<float>(id))"))
+        throw std::runtime_error("incorrect exponential sign or vector overlap");
+    struct ExpCase { Word bits, expected; };
+    for (ExpCase t : {ExpCase{0,0x3f800000}, {0x80000000,0x3f800000},
+                      {0x40000000,0x3e800000}, {0xc0000000,0x40800000},
+                      {0x7f800000,0}, {0xff800000,0x7f800000}, {0x7fc01234,0x7fc00000}}) {
+        const auto text = translate(guarded({0x7e0a02ff,t.bits,exp5,neg5}));
+        if (!text.contains("uint r0 = " + std::to_string(t.bits) + "u;") ||
+            !text.contains("uint r1 = as_type<uint>(exp2(-as_type<float>(r0)));") ||
+            !text.contains("7u & r1"))
+            throw std::runtime_error("incorrect exponential operand");
+        const float result = std::exp2(-std::bit_cast<float>(t.bits));
+        if (std::isnan(std::bit_cast<float>(t.expected)) ? !std::isnan(result) :
+            std::bit_cast<Word>(result) != t.expected)
+            throw std::runtime_error("incorrect binary32 exponential");
+    }
+    for (unsigned bit = 8; bit < 32; ++bit) reject(exponential,15,1u << bit);
+    reject_at(guarded({exp5,0x0016061e}),14); // undefined v30
+    reject_at(guarded({0xe0042000,0x80030505,exp5,neg5}),16); // pending v5
+
     constexpr Word floor5 = 0x7e0a4800; // v_floor_f32 v5, src
     struct FloorCase { Word bits, expected; };
     for (FloorCase t : {FloorCase{0,0}, {0x80000000,0x80000000},
