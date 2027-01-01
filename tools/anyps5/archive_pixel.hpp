@@ -684,6 +684,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 if (pred.guarded()) {
                     const auto& region = pred.regions.back();
                     require(region.restore != pred.none && i.rawWords[0] == (0xbefe0400u | region.restore));
+                    // On the bypass the original SGPRs survived. Neither
+                    // definition is proven after reconvergence.
+                    if (region.local_reload != pred.none)
+                        for (unsigned n = 0; n < 4; ++n) sm.invalidate(region.local_reload+n);
                     // A full wait immediately after the restore drains both
                     // paths before any consumer can observe a local read.
                     if (region.full_wait_after_restore) inputs.wait(0);
@@ -891,7 +895,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             if (coverage.empty && coverage.wave == PixelPredicates::Activity::unresolved) {
                 require(!loop && !outer && !row && choices.waiting.empty());
                 choices.filtered(i,coverage.keep,request,pred,sm,result,body,require);
-            } else if (pixel_scalar_read(i,pred,sm,result,args,require)) pending = true;
+            } else if (pixel_scalar_read(program,i,pred,sm,result,args,require)) pending = true;
             break;
         case O::SWaitcnt:
             if (!choices.waiting.empty() && !(i.rawWords[0] & 0x3f00u)) {
@@ -900,12 +904,16 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             }
             if (pending && !(i.rawWords[0] & 0x3f00u)) { // lgkmcnt(0)
                 if (pred.activity() != PixelPredicates::Activity::active) {
-                    // Only a verified EXEC complement can supply the other
+                    // Apart from an isolated local reload, only a verified
+                    // EXEC complement can supply the other
                     // path. Re-arm the same pending words at S_ANDN2. They
                     // stay pending past restore unless both arms wait.
                     require(pred.regions.size() == 1);
                     auto& arm = pred.regions.back();
-                    if (!arm.alternate) {
+                    if (arm.local_reload != pred.none) {
+                        const auto words = sm.pending_words();
+                        require(words == (std::bitset<108>(15) << arm.local_reload));
+                    } else if (!arm.alternate) {
                         const auto* next = FindInstructionAtProgramCounter(program,arm.target);
                         require(arm.restore != pred.none && next && next->op == O::SAndn2B64 &&
                                 next->destination.kind == K::ExecLo);

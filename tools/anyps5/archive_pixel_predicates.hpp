@@ -61,6 +61,7 @@ struct PixelPredicates {
         std::array<std::string,256> before;
         std::array<unsigned,256> packed_before;
         std::bitset<108> written;
+        unsigned local_reload = none; // waited x4 definition valid only before EXEC restore
         bool alternate{};
         bool outer_restore{};
         bool discarded{};
