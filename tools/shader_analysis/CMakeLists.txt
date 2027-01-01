@@ -113,7 +113,7 @@ if(BUILD_TESTING)
   foreach(component bindings vertex pixel smem memory vertex_scc_word vertex_exec_literal_pair vertex_exec_pair vertex_vcc_indirect
                     buffer_writeback pixel_image_rebind pixel_exec_spill vertex_xy_select program_rebind relative
                     pixel_filtered_quad pixel_filtered_binding vertex_join_pair
-                    vertex_count_arm vertex_direct_count)
+                    vertex_count_arm vertex_direct_count vertex_scc_word_shape vertex_count_xy)
     set(test_target archive_${component}_test)
     add_executable(${test_target} "${direct}/${test_target}.cpp")
     target_include_directories(${test_target} PRIVATE "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include")

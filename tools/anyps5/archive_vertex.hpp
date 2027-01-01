@@ -6,10 +6,12 @@
 #include "archive_vertex_exec_wide.hpp"
 #include "archive_vertex_scc_wide.hpp"
 #include "archive_vertex_count_arm.hpp"
+#include "archive_vertex_count_xy.hpp"
 #include "archive_vertex_exec.hpp"
 #include "archive_vertex_exec_literal_pair.hpp"
 #include "archive_vertex_scc_pair.hpp"
 #include "archive_vertex_scc_word.hpp"
+#include "archive_vertex_scc_word_shape.hpp"
 #include "archive_vertex_exponent.hpp"
 #include "archive_vertex_vcc_exponent.hpp"
 #include "archive_vertex_vcc_indirect.hpp"
@@ -310,6 +312,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     ScalarOffset comparison;
     unsigned descriptor_select_pc = 0;
     VertexCountArm count_arm;
+    VertexCountXy count_xy;
+    std::optional<VertexSccWordShape> selected_word;
     std::optional<unsigned> count_compare_pc;
     std::optional<unsigned> word_select_start;
     ProgramAdd relocation;
@@ -1595,6 +1599,12 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             break;
         }
         case SBranch: {
+            check(!selected_word);
+            if (count_xy.jump) {
+                check(guards.empty() && !partition && !pending && !required_prefix &&
+                      vm.issued == vm.retired && count_xy.finish(i,skip_until));
+                break;
+            }
             check(!guards.empty() && i.family == F::SOPP && i.wordCount == 1);
             auto& g = guards.back();
             check(g.alternate_end && pc+4 == g.target && i.branchTarget == g.alternate_end);
@@ -1650,8 +1660,25 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             check(!vcc || masks[106].uniform);
             auto bit = vcc ? masks[106].condition : scc;
             check(!bit.empty());
-            if (i.op == SCbranchScc0 && guards.empty() && state.linked_pairs() &&
-                !partition && !pending && !required_prefix && vm.issued == vm.retired) {
+            // Resolve an existing arm before considering any new specialization.
+            check(!count_xy.jump);
+            const bool linked_count = i.op == SCbranchScc0 && guards.empty() && state.linked_pairs() &&
+                                      !partition && !pending && !required_prefix;
+            if (selected_word) {
+                check(linked_count && vm.issued == vm.retired);
+                if (!selected_word->decide(pc,sm,stage.reads,state)) skip_until = i.branchTarget;
+                selected_word.reset();
+                break;
+            }
+            // Only XY can prove a common outstanding XYZW at this branch.
+            if (linked_count && count_xy.select(program,i,count_arm,sm,vm,stage.reads,state,skip_until))
+                break;
+            if (linked_count && vm.issued == vm.retired) {
+                if (auto shape = VertexSccWordShape::match(program,i,count_arm,sm,stage.reads)) {
+                    if (count_arm.decide(stage.reads,state)) selected_word = *shape;
+                    else skip_until = i.branchTarget;
+                    break;
+                }
                 if (auto active = count_arm.select(program.instructions,i,sm,stage.reads,
                                                    unconditional_reads,state)) {
                     if (!*active) skip_until = i.branchTarget;
@@ -2401,6 +2428,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         throw std::runtime_error("unproven vertex buffer prefix at byte " +
                                  std::to_string(required_prefix->load_pc));
     check(!joined_descriptor.issue || joined_descriptor.retired);
+    check(!count_xy.jump && !selected_word);
     check(phase == finished && !pending && vm.issued == vm.retired);
     joined_pair.resolve(state,joined_descriptor,stage.reads,unconditional_reads,msl,check);
     vm.textures(stage,params_msl);
