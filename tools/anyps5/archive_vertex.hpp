@@ -23,8 +23,13 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "RdnaDecoder/RdnaProgram.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include "gpu/submission.hpp"
 
 namespace archive_graphics {
+struct VertexState;
+inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram&, VertexState);
+
 // Optional per-allocation evidence. Values are specialized into the source
 // and must not be reused across relocations or user data changes.
 struct VertexState {
@@ -38,6 +43,42 @@ struct VertexState {
     unsigned vertex_count{};
     // Optional prior whole-draw evidence. Rechecked against this invocation.
     const VertexCounterRequest::Draw* counter_draw{};
+
+    // Ordinary vertex_msl returns a reusable stage with no rebind hook.
+    // Only a synchronous consumer may opt into draw-dependent pair slots.
+    class PairAccess {
+        friend struct VertexState;
+        const ps5::gpu::WordBuffer* allocation{};
+    } pairs{};
+    bool linked_pairs() const { return pairs.allocation != nullptr; }
+
+    // Only the fallback needs a linked allocation. PS5S stores the
+    // entry-checked program separately from its disjoint resources.
+    // Never add its bytes to the memory visible to scalar requests.
+    void check_pair_program() const {
+        using namespace ps5::gpu;
+        const auto* vertex = pairs.allocation;
+        if (!vertex || !base || (base & 255) || vertex->address != base ||
+            !vertex_count || !fixture.empty() || memory.empty())
+            throw Error{"invalid_pair_draw",0};
+        const auto size = std::span(vertex->words).size_bytes();
+        check_resource_range(base,size);
+        for (const auto& [address,data] : memory) {
+            if (!data.empty() && (address <= base ? base-address < data.size() : address-base < size))
+                throw Error{"ambiguous_pair_program",0};
+        }
+    }
+
+    // The draw owns the immutable allocation, users and snapshots through
+    // consumption. Never publish or cache a specialized stage for reuse.
+    void with_linked_pairs(const ps5::gpu::WordBuffer& vertex, auto consume) const {
+        auto linked = *this;
+        linked.pairs.allocation = &vertex;
+        const auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(vertex.words);
+        const auto stage = vertex_msl(program,linked);
+        const auto bound = archive_graphics::bind(stage.reads,users,memory);
+        consume(stage,std::span<const Bound>(bound));
+    }
 };
 
 // Match a single straight-line producer and consumer. Normal lowering
@@ -1538,7 +1579,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             if (guarded_reload) {
                 auto& arm = guards.back();
                 if (arm.reload) {
-                    arm.reload->load_pair(i,stage.reads,unconditional_reads,check);
+                    arm.reload->load_pair(i,stage.reads,unconditional_reads,state,
+                                          guards.size() == 1 && state.linked_pairs(),check);
                     arm.clobbers_vcc = true;
                     save(106,{});
                     save(107,{});

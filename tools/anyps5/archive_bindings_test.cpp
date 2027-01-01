@@ -1,6 +1,8 @@
 #include "archive_pixel_loop.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "archive_bindings.hpp"
+#include "archive_pair_binding.hpp"
+#include "archive_vertex.hpp"
 #include "gpu/image_view.hpp"
 #include "archive_sample_view_test.hpp"
 #include <array>
@@ -440,7 +442,241 @@ static void predicate_evidence() {
 
 #include "archive_pixel_float_loop_test.hpp"
 
+// A generated standalone SAVEEXEC/EXECZ arm. The unconditional x4 is
+// s[36:37]+80. A separate direct V# at s24 binds a prefix through +100.
+// Inside the arm, reload the x4, then consume both VCC words at +88.
+static void linked_pair_translation() {
+    constexpr Word wait = 0xbf8cc07f;
+    WordBuffer vertex{0x4000,{
+        0x8710ff03,255,0x9391ff03,0x80008,0x8f128c11,0x887c1012,0xbf900009,
+        0x819211c0,0x90fe12c1,0xf8000941,0,0xbf8cff0f,0x819210c0,0x90fe12c1,
+        0xf4080c12,0xfa000050,wait,0xf4200d0c,0xfa000060,wait,
+        0x7c020a80,0xbe96246a,0xbf88000d,0x20000a80,
+        0xf4080f12,0xfa000050,0x10040b08,0x3e040b08,wait,
+        0xf4241a9e,0xfa000058,0x10040b08,0x3e040b08,wait,
+        0x7e0a026a,0x7e10026b,0xbefe0416,0xf80008cf,0x08050805,0xbf810000}};
+    auto& code = vertex.words;
+    std::array<Word,30> users{};
+    users[28] = 0x1000;
+    std::array<Word,4> desc{0x2000,0x100000,7,0x4dfac};
+    std::ranges::copy(desc,users.begin()+16);
+    std::array<Word,28> data{};
+    data[22] = 37;
+    data[23] = 53;
+    auto bytes = [](const auto& a) {
+        return std::span(reinterpret_cast<const uint8_t*>(a.data()),sizeof(a));
+    };
+    // Match replay: the program allocation is separate from resources.
+    Snapshot memory[]{{0x1050,bytes(desc)},{0x2000,bytes(data)}};
+    const VertexState draw{.base=0x4000,.users=users,.memory=memory,.vertex_count=3};
+    unsigned calls = 0;
+    auto run = [&] {
+        draw.with_linked_pairs(vertex,[&](const MetalStage& stage, std::span<const Bound> buffers) {
+            const std::string_view source = stage.source;
+            require(stage.reads.size() == 2 && stage.reads[1].offset == 96 && stage.reads[1].bytes == 4);
+            ++calls;
+            require(buffers.size() == 2 && buffers[0].slot == 16 && buffers[1].slot == 28);
+            require(buffers[0].data.size() == 100 && buffers[0].data.data() == bytes(data).data());
+            require(buffers[1].data.size() == 16 && buffers[1].data.data() == bytes(desc).data());
+            // Both dereferences stay under the varying predicate, including
+            // on empty and mixed EXEC. The bypass must never read either.
+            for (unsigned j : {22u,23u}) {
+                const auto use = "b16[" + std::to_string(j) + "]";
+                const auto guarded = "(rdna_compare(0u, id, 1u)) ? " + use + " : 0u";
+                require(source.contains(guarded) && source.find(use) == source.rfind(use));
+            }
+        });
+    };
+    auto reject_lowering = [&](auto op, std::string_view message) {
+        try { op(); }
+        catch (const std::runtime_error& e) {
+            require(std::string_view(e.what()).contains(message));
+            return;
+        }
+        throw std::runtime_error("accepted unchecked vertex pair");
+    };
+    // The general stage-returning API has no proof lifetime contract.
+    reject_lowering([&]{ vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code),draw); },
+                    "unconditional x2 coverage");
+    run();
+    desc[2] = 8;
+    rejects("missing_pair_binding",run);
+    desc[2] = 7;
+    memory[1].data = bytes(data).first(96); // pair present, mandatory prefix incomplete
+    rejects("missing_range",run);
+    memory[1].data = bytes(data);
+    code[18] = 0xfa000058; // prefix ends after the first word
+    rejects("missing_pair_binding",run);
+    code[18] = 0xfa000060;
+    vertex.address += 256;
+    rejects("invalid_pair_draw",run);
+    vertex.address = draw.base;
+    memory[1].address = draw.base-4;
+    rejects("ambiguous_pair_program",run);
+    memory[1].address = 0x2000;
+    code[33] = 0xbf8c0070;
+    reject_lowering(run,"unsupported vertex dataflow");
+    code[33] = wait;
+    code[36] = 0xbefe0414;
+    reject_lowering(run,"unsupported vertex dataflow");
+    code[36] = 0xbefe0416;
+    run();
+    require(calls == 2);
+
+    // Same entry, different mandatory slot and pair immediate. A cached
+    // translation would still name b16 and start at word 22.
+    std::ranges::copy(desc,users.begin()+20);
+    code[17] = 0xf4200d0e;
+    code[30] = 0xfa000054;
+    draw.with_linked_pairs(vertex,[&](const MetalStage& stage, std::span<const Bound> buffers) {
+        const std::string_view source = stage.source;
+        ++calls;
+        require(buffers.size() == 2 && buffers[0].slot == 20 && !source.contains("b16["));
+        require(source.contains("? b20[21] : 0u") && source.contains("? b20[22] : 0u"));
+    });
+    require(calls == 3);
+
+    // Existing static x2 coverage does not depend on the new proof.
+    // Even a program alias in the resource map must not invoke it.
+    code[17] = 0xf4240d18;
+    code[18] = code[30] = 0xfa000058;
+    const Snapshot shared[]{memory[0],memory[1],{draw.base,bytes(data)}};
+    auto prior = draw;
+    prior.memory = shared;
+    const auto original = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code),prior);
+    prior.with_linked_pairs(vertex,[&](const MetalStage& stage, std::span<const Bound> buffers) {
+        ++calls;
+        require(stage.source == original.source && stage.varyings == original.varyings);
+        require(buffers.size() == 2 && buffers[0].data.size() == 8);
+    });
+    require(calls == 4);
+}
+
+// Generate both the raw reload source and a direct user V# with an
+// independently mandatory prefix. The pair lies before its logical read.
+static void guarded_pair_bindings() {
+    ScalarMemory sm(8);
+    std::vector<Read> reads;
+    std::string args;
+    sm.load(reads,args,false,8,20,4,16);
+    sm.wait();
+    sm.load(reads,args,true,12,24,1,24);
+    sm.wait();
+    std::array<Word,8> users{0x1000,0,0,0, 0x2000,0x100000,2,0x4dfac};
+    std::array<Word,4> desc{0x2000,0x100000,2,0x4dfac};
+    std::array<Word,8> data{1,2,3,4,5,6,7,8};
+    auto bytes = [](const auto& a) {
+        return std::span(reinterpret_cast<const uint8_t*>(a.data()),sizeof(a));
+    };
+    Snapshot memory[]{{0x1010,bytes(desc)},{0x2000,bytes(data)}};
+    struct Draw {
+        Address base;
+        unsigned vertex_count;
+        std::span<const Word> users;
+        std::span<const Snapshot> memory, fixture;
+    } draw{0x4000,3,users,memory,{}};
+    const unsigned both[]{0,1};
+    auto prove = [&](const PairBinding* prior = nullptr) {
+        return bind_guarded_pair(draw,reads,both,0,16,prior);
+    };
+    const auto proof = prove();
+    require(proof.read == 1 && proof.slot == 4 && proof.word == 4 && proof.table == 0x1010);
+    auto consume = [&](PairBinding p, Word lo, Word hi) {
+        const auto bound = archive_graphics::bind(reads,draw.users,draw.memory);
+        const auto b = std::ranges::find(bound,p.slot,&Bound::slot);
+        require(b != bound.end() && b->data.size() >= p.word*4+8);
+        Word pair[2];
+        std::memcpy(pair,b->data.data()+p.word*4,8);
+        require(pair[0] == lo && pair[1] == hi);
+    };
+    consume(proof,5,6);
+    // A private arm has no snapshot at this pointer. Proving the
+    // mandatory pair must not attempt to resolve that arm.
+    reads.push_back({0,256,4,true,-1,0,2});
+    require(prove(&proof) == proof);
+    reads.pop_back();
+    // No retained payload or span. Same logical binding, new storage.
+    {
+        const std::array<Word,8> next{8,7,6,5,4,3,2,1};
+        memory[1].data = bytes(next);
+        consume(prove(&proof),4,3);
+        memory[1].data = bytes(data);
+    }
+    reads[1].slot = 3;
+    rejects("stale_pair_binding",[&]{ prove(&proof); });
+    reads[1].slot = 4;
+    reads[0].slot = 2;
+    rejects("stale_pair_binding",[&]{ prove(&proof); });
+    reads[0].slot = 0;
+    users[0] = 0x1100;
+    memory[0].address = 0x1110;
+    rejects("stale_pair_binding",[&]{ prove(&proof); });
+    users[0] = 0x1000;
+    memory[0].address = 0x1010;
+    desc[2] = 3; // same address, different full V#
+    rejects("missing_pair_binding",[&]{ prove(&proof); });
+    desc[2] = 2;
+    desc[0] = users[4] = memory[1].address = 0x3000;
+    rejects("stale_pair_binding",[&]{ prove(&proof); });
+    consume(prove(),5,6);
+    desc[0] = users[4] = memory[1].address = 0x2000;
+    draw.fixture = memory;
+    rejects("invalid_pair_draw",[&]{ prove(); });
+    draw.fixture = {};
+    draw.vertex_count = 0;
+    rejects("invalid_pair_draw",[&]{ prove(); });
+    draw.vertex_count = 3;
+    rejects("missing_pair_binding",[&]{ bind_guarded_pair(draw,reads,std::span(both).first(1),0,16); });
+    rejects("invalid_pair_draw",[&]{ bind_guarded_pair(draw,reads,both,0,UINT32_MAX-3); });
+    rejects("buffer_bounds",[&]{ bind_guarded_pair(draw,reads,both,0,28); });
+    rejects("unaligned_buffer",[&]{ bind_guarded_pair(draw,reads,both,0,14); });
+    desc[0] = 0xfffffff0;
+    desc[1] = 0x10ffff;
+    rejects("buffer_overflow",[&]{ prove(); });
+    desc[0] = 0x2000;
+    desc[1] = 0x100000;
+    Snapshot split[]{memory[0],{0x2000,bytes(data).first(20)},{0x2014,bytes(data).subspan(20)}};
+    draw.memory = split;
+    rejects("missing_range",[&]{ prove(); });
+    split[1] = memory[1];
+    rejects("overlapping_snapshot",[&]{ prove(); });
+    draw.memory = memory;
+    require(prove(&proof) == proof);
+
+    // A nonmandatory request sharing the slot cannot extend the proof.
+    const unsigned all[]{0,1,2};
+    reads.push_back(reads[1]);
+    reads[1].offset = 16;
+    rejects("missing_pair_binding",[&]{ prove(); });
+    require(bind_guarded_pair(draw,reads,all,0,16).read == 2);
+    reads.pop_back();
+
+    // The same descriptor through an indirect slot has no prefix.
+    reads[1] = {0,12,16,false,0,0,1};
+    auto indirect = prove();
+    require(indirect.word == 1 && indirect.slot == 1);
+    consume(indirect,5,6);
+    reads[1].offset = 16;
+    reads[1].bytes = 8;
+    require(prove().word == 0);
+    const auto exact = prove();
+    reads[1].offset = 20;
+    rejects("stale_pair_binding",[&]{ bind_guarded_pair(draw,reads,both,0,20,&exact); });
+    reads[1].offset = 16;
+    reads.push_back({0,12,16,false,0,0,2});
+    rejects("ambiguous_pair_binding",[&]{ bind_guarded_pair(draw,reads,all,0,16); });
+    reads[1].bytes = 4;
+    reads[2] = {0,20,4,false,0,0,2};
+    auto missing = [&]{ bind_guarded_pair(draw,reads,all,0,16); };
+    rejects("missing_pair_binding",missing); // two adjacent slots
+    reads[1].offset = 12;
+    reads[2].offset = 24;
+    rejects("missing_pair_binding",missing); // full snapshot, gap between requests
+}
+
 int main() try {
+    guarded_pair_bindings();
+    linked_pair_translation();
     float_loop_bounds();
     float_loop_reads();
     predicate_words();

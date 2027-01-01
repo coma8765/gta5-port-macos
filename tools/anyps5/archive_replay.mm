@@ -55,28 +55,19 @@ void entry(const CommandEvent& draw, Word reg, const WordBuffer& code) {
 }
 }
 
-// Fixed diagnostic raster state. The caller owns the stage snapshots and
-// qualifies the nonlegacy passthrough ABI, full EXEC and float export modes.
-static Pixels render_draw(const CommandEvent& draw, const WordBuffer& vertex,
-                  const WordBuffer& fragment, std::span<const Snapshot> memory, PixelWriteback* writeback) {
-    if (!draw.is_reduced_draw() || draw.count != 3 || draw.first_vertex() ||
-        draw.require(0xc242) != Word(PrimitiveTopology::triangle_list))
-        throw Error{"unsupported_graphics_range", draw.offset};
-    entry(draw, 0x2cc8, vertex);
-    entry(draw, 0x2c08, fragment);
-    auto user_words = [&](Word base) {
-        std::vector<Word> user;
-        for (Word i = 0; i < 32; ++i) {
-            auto value = draw.get(base + i);
-            if (!value) break;
-            user.push_back(*value);
-        }
-        return user;
-    };
-    const auto vertex_user = user_words(0x2c8c);
-    auto vs = vertex_msl(RdnaInstructionDecoder{}.Decode(vertex.words),
-                         {.base = vertex.address, .users = vertex_user, .memory = memory,
-                          .vertex_count = draw.count});
+static std::vector<Word> user_words(const CommandEvent& draw, Word base) {
+    std::vector<Word> user;
+    for (Word i = 0; i < 32; ++i) {
+        auto value = draw.get(base + i);
+        if (!value) break;
+        user.push_back(*value);
+    }
+    return user;
+}
+
+static Pixels render_bound_draw(const CommandEvent& draw, const WordBuffer& fragment,
+        std::span<const Snapshot> memory, PixelWriteback* writeback, std::span<const Word> vertex_user,
+        const MetalStage& vs, std::span<const Bound> vertex_buffers) {
     auto get = [&](unsigned reg){ return draw.get(reg); };
     auto request = pixel_request(get,vs.varyings,true);
     request.resources(get,memory);
@@ -87,11 +78,10 @@ static Pixels render_draw(const CommandEvent& draw, const WordBuffer& vertex,
     if (ps.formats > 9 || *request.shader_mask > 15 || !request.color_info[0] ||
         ((*request.color_info[0] >> 2) & 31) != 14 || ((*request.color_info[0] >> 8) & 7) != 7)
         throw Error{"unsupported_pixel_destination",draw.offset};
-    const auto pixel_user = ps.specialized() ? request.users : user_words(0x2c0c);
+    const auto pixel_user = ps.specialized() ? request.users : user_words(draw,0x2c0c);
     std::span<const Word> prefix;
     if (ps.m0 != 128 || ps.user_words)
         prefix = pixel_user_prefix(ps, draw.require(0x2c0b), pixel_user, draw.offset);
-    const auto vertex_buffers = archive_graphics::bind(vs.reads, vertex_user, memory);
     const auto pixel_buffers = archive_graphics::bind(ps.reads, pixel_user, memory);
     auto indexed = [&](const MetalStage& stage, const auto& buffers, const auto& users,
                        unsigned vertex_count = 0) {
@@ -261,6 +251,24 @@ static Pixels render_draw(const CommandEvent& draw, const WordBuffer& vertex,
         else if (output) std::memcpy(&writeback->value,output.contents,sizeof(writeback->value));
         return pixels;
     }
+}
+
+// Fixed diagnostic raster state. The caller owns the stage snapshots and
+// qualifies the nonlegacy passthrough ABI, full EXEC and float export modes.
+static Pixels render_draw(const CommandEvent& draw, const WordBuffer& vertex,
+                  const WordBuffer& fragment, std::span<const Snapshot> memory, PixelWriteback* writeback) {
+    if (!draw.is_reduced_draw() || draw.count != 3 || draw.first_vertex() ||
+        draw.require(0xc242) != Word(PrimitiveTopology::triangle_list))
+        throw Error{"unsupported_graphics_range", draw.offset};
+    entry(draw, 0x2cc8, vertex);
+    entry(draw, 0x2c08, fragment);
+    const auto vertex_user = user_words(draw,0x2c8c);
+    const VertexState state{.base=vertex.address,.users=vertex_user,.memory=memory,.vertex_count=draw.count};
+    Pixels pixels;
+    state.with_linked_pairs(vertex,[&](const MetalStage& vs, std::span<const Bound> buffers) {
+        pixels = render_bound_draw(draw,fragment,memory,writeback,vertex_user,vs,buffers);
+    });
+    return pixels;
 }
 
 Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
