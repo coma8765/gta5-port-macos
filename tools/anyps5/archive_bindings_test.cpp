@@ -456,7 +456,7 @@ int main() try {
                                        0x1040, 0x100012, 4, 0x4dfac};
     std::array<uint8_t, 132> data{};
     std::array memory{Snapshot{base-4, data}};
-    require(archive_graphics::bind({}, {}, {}).empty());
+    require(archive_graphics::bind(std::span<const Read>{}, {}, {}).empty());
     const Read reads[]{{4, 0, 64}, {0, 12, 16}, {0, 4, 4}, {0, 8, 8}, {4, 0, 32}};
     const auto bound = archive_graphics::bind(reads, users, memory);
     require(bound.size() == 2);

@@ -41,12 +41,14 @@ static void float_loop_bounds() {
         return proof.maximum(i[0],i[1],i[2],sm,reads,request);
     };
     require(maximum(saved,left) == 2 && maximum(saved,right) == 2 && maximum(saved,both) == 5);
-    auto interval = [&](unsigned dst, unsigned index, Word wait, Word mac) {
+    auto interval = [&](unsigned dst, unsigned index, Word wait, Word mac,
+                        Word skip = 0xbf860009, Word back = 0xbf82fff5,
+                        Word bufferFlags = 0, Word imageFlags = 0) {
         const Word code[]{
-            0x7e0e02f9,0x00960629,0x7c080e80,0xbf860009, // -s41, 0 > v7, exit
+            0x7e0e02f9,0x00960629,0x7c080e80,skip, // -s41, 0 > v7, exit
             0x060e0ef2,0x7e0c0f04, // increment, convert into v6
-            0xe0002000,0x80000000u | (dst << 8) | index,
-            0xf0000108,0x00020c00,wait,mac,0xbf82fff5,0xbf810000};
+            0xe0002000,0x80000000u | bufferFlags | (dst << 8) | index,
+            0xf0000108u | imageFlags,0x00020c00,wait,mac,back,0xbf810000};
         RdnaProgram program;
         DecodeRdnaProgram(code,program);
         const auto instructions = std::span(program.instructions);
@@ -54,19 +56,86 @@ static void float_loop_bounds() {
                                       instructions.front(),capture(),sm,reads,request);
     };
     constexpr Word drain = 0xbf8c3f70, accumulate = 0x3e141906;
-    require(interval(6,6,drain,accumulate) == 2 && interval(8,6,drain,accumulate) == 2);
+    const PixelReadPlan plan{reads,{}};
+    auto rebound = [&](const PixelFloatPreflight& candidate) {
+        return archive_graphics::bind(candidate,plan,request);
+    };
+    const auto active = interval(6,6,drain,accumulate);
+    require(rebound(active) == 2 && rebound(interval(8,6,drain,accumulate)) == 2);
+    unsupported([&]{ interval(6,6,drain,accumulate,0xbf860008); }); // exit into latch
+    unsupported([&]{ interval(6,6,drain,accumulate,0xbf870009); }); // reversed polarity
+    unsupported([&]{ interval(6,6,drain,accumulate,0xbf860009,0xbf82fff6); });
+    // A TFE status DWORD after v6 would clobber the v7 induction value.
+    unsupported([&]{ interval(6,6,drain,accumulate,0xbf860009,0xbf82fff5,1u<<23); });
+    unsupported([&]{ interval(6,6,drain,accumulate,0xbf860009,0xbf82fff5,0,1u<<16); });
+    unsupported([&]{ interval(7,6,drain,accumulate); }); // counter overwritten
+    unsupported([&]{ interval(12,6,drain,accumulate); }); // image overwrites weight
+    unsupported([&]{ interval(1,6,drain,accumulate); }); // pending coordinate
     unsupported([&]{ interval(6,8,drain,accumulate); });
     unsupported([&]{ interval(6,6,0xbf8c3f71,accumulate); });
     unsupported([&]{ interval(6,6,accumulate,drain); });
     unsupported([&]{ interval(6,6,drain,0x060e0ef2); });
-    auto guarded = [&]{
-        if (interval(6,6,drain,accumulate))
+    auto guarded = [&](const PixelFloatPreflight& candidate) {
+        if (rebound(candidate))
             indexed_view(IndexedBuffer{{-1,0},4,1},{},request.memory);
     };
     data[5] = 0;
-    guarded(); // no eager binding of an invalid skipped view
+    const auto skipped = interval(6,6,drain,accumulate);
+    guarded(skipped); // no eager binding of an invalid skipped view
+    rejects("stale_loop_scalar",[&]{ guarded(active); });
+    auto skip = [&]{ guarded(skipped); };
+    data[4] = 7; // only the high word matters
+    skip();
+    for (Word changed : {0x80000000u,0x40000000u,0x4b800000u,0x7fc00000u}) {
+        data[5] = changed;
+        rejects("stale_loop_scalar",skip);
+    }
+    data[5] = 0;
+    request.verified_draw = false;
+    rejects("unverified_loop_draw",skip);
+    request.verified_draw = true;
+    request.float_mode.reset();
+    rejects("invalid_loop_float_mode",skip);
+    require(archive_graphics::bind(plan,request.users,request.memory).size() == 1);
+    for (unsigned mode : {1u,2u,3u,16u,256u}) {
+        request.float_mode = mode;
+        rejects("invalid_loop_float_mode",skip);
+    }
+    unsupported(capture);
+    request.float_mode = 0;
+    for (auto& word : request.users) {
+        word ^= 1;
+        rejects("stale_loop_descriptor",skip);
+        word ^= 1;
+    }
+    auto malformed = [&](auto change) {
+        auto copy = reads;
+        change(copy.front());
+        rejects("invalid_loop_scalar_request",[&]{
+            archive_graphics::bind(skipped,PixelReadPlan{copy,{}},request);
+        });
+    };
+    malformed([](Read& r){ ++r.slot; });
+    malformed([](Read& r){ r.sgpr = 2; });
+    malformed([](Read& r){ r.offset = 0; });
+    malformed([](Read& r){ r.bytes = 4; });
+    malformed([](Read& r){ r.raw = true; });
+    malformed([](Read& r){ r.parent = 0; });
+    malformed([](Read& r){ r.parent_word = 1; });
+    malformed([](Read& r){ r.soffset = {{{ScalarOffset::literal,0}}}; });
+    malformed([](Read& r){ r.expected_zero_f32 = true; });
+    rejects("invalid_loop_scalar_request",[&]{
+        archive_graphics::bind(skipped,PixelReadPlan{},request);
+    });
+    auto conflicting = plan;
+    conflicting.controls.push_back({{ScalarOffset::user,0},false});
+    rejects("stale_scalar_predicate",[&]{ archive_graphics::bind(skipped,conflicting,request); });
+    skip();
     data[5] = 0x40000000u;
-    rejects("invalid_indexed_buffer",guarded);
+    rejects("invalid_indexed_buffer",[&]{ guarded(active); });
+    data[5] = 0x40400000u;
+    rejects("stale_loop_scalar",[&]{ guarded(active); });
+    data[5] = 0x40000000u;
     unsupported([&]{ maximum(saved,unchanged); });
     unsupported([&]{ saved.maximum(left.instructions[0],left.instructions[1],
                                    right.instructions[2],sm,reads,request); });
@@ -100,7 +169,7 @@ static void float_loop_bounds() {
     reads[0].offset = 16;
     data[5] = 0x40400000u; // same sign, different trip count
     unsupported(stale);
-    for (auto bits : {0x7f800000u,0xff800000u,0x7fc00000u,0xff800001u,1u,0x4c000000u}) {
+    for (auto bits : {0x7f800000u,0xff800000u,0x7fc00000u,0xff800001u,1u,0x807fffffu,0x007fffffu,0x4c000000u}) {
         data[5] = bits;
         for (auto p : {&left,&right,&both}) unsupported([&]{ maximum(capture(),*p); });
     }

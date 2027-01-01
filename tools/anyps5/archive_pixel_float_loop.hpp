@@ -1,42 +1,36 @@
 #pragma once
-#include "archive_pixel_exports.hpp"
+#include "archive_pixel_scc.hpp"
 
 namespace archive_graphics {
 
 // Arithmetic certificate only. The CFG validator must separately prove that
 // the seed reaches the header, the step is the only counter write on every
-// back edge, and EXEC and the scalar definition survive. Never persist a
-// specialization in MetalStage: ordinary bind() rechecks predicates, not bits.
+// back edge, and EXEC and the scalar definition survive.
 class PixelFloatBound {
     using Inst = ShaderRecompiler::RdnaInstruction;
     using O = ShaderRecompiler::RdnaOpcode;
     using K = ShaderRecompiler::RdnaOperandKind;
     using F = ShaderRecompiler::RdnaInstructionFamily;
 
-    struct Source {
-        unsigned load, root, slot, offset, bits, mode;
-        std::array<uint32_t,4> view;
-        bool operator==(const Source&) const = default;
-    };
-    Source source;
+    friend struct PixelLoop;
+    ScalarFloatSource source;
     unsigned reg;
     static void check(bool ok) {
         if (!ok) throw ScalarMemory::DataflowError();
     }
 
-    static Source resolve(unsigned reg, const ScalarMemory& sm, std::span<const Read> reads,
-                          const PixelRequest& request) {
+    static ScalarFloatSource resolve(unsigned reg, const ScalarMemory& sm, std::span<const Read> reads,
+                                     const PixelRequest& request) {
         // Direct S_BUFFER_LOAD_DWORDX2, high word only. value() checks
         // readiness, read() excludes derived expressions and dead definitions.
-        check(request.verified_draw && request.float_mode && !(*request.float_mode & 3u) &&
+        check(request.verified_draw && ScalarFloatSource::supported(request.float_mode) &&
               reg < 106 && (reg & 1));
         const auto value = sm.value(reg);
         check(value.terms.size() == 1);
         const auto [op,load,word] = value.terms.front();
         check(op == ScalarOffset::loaded && word == 1 && load < reads.size());
         const auto& r = reads[load];
-        check(r.prefix() && r.parent == -1 && !r.parent_word && !r.program && r.bytes == 8 &&
-              !r.predicate && !r.expected_zero_f32 && !(r.offset & 3) &&
+        check(ScalarFloatSource::direct_pair(r) &&
               sm.read(reg) == "b" + std::to_string(r.slot) + "[" +
                               std::to_string(r.offset/4+1) + "]");
         const auto prior = reads.first(load+1);
@@ -93,4 +87,29 @@ public:
         return crossing + (inclusive ? unsigned(x) + unsigned(!one) : 0u);
     }
 };
+
+// CPU preflight only. Keep the result private until the current draw has
+// rebound the evidence, even if the prior comparison skipped every read.
+// No borrowed instruction, register or snapshot storage survives here.
+class PixelFloatPreflight {
+    friend struct PixelLoop;
+    friend unsigned bind(const PixelFloatPreflight&, const PixelReadPlan&, const PixelRequest&);
+    ScalarFloatSource source;
+    unsigned maximum;
+    PixelFloatPreflight(ScalarFloatSource source, unsigned maximum)
+        : source(source), maximum(maximum) {}
+};
+
+// Delegate to the draw overload to preserve SCC controls and scalar predicates.
+// Only the checked preflight receives the current draw's float mode.
+inline unsigned bind(const PixelFloatPreflight& candidate, const PixelReadPlan& plan,
+                     const PixelRequest& request) {
+    const auto& source = candidate.source;
+    if (!request.verified_draw)
+        throw ps5::gpu::Error{"unverified_loop_draw",source.load};
+    source.validate(plan,request.users,request.float_mode);
+    const auto buffers = archive_graphics::bind(plan,request.users,request.memory);
+    source.verify_word(plan,buffers,request.users);
+    return candidate.maximum;
+}
 }
