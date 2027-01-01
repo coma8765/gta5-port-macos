@@ -144,6 +144,49 @@ def run(probe):
     pixel('split-vm-latest', [*coords, *sample, *image, varying, *arms([vm], [vm | 1]),
                               0x7E000309, vm], 'VMovB32')
 
+    # A filtered final EXEC can feed a pure export, including the
+    # original coverage save around WQM. Never export the disabled arm.
+    disabled = [0xBEFE0480, 0xF8001C00, 0, 0xBF810000]
+    zero = 0x7E000280
+    def terminal(prelude, mask, live, tail=disabled, restore_word=None):
+        word = restore(mask) if restore_word is None else restore_word
+        return [*prelude, 0xBF840000 | (len(live)+1), word, *live, *tail]
+    filtered = [varying, sop2(21, VCC, 126, VCC)]
+    final = [zero, *END]
+    check(probe, 'discard', terminal(filtered, VCC, final), contains=['discard_fragment();', '!(p0)'])
+    saved = [0xBE98047E, varying, sop2(21, 24, 24, VCC)]
+    check(probe, 'saved', terminal(saved, 24, final), contains=['discard_fragment();', '!(p4)'])
+    quad = [0xBE98047E, 0xBEFE0A7E, varying, sop2(21, 24, 24, VCC)]
+    check(probe, 'quad-filter', terminal(quad, 24, [zero, restore(24), *END],
+          restore_word=0xBEFE0A18), contains=['discard_fragment();', '!(p8)'])
+    all_off = [0xBE8C047E, sop2(21, 12, 12, 12)]
+    check(probe, 'discard-all', terminal(all_off, 12, final), contains=['!(true)'])
+    all_on = [0xBE8C0480, sop2(21, VCC, 126, 12)]
+    check(probe, 'keep-all', terminal(all_on, VCC, final), contains=['!(false)'])
+    check(probe, 'no-mask', terminal(filtered[1:], VCC, final), 'SAndn2B64')
+    check(probe, 'stale-mask', terminal([varying, mov(107, 128), filtered[1]], VCC, final), 'SAndn2B64')
+    check(probe, 'clobbered', terminal([saved[0], mov(25, 128), *saved[1:]], 24, final), 'SMovB32')
+    check(probe, 'wrong-restore', terminal(filtered, 12, final), 'SCbranchScc0')
+    check(probe, 'real-export', terminal(filtered, VCC, final, [disabled[0], *END]), 'SCbranchScc0')
+    check(probe, 'side-effect', terminal(filtered, VCC, final, [*read, *disabled]), 'SCbranchScc0')
+    check(probe, 'load-after-filter', terminal(filtered, VCC, [*read, *final]), 'SLoadDwordx4')
+    check(probe, 'derivative', terminal(quad, 24, [*coords, 0xF0800108, sample[1], vm, zero,
+          restore(24), *END], restore_word=0xBEFE0A18), 'ImageSample')
+    check(probe, 'stale-quad', terminal([varying, *quad[:2], quad[3]], 24, final,
+          restore_word=0xBEFE0A18), 'SAndn2B64')
+    check(probe, 'filtered-save', terminal(quad, 24, [mov(25, 129), zero, restore(24), *END],
+          restore_word=0xBEFE0A18), 'SMovB32')
+    # A shared target must restore the enclosing pair exactly. A bypassed
+    # inner save can be overwritten, but the live outer save is protected.
+    nested = [*arm, 0xBF880004, save(14, VCC), 0xBF880002, 0x7E000281]
+    pixel('same-restore', [*nested, mov(14, 129), restore(12)], contains=['join32_0_16', 'join32_0 ='])
+    pixel('live-pair', [*nested, mov(13, 129), restore(12)], 'SMovB32')
+    pixel('wrong-outer', [*nested, mov(14, 129), restore(18)], 'SCbranchExecz')
+    pixel('shared-alt', [*arm, 0xBF880005, save(14, VCC), 0xBF880001, 0x7E000281,
+                         sop2(21, 126, 14, 126), 0xBF880000, restore(12)])
+    pixel('guarded-scalar', [*arm, 0xBF880004, save(14, VCC), 0xBF880002, *read,
+                             restore(12)], 'SLoadDwordx4')
+
     # Shared image binding with three coordinates, including NSA padding.
     xyz_regs = [0x7E080280, 0x7E0A0281, 0x7E0C0281]
     check(probe, 'volume', [*xyz_regs, 0xF0000510, 4, vm, 0xF800180F, 0x01000100, 0xBF810000],
@@ -243,6 +286,13 @@ def run(probe):
     vertex('condition-stale', [*choose_bits, mov(107,128), *vop3(0xD5010005, 261, 264, 106)], 'VCndmaskB32')
     vertex('condition-pending', [*choose_bits, *xy, *vop3(0xD5010005, 261, 264, 106)], 'VCndmaskB32')
     vertex('condition-reserved', vop3(0xD5010805, 261, 264, 106), decode_error='VOP3')
+    for bits in (0x80000000, 0x3F000000, 0x3FC00000, 0x40200000, 0xBFC00000):
+        vertex('nearest-even', [0x7E0A02FF, bits, 0x7E0A4705],
+               contains=[f'{bits}u', 'rint(as_type<float>(r0))'])
+    vertex('nearest-early', xy + [0x7E0A4705], 'VRndneF32')
+    vertex('nearest-dst', xy + [0x7E0A4708], 'VRndneF32')
+    vertex('nearest-unknown', [0x7E0A4709], 'VRndneF32')
+    vertex('nearest-sdwa', [0x7E0A46F9, 0x00260605], 'VRndneF32')
     vertex('reverse', [0x0A0A1105], contains=['as_type<float>(inst) - as_type<float>(id)'])
     vertex('madak', [0x420A1105, 0x3F800000], contains=['float p0 =', 'p0 + as_type<float>(1065353216u)'])
     vertex('fmaak', [0x5A0A1105, 0x3F800000], contains=['fma('])

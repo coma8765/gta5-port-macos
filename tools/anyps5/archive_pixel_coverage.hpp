@@ -1,0 +1,68 @@
+#pragma once
+#include "archive_pixel_predicates.hpp"
+
+namespace archive_graphics {
+// A terminal SCC0 skip can replace a whole wave with an empty export.
+// For a pure live path, keep helper computations intact and apply the
+// per-fragment coverage bit only at the first export.
+struct PixelCoverage {
+    unsigned empty{}, pair = PixelPredicates::none;
+    std::string keep;
+    bool restored{};
+
+    bool match(const ShaderRecompiler::RdnaProgram& program,
+               const ShaderRecompiler::RdnaInstruction& i,
+               const PixelPredicates& pred, bool wqm) {
+        using namespace ShaderRecompiler;
+        using O = RdnaOpcode;
+        using K = RdnaOperandKind;
+        if (empty || i.op != O::SAndn2B64 || pred.guarded() || !pred.pair(i.destination) ||
+            !pred.pair(i.source1)) return false;
+        const unsigned dst = pred.physical(i.destination);
+        const bool saved = dst == pred.saved && pred.pair(i.source0) && pred.physical(i.source0) == dst;
+        if (!saved && !(i.source0.kind == K::ExecLo && !wqm && pred.saved == pred.none)) return false;
+        auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(program,pc); };
+        const auto* branch = at(i.programCounter+4);
+        const auto* set = at(i.programCounter+8);
+        if (!branch || branch->op != O::SCbranchScc0 || branch->wordCount != 1 ||
+            !set || set->rawWords[0] != ((wqm ? 0xbefe0a00u : 0xbefe0400u) | dst) ||
+            !branch->unsupportedReason.empty() || !set->unsupportedReason.empty()) return false;
+        const auto target = branch->branchTarget;
+        if (target <= i.programCounter+12 || program.instructions.back().programCounter != target+12)
+            return false;
+        const auto* done = at(target-4);
+        const auto* clear = at(target);
+        const auto* exp = at(target+4);
+        const auto* end = at(target+12);
+        if (!done || done->op != O::SEndpgm || !clear || clear->rawWords[0] != 0xbefe0480u ||
+            !exp || exp->op != O::Exp || exp->wordCount != 2 || !exp->unsupportedReason.empty() ||
+            (exp->rawWords[0] & ~0x470u) != 0xf8001800u ||
+            exp->exportTarget >= 8 || exp->exportEnableMask || !exp->exportValidMask ||
+            !exp->exportIsLast || exp->rawWords[1] || !end || end->rawWords[0] != 0xbf810000u)
+            return false;
+        empty = target;
+        pair = dst;
+        return true;
+    }
+
+    void check_live(const ShaderRecompiler::RdnaInstruction& i, const PixelPredicates& pred,
+                    bool wqm, auto require) {
+        using namespace ShaderRecompiler;
+        using O = RdnaOpcode;
+        using F = RdnaInstructionFamily;
+        if (!empty) return;
+        if (restored) require(i.op == O::Exp || i.op == O::SEndpgm);
+        // A discarded wave might have skipped every resource access.
+        if (i.family == F::SMEM)
+            throw std::runtime_error("unproven pixel scalar read path at byte " +
+                                     std::to_string(i.programCounter));
+        require(i.programCounter < empty && i.family != F::MIMG && i.family != F::MUBUF &&
+                i.op != O::SWqmB64 && i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32 &&
+                i.op != O::VReadfirstlaneB32 && !i.source0.dpp && !i.source0.dpp8);
+        if (i.op == O::SMovB64 && !pred.guarded()) {
+            require(wqm && i.rawWords[0] == (0xbefe0400u | pair));
+            restored = true;
+        }
+    }
+};
+}
