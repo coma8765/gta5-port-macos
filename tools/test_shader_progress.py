@@ -564,7 +564,7 @@ def fixtures(probe, tmp):
             body = data[:12] + raw(queue, serial) + data[20:-4]
             return body + raw(zlib.crc32(body))
 
-        def check_history(target, want, first=prior, replace=None, ranges=bytes(16), stale=False):
+        def check_history(target, want, first=prior, replace=None, ranges=bytes(16), stale=False, clocks=0):
             journal = 'PS5GPU 1\n'
             for i, (data, queue, serial) in enumerate([(first, 1, 1), (prior, 2, 1), (target, 1, 3)], 1):
                 path = history/str(i)
@@ -573,8 +573,7 @@ def fixtures(probe, tmp):
                 (path/'frame.ps5s').write_bytes(data)
                 (path/'ranges.bin').write_bytes(ranges)
                 journal += f'submit {i} {queue} {serial} {zlib.crc32(data[:-4])} {zlib.crc32(ranges)}\n'
-                if i != 3:
-                    journal += 'clock 1\n'
+                journal += 'clock 1\n' * (1 if i != 3 else clocks)
                 journal += f'retire {i}\n'
                 if i == 1:
                     journal += 'suspend 1 2\n'
@@ -619,6 +618,109 @@ def fixtures(probe, tmp):
                 ('retire 3\n', '', 'unretired_submission'),
                 ('retire 3', 'clock 2\nretire 3', 'target_clock_mismatch')]:
             check_history(target, 'blocked\t0\t' + reason, replace=(old, new))
+
+        # Assemble the synthetic XYZ store from tests/runtime/generated_volume.hpp.
+        # Each lane loads four bytes and writes one RGBA texel.
+        def volume_program():
+            wait = 0xbf8cc07f
+
+            def load(width, dst, offset):
+                return [0xf4200006 | width << 18 | dst << 6, 125 << 25 | offset, wait]
+
+            def mul(dst, scalar, lane):
+                return [0xd5690000 | dst, scalar | (256 + lane) << 9]
+
+            code = [0xbfa00003, 0xd7460001, 0x04050611, 0xd7460003, 0x04010610,
+                    *load(2, 20, 32), 0xbf0a1612, 0x7d880215, 0x7d8806f9, 0x06869014,
+                    0x8594807e, 0x87ea146a, 0x87ea6a10, 0xbeea246a, 0xbf880022,
+                    *load(1, 106, 0), *mul(0, 106, 1), *mul(2, 107, 3), *load(0, 106, 8),
+                    0x936a126a, *load(2, 20, 16), 0x4a080614, 0xd76d0000, 0x0402046a,
+                    0x4a0a0215, 0x4a0c2cf9, 0x86860612]
+            code.extend(0x4a000080 | lane << 17 | lane for lane in range(1, 4))
+            for lane in range(4):
+                code.extend([0xe0002000, 0x80020000 | lane << 8 | lane])
+            return raw(*code, 0xbf8c3f70, 0xf0200f10, 4, 0xbf810000)
+
+        def registration(base, code):
+            record = shader_header(0, 0x20c)
+            struct.pack_into('<Q', record, 16, base + 256)
+            struct.pack_into('<Q', record, 32, base + 96)
+            struct.pack_into('<I', record, 68, len(code))
+            struct.pack_into('<I', record, 100, (base + 256) >> 8)
+            return [(base, record), (base + 256, code)]
+
+        image = raw(0xd7460000, 0x0401060c, 0xf4201a84, 0xfa000000, 0xbf8cc07f,
+                    0x7e06026a, 0xd7460001, 0x0405060d, 0x7e04020e, 0xf0200128,
+                    0x300, 0xbf810000) + bytes(16)
+        memory = tables + registration(0x10000, image) + registration(0x11000, volume_program())
+        memory += [(0x12000, bytes(4)), (0x13000, bytes(8)), (0x14000, raw(1, 0))]
+        tail = graphics_barrier(12) + [0xc0039f00, 0x14000, 0, 0x80000000, 1]
+
+        def setup(slot, volume):
+            regs = raw(0x20c, 0x111 if volume else 0x101, 0x20d, 0,
+                       0x212, 0x402c00c1 if volume else 0x402c0080, 0x213, 0xba0 if volume else 0xb98,
+                       0x207, 8, 0x208, 8, 0x209, 1, 0x228, 0)
+            memory.append((slot, regs))
+            tail.extend([0xc0036300, slot, 0, 0x80000000, 8])
+
+        one = [0xc0031500, 1, 1, 1, 0x41]
+        for j in range(2):
+            if j:
+                tail += graphics_barrier(12 + len(tail))
+            setup(0x15000 + 256*j, False)
+            tail += [0xc00c7600, 0x240, 0x200 + 256*j, 5 << 20, 0, 0xd1800204, 0, 0, 0, 0,
+                     0x12000, 16 << 16, 1, 0x4dfac] + one
+            tail += [0xc0004600, 0x407, 0xc0065800, 0, 0xffffffff, 255, 0, 0, 25, 0x103c0]
+
+        for side, dst, source, cb in [(1, 0x40000, 0x60000, 0x16000), (16, 0x50000, 0x70000, 0x16100)]:
+            setup(cb + 0x1000, True)
+            last = side - 1
+            memory += [(dst, bytes(65536)), (source, bytes(4*side**3)),
+                       (cb, raw(4*side, 4, 4*side**2, 0, 0, 0, 0, 0, side, side, side, 0))]
+            tail += [0xc0107600, 0x240, dst >> 8, 60 << 20 | (last & 3) << 30,
+                     last >> 2 | last << 14, 0xa1b00fac if side == 1 else 0xa0000fac, last, 0, 0, 0,
+                     source, 1 << 16, 4*side**3, 0x5004, cb, 16 << 16, 3, 0x4dfac]
+            if side == 1:
+                tail += graphics_barrier(12 + len(tail)) + one
+        at = len(tail)
+        tail += [0xc0031500, 2, 2, 16, 0x41, 0xc0064900, 0x06000528, 3 << 29, 0x13000, 0, 0, 0, 0]
+
+        def volume(words, want, assets=memory, clocks=1, **kwargs):
+            data = call(full, after=words, resources=assets, expected='blocked\t4\tunproven_depth_shader_state')
+            check_history(data, want, clocks=clocks, **kwargs)
+
+        volume(tail, 'reduced\t0')
+        volume(tail + [0xc0021018, 1, 0, 0], f'blocked\t{len(tail)+12}\tunsupported_operation')
+        volume(tail, 'blocked\t0\tcapture_target_mismatch', stale=True)
+        rejected = f'blocked\t{12+at}\tunsupported_dispatch'
+        for pos, value in [(1, 0), (2, 1), (3, 1), (3, 0xffffffff), (4, 0x61),
+                           (-27, 2), (-17, 0x241), (-16, 0x400), (-6, 4), (6, 0x528), (8, 0xb000)]:
+            bad = tail.copy()
+            bad[at+pos] = value
+            volume(bad, rejected)
+        # Even a byte-identical table cannot stand in for a fresh allocation.
+        shared = tail.copy()
+        shared[at-22] = 0x17000
+        volume(shared, rejected)
+        volume(tail[:at+5], rejected, clocks=0)
+        volume(tail + draw, rejected)
+        volume(tail, 'blocked\t0\ttarget_clock_mismatch', clocks=0)
+        volume(tail, 'blocked\t0\tunproven_queue_history', first=submission(draw).read_bytes())
+        # The scratch barrier starts immediately before the singleton grid.
+        broken = tail.copy()
+        barrier_at = at - 23 - len(one) - len(barrier)
+        broken[barrier_at+22] ^= 8
+        volume(broken, f'blocked\t{12+barrier_at}\tunsupported_sync')
+        # Matching dimensions cannot prove the terminal store, source pitch,
+        # or a required register inherited from the singleton dispatch.
+        for addr, offset in [(0x11100, -4), (0x16100, 8), (0x17100, 12*4)]:
+            changed = dict(memory)
+            data = bytearray(changed[addr])
+            data[offset] ^= 1
+            changed[addr] = data
+            volume(tail, rejected, list(changed.items()))
+        for addr in (0x11100, 0x16100, 0x70000, 0x50000):
+            volume(tail, rejected, [(a, b) for a, b in memory if a != addr])
 
     history_controls()
 
