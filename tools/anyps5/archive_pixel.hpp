@@ -1,6 +1,7 @@
 #pragma once
 
 #include "archive_pixel_guarded_read.hpp"
+#include "archive_pixel_scc.hpp"
 #include "archive_pixel_math.hpp"
 #include "archive_pixel_loop.hpp"
 #include "archive_pixel_coverage.hpp"
@@ -26,7 +27,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     using K = RdnaOperandKind;
     using O = RdnaOpcode;
     using F = RdnaInstructionFamily;
-    PixelStage result;
+    PixelStageBuilder result;
+    std::vector<PixelScc> controls;
+    std::string unsigned_bit;
+    ScalarOffset unsigned_source;
     PixelExports exports;
     PixelCoverage coverage;
     PixelInputs inputs(request);
@@ -460,6 +464,16 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 const bool equal = i.op == O::SCmpEqI32 || i.op == O::SCmpEqU32;
                 pred.scc = (i.source0.value == i.source1.value) == equal ? "true" : "false";
             } else pred.scc = define("bool", Compare::integer(i.op,read(i.source0),read(i.source1)));
+            if (!pred.guarded() && !loop && !outer && i.family == F::SOPC && i.wordCount == 1 &&
+                (i.op == O::SCmpGtU32 || i.op == O::SCmpLgU32)) {
+                const auto& zero = i.op == O::SCmpGtU32 ? i.source1 : i.source0;
+                const auto& word = i.op == O::SCmpGtU32 ? i.source0 : i.source1;
+                if (zero.kind == K::IntegerInlineConstant && !zero.value &&
+                    (word.kind == K::ScalarRegister || word.kind == K::VccLo || word.kind == K::VccHi)) {
+                    unsigned_bit = pred.scc;
+                    unsigned_source = sm.value(physical(word));
+                }
+            }
             break;
         case O::SCselectB32:
             require(i.family == F::SOP2 && !pred.scc.empty());
@@ -727,6 +741,26 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require(!vcc || masks[106].uniform);
             auto condition = vcc ? masks[106].bit : pred.scc;
             require(!condition.empty());
+            // The emitted SSA name must still be the reaching SCC definition.
+            // Follow exactly one edge, so skipped waits and writes have no effect.
+            // Rebinding checks SCC decisions before floating VCC votes.
+            // A prior vote could guard this source, so retain the symbolic
+            // branch and reject the unresolved read in that order.
+            if (i.op == O::SCbranchScc0 && condition == unsigned_bit &&
+                unsigned_source.terms.size() == 1 && choices.waiting.empty() &&
+                !pred.guarded() && !loop && !outer && !coverage.empty &&
+                !result.specialized() && PixelScc::guards_read(program,i)) {
+                const auto src = unsigned_source.terms.front();
+                if ((src.op == ScalarOffset::user && src.value < request.users.size()) ||
+                    (src.op == ScalarOffset::loaded && !request.memory.empty())) {
+                    require(i.wordCount == 1 && i.rawWords[0] >> 16 == 0xbf84 &&
+                            !(i.rawWords[0] & 0x8000u) && pc+4+4*(i.rawWords[0]&0xffffu) == i.branchTarget);
+                    const bool active = PixelScc::evaluate(src,result.reads,request.users,request.memory);
+                    controls.push_back({src,active});
+                    if (!active) skip_until = i.branchTarget;
+                    break;
+                }
+            }
             // A unique emitted bit identifies the reaching VCC writer.
             // Both ends must be on the nonempty entry path (or its WQM
             // expansion). A selected scalar edge changes no EXEC bits.
@@ -1375,7 +1409,7 @@ inline uint pack_norm(uint bits, bool snorm) {
                      "fragment ArchivePixelOut archive_pixel(" + args + ") {\n"
                      "    #pragma clang fp contract(off)\n    ArchivePixelOut out;\n" + body +
                      "    return out;\n}\n";
-    return result;
+    return {std::move(result),std::move(controls)};
 }
 
 inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, unsigned formats) {
