@@ -65,7 +65,7 @@ if(BUILD_TESTING)
     add_test(NAME gpu.shader_${issue} COMMAND "${Python3_EXECUTABLE}" -B
       "${EMULATOR_ROOT}/tools/test_shader_${issue}.py" --probe "$<TARGET_FILE:shader_probe>")
   endforeach()
-  foreach(issue 1667 1668 1669 1692 1694 1695 1696 1697)
+  foreach(issue 1667 1668 1669 1692 1694 1695 1696 1697 2022)
     add_test(NAME gpu.shader_${issue} COMMAND "${CMAKE_COMMAND}" -E env
       "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
       "${EMULATOR_ROOT}/tools/test_shader_${issue}.py")
