@@ -96,7 +96,7 @@ inline void analyze(std::string_view stages, auto emit) {
     for (const auto& r : capture.resources) snapshots.push_back({r.address,r.bytes});
     const auto& commands = capture.commands;
     const shader_steps::OfflineCommands input(commands, snapshots);
-    const auto events = input.reduce(FramePolicy::profiled);
+    const auto events = input.reduce_pixel_draws();
     const auto entries = shader_steps::draw_entries(capture);
     const auto packets = inspect(input.body);
     size_t count = 0;

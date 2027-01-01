@@ -1,4 +1,5 @@
 #pragma once
+#include <set>
 #include <string_view>
 
 #include "gpu/submission.hpp"
@@ -78,6 +79,42 @@ struct OfflineCommands {
             if (error.stage && std::string_view(error.stage) == "packet") error.offset += start;
             throw;
         }
+    }
+
+    // A structurally valid release can invalidate the immutable evidence used
+    // for a later draw. Check the full command range (including CX), captured
+    // resources and index reads before emitting any associations.
+    auto reduce_pixel_draws() const {
+        using namespace ps5::gpu;
+        if (!start) return reduce(FramePolicy::profiled);
+        auto events = reduce(FramePolicy::generic);
+        std::set<Address> writes;
+        // A standalone release can write up to eight bytes.
+        auto overlaps = [&](Address base, size_t bytes) {
+            const auto it = writes.lower_bound(base > 7 ? base - 7 : 0);
+            return bytes && it != writes.end() && (*it < base || *it - base < bytes);
+        };
+        size_t checked = 0;
+        for (const auto& item : events) {
+            if (const auto* sync = std::get_if<SyncEvent>(&item)) {
+                if (sync->kind == SyncOp::standalone_release && sync->address)
+                    writes.insert(sync->address);
+                continue;
+            }
+            const auto& draw = std::get<CommandEvent>(item);
+            if (!draw.is_reduced_draw() || writes.empty()) continue;
+            if (checked != writes.size()) {
+                if (overlaps(address - start * sizeof(Word), body.words.size_bytes() + start * sizeof(Word)))
+                    throw Error{"sync_label", start + draw.offset};
+                for (const auto& resource : body.snapshots)
+                    if (overlaps(resource.address, resource.data.size()))
+                        throw Error{"sync_label", start + draw.offset};
+                checked = writes.size();
+            }
+            if (overlaps(draw.operands().address, draw.operands().bytes))
+                throw Error{"sync_label", start + draw.offset};
+        }
+        return events;
     }
 };
 }
