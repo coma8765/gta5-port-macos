@@ -476,12 +476,15 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                 if (auto tools = profile::automatic_window_tools(
                         automatic, window != nullptr, options.enabled(), options.shader_library != nullptr,
                         std::getenv("PS5_WINDOW_SHADER_EXPORTER"), std::getenv("METAL_BIN_DIR"), shaders.shader_game)) {
-                    if (tools->error.empty()) shaders.shader_exporter = tools->root;
-                    else {
+                    shaders.shader_store = std::filesystem::path(LIVE_BUILD) / ".window-shader-store";
+                    if (tools->error.empty()) {
+                        shaders.shader_exporter = tools->root;
+                        options.window_exporter = tools->root;
+                        options.window_store = shaders.shader_store;
+                    } else {
                         shaders.shader_compiler_error = tools->error;
                         std::cerr << "RT_SHADER_COMPILER reason=" << tools->error << '\n';
                     }
-                    shaders.shader_store = std::filesystem::path(LIVE_BUILD) / ".window-shader-store";
                     shaders.prepare_shaders = true;
                 } else if (options.shader_exporter) {
                     shaders.shader_exporter = profile::explicit_window_exporter(options.shader_exporter, shaders.shader_game);

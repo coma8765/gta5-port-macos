@@ -5,6 +5,7 @@
 #include "scoped_catch.hpp"
 #include "scoped_entry.hpp"
 #include "services/scoped_cxx_lifetime.hpp"
+#include "services/scoped_posix.hpp"
 #include "scoped_np_callbacks.hpp"
 #include "services/batch6.hpp"
 #include "runtime/session.hpp"
@@ -253,7 +254,10 @@ void typed_catch(bool empty_site, bool cleanup = false) {
           e->jump_state(thread).rbx == 42, "wrong guest landing state");
 }
 
-void signal_wait(bool during, bool runnable = false) {
+enum class SignalWait { address, mutex, ready_mutex };
+void signal_wait(bool during, bool runnable = false, SignalWait wait = SignalWait::address) {
+    using namespace services::scoped_posix;
+    const bool mutex = wait != SignalWait::address;
     using namespace runtime::live_profile;
     constexpr uint64_t trampoline = first + 0x380, stop = ScopedSignal::stop(trampoline);
     auto engine = cpu::unicorn();
@@ -299,7 +303,14 @@ void signal_wait(bool during, bool runnable = false) {
         reject("invalid_guest_signal_owner", [&] { signals.parked(thread, stack + 4096, deliver); });
         check(!deliveries && signals.active(thread), "signal owner changed");
     }
-    waits.sleep_until_ready(start, entry + 5);
+    services::ScopedPosix posix;
+    constexpr uint64_t owner = stack + 4096;
+    if (mutex) {
+        check(!posix.dispatch(mutex_lock, memory, start.exit.state, owner), "initial lock");
+        reject("scoped_lock_wait", [&] { posix.dispatch(mutex_lock, memory, start.exit.state); });
+        waits.park(start, entry + 5);
+        if (wait == SignalWait::ready_mutex) waits.wake();
+    } else waits.sleep_until_ready(start, entry + 5);
     reject("invalid_guest_signal_entry", [&] { enter(start, entry); });
     if (!runnable) request();
     signals.parked(thread, stack, deliver);
@@ -326,6 +337,7 @@ void signal_wait(bool during, bool runnable = false) {
         waits.wake();
     };
     if (during) wake();
+    if (mutex) waits.wake();
     const auto result = run(stop).exit.state;
     reject("unsolicited_guest_signal_return", [&] { signals.finish(memory, thread + 1, result); });
     put(*engine, call.rsi + 0xe0, entry);
@@ -337,13 +349,22 @@ void signal_wait(bool during, bool runnable = false) {
     signals.finish(memory, thread, result);
     waits.finish_interrupt(thread);
     waits.wake();
-    if (!during) {
+    if (!during && !mutex) {
         reject("scoped_workers_blocked", [&] { waits.next(traps); });
         wake();
     }
     auto resumed = run(first);
     waits.validate(entry + 5);
     check(waits.resumed() && !signals.active() && resumed.exit.state.rdi == stack+8, "lost interrupted wait");
+    if (mutex) {
+        reject("scoped_lock_wait", [&] { posix.dispatch(mutex_lock, memory, resumed.exit.state); });
+        waits.park(resumed, entry + 5);
+        check(!posix.dispatch(mutex_unlock, memory, start.exit.state, owner), "owner unlock");
+        waits.wake();
+        resumed = run(first);
+        waits.validate(entry + 5);
+        check(!posix.dispatch(mutex_lock, memory, resumed.exit.state), "lock after owner release");
+    }
     engine->set_rax(thread, 0);
     auto done = run(entry + 5);
     check(done.exit.state.rsp == top && !done.exit.state.rax, "lost guest signal caller");
@@ -645,6 +666,8 @@ int main() try {
     signal_wait(true);
     signal_wait(false, true);
     signal_wait(true, true);
+    signal_wait(false, false, SignalWait::ready_mutex);
+    signal_wait(false, true, SignalWait::mutex);
     np_notifications();
     growth(false);
     growth(true);

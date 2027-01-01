@@ -9,6 +9,7 @@ namespace ps5::runtime::live_profile {
 // expected hash is taken from the shader store or the pack being checked.
 struct IndexedCompilerTools {
     std::filesystem::path python, indexed_pack, first_draw, spirv_val, translate_stage;
+    std::filesystem::path translation_cache{};
 };
 
 // Run after resource capture, with the independent plan's draw offsets.

@@ -235,6 +235,40 @@ class IndexedPack(unittest.TestCase):
         self.assertEqual(list(out.iterdir()), [out/"pair256"])
         self.compile_pair(256, "independent", error="unsupported_scoped_indexed_submission")
 
+    def test_translation_restart(self):
+        if not translator or not validator:
+            self.skipTest("requires indexed export tools")
+        context = self.root / "context"
+        subprocess.run([fixture, "--write-window", self.frame, context], check=True)
+        args = SimpleNamespace(capture=self.frame, sha256=exporter.sha(self.frame.read_bytes()),
+                               window=context, window_sha256=exporter.sha(context.read_bytes()),
+                               receipt_fd=3, first_draw=compiler, spirv_val=validator, translate_stage=translator)
+        root = self.root / "translations"
+
+        def launch(name, hits, misses):
+            args.output = self.root / name
+            args.store = exporter.translation_cache(root, args)
+            with patch.object(exporter, "run", wraps=exporter.run) as run, \
+                    patch.object(exporter, "check_reflection", wraps=exporter.check_reflection) as reflect:
+                receipt = exporter.pack(args)
+            self.assertEqual((args.store.hits, args.store.misses), (hits, misses))
+            self.assertEqual(sum(c.args[0] == validator for c in run.call_args_list), 2)
+            self.assertEqual(reflect.call_count, 2)
+            return receipt
+
+        cold = launch("cold", 0, 2)
+        self.assertEqual(launch("warm", 2, 0), cold)
+        # A corrupt entry is a single miss, never a source of draw metadata.
+        entry = next(args.store.directory.glob("*.json"))
+        entry.write_text("{}")
+        self.assertEqual(launch("repair", 1, 1), cold)
+        self.assertEqual(launch("repaired", 2, 0), cold)
+        with self.assertRaisesRegex(ValueError, "invalid_indexed_translation_cache"):
+            exporter.translation_cache(Path("relative"), args)
+        root.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "metal_cache_directory_not_private"):
+            exporter.translation_cache(root, args)
+
     def test_shared_window_translations(self):
         if not translator or not validator:
             self.skipTest("requires indexed export tools")

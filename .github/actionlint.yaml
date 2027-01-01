@@ -1,3 +1,0 @@
-self-hosted-runner:
-  labels:
-    - ps5-metal-m1

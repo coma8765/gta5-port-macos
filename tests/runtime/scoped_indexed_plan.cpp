@@ -2,7 +2,7 @@
 #include "scoped_feedback.hpp"
 #include "scoped_automatic.hpp"
 #include <iostream>
-#include "../gpu/observed_fixture.hpp"
+#include "../gpu/ordered_fixture.hpp"
 
 #include <algorithm>
 #include "scoped_chain_draw.hpp"
@@ -151,6 +151,18 @@ int main() try {
         check(scoped_queue_work(frame, fresh) == Work::indexed);
         words.insert(words.end(), {0xc0023f00, 0x700000, 0, 0x0f200003});
         check(scoped_queue_work(frame, fresh) == Work::chain);
+        // A WRITE_DATA barrier can also follow an indexed draw without
+        // a leading flip. Its second acquire is a separate packet.
+        words = {0xc0042700, 3, 0x1000, 0, 3, 0};
+        ordered_fixture::barrier(frame.commands);
+        check(scoped_queue_work(frame, fresh) == Work::indexed);
+        words.pop_back();
+        try {
+            (void)scoped_queue_work(frame, fresh);
+            throw std::logic_error("accepted truncated acquire");
+        } catch (const std::runtime_error& error) {
+            check(std::string_view(error.what()) == "unsupported_scoped_submission");
+        }
         words = {0xc004105c, 1, 0, 1, 0, 0, 0xc0064900, 0, 0, 0, 0, 0, 0, 0};
         check(scoped_queue_work(frame, fresh) == Work::sync);
         // Header-shaped data in a register write cannot select automatic work.
@@ -248,6 +260,83 @@ int main() try {
         diagnostic(bad, preflight, bad.commands.words.size(), unsupported);
     }
     check(plan.dispatches.empty());
+    auto reject_marked = [&](const auto& bad) {
+        reject(bad);
+        try { (void)scoped_feedback_offsets(bad); }
+        catch (const gpu::Error&) { return; }
+        throw std::logic_error("accepted invalid marked flush");
+    };
+    {
+        // A DCB marker can enclose the flush following a direct grid.
+        std::vector<uint32_t> prefix{0xc0036300, 0x900000, 0, 0x80000000, 2, 0xc0087600, 0x240};
+        prefix.resize(15, 0xc0031500);
+        prefix.insert(prefix.end(), {0xc0031500, 4, 1, 1, 0x41,
+            0xc001102c, 0x64636261, 0, 0xc0004600, 0x410,
+            0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x380,
+            0xc0017904, 0x342, 0xc2000000});
+        auto marked = capture;
+        marked.commands.words.insert(marked.commands.words.begin(), prefix.begin(), prefix.end());
+        marked.commands.address -= prefix.size() * 4;
+        (void)scoped_feedback_offsets(marked);
+        const auto checked = plan_scoped_indexed(marked);
+        check(checked.dispatches == std::vector<size_t>{15} && checked.sync.acquires == 2 &&
+              checked.effects[0].kind == SyncStep::event && checked.effects[0].offset == 23 &&
+              checked.effects[1].kind == SyncStep::acquire && checked.effects[1].offset == 25 &&
+              checked.effects[1].value == 0x380 && checked.draws.front() == offsets.front() + prefix.size());
+        auto renamed = marked;
+        renamed.commands.words[21] = 0x78797a;
+        renamed.commands.words.erase(renamed.commands.words.begin() + 22);
+        renamed.commands.words[20] = 0xc000102c;
+        renamed.commands.address += 4;
+        check(plan_scoped_indexed(renamed).effects[1].offset == 24);
+        for (size_t pos : {1, 6, 16, 17, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}) {
+            auto bad = marked;
+            if (pos == 16) bad.commands.words[pos] = 0;
+            else bad.commands.words[pos] ^= pos == 22 ? UINT32_MAX : 1u;
+            reject_marked(bad);
+        }
+        for (size_t end = 21; end < prefix.size(); ++end) {
+            auto bad = marked;
+            bad.commands.words.resize(end);
+            reject_marked(bad);
+        }
+    }
+    {
+        auto opening = capture;
+        auto& commands = opening.commands;
+        commands.address -= 16 * 4;
+        commands.words.insert(commands.words.begin(), {
+            0xc0065800, 0, 8, 0, base >> 8, 0, 0x19, 0x280,
+            0xc0064900, 0x528, 0x60010000, label, 0, 0, 0, 0});
+        (void)scoped_feedback_offsets(opening);
+        const auto ordered = plan_scoped_indexed(opening);
+        check(ordered.sync.acquires == plan.sync.acquires + 1 &&
+              ordered.sync.releases == plan.sync.releases + 1 &&
+              ordered.effects[0].kind == SyncStep::acquire && ordered.effects[0].value == 0x280 &&
+              ordered.effects[1].kind == SyncStep::release && ordered.effects[1].timestamp &&
+              ordered.effects[1].address == label && ordered.effects[1].offset == 8);
+        auto invalid = [&](size_t pos, uint32_t value) {
+            auto bad = opening;
+            bad.commands.words[pos] = value;
+            for (bool early : {true, false})
+                diagnostic(bad, early, pos < 8 ? 0 : 8, "unsupported_scoped_submission");
+        };
+        invalid(1, 1);
+        invalid(2, 0);
+        invalid(3, 0x100);
+        invalid(5, 0x100);
+        invalid(6, 0);
+        invalid(7, 0x103e0);
+        invalid(10, 0x60030000);
+        invalid(11, 0);
+        invalid(11, label + 4);
+        invalid(12, 0x10000);
+        commands.words[4] = UINT32_MAX;
+        commands.words[5] = 0xff;
+        reject(opening); // End past the 48-bit address space.
+        commands.words.resize(7);
+        reject(opening);
+    }
     {
         // Set type before the remaining state. The second draw reuses all
         // four parameters across unrelated shader writes.
@@ -340,6 +429,10 @@ int main() try {
         invalid(45, 0x410, 44);
         invalid(46, 0xc0036300, 46); // no state between flush and acquire
         invalid(47, 0x4000, 46);
+        auto ranged = staged;
+        ranged.commands.words[53] = 0x280;
+        for (bool early : {true, false})
+            diagnostic(ranged, early, 46, "unsupported_scoped_submission");
         auto stronger = staged;
         stronger.commands.words[53] = 0x103e0;
         for (bool preflight : {true,false})
@@ -815,6 +908,199 @@ int main() try {
               ordered.draws == std::vector<size_t>{first,second} &&
               ordered.dispatches == std::vector<size_t>{grid} &&
               ordered.sync.waits == 3 && ordered.sync.acquires == 4 && ordered.sync.releases == 4);
+        {
+            auto tail = input;
+            auto& words = tail.commands.words;
+            const auto start = words.size()-8;
+            constexpr uint32_t controls = 0x940000;
+            tail.resources.push_back({controls, std::vector<uint8_t>(8)});
+            auto control = [&](uint32_t value) {
+                const std::array pair{0x213u, value};
+                std::memcpy(tail.resources.back().bytes.data(), pair.data(), 8);
+            };
+            control(0x992);
+            words.insert(words.begin()+start, {
+                0xc0036300, controls, 0, 0x80000000, 1,
+                0xc0097600, 0x240, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0xc0031500, 4, 5, 1, 0x41,
+                0xc0004600, 0x407, 0xc0004600, 0x410,
+                0xc0065800, 0x02007fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x8000,
+                0xc0064900, 0x528, 0x60010000, label+8, 0, 0, 0, 0});
+            (void)scoped_feedback_offsets(tail);
+            const auto checked = plan_scoped_indexed(tail);
+            check(checked.dispatches == std::vector<size_t>{grid, start+16} && checked.draws == ordered.draws &&
+                  checked.sync.acquires == ordered.sync.acquires+1 && checked.buffer_continuations.empty());
+            const auto effects = std::span(checked.effects).last(5);
+            check(effects[0].offset == start+21 && effects[0].value == 0x407 &&
+                  effects[1].offset == start+23 && effects[1].value == 0x410 &&
+                  effects[2].offset == start+25 && effects[2].value == 0x8000 &&
+                  effects[3].offset == start+33 && effects[3].timestamp);
+            for (size_t pos : {0, 1, 4, 5, 6, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32}) {
+                auto bad = tail;
+                bad.commands.words[start+pos] = 0;
+                reject(bad);
+            }
+            for (size_t pos = 6; pos < 33; ++pos) {
+                auto bad = tail;
+                bad.commands.words.resize(start+pos);
+                reject(bad);
+            }
+            control(0x990);
+            reject(tail);
+            tail.resources.pop_back();
+            reject(tail);
+        }
+        {
+            auto marked = input;
+            auto& commands = marked.commands;
+            auto& words = commands.words;
+            words.resize(second+5);
+            words.insert(words.end(), {0xc000102c, 0x61, 0xc0004600, 0x407});
+            const auto scratch = words.size()+4;
+            ordered_fixture::barrier(commands);
+            words.back() = 0x300;
+            words.insert(words.end(), {0xc0017904, 0x342, 0xc2000000});
+            words.insert(words.end(), stream.end()-8, stream.end());
+            (void)scoped_feedback_offsets(marked);
+            const auto checked = plan_scoped_indexed(marked);
+            check(checked.draws == ordered.draws && checked.dispatches == ordered.dispatches &&
+                  checked.sync.waits == 3 && checked.sync.dma == 2 && checked.sync.acquires == 5 &&
+                  checked.sync.releases == 4 && checked.effects[checked.effects.size()-2].value == 0x300);
+            for (size_t pos : {0, 4, 10, 11, 12, 14, 16, 18, 20, 25, 26, 28, 29, 31, 32, 36,
+                               38, 39, 41, 44, 45, 48, 52, 53, 54, 55}) {
+                auto bad = marked;
+                bad.commands.words[scratch+pos] ^= 1;
+                reject_marked(bad);
+            }
+            auto external = marked;
+            for (auto i : {12, 18, 26, 29}) external.commands.words[scratch+i] = label;
+            reject_marked(external);
+            for (size_t end = scratch; end < scratch+56; ++end) {
+                auto bad = marked;
+                bad.commands.words.resize(end);
+                reject_marked(bad);
+            }
+            auto original = snapshot();
+            engine->write(commands.address, {reinterpret_cast<const uint8_t*>(words.data()), words.size()*4});
+            ScopedWriteSet journal(*engine, mappings, marked, descriptor);
+            stage_scoped_ordered(checked, journal, [] { return uint64_t{0}; }, [](size_t) {});
+            const auto target = words[scratch+12];
+            auto read_label = [&] {
+                std::array<uint8_t,4> data{};
+                engine->read(target, data);
+                return std::bit_cast<uint32_t>(data);
+            };
+            check(read_label() == 0);
+            journal.commit();
+            check(read_label() == 1);
+            engine->write(base, original);
+        }
+        {
+            auto rebound = input;
+            constexpr uint32_t uc = 0x940000;
+            const std::array<uint32_t, 2> stale{0x243, UINT32_MAX};
+            rebound.resources.push_back({uc, std::vector<uint8_t>(8)});
+            std::memcpy(rebound.resources.back().bytes.data(), stale.data(), 8);
+            // Complete the CX/SH/UC rebind, replacing the indirect index
+            // type before the user bank. Preserve the physical scratch.
+            const auto pos = first + 10;
+            const std::vector<uint32_t> block{
+                0xc0036300, sh, 0, 0x80000000, 6, 0xc0036400, uc, 0, 0x80000000, 1,
+                0xc0017a00, 0x20000243, 0x400, 0xc0002f00, 2,
+                0xc0017600, 0x8c, 17, 0xc0033500, 3, 0, 3, 0};
+            auto& commands = rebound.commands;
+            commands.words.insert(commands.words.begin()+pos, block.begin(), block.end());
+            commands.address -= 4 * block.size();
+            (void)scoped_feedback_offsets(rebound);
+            check(plan_scoped_indexed(rebound).draws ==
+                  std::vector<size_t>{first, pos+18, second+block.size()});
+            auto malformed = [&](size_t index, uint32_t value) {
+                auto bad = rebound;
+                bad.commands.words[pos+index] = value;
+                reject(bad);
+                try { (void)scoped_feedback_offsets(bad); }
+                catch (const gpu::Error&) { return; }
+                throw std::logic_error("accepted malformed rebind");
+            };
+            malformed(11, 0x10000242);
+            malformed(12, UINT32_MAX);
+            malformed(13, 0xc0004600);
+            malformed(14, 0);
+            malformed(14, UINT32_MAX);
+            malformed(16, 0x240);
+            malformed(18, 0xc0031500);
+            auto swapped = rebound;
+            auto it = swapped.commands.words.begin()+pos+10;
+            std::rotate(it, it+3, it+5);
+            reject(swapped);
+            auto missing = rebound;
+            missing.resources.pop_back();
+            reject(missing);
+            commands.words.resize(pos+14);
+            reject(rebound);
+        }
+        {
+            std::vector<uint32_t> prefix{0xc0036300, 0x900000, 0, 0x80000000, 2};
+            for (auto groups : {2u, 3u}) {
+                prefix.insert(prefix.end(), {0xc00c7600, 0x240});
+                prefix.resize(prefix.size() + 12, 0xc0031500);
+                prefix.insert(prefix.end(), {0xc0031500, groups, 2, 1, 0x41});
+            }
+            prefix.insert(prefix.end(), {0xc000102c, 0x747374,
+                0xc0004600, 0x407, 0xc0004600, 0x410,
+                0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x380,
+                0xc0017904, 0x342, 0xc2000000});
+            auto paired = input;
+            paired.commands.words.insert(paired.commands.words.begin(), prefix.begin(), prefix.end());
+            paired.commands.address -= 4 * prefix.size(); // Preserve physical scratch labels.
+            (void)scoped_feedback_offsets(paired);
+            const auto checked = plan_scoped_indexed(paired);
+            check(checked.dispatches == std::vector<size_t>{19, 38, grid + prefix.size()} && checked.buffer_continuations.empty() &&
+                  checked.effects[0].offset == 45 && checked.effects[0].value == 0x407 &&
+                  checked.effects[1].offset == 47 && checked.effects[1].value == 0x410 &&
+                  checked.effects[2].offset == 49 && checked.effects[2].value == 0x380 &&
+                  checked.sync.acquires == 5 && checked.draws.front() == prefix.size() + first);
+            for (size_t pos : {0, 1, 6, 19, 20, 21, 22, 23, 24, 25, 38, 39, 40, 41, 42,
+                               43, 45, 46, 47, 48, 49, 56, 57, 58, 59}) {
+                auto bad = paired;
+                bad.commands.words[pos] = 0;
+                reject_marked(bad);
+            }
+            for (size_t end = 25; end < prefix.size(); ++end) {
+                auto bad = paired;
+                bad.commands.words.resize(end);
+                reject_marked(bad);
+            }
+            // A single wider bank can finish with the same two-event flush.
+            auto single = paired;
+            auto& words = single.commands.words;
+            words.erase(words.begin() + 5, words.begin() + 24);
+            words[5] = 0xc00e7600;
+            words.insert(words.begin() + 19, 2, 0);
+            single.commands.address += 17 * 4;
+            const auto wide = plan_scoped_indexed(single);
+            check(wide.dispatches == std::vector<size_t>{21, grid + prefix.size() - 17} && wide.effects[2].offset == 32);
+            // Repeated flushes must not drop an effect or authorize an
+            // unrelated bank. Only a complete same-width update follows.
+            auto repeated = single;
+            auto& group = repeated.commands;
+            const size_t end = prefix.size() - 17;
+            group.words.insert(group.words.begin() + end, words.begin() + 5, words.begin() + end);
+            group.words.insert(group.words.begin() + end, words.begin() + 26, words.begin() + end);
+            group.address -= (group.words.size() - words.size()) * 4;
+            const auto more = plan_scoped_indexed(repeated);
+            check(more.dispatches.size() == 3 && more.dispatches[0] == 21 && more.dispatches[1] == 76 &&
+                  more.effects[5].offset == 49 && more.effects[8].offset == 87 && more.sync.acquires == 7);
+            auto bad = repeated;
+            bad.commands.words[46] = 0x410; // missing partial flush
+            reject_marked(bad);
+            bad = repeated;
+            bad.commands.words[61] = 0x241; // incomplete replacement
+            reject_marked(bad);
+            words.erase(words.begin(), words.begin() + 5);
+            single.commands.address += 5 * 4;
+            reject_marked(single);
+        }
         {
             // Move only the final scratch unit and releases into a physical
             // child. User restores must survive reduction but not alter draws.
@@ -1642,6 +1928,31 @@ int main() try {
             engine->write(root.commands.address,{reinterpret_cast<const uint8_t*>(v.data()),v.size()*4});
             return IndexedLiveInventory::capture(*engine,mappings,shaders,root,descriptor,vm,false);
         };
+        if (mixed) {
+            auto single = root;
+            auto& commands = single.commands;
+            auto& words = commands.words;
+            words.resize(7+13); // Initial index state, one user bank, UC and draw.
+            words.insert(words.end(), {0xc001102c, 0x64636261, 0, 0xc0004600, 0x407});
+            const auto start = words.size()+4;
+            ordered_fixture::barrier(commands);
+            words.insert(words.end(), {0xc0017904, 0x342, 0xc2000000,
+                                       0xc0064900, 0x528, 0x40000000, label, 0, 1, 0, 0});
+            auto capture_label = [&] {
+                engine->write(commands.address, {reinterpret_cast<const uint8_t*>(words.data()), words.size()*4});
+                return IndexedLiveInventory::capture(*engine, mappings, shaders, single, descriptor, vm, true);
+            };
+            const auto verified = capture_label();
+            verified.validate(*engine);
+            check(plan_scoped_indexed(verified).sync.waits == 1);
+            words[start+29] ^= 4; // Unproved wait must take the normal alias check.
+            try {
+                (void)capture_label();
+                throw std::logic_error("accepted unproved command alias");
+            } catch (const gpu::Error& e) {
+                check(std::string_view(e.reason) == "missing_indexed_dependency" && e.offset == start+10);
+            }
+        }
         engine->write(guard,std::array<uint8_t,32>{});
         const auto inventory = observe();
         inventory.validate(*engine);

@@ -1,4 +1,4 @@
-"""Generated pixel predicates only. Run with python3 -B tools/test_shader_1662.py --probe FILE.
+"""Generated pixel predicate and lane tests. Run with python3 -B tools/test_shader_1662.py --probe FILE.
 
 Pass --source to inspect generated MSL with --pixel-inspect. For extra constexpr
 checks use --prepare DIR to write a private copy of probe.cpp with the comparison
@@ -70,22 +70,53 @@ FLOATS = (
 def prepare(out):
     # Static assertions check the actual integer-only MSL helper as constexpr
     # C++ in this analyzer build. Only synthetic fixtures request source text.
-    helper = (TOOLS / 'anyps5/archive_pixel_predicates.hpp').read_text()
+    helper = (TOOLS / 'anyps5/archive_alu.hpp').read_text()
     helper = helper.split('float_msl = R"(')[1].split(')";')[0].replace('inline ', 'constexpr ')
     checks = ['namespace fixture { using uint = uint32_t;', helper]
     for op, a, b, expected in FLOATS:
-        checks.append(f'static_assert(pixel_compare({a}u,{b}u,{op}u) == {int(expected)});')
+        checks.append(f'static_assert(rdna_compare({a}u,{b}u,{op}u) == {int(expected)});')
     checks.append('}')
     probe = (TOOLS / 'shader_analysis/probe.cpp').read_text()
     with (out / 'probe.cpp').open('x') as f:
         f.write(probe + '\n' + '\n'.join(checks) + '\n')
 
 
+def position_spills(vcc):
+    # Raw center occupies v0:v1, position XY occupies v2:v3. Snapshot s4,
+    # replace its value, then replace only the second lane of the spill.
+    def write(lane, src=4, reg=3):
+        return 0xD7610000 | reg, (128 + lane) << 9 | src
+
+    def reload(lane):
+        return 0xD7600006, (128 + lane) << 9 | 259
+
+    spills = (0xBE840381, *write(0), 0xBE840382, *write(31), *write(31, 131))
+    for lane, bits in [(0, 1), (31, 3)]:
+        yield f'position-lane-{lane}', (*spills, *reload(lane), 0x7E000206), [
+            f'uint r40 = {bits}u;', 'uint4(r40,']
+    y = 0x7E000303
+    full = 0x7E060281
+    yield 'position-redefined', (y, *write(0), full, y), [
+        'r0 = as_type<uint>(position.y)', 'r12 = 1u;', 'r16 = r12;', 'uint4(r16,']
+    yield 'position-mixed', (*write(0), y), 'VMovB32'
+    yield 'position-untouched', (*write(0), *reload(1)), 'VReadlaneB32'
+    yield 'position-stale', (*write(0), full, *reload(0)), 'VReadlaneB32'
+    yield 'position-defined', (full, *write(0)), 'VWritelaneB32'
+    yield 'position-conditional', (*vcc, 0xBF860001, full, *write(0)), 'VWritelaneB32'
+    yield 'position-conditional-reload', (*write(0), *vcc, 0xBF860001, full, *reload(0)), 'VReadlaneB32'
+    yield 'position-partial', (0xBEFC0300, 0xC80C0500, *write(0)), 'VWritelaneB32'
+    yield 'position-guarded', (*vcc, 0xBF860002, *write(0), MOV0), 'VWritelaneB32'
+    yield 'position-pending', (0x7E0002F2, 0x7E0202F2, 0xF09C0108, 0x00400300,
+                               *write(0)), 'VWritelaneB32'
+    yield 'position-pending-source', (0xF4280100, 0xFA000010, *write(0)), 'VWritelaneB32'
+    yield 'center-reserved', (*write(0, reg=1), MOV0), 'VWritelaneB32'
+
+
 def fixtures():
     # Each positive specifies the relevant pieces of the emitted expression.
     for index, (op, a, b, _) in enumerate(FLOATS):
         yield (f'float{index}', (*mov(1, a), *mov(2, b), compare(op), *select(VCC)),
-               [f'bool p16 = pixel_compare(r0, r8, {op}u);', '(p16) ? 1u : 0u'])
+               [f'bool p16 = rdna_compare(r0, r8, {op}u);', '(p16) ? 1u : 0u'])
     for name, op, expr in [('negative', 0x81, 'as_type<int>(r0) < as_type<int>(r8)'),
                            ('high', 0xC6, 'r0 >= r8'), ('unsigned', 0xC1, 'r0 < r8'),
                            ('unequal', 0xC5, 'r0 != r8'), ('equal', 0x82, 'r0 == r8')]:
@@ -93,14 +124,15 @@ def fixtures():
             'uint r0 = 2147483648u;', 'uint r8 = 1u;', f'bool p16 = {expr};', '(p16) ? 1u : 0u']
 
     vcc = sdwa(13, 128, 0, 0x86860000)
+    yield from position_spills(vcc)
     pair = sdwa(3, 128, 1, 0x06860000, 6)
     nlt = sdwa(14, 1, 0, 0x86060000)
     init = (MOV0, *mov(1, 0xBF800000))
     guarded = (*init, *nlt, save(VCC, VCC), 0xBF880001, MOV1, restore(VCC))
     yield 'uniform', (MOV0, *vcc, 0xBF860001, MOV1), [
-        'pixel_compare(0u, user_data[0], 13u)', 'join20_0 = p4 ? r16 : r0;', 'uint4(join20_0,']
+        'rdna_compare(0u, user_data[0], 13u)', 'join20_0 = p4 ? r16 : r0;', 'uint4(join20_0,']
     yield 'inactive', guarded, [
-        'pixel_compare(r4, user_data[0], 14u)', 'join32_0 = p12 ? r28 : r0;', 'uint4(join32_0,']
+        'rdna_compare(r4, user_data[0], 14u)', 'join32_0 = p12 ? r28 : r0;', 'uint4(join32_0,']
     yield 'reuse', (*guarded, *vcc, *select(VCC)), ['(p36) ? 1u : 0u']
     yield 'saved-alias', (*guarded, *select(VCC)), ['(true) ? 1u : 0u']
     yield 'nand', (*init, *pair, *vcc, sop2(25, VCC, VCC, 6), *select(VCC)), [
@@ -121,10 +153,35 @@ def fixtures():
     yield 'mixed', (*init, *pair, *vcc, sop2(17, VCC, VCC, 6), *select(VCC)), [
         'bool p28 = p20 || p12;', '(p28) ? 1u : 0u']
 
+    # At entry the current lane is in EXEC. Check both the lane select and
+    # the scalar select against the same wave-uniform XOR result.
+    read_scc = sop2(10, 2, 129, 128)
+    for a in (128, 126):
+        for b in (128, 126):
+            left, right = ('true' if src == 126 else 'false' for src in (a, b))
+            yield f'xor-{a}-{b}', (sop2(19, VCC, a, b), read_scc, *select(VCC)), [
+                f'bool p0 = {left} != {right};', 'uint p4 = p0 ? 1u : 0u;', '(p0) ? 1u : 0u']
+    for dst in (6, VCC):
+        yield f'xor-alias-{dst}', (*init, *pair, *vcc, sop2(19, dst, 6, VCC), *select(dst)), [
+            'bool p28 = p12 != p20;', '(p28) ? 1u : 0u']
+    varying = (MOV0, 0x7E020302, *nlt)
+    lane_xor = (*varying, scalar(6, 129, 129), sop2(19, VCC, VCC, 126))
+    yield 'xor-lane', (*lane_xor, *select(VCC)), ['bool p20 = p8 != true;', '(p20) ? 1u : 0u']
+    yield 'xor-self', (*varying, sop2(19, VCC, VCC, VCC), read_scc, *select(VCC)), [
+        'uint p20 = false ? 1u : 0u;', '(false) ? 1u : 0u']
+    yield 'xor-wave-scc', (*lane_xor, read_scc), 'SCselectB32'
+    yield 'xor-wave-vcc', (*lane_xor, 0xBF860001, MOV1), 'SCbranchVccz'
+    yield 'xor-undefined', (MOV0, sop2(19, VCC, 6, 6)), 'SXorB64'
+    yield 'xor-conditional', (*init, *vcc, 0xBF860002, *pair, sop2(19, VCC, 6, VCC)), 'SXorB64'
+    yield 'xor-conflict', (*init, *pair, *vcc, 0xBF860001, sop2(19, 6, 6, VCC), *select(6)), 'VCndmaskB32'
+    yield 'xor-helper', (MOV0, 0xBE88047E, 0xBEFE0A7E, *vcc, restore(8),
+                         sop2(19, VCC, VCC, 126), read_scc), 'SCselectB32'
+
     # A negative must reach the stated direct translation stop. Decode errors
     # or an incidental missing export do not satisfy it.
     for word in [6, 7]:
         overwrite = 0xBE800380 | word << 16
+        yield f'xor-stale-{word}', (*init, *pair, overwrite, sop2(19, VCC, 6, 6)), 'SXorB64'
         yield f'overwrite{word}', (*init, *pair, overwrite, *select(6)), 'VCndmaskB32'
         yield f'clobber{word}', (*init, *nlt, save(6, VCC), overwrite, restore(6)), 'SMovB32'
     yield 'before', select(VCC), 'VCndmaskB32'
@@ -134,8 +191,11 @@ def fixtures():
     yield 'missing-restore', (*init, *nlt, save(6, VCC)), 'Exp'
     yield 'wrong-restore', (*init, *nlt, save(6, VCC), restore(8)), 'SMovB64'
     yield 'wrong-target', (*guarded[:-2], MOV1, MOV1, restore(VCC)), 'SCbranchExecz'
-    yield 'divergent', (*init, *nlt, 0xBF860001, MOV1), 'SCbranchVccz'
-    yield 'wave-scc', (*init, *nlt, save(6, VCC), restore(6), 0xBF840001, MOV1), 'SCbranchScc0'
+    # The literal in init is uniform. The negative case takes v1 from position instead.
+    yield 'literal-vote', (*init, *nlt, 0xBF860001, MOV1), ['join28_0 = p12 ? r24 : r0;']
+    yield 'divergent', (MOV0, 0x7E020302, *nlt, 0xBF860001, MOV1), 'SCbranchVccz'
+    yield 'literal-scc', (*init, *nlt, save(6, VCC), restore(6), 0xBF840001, MOV1), ['join36_0 = p12 ? r32 : r0;']
+    yield 'wave-scc', (MOV0, 0x7E020302, *nlt, save(6, VCC), restore(6), 0xBF840001, MOV1), 'SCbranchScc0'
     yield 'helper-bits', (MOV0, 0xBE88047E, 0xBEFE0A7E, *vcc, restore(8),
                           sop2(21, VCC, VCC, 126), 0xBF860001, MOV1), 'SCbranchVccz'
     yield 'memory-overwrite', (*init, *pair, 0xF42001C0, 0xFA000000, 0xBF8C0000, *select(6)), 'VCndmaskB32'
@@ -146,7 +206,7 @@ def fixtures():
     yield 'uninitialized', (*vcc, 0xBF860001, MOV1), 'Exp'
     yield 'conditional-position', (*vcc, 0xBF860001, 0x7E040281, 0x7E000302), 'VMovB32'
     yield 'conditional-load', (MOV0, *vcc, 0xBF860003, 0xF4240100, 0xFA000000, 0xBF8C0000), 'SBufferLoadDwordx2'
-    yield 'nested', (*init, *nlt, save(6, VCC), save(8, VCC), restore(8), restore(6)), ['pixel_compare(r4, user_data[0], 14u)']
+    yield 'nested', (*init, *nlt, save(6, VCC), save(8, VCC), restore(8), restore(6)), ['rdna_compare(r4, user_data[0], 14u)']
     yield 'conditional-scc', (MOV0, *vcc, 0xBF860001, scalar(6, 129, 128), sop2(10, 2, 129, 128)), 'SCselectB32'
     yield 'conditional-mask', (*init, *vcc, 0xBF860002, *pair, *select(6)), 'VCndmaskB32'
 

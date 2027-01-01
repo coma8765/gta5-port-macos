@@ -155,6 +155,12 @@ for matched cold, worker-ready, disk and resident measurements and bytewise
 GPU comparisons. The live report alone cannot prove pixel equivalence or
 gameplay.
 
+For indexed compiler jobs, `indexed_translations` reports jobs and persistent
+stage hits and misses from `INDEXED_TRANSLATIONS`. A hit reuses MSL and ABI
+bytes after SPIR-V validation. This excludes in-job reuse. These counters
+can advance before Metal execution or a flip. Check `indexed_flips` and
+`presentation` separately. Older logs without counters report null.
+
 ## Generated tests
 
 ```sh

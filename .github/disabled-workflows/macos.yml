@@ -1,3 +1,4 @@
+# Paused. GitHub Actions only loads workflows from .github/workflows/.
 name: macOS checks
 on:
   pull_request:
@@ -26,57 +27,23 @@ defaults:
     shell: bash
 
 jobs:
-  analysis:
-    name: Benchmark and report unit tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Test benchmark analysis with synthetic inputs
-        run: |
-          python3 -B .github/test_pr_report.py
-          python3 -B tools/test_skip_draw.py
-          python3 -B tools/test_first_submission.py
-          python3 -B .github/test_static_benchmark.py
-          python3 -B tools/test_cpu_bench.py
-          PYTHONPATH=. python3 -B tools/test_session_bench.py
-          # cpu.fex_fallback runs the FEX analysis suite with both compiled probes.
-
   build:
     name: Build
-    # One registered runner and a single synchronous native worker share the Mac.
-    runs-on: >-
-      ${{ (github.event_name == 'pull_request' &&
-      github.repository == 'coma8765/gta5-port-macos' &&
-      github.actor == github.repository_owner &&
-      github.event.pull_request.user.login == github.repository_owner &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.base_ref == 'master') && 'ps5-metal-m1' || 'macos-26' }}
-    timeout-minutes: ${{ github.event_name == 'pull_request' && github.actor == github.repository_owner && github.event.pull_request.user.login == github.repository_owner && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'master' && 5 || 60 }}
-    outputs:
-      physical: ${{ steps.inputs.outputs.physical }}
-      checks_digest: ${{ steps.stage.outputs.digest }}
+    runs-on: macos-26
+    timeout-minutes: 60
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 500M
       FIXTURE_TOOLS: ${{ github.workspace }}/fixture-tools
     steps:
       - uses: actions/checkout@v7
-        if: runner.os == 'macOS'
         with:
           persist-credentials: false
       - name: Test Metal artifact verification and runner guards
-        if: runner.os == 'macOS'
         run: python3 -B -m unittest discover -s .github/metal
       - name: Fingerprint build inputs
         id: inputs
         run: |
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            echo 'physical=true' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           # CTest embeds absolute paths. Reuse complete packages only on an
           # identical runner image, toolchain, workspace and input tree.
           key=$({
@@ -87,22 +54,20 @@ jobs:
           echo "key=$key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
         id: products
-        if: runner.os == 'macOS'
         with:
           key: macos-products-v1-${{ steps.inputs.outputs.key }}
           path: |
             checks.tar.zst
             ps5-cli-macos-arm64.zip
             ps5-gui-macos-arm64.zip
-            metal-bin/
       - uses: actions/cache@v6
-        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true'
+        if: steps.products.outputs.cache-hit != 'true'
         id: tools
         with:
           path: ${{ env.FIXTURE_TOOLS }}
           key: macos-arm64-ndk-23.1.7779620-v1
       - name: Install fixture tools
-        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true' && steps.tools.outputs.cache-hit != 'true'
+        if: steps.products.outputs.cache-hit != 'true' && steps.tools.outputs.cache-hit != 'true'
         run: |
           managers=("$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager)
           "${managers[0]}" --sdk_root="$ANDROID_HOME" "ndk;23.1.7779620"
@@ -111,13 +76,13 @@ jobs:
           cp -L "$llvm"/bin/{ld.lld,llvm-readobj,llvm-objcopy} "$FIXTURE_TOOLS/bin/"
           cp -L "$llvm"/lib64/{libc++.1,libc++abi.1,libxml2.2.9.10}.dylib "$FIXTURE_TOOLS/lib64/"
       - uses: actions/cache@v6
-        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true'
+        if: steps.products.outputs.cache-hit != 'true'
         with:
           path: ${{ env.CCACHE_DIR }}
           key: macos-26-xcode-26.5-${{ github.sha }}
           restore-keys: macos-26-xcode-26.5-
       - uses: actions/cache@v6
-        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true'
+        if: steps.products.outputs.cache-hit != 'true'
         with:
           path: |
             build/deps/checked-*/prefix
@@ -132,7 +97,7 @@ jobs:
             build/deps/fex-*/*/source/External/unordered_dense/include
           key: cpu-xcode26.5-${{ hashFiles('experiments/fex/**', 'experiments/jit-lock/**', 'experiments/cpu/optimized.cmake', 'src/cpu/fex_build.cmake') }}
       - name: Configure Release with checked Unicorn and FEXCore
-        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true'
+        if: steps.products.outputs.cache-hit != 'true'
         run: |
           arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
           cd "$RUNNER_TEMP"
@@ -152,13 +117,11 @@ jobs:
             -DCMAKE_OBJCXX_COMPILER_LAUNCHER="$RUNNER_TEMP/ccache" \
             -DFIXTURE_LLVM="$FIXTURE_TOOLS/bin"
       - name: Build
-        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true'
+        if: steps.products.outputs.cache-hit != 'true'
         run: |
           cmake --build build --parallel 4
           "$RUNNER_TEMP/ccache" --show-stats
-          mkdir metal-bin
-          cp build/texture_copy_test build/apps/macos/ui_scene_test metal-bin/
-          for bin in metal-bin/*; do
+          for bin in build/texture_copy_test build/apps/macos/ui_scene_test; do
             codesign --verify --strict "$bin"
             lipo "$bin" -verify_arch arm64
           done
@@ -166,35 +129,14 @@ jobs:
           tar -cf - --exclude=CMakeFiles --exclude=.cpu-qualification \
             build fixture-tools | zstd -T3 -1 --long=26 -o checks.tar.zst
       - name: Package CLI and GUI
-        if: runner.os == 'macOS' && steps.products.outputs.cache-hit != 'true'
+        if: steps.products.outputs.cache-hit != 'true'
         run: |
           # Relink the launcher for relocatable controls. Keep the normal
           # build and its qualification cache for repeated CTest launches.
           cmake -S . -B build -DPS5_SSH_BENCH=ON
           cmake --build build --target ps5_live --parallel 4
           python3 -B tools/package_macos.py build
-      - name: Build and package verified PR head on M1 Pro
-        if: runner.os == 'Linux'
-        timeout-minutes: 4
-        run: /usr/bin/python3 -I /opt/metal/build_client.py
-      - name: Stage checks for the same runner
-        id: stage
-        if: runner.os == 'Linux'
-        run: |
-          # The persistent runner must never reuse an earlier test result.
-          mkdir -p evidence
-          rm -f evidence/physical.{failed,log,xml}
-          mv metal-bin/physical.* evidence/
-          mv metal-bin/gui.patch metal-bin/gui.sha256 .
-          # Only this runner has the M1 label. Keep pending runs separate.
-          umask 077
-          mkdir -p /tmp/ps5-checks
-          find /tmp/ps5-checks -type f -mtime +1 -delete
-          echo "digest=$(sha256sum checks.tar.zst | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          mv checks.tar.zst "/tmp/ps5-checks/$GITHUB_RUN_ID-$GITHUB_SHA"
-          cp ps5-cli-macos-arm64.zip "/tmp/ps5-checks/$GITHUB_RUN_ID-${{ github.event.pull_request.head.sha }}.zip"
       - uses: actions/upload-artifact@v7
-        if: runner.os == 'macOS'
         with:
           name: checks
           path: checks.tar.zst
@@ -205,139 +147,13 @@ jobs:
           archive: false
           path: ps5-cli-macos-arm64.zip
       - uses: actions/upload-artifact@v7
-        if: runner.os == 'macOS'
         with:
           archive: false
           path: ps5-gui-macos-arm64.zip
-      - name: Publish GUI delta and physical test evidence
-        uses: actions/upload-artifact@v7
-        if: runner.os == 'Linux'
-        with:
-          name: m1-results
-          path: |
-            gui.patch
-            gui.sha256
-            evidence/
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
-
-      - name: Publish Metal tests from this build
-        if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v7
-        with:
-          name: metal-${{ github.event.pull_request.head.sha }}
-          path: metal-bin/
-          if-no-files-found: error
-          retention-days: 7
-          overwrite: true
-
-  gui:
-    name: Publish GUI
-    needs: build
-    if: needs.build.outputs.physical == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: ps5-cli-macos-arm64.zip
-          skip-decompress: true
-      - uses: actions/download-artifact@v8
-        with:
-          name: m1-results
-      - name: Restore the exact GUI archive signed on M1
-        run: |
-          zstd -d --long=27 --patch-from=ps5-cli-macos-arm64.zip gui.patch -o ps5-gui-macos-arm64.zip
-          sha256sum -c gui.sha256
-          unzip -tq ps5-gui-macos-arm64.zip
-      - uses: actions/upload-artifact@v7
-        with:
-          archive: false
-          path: ps5-gui-macos-arm64.zip
-
-  physical-tests:
-    name: Verify M1 JIT and audio tests
-    needs: build
-    if: needs.build.outputs.physical == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    outputs:
-      results: ${{ steps.results.outputs.result }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-          sparse-checkout: .github
-      - uses: actions/download-artifact@v8
-        with:
-          name: m1-results
-      - id: results
-        run: python3 .github/ci-results.py evidence/physical.xml
-      - name: Require the complete native and audio suite
-        run: |
-          cat evidence/physical.log
-          python3 .github/verify-physical.py evidence/physical.xml
-          test ! -e evidence/physical.failed
-
-  metal:
-    needs: build
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.repository == 'coma8765/gta5-port-macos' &&
-      github.actor == github.repository_owner &&
-      github.event.pull_request.user.login == github.repository_owner &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.base_ref == 'master'
-    permissions:
-      actions: read
-      contents: read
-      issues: write
-      pull-requests: write
-    runs-on: ps5-metal-m1
-    timeout-minutes: 5
-    steps:
-      - name: Verify and execute this run's Metal artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: /usr/bin/python3 -I /opt/metal/client.py
-
-  publish-checks:
-    name: Publish M1 test archive
-    needs: [build, metal]
-    # Give Metal the first physical slot. Its result does not gate CPU tests.
-    if: >-
-      !cancelled() && needs.build.result == 'success' &&
-      needs.build.outputs.physical == 'true'
-    runs-on: ps5-metal-m1
-    timeout-minutes: 5
-    steps:
-      - name: Verify archive from this build
-        env:
-          DIGEST: ${{ needs.build.outputs.checks_digest }}
-        run: |
-          file="/tmp/ps5-checks/$GITHUB_RUN_ID-$GITHUB_SHA"
-          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
-          echo "$DIGEST  $file" | sha256sum -c -
-          ln -f "$file" checks.tar.zst || cp "$file" checks.tar.zst
-      - uses: actions/upload-artifact@v7
-        with:
-          name: checks
-          path: checks.tar.zst
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
-          overwrite: true
-      - name: Release staged archive
-        run: rm "/tmp/ps5-checks/$GITHUB_RUN_ID-$GITHUB_SHA"
 
   test:
     name: Test
-    needs: [build, publish-checks, physical-tests]
-    if: >-
-      !cancelled() && needs.build.result == 'success' &&
-      (needs.build.outputs.physical != 'true' || needs.publish-checks.result == 'success')
+    needs: build
     runs-on: macos-26
     timeout-minutes: 30
     outputs:
@@ -347,35 +163,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          ref: ${{ needs.build.outputs.physical == 'true' && github.event.pull_request.head.sha || github.sha }}
       - uses: actions/download-artifact@v8
         with:
           name: checks
       - name: Restore signed executables and test fixtures
         run: |
-          if [[ '${{ needs.build.outputs.physical }}' == true ]]; then
-            root=/private/tmp/ps5-m1-ci
-            mkdir -m 700 "$root"
-            zstd -dc checks.tar.zst | tar -xf - -C "$root"
-            # Preserve CTest's source paths and Git checkout for runtime.inventory.
-            ln -s "$GITHUB_WORKSPACE" "$root/src"
-            ln -s "$root/build" build
-            # The host Xcode Python is 3.9. Several tests use zip(strict=True).
-            python3 -c 'import sys; assert sys.version_info >= (3, 10)'
-            find "$root/build" -name CTestTestfile.cmake -exec \
-              sed -i '' 's|"/usr/bin/python3"|"'"$(command -v python3)"'"|g' {} +
-          else
-            zstd -dc checks.tar.zst | tar -xf -
-          fi
+          zstd -dc checks.tar.zst | tar -xf -
           arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
       - name: Run standard, CPU and runtime checks
         run: |
           bash .github/select-tests.sh build
-          # Only subtract cases verified from this run's physical JUnit.
-          if [[ '${{ needs.physical-tests.result }}' == success ]]; then
-            grep -Fxv -f .github/physical-tests.txt build/selected.txt > build/hosted.txt
-            mv build/hosted.txt build/selected.txt
-          fi
           echo "Running $(wc -l < build/selected.txt) tests with one CTest worker"
           ctest --test-dir build --parallel 1 --tests-from-file "$PWD/build/selected.txt" \
             --no-tests=error --output-on-failure --output-junit "$PWD/ctest.xml" 2>&1 | tee ctest.log
@@ -392,46 +189,6 @@ jobs:
             ctest.log
             ctest.xml
           retention-days: 7
-
-  frames:
-    name: Animal Well frames (PR)
-    needs: [build, publish-checks]
-    if: >-
-      !cancelled() && needs.build.result == 'success' &&
-      needs.build.outputs.physical == 'true'
-    runs-on: ps5-metal-m1
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      samples: ${{ steps.live.outputs.frames }}
-    steps:
-      - name: Measure the published CLI on the physical GPU
-        id: live
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: /usr/bin/python3 -I /opt/metal/client.py frames
-
-  baseline:
-    name: Animal Well frames (master)
-    needs: [build, frames]
-    if: >-
-      !cancelled() && needs.build.result == 'success' &&
-      needs.build.outputs.physical == 'true'
-    runs-on: ps5-metal-m1
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      samples: ${{ steps.live.outputs.frames }}
-    steps:
-      - name: Build the pinned master CLI and measure the same frames
-        id: live
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: /usr/bin/python3 -I /opt/metal/client.py baseline
 
   coverage:
     name: Line coverage
@@ -500,7 +257,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          ref: ${{ needs.build.outputs.physical == 'true' && github.event.pull_request.head.sha || github.sha }}
       - uses: actions/download-artifact@v8
         with:
           name: ps5-cli-macos-arm64.zip
@@ -519,10 +275,7 @@ jobs:
 
   native-benchmark:
     name: Static ARM64 (synthetic)
-    needs: [build, publish-checks]
-    if: >-
-      !cancelled() && needs.build.result == 'success' &&
-      (needs.build.outputs.physical != 'true' || needs.publish-checks.result == 'success')
+    needs: build
     runs-on: macos-26
     timeout-minutes: 25
     steps:
@@ -575,9 +328,9 @@ jobs:
           AW_TEMPORARY_URL: ${{ secrets.AW_TEMPORARY_URL }}
         run: python3 -IB .github/static_benchmark.py
 
-  report-physical:
-    name: Report M1
-    needs: [analysis, build, gui, physical-tests, metal, publish-checks, frames, baseline]
+  report-test:
+    name: Report tests
+    needs: [build, test]
     if: >-
       !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'master' &&
       github.repository == 'coma8765/gta5-port-macos' &&
@@ -590,9 +343,8 @@ jobs:
       contents: read
       pull-requests: write
     env:
-      PHYSICAL_TESTS: ${{ needs.physical-tests.outputs.results }}
-      FRAMES: ${{ needs.frames.outputs.samples }}
-      BASE_FRAMES: ${{ needs.baseline.outputs.samples }}
+      TESTS: ${{ needs.test.outputs.results }}
+      TEST_LOGS: ${{ needs.test.outputs.logs }}
     steps: &report-steps
       - uses: actions/checkout@v7
         with:
@@ -605,31 +357,9 @@ jobs:
           POST_REPORT: 'true'
         run: python3 -I .github/pr_report.py
 
-  report-test:
-    name: Report tests
-    needs: [build, physical-tests, test, frames, baseline, report-physical]
-    if: >-
-      !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'master' &&
-      github.repository == 'coma8765/gta5-port-macos' &&
-      github.actor == github.repository_owner && github.event.pull_request.user.login == github.repository_owner &&
-      github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    permissions:
-      actions: read
-      contents: read
-      pull-requests: write
-    env:
-      PHYSICAL_TESTS: ${{ needs.physical-tests.outputs.results }}
-      FRAMES: ${{ needs.frames.outputs.samples }}
-      BASE_FRAMES: ${{ needs.baseline.outputs.samples }}
-      TESTS: ${{ needs.test.outputs.results }}
-      TEST_LOGS: ${{ needs.test.outputs.logs }}
-    steps: *report-steps
-
   report-final:
     name: Report final
-    needs: [build, physical-tests, test, frames, baseline, report-test, coverage, benchmark, native-benchmark]
+    needs: [build, test, report-test, coverage, benchmark, native-benchmark]
     if: >-
       !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'master' &&
       github.repository == 'coma8765/gta5-port-macos' &&
@@ -642,9 +372,6 @@ jobs:
       contents: read
       pull-requests: write
     env:
-      PHYSICAL_TESTS: ${{ needs.physical-tests.outputs.results }}
-      FRAMES: ${{ needs.frames.outputs.samples }}
-      BASE_FRAMES: ${{ needs.baseline.outputs.samples }}
       TESTS: ${{ needs.test.outputs.results }}
       TEST_LOGS: ${{ needs.test.outputs.logs }}
       COVERAGE: ${{ needs.coverage.outputs.head }}

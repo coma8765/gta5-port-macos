@@ -169,6 +169,7 @@ public:
     std::span<const uint64_t> warm_sites() const;
     bool validate_generation(FexMemory&);
     bool admit(FexMemory&);
+    CallbackProof callback(const FexMemory&, CallbackTarget) const;
     // Limit reuse to proven data-only permission changes. Check each
     // image and keep the observation interval local to this executor.
     struct ImageWatch {

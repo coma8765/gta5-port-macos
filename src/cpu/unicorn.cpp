@@ -2993,6 +2993,35 @@ public:
     bool resident_thread(unsigned thread) const {
         return resident && thread < threads.size() && resident == threads[thread].saved.get();
     }
+#ifdef PS5_ARM_NATIVE_HEADER
+    // Only the paused owner can prove that removing intermediate trampoline
+    // writes and guest loads cannot publish or observe asynchronous work.
+    std::optional<uint32_t> bsearch_flags(unsigned thread, const Registers& r, uint64_t stub,
+                                          size_t stub_size, size_t body_size) const {
+        if (executing || !resident_thread(thread) || !shared_memory || retire || retirement_depth ||
+            retained || gpu_failure || uma_reads || shared_memory->has_gpu_fences() ||
+            shared_memory->has_gpu_aliases() || !checked.immutable_exec_range(stub, stub_size) ||
+            !checked.immutable_exec_range(r.r8, body_size) ||
+            !checked.ordinary_data(r.rsp - 32, 40, true) ||
+            !checked.ordinary_data(r.rdi, 4, false) ||
+            !checked.ordinary_data(r.rsi, r.rdx * r.rcx, false)) return {};
+        uint32_t flags{};
+        read_register(resident, UC_X86_REG_EFLAGS, &flags);
+        if (flags & 0x50100) return {}; // single step, resume or alignment checking
+        // Final ADD RSP,24 restores the positive, 8 mod 16 entry SP.
+        // Neither carry, signed overflow nor a low-nibble carry is possible.
+        return (flags & ~0x8d5u) | (__builtin_parity(unsigned(r.rsp & 255)) ? 0u : 4u);
+    }
+    void finish_bsearch(unsigned thread, uint64_t last, uint32_t flags) {
+        auto* context = threads.at(thread).saved.get();
+        write_register(context, UC_X86_REG_RSI, &last);
+        write_register(context, UC_X86_REG_EFLAGS, &flags);
+    }
+    arm_native::CallbackProof callback(arm_native::CallbackTarget target) const {
+        if (!admitted || !require_admission) return {};
+        return executor->callback(target);
+    }
+#endif
     bool arm_session_active() const {
         return admitted;
     }
@@ -3863,6 +3892,36 @@ std::vector<uint64_t> checkpoint_native(Engine& engine, ps5::checkpoint::Archive
     (void)ar;
 #endif
     throw std::runtime_error("checkpoint_native_owner");
+}
+
+arm_native::CallbackProof native_callback(const Engine& engine, arm_native::CallbackTarget target) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (auto* fex = dynamic_cast<const FexEngine*>(&engine)) return fex->callback(target);
+#else
+    (void)engine;
+    (void)target;
+#endif
+    return {};
+}
+
+std::optional<uint32_t> native_bsearch_flags(const Engine& engine, unsigned thread, const Registers& r,
+                                              uint64_t stub, size_t stub_size, size_t body_size) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (auto* fex = dynamic_cast<const FexEngine*>(&engine))
+        return fex->bsearch_flags(thread, r, stub, stub_size, body_size);
+#else
+    (void)engine; (void)thread; (void)r; (void)stub; (void)stub_size; (void)body_size;
+#endif
+    return {};
+}
+
+void finish_native_bsearch(Engine& engine, unsigned thread, uint64_t last, uint32_t flags) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    dynamic_cast<FexEngine&>(engine).finish_bsearch(thread, last, flags);
+#else
+    (void)engine; (void)thread; (void)last; (void)flags;
+    throw std::logic_error("unsupported_native_bsearch");
+#endif
 }
 
 void offer_comparison_resume(Engine& engine, unsigned thread, const Registers& r) {

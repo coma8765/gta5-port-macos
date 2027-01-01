@@ -142,6 +142,28 @@ def decoded_shape(shape, pc, instructions):
         offset += i.size
 
 
+def ordered_sites(sizes, targets):
+    """Validate all decoded intervals, including sites that did not lower."""
+    sites = sorted(sizes)
+    end = 0
+    for pc in sites:
+        if pc < end:
+            raise ValueError('overlapping instructions')
+        end = pc + sizes[pc]
+
+    # Disjoint intervals leave only the predecessor to check for targets
+    # that are not themselves decoded starts (including empty publications).
+    for target in targets:
+        if target in sizes:
+            continue
+        index = bisect_right(sites, target)
+        if index:
+            pc = sites[index - 1]
+            if target < pc + sizes[pc]:
+                raise ValueError('overlapping instructions')
+    return sites
+
+
 def inventory(rows, count, *, allow_empty=False, image=None, stats=None, instructions=None):
     checked = dict(ud2=0, cpuid=0)
     base, shapes = candidates(rows, count, image=image)
@@ -186,25 +208,28 @@ def inventory(rows, count, *, allow_empty=False, image=None, stats=None, instruc
                   not any(a.type == X86_OP_MEM and a.mem.base == X86_REG_RIP for a in i.operands)):
                 # Only straight-line, location-independent bodies are reusable.
                 bodies[i.bytes] = body
+    del shapes, bodies
     targets.update(observed)
-    if any(pc+j in sizes or pc+j in targets for pc, size in sizes.items() for j in range(1, size)):
-        raise ValueError('overlapping instructions')
+    sites = ordered_sites(sizes, targets)
     if stats is not None:
         stats.update(lowered=len(code), **checked,
                      unsupported=len(sizes)-len(code)-sum(checked.values()))
-    del sizes, targets, shapes, bodies
+    del sizes, targets
     if not code and not allow_empty:
         raise ValueError('no compilable entries')
     blocks = {}
     spans = []
     end = 0
-    for pc in sorted(code):
-        i = code[pc][0]
+    for pc in sites:
+        item = code.get(pc)
+        if item is None:
+            continue
+        i = item[0]
         if pc != end:
             spans.append((pc, bytearray()))
         if pc != end or pc in starts or len(block) == 64:
             block = blocks[pc] = []
-        block.append(code[pc])
+        block.append(item)
         spans[-1][1].extend(i.bytes)
         end = pc+i.size
     return blocks, spans, observed

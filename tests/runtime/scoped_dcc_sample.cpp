@@ -219,6 +219,55 @@ void split_samples(cpu::Engine& engine, services::ScopedMap& mappings,
     reject("stale_scoped_dcc_reservation",[&] { revoked.commit(); });
 }
 
+void rgba8_tests() {
+    // Color uses 128x128 tiles, while metadata uses 512x512 blocks.
+    auto extent = [&](unsigned w, unsigned h, size_t tiles, size_t blocks) {
+        const auto l = gpu::rgba8_dcc_layout(color,keys,w,h);
+        check(l.width == w && l.height == h && l.color.address == color && l.keys.address == keys);
+        check(l.color.bytes == tiles*65536 && l.keys.bytes == blocks*4096);
+        return l;
+    };
+    extent(1,1,1,1);
+    extent(512,512,16,1);
+    extent(513,513,25,4);
+    const auto l = extent(129,513,10,2);
+    reject("tiled_dimensions",[&] { gpu::rgba8_dcc_layout(color,keys,0,1); });
+    reject("tiled_alignment",[&] { gpu::rgba8_dcc_layout(color+256,keys,1,1); });
+    reject("invalid_dcc_range",[&] { gpu::rgba8_dcc_layout(color,keys+256,1,1); });
+    reject("invalid_dcc_range",[&] { gpu::rgba8_dcc_layout(color,color-4096,129,513); });
+    reject("buffer_overflow",[&] { gpu::rgba8_dcc_layout(color,(1ull<<48)-4096,129,513); });
+
+    std::vector<uint8_t> pixels(l.color.bytes), metadata(l.keys.bytes,0xff);
+    for (size_t i=0; i<pixels.size(); ++i) pixels[i] = uint8_t(i+i/256);
+    const auto original = pixels;
+    gpu::materialize_rgba8_dcc(l,pixels,metadata);
+    check(pixels == original);
+    // The last byte belongs to metadata padding and must still agree.
+    metadata.back() = 0;
+    reject("mixed_dcc_keys",[&] { gpu::materialize_rgba8_dcc(l,pixels,metadata); });
+    for (unsigned key : {0x20,0x01}) {
+        std::ranges::fill(metadata,key);
+        reject("unsupported_dcc_key",[&] { gpu::materialize_rgba8_dcc(l,pixels,metadata); });
+    }
+    std::ranges::fill(metadata,0x10);
+    const auto short_keys = std::span(metadata).first(l.color.bytes/256);
+    reject("invalid_dcc_snapshot",[&] { gpu::materialize_rgba8_dcc(l,pixels,short_keys); });
+    reject("invalid_dcc_snapshot",[&] { gpu::materialize_rgba8_dcc(l,std::span(pixels).subspan(256),metadata); });
+    auto forged = l;
+    forged.keys.bytes = short_keys.size();
+    reject("invalid_dcc_snapshot",[&] { gpu::materialize_rgba8_dcc(forged,pixels,short_keys); });
+    check(pixels == original);
+
+    gpu::materialize_rgba8_dcc(l,pixels,metadata);
+    for (size_t i=0; i<pixels.size(); ++i) check(pixels[i] == original[i/256*256+i%4]);
+    for (unsigned key : {0,0x40,0x80,0xc0}) {
+        std::ranges::fill(metadata,key);
+        gpu::materialize_rgba8_dcc(l,pixels,metadata);
+        for (size_t i=0; i<pixels.size(); ++i)
+            check(pixels[i] == ((key & (i%4 == 3 ? 0x40 : 0x80)) ? 255 : 0));
+    }
+}
+
 void layout_tests() {
     const auto l = scoped_dcc_sample_layout(image);
     check(l.width == 1024 && l.height == 1024 && l.color.address == color &&
@@ -269,6 +318,7 @@ void layout_tests() {
 
 int main() try {
     layout_tests();
+    rgba8_tests();
     auto engine = cpu::unicorn();
     constexpr uint64_t slot = 0x100000, base = color-65536;
     engine->map(slot,0x4000,6);

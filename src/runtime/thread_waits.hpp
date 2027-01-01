@@ -143,12 +143,24 @@ public:
     }
 
     void interrupt_wait(unsigned thread, auto&& prepare) {
-        const auto it = std::ranges::find_if(sleeping, [=](const Pending& p) { return p.event.thread == thread; });
-        if (it == sleeping.end() || handoff_child || interrupted.contains(thread) ||
-            address_timer(thread) != address_timers.end())
+        if (handoff_child || interrupted.contains(thread) || address_timer(thread) != address_timers.end())
             throw std::runtime_error("unsupported_guest_signal_target");
+        const auto target = [=](const Pending& p) { return p.event.thread == thread; };
+        if (const auto it = std::ranges::find_if(sleeping, target); it != sleeping.end()) {
+            prepare(it->event, it->caller);
+            start_interrupt(thread, it->event.exit.state.rsp);
+            return;
+        }
+        // A retryable import must stay out of wake() while its handler runs.
+        // Validate the binding first, then restore retry eligibility on return.
+        const auto it = std::ranges::find_if(waiting, target);
+        if (it == waiting.end()) throw std::runtime_error("unsupported_guest_signal_target");
         prepare(it->event, it->caller);
-        start_interrupt(thread, it->event.exit.state.rsp);
+        if (size_t(it - waiting.begin()) < retries) --retries;
+        sleeping.push_back(std::move(*it));
+        waiting.erase(it);
+        start_interrupt(thread, sleeping.back().event.exit.state.rsp);
+        interrupted.at(thread).notified = true;
     }
     void finish_interrupt(unsigned thread);
 

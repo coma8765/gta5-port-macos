@@ -1,4 +1,12 @@
-# Physical M1 Pro runner
+# Physical M1 Pro runner (inactive)
+
+[CI](../workflows/analysis.yml) runs Python unit tests on Ubuntu.
+The [hosted macOS workflow](../disabled-workflows/macos.yml) is paused.
+The `ENABLE_M1_CI` variable and the `metal-check`, `metal-photo` and
+`metal-video` labels no longer schedule work on the physical Mac.
+
+<details>
+<summary>Archived workflow and runner setup</summary>
 
 The macOS workflow builds same-repository owner PRs against master on the
 physical M1 Pro. The Mac independently verifies the open PR and active run,
@@ -146,3 +154,5 @@ gh api -X POST repos/coma8765/gta5-port-macos/actions/runners/registration-token
 
 Create the three labels above. Inspect `~/ps5-metal-ci/agent.log` and
 `errors.log` for failures. Start the Podman machine after reboot.
+
+</details>

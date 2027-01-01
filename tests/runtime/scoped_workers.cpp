@@ -1,4 +1,5 @@
 #include "scoped_schedule.hpp"
+#include "scoped_once.hpp"
 #include "runtime/service_index.hpp"
 #include "services/progression.hpp"
 #include "services/scoped_equeue.hpp"
@@ -17,6 +18,105 @@ using namespace ps5::runtime::live_profile;
 namespace {
 void check(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
+}
+
+// Run real RETs through the once trampoline. Two parked imports must retry
+// in order on both wakes, including the wake while the outer flag is busy.
+void once_waiters(bool changed) {
+    constexpr uint64_t text = 0x400000, data = text + page, stub = text + 256;
+    constexpr auto outer = text + 32, alternate = text + 64, inner = text + 96;
+    constexpr auto caller = text + 16, stop = ScopedOnce::stop(stub);
+    auto engine = cpu::unicorn();
+    engine->map(text, page, 5);
+    engine->map(data, page, 6);
+    engine->write(text, std::to_array<uint8_t>({0xcc, 0xc3}));
+    engine->write(caller, std::to_array<uint8_t>({0xcc}));
+    // Increment a target-specific counter and tail-call once on the next
+    // flag. Forward the argument so the nested body can record its own call.
+    auto body = [&](uint64_t pc, uint8_t counter) {
+        engine->write(pc, std::to_array<uint8_t>({
+            0xff,0x46,counter, 0x48,0x89,0xf7, 0x48,0x89,0xf2, 0xbe}));
+        engine->write(pc+10, std::bit_cast<std::array<uint8_t,4>>(uint32_t(inner)));
+        engine->write(pc+14, std::to_array<uint8_t>({0xcc,0xc3}));
+    };
+    body(outer, 4);
+    body(alternate, 8);
+    engine->write(inner, std::to_array<uint8_t>({0xff,0x46,12, 0xb8,1,0,0,0, 0xc3}));
+    ScopedOnce once;
+    once.install(*engine, stub);
+    loader::Mapping image{};
+    image.bias = text;
+    image.module.segments = {{0, 0, 128, page, 5}};
+    auto executable = [&](uint64_t pc) { return ScopedThreadExit::executable(image, pc); };
+    auto& memory = engine->memory();
+    auto word = [&](uint64_t address) {
+        uint32_t value{};
+        check(services::scoped_io::get(memory, address, value), "once read");
+        return value;
+    };
+    std::array<unsigned, 3> ids{};
+    for (unsigned i = 0; i < ids.size(); ++i) {
+        cpu::Registers r{.rip=text, .rsp=data+page-8-i*512, .fs=data+64*(i+1),
+                         .rdi=data, .rsi=changed && !i ? alternate : outer, .rdx=data+4};
+        check(services::scoped_io::put(memory, r.rsp, caller), "once caller");
+        ids[i] = engine->create(r);
+    }
+    runtime::Session session(*engine, ids, 64, 32, std::chrono::steady_clock::now()+std::chrono::seconds(2));
+    std::atomic_bool cancel{};
+    session.bind_cancellation(cancel);
+    auto& waits = session.waits;
+    const auto nested = (changed ? alternate : outer) + 14;
+    const std::array traps{runtime::Trap{text,text+1}, runtime::Trap{caller,caller+1},
+                           runtime::Trap{nested,nested+1}, runtime::Trap{stop,stop+1}};
+    auto next = [&](unsigned i, uint64_t pc) {
+        auto event = waits.next(traps);
+        check(event.thread == ids[i] && event.exit.trap_pc == pc && event.exit.state.fs == data+64*(i+1),
+              "once wake order or TLS");
+        return event;
+    };
+    auto start = [&](const runtime::Event& e, uint64_t link) {
+        waits.validate(link);
+        return once.begin(*engine, e.thread, e.exit.state, link, data, data+page, stub, executable);
+    };
+    check(start(next(0, text), caller), "once owner");
+    auto park = [&](bool retry) {
+        for (unsigned i : {1, 2}) {
+            auto event = next(i, text);
+            check(waits.resumed() == retry, "once replay");
+            try {
+                start(event, caller);
+                throw std::runtime_error("once contender entered");
+            } catch (const std::runtime_error& error) {
+                check(std::string_view(error.what()) == "scoped_lock_wait", "once contention");
+            }
+            waits.park(event, caller);
+        }
+    };
+    park(false);
+    check(start(next(0, nested), stub+15), "nested once");
+    for (bool outer_return : {false, true}) {
+        auto event = next(0, stop);
+        check(!word(data) && word(data+4) == outer_return, "early once publication");
+        check(once.resume(*engine, ids[0], event.exit.state, data, data+page) == 1 &&
+              once.active() != outer_return, "once completion");
+        waits.wake();
+        if (!outer_return) park(true);
+    }
+    cancel = true;
+    try {
+        waits.next(traps);
+        throw std::runtime_error("cancelled once retry");
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()) == "cancelled", "once cancellation");
+    }
+    cancel = false;
+    for (unsigned i : {1, 2}) {
+        check(!start(next(i, text), caller) && waits.resumed(), "published once reentered");
+        engine->set_rax(ids[i], 1);
+    }
+    for (unsigned i : {0, 1, 2}) check(next(i, caller).exit.state.rax == 1, "once result");
+    check(word(data) == 1 && word(data+4) == 1 && word(data+8) == !changed &&
+          word(data+12) == changed && word(data+16) == 1, "once guest effects");
 }
 
 void address_waits() {
@@ -226,6 +326,8 @@ void scaled_timer() {
 }
 
 int main() try {
+    once_waiters(false);
+    once_waiters(true);
     address_waits();
     timed_address_waits();
     scaled_timer();
@@ -559,10 +661,20 @@ int main() try {
           schedule.select(child).error_slot == data + 324 && !read(result) && read(child_arg) == seed,
           "parked parent advanced");
     auto& pending_exits = schedule.select(child).exits;
-    add(pending_exits, a);
+    constexpr auto older = data + 1088, newer = older + 8;
+    add(pending_exits, older);
+    add(pending_exits, newer);
     expect([&] { schedule.finish(child.thread, child.exit.state.rax); }, "worker_destructors_pending");
     check(begin(pending_exits, third, child.exit.state), "joined worker exit callback");
-    const auto saved_result = step(pending_exits, third, a);
+    check(!step(pending_exits, third, newer) && !read(older) && !read(result),
+          "join or older destructor ran early");
+    expect_cancel();
+    expect([&] { pending_exits.checkpoint(archive); }, "checkpoint_pending_thread_exit");
+    expect([&] { schedule.finish(child.thread, child_arg); }, "worker_destructors_pending");
+    check(read(third.fs - 8) == newer && !read(older) && !read(result), "interrupted exit changed TLS or join");
+    const auto saved_result = step(pending_exits, third, older);
+    check(!pending_exits.active() && !pending_exits.size() && read(newer) == seed &&
+          !begin(pending_exits, third, child.exit.state), "joined destructor repeated");
     check(saved_result == child_arg && !read(result), "early worker result publication");
     schedule.finish(child.thread, *saved_result);
     check(schedule.detach(third.fs) == 22, "detach stole completed result from joiner");

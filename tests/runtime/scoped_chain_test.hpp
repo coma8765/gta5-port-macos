@@ -147,7 +147,7 @@ void test_chain_geometry(auto dispatch) {
     for (unsigned type:{0x400u,0x401u,0x402u}) {
         index.type=type;
         const auto range=select();
-        check(range.ids==std::vector<W>{1,3,2,4,6,5});
+        check(range.indexed && range.ids==std::vector<W>{1,3,2,4,6,5});
         draw=resolve(range.first,range.count);
         draw.ids=range.ids;
         image.pixels=original;
@@ -177,6 +177,64 @@ void test_chain_geometry(auto dispatch) {
     args[0]=0;
     check(!select().count);
 
+    // DRAW_INDEX_2 supplies its own window without rebinding INDEX_BASE
+    // or INDEX_BUFFER_SIZE. Only the six selected elements may be read.
+    std::array<W,6> direct{0xc0042700,9,lo(buffer),hi(buffer),6,0};
+    std::array<W,6> elements{0,2,1,3,5,4};
+    index.capacity=2;
+    ScopedChainState state;
+    state.uc[0x242]=4;
+    state.instances=1;
+    reads=0;
+    auto select_direct=[&](size_t length=6) {
+        ChainDrawPackets packets{std::span(direct).first(length),0,index,1};
+        return reduce_chain_draw(state,registers,packets,[&](uint64_t at,size_t n) {
+            ++reads;
+            const auto width=std::array{2u,4u,1u}.at(index.type-0x400);
+            check(at==buffer && n==width*elements.size());
+            std::vector<uint8_t> data(n);
+            for (size_t i=0;i<elements.size();++i)
+                std::memcpy(data.data()+i*width,&elements[i],width);
+            return data;
+        },valid);
+    };
+    for (W type:{0x400u,0x401u,0x402u}) {
+        index.type=type;
+        const auto range=select_direct();
+        check(range.indexed && range.count==6 && range.ids==std::vector<W>{1,3,2,4,6,5});
+        check(state.indices.base==index.base && state.indices.capacity==2 && state.indices.type==type);
+    }
+    state.indices.type=state.uc[0x243]=index.type=0;
+    reject(select_direct);
+    index.type=0x440;
+    reject(select_direct);
+    index.type=0x401;
+    reject([&]{select_direct(5);});
+    for (auto [field,value]:std::array<std::array<W,2>,5>{{
+            {0,0xc0042701},{1,5},{2,lo(buffer)+2},{3,0x10000},{5,0x20}}}) {
+        const auto saved=direct[field];
+        direct[field]=value;
+        reject(select_direct);
+        direct[field]=saved;
+    }
+    state.instances=2;
+    reject(select_direct);
+    state.instances=1;
+    state.uc[0x24b]=1;
+    reject(select_direct);
+    state.uc[0x24b]=0;
+    state.uc[0x242]=2;
+    reject(select_direct);
+    state.uc[0x242]=4;
+    check(reads==3);
+    index.type=0x400;
+    elements.back()=0x1234;
+    check(select_direct().ids.back()==0x1235);
+    index.type=0x401;
+    elements.back()=UINT32_MAX;
+    reject(select_direct);
+    check(reads==5);
+
     // Disabled draw-ID and SGPR destinations permit ordered concatenation
     // of complete triples even when the argument stride includes padding.
     std::array<W,16> multi{0xc0017904,0x342,0xc6000008,
@@ -190,7 +248,8 @@ void test_chain_geometry(auto dispatch) {
     };
     // Even with different recorded startVertex values, both primitives
     // begin at GE_INDX_OFFSET when their SGPR destinations are disabled.
-    check(automatic().ids==std::vector<W>{7,8,9,7,8,9});
+    const auto repeated=automatic();
+    check(!repeated.indexed && repeated.ids==std::vector<W>{7,8,9,7,8,9});
     multi[5]=multi[6]=multi[7]=0;
     check(automatic().ids==std::vector<W>{7,8,9,7,8,9});
     multi[9]=4; // no count-address flag
@@ -299,8 +358,8 @@ void test_chain_rectangles() {
         0xc8090001,0xc80d0101,0xc8110201,0xc8150301,
         0x10040508,0x10060709,0x1008090a,0x100a0b0b,
         0x5e000702,0x5e020b04,0xf8001c0f,0x100,0xbf810000};
-    const auto surface=gpu::rgba_tiles(0x800000,8,4);
-    const std::array<W,8> descriptor{0x9000,0x03800000,32|(2<<14),0x91b00fac,0,0x700000,0,0};
+    auto surface=gpu::rgba_tiles(0x800000,8,4);
+    std::array<W,8> descriptor{0x9000,0x03800000,32|(2<<14),0x91b00fac,0,0x700000,0,0};
     const auto image=gpu::tiled_image_geometry(descriptor);
     std::map<W,W> cx{{0x1b3,2},{0x1b4,2},{0x1c2,1},{0x204,0x80000},
                      {0x205,0x1000248},{0x1e0,0x20010001}};
@@ -320,9 +379,9 @@ void test_chain_rectangles() {
     unsigned samples=0,writes=0;
     auto input=[&](uint64_t at,size_t n) -> std::span<const uint8_t> {
         scratch.assign(n,255);
-        if (at==image.address) {
-            check(n==image.size);
+        if (at>=0x800000) {
             ++samples;
+            check(at==image.address && n==image.size);
         } else if (at==0x30000) {
             check(n==sizeof(descriptor));
             std::memcpy(scratch.data(),descriptor.data(),n);
@@ -334,10 +393,11 @@ void test_chain_rectangles() {
         }
         return scratch;
     };
+    ScopedChainState sources;
     auto execute=[&] {
         stage_chain_effect(cx,draw,std::bit_cast<std::array<uint8_t,sizeof(vs)>>(vs),
             std::bit_cast<std::array<uint8_t,sizeof(ps)>>(ps),input,surface,
-            [&](bool){++writes;return std::span(pixels);},nullptr);
+            [&](bool){++writes;return std::span(pixels);},nullptr,sources);
     };
     draw.vertex[2]=6;
     try { execute(); throw std::logic_error("short_vertex_buffer_accepted"); }
@@ -361,6 +421,58 @@ void test_chain_rectangles() {
     catch (const std::runtime_error& e) {
         check(e.what()==std::string_view("unsupported_scoped_chain_effect") && writes==4 && samples==2);
     }
+
+    // A DCC descriptor can only borrow the matching expanded attachment.
+    cx[0x1b3]=2;
+    samples=writes=0;
+    constexpr uint64_t keys=0xa03000;
+    descriptor[6]=0x6b0000 | (W(keys>>8)<<24);
+    descriptor[7]=W(keys>>16);
+    try { gpu::tiled_image_geometry(descriptor); throw std::logic_error("accepted_standalone_dcc"); }
+    catch (const gpu::Error& e) { check(std::string_view(e.reason)=="unsupported_tiled_image"); }
+    auto reject=[&] {
+        try { execute(); throw std::logic_error("accepted_invalid_chain_texture"); }
+        catch (const gpu::Error&) {}
+        catch (const std::runtime_error&) {}
+        check(!samples && !writes && pixels==expected);
+    };
+    reject(); // Missing producer.
+    auto& prior=sources.images[image.address];
+    prior.surface=image;
+    prior.dcc_keys=keys;
+    prior.pixels.resize(image.size-1);
+    reject();
+    prior.pixels.resize(image.size);
+    prior.dcc_keys=0;
+    reject(); // An uncompressed attachment is not a DCC producer.
+    prior.dcc_keys=keys;
+    for (auto [word,bit] : std::array<std::pair<W,W>,4>{{
+            {0,0x200}, {6,0x10000000}, {6,0x10000}, {2,1}}}) {
+        // Wrong color, wrong metadata, bad DCC flags, different width with identical padding.
+        descriptor[word]^=bit;
+        reject();
+        descriptor[word]^=bit;
+    }
+    const auto target=surface.address;
+    surface.address=image.address;
+    reject();
+    surface.address=keys & ~uint64_t{65535};
+    reject(); // Feedback through the metadata plane.
+    surface.address=target;
+    try { sources.read(target,image.address,image.size,input); throw std::logic_error("accepted_raw_dcc"); }
+    catch (const std::runtime_error& e) { check(std::string_view(e.what())=="scoped_chain_input_alias"); }
+
+    // UV zero wraps to four corners, including the second 128-pixel tile.
+    const std::array<uint8_t,4> texel{64,128,192,255};
+    for (W y : {0u,image.height-1}) for (W x : {0u,image.width-1})
+        std::ranges::copy(texel,prior.pixels.begin()+gpu::guest_surface_offset(image,x,y));
+    std::ranges::fill(pixels,0xa5);
+    execute();
+    for (W y=0;y<4;++y) for (W x=0;x<8;++x) {
+        const auto channel=x<4 ? 0 : 1;
+        expected[gpu::guest_surface_offset(surface,x,y)+channel]=texel[channel];
+    }
+    check(!samples && writes==2 && pixels==expected);
 }
 
 void test_chain_forwarding() {
@@ -500,7 +612,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
         cx.insert({{0x318,W(surface.address>>8)},{0x390,0},{0x3b0,(15<<14)|15},
                    {0x31c,0x8028},{0x31e,0x48},{0x3b8,0x4dc6c000},{0x8e,15},{0x8f,15},
                    {0x206,0x43f},{0x1c5,4},{0x203,0x10},{0x204,0x80000}});
-        for (W key : {0x31b,0x31d,0x31f,0x321,0x398,0x3a0,0x323,0x324,0x325,0x200,0x205})
+        for (W key : {0x31b,0x31d,0x31f,0x321,0x398,0x3a0,0x323,0x324,0x325,0x3a8,0x200,0x205})
             cx[key]=0;
         constexpr auto context=base+0x2000, shader=base+0x2800;
         auto table=[&](uint64_t at,const auto& bank) {
@@ -517,14 +629,14 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
             0xc0017900,0x242,4,0xc0002f00,1,0xc0012d00,6,2,
             0xc004105c,5,1,1,0,0,
             0xc0064900,0x528,0x20010000,lo(labels+8),hi(labels+8),8,0,0};
-        store(child,packets);
-        const auto target=jump(child,packets.size());
         auto pixels=[&] {
             std::vector<uint8_t> data(surface.size);
             engine.read(surface.address,data);
             return data;
         };
-        auto render=[&] {
+        auto render=[&](const auto& stream) {
+            store(child,stream);
+            const auto target=jump(child,stream.size());
             table(shader,sh);
             auto capture=submit(std::array<W,7>{0xc0017900,0x24a,1,target[0],target[1],target[2],target[3]});
             check(scoped_queue_work(capture,false)==ScopedQueueWork::chain);
@@ -544,7 +656,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
         };
         store(labels,std::array<uint64_t,2>{});
         ++sh[8]; // unregistered pixel program after a staged release
-        try { render(); throw std::logic_error("accepted_unregistered_chain_program"); }
+        try { render(packets); throw std::logic_error("accepted_unregistered_chain_program"); }
         catch (const std::runtime_error& e) {
             check(e.what()==std::string_view("unverified_scoped_chain_shader"));
         }
@@ -555,8 +667,60 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
         };
         check(signals()==std::array<uint64_t,2>{} && pixels()==original);
         --sh[8];
-        render();
+        render(packets);
         check(signals()==std::array<uint64_t,2>{9,8} && pixels()==expected);
+
+        // Replace DRAW_INDEX_AUTO with SET_UCONFIG_REG_INDEX and DRAW_INDEX_2.
+        // The parent still contributes GE_INDX_OFFSET=1 to both faces.
+        constexpr auto indices=base+guest_page-12;
+        store(indices,std::array<uint16_t,6>{0,2,1,3,5,4});
+        std::array<W,46> indexed{};
+        auto next=std::copy_n(packets.begin(),23,indexed.begin());
+        next=std::ranges::copy(std::array<W,9>{0xc0017a00,0x20000243,0x400,
+            0xc0042700,9,lo(indices),hi(indices),6,0},next).out;
+        std::copy(packets.begin()+26,packets.end(),next);
+        engine.write(surface.address,original);
+        store(labels,std::array<uint64_t,2>{});
+        render(indexed);
+        check(signals()==std::array<uint64_t,2>{9,8} && pixels()==expected);
+        engine.write(surface.address,original);
+        store(labels,std::array<uint64_t,2>{});
+        auto reject_direct=[&](size_t field,W bad,std::string_view reason) {
+            auto invalid=indexed;
+            invalid[field]=bad;
+            try { render(invalid); throw std::logic_error("accepted_invalid_draw_index_2"); }
+            catch (const std::runtime_error& e) { if (e.what()!=reason) throw; }
+            check(signals()==std::array<uint64_t,2>{} && pixels()==original);
+        };
+        reject_direct(26,0xc0032700,"invalid_scoped_chain");
+        reject_direct(26,0xc0042701,"unsupported_scoped_submission");
+        reject_direct(22,2,"unsupported_scoped_chain_draw"); // after a staged release
+        reject_direct(28,lo(base+guest_page),"invalid_scoped_draw_input");
+
+        // The same draw over a DCC clear must keep the packed alpha
+        // outside the scissor and publish expanded metadata with color.
+        const auto keys=surface.address+surface.size;
+        store(slot,keys);
+        check(!maps.map(engine,{.rdi=slot,.rsi=guest_page,.rdx=0x32,.rcx=0x10,.r8=guest_page+surface.size},all,all));
+        store(slot,base);
+        cx[0x31c]=0x10008028;
+        cx[0x31e]=0x180028;
+        cx[0x325]=W(keys>>8);
+        table(context,cx);
+        auto rerun=[&] {
+            engine.write(surface.address,original);
+            engine.write(keys,std::vector<uint8_t>(4096,0x40));
+            store(labels,std::array<uint64_t,2>{});
+            render(packets);
+        };
+        rerun();
+        auto cleared=expected;
+        for (size_t i=0;i<cleared.size();++i)
+            if (cleared[i]==original[i]) cleared[i]=i%4==3 ? 0xff : 0;
+        std::vector<uint8_t> metadata(4096);
+        engine.read(keys,metadata);
+        check(signals()==std::array<uint64_t,2>{9,8} && pixels()==cleared);
+        check(std::ranges::all_of(metadata,[](auto v) { return v==0xff; }));
     });
 
     // Inherit SET_BASE and GE_INDX_OFFSET, then override both in the child.
@@ -912,7 +1076,51 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     words[133]=0x52b;
     words[155]=0x82000000;
     append({0xc0027600,0x8c,5,6,0xc0012d00,3,2});
-    append({0xc0001000,0,0xc0005900,0,0xc0023f00,0,0,0x2f300000});
+    // Only plain padding may separate the final draw from the patchable tail.
+    auto padded=[&](std::initializer_list<uint32_t> padding, std::string_view error={}, uint32_t flags=0) {
+        auto packets=words;
+        packets.insert(packets.end(),padding);
+        packets.insert(packets.end(),{0xc0005900,flags,0xc0023f00,0,0,0x2f300000});
+        auto head=parent;
+        head.back()=0x2f300000|uint32_t(packets.size());
+        engine.write(child,{reinterpret_cast<const uint8_t*>(packets.data()),packets.size()*4});
+        if (error=="invalid_scoped_chain") return reject(head);
+        auto capture=submit(head);
+        const auto linked=resolve(capture);
+        check(linked.rewind==child+4*(words.size()+padding.size()) &&
+              !scoped_rewind_ready(engine,mappings,linked,capture));
+        if (error==unsupported) return check_failure(capture,linked);
+        store(labels+8,uint64_t{});
+        ScopedWriteSet writes(engine,mappings,capture,descriptor);
+        auto before=snapshot();
+        unsigned draws=0;
+        const auto frame=stage_scoped_chain(capture,linked,writes,[]{return tick+2;},
+            [&](auto,auto&,uint32_t,uint32_t) { ++draws; });
+        check(draws==2 && !frame.handle && frame.sync.releases==5 && snapshot()==before);
+        if (!error.empty()) {
+            store(linked.rewind-4,1u); // Padding is part of the command snapshot.
+            before=snapshot();
+            try { writes.commit(); throw std::logic_error("accepted_stale_padding"); }
+            catch (const std::runtime_error& e) { check(error==e.what() && snapshot()==before); }
+            return;
+        }
+        writes.commit();
+        engine.read(labels,bytes);
+        check(std::bit_cast<std::array<uint64_t,6>>(bytes)[1]==tick+2);
+    };
+    padded({0xffff1000});
+    padded({0xc0001000,0});
+    padded({0xc0011000,0,0});
+    padded({0xc0001000,0,0xc0021000,0,0,0});
+    padded({0xc0021000,0,0,0},"stale_scoped_commands");
+    padded({0xc0021000,0,0,1},unsupported);
+    padded({0xc0021001,0,0,0},unsupported);
+    padded({0xc0021024,0,0,0},unsupported);
+    padded({0xc0021018,5,1,0},unsupported);
+    padded({0xc0021000,0,0,0,0xc0012d00,3,2},unsupported);
+    padded({0xc0031000,0,0,0},"invalid_scoped_chain"); // Length consumes REWIND.
+    padded({0xc0021000,0,0,0},"invalid_scoped_chain",1);
+    append({0xc0021000,0,0,0,0xc0005900,0,0xc0023f00,0,0,0x2f300000});
     auto next_parent=parent;
     next_parent.back()=0x2f300000|uint32_t(words.size());
     auto pending=submit(next_parent);

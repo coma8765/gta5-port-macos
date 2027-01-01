@@ -41,8 +41,12 @@ def cases():
     yield 'pixel-index-unaligned', pixel(*XY, read[0] | 2, read[1], VM), 'BufferLoadDword'
     yield 'pixel-index-soffset', pixel(*XY, read[0], read[1] | 0x01000000, VM), 'BufferLoadDword'
     yield 'pixel-overwrite', pixel(*XY, *read, 0x7E000280, VM), 'VMovB32'
+    # vmcnt(1) frees the earlier buffer destination, but the newer image
+    # result must remain pending. Both families share VM_CNT.
     yield 'pixel-mixed-partial', pixel(*XY, *read, image[0], 0x604, VM | 1,
-                                       0x7E100300, VM), 'VMovB32'
+                                       0x7E100300, VM), None
+    yield 'pixel-mixed-newest', pixel(*XY, *read, image[0], 0x604, VM | 1,
+                                      0x7E100306, VM), 'VMovB32'
     yield 'primitive-mask', primitive(*XY, image[0], 0x20004, VM, result=0x01000100), None
     for name, op, width in [('x', 0, 1), ('xyzw', 3, 4), ('one', 12, 1),
                             ('two', 13, 2), ('three', 15, 3), ('four', 14, 4)]:

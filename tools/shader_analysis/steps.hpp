@@ -1,6 +1,7 @@
 #pragma once
 // Private diagnostic stream. No literals, program addresses, shader source or memory bytes.
 // Keep the real lowering and both IR passes independent of this approximation.
+#include "offline_commands.hpp"
 #include "gpu/submission.hpp"
 #include <algorithm>
 #include <string_view>
@@ -12,6 +13,8 @@ using K = RdnaOperandKind;
 using F = RdnaInstructionFamily;
 using O = RdnaOpcode;
 
+std::string indexed_plan(const ps5::gpu::SubmissionCapture& capture);
+
 // Keep a command-stream failure separate from independent shader decoding.
 // A successful reduction here does not establish a particular shader binding.
 inline void check_submission() {
@@ -19,18 +22,15 @@ inline void check_submission() {
     std::vector<uint8_t> bytes(max_submission_bytes+1);
     std::cin.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
     bytes.resize(std::cin.gcount());
+    std::string plan;
     try {
         const auto capture = decode_submission(bytes);
+        plan = indexed_plan(capture);
         const auto& commands = capture.commands;
         if (commands.words.empty()) throw std::runtime_error("empty submission");
         std::vector<Snapshot> snapshots;
         for (const auto& r : capture.resources) snapshots.push_back({r.address, r.bytes});
-        CommandReducer reducer;
-        const Submission input{commands.words, snapshots};
-        const auto first = commands.words.front();
-        const auto events = first == 0xc0001200 || first == 0xc004105c
-            ? reducer.reduce_frame(input, commands.address, FramePolicy::generic).events
-            : reducer.reduce_ordered(input, commands.address, DrawSupport::mixed);
+        const auto events = OfflineCommands(commands, snapshots).reduce(FramePolicy::generic);
         size_t draws = 0;
         for (const auto& item : events)
             if (const auto* event = std::get_if<CommandEvent>(&item); event && event->is_reduced_draw())
@@ -39,6 +39,7 @@ inline void check_submission() {
     } catch (const Error& error) {
         std::cout << "blocked\t" << error.offset << '\t' << clean(error.reason) << '\n';
     }
+    if (!plan.empty()) std::cout << plan << '\n';
 }
 
 struct Registers {
