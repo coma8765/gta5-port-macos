@@ -169,12 +169,12 @@ static_assert(rdna_cube(0xff7fffffu, 0u, 0u, 3) == 0xff800000u);
 using uint = unsigned;
 template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
 """
-        def expect(program, result, declarations=""):
+        def expect(program, result, declarations="", loops=1):
             text = self.probe([*program, pixel.FULL, 0])
             body = re.search(r"    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),",
                              text, re.S)
             self.assertIsNotNone(body)
-            self.assertEqual(body[1].count("for (;;)"), 1)
+            self.assertEqual(body[1].count("for (;;)"), loops)
             return f"static_assert([] {{ {declarations}\n{body[1]}return {body[2]};}}() == {result}u);\n"
         inc, add = 0x810a810a, 0x4a000081
         for count in (0, 1, 5, 1200):
@@ -224,6 +224,55 @@ constexpr int state0 = 0;
             bad = sampled.copy()
             bad[index] = word
             self.probe([*bad, pixel.FULL, 0], reject=stop)
+        # Both scalar arms run a finite post-test loop. Each iteration
+        # samples the old coordinate, advances it, then samples again.
+        # Overwrite the outer induction register after saving its value.
+        def arm(count, extra=()):
+            body = [0xbe9e0381, *extra,
+                    0xf09c0108, 0x00400804, 0x060a0af2,
+                    0xf09c0108, 0x00400904, 0xbf8c3f71, 0x06001100,
+                    0xbf8c3f70, 0x06001300, 0x81158115, 0xb3950000 | count]
+            return [0xbe950380, *body, 0xbf850000 | (-(len(body)+1) & 65535)]
+
+        def nested(left, right, trips, choice):
+            header = [*sdwa(13, 128, 20, 0x86860000), 0xbe9f031e,
+                      0xbf860001 + len(left), *left, 0xbf820000 + len(right),
+                      *right, 0x811e811f, 0xb39f0000 | (trips-1)]
+            return [ZERO, 0x7e080280, 0x7e0a0280, 0xbe9e0380, *scalar(20, choice << 30),
+                    *header, 0xbf850000 | (-(len(header)+1) & 65535)]
+
+        controls += """
+constexpr bool rdna_compare(uint a, uint b, uint op) { return op == 13 && a != b; }
+"""
+        for trips in (1, 3):
+            for choice in (0, 1):
+                total = coord = 0
+                for _ in range(trips):
+                    for _ in range(1 if choice else 3):
+                        total += coord
+                        coord += 1
+                        total += coord
+                expected, = struct.unpack('<I', struct.pack('<f', float(total)))
+                program = nested(arm(1), arm(3), trips, choice)
+                controls += expect(program, expected, loops=3)
+                coordinate, = struct.unpack('<I', struct.pack('<f', float(coord)))
+                controls += expect([*program, 0x7e000305], coordinate, loops=3)
+                controls += expect([*program, 0x7e00021f], trips-1, loops=3)
+        subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
+                       input=controls, text=True, check=True)
+        # Corrupt the saved counter, sampler, image or inner counter.
+        for extra in ([0xbe9f0380], [0xbe880380], [0xbe800380], [0xbe950380]):
+            self.probe([*nested(arm(1, extra), arm(3), 2, 1), pixel.FULL, 0], reject='at byte')
+        # Implicit derivatives, late waits, negative bound and a latch
+        # skipping the first instruction all fall outside the proof.
+        for index, word in ((2, 0xf0800108), (7, 0xbf8c3f72), (9, 0xbf8c3f71),
+                            (-2, 0xb395ffff), (-1, arm(1)[-1] + 1)):
+            bad = arm(1)
+            bad[index] = word
+            self.probe([*nested(bad, arm(3), 2, 1), pixel.FULL, 0], reject='at byte')
+        broken = nested(arm(1), arm(3), 2, 1)
+        broken[-2] = 0xb39fffff
+        self.probe([*broken, pixel.FULL, 0], reject='at byte')
         # A mask selected in an iteration is usable before the back edge.
         # It is deliberately unavailable after the last iteration.
         mask = [0xbe8a0380, ZERO, 0x876a830a, inc, 0xbf066a81, 0x858c807e,
