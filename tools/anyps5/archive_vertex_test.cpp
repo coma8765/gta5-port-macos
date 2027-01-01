@@ -502,6 +502,79 @@ void vcc_paired_reads() {
         bad("missing_range");
         memory[index].data = view;
     }
+    {
+        // Fallthrough overwrites its index, the alternate uses a distinct
+        // destination. Both resolve the same table entry in this draw.
+        auto indexed = code;
+        indexed[54] = 0x7e0e0f06; // v7 = uint(v6)
+        indexed.insert(indexed.begin()+55,{0xe0002000,0x80070507,0xbf8c3f70});
+        indexed[40] += 3;
+        indexed[39] = 0x7e0a0f06; // v5 = uint(v6)
+        indexed.insert(indexed.begin()+40,{0xe0002000,0x80040505,0xbf8c3f70});
+        indexed[25] += 3;
+        const auto vs = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(indexed));
+        if (vs.buffers.size() != 1 || vs.buffers.front().descriptor != DescriptorRef{3,0})
+            throw std::runtime_error("wrong paired indexed view");
+        for (auto part : {"uint(as_type<float>(r0))", "uint(as_type<float>(r2))",
+                          "(rdna_compare(0u, b1[0], 13u)) && r1 < shape0.y ? data0[r1 * shape0.x + 0u] : 0u",
+                          "(!(rdna_compare(0u, b1[0], 13u))) && r3 < shape0.y ? data0[r3 * shape0.x + 0u] : 0u",
+                          "(!(rdna_compare(0u, b1[0], 13u))) ? word232_0 : word160_0"})
+            if (!vs.source.contains(part)) throw std::runtime_error(part);
+
+        std::array<Word,4> desc{};
+        std::array<uint8_t,32> storage{};
+        std::vector<Snapshot> ranges(std::begin(memory),std::end(memory));
+        ranges[3].data = bytes(desc);
+        auto view = [&] {
+            const auto bound = archive_graphics::bind(vs.reads,users,ranges);
+            const auto& req = vs.buffers.front();
+            return indexed_view(req,descriptor<4>(req.descriptor,vs.reads,bound,users),ranges);
+        };
+        auto invalid = [&](std::string_view why) {
+            try { (void)view(); }
+            catch (const Error& e) { if (e.reason == why) return; throw; }
+            throw std::runtime_error("accepted bad paired indexed view");
+        };
+        auto gate = test;
+        ranges[1].data = bytes(gate);
+        for (bool take : {false,true}) {
+            gate[0] = take ? 0 : 1;
+            ranges[6].address = take ? 0x3060 : 0x30a0;
+            desc = take ? std::array<Word,4>{0x5000,16u<<16,2,0x4dfac} :
+                          std::array<Word,4>{0x4000,4u<<16,8,0x14204};
+            invalid("missing_range");
+            ranges.push_back({desc[0],storage});
+            const auto live = view();
+            if (live.address != desc[0] || live.stride != desc[1] >> 16 || live.records != desc[2] ||
+                live.bytes.data() != storage.data()) throw std::runtime_error("stale paired view");
+            ranges.back().data = bytes(storage).first(31);
+            invalid("missing_range");
+            ranges.back().data = storage;
+            ranges.push_back({desc[0],storage});
+            invalid("overlapping_snapshot");
+            ranges.pop_back();
+            desc[3] = 0;
+            invalid("unsupported_buffer_control");
+            desc[3] = 0x4dfac;
+            desc[1] = 4u<<16;
+            invalid("buffer_bounds");
+            ranges.pop_back();
+        }
+        for (unsigned n : {40u,58u}) {
+            reject(indexed,n,4); // immediate offset
+            reject(indexed,n,0x1000); // OFFEN
+            reject(indexed,n+1,1); // stale index
+            reject(indexed,n+1,1u<<16); // different descriptor
+            reject(indexed,n+1,1u<<24); // nonzero SOFFSET
+            reject(indexed,n+2,1); // VM still pending
+        }
+        reject(indexed,49,0x100); // alternate table still pending
+        reject(indexed,48,16); // different alternate table range
+        auto skipped = indexed;
+        skipped.erase(skipped.begin()+57,skipped.begin()+61);
+        skipped[43] -= 4;
+        reject(skipped,40,0); // no matching fetch on the other route
+    }
     data[2] = 11;
     bad("buffer_bounds");
     users = {0xfffffff4u,0xffffu};
