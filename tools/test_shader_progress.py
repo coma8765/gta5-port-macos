@@ -890,6 +890,71 @@ def fixtures(probe, tmp):
                      dict(status='reduced', draws=0) if valid else
                      dict(status='blocked', reason='unsupported_sync', word=len(prefix)), resources)
 
+    # The first dispatch owns the prelaunch cache pair. Give the second
+    # different program, user values and dimensions to expose stale snapshots.
+    context = [(reg, i + 1) for i, reg in enumerate(
+        [16, 17, 18, 19, 20, 21, 26, 27, 28, 29, 30, 2, 5, 7, 11, 10])]
+    other = [(0x20c, 37)] + direct[1:]
+    users12 = twelve[:2] + list(range(20, 32))
+    linear = [grid[0], 9, 1, 1, 0x41]
+
+    def mixed_run(name, before=(), gap=(), right=other, users=users12, packet=linear,
+                  cx=context, load=restore, after=(), tail=global_flush, expected=None):
+        prefix = (list(before) + graphics_barrier(len(before)) + first[:5] + cache +
+                  bank + grid + list(gap) + second[:4] + [len(right)] + users + packet)
+        if load:
+            prefix += load[:-1] + [len(cx)]
+        prefix += list(after)
+        check_marker('mixed-' + name, prefix + tail,
+                     expected or dict(status='blocked', reason='unsupported_sync', word=len(prefix)),
+                     pair_resources(stores, right, cx))
+
+    mixed_run('complete', expected=dict(status='reduced', draws=0))
+    mixed_run('draw', before=draw, tail=global_flush + draw,
+              expected=dict(status='reduced', draws=2))
+    # Without a restore the existing immediate twelve-user rule still applies.
+    mixed_run('immediate', load=[], expected=dict(status='reduced', draws=0))
+    mixed_run('stale', right=other[:-1])
+    mixed_run('duplicate', right=other + other[-1:])
+    mixed_run('width', right=stores)
+    mixed_run('base', users=[users12[0], 0x241] + users12[2:])
+    mixed_run('short', users=bank)
+    mixed_run('threads', packet=linear[:-1] + [0x61])
+    for axis in (2, 3):
+        mixed_run('axis-' + str(axis), packet=linear[:axis] + [2] + linear[axis+1:],
+                  expected=dict(status='blocked', reason='unsupported_dispatch',
+                                word=len(barrier + first + cache + second[:5] + users12)))
+    for name, gap in [('draw', draw), ('acquire', acquire), ('write', [0xc0017600, 0x240, 1]),
+                      ('extra', second)]:
+        mixed_run('gap-' + name, gap=gap)
+    mixed_run('late', after=acquire)
+    mixed_run('partial', cx=context[:-1])
+    mixed_run('duplicate-field', cx=context[:-1] + context[:1])
+    mixed_run('reordered', cx=context[::-1])
+    mixed_run('extra-field', cx=context + [(4, 0)])
+    mixed_run('color', cx=restored)
+    mixed_run('strong', tail=strong)
+    mixed_run('interrupted', tail=partial + draw + global_flush[2:])
+    mixed_run('missing-acquire', tail=partial)
+    for addr in (0x8100, 0x8208):
+        mixed_run('release-' + str(addr), before=release[:3] + [addr, 0] + release[5:])
+
+    load_context = restore[:-1] + [len(context)]
+    uncached = first + second[:5] + users12 + linear + load_context
+    check_marker('mixed-no-cache', uncached + global_flush,
+                 dict(status='blocked', reason='unsupported_sync', word=len(uncached)),
+                 pair_resources(stores, other, context))
+
+    # Both SH lists are individually valid but share one checksum pair.
+    checksum = [(0x22a, 3)]
+    shared, _, context_data = pair_resources(stores + checksum + other, [], context)
+    alias = [table[0], shared[0] + 8 * len(stores), *table[2:4], len(other) + 1]
+    overlap = (barrier + table[:-1] + [len(stores) + 1] + cache + bank + grid +
+               alias + users12 + linear + load_context)
+    check_marker('mixed-overlap', overlap + global_flush,
+                 dict(status='blocked', reason='unsupported_sync', word=len(overlap)),
+                 [shared, context_data])
+
     buffer_pair('adjacent', run=first + different, load=[], right=[(0x20c, 12)] + stores[1:],
                 expected=dict(status='reduced', draws=0))
     buffer_pair('adjacent-draw', before=draw, load=[], tail=strong + draw,
