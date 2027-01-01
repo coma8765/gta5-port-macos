@@ -2,6 +2,7 @@
 #include "../../experiments/gpu/capture_stream.hpp"
 #include "../../experiments/gpu/offline_sync.hpp"
 #include "../../experiments/gpu/offline_depth.hpp"
+#include "history_indexed.hpp"
 #include <charconv>
 #include <fstream>
 #include <set>
@@ -313,6 +314,8 @@ struct AdjacentSetup {
     std::span<const Packet> packets;
     std::set<Address> owners{};
     std::optional<size_t> wait_index{};
+    std::map<Address, Word> reusable{};
+    bool drawn{};
 
     void check_owner(const Packet& p) {
         const bool table = !p.pairs.empty();
@@ -320,8 +323,16 @@ struct AdjacentSetup {
         const Address base = table ? p.address : w[2] | (Address(w[3]) << 32);
         const size_t bytes = table ? p.pairs.size()*sizeof(Word) : 8;
         const auto it = std::ranges::find(memory, base, &Snapshot::address);
-        if (!base || it == memory.end() || it->data.size() != bytes || !owners.insert(base).second)
+        if (!base || it == memory.end() || it->data.size() != bytes)
             throw Error{"unproven_setup_owner", p.offset};
+        if (!owners.insert(base).second) {
+            // A second setup can reread the same immutable table in the
+            // same bank. Never reopen a timestamp, attachment or mask.
+            auto previous = reusable.find(base);
+            if (!table || previous == reusable.end() || previous->second != p.opcode)
+                throw Error{"unproven_setup_owner", p.offset};
+            reusable.erase(previous);
+        }
         display.check_slots({base, bytes}, p.offset);
         if (!table && (base % 8 || w[0] != 0x06000528 || w[1] != 0x60000000 || w[4] || w[5] || w[6] ||
                        std::ranges::find(prior.resources, base, &Resource::address) != prior.resources.end()))
@@ -350,6 +361,36 @@ struct AdjacentSetup {
         if (surface == memory.end() || surface->data.size() != port.allocation_size())
             throw Error{"unproven_wait_surface", p.offset};
         wait_index = i;
+    }
+
+    bool launch(const SubmissionCapture& submission, const CommandEvent& draw) try {
+        // No forwarding of a modified display surface to a second draw.
+        if (drawn || !wait_index || !draw.is_reduced_draw()) return false;
+        const auto end = std::ranges::lower_bound(packets, draw.offset, {}, &Packet::offset);
+        if (end == packets.end() || end->offset != draw.offset || end->opcode != 0x35) return false;
+        const auto prefix = packets.first(end-packets.begin());
+        const auto& port = *display.registration;
+        const auto color = port.address(packets[*wait_index].payload[1]);
+        IndexedDrawProof proof{submission, draw, memory, port, owners};
+        proof.setup(prefix);
+        proof.bindings();
+        const auto mask = proof.attachments(color);
+        // Both destinations have exact, disjoint snapshot owners. The
+        // prefix check already excluded reserved writes and partial aliases.
+        for (auto base : {color, mask}) {
+            if (std::ranges::find(prior.resources, base, &Resource::address) != prior.resources.end())
+                return false;
+        }
+        owners = std::move(proof.used);
+        owners.insert(color);
+        for (const auto& p : prefix)
+            if (!p.pairs.empty()) reusable.emplace(p.address, p.opcode);
+        drawn = true;
+        return true;
+    } catch (const Error&) {
+        return false;
+    } catch (const std::runtime_error&) {
+        return false;
     }
 
     void check(size_t i, std::span<const OrderedEvent> events) {
@@ -462,8 +503,9 @@ public:
                 mixed->check_inputs(display, commands, memory);
                 AdjacentSetup setup{*mixed, display, input.words, memory, packets};
                 reducer.reduce_impl(input, commands.address, &events, nullptr, FramePolicy::generic,
-                                    DrawSupport::mixed, {}, {}, {}, [&](size_t index, auto preceding) {
-                    setup.check(index, preceding);
+                                    DrawSupport::mixed, {}, {}, {}, {
+                    [&](size_t index, auto preceding) { setup.check(index, preceding); },
+                    [&](const CommandEvent& draw) { return setup.launch(requested, draw); }
                 });
                 return events;
             }

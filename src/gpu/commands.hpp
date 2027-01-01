@@ -185,7 +185,10 @@ class CommandReducer {
     friend class OfflineHistory;
     using WaitProof = std::function<void(RenderingWaitRequest, std::span<const BufferRange>)>;
     using FlipProof = std::function<BufferRange(FlipRequest)>;
-    using SetupProof = std::function<void(std::size_t, std::span<const OrderedEvent>)>;
+    struct SetupProof {
+        std::function<void(std::size_t, std::span<const OrderedEvent>)> packet;
+        std::function<bool(const CommandEvent&)> launch;
+    };
 
     bool (*allowed)(Word);
     std::shared_ptr<const RegisterFile> state;
