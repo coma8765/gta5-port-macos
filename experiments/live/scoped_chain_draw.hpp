@@ -1,6 +1,6 @@
 #pragma once
 #include "../gpu/realtime_surface_write.hpp"
-#include "scoped_chain_shader.hpp"
+#include "scoped_triangle_coverage.hpp"
 #include "scoped_chain_arguments.hpp"
 #include "scoped_gpu_failure.hpp"
 #include "scoped_chain_effect.hpp"
@@ -9,17 +9,10 @@
 #include "scoped_write_set.hpp"
 #include "services/scoped_shader.hpp"
 #include <algorithm>
-#include <cmath>
 #include <map>
 #include <optional>
 
 namespace ps5::runtime::live_profile {
-inline void validate_scoped_triangle(const ScopedChainTriangle& triangle) {
-    for (const auto& p : triangle.position)
-        if (!(p[3] == 1 && p[2] >= 0 && p[2] <= 1 && std::abs(p[0]) <= 16 && std::abs(p[1]) <= 16))
-            throw std::runtime_error("unsupported_scoped_triangle_clip");
-}
-
 // One triangle, one sample, flat color, no blending or depth. Use the
 // viewport's pixel centers and the top-left fill rule in fixed point.
 // The original tiled padding and uncovered texels must survive the draw.
@@ -30,50 +23,12 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
         (first ? (!pixels.empty() || original.size() != surface.size) : pixels.size() != surface.size))
         throw std::runtime_error("invalid_scoped_triangle_surface");
     validate_scoped_triangle(triangle);
-    struct Point { int64_t x, y; };
-    Point v[3];
-    const auto& [ox,oy,w,h] = triangle.viewport;
-    const auto width = w ? w : surface.width, height = h ? h : surface.height;
-    for (unsigned i = 0; i < 3; ++i) {
-        const auto& p = triangle.position[i];
-        v[i] = {std::llround(ox * 256 + (1.0 + p[0]) * width * 128),
-                std::llround(oy * 256 + (1.0 - p[1]) * height * 128)};
-    }
-    auto edge = [](Point a, Point b, Point p) {
-        return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-    };
-    const auto area = edge(v[0], v[1], v[2]);
-    if (!area) {
+    const scoped_detail::TriangleCoverage coverage(triangle, surface);
+    if (coverage.degenerate()) {
         if (first) pixels.assign(original.begin(), original.end());
         return;
     }
-    if (area < 0) std::swap(v[1], v[2]);
-    // Each edge is affine in x. Solve its inclusive integer half-plane
-    // once per scanline. Subtract one on excluded edges for exact top-left
-    // coverage, including shared diagonals and horizontal boundaries.
-    struct Span { uint32_t left, right; };
-    auto scan = [&](uint32_t y) {
-        const auto& [left,top,right,bottom] = triangle.scissor;
-        if (y < top || y >= bottom) return Span{};
-        Span row{left, std::min(right,surface.width)};
-        for (unsigned i = 0; i < 3; ++i) {
-            const auto a = v[i], b = v[(i + 1) % 3];
-            const bool inclusive = b.y < a.y || (b.y == a.y && b.x > a.x);
-            const int64_t start = edge(a, b, {128, 256ll * y + 128}) - !inclusive;
-            const int64_t step = 256 * (a.y - b.y);
-            if (start < 0) {
-                if (step <= 0) return Span{};
-                const auto left = 1 + (-start - 1) / step;
-                if (left >= row.right) return Span{};
-                row.left = std::max(row.left, uint32_t(left));
-            } else if (step < 0) {
-                const auto right = 1 + start / -step;
-                if (right <= row.left) return Span{};
-                if (right < row.right) row.right = uint32_t(right);
-            }
-        }
-        return row;
-    };
+    using Span = scoped_detail::TriangleCoverage::Span;
     const auto& offsets = gpu::realtime_detail::tile_offsets<4,128>();
     const auto color = triangle.rgba;
     const std::array<uint32_t,4> block{color,color,color,color};
@@ -88,7 +43,7 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
         std::array<Span,128> rows;
         Span full{0, surface.width}, any{surface.width, 0};
         for (uint32_t i = 0; i < count; ++i) {
-            const auto row = rows[i] = scan(y+i);
+            const auto row = rows[i] = coverage.scan(y+i);
             full.left = std::max(full.left, row.left);
             full.right = std::min(full.right, row.right);
             if (row.left < row.right) {
@@ -446,10 +401,13 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     if (draw.rectangle) {
         stage_chain_effect(cx, draw, vs, ps, read, surface,
             [&](bool clear) { return image.writable(clear); }, &journal, state);
+    } else if (draw.raster.blend_equations->enabled) {
+        require(range.indexed);
+        stage_chain_alpha(cx,draw,vs,ps,read,surface,[&] { return image.writable(false); });
     } else {
         // validate_scoped_triangle proves all vertices are in the depth
         // interval, so enabling depth clamp cannot change coverage.
-        require(!draw.raster.blend_equations->enabled && scoped_detail::chain_filled(c(0x205),false) &&
+        require(scoped_detail::chain_filled(c(0x205),false) &&
                 (c(0x204) == 0xc080000 || c(0x204) == 0x80000));
         stage_chain_triangles(draw,vs,ps,read,[&](const auto& triangle) { image.triangle(triangle); });
     }

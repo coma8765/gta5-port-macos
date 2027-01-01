@@ -13,20 +13,24 @@ namespace ps5::runtime::live_profile::scoped_detail {
 struct ScopedEffectVertex {
     std::array<float,4> position{}, color{};
     std::array<float,2> uv{};
+    float opacity{1};
 };
 
 inline void require_vertex(bool ok) {
     if (!ok) throw std::runtime_error("unsupported_scoped_effect_vertex");
 }
 
-// GFX10 wave64 primitive shader for one non-indexed primitive. Straight
+enum class EffectParameter { uv, rgba };
+
+// GFX10 wave64 primitive shader for one primitive. Straight
 // line arithmetic only. Resolve guest loads through the caller's ownership
 // and read-after-write checks, never by dereferencing the encoded pointers.
-inline ScopedEffectVertex run_effect_vertex(std::span<const uint8_t> program,
-        std::span<const uint32_t> user, unsigned lane, auto&& input, uint32_t first = 0) {
+inline ScopedEffectVertex run_effect_lane(std::span<const uint8_t> program,
+        std::span<const uint32_t> user, unsigned lane, auto&& input,
+        uint32_t vertex_id, EffectParameter parameter) {
     using W = uint32_t;
     using Q = uint64_t;
-    require_vertex(lane < 3 && first <= UINT32_MAX - lane && user.size() <= 32 && !(program.size() & 3));
+    require_vertex(lane < 3 && user.size() <= 32 && !(program.size() & 3));
     std::array<W,128> s{}, v{};
     std::array<bool,128> scalar{}, vector{};
     auto set = [&](unsigned i, W x) {
@@ -107,15 +111,15 @@ inline ScopedEffectVertex run_effect_vertex(std::span<const uint8_t> program,
     put(0, (1u<<10) | (2u<<20));
     // V_CNDMASK and primitive connectivity use local lanes. Only the
     // vertex ID used for guest fetches advances through the draw.
-    put(5, first + lane);
+    put(5, vertex_id);
     put(8, 0); // instance zero
-    bool allocated{}, primitive{}, position{}, color{}, uv{}, scc{}, compared{};
+    bool allocated{}, primitive{}, position{}, color{}, secondary{}, scc{}, compared{};
     ScopedEffectVertex result;
     for (unsigned step = 0; step < 256; ++step) {
         const auto word = next(), op = word >> 16;
         const unsigned dst = (word >> 16) & 127, x = word & 255, y = (word >> 8) & 255;
         if (word == 0xbf810000) {
-            require_vertex(primitive && position && color && uv);
+            require_vertex(primitive && position && color && secondary);
             return result;
         }
         if (op == 0xbfa0 || op == 0xbf8c || op == 0xbf80) continue;
@@ -140,7 +144,17 @@ inline ScopedEffectVertex run_effect_vertex(std::span<const uint8_t> program,
             switch (word & 0xffff) {
             case 0x8cf: emit(result.position, position); break;
             case 0x20f: emit(result.color, color); break;
-            case 0x213: emit(result.uv, uv); break;
+            case 0x213:
+                require_vertex(parameter == EffectParameter::uv);
+                emit(result.uv, secondary);
+                break;
+            case 0x21f: {
+                require_vertex(parameter == EffectParameter::rgba);
+                std::array<float,4> rgba;
+                emit(rgba, secondary);
+                result.opacity = rgba[3];
+                break;
+            }
             default: require_vertex(false);
             }
         } else if ((word & 0xff000000u) == 0xf4000000u) {
@@ -233,5 +247,11 @@ inline ScopedEffectVertex run_effect_vertex(std::span<const uint8_t> program,
         }
     }
     throw std::runtime_error("unsupported_scoped_effect_vertex");
+}
+
+inline ScopedEffectVertex run_effect_vertex(std::span<const uint8_t> program,
+        std::span<const uint32_t> user, unsigned lane, auto&& input, uint32_t first = 0) {
+    require_vertex(first <= UINT32_MAX - lane);
+    return run_effect_lane(program,user,lane,input,first+lane,EffectParameter::uv);
 }
 }

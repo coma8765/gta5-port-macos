@@ -1,9 +1,116 @@
 #pragma once
+#include "scoped_chain_effect.hpp"
 #include "scoped_effect_pixel.hpp"
 #include "scoped_effect_raster.hpp"
 
 namespace {
+// Three separate float4 streams, gathered in nonconsecutive order.
+// Every vertex has zero alpha product, but interior samples do not.
+void test_chain_alpha_draw(std::span<const uint8_t> ps) {
+    using W = uint32_t;
+    std::array<W,20> vs{
+        0xbefc03ff,0x1003,0xbf900009,0xbefe0481,0xf8000941,0,0xbefe0487,
+        0xe00c2000,0x80020105,0xe00c2000,0x80030805,0xe00c2000,0x80040c05,
+        0xf80008cf,0x04030201,0xf800020f,0x0b0a0908,0xf800021f,0x0f0e0d0c,0xbf810000};
+    const auto surface=gpu::rgba_tiles(0x800000,4,4);
+    std::map<W,W> cx{{0x1b3,2},{0x1b4,2},{0x1c2,1},{0x204,0x80000},
+                     {0x205,0x1000248},{0x1e0,0x65010504}};
+    ChainDraw draw{};
+    draw.raster={0,0,4,4,0,0,4,4,gpu::BlendMode::disabled,3,0};
+    draw.scissor={0,0,4,4};
+    draw.vertex_count=12;
+    draw.vertex={0x10000,16<<16,4,0x4dfac,0x20000,16<<16,4,0x4dfac,0x30000,16<<16,4,0x4dfac};
+    draw.input_count=2;
+    draw.interpolants[1]=1;
+    std::array<W,3> ids{2,0,3};
+    draw.ids=ids;
+    using Vec=std::array<float,4>;
+    std::array<Vec,4> positions{{{1,1,0,1},{},{-1,1,0,1},{-1,-1,0,1}}};
+    auto input=[&](uint64_t at,size_t bytes) {
+        const auto i=(at&65535)/16, stream=at>>16;
+        check(bytes==16 && i<4 && i!=1 && stream>=1 && stream<=3);
+        const Vec value = stream==1 ? positions[i] :
+            stream==2 ? Vec{1,0,0,float(i==2)} : Vec{0,0,0,float(i!=2)};
+        return std::bit_cast<std::array<uint8_t,16>>(value);
+    };
+    std::vector<uint8_t> pixels(surface.size);
+    unsigned writes=0;
+    auto run=[&] {
+        stage_chain_alpha(cx,draw,std::bit_cast<std::array<uint8_t,sizeof(vs)>>(vs),
+            ps,input,surface,[&] { ++writes; return std::span(pixels); });
+    };
+    run();
+    const auto offset=gpu::guest_surface_offset(surface,1,0);
+    check(writes==1 && pixels[offset]==64 && pixels[offset+3]==64);
+    auto reject=[&](W& field,W value) {
+        const auto saved=field;
+        field=value;
+        bool failed=false;
+        try { run(); } catch (const std::runtime_error&) { failed=true; }
+        field=saved;
+        check(failed && writes==1);
+    };
+    reject(cx[0x1e0],0x65010501); // premultiplied RGB
+    reject(cx[0x205],0x1000249); // culling
+    reject(cx[0x1b4],0x20);
+    reject(draw.interpolants[1],0);
+    reject(draw.pixel_count,2);
+    reject(vs[17],0xf8000213); // no second alpha
+    reject(ids.back(),4); // last index beyond all three views
+}
+
+void test_chain_alpha_pixel() {
+    using W = uint32_t;
+    auto p1=[](W dst,W component) { return 0xc8000000u | (dst<<18) | (component<<8); };
+    auto p2=[&](W dst,W component) { return p1(dst,component) | 0x10001; };
+    auto mul=[](W dst,W x,W y) { return 0x10000100u | (dst<<17) | (y<<9) | x; };
+    auto pack=[](W dst,W x,W y) { return 0x5e000100u | (dst<<17) | (y<<9) | x; };
+    auto program=[&](std::array<W,5> regs,bool reverse) {
+        const auto [r,g,b,a,w]=regs;
+        return std::array<W,20>{
+            0xbfa00001,0xbefc0300,
+            p1(r,0),p1(g,1),p1(b,2),p1(a,3),p1(w,7),
+            p2(r,0),p2(g,1),p2(b,2),p2(a,3),p2(w,7),
+            0xbf8cc07f,0xbf800000,reverse ? mul(a,w,a) : mul(a,a,w),
+            pack(r,r,g),pack(b,b,a),0xf8001c0f,r|(b<<8),0xbf810000};
+    };
+    auto validate=[](const auto& code) {
+        scoped_detail::validate_chain_alpha_pixel(std::bit_cast<std::array<uint8_t,sizeof(code)>>(code));
+    };
+    const auto code=program({2,3,4,5,6},false);
+    validate(code);
+    test_chain_alpha_draw(std::bit_cast<std::array<uint8_t,sizeof(code)>>(code));
+    validate(program({13,7,31,8,0},true)); // v0 reused on its last barycentric read
+    auto reject=[&](size_t at,W word) {
+        auto bad=code;
+        bad[at]=word;
+        try { validate(bad); }
+        catch (const std::runtime_error& e) {
+            check(std::string_view(e.what())=="unsupported_scoped_chain_alpha_pixel");
+            return;
+        }
+        throw std::runtime_error("invalid_chain_alpha_pixel_accepted");
+    };
+    reject(1,0xbefc0302); // primitive mask must be s0
+    reject(2,p1(0,0)); // clobber barycentric x
+    reject(3,p1(1,1)); // clobber barycentric y
+    reject(4,p1(3,2)); // overwrite green before its second phase
+    reject(6,p1(6,4)); // attr1.x
+    reject(7,p2(2,1)); // mismatched phases
+    reject(11,0xbf800000); // missing attr1.w second phase
+    reject(13,0xf40c0000); // load
+    reject(14,0xbf800000);
+    reject(14,mul(5,4,6));
+    reject(14,code[14]&~256u); // scalar operand
+    reject(15,pack(2,3,2));
+    reject(16,pack(2,4,5)); // clobber packed RG
+    reject(17,code[17]^0x800); // missing DONE
+    reject(18,0x204); // reversed export
+    reject(19,0xbf800000);
+}
+
 void test_scoped_effect_pixel() {
+    test_chain_alpha_pixel();
     // Synthetic pixel program: load a float4 through an indirect pointer,
     // multiply interpolated attr0 by that factor and export packed RGBA.
     std::array<uint32_t,24> program{

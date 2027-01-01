@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scoped_effect_raster.hpp"
+#include "scoped_triangle_coverage.hpp"
 
 namespace ps5::runtime::live_profile::scoped_detail {
 
@@ -32,6 +33,42 @@ inline std::array<float,4> chain_sample(gpu::TiledSurface image, std::span<const
         result[i] = float(std::lerp(top,bottom,y.weight)/255.);
     }
     return result;
+}
+
+// Straight alpha uses SRC_ALPHA for RGB and ONE for A. Interpolate
+// in the original vertex order, then pack the export before blending.
+inline void raster_chain_source_over(const ScopedChainTriangle& triangle,
+        const std::array<std::array<float,4>,3>& colors, gpu::TiledSurface surface,
+        std::span<uint8_t> pixels, const std::array<float,3>& opacity) {
+    if (surface != gpu::rgba_tiles(surface.address,surface.width,surface.height) ||
+        pixels.size() != surface.size) throw std::runtime_error("invalid_scoped_triangle_surface");
+    validate_scoped_triangle(triangle);
+    for (const auto& color : colors)
+        for (float c : color)
+            if (!(c >= 0 && c <= 1)) throw std::runtime_error("unsupported_scoped_effect_raster");
+    for (float a : opacity)
+        if (!(a >= 0 && a <= 1)) throw std::runtime_error("unsupported_scoped_effect_raster");
+    const TriangleCoverage coverage(triangle,surface);
+    if (coverage.degenerate()) return;
+    for (uint32_t y=0; y<surface.height; ++y) {
+        const auto row = coverage.scan(y);
+        for (uint32_t x=row.left; x<row.right; ++x) {
+            const auto w = coverage.weights(x,y);
+            // The pixel multiply follows interpolation of both alpha inputs.
+            auto plane = [&](float a, float b, float c) { return float(w[0]*a + w[1]*b + w[2]*c); };
+            const float factor = plane(opacity[0],opacity[1],opacity[2]);
+            std::array<float,4> src;
+            for (unsigned i=0; i<4; ++i) {
+                const float value = plane(colors[0][i],colors[1][i],colors[2][i]);
+                src[i] = export_unorm_channel(i == 3 ? value*factor : value);
+            }
+            auto* dst = pixels.data() + gpu::guest_surface_offset(surface,x,y);
+            for (unsigned i=0; i<4; ++i) {
+                const auto value = src[i]*(i == 3 ? 1.f : src[3]) + dst[i]/255.f*(1-src[3]);
+                dst[i] = texel_unorm8(std::bit_cast<uint32_t>(value));
+            }
+        }
+    }
 }
 
 inline void raster_chain_effect_to(const std::array<ScopedEffectVertex,3>& vertices, const EffectPixel& pixel,
@@ -126,11 +163,7 @@ inline void raster_chain_effect_to(const std::array<ScopedEffectVertex,3>& verti
             std::array<float,4> src;
             for (unsigned i=0; i<4; ++i) {
                 const float value = float(plane(a.color[i],b.color[i],c.color[i])) * factor[i];
-                require(value >= 0 && value <= 1);
-                const auto half = texel_half_rtz(std::bit_cast<uint32_t>(value));
-                const unsigned exp = half>>10;
-                src[i] = exp ? std::bit_cast<float>(uint32_t(((exp+112)<<23) | ((half&1023u)<<13)))
-                             : float(half)*0x1p-24f;
+                src[i] = export_unorm_channel(value);
             }
             auto* dst = pixels.data()+gpu::guest_surface_offset(surface,col,row);
             for (unsigned i=0; i<4; ++i) {

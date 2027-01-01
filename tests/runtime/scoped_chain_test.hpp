@@ -147,7 +147,7 @@ void test_chain_geometry(auto dispatch) {
     for (unsigned type:{0x400u,0x401u,0x402u}) {
         index.type=type;
         const auto range=select();
-        check(range.ids==std::vector<W>{1,3,2,4,6,5});
+        check(range.indexed && range.ids==std::vector<W>{1,3,2,4,6,5});
         draw=resolve(range.first,range.count);
         draw.ids=range.ids;
         image.pixels=original;
@@ -201,7 +201,7 @@ void test_chain_geometry(auto dispatch) {
     for (W type:{0x400u,0x401u,0x402u}) {
         index.type=type;
         const auto range=select_direct();
-        check(range.count==6 && range.ids==std::vector<W>{1,3,2,4,6,5});
+        check(range.indexed && range.count==6 && range.ids==std::vector<W>{1,3,2,4,6,5});
         check(state.indices.base==index.base && state.indices.capacity==2 && state.indices.type==type);
     }
     state.indices.type=state.uc[0x243]=index.type=0;
@@ -248,7 +248,8 @@ void test_chain_geometry(auto dispatch) {
     };
     // Even with different recorded startVertex values, both primitives
     // begin at GE_INDX_OFFSET when their SGPR destinations are disabled.
-    check(automatic().ids==std::vector<W>{7,8,9,7,8,9});
+    const auto repeated=automatic();
+    check(!repeated.indexed && repeated.ids==std::vector<W>{7,8,9,7,8,9});
     multi[5]=multi[6]=multi[7]=0;
     check(automatic().ids==std::vector<W>{7,8,9,7,8,9});
     multi[9]=4; // no count-address flag
