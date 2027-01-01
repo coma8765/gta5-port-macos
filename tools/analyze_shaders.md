@@ -47,7 +47,9 @@ Repeat `--front-record SHA256 FILE` for additional fronts in a mixed inventory a
 
 The raw pixel probe reports the inferred export format. A proven packed pair can share its format with an all-zero pair. Two zero words alone cannot identify the format. Ambiguous packed or partial exports require recorded render state.
 
-For generated tests, `shader_probe --no-metal --pixel-inspect - pixel-generated.bin` prints each `sample SLOT IMAGE_SGPR SAMPLER_SGPR` before the write mask and generated source. A dash marks an absent or indirect descriptor. The [golden pixel tests](../docs/testing/SHADER_GOLDENS.md) use these rows to check guest bindings even when the Metal source stays the same. The batch protocol omits these details. Keep output from private inputs local.
+For generated tests, `shader_probe --no-metal --pixel-inspect - pixel-generated.bin` prints each `sample SLOT IMAGE_SGPR SAMPLER_SGPR` before the write mask and generated source. A dash marks an absent or indirect descriptor. The batch protocol omits these details. Keep output from private inputs local.
+
+With `BUILD_TESTING=ON`, the [Animal Well goldens](../docs/testing/SHADER_GOLDENS.md) use an opt-in `--golden` probe mode to compare IR, direct Metal source and binding digests. Only the Metal golden test requests offscreen draws. Normal inventory and compilation runs never draw.
 
 For generated primitive fixtures, `shader_probe --no-metal --vertex-inspect STATE primitive-generated.bin` prints varying locations, masks and source. Use `-` for missing state. Otherwise supply a little-endian 64-bit program base (zero means unknown) followed by up to 32 little-endian 32-bit user words starting at s8. This is a single-fixture diagnostic. Ordinary raw allocations supply neither value. A computed address does not authorize a memory read. Run `python3 -B tools/test_shader_1693.py --probe build-shaders/shader_probe` to check relocation, shifts, arithmetic and exports without Metal.
 

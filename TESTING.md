@@ -5,26 +5,32 @@ build, CPU checks, runtime validation and GPU replay.
 
 ## Golden shader regression tests
 
-Run the generated Animal Well light mask example after changing pixel
-translation, resource binding or color exports. It needs no game files.
-Set `ANYPS5_ROOT` to a local checkout of
-[AnyPS5 at the pinned revision](https://github.com/boykopovar/AnyPS5/tree/7251c7a862859da6026950850db2287ae027ba14).
-Use a C++23 compiler, CMake 3.22+, Python 3.9+ and zlib. On macOS, install
-the Xcode tools and run from a session with Metal access.
+Animal Well 01.000.011 has **102 unique embedded shader programs** in the
+current inventory. The [golden suite](docs/testing/SHADER_GOLDENS.md)
+compares all 102 translations and renders 35 graphics programs offscreen.
+No game launch or CPU prebuild is needed.
 
-From the repository root, build the standalone shader analyzer and run
-its golden tests.
+From the repository root, verify the manifest and comparison logic without
+game files. This also runs in the Analysis workflow.
+
+```sh
+python3 -B tests/gpu/golden/test_manifest.py
+```
+
+For the actual shader tests, set `AW` to your local 01.000.011 `.ffpfsc`
+image or its active `eboot.bin`. Set `ANYPS5_ROOT` to a local checkout of
+[AnyPS5 at the pinned revision](https://github.com/boykopovar/AnyPS5/tree/7251c7a862859da6026950850db2287ae027ba14).
+Use macOS with Xcode, a C++23 compiler, CMake 3.22+, Python 3.9+ and zlib.
 
 ```sh
 cmake -S tools/shader_analysis -B build-shaders -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_TESTING=ON -DANYPS5_ROOT="$ANYPS5_ROOT"
-cmake --build build-shaders --parallel 3
-ctest --test-dir build-shaders --no-tests=error --output-on-failure \
-  -R '^gpu[.]golden[.]'
+cmake --build build-shaders --parallel 3 --target shader_probe
+AW="$AW" ctest --test-dir build-shaders --no-tests=error --output-on-failure \
+  -R '^gpu[.]golden[.]aw[.]'
 ```
 
-Expect `gpu.golden.aw_light_mask.translation` on the host and
-`gpu.golden.aw_light_mask.metal` on macOS. Check the skipped list even
-when CTest exits successfully. A skipped Metal test leaves pixel execution
-unverified. See [shader goldens](docs/testing/SHADER_GOLDENS.md) for the
-expected colors, how to review a change and how to add another fixture.
+Expect the manifest, translation and Metal checks on macOS. Without an
+`AW` environment variable, the two image-dependent tests skip. An invalid
+path or a different inventory fails. A missing Metal device skips GPU
+execution. Check the skipped list before reporting coverage.

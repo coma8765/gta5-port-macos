@@ -111,7 +111,7 @@ def compare(expected, actual, metal):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", type=Path, required=True)
-    parser.add_argument("--image", type=Path, default=os.environ.get("AW"))
+    parser.add_argument("--image", type=Path, default=os.environ.get("AW") or None)
     parser.add_argument("--manifest", type=Path, default=HERE / "aw.csv")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--metal", action="store_true")
@@ -135,10 +135,16 @@ def main():
         if len(sources) != 1 or sources[0][3] != "ok":
             raise ValueError("embedded shader extraction failed")
         inventory((s.stage, s.digest, s.refs) for s in shaders)
-        command = [args.probe, "--metal" if metal else "--no-metal", "--golden"]
-        output = subprocess.check_output(command + [s.path for s in shaders], text=True, timeout=90)
-        analyzer.parse_probe(output, shaders)
-        actual = [measure(s, metal) for s in shaders]
+        def run(device):
+            command = [args.probe, "--metal" if device else "--no-metal", "--golden"]
+            output = subprocess.check_output(command + [s.path for s in shaders], text=True, timeout=90)
+            analyzer.parse_probe(output, shaders)
+            return [measure(s, device) for s in shaders]
+
+        # Check the interface before binding the fixed inputs to a changed program.
+        if args.metal:
+            compare(expected, run(False), False)
+        actual = run(metal)
 
     draws = sum(bool(r["rgba8"]) for r in actual)
     accepted = sum(bool(r["msl"]) for r in actual)

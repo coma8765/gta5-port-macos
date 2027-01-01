@@ -1,91 +1,83 @@
-# Golden pixel shaders
+# Animal Well shader goldens
 
-Use the [build and test commands](../../TESTING.md#golden-shader-regression-tests)
-to check a translator change without a game launch. These tests belong to
-the standalone [shader analyzer](../../tools/analyze_shaders.md). The main
-emulator build has a separate CTest suite.
+Use the [focused commands](../../TESTING.md#golden-shader-regression-tests)
+after changing the RDNA decoder, IR translator, descriptor mapping or
+Metal output. The tests use the standalone
+[shader analyzer](../../tools/analyze_shaders.md) and run without starting
+the emulator.
 
-## What the Animal Well example checks
+## What is covered
 
-The [light mask fixture](../../tests/gpu/golden/aw_light_mask) is an
-original, generated example of a lighting operation. It covers a failure
-that a compilation check alone can miss. A shader can compile and render
-black when it reads the wrong texture or channel. An intentionally unlit
-pixel must also stay black.
+The [manifest](../../tests/gpu/golden/aw.csv) contains one row for each
+distinct program found in the active executable of Animal Well 01.000.011.
+The [runner](../../tests/gpu/golden/check.py) reads the local game through
+the existing content reader. It identifies allocations by stage and full
+SHA-256 digest. The 108 registrations include six duplicates. Identity
+and registration counts must match before translation starts.
 
-The [RDNA program](../../tests/gpu/golden/aw_light_mask/pixel.words)
-interpolates UV coordinates, samples a color texture and a light mask at
-level zero, waits for both samples and exports one RGBA color. Slot 0
-uses the image descriptor at `s0`, slot 1 uses `s8` and both samplers use
-`s16`. The mask's red channel scales RGB. Alpha comes from the color
-texture even in darkness.
+| Stage | Wave32 and wave64 IR | Direct Metal and readback | Exact direct rejections |
+| --- | ---: | ---: | ---: |
+| Pixel | 59 | 34 | 25 |
+| Primitive | 2 | 1 | 1 |
+| Compute | 41 | — | — |
+| **Total** | **102** | **35** | **26** |
 
-The [input and expected bytes](../../tests/gpu/golden/aw_light_mask/case.json)
-are in row order from the top left. Each RGB component is the color byte
-times the mask's red byte divided by 255. These choices give whole numbers
-so a one-byte error fails. The other mask channels have distinct values
-to expose accidental swizzles.
+The inventory covers recognized embedded programs in this executable.
+Runtime-generated shaders and other versions can differ. The offline
+translator has no direct compute backend. The 41 compute rows verify IR
+generation only. No compute dispatch or output buffer is verified.
 
-| Pixel (x, y) | Color RGBA | Mask red | Expected RGBA |
-| --- | --- | ---: | --- |
-| (0, 0) | 210, 60, 15, 201 | 255 | 210, 60, 15, 201 |
-| (1, 0) | 18, 207, 90, 153 | 85 | 6, 69, 30, 153 |
-| (0, 1) | 60, 90, 240, 87 | 170 | 40, 60, 160, 87 |
-| (1, 1) | 81, 150, 219, 33 | 0 | 0, 0, 0, 33 |
+## Read the three results
 
-## Interpret a result
+- **`gpu.golden.aw.manifest`** runs without game files. It checks the
+  complete inventory, the manifest schema and coverage counts. It
+  independently derives expected colors for eight controls, including a
+  volume sample, signed and unsigned exports, a masked write and vertex
+  interpolation. It also checks that changing one expected result fails.
+- **`gpu.golden.aw.translation`** decodes the actual local programs,
+  checks instruction counts and compares SHA-256 digests of the pinned
+  frontend's `ProgramToString` output at both wave widths. The frontend uses
+  the analyzer's default stage inputs. A successful direct translation
+  also checks the Metal source digest and a
+  [separate digest of the bindings](../../tests/gpu/golden/golden.hpp).
+  This catches changed descriptor roots even when the source is identical.
+  For a rejected graphics program, the first rejection must match exactly.
+  A different rejection or newly successful translation requires review.
+- **`gpu.golden.aw.metal`** repeats translation and compiles the fresh
+  output on a Metal device. The [renderer](../../tests/gpu/golden/render.mm)
+  draws each accepted program into a 2×2 target and compares all 16 readback
+  bytes in row order. Pixel stages receive a covering triangle, fixed scalar
+  data and distinct texture bytes. The primitive stage receives vertex
+  buffers and a fragment function that records the interpolated attributes.
+  A mismatch reports the shader digest prefix, pixel, channel and values.
 
-- **Translation** packs the hex words as little-endian DWORDs in a temporary
-  directory. The [runner](../../tests/gpu/golden/check.py) requires a
-  successful decode, nonempty IR for waves 32 and 64, and successful direct
-  Metal translation. It checks the guest descriptor roots in Metal slot order,
-  the full RGBA write mask and the [expected Metal source](../../tests/gpu/golden/aw_light_mask/expected.metal).
-  A source difference produces a unified diff. Only line endings are normalized.
-- **Metal** translates the words again and compiles that fresh source on
-  the Mac. The [offscreen renderer](../../tests/gpu/golden/render.mm) draws a
-  full-screen triangle into a 2×2 RGBA8Unorm target with nearest filtering
-  and edge clamping. The runner compares all 16 bytes and reports the first
-  differing coordinate, channel and values. Replacing the source golden cannot
-  change the pixels it checks. A missing device returns 77 and CTest marks a
-  skip. Compilation, pipeline, command or pixel failures fail the test.
-
-These checks cover the generated operation with explicit inputs. To verify a
-particular game draw, follow [GPU replay](GPU_REPLAY.md) and
-[Metal diagnostics](METAL.md) separately. Keep game shaders, captures,
-compiled libraries and logs private.
+The output bytes are regression references for these controlled inputs.
+A matching row does not verify the original game's draw state or confirm
+correct presentation. See [GPU replay](GPU_REPLAY.md) and
+[Metal diagnostics](METAL.md) for those checks. A known rejection records
+where translation stopped. It cannot establish rendering support.
 
 ## Review a change
 
-After rebuilding, inspect the diagnostic before updating any expectation.
-To save a candidate outside the fixture, run from the repository root.
+For detailed output, run the focused tests with `ctest -V`. Locate the
+reported digest prefix in `aw.csv`. Check the first affected stage and
+review the changed operations before updating a reference. A change in
+formatting alone can affect an IR or source digest. For a newly accepted
+program, verify the input layout and the resulting pixels on a Mac.
+
+To produce a separate candidate for review, first rebuild the probe with
+testing enabled. From the repository root, choose a **new** file in the
+ignored build directory.
 
 ```sh
-fixture=tests/gpu/golden/aw_light_mask
-python3 -B tests/gpu/golden/check.py "$fixture" --probe build-shaders/shader_probe \
-  --print-source > build-shaders/candidate.metal
-diff -u "$fixture/expected.metal" build-shaders/candidate.metal
+python3 -B tests/gpu/golden/check.py --probe build-shaders/shader_probe \
+  --image "$AW" --candidate build-shaders/aw-candidate.csv
+diff -u tests/gpu/golden/aw.csv build-shaders/aw-candidate.csv
 ```
 
-A difference gives `diff` exit code 1. Trace it back to the instructions,
-slots, channels and export. For an intentional change, review the candidate
-and the independent pixel calculation before editing the checked-in files.
-The runner never rewrites them. Rerun both tests and include their results
-with the diff. To check the entire analyzer, run
-`ctest --test-dir build-shaders --parallel 3 --no-tests=error --output-on-failure`.
-
-## Add a fixture
-
-1. Create a directory under `tests/gpu/golden` with an original
-   `pixel.words`. Use hexadecimal words separated by whitespace and
-   `#` for instruction comments.
-2. In `case.json`, list `bindings` in Metal slot order. Give each its
-   `image_sgpr`, `sampler_sgpr` and four `rgba` pixels. Derive
-   `expected_rgba` independently of the translator. The renderer supports
-   1–16 directly bound 2D textures, UVs at `locn0`, no user buffer and
-   one full RGBA output. Extend the runner first for other interfaces.
-3. Use `--print-source` with the new path. Review and save the result as
-   `expected.metal`. Add `add_pixel_golden(directory_name)` beside the
-   existing case in the [analyzer CMake file](../../tools/shader_analysis/CMakeLists.txt).
-4. Rebuild, list the tests with `ctest --test-dir build-shaders -N -R '^gpu[.]golden[.]'`
-   and run the golden tests. In a temporary copy, change one expected
-   byte and confirm the Metal test identifies that coordinate and channel.
+The candidate command requires Metal for every direct success and refuses
+to overwrite an existing file. Normal tests never rewrite the baseline.
+Review each changed row and update the coverage counts and independent
+controls when the supported set changes. Rerun all three checks with the
+same image. Keep game binaries, translated source, private captures and
+logs outside Git. Only the manifest and test code belong in the repository.
