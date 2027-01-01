@@ -231,6 +231,24 @@ bool fresh_compute_table(std::span<const Word> words, const Packet& table, Word 
 
 constexpr size_t graphics_barrier_packets = 11;
 
+// The cache pair from decode_scoped_graphics_sync orders the upcoming
+// buffer launch. It neither completes the previous barrier nor authorizes
+// the rest of an independent_direct_run.
+bool prelaunch_cache_pair(std::span<const Word> words, std::span<const Packet> body,
+                          size_t i, const RegisterFile& state, const std::set<Address>& releases) {
+    constexpr std::array<Word, 10> cache{
+        0xc0004600, 0x2c, 0xc0065800, 0x4000, 0xfffffffe, 0xff, 1, 0, 0x19, 0};
+    if (i + 3 >= body.size()) return false;
+    const auto tail = words.subspan(body[i].offset);
+    const auto& bank = body[i+2];
+    const auto& grid = body[i+3];
+    return tail.size() >= cache.size() && std::ranges::equal(tail.first(cache.size()), cache) &&
+           words[bank.offset] == 0xc0087600 && bank.payload[0] == 0x240 &&
+           words[grid.offset] == 0xc0031500 && grid.payload[0] && grid.payload[1] == 1 &&
+           grid.payload[2] == 1 && grid.payload[3] == 0x41 &&
+           fresh_compute_table(words, body[i-1], 8, state, releases);
+}
+
 // No-restore leading_grid subset. Check the group counts against the
 // volume descriptor as in plan_scoped_r16_upload. This proves packet
 // geometry only, without reading constants or authorizing a memory access.
@@ -699,6 +717,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                                              : address - commands < input.words.size_bytes());
     };
     size_t indexed_marker = body.size(), delayed_grid = body.size();
+    size_t prelaunch_event = body.size();
     std::set<Address> releases;
     bool scratch_owned = false, command_alias = false;
     auto check_alias = [&](Address address, size_t bytes, size_t offset) {
@@ -862,6 +881,12 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             break;
         default:
             if (!ordered) throw Error{"unsupported_operation", p.offset};
+            if (i == prelaunch_event && !sync.active() && current &&
+                prelaunch_cache_pair(input.words, body, i, *current, releases)) {
+                record_flush(body.subspan(i, 2));
+                ++i;
+                continue;
+            }
             if (policy == FramePolicy::generic && !sync.active() &&
                 (header == 0xc0065800u || header == 0xc0064900u)) {
                 const auto event = decode_generic_standalone(p, header);
@@ -885,6 +910,9 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 // These eleven packets journal only sync effects. No SH write
                 // can intervene, and only the immediately following grid qualifies.
                 const auto next = i + graphics_barrier_packets;
+                // Only one SH table may separate this validated barrier
+                // from the event. The table is applied by the normal loop.
+                prelaunch_event = next + 1;
                 if (i >= 2 && next < body.size() && input.words[body[next].offset] == 0xc0031500 &&
                     body[next].payload[1] > 1 && input.words[body[i-1].offset] == 0xc00e7600 &&
                     body[i-1].payload[0] == 0x240 &&
