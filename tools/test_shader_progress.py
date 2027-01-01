@@ -64,6 +64,35 @@ def graph():
     stops, events, skipped, context = progress.scan(steps, checks)
     assert len(stops) == 1 and stops[0][3] == 'wave_activity' and skipped == 0
     assert context[0][3] == 'SCbranchExecz@0->24'
+    assert context[0][6:] == ('local', 'SCbranchExecz@0:fallthrough->4', '0:exec=entry')
+
+    def path(site, *nodes):
+        return progress.required_branches({s.pc:s for s in nodes}, site)
+
+    # The untaken path jumps over the read. A textual interval ending
+    # at byte 12 would lose the outer decision. Both conditions matter.
+    nested = [at(0, 'SCbranchVccz', 's106 s107', jump=12), at(4, 'SBranch', jump=24),
+              at(12, 'cmp', writes='scc'), at(16, 'SCbranchScc0', 'scc', jump=24),
+              at(20, 'read'), at(24, 'SEndpgm')]
+    assert path(20, *nested) == ('local', 'SCbranchVccz@0:taken->12 SCbranchScc0@16:fallthrough->20',
+                                 '0:s106=entry 0:s107=entry 16:scc=cmp@12')
+    assert path(24, *nested) == ('local', '', '')
+    # The optional write may replace the incoming condition. Neither
+    # edge of the first branch is mandatory after the join.
+    joined = [at(0, 'SCbranchScc0', 'scc', jump=8), at(4, 'cmp', writes='scc'),
+              at(8, 'SCbranchScc1', 'scc', jump=16), at(12, 'read'), at(16, 'SEndpgm')]
+    assert path(12, *joined) == ('local', 'SCbranchScc1@8:fallthrough->12', '8:scc=ambiguous')
+    assert path(12, *joined, at(4, 'write', writes='unknown'))[2] == '8:scc=unknown'
+    loop = [at(0, 'cmp', writes='scc'), at(4, 'SCbranchScc1', 'scc', jump=12),
+            at(8, 'SBranch', jump=0), at(12, 'read'), at(16, 'SSetpcB64')]
+    assert path(12, *loop) == ('local', 'SCbranchScc1@4:taken->12', '4:scc=cmp@0')
+    assert path(12, at(0, 'SBranch', jump=0), at(12, 'read')) == ('unreachable', '', '')
+    assert path(4, at(0, 'SCbranchVccnz', jump=4), at(4, 'read')) == ('local', '', '')
+    chain = [at(n, 'SCbranchExecz', jump=520) for n in range(0, 516, 4)]
+    assert path(516, *chain, at(516, 'read'), at(520, 'SEndpgm')) == ('limit', '', '')
+    for bad in (at(0, 'SSetpcB64'), at(0, 'SSwappcB64'), at(0, 'SRfeB64'),
+                at(0, 'SCbranchExecz', jump=8), at(0, 'SCbranchVccz'), at(0, 'SBranch')):
+        assert path(4, bad, at(4, 'read')) == ('incomplete', '', '')
     assert any(row[0] == 12 and row[3] == 'buffer_descriptor_rewritten' for row in events)
     for bad in ('', 'END\tx\n', 'END\ty', 'T\t4\t4\tEXP\tExp\t1\t\t\t\t\t'):
         try:
