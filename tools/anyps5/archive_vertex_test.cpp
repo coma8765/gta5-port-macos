@@ -458,6 +458,60 @@ int main() try {
         words.insert(words.end()-1,body.begin(),body.end());
         return words;
     };
+    auto position_first = [&] {
+        auto first = code;
+        std::rotate(first.begin()+7,first.begin()+12,first.end()-1);
+        std::rotate(first.end()-6,first.end()-2,first.end()-1);
+        return first;
+    };
+    // PARAM0 and POS0 use old v9. XY reads its index from the same
+    // register it replaces with Y, then PARAM1 consumes both new words.
+    constexpr Word xy = 0xe0042004, args = 0x80030809, vmwait = 0xbf8c3f70;
+    auto indexed = after_position({0xf8000203,0x0709,xy,args,vmwait,0xf8000213,0x0908});
+    auto xy_stage = archive_graphics::vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(indexed));
+    const auto& source = xy_stage.source;
+    if (xy_stage.buffers.size() != 1 || xy_stage.buffers[0].formatted_words != 2 ||
+        xy_stage.buffers[0].extent != 12 || xy_stage.buffers[0].formatted_offset != 4 ||
+        !source.contains("word100_0 = r5 < shape0.y ? data0[r5 * shape0.x + 1u] : 0u;") ||
+        !source.contains("word100_1 = r5 < shape0.y ? data0[r5 * shape0.x + 2u] : 0u;") ||
+        !source.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+        !source.contains("float4(as_type<float>(r5), as_type<float>(r3), 0.0f, 0.0f), "
+                         "float4(as_type<float>(word100_0), as_type<float>(word100_1)"))
+        throw std::runtime_error("post-position XY routing mismatch");
+    {
+        using namespace archive_graphics;
+        using namespace ps5::gpu;
+        const auto& request = xy_stage.buffers.front();
+        std::array<Word,8> users{0,0,0,0,0x2000,20u << 16,2,0x4dfac};
+        std::array<uint8_t,40> bytes{};
+        bytes[24] = 37;
+        bytes[28] = 91;
+        const Snapshot memory[]{{0x2000,bytes}};
+        auto view = [&] {
+            auto desc = descriptor<4>(request.descriptor,xy_stage.reads,{},users);
+            return indexed_view(request,desc,memory);
+        };
+        auto data = view();
+        if (data.bytes.size() != 40 || data.stride != 20 || data.bytes[data.stride+4] != 37 || data.bytes[data.stride+8] != 91)
+            throw std::runtime_error("wrong XY descriptor or stride");
+        for (auto stride : {0u,12u,24u}) { // missing, truncated format, short backing
+            users[5] = stride << 16;
+            try { (void)view(); }
+            catch (const Error&) { continue; }
+            throw std::runtime_error("accepted unproven XY bounds");
+        }
+    }
+    auto incomplete = position_first();
+    incomplete.insert(incomplete.begin()+18,{xy,args,vmwait});
+    reject_at(incomplete,18);
+    reject_at(after_position({xy,args,0xbf8cff0f,0xf8000203,0x0908}),26); // export wait
+    reject_at(after_position({xy,args,vmwait+1,0xf8000203,0x0809}),26); // partial wait
+    reject_at(after_position({xy,args,xy,0x80030705}),25); // overlapping destination
+    reject_at(after_position({xy,args,xy,0x80030a09}),25); // pending index
+    reject_at(after_position({xy,args ^ 0x40000000}),23); // unknown scalar offset
+    reject_at(after_position({xy,args ^ 0x40}),23); // unwritten index
+    reject_at(after_position({xy+1,args}),23); // unaligned
+    reject_at(after_position({xy+0x40000,args}),23); // XYZ
     auto params = after_position({lo,hi,0x80000004,combine,0x7e12026a,0x7e0e026b,
                                   0xf8000203,0x00000709});
     auto output = translate(params);
@@ -473,9 +527,7 @@ int main() try {
         !output.contains("), float4(as_type<float>(r9), as_type<float>(r10), 0.0f, 0.0f)"))
         throw std::runtime_error("post-position scalar routing mismatch");
     for (Word op : {lo,combine}) {
-        auto first = code;
-        std::rotate(first.begin()+7,first.begin()+12,first.end()-1);
-        std::rotate(first.end()-6,first.end()-2,first.end()-1);
+        auto first = position_first();
         first.insert(first.begin()+9,{lo,hi,4});
         (void)translate(first);
         first.insert(first.begin()+21,op);
