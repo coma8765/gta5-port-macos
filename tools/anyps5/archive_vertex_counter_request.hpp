@@ -2,9 +2,9 @@
 #include "archive_vertex_counter.hpp"
 
 namespace archive_graphics {
-// Catch this translation stop to resolve one lane and one iteration
-// against the linked draw. It owns no guest spans and authorizes no
-// dispatch. A step says nothing about other lanes in the same wave.
+// Resolve one step or the entire linked, contiguous draw at this stop.
+// Evidence owns no guest spans and authorizes no dispatch. A step
+// says nothing about other lanes in the same wave.
 struct VertexCounterRequest final : std::runtime_error {
     using Words = std::array<uint32_t,4>;
     struct Selection {
@@ -18,21 +18,37 @@ struct VertexCounterRequest final : std::runtime_error {
         unsigned descriptor_word, addend_offset, index;
         bool operator==(const XY&) const = default;
     };
-    struct Step {
-        unsigned vertices, id, iteration;
+    struct Inputs {
+        unsigned vertices;
         uint64_t allocation;
         std::array<unsigned,7> inputs{}; // SGPR roots and exact scalar word
         std::optional<Selection> selection;
         std::vector<Selection> later;
-        std::vector<Words> prefix_descriptors, pending_descriptors, pending_data;
+        std::vector<Words> prefix_descriptors, pending_descriptors;
         std::vector<uint32_t> prefix_words;
-        uint32_t packed{}, stride{};
-        std::optional<XY> xy;
+        uint32_t stride{};
         std::array<Words,4> descriptors{}; // scalar, packed, indices, records
+        bool operator==(const Inputs&) const = default;
+    };
+    struct Step : Inputs {
+        unsigned id, iteration;
+        uint32_t packed{};
+        std::optional<XY> xy;
+        std::vector<Words> pending_data;
         std::array<unsigned,6> indices{};
         std::array<Words,6> data{};
         bool active{};
         bool operator==(const Step&) const = default;
+    };
+
+    struct Draw : Inputs {
+        unsigned active_vertices{};
+        uint64_t iterations{};
+        std::optional<XY> first_xy;
+        // Exact words in vertex, iteration and issue order. Packed counts
+        // delimit lanes, and the index words determine all record addresses.
+        std::vector<uint32_t> selected;
+        bool operator==(const Draw&) const = default;
     };
 
     // A table pointer and its view displacement must depend on the
@@ -327,10 +343,32 @@ struct VertexCounterRequest final : std::runtime_error {
     }
 
     Step step(const auto& state, unsigned id, unsigned iteration) const {
+        return resolve(state,id,iteration,nullptr);
+    }
+
+    Draw validate(const auto& state) const {
+        Draw draw{};
+        static_cast<Inputs&>(draw) = resolve(state,0,0,&draw);
+        return draw;
+    }
+
+    void recheck(const auto& state, const Step& prior) const {
+        if (step(state,prior.id,prior.iteration) != prior)
+            throw ps5::gpu::Error{"stale_counter_step",prior.id};
+    }
+
+    void recheck(const auto& state, const Draw& prior) const {
+        if (validate(state) != prior) throw ps5::gpu::Error{"stale_counter_draw",0};
+    }
+
+private:
+    // Borrowed views and scratch values never survive a validation attempt.
+    // A failed rebind cannot publish partial evidence or reuse an old view.
+    Step resolve(const auto& state, unsigned id, unsigned iteration, Draw* draw) const {
         using namespace ps5::gpu;
         if (!state.fixture.empty() || id >= state.vertex_count || state.memory.empty())
             throw Error{"invalid_counter_draw",id};
-        Step out{state.vertex_count,id,iteration,state.base};
+        Step out{{state.vertex_count,state.base},id,iteration};
         const auto& packed = views.front();
         const auto& scalar = reads[multiplier.terms.front().value];
         out.inputs = {scalar.sgpr,scalar.offset,scalar.bytes,multiplier.terms.front().word,
@@ -400,53 +438,94 @@ struct VertexCounterRequest final : std::runtime_error {
         };
         const auto input = view(out.descriptors[1],packed);
         if (state.vertex_count > input.records) throw Error{"counter_index_bounds",id};
-        fetch(input,id,1,&out.packed);
-        // These reads precede the branch even on a zero-trip lane.
-        // Snapshot evidence only, without retiring the pending VGPRs.
+        // overlapping_inputs admits at most two additional pre-branch views.
+        std::array<BufferView,2> pending{};
+        uint32_t origin = 0, bias = 0;
+        out.pending_data.resize(views.size()-1);
+        unsigned lane_words = 1;
         for (unsigned n = 1; n < views.size(); ++n) {
-            const auto v = view(out.pending_descriptors.emplace_back(),views[n]);
-            uint64_t index = id;
+            pending[n-1] = view(out.pending_descriptors.emplace_back(),views[n]);
+            lane_words += views[n].formatted_words;
             if (views[n].formatted_words == 2) {
                 const unsigned pair = multiplier.terms.front().value;
-                const auto origin = resolve_word({{{ScalarOffset::loaded,pair,1}}},reads,bound,state.users);
-                const auto bias = resolve_word({{{ScalarOffset::loaded,pair+1,0}}},reads,bound,state.users);
-                const uint64_t sum = uint64_t(id)+bias;
-                // Reject signed negation overflow and unsigned wrap even
-                // when the low bits would name a valid record.
-                if (origin == 0x80000000u || sum > UINT32_MAX || sum < origin || sum-origin > (UINT32_MAX >> 2))
-                    throw Error{"counter_index_bounds",id};
-                index = 4*(sum-origin)+3;
-                out.xy = XY{views[n].descriptor.word,reads[pair+1].offset,unsigned(index)};
-            } else if (state.vertex_count > v.records) throw Error{"counter_index_bounds",id};
-            fetch(v,index,views[n].formatted_words,out.pending_data.emplace_back().data());
+                origin = resolve_word({{{ScalarOffset::loaded,pair,1}}},reads,bound,state.users);
+                bias = resolve_word({{{ScalarOffset::loaded,pair+1,0}}},reads,bound,state.users);
+                out.xy = XY{views[n].descriptor.word,reads[pair+1].offset,0};
+            } else if (state.vertex_count > pending[n-1].records) throw Error{"counter_index_bounds",id};
         }
-        const unsigned count = out.packed & 255;
-        if (out.stride <= 1 || iteration >= count) return out;
-        // Keep the widened address calculations through the record checks.
-        // A wrapped product or shift must never select a smaller valid index.
-        const auto x = view(out.descriptors[2],indices);
-        const uint64_t base = out.packed >> 8;
-        const uint64_t element = base + uint64_t(out.stride)*iteration;
-        auto read = [&](unsigned n, uint64_t index, const BufferView& v, unsigned width) {
-            fetch(v,index,width,out.data[n].data());
-            out.indices[n] = unsigned(index);
+        auto trips = [&] { return out.stride > 1 ? out.packed & 255u : 0u; };
+        if (draw) {
+            // Limit owned evidence to 16 MiB before allocating. Each trip
+            // selects three X words and three XYZW records. Count from the
+            // already bound packed view, never from an unchecked draw size.
+            constexpr uint64_t max_words = 1u << 22;
+            uint64_t words = uint64_t(state.vertex_count)*lane_words;
+            if (words > max_words) throw Error{"counter_evidence_limit",0};
+            for (id = 0; id < state.vertex_count; ++id) {
+                fetch(input,id,1,&out.packed);
+                words += 15*trips();
+                if (words > max_words) throw Error{"counter_evidence_limit",id};
+            }
+            draw->selected.resize(words);
+            id = 0;
+        }
+        size_t cursor = 0;
+        auto capture = [&](const BufferView& v, uint64_t index, unsigned width, uint32_t* dst) {
+            fetch(v,index,width,dst);
+            if (draw) {
+                if (cursor+width > draw->selected.size()) throw Error{"stale_counter_draw",id};
+                std::memcpy(draw->selected.data()+cursor,dst,4*width);
+                cursor += width;
+            }
         };
-        read(0,element,x,1);
-        read(1,base + uint64_t(out.stride)*count + iteration,x,1);
-        read(2,element+1,x,1);
-        const uint64_t first = 3ull * ((uint64_t(out.data[2][0]) << 8) | out.data[0][0]);
-        const auto xyzw = view(out.descriptors[3],records);
-        for (unsigned j = 0; j < 3; ++j) read(j+3,first+j,xyzw,4);
-        out.active = true;
+        std::optional<BufferView> x, xyzw;
+        auto visit = [&](unsigned k, unsigned count) {
+            // Lazily bind conditional views once, only on an active lane.
+            if (!x) x = view(out.descriptors[2],indices);
+            // Keep products, shifts and sums wide through the record checks.
+            const uint64_t base = out.packed >> 8;
+            const uint64_t element = base + uint64_t(out.stride)*k;
+            auto read = [&](unsigned n, uint64_t index, const BufferView& v, unsigned width) {
+                capture(v,index,width,out.data[n].data());
+                out.indices[n] = unsigned(index);
+            };
+            read(0,element,*x,1);
+            read(1,base + uint64_t(out.stride)*count + k,*x,1);
+            read(2,element+1,*x,1);
+            const uint64_t first = 3ull * ((uint64_t(out.data[2][0]) << 8) | out.data[0][0]);
+            if (!xyzw) xyzw = view(out.descriptors[3],records);
+            for (unsigned j = 0; j < 3; ++j) read(j+3,first+j,*xyzw,4);
+            out.active = true;
+        };
+        const unsigned end = draw ? state.vertex_count : id+1;
+        for (; id < end; ++id) {
+            // Earlier reads are required even when the guard skips the loop.
+            capture(input,id,1,&out.packed);
+            for (unsigned n = 1; n < views.size(); ++n) {
+                uint64_t index = id;
+                if (views[n].formatted_words == 2) {
+                    const uint64_t sum = uint64_t(id)+bias;
+                    if (origin == 0x80000000u || sum > UINT32_MAX || sum < origin ||
+                        sum-origin > (UINT32_MAX >> 2)) throw Error{"counter_index_bounds",id};
+                    index = 4*(sum-origin)+3;
+                    out.xy->index = unsigned(index);
+                    if (draw && !id) draw->first_xy = out.xy;
+                }
+                capture(pending[n-1],index,views[n].formatted_words,out.pending_data[n-1].data());
+            }
+            const unsigned count = trips();
+            if (!draw) {
+                if (iteration < count) visit(iteration,count);
+                return out;
+            }
+            if (count) ++draw->active_vertices;
+            draw->iterations += count;
+            for (unsigned k = 0; k < count; ++k) visit(k,count);
+        }
+        if (draw && cursor != draw->selected.size()) throw Error{"stale_counter_draw",id};
         return out;
     }
 
-    void recheck(const auto& state, const Step& prior) const {
-        if (step(state,prior.id,prior.iteration) != prior)
-            throw ps5::gpu::Error{"stale_counter_step",prior.id};
-    }
-
-private:
     std::vector<Read> reads;
     ScalarOffset multiplier;
     std::vector<IndexedBuffer> views;
