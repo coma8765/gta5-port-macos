@@ -679,6 +679,73 @@ int main() try {
     reject_at(after_position({load,offset,0x88048381,wait}),25); // pending destination
     (void)translate(after_position({load,offset,lo,wait,0x88046a04}));
     reject_at(after_position({load,offset,lo}),27); // independent logic cannot retire a load
+    constexpr Word load_lo = 0xf4200000 | (106u << 6) | 6u;
+    constexpr Word init_lo = 0x886aff80, equal_lo = 0xbf066a80, add_lo = 0x98eaff6a;
+    // CSELECT observes the shared SCC expressions in the body. It remains
+    // unsupported after POS0, where only the scalar words can be exported.
+    struct CarryCase { Word input, addend, result; bool equal, carry; };
+    for (auto t : {CarryCase{0,7,7,true,false},
+                   CarryCase{0x10000001,3,19,false,true}, // shift alone
+                   CarryCase{0x0fffffff,16,0,false,true}, // addition alone
+                   CarryCase{0xffffffff,17,1,false,true}}) {
+        auto flags = translate(guarded({init_lo,t.input,equal_lo,0x85068182,
+                                        add_lo,t.addend,0x85068182}));
+        auto begin_flags = flags.find("uint r0 = ");
+        unsigned low, literal;
+        int consumed = 0;
+        if (begin_flags == std::string::npos ||
+            std::sscanf(flags.c_str()+begin_flags,
+                        "uint r0 = 0u | %uu; uint r1 = (0u == r0) ? 2u : 1u; "
+                        "uint r2 = r0 << 4u; uint r3 = r2 + %uu; "
+                        "uint r4 = (((r0 >> 28u) != 0u || r3 < r2)) ? 2u : 1u;%n",
+                        &low,&literal,&consumed) != 2 || !consumed)
+            throw std::runtime_error("wrong VCC equality or shift-add SCC operands");
+        const Word scaled = low << 4, sum = scaled + literal;
+        const auto wide = std::uint64_t(t.input) * 16 + t.addend;
+        if ((low == 0) != t.equal || sum != t.result || sum != Word(wide) ||
+            ((low >> 28) != 0 || sum < scaled) != t.carry || (wide > 0xffffffffu) != t.carry)
+            throw std::runtime_error("wrong VCC result or carry");
+
+        auto exports = translate(after_position({
+            init_lo,t.input,hi,4,0x7e12026a,0x7e0e026b,0xf8000203,0x0709,
+            equal_lo,add_lo,t.addend,0x7e12026a,0x7e0e026b,0xf8000213,0x0709}));
+        if (!exports.contains("r6 = 0u | " + std::to_string(low) + "u;") ||
+            !exports.contains("r7 = 6u & 4u;") ||
+            !exports.contains("r8 = r6;") || !exports.contains("r9 = r7;") ||
+            !exports.contains("r10 = r6 << 4u;") ||
+            !exports.contains("r11 = r10 + " + std::to_string(literal) + "u;") ||
+            !exports.contains("r12 = r11;") || !exports.contains("r13 = r7;") ||
+            !exports.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+            !exports.contains("float4(as_type<float>(r8), as_type<float>(r9), 0.0f, 0.0f), "
+                              "float4(as_type<float>(r12), as_type<float>(r13)"))
+            throw std::runtime_error("VCC shift-add changed previous exports or high word");
+    }
+    for (Code op : {Code{equal_lo},Code{add_lo,7}}) {
+        auto first = position_first();
+        first.insert(first.begin()+9,lo);
+        first.insert(first.begin()+19,op.begin(),op.end());
+        reject_at(first,19); // connectivity still owed
+        Code arm{lo,full,select_exec,save,execz | Word(op.size())};
+        arm.insert(arm.end(),op.begin(),op.end());
+        arm.push_back(restore);
+        reject_at(guarded(arm),19);
+        reject_at(after_position(op),23);
+        Code mask_only{lo,0x7d840a83};
+        mask_only.insert(mask_only.end(),op.begin(),op.end());
+        reject_at(after_position(mask_only),25);
+        Code pending_lo{lo,load_lo,offset};
+        pending_lo.insert(pending_lo.end(),op.begin(),op.end());
+        pending_lo.push_back(wait);
+        reject_at(after_position(pending_lo),26);
+        pending_lo.insert(pending_lo.begin()+3,wait);
+        pending_lo.pop_back();
+        (void)translate(after_position(pending_lo));
+    }
+    reject_at(after_position({lo,0xbf076a80}),24); // inequality
+    reject_at(after_position({hi,4,0xbf066b80}),25); // high comparison
+    reject_at(after_position({lo,0x98ebff6a,7}),24); // different destination
+    reject_at(after_position({lo,0x98ea816a}),24); // inline addend
+    reject_at(after_position({lo,equal_lo,0x85068182}),25); // unverified consumer
     // Overwrite v5 after reading its old value. Evaluate the emitted operands
     // on the host against fixed results, including wrap and masked counts.
     constexpr Word add_shift = 0xd7470005, rhs = 261u << 9;
@@ -780,7 +847,6 @@ int main() try {
     // VMUL writes back to its vector input. Only the selected source loses its sign.
     constexpr Word mul5 = 0x100a0af9, abs_scalar = 0x06a60614, clamp_scalar = 0x26862614;
     constexpr Word abs_vector_lo = 0x2686066a, clamp_lo = 0x2686266a;
-    constexpr Word load_lo = 0xf4200000 | (106u << 6) | 6u;
     if (!translate(guarded({load_lo,offset,wait,mul5,abs_vector_lo})).contains(
             "as_type<float>(b4[0]) * abs(as_type<float>(id))"))
         throw std::runtime_error("retired VCC word missing");
