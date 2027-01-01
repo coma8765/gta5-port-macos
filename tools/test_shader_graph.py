@@ -82,6 +82,44 @@ def run(probe):
     pixel('nested-lgkm-conditional', read + nested[:-1] + [LOAD_WAIT, 0x7E000204], 'SWaitcnt')
     pixel('nested-skipped', coords + sample + [0xBF068180, *nested[1:], 0x7E000308], 'VMovB32')
 
+    # EXECZ may target the first common scalar instruction. An actual
+    # lane-dependent scalar load on the taken path is still unresolved.
+    varying = compare(0xC2, 128, 2)
+    suffix = [*read, mov(22, 128), restore(12), LOAD_WAIT, 0x7E000204]
+    for mask in (VCC, 128, 126):
+        pixel('common', [varying, save(12, mask), 0xBF880001, 0x7E000281, *suffix],
+              contains=['b0[0]'])
+    arm = [0x7E000280, varying, save(12, VCC)]
+    pixel('pending-arm', [*arm, 0xBF880002, *read, *suffix], 'SLoadDwordx4')
+    pixel('no-restore', [*arm, 0xBF880001, 0x7E000281, *read], 'SCbranchExecz')
+    pixel('bad-pair', [*arm, 0xBF880001, 0x7E000281, *read, restore(14)], 'SCbranchExecz')
+    pixel('middle', [*arm, 0xBF880001, *read, restore(12)], 'SCbranchExecz')
+    pixel('damage', [*arm, 0xBF880001, 0x7E000281, mov(13, 129), *suffix], 'SCbranchExecz')
+    pixel('nested-common', [*arm, save(14, VCC), 0xBF880001, 0x7E000281,
+                            mov(22, 129), restore(14), restore(12)])
+    primitive_arm = [compare(0xC2, 128, 5), save(24, VCC), 0xBF880001, 0x7E0A0308]
+    vertex('vertex-common', [*primitive_arm, *load[:2], restore(24), LOAD_WAIT, 0x7E0A020C],
+           contains=['b0[0]', '? r'])
+    vertex('vertex-common-damage', [*primitive_arm, mov(25, 129), restore(24)], 'SCbranchExecz')
+    vertex('vertex-common-mismatch', [*primitive_arm, *load[:2], restore(26)], 'SCbranchExecz')
+    vertex('vertex-common-early', [*primitive_arm, *load[:2], restore(24), 0x7E0A020C], 'VMovB32')
+    # The mask controls the actual texture access as well as the final
+    # destination. Interpolation halves must have the same region identity.
+    initial = [*coords, 0x7E100280, 0x7E120280, *arm]
+    pixel('explicit-sample', [*initial, 0xBF880003, *sample, vm, restore(12), 0x7E000308],
+          contains=['? image0.sample(', 'level(0.0f)', 'join'])
+    pixel('nested-load', [*initial, save(14, VCC), *image, vm, restore(14), restore(12), 0x7E000309],
+          contains=['&& (p', '&& all(', 'join'])
+    pixel('skipped-sample', [*coords, save(12, 128), 0xBF880002, *sample, restore(12), 0x7E000280],
+          absent=['texture2d'])
+    pixel('undrained', [*initial, *image, restore(12), vm], 'SWaitcnt')
+    pixel('unresolved-image', [mov(1, 129), *initial, *sample, vm, restore(12)], 'ImageSample')
+    pixel('divergent-derivatives', [0xBE98047E, 0xBEFE0A7E, *initial, 0xF0800108, sample[1],
+          vm, restore(12), restore(24)], 'ImageSample')
+    pixel('guarded-pair', [0xBEFC0300, *arm[1:], 0xC8140500, 0xC8150501, restore(12), 0x7E000280],
+          contains=['attr1'])
+    pixel('split-pair', [0xBEFC0300, *arm[1:], 0xC8140500, restore(12), 0xC8150501], 'VInterpP2F32')
+
     # Shared image binding with three coordinates, including NSA padding.
     xyz_regs = [0x7E080280, 0x7E0A0281, 0x7E0C0281]
     check(probe, 'volume', [*xyz_regs, 0xF0000510, 4, vm, 0xF800180F, 0x01000100, 0xBF810000],
@@ -110,6 +148,27 @@ def run(probe):
     vertex('vertex-early', [*xyz_regs, 0xF09C0F08, vs_sample], 'Exp')
     vertex('vertex-stale-image', [*xyz_regs, mov(8, 128), 0xF09C0F08, vs_sample, vm], 'ImageSample')
     vertex('vertex-stale-sampler', [*xyz_regs, mov(20, 128), 0xF09C0F08, vs_sample, vm], 'ImageSample')
+
+    def vop3(op, x=261, y=264, z=261):
+        return [op, x | y << 9 | z << 18]
+
+    vertex('log', [0x7E0A4EF9, 0x00260605], contains=['log2(abs(as_type<float>(id)))'])
+    vertex('log-partial', [0x7E0A4EF9, 0x00260505], 'VLogF32')
+    vertex('sub-sat', [0x080A10F9, 0x0606A605],
+           contains=['saturate((as_type<float>(id) - as_type<float>(inst)) * 4.0f)'])
+    vertex('sub-neg-zero', [0x7E0A02FF, 0x80000000, 0x080A10F9, 0x06160605],
+           contains=['2147483648u', '-as_type<float>(r0) - as_type<float>(inst)'])
+    vertex('mad-sat', vop3(0xD5418005), contains=['float p0 =', 'saturate(p0 + as_type<float>(id))'])
+    vertex('fma-sat', vop3(0xD54B8005), contains=['saturate(fma('], absent=['float p0 ='])
+    vertex('mad-pending', xy + vop3(0xD5418005), 'VMadF32')
+    vertex('mad-invalid', vop3(0xD5410805), decode_error='VOP3 source modifiers')
+    vertex('mul24-alias', [0x160A1105], contains=['(id & 0xffffffu) * (inst & 0xffffffu)'])
+    vertex('mad24', vop3(0xD5430005), contains=['(id & 0xffffffu) * (inst & 0xffffffu) + id'])
+    vertex('mad24-pending', xy + vop3(0xD5430005), 'VMadU32U24')
+    vertex('mad24-invalid', vop3(0xD5430805), decode_error='VOP3 source modifiers')
+    for factor, addend in ((0, 0), (0xFFFFFFFF, 0xFE000000), (0xFFFFFF, 0xFFFFFFFE)):
+        vertex('mad24-high', [0x7E0A02FF, factor, 0x7E1002FF, addend, *vop3(0xD5430005, 261, 261, 264)],
+               contains=[f'{factor}u', f'{addend}u', '(r0 & 0xffffffu) * (r0 & 0xffffffu) + r1'])
 
     vertex('reverse', [0x0A0A1105], contains=['as_type<float>(inst) - as_type<float>(id)'])
     vertex('madak', [0x420A1105, 0x3F800000], contains=['float p0 =', 'p0 + as_type<float>(1065353216u)'])

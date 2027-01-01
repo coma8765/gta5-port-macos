@@ -2,6 +2,7 @@
 
 #include "archive_pixel_guarded_read.hpp"
 #include "archive_sdwa.hpp"
+#include "archive_exec_suffix.hpp"
 #include "archive_alu.hpp"
 #include "archive_smem.hpp"
 #include "archive_pixel_exec_spill.hpp"
@@ -38,6 +39,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     bool pending = false, norm = false, ended = false, pack = false;
     unsigned pc = 0, skip_until = 0;
     unsigned opcode = 0;
+    unsigned joined_restore = 0;
     auto physical = PixelPredicates::physical;
     auto require = [&](bool ok, std::source_location at = std::source_location::current()) {
         if (!ok) throw LoweringError("unsupported pixel operation at byte " + std::to_string(pc) +
@@ -93,6 +95,15 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             pc += 4*i.wordCount;
             continue;
         }
+        if (joined_restore && pc == joined_restore) {
+            joined_restore = 0; // Already selected the live VGPRs at the common suffix.
+            pc += 4;
+            continue;
+        }
+        if (pred.guarded() && pred.regions.back().target == pc && pred.regions.back().restore_pc) {
+            joined_restore = pred.regions.back().restore_pc;
+            pred.join(pc,inputs,body,require);
+        }
         while (pred.guarded() && pc == pred.regions.back().target &&
                pred.regions.back().restore == pred.none)
             pred.join(pc,inputs,body,require);
@@ -103,8 +114,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require(pc < r.target || (&r == &pred.regions.back() && pc == r.target &&
                         (i.op == O::SMovB64 || i.op == O::SAndn2B64)));
             }
-            require((i.family != F::MIMG || (pred.regions.size() == 1 && i.op == O::ImageSampleLzO)) &&
-                    i.family != F::MUBUF && i.family != F::VINTRP && i.family != F::EXP &&
+            require(i.family != F::MUBUF && i.family != F::EXP &&
                     i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32 && i.op != O::SWqmB64);
             if (i.op == O::SWaitcnt && pending && !(i.rawWords[0] & 0x3f00u))
                 require(pred.activity() == PixelPredicates::Activity::active);
@@ -197,14 +207,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             return name;
         };
         auto emit_float = [&](std::string value) {
-            // SDWA applies the output multiplier before saturation.
-            switch (i.destination.omod) {
-            case 1: value = "(" + value + ") * 2.0f"; break;
-            case 2: value = "(" + value + ") * 4.0f"; break;
-            case 3: value = "(" + value + ") * 0.5f"; break;
-            }
-            if (i.destination.clamp) value = "saturate(" + value + ")";
-            emit_bits("as_type<uint>(" + value + ")");
+            emit_bits(float_result(i.destination,std::move(value)));
         };
         switch (i.op) {
         case O::SNop:
@@ -387,10 +390,17 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     pc == region.start+4 && i.branchTarget > pc);
             const auto* target = FindInstructionAtProgramCounter(program,i.branchTarget);
             pred.forward(pc,i.branchTarget,require);
-            require(target && (target->rawWords[0] == (0xbefe0400u | region.restore) ||
-                    (!region.alternate && target->op == O::SAndn2B64 &&
-                     target->destination.kind == K::ExecLo && pred.pair(target->source0) &&
-                     physical(target->source0) == region.restore && target->source1.kind == K::ExecLo)));
+            const bool alternate = target && !region.alternate && target->op == O::SAndn2B64 &&
+                target->destination.kind == K::ExecLo && pred.pair(target->source0) &&
+                physical(target->source0) == region.restore && target->source1.kind == K::ExecLo;
+            if (!alternate) {
+                const auto end = exec_restore_pc(program,i.branchTarget,region.restore,require);
+                if (end != i.branchTarget) {
+                    pred.forward(pc,end,require);
+                    for (const auto& r : pred.regions) require(!r.target || end < r.target);
+                    region.restore_pc = end;
+                }
+            }
             region.target = i.branchTarget;
             if (pred.activity() == PixelPredicates::Activity::inactive) skip_until = region.target;
             break;
@@ -428,20 +438,20 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             if (i.op != O::VInterpMovF32)
                 require(inputs.center < inputs.regs.size()-1 && !pred.conditional[inputs.center] &&
                         !pred.conditional[inputs.center+1]);
-            inputs.interpolate(i,result,require);
+            inputs.interpolate(i,result,pred.guarded() ? 1+pred.regions.back().start : 0,require);
             break;
         case O::ImageLoad:
         case O::BufferLoadDword: case O::BufferLoadDwordx2: case O::BufferLoadDwordx3:
         case O::BufferLoadDwordx4: case O::BufferLoadFormatX: case O::BufferLoadFormatXyzw: {
             auto get = [&](unsigned r){ return inputs.get(r,require); };
             auto put = [&](unsigned r, auto x){ inputs.put(r,std::move(x),require); };
-            if (i.op == O::ImageLoad) inputs.image_load(i,result,body,sm,get,put,require);
+            if (i.op == O::ImageLoad) inputs.image_load(i,result,body,sm,get,put,require,pred.active_lanes());
             else inputs.buffer_load(i,result,body,sm,get,put,require);
             break;
         }
         case O::ImageGather4Lz: case O::ImageGather4LzO:
         case O::ImageSample: case O::ImageSampleLz: case O::ImageSampleLzO:
-            inputs.sample(i,result,body,wqm,sm,require,pred.guarded() ? pred.regions.back().condition : std::string{});
+            inputs.sample(i,result,body,wqm && !pred.narrowed(),sm,require,pred.active_lanes());
             break;
         case O::SLoadDword: case O::SLoadDwordx2: case O::SLoadDwordx4:
         case O::SLoadDwordx8: case O::SLoadDwordx16:
@@ -870,7 +880,7 @@ inline uint pack_norm(uint bits, bool snorm) {
         if (!args.empty()) args += ", ";
         args += "constant uint* user_data [[buffer(" + std::to_string(result.user_slot) + ")]]";
     }
-    inputs.buffers(result,args,require);
+    inputs.buffers(result,args,body,require);
     if (quad) {
         if (!args.empty()) args += ", ";
         args += "uint lane [[thread_index_in_quadgroup]]";

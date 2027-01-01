@@ -21,6 +21,38 @@ inline int check_vector_bindings() {
         return pixel_msl(program,PixelRequest{});
     };
 
+    // 28 reserved arguments leave room for exactly two data buffers and
+    // one shape array. No partially emitted arguments on overflow.
+    {
+        MetalStage stage;
+        for (unsigned i = 0; i < 27; ++i) stage.reads.push_back({i,0,4});
+        stage.user_words = 2;
+        stage.user_slot = 28;
+        stage.buffers.resize(2);
+        std::string args, body;
+        VectorMemory::buffers(stage,args,body,check);
+        check(stage.buffers[0].slot == 29 && stage.buffers[1].slot == 30 &&
+              stage.buffers[0].shape_slot == 27 && stage.buffers[1].shape_slot == 27 &&
+              args.contains("shapes [[buffer(27)]]") && body.contains("shape1 = shapes[1]"));
+        auto exhausted = [&] {
+            std::string a, b;
+            try { VectorMemory::buffers(stage,a,b,check); }
+            catch (const std::runtime_error&) { check(a.empty() && b.empty()); return; }
+            check(false);
+        };
+        stage.user_slot = 16;
+        exhausted();
+        stage.user_slot = 28;
+        stage.buffers.resize(3);
+        exhausted();
+        std::array<BufferView,2> views{{{0,16,25,{}},{0,8,35,{}}}};
+        const auto first = indexed_shapes(views);
+        check(first == std::vector<uint32_t>{4,25,2,35});
+        views[0].stride = 12;
+        views[1].records = 2;
+        check(indexed_shapes(views) == std::vector<uint32_t>{3,25,2,2} && first[0] == 4);
+    }
+
     // 4x4, RGBA8, 256-byte pitch. UV=(.5,.5), offset=(-1,+1).
     std::array<uint8_t,1024> pixels{};
     pixels[3*256+4+1] = 73;

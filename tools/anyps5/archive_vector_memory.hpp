@@ -88,7 +88,8 @@ struct VectorMemory : ReadQueue {
     }
 
     void image_load(const ShaderRecompiler::RdnaInstruction& i, MetalStage& out,
-                    std::string& body, ScalarMemory& sm, auto get, auto put, auto require) {
+                    std::string& body, ScalarMemory& sm, auto get, auto put, auto require,
+                    const std::string& active = {}) {
         using namespace ShaderRecompiler;
         if (i.imageDimension == RdnaImageDimension::Dim2DMsaa)
             unsupported(i,"unsupported multisample image load");
@@ -107,7 +108,8 @@ struct VectorMemory : ReadQueue {
         const auto z = volume ? ", " + get(address(i,2,dims,require)) : "";
         const auto depth = volume ? ", " + image + ".get_depth()" : "";
         body += "    " + type + " " + xy + " = " + type + "(" + x + ", " + y + z + ");\n";
-        body += "    float4 " + value + " = all(" + xy + " < " + type + "(" + image +
+        const auto enabled = active.empty() ? "" : "(" + active + ") && ";
+        body += "    float4 " + value + " = " + enabled + "all(" + xy + " < " + type + "(" + image +
                 ".get_width(), " + image + ".get_height()" + depth + ")) ? " + image + ".read(" + xy +
                 ", 0u) : float4(0.0f);\n";
         issue(Kind::image,require);
@@ -196,25 +198,35 @@ struct VectorMemory : ReadQueue {
     }
 
     // Allocate only after all scalar requests and direct user data are known.
-    static void buffers(MetalStage& out, std::string& args, auto require) {
+    static void buffers(MetalStage& out, std::string& args, std::string& body, auto require) {
+        if (out.buffers.empty()) return;
         std::array<bool,31> used{};
         for (auto& read : out.reads) used.at(read.slot) = true;
-        if (out.user_words) used.at(out.user_slot) = true;
+        if (out.user_words) {
+            require(out.user_slot < used.size() && !used[out.user_slot]);
+            used[out.user_slot] = true;
+        }
+        require(out.buffers.size()+1 <= size_t(std::ranges::count(used,false)));
         auto free_slot = [&] {
             const auto slot = std::ranges::find(used,false)-used.begin();
             require(size_t(slot) < used.size());
             used[slot] = true;
             return unsigned(slot);
         };
+        // One uint2 per validated view, in the same order as dataN.
+        const auto shapes = free_slot();
+        if (!args.empty()) args += ", ";
+        args += "constant uint2* shapes [[buffer(" + std::to_string(shapes) + ")]]";
+        std::string aliases;
         for (size_t n = 0; n < out.buffers.size(); ++n) {
             const auto id = std::to_string(n);
             auto& b = out.buffers[n];
             b.slot = free_slot();
-            b.shape_slot = free_slot();
-            if (!args.empty()) args += ", ";
-            args += "const device uint* data" + id + " [[buffer(" + std::to_string(b.slot) +
-                    ")]], constant uint2& shape" + id + " [[buffer(" + std::to_string(b.shape_slot) + ")]]";
+            b.shape_slot = shapes;
+            args += ", const device uint* data" + id + " [[buffer(" + std::to_string(b.slot) + ")]]";
+            aliases += "    const uint2 shape" + id + " = shapes[" + id + "];\n";
         }
+        body.insert(0,aliases);
     }
 };
 }

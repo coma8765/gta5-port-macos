@@ -177,7 +177,10 @@ int main() try {
     reject(code, 11, 0x10); // outstanding exports
     reject(code, 12, 1u << 8); // wrong vertex count
     reject(code, 14, 1u << 9); // undefined input
-    reject(code, 19, 1u << 15); // MAD clamp
+    auto clamped = code;
+    clamped[19] |= 1u << 15;
+    if (!translate(clamped).contains("saturate(p")) throw std::runtime_error("missing MAD clamp");
+    reject(code, 19, 1u << 11); // MAD OP_SEL remains unsupported
     reject(code, 21, 1); // incomplete position
     reject(code, 22, 2); // undefined component
     return 0;

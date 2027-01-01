@@ -1,6 +1,7 @@
 #pragma once
 #include "archive_vector_memory.hpp"
 #include "archive_sdwa.hpp"
+#include "archive_exec_suffix.hpp"
 #include "archive_alu.hpp"
 #include <array>
 #include <cstdint>
@@ -64,6 +65,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         std::string condition;
         unsigned target, restore;
         decltype(vgpr) before;
+        unsigned restore_pc{};
     };
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
@@ -76,6 +78,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     std::string fields, attributes;
     unsigned serial = 0, pc = 0;
     unsigned opcode = 0;
+    unsigned joined_restore = 0;
     auto check = [&](bool ok, std::source_location at = std::source_location::current()) {
         if (!ok) throw LoweringError("unsupported vertex dataflow at byte " + std::to_string(pc) +
                                     " (RDNA op " + std::to_string(opcode) + ")", at);
@@ -126,7 +129,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         return reg(a);
     };
     auto as_float = [&](Arg a) {
-        return (a.negate ? "-as_type<float>(" : "as_type<float>(") + read(a) + ")";
+        auto x = "as_type<float>(" + read(a) + ")";
+        if (a.absolute) x = "abs(" + x + ")";
+        return a.negate ? "-" + x : x;
     };
     auto emit = [&](const std::string& expr) {
         auto name = "r" + std::to_string(serial++);
@@ -171,29 +176,46 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         opcode = static_cast<unsigned>(i.op);
         check(i.programCounter == pc && phase != finished && !i.clampResult && i.unsupportedReason.empty());
         const auto &a = i.source0, &b = i.source1, &c = i.source2, &d = i.destination;
-        const bool mad = i.family == F::VOP3 && i.op == VMadF32;
+        const bool mad = i.family == F::VOP3 && (i.op == VMadF32 || i.op == VFmaF32);
         const bool move = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VMovB32;
-        const bool mul = d.explicitSdwaDst && i.family == F::VOP2 && i.op == VMulF32;
-        auto plain = [&](const Arg& x, bool extract = false) {
-            check(!x.absolute && (!x.negate || mad || move || mul) && !x.negateHi && !x.clamp &&
-                  (!x.omod || (mul && x.omod == 1)) &&
+        const bool log = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VLogF32;
+        const bool fp_sdwa = log || (d.explicitSdwaDst && i.family == F::VOP2 &&
+                                    (i.op == VMulF32 || i.op == VSubF32));
+        auto plain = [&](const Arg& x, bool extract = false, bool dest = false) {
+            const bool fp = mad || fp_sdwa;
+            check((!x.absolute || (!dest && fp)) && (!x.negate || (!dest && (fp || move))) &&
+                  !x.negateHi && (!x.clamp || (dest && fp)) &&
+                  (!x.omod || (dest && fp_sdwa && x.omod <= 3)) &&
                   !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext &&
                   (x.sdwaSel == 6 || (extract && x.sdwaSel < 6)));
         };
         plain(a,move);
-        for (const auto& x : {b,c,i.source3,d}) plain(x);
+        for (const auto& x : {b,c,i.source3}) plain(x);
+        plain(d,false,true);
         if (d.explicitSdwaDst) {
-            // Full DWORD destinations. Only MOV can extract a byte or word.
             check((i.rawWords[0] & 511) == 249 && i.wordCount == 2);
             if (move) check((i.rawWords[1] & 0xff68ff00u) == 0x00000600u);
-            else check(i.family == F::VOP2 &&
-                       (i.rawWords[1] & (mul ? 0x6f6fbf00u : 0x7f7fff00u)) == 0x06060600u);
+            else if (i.op == VMulF32) {
+                check((i.rawWords[1] & 0x6f6fbf00u) == 0x06060600u);
+            } else if (fp_sdwa) {
+                // Full DWORD sources and destination only, no ignored bits.
+                check(!d.sdwaDstUnused && !(i.rawWords[1] & (log ? 0xff400000u : 0x40400000u)));
+            } else check(i.family == F::VOP2 && (i.rawWords[1] & 0x7f7fff00u) == 0x06060600u);
         }
         // Reject reserved modifier combinations ignored by the decoder too.
         if (i.family == F::VOP3) {
             const bool pair_out = i.op == VMadU64U32 || i.op == VAddcU32;
-            check(!(i.rawWords[0] & (pair_out ? 0x8000u : 0xff00u)) &&
+            check(!(i.rawWords[0] & (pair_out ? 0x8000u : mad ? 0x7800u : 0xff00u)) &&
                   !(i.rawWords[1] & (mad ? 0x18000000u : 0xf8000000u)));
+        }
+        if (joined_restore && pc == joined_restore) {
+            joined_restore = 0;
+            pc += 4;
+            continue;
+        }
+        if (!guards.empty() && guards.back().target == pc && guards.back().restore_pc) {
+            joined_restore = guards.back().restore_pc;
+            join();
         }
         // Predicated VGPR writes have no effects on inactive lanes. In
         // particular, do not speculate scalar memory across an EXECZ skip.
@@ -487,8 +509,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         case SCbranchExecz: {
             check(!guards.empty() && !guards.back().target);
             forward(i.branchTarget);
-            const auto* target = FindInstructionAtProgramCounter(program,i.branchTarget);
-            check(target->rawWords[0] == (0xbefe0400u | guards.back().restore));
+            check(guards.back().restore != no_restore);
+            const auto end = exec_restore_pc(program,i.branchTarget,guards.back().restore,check);
+            if (end != i.branchTarget) {
+                for (const auto& g : guards) check(!g.target || end < g.target);
+                guards.back().restore_pc = end;
+            }
             guards.back().target = i.branchTarget;
             break;
         }
@@ -618,6 +644,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             std::string expr;
             if (i.family == F::VOP1 && i.op == VMovB32)
                 expr = move ? sdwa_move(i,read,check) : read(a);
+            else if (i.family == F::VOP1 && i.op == VLogF32) {
+                const auto src = i.rawWords[0] & 511u;
+                check(log || src < 249 || src >= 255);
+                expr = float_result(d,"log2(" + as_float(a) + ")");
+            }
             else if (i.family == F::VOP1 && (i.op == VRcpF32 || i.op == VRcpIflagF32 ||
                      i.op == VTruncF32 || i.op == VCvtU32F32 || i.op == VCvtI32F32 || i.op == VSqrtF32 ||
                      i.op == VRsqF32 || i.op == VCeilF32)) {
@@ -653,6 +684,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 expr = read(a) + " - " + read(b);
             else if (i.family == F::VOP3 && i.op == VAdd3U32)
                 expr = read(a) + " + " + read(b) + " + " + read(c);
+            else if ((i.family == F::VOP2 && i.op == VMulU32U24) ||
+                     (i.family == F::VOP3 && i.op == VMadU32U24)) {
+                // Unsigned low 24-bit factors. The addend and result are full DWORDs.
+                expr = "(" + read(a) + " & 0xffffffu) * (" + read(b) + " & 0xffffffu)";
+                if (i.op == VMadU32U24) expr += " + " + read(c);
+            }
             else if (i.family == F::VOP3 && i.op == VMulLoU32)
                 expr = read(a) + " * " + read(b);
             else if (i.family == F::VOP3 && i.op == VMulHiU32)
@@ -675,18 +712,16 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 expr = "as_type<uint>(" + as_float(b) + " - " + as_float(a) + ")";
             } else if (i.family == F::VOP2 && (i.op == VSubF32 || i.op == VAddF32 || i.op == VMulF32)) {
                 const char* op = i.op == VSubF32 ? " - " : i.op == VAddF32 ? " + " : " * ";
-                auto value = as_float(a) + op + as_float(b);
-                if (d.omod) value = "(" + value + ") * 2.0f";
-                expr = "as_type<uint>(" + value + ")";
+                expr = float_result(d,as_float(a) + op + as_float(b));
             } else if (mad || (i.family == F::VOP2 && (i.op == VMacF32 || i.op == VMadmkF32 || i.op == VMadakF32))) {
                 // The decoder shares MAC/MK/AK opcodes between separate and fused products.
                 const auto x = as_float(a), y = as_float(b), z = as_float(i.op == VMacF32 ? d : c);
-                if (!mad && i.opcodeId >= 0x2b)
-                    expr = "as_type<uint>(fma(" + x + ", " + y + ", " + z + "))";
+                if (i.op == VFmaF32 || (!mad && i.opcodeId >= 0x2b))
+                    expr = float_result(d,"fma(" + x + ", " + y + ", " + z + ")");
                 else {
                     auto product = "p" + std::to_string(serial);
                     msl += "    float " + product + " = " + x + " * " + y + ";\n";
-                    expr = "as_type<uint>(" + product + " + " + z + ")";
+                    expr = float_result(d,product + " + " + z);
                 }
             } else check(false);
             const bool uniform_move = i.op == VMovB32 && guards.empty() &&
@@ -708,7 +743,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     }
     check(phase == finished && !pending && vm.issued == vm.retired);
     vm.textures(stage,params_msl);
-    vm.buffers(stage,params_msl,check);
+    vm.buffers(stage,params_msl,msl,check);
     std::string source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (compare_float) source += Compare::float_msl;
     if (uses_extract64) source += R"(

@@ -5,6 +5,17 @@
 #include <string>
 
 namespace archive_graphics {
+// Apply floating-point result modifiers in instruction order.
+inline std::string float_result(const ShaderRecompiler::RdnaOperand& dst, std::string value) {
+    switch (dst.omod) {
+    case 1: value = "(" + value + ") * 2.0f"; break;
+    case 2: value = "(" + value + ") * 4.0f"; break;
+    case 3: value = "(" + value + ") * 0.5f"; break;
+    }
+    if (dst.clamp) value = "saturate(" + value + ")";
+    return "as_type<uint>(" + value + ")";
+}
+
 // VOP2 uses VCC implicitly. VOP3B encodes the destination mask pair in
 // bits 8..14. Accept only unmodified, unclamped forms with a mask input.
 inline bool plain_addc(const ShaderRecompiler::RdnaInstruction& i) {
