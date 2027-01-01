@@ -320,6 +320,25 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
         const auto captured=observe(frame,0,0,&vm);
         check(has(captured,eud,48) && has(captured,second,4096) && has(captured,image,2*65536) &&
               has(captured,buffers+256,32));
+        {
+            // The EUD contains a packed, compressed sampled image. The
+            // metadata and the padded color allocation are separate inputs.
+            constexpr W color_bytes=4*65536;
+            const W keys=second+color_bytes;
+            std::array<W,8> packed{second>>8,(50u<<20)|(3u<<30),(255u<<14)|63,
+                                   0x91b00fac,0,0x700000,0x6b0000,keys>>16};
+            write(eud,packed);
+            const auto images=observe(frame,0,0,&vm);
+            check(has(images,second,color_bytes) && has(images,keys,4096) && has(images,eud,48));
+            write(eud+28,unmapped>>16);
+            observe(frame,unmapped,4096,&vm);
+            write(eud+28,second>>16);
+            journal_reject("invalid_dcc_range",[&]{observe(frame,0,0,&vm);});
+            write(eud+28,keys>>16);
+            write(eud+24,0x6b0001u);
+            journal_reject("unsupported_packed_dcc_image",[&]{observe(frame,0,0,&vm);});
+            write(eud,std::array<W,8>{second>>8,1u<<20,0,0x90500204,0,0x700000,0,0});
+        }
         check(has(captured,eh,224));
         auto header=*std::ranges::find(captured,eh,&gpu::Resource::address);
         check(!gpu::indexed_fetch_layout(header,8,ec>>8,0));
