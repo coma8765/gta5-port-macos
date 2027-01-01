@@ -133,6 +133,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     std::bitset<256> retained_writes;
     std::string retained_vcc;
     unsigned retained_compare = 0, retained_reg = 0, retained_end = 0, retained_pair = pred.none;
+    unsigned complement_pc = 0;
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         uniform_prefix = uniform_prefix && pred.preserves_uniformity(i);
@@ -961,6 +962,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             if (coverage.empty && coverage.wave == PixelPredicates::Activity::unresolved) {
                 require(!loop && !outer && !row && choices.waiting.empty());
                 choices.filtered(i,coverage.keep,request,pred,sm,result,body,require);
+            } else if (i.op == O::SBufferLoadDwordx4 && complement_pc &&
+                       pred.regions.size() == 1 && pred.regions.front().start == complement_pc &&
+                       pred.activity() == PixelPredicates::Activity::unresolved) {
+                choices.retained(program,i,pred,sm,result,body,require);
             } else if (pixel_scalar_read(program,i,pred,sm,result,args,require)) pending = true;
             break;
         case O::SWaitcnt:
@@ -1114,6 +1119,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require(retained_end && pc == retained_end+4 && !pred.guarded() && !outer && !pending &&
                         retained_pair != saved && retained_pair <= 100 && !image_restore);
                 PixelMaskLoop::check_complement(program,i,retained_pair,require);
+                complement_pc = pc;
                 require(!inputs.regs[i.source1.reg].empty());
                 const auto bit = define("bool",exec_comparison(i,read,pred.compare_float,require));
                 pred.enter(bit,pc,0,retained_pair,inputs,require);

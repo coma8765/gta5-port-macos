@@ -872,6 +872,57 @@ static void carried_intersection() {
             check(((first | second) & covered) == covered);
         }
     }
+    // A mandatory word at byte 28 binds [0,32). In the first arm
+    // s[32:35] can reuse [16,32) without another binding or wave vote.
+    auto guarded = neq;
+    guarded[32] += 3;
+    guarded.insert(guarded.begin()+33,{0xf4280800,0xfa000010,0xbf8cc07f});
+    guarded.insert(guarded.begin(),{0xf4200a00,0xfa00001c,0xbf8cc07f});
+    for (unsigned width : {32u,64u}) for (unsigned n = 0; n < 4; ++n) {
+        guarded[32] = std::array{0u,0x80000000u,0x7fc12345u,0x3f800000u}[n];
+        guarded[39] = 0x7e000220 + n;
+        PixelRequest request;
+        request.formats = 9;
+        request.wave_size = width;
+        const auto stage = pixel_msl(RdnaInstructionDecoder{}.Decode(guarded),request);
+        check(stage.reads.size() == 1 && stage.reads[0].offset == 28 && stage.reads[0].bytes == 4);
+        check(stage.source.contains("bool p136 = rdna_compare(0u, join132_0, 13u);"));
+        const auto name = "p144_" + std::to_string(n);
+        check(stage.source.contains(name + " = p136 ? b0[" + std::to_string(4+n) + "] : 0u;"));
+        check(stage.source.contains("r156 = " + name + ";") &&
+              stage.source.contains("join172_0 = !p136 ? r168 : r156;"));
+        const uint32_t users[]{0x2000,16u<<16,2,0x4dfac};
+        std::array<uint8_t,32> data{};
+        const uint32_t expected = 0x12345678u+n;
+        std::memcpy(data.data()+16+4*n,&expected,4);
+        const ps5::gpu::Snapshot memory{0x2000,data};
+        const auto bound = archive_graphics::bind(stage.reads,users,{&memory,1});
+        check(bound.size() == 1 && bound.front().data.size() == 32);
+        uint32_t actual;
+        std::memcpy(&actual,bound.front().data.data()+16+4*n,4);
+        check(actual == expected);
+        // A snapshot of the mandatory word alone cannot supply the prefix.
+        const ps5::gpu::Snapshot tail{0x201c,std::span(data).last(4)};
+        try { archive_graphics::bind(stage.reads,users,{&tail,1}); check(false); }
+        catch (const ps5::gpu::Error& e) { check(std::string_view(e.reason) == "missing_range"); }
+        const ps5::gpu::Snapshot conflict[]{memory,{0x2010,std::span(data).subspan(16,4)}};
+        try { archive_graphics::bind(stage.reads,users,conflict); check(false); }
+        catch (const ps5::gpu::Error& e) { check(std::string_view(e.reason) == "overlapping_snapshot"); }
+    }
+    for (auto [index,word] : std::initializer_list<std::pair<unsigned,uint32_t>>{
+             {1,0xfa000018}, {0,0xf4200a08}, // short prefix or different descriptor
+             {0,0xf4200000}, // clobber descriptor after taking the address
+             {2,0xbf800000}, {35,0xbf880003}, {41,0xbf880002}, // pending or wrong targets
+             {36,0xf4280200}, {37,0xfa000014}, {37,0xfa000011}, // saved pair, bounds, alignment
+             {37,0x02000010}, {38,0xbf8cc17f}, {38,0x7e000220}, // dynamic offset, partial or late wait
+             {42,0x7e000220}}) { // alternate arm cannot see a first-arm definition
+        code = guarded;
+        code[index] = word;
+        reject(code,9);
+    }
+    code = guarded;
+    code.insert(code.begin()+44,0x7e000223); // nor can the joined suffix
+    reject(code,9);
     for (auto [index,word] : std::initializer_list<std::pair<unsigned,uint32_t>>{
              {31,0x7c3a0081}, {31,0x7c3a0100}, {31,0x7c3a0480}, // nonzero, vector lhs, missing VGPR
              {32,0xbf880002}, {32,0xbf890001}, {34,0x8afe7e08}, // wrong edge or coverage pair
