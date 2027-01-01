@@ -1,0 +1,128 @@
+#pragma once
+#include "archive_vertex.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include "gpu/shader/fragment_resource.hpp"
+
+namespace archive_graphics {
+// CPU only. Resolve the same automatic draw again on every evaluation.
+// The ordinary archive replay has no registration in VertexState, and
+// cannot supply this proof by passing a mode or a program address.
+class VertexCounterLink {
+    using Capture = ps5::gpu::SubmissionCapture;
+    using Request = VertexCounterRequest;
+    using Word = ps5::gpu::Word;
+
+public:
+    struct Mode {
+        Word bits;
+        bool dx10_clamp, ieee, fp16_overflow;
+        bool operator==(const Mode&) const = default;
+    };
+
+private:
+    struct Program {
+        ps5::gpu::Origin origin;
+        Word queue, sequence;
+        uint64_t submit, commands;
+        size_t packet;
+        Word stages, rsrc1, rsrc2;
+        ps5::gpu::Resource header, code;
+        std::vector<Word> users;
+        bool operator==(const Program&) const = default;
+
+        // Pinned AgcDriver ShaderRegistry.cpp DecodeFloatMode, type 2.
+        // Type 1 uses a different register and overflow bit.
+        Mode mode() const {
+            return {(rsrc1 >> 12) & 255, bool(rsrc1 & (1u << 21)),
+                    bool(rsrc1 & (1u << 23)), bool(rsrc1 & (1u << 31))};
+        }
+    } program;
+    Request::Draw draw;
+
+    VertexCounterLink(Program p, Request::Draw d) : program(std::move(p)), draw(std::move(d)) {}
+
+    template<class Consume>
+    static auto resolve(const Capture& capture, size_t packet, const Program* prior, Consume consume) {
+        using namespace ps5::gpu;
+        namespace fr = fragment_resource;
+        fr::validate_capture(capture);
+        std::vector<Snapshot> memory;
+        for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
+        // Start from unknown SH state. Never pair a separately supplied
+        // CommandEvent with another capture or use the final register bank.
+        const auto events = CommandReducer{}.reduce({capture.commands.words,memory});
+        const auto it = std::ranges::find(events,packet,&CommandEvent::offset);
+        if (it == events.end() || !it->is_reduced_draw() || !it->operands().automatic ||
+            it->operands().predicated || it->operands().instances != 1 ||
+            it->require(vertex_base_register) || it->require(0xc242) != 4)
+            throw Error{"invalid_counter_draw",packet};
+        const auto stages = it->require(0xa2d5);
+        // Restrict the contiguous route to the nonlegacy passthrough
+        // configuration, with the primitive wave-width bit either way.
+        if ((stages & ~0x00400000u) != 0x02002000u)
+            throw Error{"unsupported_counter_route",packet};
+        const auto binding = fr::reduced_draw_binding(capture,*it,true);
+        const auto registered = fr::lookup(capture,binding,true);
+        // lookup requires exactly one profiled primitive registration,
+        // including its relocated sections, exact LO/HI and code extent.
+        const auto& header = *std::ranges::find_if(capture.resources,[&](const Resource& r) {
+            return fr::match(r,binding,fr::Stage::primitive).has_value();
+        });
+        using program_detail::read_field;
+        const auto table = read_field(header,32,8)-header.address;
+        std::array<std::optional<Word>,2> resources;
+        for (unsigned j = 0; j < header.bytes[92]; ++j) {
+            const auto at = table+8*j;
+            const auto slot = read_field(header,at,4);
+            if (slot != 0x8a && slot != 0x8b) continue;
+            auto& field = resources[slot-0x8a];
+            if (field) throw Error{"ambiguous_counter_resources",packet};
+            field = read_field(header,at+4,4);
+            if (it->get(0x2c00+slot) != field) throw Error{"mismatched_counter_resources",packet};
+        }
+        if (!resources[0] || !resources[1]) throw Error{"missing_counter_resources",packet};
+        Program p{capture.origin,capture.queue_id,capture.sequence,capture.submit_pc,capture.commands.address,
+                  packet,stages,*resources[0],*resources[1],header,registered.resource,{}};
+        const unsigned count = ((p.rsrc2 >> 1) & 31) | ((p.rsrc2 >> 22) & 32);
+        if (!count || count > 32 || (p.rsrc2 >> 28)) throw Error{"invalid_counter_users",packet};
+        for (unsigned j = 0; j < count; ++j) p.users.push_back(it->require(0x2c8c+j));
+        if (prior && p != *prior) throw Error{"stale_counter_program",packet};
+        // Only binary32 nearest with flush-in/out. The oracle rejects
+        // subnormal operands/results, overflow and exceptional values.
+        // DX10/IEEE cannot substitute an exceptional result in this
+        // domain. No half operations occur. Retain all flags for reuse.
+        if (p.mode().bits & 0x33u) throw Error{"invalid_loop_float_mode",packet};
+
+        const auto offset = binding.entry()-p.code.address;
+        std::vector<Word> words((p.code.bytes.size()-offset)/4);
+        std::memcpy(words.data(),p.code.bytes.data()+offset,words.size()*4);
+        VertexState state{.base=binding.entry(),.users=p.users,.memory=memory};
+        try {
+            // Obtain the stop from these exact instructions. Delay the
+            // range until after matching so zero draws also yield a request.
+            (void)vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(words),state);
+        } catch (const Request& request) {
+            state.vertex_count = it->count;
+            return consume(p,request,state);
+        }
+        throw Error{"unproven_counter_join",packet};
+    }
+
+public:
+    Mode mode() const { return program.mode(); }
+
+    static VertexCounterLink bind(const Capture& capture, size_t packet) {
+        return resolve(capture,packet,nullptr,[](Program& p, const Request& request, VertexState state) {
+            auto evidence = request.validate_join(state);
+            return VertexCounterLink(std::move(p),std::move(evidence));
+        });
+    }
+
+    Request::Wave evaluate(const Capture& capture, unsigned first = 0) const {
+        return resolve(capture,program.packet,&program,[&](const Program& p, const Request& request, VertexState state) {
+            const auto width = (p.stages & 0x00400000u) ? 32u : 64u;
+            return request.evaluate(state,draw,first,width,p.mode().bits,true);
+        });
+    }
+};
+}

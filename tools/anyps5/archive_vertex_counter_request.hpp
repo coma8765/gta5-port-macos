@@ -461,17 +461,24 @@ struct VertexCounterRequest final : std::runtime_error {
         std::bitset<256> pending;
     };
 
+    // Numeric modes are arithmetic controls for anonymous fixtures only.
+    // Linked nonempty evidence is consumed through VertexCounterLink.
     Wave evaluate_wave(const auto& state, const Draw& prior, unsigned first,
                        unsigned width, std::optional<unsigned> float_mode) const {
+        if ((state.base || prior.allocation) && prior.iterations)
+            throw ps5::gpu::Error{"missing_counter_program",first};
         return evaluate(state,prior,first,width,float_mode,false);
     }
 
     Wave evaluate_join(const auto& state, const Draw& prior, unsigned first,
                        unsigned width, std::optional<unsigned> float_mode) const {
+        if ((state.base || prior.allocation) && prior.iterations)
+            throw ps5::gpu::Error{"missing_counter_program",first};
         return evaluate(state,prior,first,width,float_mode,true);
     }
 
 private:
+    friend class VertexCounterLink;
     Wave evaluate(const auto& state, const Draw& prior, unsigned first,
                   unsigned width, std::optional<unsigned> float_mode, bool joined) const {
         using ps5::gpu::Error;

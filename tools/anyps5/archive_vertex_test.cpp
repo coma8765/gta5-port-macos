@@ -1,4 +1,5 @@
 #include "archive_vertex.hpp"
+#include "archive_vertex_counter_link.hpp"
 #include "archive_sample_view.hpp"
 #include "archive_pixel.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -1922,6 +1923,149 @@ void counter_loop() {
         code[skip] |= code.size()-skip-1;
         return code;
     };
+    {
+        auto identified = draw;
+        identified.base = 0x20000;
+        const auto split_plan = request(both(exact));
+        const auto prior = split_plan.validate_join(identified);
+        fails("missing_counter_program",[&]{ split_plan.evaluate_join(identified,prior,0,32,0); });
+        fails("missing_counter_program",[&]{ plan.evaluate_wave(identified,plan.validate(identified),0,64,0); });
+    }
+    {
+        using Link = VertexCounterLink;
+        auto code = fixture(16,7);
+        const auto body = both(exact);
+        code.insert(code.begin()+14,body.begin(),body.end());
+        if (code.size() > 200) throw std::runtime_error("counter fixture too large");
+        code.resize(200,0xbf800000);
+        // tests/gpu/primitive.cpp profiled registration, with the two
+        // primitive controls and an unrelated pixel slot.
+        constexpr Word flags = 0x802c0017, control = 24u << 1;
+        Code h(376/4);
+        h[0] = 0x34333231;
+        h[1] = 0x18;
+        h[2] = 0x30000+96;
+        h[4] = 0x20000;
+        h[8] = 0x30000+152;
+        h[16] = 376;
+        h[17] = 800;
+        h[22] = 2u << 16;
+        h[23] = 5;
+        Code sh{0xc8,0x200,0xc9,0,0x8a,flags,0x8b,control,0xa,0x1000};
+        std::copy(sh.begin(),sh.end(),h.begin()+38);
+        SubmissionCapture capture{Origin::generated,1,1,0x400,
+            {0x10000,{0xc0039f00,0x50000,0,0x80000000,1,
+                      0xc0036400,0x51000,0,0x80000000,2,
+                      0xc0036300,0x52000,0,0x80000000,5,
+                      0xc0187600,0x8c}},{},{},{}};
+        auto& commands = capture.commands.words;
+        commands.insert(commands.end(),users.begin(),users.end());
+        const auto packet = commands.size();
+        // A later SH overwrite must not affect this draw.
+        commands.insert(commands.end(),{0xc0012d00,3,2,0xc0017600,0x8a,flags^0x1000});
+        auto add = [&](Word address, const Code& words) {
+            auto& r = capture.resources.emplace_back();
+            r.address = address;
+            r.bytes.resize(4*words.size());
+            std::memcpy(r.bytes.data(),words.data(),r.bytes.size());
+        };
+        add(0x30000,h);
+        add(0x20000,code);
+        add(0x50000,{0x2d5,0x02402000});
+        add(0x51000,{0x242,4,0x24a,0});
+        add(0x52000,sh);
+        add(0x1000,{3,0,0,0});
+        add(0x2000,{0,0x401,0});
+        Code data(1024);
+        data[4] = data[5] = 1;
+        data[7] = 3;
+        add(0x4000,data);
+        add(0x8000,Code(1536*4,std::bit_cast<Word>(2.f)));
+        auto put = [](auto& c, unsigned slot, unsigned index, Word value) {
+            auto& bytes = c.resources.at(slot).bytes;
+            if (index >= bytes.size()/4) throw std::runtime_error("counter fixture offset");
+            std::memcpy(bytes.data()+4*index,&value,4);
+        };
+        auto mode = [&](auto& c, Word value) {
+            put(c,0,43,value);
+            put(c,4,5,value);
+        };
+        for (Word stride : {0u,1u,3u}) {
+            put(capture,5,0,stride);
+            const auto link = Link::bind(capture,packet);
+            const auto wave = link.evaluate(capture);
+            if (link.mode() != Link::Mode{0xc0,true,false,true} || wave.counter != 1 ||
+                wave.exec != 7 || wave.lanes[1].vgpr[64] != std::bit_cast<Word>(stride > 1 ? 3.f : 1.f) ||
+                wave.lanes[1].written[80] != (stride <= 1))
+                throw std::runtime_error("wrong registered counter evaluation");
+            auto altered = capture;
+            put(altered,6,2,0x400);
+            fails("stale_counter_draw",[&]{ link.evaluate(altered); });
+            for (unsigned bit : {18u,21u,23u,31u}) {
+                altered = capture;
+                mode(altered,flags^(1u << bit));
+                fails("stale_counter_program",[&]{ link.evaluate(altered); });
+            }
+        }
+        const auto link = Link::bind(capture,packet);
+        auto change = [&](std::string_view why, auto modify) {
+            auto altered = capture;
+            modify(altered);
+            fails(why,[&]{ link.evaluate(altered); });
+        };
+        change("missing_counter_resources",[&](auto& c){ put(c,0,42,0xa); });
+        change("missing_counter_resources",[&](auto& c){ put(c,0,44,0xb); });
+        change("ambiguous_counter_resources",[&](auto& c){ put(c,0,46,0x8a); });
+        change("mismatched_counter_resources",[&](auto& c){ put(c,4,5,flags^0x1000); });
+        change("mismatched_counter_resources",[&](auto& c){ put(c,4,7,control^2); });
+        change("mismatched_counter_resources",[&](auto& c){ put(c,4,4,0xa); });
+        change("missing_primitive_header",[&](auto& c){ put(c,0,22,1u<<16); });
+        change("missing_primitive_header",[&](auto& c){ put(c,4,1,0x201); });
+        change("missing_primitive_header",[&](auto& c){ put(c,0,8,0x30000+372); });
+        change("unsupported_draw",[&](auto& c){ put(c,3,3,1); });
+        change("stale_counter_program",[&](auto& c){ c.sequence++; });
+        change("stale_counter_program",[&](auto& c){ put(c,1,14+first+delta+12,0x3b808081); });
+        change("stale_counter_program",[&](auto& c){ put(c,2,1,0x02002000); });
+        change("stale_counter_program",[&](auto& c){ c.commands.words[17]++; });
+        // A second valid allocation with the same instructions and mode
+        // cannot replace the registered entry. Nor can a different draw
+        // packet with an identical register snapshot supply the proof.
+        change("stale_counter_program",[&](auto& c) {
+            c.resources[1].address = 0x20100;
+            put(c,0,4,0x20100);
+            put(c,0,39,0x201);
+            put(c,4,1,0x201);
+        });
+        auto later = capture;
+        later.commands.words.resize(packet+3);
+        later.commands.words.insert(later.commands.words.end(),{0xc0012d00,3,2});
+        const auto second_draw = Link::bind(later,packet+3);
+        fails("invalid_counter_draw",[&]{ second_draw.evaluate(capture); });
+        auto wide = capture;
+        put(wide,2,1,0x02002000);
+        mode(wide,0x00800017);
+        const auto wide_link = Link::bind(wide,packet);
+        if (wide_link.mode() != Link::Mode{0,false,true,false} || wide_link.evaluate(wide).exec != 7)
+            throw std::runtime_error("incorrect wave64 mode");
+        auto empty = capture;
+        put(empty,6,1,0x400);
+        empty.resources.resize(7); // neither loop view present
+        const auto skipped = Link::bind(empty,packet);
+        if (skipped.evaluate(empty).counter) throw std::runtime_error("empty linked loop");
+        put(empty,6,2,1);
+        fails("stale_counter_draw",[&]{ skipped.evaluate(empty); });
+        for (Word bits : {1u,2u,3u,16u,32u,48u}) {
+            auto altered = capture;
+            mode(altered,flags | (bits << 12));
+            fails("invalid_loop_float_mode",[&]{ Link::bind(altered,packet); });
+        }
+        for (Word invalid : {1u,0x7f800000u,0x7fc00000u}) {
+            auto altered = capture;
+            put(altered,8,257*12,invalid);
+            const auto bad = Link::bind(altered,packet);
+            fails("invalid_counter_float",[&]{ bad.evaluate(altered); });
+        }
+    }
     {
         const auto program = both(exact);
         const auto joined = request(program);
