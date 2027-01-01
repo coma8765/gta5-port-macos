@@ -253,6 +253,16 @@ int main() {
         low,two,0x20000300,0x1e0000ff,four,
         0x060200f9,0x3686066a,                  // 45: v1 = two - abs(v0)
         0x20020280,0x40000101,half,0x08000300,0x1e000300};
+    // Read each definition repeatedly. Alternate in-place arithmetic
+    // with a temporary defined only on the fallthrough.
+    constexpr uint32_t add_abs = 0x2686066a, sub_abs = 0x3686066a;
+    const Code repeated{
+        low,half,0xd7600004,0x10908,
+        0x060000f9,add_abs,                     // 32: v0 = half + abs(v0)
+        0x060200f9,sub_abs,                     // 34: v1 = half - abs(v0)
+        low,two,
+        0x060002f9,sub_abs,                     // 38: v0 = two - abs(v1)
+        0x060000f9,add_abs};                    // 40: v0 = two + abs(v0)
     auto extend = [](Code arm, const Code& body) {
         arm[14] += body.size();
         arm[25] += body.size();
@@ -305,6 +315,38 @@ int main() {
         reference_code[4] = half;
         reference_code[5] = 0xbe8f03ff;
         reference_code[6] = two;
+        // Independent reads from s14 and s15 under SAVEEXEC. Vary the
+        // number of uses without changing the control flow or the join.
+        for (unsigned extra : {0u,1u,9u}) {
+            auto body = repeated;
+            Code straight{nop,nop,nop,nop,0x060000f9,0x2686060e,0x060200f9,0x3686060e,
+                          nop,nop,0x060002f9,0x3686060f,0x060000f9,0x2686060f};
+            for (unsigned n = 0; n < extra; ++n) {
+                body.insert(body.end(),{0x060000f9,sub_abs});
+                straight.insert(straight.end(),{0x060000f9,0x3686060f});
+            }
+            auto independent = reference_code;
+            independent.insert(independent.begin()+28,straight.begin(),straight.end());
+            const auto result = translate(independent,0);
+            check(result.contains("as_type<float>(1056964608u) + abs(as_type<float>(r104))"));
+            check(result.contains("as_type<float>(1056964608u) + -abs(as_type<float>(r128))"));
+            check(result.contains("as_type<float>(1073741824u) + -abs(as_type<float>(r136))"));
+            check(result.contains("as_type<float>(1073741824u) + abs(as_type<float>(r152))"));
+            const auto join = 168 + 8*extra;
+            check(result.contains("join" + std::to_string(join) + "_0 = p92 ? r" +
+                                  std::to_string(join-8) + " : r72;"));
+            auto guarded_reads = extend(branch,body);
+            check(translate(guarded_reads,64) == result);
+
+            // At limit 7 the intersection is empty. VCCZ can still
+            // fall through on inactive bits or skip both literal writes.
+            // Neither word is usable after the three restores.
+            const unsigned after = join/4 + 11;
+            for (unsigned reg : {4u,5u,106u,107u}) {
+                guarded_reads[after] = 0x7e000200u | reg;
+                check(translate(guarded_reads,64,{.stop=after}).empty());
+            }
+        }
         reference_code.insert(reference_code.begin()+28,scratch.begin(),scratch.end());
         std::fill_n(reference_code.begin()+28,4,nop);
         reference_code[40] = reference_code[41] = nop;
@@ -543,9 +585,44 @@ int main() {
     changed = local;
     std::copy_n(local.begin()+30,2,changed.begin()+40); // repeated transfer to s4
     check(translate(changed,64,{.stop=40}).empty());
-    auto repeated = scratch;
-    repeated.insert(repeated.end(),{0x060200f9,0x3686066a});
-    check(translate(extend(arm,repeated),64,{.stop=52}).empty());
+    auto separated = scratch;
+    separated.insert(separated.end(),{0x060200f9,sub_abs});
+    check(translate(extend(arm,separated),64).contains(
+        "as_type<float>(1073741824u) + -abs(as_type<float>(r204))"));
+
+    const auto reads = extend(arm,repeated);
+    auto reject_read = [&](unsigned word, uint32_t op, unsigned stop,
+                           std::source_location at = std::source_location::current()) {
+        auto code = reads;
+        code.at(word) = op;
+        check(translate(code,64,{.stop=stop}).empty(),at);
+    };
+    for (unsigned use : {34u,40u}) {
+        const auto modifier = reads[use+1];
+        // Independently change each DWORD selector to a half or a byte.
+        for (unsigned shift : {8u,16u,24u})
+            for (unsigned delta : {2u,6u})
+                reject_read(use+1,modifier ^ (delta<<shift),use);
+        for (unsigned bit : {13u,14u,20u,21u,29u}) // clamp, scale, scalar NEG/ABS, missing vector ABS
+            reject_read(use+1,modifier ^ (1u<<bit),use);
+        reject_read(use+1,modifier+1,use); // opaque VCC_HI
+        reject_read(use+1,(modifier & ~255u) | 4u,use); // conditional lane reload in s4
+        reject_read(use,0x061000f9,use); // overwrite both spills in v8
+        reject_read(use,0x060010f9,use); // read v8 as a whole vector
+    }
+    reject_read(36,0xbeeb03ff,36); // a high write cannot replace the low definition
+    reject_read(36,0xbeea0404,36); // clobber both VCC words
+    reject_read(36,0xbeea0304,36); // conditional scalar in place of the literal
+    reject_read(36,0xbf860005,36); // no vote on either literal
+    reject_read(36,0xbf8cc07f,36); // a conditional wait could execute even with empty EXEC
+    reject_read(36,0x3e000100,36); // MAC needs a separate accumulator proof
+    reject_read(38,low,38); // earlier reads cannot authorize clobbering the new definition
+    reject_read(42,0xbefe0402,14); // skip the filtered restore
+    reject_read(47,0xbefe0406,47); // original before expanded
+    reject_read(52,0xbefe0402,52); // stale expanded pair
+    reject_read(53,0x7e000301,53); // v1 has no value on the bypass
+    reject_read(53,0xbf860001,53); // the join restores neither VCC mask
+    reject_read(53,select,53);     // no SCC survives either
 
     // Empty EXEC can still fall through when ~W supplies inactive bits.
     // At the join neither the old pair nor the replacement low word is
@@ -562,14 +639,13 @@ int main() {
         else check(translate(changed,64,{.stop=63}).empty());
     }
     // A pending scalar word must drain before either pair is established.
-    for (unsigned r : {4u,5u,106u,107u}) {
-        changed = local;
+    for (unsigned r : {4u,5u,106u,107u}) for (auto code : {local,reads}) {
         const unsigned at = r < 106 ? 19 : 3;
-        if (r < 106) changed[14] += 3;
-        changed.insert(changed.begin()+at,{0xf4200000u | (r<<6),0xfa000000,nop});
-        check(translate(changed,64,{.stop=r < 106 ? 24u : 22u}).empty());
-        changed[at+2] = 0xbf8cc07f;
-        check(!translate(changed,64).empty());
+        if (r < 106) code[14] += 3;
+        code.insert(code.begin()+at,{0xf4200000u | (r<<6),0xfa000000,nop});
+        check(translate(code,64,{.stop=r < 106 ? 24u : 22u}).empty());
+        code[at+2] = 0xbf8cc07f;
+        check(!translate(code,64).empty());
     }
     changed = local;
     changed[14] += 2;

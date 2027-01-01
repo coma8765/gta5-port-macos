@@ -26,7 +26,7 @@ struct PixelWqmSpill {
         PixelPredicates::ExecCopy copy;
         unsigned source;
         bool intersected{};
-        bool literal_used{};
+        bool can_replace_literal{}; // Reject clobbering an unread definition.
     };
     std::optional<Filter> filtered;
     bool recovering = false;
@@ -142,8 +142,8 @@ struct PixelWqmSpill {
             require(i.family == F::SOP1 && i.wordCount == 2 && i.sourceCount == 1 &&
                     i.dataDwordCount == 1 && i.destination.kind == K::VccLo &&
                     i.source0.kind == K::LiteralConstant && i.rawWords[0] == 0xbeea03ffu &&
-                    i.rawWords[1] == i.source0.value && (!arm.written[106] || filtered->literal_used));
-            filtered->literal_used = false;
+                    i.rawWords[1] == i.source0.value && (!arm.written[106] || filtered->can_replace_literal));
+            filtered->can_replace_literal = false;
             return;
         }
         if (i.op == O::VReadlaneB32) {
@@ -193,13 +193,16 @@ struct PixelWqmSpill {
             return;
         case O::VAddF32:
             if (literal) return;
-            // One whole-DWORD SDWA use per local VCC_LO definition.
-            // Never reinterpret its stale partner as data or a predicate.
-            require(!filtered->literal_used && !pred.literals[106].empty() &&
-                    i.family == F::VOP2 && i.wordCount == 2 && (i.rawWords[0] & 511u) == 249u &&
+            // Only the checked S_MOV above can define VCC_LO in this arm.
+            // Reads leave that definition intact. Each replacement goes
+            // through save() again and the join forgets the last one.
+            require(!pred.literals[106].empty() && !arm.written[107] &&
+                    pred.literals[107].empty() && pred.masks[106].bit.empty() &&
+                    i.family == F::VOP2 && i.wordCount == 2 && i.sourceCount == 2 &&
+                    i.destination.explicitSdwaDst && (i.rawWords[0] & 511u) == 249u &&
                     (i.rawWords[1] & ~0x10000000u) == 0x2686066au && i.source0.kind == K::VccLo &&
                     i.source1.kind == K::VectorRegister && i.source1.absolute);
-            filtered->literal_used = true;
+            filtered->can_replace_literal = true;
             return;
         default: require(false);
         }
