@@ -22,6 +22,8 @@
 #include "archive_pixel_scc.hpp"
 #include "archive_pixel_quad_taken_scc.hpp"
 #include "archive_pixel_saved_vote.hpp"
+#include "archive_pixel_saved_vcc_word.hpp"
+#include "archive_pixel_multi_vote_word.hpp"
 #include "archive_pixel_math.hpp"
 #include "archive_pixel_writeback.hpp"
 #include "archive_pixel_mask_loop.hpp"
@@ -82,6 +84,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     PixelExecQuad632 exec_quad;
     PixelNestedExecPair nested;
     PixelSingleExecPair single_pair;
+    PixelMultiVoteWord multi_vote;
     PixelSiblingWord sibling_word;
     PixelPostSiblingWord post_word;
     PixelCmpxLtRestore cmpx_lt;
@@ -95,6 +98,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     };
     std::optional<UniformCompare> comparison;
     std::optional<PixelSavedVote> saved_vote;
+    std::optional<PixelSavedVccWord> saved_word;
     const auto lane_width = pixel_lane_width(request,program);
     PixelExecSpill exec_spill;
     // Direct EXEC operands are opaque. They can only be reassembled as
@@ -293,6 +297,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         while (pred.guarded() && pc == pred.regions.back().target &&
                (pred.regions.back().restore == pred.none || pred.regions.back().outer_restore))
             pred.join(pc,inputs,body,require);
+        multi_vote.check(i,pred,require);
         // Inspect the successor before contains() retires the pair and clears VCC.
         const bool pair_mul = pixel_pair_multiply(dual_pair,i,pred,sm,result.reads);
         if (pair_mul) pair_word.match(program,pc,dual_pair.start,sm,result.reads);
@@ -709,6 +714,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     (word.kind == K::ScalarRegister || word.kind == K::VccLo || word.kind == K::VccHi)) {
                     unsigned_bit = pred.scc;
                     unsigned_source = sm.value(physical(word));
+                    if (request.linked && request.verified_draw && !request.memory.empty() &&
+                        wqm && !coverage.empty && !mask_loop && !row && back_edges.empty() &&
+                        !pending && choices.waiting.empty() && inputs.issued == inputs.retired &&
+                        literals[106].empty() && !result.specialized() && controls.empty())
+                        saved_word = PixelSavedVccWord::match(std::span(program.instructions).subspan(
+                            &i-program.instructions.data()),sm,result.reads);
                 }
             }
             break;
@@ -1040,6 +1051,14 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require(!vcc || masks[106].uniform);
             auto condition = vcc ? masks[106].bit : pred.scc;
             require(!condition.empty());
+            if (saved_word && pc == saved_word->branch) {
+                require(i.op == O::SCbranchVccnz && !pred.guarded() && !pred.narrowed() &&
+                        masks[saved_word->pair].bit == condition && !pending &&
+                        choices.waiting.empty() && inputs.issued == inputs.retired);
+                if (saved_word->skip(result.reads,request)) skip_until = i.branchTarget;
+                saved_word.reset();
+                break;
+            }
             if (saved_vote && (pc == saved_vote->first || pc == saved_vote->second)) {
                 require(i.op == O::SCbranchVccz && !pred.guarded() && !pred.narrowed() &&
                         !pending && choices.waiting.empty() && inputs.issued == inputs.retired &&
@@ -1197,6 +1216,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         direct_word.issue(program,i,pred,sm,result,choices,body,require) ||
                         (inputs.issued == inputs.retired &&
                          exec_quad.issue(program,i,pred,sm,result,choices,body,require)))) {
+                comparison.reset();
+            } else if (!loop && !outer && !row && !mask_loop && !pending && !coverage.empty &&
+                       !vote_join && !retained_end && back_edges.empty() && inputs.issued == inputs.retired &&
+                       multi_vote.issue(program,i,pred,sm,result,choices,body,require)) {
                 comparison.reset();
             } else if (!loop && !outer && !row && !mask_loop && !pending && !coverage.empty &&
                        back_edges.empty() && choices.waiting.empty() && inputs.issued == inputs.retired &&
