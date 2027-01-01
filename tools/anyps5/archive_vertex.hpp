@@ -4,8 +4,10 @@
 #include "archive_exec_compare.hpp"
 #include "archive_exec_suffix.hpp"
 #include "archive_vertex_exec_wide.hpp"
+#include "archive_vertex_scc_wide.hpp"
 #include "archive_vertex_exec.hpp"
 #include "archive_vertex_scc_pair.hpp"
+#include "archive_vertex_scc_word.hpp"
 #include "archive_vertex_vcc_read.hpp"
 #include "archive_vertex_vcc_arms.hpp"
 #include "archive_vertex_vcc_fields.hpp"
@@ -277,6 +279,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     VectorMemory vm;
     bool pending = false;
     ScalarMemory sm(8);
+    const RdnaInstruction* wide_compare = nullptr;
     VertexExecWide::Views mandatory_views;
     std::bitset<32> mandatory_xy;
     std::vector<unsigned> unconditional_reads, unconditional_xyz;
@@ -328,8 +331,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         std::optional<VertexVccArms> paired{};
         std::optional<VertexVccReload> reload{};
         std::optional<VertexExecWide> wide{};
+        std::optional<VertexSccWide> scc_wide{};
         std::optional<GuardedQuad> quad{};
         std::optional<VertexVccFields> fields{};
+        std::optional<VertexSccWord> word{};
     };
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
@@ -446,7 +451,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     };
     auto join = [&] {
         auto& g = guards.back();
-        check(!g.waiting_pair && (!g.target || g.target == pc));
+        check(!g.word && !g.waiting_pair && (!g.target || g.target == pc));
         for (unsigned n = 0; n < vgpr.size(); ++n) {
             auto& value = vgpr[n];
             const auto& old = g.before[n];
@@ -461,6 +466,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         }
         // A scalar definition from a skipped arm cannot replace an
         // earlier flag or either half of the VCC pair after the join.
+        if (g.scc_wide) {
+            check(!g.scc_wide->waiting);
+            g.scc_wide->discard(save);
+        }
         if (g.wide) {
             check(!g.wide->waiting);
             g.wide->discard(save);
@@ -795,6 +804,19 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             guarded_pair = !partition && guards.size() == 1 && !arm.alternate_end && arm.target && !arm.restore_pc &&
                 arm.restore < 106 && arm.mask.extent == Extent::unknown &&
                 i.op == SBufferLoadDwordx2 && d.kind == K::VccLo;
+            if (arm.scc_wide) {
+                if (arm.scc_wide->advance(i,arm.mask.condition,save,emit,check)) {
+                    pc += 4;
+                    continue;
+                }
+            } else if (i.op == SBufferLoadDwordx16 && guards.size() == 1 && arm.restore == no_restore &&
+                       !arm.alternate_end && !arm.alternate_start && !partition && !pending &&
+                       !required_prefix && vm.issued == vm.retired) {
+                arm.scc_wide = VertexSccWide::prove(wide_compare,i,arm.target,sm,stage.reads,unconditional_reads,check);
+                arm.scc_wide->discard(save);
+                pc += 8;
+                continue;
+            }
             if (i.op == SBufferLoadDwordx16 && !scalar_arm && guards.size() == 1 &&
                 arm.restore != no_restore && arm.target && arm.mask.extent == Extent::unknown &&
                 !arm.reload && !arm.local_exec && !partition && !required_prefix && !pending && !arm.quad) {
@@ -897,7 +919,13 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             const bool target_compare = guards.size() == 1 && arm.target_read.compare(i,sm);
             const bool field_group = arm.fields && arm.fields->accepts(pc);
-            check(field_group || guarded_quad || quad_literal || guarded_reload || local_save || local_product || local_increment ||
+            if (i.op == SBufferLoadDword && guards.size() == 1 && arm.restore == no_restore &&
+                !arm.word && !partition && !pending && !required_prefix && vm.issued == vm.retired &&
+                phase == body && !scc.empty())
+                arm.word = VertexSccWord::prove(program,i,arm.target,sm,stage.reads,unconditional_reads);
+            const bool private_word = arm.word &&
+                (i.op == SBufferLoadDword || pc == arm.word->wait_pc+4);
+            check(private_word || field_group || guarded_quad || quad_literal || guarded_reload || local_save || local_product || local_increment ||
                   (i.op == SBranch && arm.alternate_end) ||
                   nested_raw || nested_wait || nested_field || nested_table ||
                   pair_compare || private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
@@ -1260,6 +1288,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             check(i.family == F::SOPC && (phase == body || word_select_start ||
                   (parameters && i.op == SCmpEqU32 && a.kind == K::IntegerInlineConstant &&
                    b.kind == K::VccLo)));
+            if (guards.empty() && i.op == SCmpGtU32) wide_compare = &i;
             comparison = scalar_result(sm,i);
             descriptor_select_pc = 0;
             if (comparison) {
@@ -1270,6 +1299,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             check(!word_select_start || comparison);
             scc = Compare::integer(i.op,read(a),read(b));
+            if (!guards.empty() && guards.back().word && pc == guards.back().word->wait_pc+4) {
+                save(106,{});
+                guards.back().clobbers_scc = true;
+                guards.back().word.reset();
+            }
             break;
         case SCselectB32: {
             check(!scc.empty() && (phase == body ||
@@ -1695,6 +1729,13 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         case SBufferLoadDword: case SBufferLoadDwordx2: case SBufferLoadDwordx4:
         case SBufferLoadDwordx8: case SBufferLoadDwordx16: {
             check(phase == body || (phase == position && primitive_done));
+            if (!guards.empty() && guards.back().word && i.op == SBufferLoadDword) {
+                // Leave both halves unreadable until the exact drain.
+                save(106,{});
+                save(107,{});
+                guards.back().clobbers_vcc = true;
+                break;
+            }
             if (guarded_quad) {
                 auto& arm = guards.back();
                 // Raw slots start at the exact requested subspan. Buffer
@@ -1872,6 +1913,12 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             break;
         }
         case SWaitcnt:
+            if (!guards.empty() && guards.back().word && guards.back().word->wait_pc == pc) {
+                const auto& arm = guards.back();
+                save(106,emit("(" + arm.mask.condition + ") ? b" + std::to_string(arm.word->slot) +
+                              "[" + std::to_string(arm.word->index) + "] : 0u"));
+                break;
+            }
             if (!guards.empty() && guards.back().wide && guards.back().wide->wait_pc == pc) {
                 auto& arm = guards.back();
                 arm.wide->retire(arm.mask.condition,save,emit);
