@@ -121,7 +121,8 @@ if(BUILD_TESTING)
                     pixel_sibling_save pixel_sibling_word pixel_sibling_join pixel_outer_vm_wait
                     pixel_post_sibling_word pixel_final_sample_join
                     pixel_exec_buffer_eight pixel_direct_exec_word pixel_direct_exec_112 pixel_quad_taken_scc
-                    pixel_exec_quad_632 pixel_nested_compare_764)
+                    pixel_exec_quad_632 pixel_nested_compare_764
+                    pixel_saved_vcc_word pixel_multi_vote_word pixel_multi_vote_xyz pixel_guarded_sample_152)
     set(test_target archive_${component}_test)
     add_executable(${test_target} "${direct}/${test_target}.cpp")
     target_include_directories(${test_target} PRIVATE "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include")
