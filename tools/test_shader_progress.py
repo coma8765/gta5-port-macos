@@ -787,6 +787,67 @@ def fixtures(probe, tmp):
     replacement('interference', records, run=first + draw + second)
     replacement('acquire', records, tail=strong[:-1] + [0x103c0])
 
+    # One linear grid can restore complete color records with a new INFO
+    # before the ordinary acquire. The paired buffer path cannot.
+    changed = new[:2] + [(0x31c, 0x8828)] + new[3:]
+    restored = old + [(4, 9)] + changed
+    replacement('info', restored)
+
+    def restored_grid(name, cx=restored, before=(), regs=direct, users=twelve, packet=grid,
+                      gap=(), tail=global_flush, load=None, expected=None):
+        launch = list(before) + table[:-1] + [len(regs)] + users + packet
+        if load is None:
+            load = restore[:-1] + [len(cx)]
+        prefix = launch + load + list(gap)
+        check_marker('restored-' + name, prefix + tail,
+                     expected or dict(status='blocked', reason='unsupported_sync', word=len(prefix)),
+                     pair_resources(regs, stores, cx))
+
+    restored_grid('complete', expected=dict(status='reduced', draws=0))
+    restored_grid('draw', cx=new, before=draw, tail=global_flush + draw,
+                  expected=dict(status='reduced', draws=2))
+    restored_grid('extra', before=binding + grid)
+    restored_grid('stale', before=[0xc0017600, 0x209, 1], regs=direct[:-1])
+    restored_grid('duplicate', regs=direct + [(0x213, 8 << 1)])
+    restored_grid('short', users=bank)
+    restored_grid('threads', packet=grid[:-1] + [0x61])
+    restored_grid('zero', packet=[grid[0], 0, *grid[2:]],
+                  expected=dict(status='blocked', reason='unsupported_dispatch', word=len(binding)))
+    restored_grid('command', before=alias)
+    for address in (0x8000, 0x8200, 0x8200 + 8*(len(restored)-1)):
+        restored_grid('release-' + str(address), before=release[:3] + [address, 0] + release[5:])
+    restored_grid('missing', load=restore[:1] + [0x8400] + restore[2:],
+                  expected=dict(status='blocked', reason='missing_range', word=len(binding + grid)))
+    restored_grid('mode', load=restore[:3] + [0, 2],
+                  expected=dict(status='blocked', reason='unsupported_table', word=len(binding + grid)))
+    restored_grid('incomplete', cx=old + changed[:-1])
+    restored_grid('stray', cx=restored + [(0x31c, 0x8828)])
+    restored_grid('interleaved', cx=old[:2] + [(4, 9)] + old[2:] + changed)
+    restored_grid('conflict', cx=restored + [(4, 8)])
+    restored_grid('layout', cx=restored[:-1] + [(0x3b8, 0)])
+    restored_grid('interrupted', gap=[0xc0017600, 0x240, 1])
+    restored_grid('double', gap=restore)
+    restored_grid('strong', tail=strong)
+    restored_grid('short-acquire', tail=partial)
+    restored_grid('gap', tail=partial + draw + global_flush[2:])
+    for j in (1, 3, 4, 5, 6, 7, 8, 9):
+        restored_grid('field-' + str(j), tail=global_flush[:j] + [global_flush[j] ^ 1] + global_flush[j+1:])
+
+    # Supply every byte, even for the invalid ranges. A shared final SH
+    # pair is also a legal CX write, so only disjointness rules it out.
+    sh_data, _, cx_data = pair_resources(direct, stores, restored)
+    end = (1 << 48) - len(cx_data[1])
+    for name, address, count, resources, valid in [
+            ('boundary', end, len(restored), [sh_data, (end, cx_data[1])], True),
+            ('overflow', end+4, len(restored), [sh_data, (end+4, cx_data[1])], False),
+            ('overlap', 0x8000 + len(sh_data[1])-8, len(restored)+1,
+             [(0x8000, sh_data[1] + cx_data[1])], False)]:
+        load = [restore[0], address & 0xffffffff, address >> 32, restore[3], count]
+        prefix = binding + grid + load
+        check_marker('restored-' + name, prefix + global_flush,
+                     dict(status='reduced', draws=0) if valid else
+                     dict(status='blocked', reason='unsupported_sync', word=len(prefix)), resources)
+
     buffer_pair('adjacent', run=first + different, load=[], right=[(0x20c, 12)] + stores[1:],
                 expected=dict(status='reduced', draws=0))
     buffer_pair('adjacent-draw', before=draw, load=[], tail=strong + draw,
