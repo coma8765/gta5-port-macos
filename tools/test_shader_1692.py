@@ -5,6 +5,7 @@ import subprocess
 import unittest
 
 from test_shader_1662 import VCC, compare, restore, save, sdwa, select, sop2
+from test_shader_1662 import scalar as scalar_compare
 from test_shader_1666 import ZERO, read, scalar, vector, vop3, write
 import test_shader_1667 as pixel
 
@@ -611,6 +612,67 @@ static_assert([] {
             with self.subTest(words=words):
                 self.probe(arm(*words), reject=reason)
         self.probe([ZERO, *arm(copy, wqm, mul, restore(VCC))], reject='SWqmB64')
+
+    def test_direct_exec_filter(self):
+        begin = [0xbe88047e, 0xbefe0a7e, ZERO, 0x7e020283]  # v0=0, v1=3
+        copy, test = 0xbe8a047e, compare(0xc5, 128, 2)  # VCC = position.x != 0
+        direct, complement = sop2(21, 126, 126, VCC), sop2(21, 126, 10, 126)
+        end = [restore(10), restore(8), pixel.FULL, 0]
+        one, two = 0x7e000281, 0x7e000282
+        # With the scalar bypass, the suffix copies v1 even on lanes
+        # which would have been excluded by the skipped filter.
+        cases = [
+            ([copy, test, direct, 0xbf880001, one], lambda x, flag: int(not x)),
+            ([test, save(10, VCC), one, complement, two], lambda x, flag: 1 if x else 2),
+            ([copy, compare(3, 242, 2), scalar_compare(7, 0, 128), 0xbf840004, one,
+              direct, 0xbf880002, 0x7e020282, 0x7e000301],
+             lambda x, flag: 3 if not flag else 1 if x else 2),
+        ]
+        source = """#include <bit>
+using uint = unsigned;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+struct Position { float x; };
+"""
+        for words, expected in cases:
+            stage = self.probe([*begin, *words, *end])
+            if 'rdna_compare' in stage and 'rdna_compare' not in source:
+                helper = re.search(r'inline uint rdna_order.*?\n}\ninline bool rdna_compare.*?\n}', stage, re.S)
+                source += helper[0].replace('inline', 'constexpr') + '\n'
+            body = re.search(r'    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),',
+                             stage, re.S)
+            self.assertIsNotNone(body)
+            for x in (0, 1):
+                for flag in (0, 1):
+                    source += (f'static_assert([] {{ Position position{{{x}}}; uint user_data[] = {{{flag}}};\n'
+                               f'{body[1]}return {body[2]} == {expected(x, flag)}u; }}());\n')
+        subprocess.run(['clang++', '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'],
+                       input=source, text=True, check=True)
+
+        arm = [direct, 0xbf880001, one]
+        for words, reason in (
+            ([copy, *arm], 'SAndn2B64'),
+            ([test, *arm], 'SAndn2B64'),
+            ([copy, test, 0xbeea0380, *arm], 'SAndn2B64'),
+            ([copy, test, 0xbeeb0380, *arm], 'SAndn2B64'),
+            ([copy, test, 0xbe8b0380, *arm], 'SMovB32'),
+            ([copy, test, direct, one], 'SAndn2B64'),
+            ([copy, test, direct, 0xbf880002, one], 'SAndn2B64'),
+            ([copy, test, direct, 0xbf880001, 0xbe860380], 'SMovB32'),
+            ([copy, test, direct, 0xbf880002, 0xf4080000, 0xfa000020], 'unproven pixel scalar read'),
+            ([copy, test, direct, 0xbf880001, 0xbf840000], 'SCbranchScc0'),
+            ([copy, test, direct, 0xbf880001, 0xbf860000], 'SCbranchVccz'),
+        ):
+            with self.subTest(words=words):
+                self.probe([*begin, *words, *end], reject=reason)
+        # The bypass enters the suffix before the local restore. It cannot
+        # establish wave activity for a read on the filtered path.
+        self.probe([*begin, copy, test, scalar_compare(7, 0, 128), 0xbf840005,
+                    direct, 0xbf880004, one, 0xf4080000, 0xfa000020, two, *end],
+                   reject='unproven pixel scalar read')
+        self.probe([*begin, copy, test, *arm, *end[1:]], reject='SAndn2B64')
+        self.probe([*begin, copy, test, *arm, restore(10), pixel.FULL, 0], reject='Exp')
+        self.probe([*begin, copy, test, *arm, restore(10), 0xbf840001, one,
+                    *end[1:]], reject='SCbranchScc0')
 
     def test_invalid_exec_copies(self):
         copy = 0xbe8a047e

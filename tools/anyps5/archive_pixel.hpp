@@ -123,6 +123,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             pc += 4;
             continue;
         }
+        if (pred.guarded()) pred.filter_join(pc,inputs,body,require);
         if (pred.guarded() && pred.regions.back().target == pc && pred.regions.back().restore_pc) {
             joined_restore = pred.regions.back().restore_pc;
             pred.join(pc,inputs,body,require);
@@ -152,6 +153,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             }
             require(i.family != F::MUBUF && i.family != F::EXP &&
                     i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32);
+            // No other control edge or scalar effect may change this mask.
+            // SMEM still goes through the wave-activity check below.
+            const auto end = pred.regions.back().filter_restore;
+            if (end && pc != end)
+                require((i.family == F::VOP1 && i.destination.kind == K::VectorRegister) ||
+                        i.family == F::SMEM);
             if (pred.expanding)
                 require(i.op == O::VRcpF32 || i.op == O::VMulF32 ||
                         i.op == O::VInterpP1F32 || i.op == O::VInterpP2F32 ||
@@ -397,6 +404,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         case O::SNandB64: case O::SNorB64: case O::SXorB64: {
             require(i.family == F::SOP2);
             if (i.destination.kind == K::ExecLo) {
+                if (i.op == O::SAndn2B64 && i.source0.kind == K::ExecLo && i.source1.kind == K::VccLo) {
+                    require(wqm && saved != pred.none && !loop && !coverage.empty && i.wordCount == 1);
+                    pred.filter(program,pc,i.source1,inputs,require);
+                    skip_until = pc+8; // includes the checked EXECZ
+                    break;
+                }
                 require(i.op == O::SAndn2B64 && pred.guarded() && pred.pair(i.source0) &&
                         physical(i.source0) == pred.regions.back().restore && i.source1.kind == K::ExecLo &&
                         (!pred.regions.back().target || pc == pred.regions.back().target));
