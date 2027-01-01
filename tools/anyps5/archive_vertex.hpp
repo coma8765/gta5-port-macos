@@ -120,6 +120,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     std::string scc;
     ScalarOffset comparison;
     unsigned spill_select_pc = 0;
+    bool expect_word_select = false;
     ProgramAdd relocation;
     // A conditional VCC pair may borrow an existing direct buffer slot
     // only if an unconditional read also binds the entire required prefix.
@@ -416,6 +417,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         // scalar operations can feed parameters without changing exports.
         const bool parameters = phase == position && primitive_done && guards.empty();
         const bool parameter_scalar = parameters && i.family == F::SOP2;
+        // Scalar-first equality is proven only for the adjacent in-place
+        // word select. Do not let it authorize a mask or cross a guard.
+        if (expect_word_select) check(i.op == SCselectB32);
         // Track the two counts independently, including register reuse.
         // Primitive connectivity must be the unmodified input v0.
         switch (i.op) {
@@ -707,19 +711,28 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             break;
         }
         case SCmpEqU32: case SCmpLgU32: case SCmpGtU32:
-            check(i.family == F::SOPC && (phase == body ||
+            expect_word_select = parameters && i.op == SCmpEqU32 && i.wordCount == 1 &&
+                a.kind == K::ScalarRegister && b.kind == K::IntegerInlineConstant && !b.value;
+            check(i.family == F::SOPC && (phase == body || expect_word_select ||
                   (parameters && i.op == SCmpEqU32 && a.kind == K::IntegerInlineConstant &&
                    b.kind == K::VccLo)));
             comparison = scalar_result(sm,i);
             spill_select_pc = comparison && !spills.empty() ?
                 spill_descriptor_select(std::span(program.instructions).subspan(&i - program.instructions.data())) : 0;
+            check(!expect_word_select || comparison);
             scc = Compare::integer(i.op,read(a),read(b));
             break;
-        case SCselectB32:
-            check(phase == body && !scc.empty());
-            save(physical(d), emit("(" + scc + ") ? " + read(a) + " : " + read(b)),
-                 scalar_result(sm,i,comparison));
+        case SCselectB32: {
+            check(!scc.empty() && (phase == body ||
+                  (expect_word_select && parameter_scalar && i.wordCount == 1 &&
+                   d.kind == K::ScalarRegister && a.kind == K::ScalarRegister &&
+                   d.reg == a.reg && b.kind == K::VccLo)));
+            auto offset = scalar_result(sm,i,comparison);
+            check(!expect_word_select || offset);
+            save(physical(d), emit("(" + scc + ") ? " + read(a) + " : " + read(b)),std::move(offset));
+            expect_word_select = false;
             break;
+        }
         case SCselectB64: {
             // EXEC is true for this invocation. Do not expose a lane-local
             // predicate as a scalar word or as a resource descriptor.
