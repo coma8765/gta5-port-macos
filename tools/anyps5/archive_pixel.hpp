@@ -511,13 +511,13 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         !pred.conditional[inputs.center+1]);
             inputs.interpolate(i,result,pred.guarded() ? 1+pred.regions.back().start : 0,require);
             break;
-        case O::ImageLoad:
+        case O::ImageLoad: case O::TbufferLoadFormatX:
         case O::BufferLoadDword: case O::BufferLoadDwordx2: case O::BufferLoadDwordx3:
         case O::BufferLoadDwordx4: case O::BufferLoadFormatX: case O::BufferLoadFormatXyzw: {
             auto get = [&](unsigned r){ return inputs.get(r,require); };
             auto put = [&](unsigned r, auto x){ inputs.put(r,std::move(x),require); };
             if (i.op == O::ImageLoad) inputs.image_load(i,result,body,sm,get,put,require,pred.active_lanes());
-            else inputs.buffer_load(i,result,body,sm,get,put,require);
+            else inputs.buffer_load(i,result,body,sm,get,put,require,pred.active_lanes());
             break;
         }
         case O::ImageGather4Lz: case O::ImageGather4LzO:

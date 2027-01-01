@@ -58,6 +58,7 @@ struct IndexedBuffer {
     unsigned slot{}, shape_slot{};
     unsigned formatted_offset{};
     ScalarOffset base_offset{};
+    bool typed_float_x{};
 };
 
 struct MetalStage {
@@ -398,9 +399,13 @@ inline ps5::gpu::BufferView indexed_view(const IndexedBuffer& request,
         throw Error{"invalid_indexed_buffer", 0, base, 0, "resource"};
     // 32_UINT (X or XYZW selectors) or 32_32_32_32_FLOAT, linear,
     // OOB_SELECT=0. Reject swizzles, other selector mappings and formats.
-    const bool scalar = words[3] == 0x14204 || words[3] == 0x1014fac;
+    // An R32_FLOAT typed load supplies its own format. Only linear
+    // controls with the first component routed from X are admitted.
+    const bool float_x = request.typed_float_x && (words[3] == 0x16204 || words[3] == 0x16fac);
+    const bool scalar = float_x || words[3] == 0x14204 || words[3] == 0x1014fac;
     const bool rgba = words[3] == 0x4dfac;
-    if ((!scalar && !rgba) || request.formatted_words > (scalar ? 1u : 4u))
+    if ((!scalar && !rgba) || request.formatted_words > (scalar ? 1u : 4u) ||
+        (request.typed_float_x && (request.formatted_words || request.base_offset)))
         throw Error{"unsupported_buffer_control", 3, base, 0, "resource"};
     const Address bytes = Address(stride)*count;
     // A formatted read may select only the first lanes of a full float4.

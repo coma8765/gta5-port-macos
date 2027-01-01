@@ -106,6 +106,16 @@ def run(probe):
     # The mask controls the actual texture access as well as the final
     # destination. Interpolation halves must have the same region identity.
     initial = [*coords, 0x7E100280, 0x7E120280, *arm]
+    typed = [0xE8B02000, 0x80050804]
+    pixel('typed', [*initial, 0xBF880003, *typed, vm, restore(12), 0x7E000308],
+          contains=['&& r', '< shape0.y ? data0[', 'join'])
+    pixel('typed-early', [*coords, *typed, 0x7E000308, vm], 'VMovB32')
+    pixel('typed-alias', [*coords, typed[0], 0x80050404, vm, 0x7E000304],
+          contains=['< shape0.y ? data0['])
+    pixel('typed-format', [*coords, typed[0] ^ (1 << 19), typed[1]], 'TbufferLoadFormatX')
+    pixel('typed-unaligned', [*coords, typed[0] | 1, typed[1]], 'TbufferLoadFormatX')
+    pixel('typed-offset', [*coords, typed[0], typed[1] | (1 << 24)], 'TbufferLoadFormatX')
+    pixel('typed-clobber', [*coords, mov(20, 129), *typed, vm], 'TbufferLoadFormatX')
     pixel('explicit-sample', [*initial, 0xBF880003, *sample, vm, restore(12), 0x7E000308],
           contains=['? image0.sample(', 'level(0.0f)', 'join'])
     pixel('nested-load', [*initial, save(14, VCC), *image, vm, restore(14), restore(12), 0x7E000309],
@@ -180,6 +190,7 @@ def run(probe):
     check(probe, 'real-export', terminal(filtered, VCC, final, [disabled[0], *END]), 'SCbranchScc0')
     check(probe, 'side-effect', terminal(filtered, VCC, final, [*read, *disabled]), 'SCbranchScc0')
     check(probe, 'load-after-filter', terminal(filtered, VCC, [*read, *final]), 'SLoadDwordx4')
+    check(probe, 'typed-filter', terminal(filtered, VCC, [*coords, *typed, vm, *final]), 'TbufferLoadFormatX')
     check(probe, 'derivative', terminal(quad, 24, [*coords, 0xF0800108, sample[1], vm, zero,
           restore(24), *END], restore_word=0xBEFE0A18), 'ImageSample')
     check(probe, 'stale-quad', terminal([varying, *quad[:2], quad[3]], 24, final,

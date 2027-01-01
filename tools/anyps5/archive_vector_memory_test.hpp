@@ -94,6 +94,32 @@ inline int check_vector_bindings() {
         check(stage.source.contains("r0 < shape0.y ? data0[r0 * shape0.x + " +
                                     std::to_string(n+1) + "u] : 0u"));
     }
+    // R32_FLOAT uses one exact word even if the descriptor supplies a
+    // different default format. Read the last record and retain -0 bits.
+    const auto typed = translate({0x7e080281,0xe8b02004,0x80030004,0xbf8c3f70,
+                                  0xf800180f,0,0xbf810000});
+    const auto& t = typed.buffers.at(0);
+    check(t.typed_float_x && t.extent == 8 && !t.formatted_words &&
+          typed.source.contains("r0 < shape0.y ? data0[r0 * shape0.x + 1u] : 0u"));
+    const std::array<Word,4> floats{0,0x3f800000,0,0x80000000};
+    const Snapshot storage[]{{0x2800,{reinterpret_cast<const uint8_t*>(floats.data()),sizeof(floats)}}};
+    std::array<Word,4> descriptor{0x2800,8u << 16,2,0x16204};
+    auto resolve_typed = [&]{ return indexed_view(t,descriptor,storage); };
+    const auto last = resolve_typed();
+    check(last.records == 2 && last.stride == 8 && last.bytes[last.stride + 7] == 0x80);
+    descriptor[3] = 0x14204;
+    check(resolve_typed().bytes.data() == last.bytes.data());
+    descriptor[3] = 0x16205;
+    reject("unsupported_buffer_control",resolve_typed);
+    descriptor[3] = 0x16204;
+    descriptor[1] = 4u << 16;
+    reject("buffer_bounds",resolve_typed);
+    descriptor[1] = 8u << 16;
+    descriptor[2] = UINT32_MAX;
+    reject("buffer_bounds",resolve_typed);
+    descriptor[2] = 2;
+    reject("missing_range",[&]{ (void)indexed_view(t,descriptor,{}); });
+    reject("unsupported_buffer_control",[&]{ (void)indexed_view(request,descriptor,storage); });
     words[1] = 16u<<16;
     reject("buffer_bounds",bind);
     words[1] = 24u<<16;
