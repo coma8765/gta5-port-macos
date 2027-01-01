@@ -1801,6 +1801,90 @@ void counter_loop() {
         catch (const Error& e) { if (why == e.reason) return; throw; }
         throw std::runtime_error("accepted invalid counter binding");
     };
+    // A single early step cannot establish safety at the end of the draw.
+    // The 0/1/255 lanes select one packed word each plus 256 sets of
+    // three scalar words and three full records, in issue order.
+    const auto whole = plan.validate(draw);
+    if (whole.vertices != 3 || whole.active_vertices != 2 || whole.iterations != 256 ||
+        whole.selected.size() != 3+256*15 || whole.selected[0] || whole.selected[1] != packed[1] ||
+        whole.selected[17] != packed[2] || whole.selected.back() != records[1533*4-1])
+        throw std::runtime_error("incomplete contiguous counter draw");
+    plan.recheck(draw,whole);
+    table[1023]++; // final weight, not used to compute any record address
+    fails("stale_counter_draw",[&]{ plan.recheck(draw,whole); });
+    table[1023]--;
+    records[1533*4-1]++;
+    fails("stale_counter_draw",[&]{ plan.recheck(draw,whole); });
+    records[1533*4-1]--;
+    records[1533*4]++; // outside the selected records
+    plan.recheck(draw,whole);
+    records[1533*4]--;
+    users[18] = 1532; // last record of iteration 254 only
+    (void)plan.step(draw,2,253);
+    fails("counter_index_bounds",[&]{ plan.validate(draw); });
+    users[18] = 1536;
+    table[5+3*254] = 1u << 24;
+    fails("counter_index_bounds",[&]{ plan.recheck(draw,whole); });
+    table[5+3*254] = 1;
+    users[0] = users[16];
+    fails("counter_view_alias",[&]{ plan.validate(draw); });
+    users[0] = 0x4000;
+    auto rebound = draw;
+    rebound.memory = std::span(memory).first(3);
+    fails("missing_range",[&]{ plan.recheck(rebound,whole); });
+    rebound.memory = std::span(memory).first(2);
+    fails("missing_range",[&]{ plan.recheck(rebound,whole); });
+    // Retry with new backing storage. A valid but changed middle
+    // iteration must be observed even if both endpoints still match.
+    Word replacement[1024];
+    std::copy_n(table,1024,replacement);
+    const Snapshot fresh[]{memory[0],memory[1],{0x4000,bytes(replacement)},memory[3]};
+    rebound.memory = fresh;
+    replacement[769+127]++;
+    fails("stale_counter_draw",[&]{ plan.recheck(rebound,whole); });
+    replacement[769+127]--;
+    plan.recheck(rebound,whole);
+    plan.recheck(draw,whole);
+    rebound = draw;
+    ++rebound.base;
+    fails("stale_counter_draw",[&]{ plan.recheck(rebound,whole); });
+    rebound = draw;
+    rebound.vertex_count = 2;
+    fails("stale_counter_draw",[&]{ plan.recheck(rebound,whole); });
+    rebound.vertex_count = 0;
+    fails("invalid_counter_draw",[&]{ plan.validate(rebound); });
+    rebound = draw;
+    rebound.fixture = memory;
+    fails("invalid_counter_draw",[&]{ plan.validate(rebound); });
+    {
+        // Only the last lane beyond two waves needs the conditional views.
+        Word counts[1100]{};
+        const Snapshot spans[]{memory[0],{0x2000,bytes(counts)},memory[2],memory[3]};
+        auto roots = users;
+        roots[22] = 130;
+        VertexState many{.users=roots,.memory=std::span(spans).first(2),.vertex_count=130};
+        const auto zero = plan.validate(many);
+        if (zero.iterations || zero.active_vertices || zero.selected.size() != 130)
+            throw std::runtime_error("inactive draw accessed conditional views");
+        counts[129] = 0x400;
+        fails("stale_counter_draw",[&]{ plan.recheck(many,zero); });
+        counts[129] = 0x4ff;
+        fails("missing_range",[&]{ plan.recheck(many,zero); });
+        many.memory = spans;
+        const auto last = plan.validate(many);
+        if (last.active_vertices != 1 || last.iterations != 255)
+            throw std::runtime_error("missed late active vertex");
+        roots[2] = 1023;
+        fails("counter_index_bounds",[&]{ plan.recheck(many,last); });
+        roots[2] = 1024;
+        counts[129] = 0x401;
+        fails("stale_counter_draw",[&]{ plan.recheck(many,last); });
+        counts[129] = 0x4ff;
+        plan.recheck(many,last);
+        roots[22] = many.vertex_count = 1100;
+        std::fill_n(counts,1100,0x4ff);
+        fails("counter_evidence_limit",[&]{ plan.validate(many); });
+    }
     // A metadata DWORD selects vertex versus instance, the table entry,
     // and a nonzero packed offset. Use different roots and temporaries
     // from the direct ID case. Neither raw read occupies the stride slot.
@@ -1832,6 +1916,7 @@ void counter_loop() {
         const Snapshot regions[]{memory[0],{0x1800,bytes(key)},{0x1920,bytes(descriptor_words)},
                                  {0x2000,bytes(stream)},memory[2],memory[3]};
         VertexState linked{.users=bank,.memory=regions,.vertex_count=3};
+        const auto computed_draw = indirect.validate(linked);
         const auto proof = indirect.step(linked,2,254);
         if (!proof.selection || proof.selection->table_offset != 32 ||
             proof.indices != plan.step(draw,2,254).indices || proof.packed != 0x4ff ||
@@ -1860,6 +1945,7 @@ void counter_loop() {
         fails("unproven_counter_instance",[&]{ indirect.step(linked,1,0); });
         key[1] ^= 1u << 26;
         key[1] |= 1u << 31;
+        fails("stale_counter_draw",[&]{ indirect.recheck(linked,computed_draw); });
         fails("stale_counter_step",[&]{ indirect.recheck(linked,proof); });
         key[1] ^= 1u << 31;
         key[1] ^= 1;
@@ -1949,7 +2035,9 @@ void counter_loop() {
                 (pending == 2 && result.later.back().key_offset != 0))
                 throw std::runtime_error("wrong interleaved key");
             check.recheck(state,result);
+            const auto overlap_draw = check.validate(state);
             xyz[8]++;
+            fails("stale_counter_draw",[&]{ check.recheck(state,overlap_draw); });
             fails("stale_counter_step",[&]{ check.recheck(state,result); });
             xyz[8]--;
             const auto changed = pending == 1 ? 0 : 16;
@@ -2015,10 +2103,13 @@ void counter_loop() {
                     step.pending_descriptors.back()[0] != 0x3000)
                     throw std::runtime_error("wrong independent XY evidence");
                 addressed.recheck(lane,step);
+                const auto xy_draw = addressed.validate(lane);
                 xy[62]++; // untouched Z
+                addressed.recheck(lane,xy_draw);
                 addressed.recheck(lane,step);
                 for (auto* word : {&xy[60],&xy[61],&params[1]}) {
                     ++*word;
+                    fails("stale_counter_draw",[&]{ addressed.recheck(lane,xy_draw); });
                     fails("stale_counter_step",[&]{ addressed.recheck(lane,step); });
                     --*word;
                 }
@@ -2043,6 +2134,15 @@ void counter_loop() {
                 if (inactive.active || !inactive.xy || inactive.xy->index != 7 || addressed.step(lane,1,1).active)
                     throw std::runtime_error("XY changed inactive lane");
                 params[0] = 1;
+                const auto skipped = addressed.validate(lane);
+                if (skipped.iterations || skipped.selected.size() != 18)
+                    throw std::runtime_error("skipped draw lost earlier reads");
+                xy[61]++;
+                fails("stale_counter_draw",[&]{ addressed.recheck(lane,skipped); });
+                xy[61]--;
+                roots[22]--;
+                fails("counter_index_bounds",[&]{ addressed.validate(lane); });
+                roots[22]++;
                 if (addressed.step(lane,2,0).active) throw std::runtime_error("ignored stride guard");
                 params[0] = 3;
                 fails("missing_range",[&]{ addressed.step(lane,1,0); });
@@ -2054,6 +2154,8 @@ void counter_loop() {
                 params[1] = 7;
                 params[2] = 8;
                 lane.memory = lane.memory.first(7);
+                params[0] = 1;
+                fails("missing_range",[&]{ addressed.recheck(lane,skipped); });
                 fails("missing_range",[&]{ addressed.step(lane,0,0); });
 
                 auto refuse = [&](const Code& bad) {
