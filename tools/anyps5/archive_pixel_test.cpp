@@ -1,5 +1,6 @@
 #include "archive_pixel.hpp"
 #include <bit>
+#include <cmath>
 #include <source_location>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
@@ -819,6 +820,81 @@ static void carried_intersection() {
         check(source.contains("join116_0_100 = p100 ? r112 : mask24v0;"));
         check(source.contains("join116_0 = mask24Kept ? join116_0_100 : mask24v0;"));
     }
+    // Capture sqrt in a different VGPR before overwriting the latest
+    // definition in place. Only the selected lanes may expose the result.
+    auto rsq = retained;
+    rsq.erase(rsq.begin()+28);
+    rsq.insert(rsq.begin()+28,{0x7e0002ff,0,0x7e026700,0x7e005d00});
+    rsq[26] += 3;
+    for (unsigned width : {32u,64u}) for (auto [bits,expected] :
+         std::initializer_list<std::pair<uint32_t,uint32_t>>{
+             {0x40800000,0x3f000000},{0x3e800000,0x40000000},
+             {0,0x7f800000},{0x80000000,0xff800000},{0x7f800000,0},
+             {0xbf800000,0x7fc00000},{0x7fc01234,0x7fc00000}}) {
+        rsq[29] = bits;
+        const auto program = RdnaInstructionDecoder{}.Decode(rsq);
+        PixelRequest request;
+        request.formats = 9;
+        request.wave_size = width;
+        const auto source = pixel_msl(program,request).source;
+        check(source.contains("bool p100 = mask24Kept && (4u == mask24v0);") &&
+              source.contains("uint r112 = " + std::to_string(bits) + "u;") &&
+              source.contains("r120 = as_type<uint>(sqrt(as_type<float>(r112)));") &&
+              source.contains("r124 = as_type<uint>(rsqrt(as_type<float>(r112)));") &&
+              source.contains("join128_0_100 = p100 ? r124 : mask24v0;") &&
+              source.contains("join128_0 = mask24Kept ? join128_0_100 : mask24v0;"));
+
+        // Host reference for the decoded MOV and RSQ under EXEC. Lane 1
+        // can be the only matching helper. Ignore NaN payloads on writes.
+        const auto* mov = FindInstructionAtProgramCounter(program,112);
+        const auto* op = FindInstructionAtProgramCounter(program,124);
+        check(mov && op && op->op == RdnaOpcode::VRsqF32 &&
+              op->source0.reg == mov->destination.reg && op->destination.reg == 0);
+        for (uint64_t mask : {0ull,2ull,5ull,~0ull}) for (unsigned lane = 0; lane < width; ++lane) {
+            const bool selected = (mask >> lane) & 1;
+            const uint32_t old = selected ? 4u : (lane & 1 ? 7u : 0u);
+            uint32_t value = old;
+            if (old && old == program.instructions.at(25).source0.value) {
+                const float x = std::bit_cast<float>(mov->source0.value);
+                value = std::bit_cast<uint32_t>(1.0f / std::sqrt(x));
+            }
+            if (selected && expected == 0x7fc00000) check(std::isnan(std::bit_cast<float>(value)));
+            else check(value == (selected ? expected : old));
+        }
+    }
+    for (auto word : {0x7e025d00u,0x7e005d01u,0x7e005c80u,0x7e105d08u}) {
+        code = rsq;
+        code[31] = word; // different destination, different source, inline, undefined
+        reject(code,9);
+    }
+    code = retained;
+    code[28] = 0x7e005d00; // only a carried definition
+    reject(code,9);
+    code = rsq;
+    code.insert(code.begin()+6,{0xf4200b00,0xfa000010});
+    reject(code,9); // pending load at retained entry
+    code = rsq;
+    code[28] = 0x7e0602ff;
+    code[30] = 0x7e026703;
+    code[31] = 0x7e065d03;
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).source.contains(
+        "r124 = as_type<uint>(rsqrt(as_type<float>(r112)));"));
+    code[35] = 0x03030303;
+    reject(code,9); // v3 has no definition on the bypass
+    auto reject_rsq = [&](auto mutate) {
+        auto conflict = RdnaInstructionDecoder{}.Decode(rsq);
+        auto& op = conflict.instructions.at(30);
+        check(op.op == RdnaOpcode::VRsqF32);
+        mutate(op);
+        try { pixel_msl(conflict,9); }
+        catch (const std::runtime_error&) { return; }
+        check(false);
+    };
+    reject_rsq([](auto& op){ op.rawWords[0] ^= 1; });
+    reject_rsq([](auto& op){ op.source0.absolute = true; });
+    reject_rsq([](auto& op){ op.destination.clamp = true; });
+    reject_rsq([](auto& op){ op.source0.dpp = true; });
+
     // The retained comparison selects lanes with v0 == 4. Accumulate
     // one per inner trip and two per outer trip, including after CMP.
     auto pair = retained;
@@ -828,6 +904,10 @@ static void carried_intersection() {
         0xbf04836b,0x060000f2,0xbf85fffb,
         sop(2,4,4,129),0xbf048204,0x060000f4,0xbf85fff6});
     pair[26] += 9;
+
+    code = pair;
+    code[32] = 0x7e005d00; // still excluded inside the counted loop
+    reject(code,9);
 
     // Write s5 in the outer loop and s7 in the inner loop. A second
     // pair under the same guard reads both after redefining v0.
