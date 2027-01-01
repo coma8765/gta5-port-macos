@@ -991,6 +991,38 @@ bool Dispatcher::validate_generation(FexMemory& memory) {
     return selected != nullptr;
 }
 
+CallbackProof Dispatcher::callback(const FexMemory& memory, CallbackTarget target) const {
+    using Status = CallbackProof::Status;
+    if (!admitted || admitted->descriptor.ownership != Ownership::owner) return {};
+    // Only normal owner admission can renew the digest and bridge checks.
+    if (selected != admitted || !owner_generation || owner_generation != memory.text_epoch())
+        return {Status::stale};
+
+    auto matches = [&](const Image& image) {
+        return image.base == target.base && image.size == target.size;
+    };
+    uint16_t image = 0;
+    if (!matches(admitted->descriptor.image)) {
+        auto libraries = admitted->libraries;
+        auto it = std::ranges::find_if(libraries, matches);
+        if (it == libraries.end()) return {Status::wrong_image};
+        image = 1 + (it - libraries.begin());
+    }
+    const auto offset = target.pc - target.base;
+    if (offset >= target.size) return {Status::wrong_image};
+    auto rows = admitted->callbacks;
+    auto it = std::ranges::lower_bound(rows, std::pair{image, uint32_t(offset)}, {},
+        [](const Callback& c) { return std::pair{c.image, c.offset}; });
+    bool found = false;
+    for (; it != rows.end() && it->image == image && it->offset == offset; ++it) {
+        found = true;
+        if (it->kind != target.kind) continue;
+        if (it->unsigned_key) return {Status::proven, it->unsigned_key};
+        return {Status::unsupported};
+    }
+    return {found ? Status::wrong_abi : Status::absent};
+}
+
 bool Dispatcher::admit(FexMemory& memory) {
     if (owner_generation == memory.text_epoch()) return true;
     // A changed registry selection needs its own bounded startup. Only

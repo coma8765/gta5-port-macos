@@ -1,4 +1,5 @@
 #pragma once
+#include "native_program.hpp"
 #include "ps5/cpu.hpp"
 #include <vector>
 
@@ -15,6 +16,7 @@ bool arm_owner_available();
 // limit and cancellation. Generated owners also match the immutable image.
 // A first-touch owner validates each new PC before publishing its leaf.
 bool arm_session_active(const Engine&);
+arm_native::CallbackProof native_callback(const Engine&, arm_native::CallbackTarget);
 // Paused and admitted automatic owner only. Returns guest FS by CPU slot
 // for comparison with the independently restored scheduler identities.
 std::vector<uint64_t> checkpoint_native(Engine&, ps5::checkpoint::Archive&);

@@ -321,8 +321,8 @@ void sort_records() {
 enum class ComparatorCase { exact, modified, truncated, writable, disabled, automatic, no_image };
 
 template<size_t Count>
-void verified_records(ComparatorCase mode, bool execute_only = false,
-                      std::span<const uint8_t> supplied = {}, size_t key_size = 4) {
+auto verified_records(ComparatorCase mode, bool execute_only = false,
+                      std::span<const uint8_t> supplied = {}, size_t key_size = 4, bool reuse = false) {
     constexpr auto stub = code + 512;
     auto engine = cpu::unicorn();
     auto& e = *engine;
@@ -366,7 +366,7 @@ void verified_records(ComparatorCase mode, bool execute_only = false,
     constexpr auto base = top + 11;
     e.write(base, std::bit_cast<Bytes>(source));
     ScopedQsort sort(mode == ComparatorCase::automatic ? Limit::automatic :
-                     mode == ComparatorCase::disabled ? Limit::standard : Limit::live);
+                     mode == ComparatorCase::disabled ? Limit::standard : Limit::live, reuse);
     sort.install(e, stub);
     constexpr uint64_t saved = 0x123456789abcdef0;
     const auto t = e.create({.rip=code, .rsp=top, .rax=saved, .rdi=base,
@@ -386,13 +386,27 @@ void verified_records(ComparatorCase mode, bool execute_only = false,
         ++narrow.rsi;
         check(!services::verified_sort_u32(e.memory(), narrow));
     }
-    const auto completed = sort.begin(e,t,r,code+5,data,top,stub,
-                                      mode == ComparatorCase::no_image ? nullptr : &image);
+    CallbackProfile::SortChecks checks{};
+    auto begin = [&](const cpu::Registers& args, uint64_t caller) {
+        return sort.begin(e,t,args,caller,data,top,stub,
+                          mode == ComparatorCase::no_image ? nullptr : &image, &checks);
+    };
+    auto alias = r;
+    alias.rdi = r.rsp - 32;
+    alias.rsi = 2;
+    rejects("invalid_qsort_entry", [&] { begin(alias,code+5); });
+    rejects("invalid_qsort_entry", [&] { begin(r,code+6); });
+    check(!sort.active() && !checks.decodes && !checks.metadata);
+    const auto completed = begin(r,code+5);
+    check(!checks.metadata && checks.runtime == completed);
+    if (completed) check(checks.decodes == 1 && checks.no_owner == reuse && checks.disabled == !reuse);
+    std::vector<std::pair<uint64_t,uint64_t>> calls;
     check(completed == (mode == ComparatorCase::exact || mode == ComparatorCase::automatic));
     check(sort.active(t) == !completed);
     for (size_t n=0; sort.active(t); ++n) {
         check(n < Count*std::bit_width(Count-1));
         auto reply = run(ScopedQsort::stop(stub));
+        calls.emplace_back(reply.rdi, reply.rsi);
         sort.resume(e,t,reply,data,top);
     }
     const auto done = run(code+5);
@@ -400,7 +414,8 @@ void verified_records(ComparatorCase mode, bool execute_only = false,
         check(e.memory().read(compare,body) == cpu::CopyResult::protected_access);
     Bytes result{};
     e.read(base,result);
-    check(done.rsp == top && done.rax == saved && std::bit_cast<Table>(result) == expected);
+    check(done.rsp == top && done.rax == saved && done.fs == r.fs && std::bit_cast<Table>(result) == expected);
+    return calls;
 }
 
 // Build two synthetic leaf functions. Vary the scratch locations, argument
@@ -803,10 +818,12 @@ int main() try {
     verified_records<4097>(ComparatorCase::automatic);
     verified_records<4990>(ComparatorCase::exact);
     verified_records<4990>(ComparatorCase::exact, true);
-    verified_records<12>(ComparatorCase::modified, true);
-    for (const auto mode : {ComparatorCase::modified, ComparatorCase::truncated, ComparatorCase::writable,
-                            ComparatorCase::disabled, ComparatorCase::no_image})
-        verified_records<12>(mode);
+    for (const auto mode : {ComparatorCase::exact, ComparatorCase::modified, ComparatorCase::truncated,
+                            ComparatorCase::writable, ComparatorCase::disabled, ComparatorCase::no_image})
+        for (bool execute_only : {false,true}) {
+            const auto calls = verified_records<12>(mode,execute_only);
+            check(calls == verified_records<12>(mode,execute_only,{},4,true));
+        }
     json_allocator();
     large_fill();
     math();
