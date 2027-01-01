@@ -253,9 +253,12 @@ Elf app(uint32_t iterations, std::string_view mode) {
     constexpr uint64_t entry = 0x1100, init = 0x1200;
     Elf elf(0xfe10);
     elf.put(24, entry);
+    const bool search_guards = mode == "search-guards";
+    const bool search_proof = mode == "search-proof", search_effects = mode == "search-effects";
     const auto rx = scalar_mode(mode) ? 8192 : 4096; // checked RET requires executable lookahead
     elf.segment(1, 5, 0x1000, rx, rx);
-    elf.segment(1, 6, 0x4000, 4096, 4096);
+    const auto data_size = search_proof || search_effects ? 8192 : 4096;
+    elf.segment(1, 6, 0x4000, data_size, data_size);
     elf.segment(1, 4, 0x7000, 0x4000, 0x4000);
 
     uint32_t name = 1;
@@ -317,7 +320,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const bool continuation = reject || (graphics && iterations == 2);
     const auto finish = continuation ? import(11, "onNY9Byn-W8", true) : 0;
     const bool core = mode == "core";
-    const auto once = core ? import(5, "DiGVep5yB5w") : 0;
+    const bool once_targets = mode == "once-targets";
+    const auto once = core || once_targets ? import(5, "DiGVep5yB5w") : 0;
     const auto exception = core ? import(6, "cfAXurvfl5o") : 0;
     const auto retain = core ? import(7, "PsrRUg671K0") : 0;
     const auto drop = core ? import(8, "MQFPAqQPt1s") : 0;
@@ -328,7 +332,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto divide = core ? import(13, "802pFCwC9w0") : 0;
     const bool platform = mode == "platform", offline = mode == "offline", dialogs = mode == "dialogs";
     const bool network = mode == "net-plugin", pathless = mode == "pathless-offline";
-    auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
+    auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u :
+                 archive || clock || tls ? 6u : recycle || once_targets ? 5u : 4u;
     std::array<uint64_t, 6> auxiliary{};
     if (multi) {
         slots = 8;
@@ -441,11 +446,13 @@ Elf app(uint32_t iterations, std::string_view mode) {
         plugin_load = import(++slots, "wzvqT4UqKX8", true);
         plugin_stop = import(++slots, "QKd0qM58Qes", true);
     }
-    const bool sort = mode == "sort-native" || mode == "sort-effects";
+    const bool proof = mode == "sort-proof";
+    const bool dispatch = mode == "sort-hit" || mode == "sort-miss" || mode == "sort-mixed";
+    const bool sort = dispatch || proof || mode == "sort-native" || mode == "sort-effects";
     const auto qsort = sort ? import(++slots, "AEJdIVZTEmo") : 0;
     const auto kernel_clock = mode == "kernel-clock" ? import(++slots, "lLMT9vJAck0", true) : 0;
     const auto tail = mode == "search-tail" ? import(++slots, "Ovb2dSJOAuE") : 0;
-    const auto bsearch = mode == "search" || tail ? import(++slots, "NesIgTmfF0Q") : 0;
+    const auto bsearch = mode == "search" || search_proof || search_effects || search_guards || tail ? import(++slots, "NesIgTmfF0Q") : 0;
     elf.put(0x7804, slots + 1);
     if (core) tags.insert(tags.end(), {0x61000049, (0x40001ull << 32) + text("libScePosix")});
     if (dependencies) {
@@ -852,6 +859,89 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0xc3});
         return elf;
     }
+    if (search_guards) {
+        // Exact proof, but aliasing, short stride and an unbacked final
+        // record must all decline. Only the middle record is ever touched.
+        constexpr uint64_t key = 0x4120, compare = 0x1800;
+        elf.put(key, 5u);
+        elf.put(0x4ffc, 5u);
+        auto probe = [&](uint64_t k, uint64_t base, uint8_t n, uint8_t stride) {
+            emit({0x48,0x8d,0x3d}); displacement(k);
+            emit({0x48,0x8d,0x35}); displacement(base);
+            emit({0xba,n,0,0,0, 0xb9,stride,0,0,0, 0x4c,0x8d,0x05}); displacement(compare);
+            call(bsearch);
+            if (n) emit({0x48,0x39,0xf0}); // RAX == final RSI
+            else emit({0x48,0x85,0xc0});
+            emit({0x74,1,0xcc});
+        };
+        probe(key, key, 0, 4);
+        probe(key, key, 1, 4);
+        probe(key, 0x4ffc, 1, 2);
+        probe(key, 0x4ff8, 3, 4);
+        call(missing);
+        emit({0xc3});
+        pc = compare;
+        emit({0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3});
+        return elf;
+    }
+    if (search_proof || search_effects) {
+        // Stride seven, with the middle dword split across two pages.
+        constexpr uint64_t base = 0x5000 - 2 - 3 * 7, key = 0x4141, compare = 0x1800;
+        constexpr uint64_t count = 0x4160, expected = 0x4180;
+        unsigned index = 0;
+        for (auto v : {1u,2u,5u,5u,5u,9u,UINT32_MAX}) {
+            elf.put(base + index * 7, v);
+            elf.put(base + index * 7 + 4, uint8_t(index + 1));
+            ++index;
+        }
+        index = 0;
+        for (auto i : {0, 3,1,0, 3,5,6, 3, 3,5,4}) elf.put(expected + 4 * index++, 7 * i);
+        emit({0xe9}); displacement(0x1500);
+        pc = 0x1500;
+        emit({0x48,0x89,0xe3, 0x41,0xbc}); // save rsp, loop in r12d
+        elf.put(pc, iterations); pc += 4;
+        const auto repeat = pc;
+        emit({0x31,0xc0, 0x89,0x05}); displacement(count);
+        auto probe = [&](uint32_t value, uint8_t n, unsigned last, bool hit) {
+            emit({0xb8}); elf.put(pc, value); pc += 4;
+            emit({0x89,0x05}); displacement(key);
+            emit({0x48,0x8d,0x3d}); displacement(key);
+            emit({0x48,0x8d,0x35}); displacement(base);
+            emit({0xba,n,0,0,0, 0xb9,7,0,0,0, 0x4c,0x8d,0x05}); displacement(compare);
+            call(bsearch);
+            emit({0x48,0x39,0xdc,0x74,1,0xcc}); // rsp
+            emit({0x48,0x8d,0x15}); displacement(base + last * 7);
+            emit({0x48,0x39,0xd6,0x74,1,0xcc}); // final rsi
+            if (hit) emit({0x48,0x39,0xd0});
+            else emit({0x48,0x85,0xc0});
+            emit({0x74,1,0xcc});
+            emit({0x48,0x39,0x7c,0x24,0xe0,0x74,1,0xcc}); // saved key
+            emit({0x48,0x39,0x74,0x24,0xe8,0x74,1,0xcc}); // saved record
+            emit({0x48,0x83,0x7c,0x24,0xf0,0,0x74,1,0xcc});
+        };
+        probe(1, 1, 0, true);
+        probe(1, 7, 0, true);
+        probe(UINT32_MAX, 7, 6, true);
+        probe(5, 7, 3, true);
+        probe(6, 7, 4, false);
+        emit({0x8b,0x3d}); displacement(count);
+        emit({0x41,0xff,0xcc,0x0f,0x85}); displacement(repeat);
+        call(missing);
+        emit({0xc3});
+        pc = compare;
+        if (search_effects) {
+            // Check both guest pointers against an independent midpoint trace.
+            emit({0x48,0x8d,0x15}); displacement(key);
+            emit({0x48,0x39,0xd7,0x74,1,0xcc});
+            emit({0x8b,0x05}); displacement(count);
+            emit({0x48,0x8d,0x15}); displacement(expected);
+            emit({0x8b,0x04,0x82,0x48,0x8d,0x15}); displacement(base);
+            emit({0x48,0x01,0xd0,0x48,0x39,0xc6,0x74,1,0xcc});
+            emit({0xff,0x05}); displacement(count);
+        }
+        emit({0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3});
+        return elf;
+    }
     if (bsearch) {
         constexpr uint64_t values = 0x4100, key = 0x4120, compare = 0x1800;
         elf.put(values, std::array<uint32_t, 3>{1,2,3});
@@ -901,33 +991,96 @@ Elf app(uint32_t iterations, std::string_view mode) {
         };
         store(sequence, 0);
         store(count, 0);
+        // Eight-byte records bypass the narrow four-byte service.
+        const uint8_t width = proof ? 8 : 4;
         uint64_t at = values;
         for (auto v : {2,0,3,1}) {
-            store(at, v);
-            at += 4;
+            store(at, proof && v == 3 ? 2 : v); // Tie the two records with distinct payloads.
+            if (proof) store(at + 4, 10 + v);
+            at += width;
         }
         emit({0x48,0x8d,0x3d}); displacement(values);
-        emit({0xbe,4,0,0,0, 0xba,4,0,0,0, 0x48,0x8d,0x0d}); displacement(compare);
+        emit({0xbe,4,0,0,0, 0xba,width,0,0,0, 0x48,0x8d,0x0d}); displacement(compare);
+        if (dispatch) {
+            // The loop counter is positive. Give discovery an edge to the first
+            // body only. Choose the live target at one site from writable data.
+            elf.put(0x4128, unsigned(mode == "sort-mixed"));
+            elf.put(0x412c, unsigned(mode == "sort-miss"));
+            emit({0x45,0x85,0xe4, 0x0f,0x84}); displacement(compare);
+            emit({0x44,0x89,0xe0, 0x23,0x05}); displacement(0x4128);
+            emit({0x0b,0x05}); displacement(0x412c);
+            emit({0xc1,0xe0,8, 0x48,0x01,0xc1}); // rcx += ((r12 & mask) | bias) << 8
+        }
         call(qsort);
         for (uint8_t i = 0; i < 4; ++i) {
-            emit({0x8b,0x05}); displacement(values + i * 4);
-            emit({0x83,0xf8,i, 0x74,1,0xcc});
+            emit({0x8b,0x05}); displacement(values + i * width);
+            const uint8_t expected = proof && i == 3 ? 2 : i;
+            emit({0x83,0xf8,expected, 0x74,1,0xcc});
+            if (proof) {
+                emit({0x8b,0x05}); displacement(values + i * width + 4);
+                emit({0x83,0xf8,uint8_t(i+10), 0x74,1,0xcc});
+            }
+        }
+        if (dispatch) {
+            // Every iteration must append (2,0),(3,1),(0,1),(2,1),(2,3) exactly once.
+            emit({0x81,0x3d}); displacement(sequence - 4);
+            emit({0x9b,0xd1,0x08,0, 0x74,1,0xcc});
+            emit({0x83,0x3d}); displacement(count - 1);
+            emit({5, 0x74,1,0xcc});
         }
         emit({0x8b,0x3d}); displacement(sequence);
         emit({0x8b,0x35}); displacement(count);
         emit({0x41,0xff,0xcc, 0x0f,0x85}); displacement(repeat);
         call(missing);
-        pc = compare;
-        if (mode == "sort-effects") {
-            // Append the two 2-bit keys to a guest word, then increment the call count.
-            emit({0x8b,0x15}); displacement(sequence);
-            emit({0xc1,0xe2,2, 0x03,0x17, 0xc1,0xe2,2, 0x03,0x16});
-            emit({0x89,0x15}); displacement(sequence);
-            emit({0xff,0x05}); displacement(count);
+        emit({0xc3}); // Keep the continuation out of padding and the callback body.
+        for (unsigned i = 0; i < (dispatch ? 2u : 1u); ++i) {
+            pc = compare + i * 256;
+            if (dispatch || mode == "sort-effects") {
+                // Append the two 2-bit keys to a guest word, then increment the call count.
+                emit({0x8b,0x15}); displacement(sequence);
+                emit({0xc1,0xe2,2, 0x03,0x17, 0xc1,0xe2,2, 0x03,0x16});
+                emit({0x89,0x15}); displacement(sequence);
+                emit({0xff,0x05}); displacement(count);
+            }
+            emit({0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3});
         }
-        emit({0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3});
         return elf;
     }
+    if (once_targets) {
+        // Register the first RX body as an exit hook too. Registration must
+        // not run it or authorize a synchronous call under the once ABI.
+        constexpr uint64_t flag = 0x4100, log = flag + 4, first = 0x1800;
+        emit({0x48,0x8d,0x3d}); displacement(first);
+        call(on_exit);
+        emit({0x41,0xbc,3,0,0,0}); // three requests at one site
+        const auto repeat = pc;
+        emit({0x48,0x8d,0x3d}); displacement(flag);
+        emit({0x48,0x8d,0x35}); displacement(first);
+        emit({0x48,0x8d,0x15}); displacement(log);
+        // Select the retry body from the first callback's guest write.
+        emit({0x8b,0x02, 0x83,0xe0,1, 0xc1,0xe0,6, 0x48,0x01,0xc6});
+        call(once);
+        emit({0x3b,0x05}); displacement(flag); // result agrees with publication
+        emit({0x74,1,0xcc, 0x41,0xff,0xcc, 0x0f,0x85}); displacement(repeat);
+        emit({0x8b,0x3d}); displacement(flag);
+        emit({0x8b,0x35}); displacement(log);
+        call(missing);
+        for (uint8_t success : {0, 1}) {
+            pc = first + success * 64;
+            emit({0x48,0x09,0xd7, 0x74,1,0xcc}); // both outer arguments null
+            emit({0xc1,0x26,4, 0x83,0x0e,uint8_t(success+1)}); // append 1 or 2
+            // The fifth completed service lands inside the failed attempt.
+            // atexit(nullptr) must not register anything.
+            if (!success) {
+                emit({0x56}); // align the stack
+                call(on_exit);
+                emit({0x5e});
+            }
+            emit({0xb8,success,0,0,0, 0xc3});
+        }
+        return elf;
+    }
+
     if (core) {
         constexpr uint64_t flag = 0x4100, count = 0x4104, callback = 0x1800;
         emit({0xe9}); displacement(0x1500);
@@ -1518,8 +1671,11 @@ int main(int argc, char** argv) try {
     if (entry_overlap) mode = "dependencies";
     if (!mode.empty() && !scalar_mode(mode) && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
         mode != "indirect" && mode != "recycle" && mode != "address-wait" && mode != "tls" && mode != "dependencies" && mode != "heap-dependency" && mode != "reopen-dependency" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
-        mode != "sort-native" && mode != "sort-effects" && mode != "search" && mode != "search-tail" && mode != "kernel-clock" &&
-        mode != "core" && mode != "platform" && mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+        mode != "sort-hit" && mode != "sort-miss" && mode != "sort-mixed" &&
+        mode != "sort-proof" && mode != "sort-native" && mode != "sort-effects" && mode != "search-proof" && mode != "search-effects" &&
+        mode != "search-guards" && mode != "search" && mode != "search-tail" && mode != "kernel-clock" &&
+        mode != "core" && mode != "once-targets" && mode != "platform" &&
+        mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

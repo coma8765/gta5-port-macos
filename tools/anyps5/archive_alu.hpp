@@ -5,6 +5,21 @@
 #include <string>
 
 namespace archive_graphics {
+// V_SIN_F32 and V_COS_F32 take turns. Every finite binary32 value
+// from 2^23 in magnitude is integral, including values that would
+// overflow if we doubled them for the pi-scaled functions.
+inline constexpr const char* turns_msl = R"(
+inline uint rdna_turn(uint bits, bool cosine) {
+    uint magnitude = bits & 0x7fffffffu;
+    if (magnitude > 0x7f800000u) return bits | 0x00400000u;
+    if (magnitude == 0x7f800000u) return 0xffc00000u;
+    if (magnitude == 0u) return cosine ? 0x3f800000u : bits;
+    if (magnitude >= 0x4b000000u) return cosine ? 0x3f800000u : 0u;
+    float x = as_type<float>(bits);
+    return as_type<uint>(cosine ? cospi(2.0f * x) : sinpi(2.0f * x));
+}
+)";
+
 // Apply floating-point result modifiers in instruction order.
 inline std::string float_result(const ShaderRecompiler::RdnaOperand& dst, std::string value) {
     switch (dst.omod) {
@@ -21,6 +36,69 @@ inline std::string float_result(const ShaderRecompiler::RdnaOperand& dst, std::s
 inline std::string fract_f32(const std::string& x) {
     return "(!isfinite(" + x + ") ? " + x + " - " + x +
            " : fmin(abs(" + x + " - floor(" + x + ")), as_type<float>(0x3f7fffffu)))";
+}
+
+inline std::string vector_or(const ShaderRecompiler::RdnaInstruction& i, auto read, auto require) {
+    using K = ShaderRecompiler::RdnaOperandKind;
+    require(i.family == ShaderRecompiler::RdnaInstructionFamily::VOP2 && i.wordCount == 1 &&
+            i.source0.kind == K::VectorRegister && i.source1.kind == K::VectorRegister);
+    return read(i.source0) + " | " + read(i.source1);
+}
+
+inline std::string vector_logic3(ShaderRecompiler::RdnaOpcode op, const std::string& x,
+                                 const std::string& y, const std::string& z) {
+    using O = ShaderRecompiler::RdnaOpcode;
+    switch (op) {
+    case O::VBfiB32: return "(" + x + " & " + y + ") | (~" + x + " & " + z + ")";
+    case O::VAndOrB32: return "(" + x + " & " + y + ") | " + z;
+    case O::VLshlOrB32: return "(" + x + " << (" + y + " & 31u)) | " + z;
+    default: throw std::runtime_error("unsupported vector logic");
+    }
+}
+
+// Match AnyPS5 floatCube at 7251c7a8. Compare flushed magnitudes with
+// ordered comparisons, breaking ties Z, Y, X. Select original components
+// for SC and TC. MA uses nearest rounding and preserves the major sign.
+inline constexpr char cube_msl[] = R"(
+inline uint rdna_cube_abs(uint bits) {
+    return (bits & 0x7f800000u) ? bits & 0x7fffffffu : 0u;
+}
+inline bool rdna_cube_ge(uint a, uint b) {
+    return a <= 0x7f800000u && b <= 0x7f800000u && a >= b;
+}
+inline uint rdna_cube(uint x, uint y, uint z, uint op) {
+    uint a = rdna_cube_abs(x), b = rdna_cube_abs(y), c = rdna_cube_abs(z);
+    bool useZ = rdna_cube_ge(c,a) && rdna_cube_ge(c,b);
+    bool useY = !useZ && rdna_cube_ge(b,a);
+    uint major = useZ ? z : useY ? y : x;
+    uint mag = rdna_cube_abs(major);
+    uint sign = 0x80000000u;
+    bool neg = (major & sign) && mag && mag <= 0x7f800000u;
+    uint result = 0u;
+    if (op == 0u) {
+        if (useZ) return neg ? 0x40a00000u : 0x40800000u;
+        if (useY) return neg ? 0x40400000u : 0x40000000u;
+        return neg ? 0x3f800000u : 0u;
+    } else if (op == 1u) {
+        result = useZ ? (neg ? x ^ sign : x) : useY ? x : (neg ? z : z ^ sign);
+    } else if (op == 2u) {
+        result = useY ? (neg ? z ^ sign : z) : y ^ sign;
+    } else {
+        if (!mag) return 0u;
+        if (mag >= 0x7f000000u && mag <= 0x7f800000u)
+            return (major & sign) | 0x7f800000u;
+        result = mag > 0x7f800000u ? major : major + 0x800000u;
+    }
+    return (result & 0x7fffffffu) > 0x7f800000u ? result | 0x400000u : result;
+}
+)";
+
+inline std::string cube_expr(ShaderRecompiler::RdnaOpcode op, const std::string& x,
+                             const std::string& y, const std::string& z) {
+    using O = ShaderRecompiler::RdnaOpcode;
+    const unsigned component = op == O::VCubeidF32 ? 0 : op == O::VCubescF32 ? 1 :
+                               op == O::VCubetcF32 ? 2 : 3;
+    return "rdna_cube(" + x + ", " + y + ", " + z + ", " + std::to_string(component) + "u)";
 }
 
 // VOP2 uses VCC implicitly. VOP3B encodes the destination mask pair in
@@ -42,6 +120,36 @@ inline std::string add_with_carry(std::string x, std::string y, std::string carr
     const auto sum = emit_partial(x + " + " + y);
     const auto result = write_result(sum + " + ((" + carry + ") ? 1u : 0u)");
     return "(" + sum + " < " + x + " || " + result + " < " + sum + ")";
+}
+
+// Match convertFlooredF32ToI32, including sign-dependent NaN saturation.
+// Use integer bits to keep subnormal handling independent of host FP mode.
+inline constexpr char floor_i32_msl[] = R"(
+inline uint rdna_floor_i32(uint bits, bool preserve) {
+    uint magnitude = bits & 0x7fffffffu;
+    uint exponent = magnitude >> 23u;
+    bool negative = (bits >> 31u) != 0u;
+    if (exponent >= 158u) return negative ? 0x80000000u : 0x7fffffffu;
+    if (exponent < 127u)
+        return negative && magnitude && (exponent || preserve) ? 0xffffffffu : 0u;
+    uint significand = (magnitude & 0x7fffffu) | 0x800000u;
+    uint whole;
+    if (exponent >= 150u) {
+        whole = significand << (exponent - 150u);
+    } else {
+        uint shift = 150u - exponent;
+        whole = significand >> shift;
+        if (negative && (whole << shift) != significand) ++whole;
+    }
+    return negative ? 0u - whole : whole;
+}
+)";
+
+inline std::string floor_i32(const ShaderRecompiler::RdnaInstruction& i, bool preserve,
+                             auto read, auto require) {
+    require(i.family == ShaderRecompiler::RdnaInstructionFamily::VOP1 && i.wordCount == 1 &&
+            i.source0.kind == ShaderRecompiler::RdnaOperandKind::VectorRegister);
+    return "rdna_floor_i32(" + read(i.source0) + (preserve ? ", true)" : ", false)");
 }
 
 // Keep NaNs and values outside the signed integer range out of the cast.

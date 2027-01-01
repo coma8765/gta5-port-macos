@@ -5,7 +5,7 @@ import struct
 import subprocess
 import tempfile
 
-from test_shader_1661 import NGG, VM, UV, XY, END
+from test_shader_1661 import NGG, VM, LGKM, UV, XY, END
 from test_shader_1662 import compare, save, restore, VCC, mov
 
 OFFSET = [0xF0DC0A0A, 0x00400009, 0x0504]  # GA, packed v9 followed by v4,v5
@@ -22,6 +22,28 @@ def guarded(body):
 def cases():
     # A list checks generated expressions. A string specifies the exact
     # rejecting operation, optionally followed by a required diagnostic.
+    width, height, both = 0xF0380108, 0xF0380208, 0xF0380308
+    # VADDR aliases VDATA. A Y-only result must land in v0, XY in v0:1.
+    for label, opcode, axis in [('width', width, 'width'), ('height', height, 'height')]:
+        yield 'query-' + label, [ZERO, opcode, 0, VM, COPY], [
+            'texture2d<float> image0', f'uint r16 = image0.get_{axis}(0u);']
+    pair = [ZERO, both, 0]
+    yield 'query-xy', [*pair, VM, COPY, COPY | 1], [
+        'uint r16 = image0.get_width(0u);', 'uint r20 = image0.get_height(0u);']
+    yield 'query-early', [*pair, VM | 1, COPY | 1, VM], 'VMovB32'
+    yield 'query-overwrite', [*pair, ZERO, VM], 'VMovB32'
+    yield 'query-reuse', [*pair, VM, height, 0, VM], 'ImageGetResinfo:mip zero'
+    yield 'query-nonzero', [ZERO | 1, width, 0, VM], 'ImageGetResinfo:mip zero'
+    yield 'query-invalid', [*mov(0, 0xffffffff), width, 0, VM], 'ImageGetResinfo:mip zero'
+    yield 'query-undefined', [width, 4, VM], 'ImageGetResinfo'
+    yield 'query-volume', [ZERO, 0xF0380110, 0, VM], 'ImageGetResinfo'
+    yield 'query-depth', [ZERO, 0xF0380408, 0, VM], 'ImageGetResinfo'
+    yield 'query-stale', [ZERO, 0xBE820380, width, 0, VM], 'ImageGetResinfo'
+    load = [ZERO, 0xF40C1808, 0xFA000020]  # s96:103
+    yield 'query-unbound', [ZERO, width, 0x180000, VM], 'ImageGetResinfo'
+    yield 'query-pending', [*load, width, 0x180000, VM], 'ImageGetResinfo'
+    yield 'query-loaded', [*load, LGKM, width, 0x180000, VM], ['image0.get_width(0u)']
+
     setup = [*UV, *mov(9, 0x013f)]
     yield 'offset', [*setup, *OFFSET, VM], [
         'floor(float2(as_type<float>(r0), as_type<float>(r4)) * float2(texel16Size))',
@@ -92,7 +114,7 @@ def run(probe, folder):
             assert result[3:4] == ['ok'] and rows['metal'][3] == 'skipped', (name, rows)
             for part in expected:
                 assert part in output, (name, part, output)
-            if name == 'load':
+            if name == 'load' or name.startswith('query-'):
                 assert 'sampler ' not in output
             if name == 'implicit':
                 assert 'level(' not in output

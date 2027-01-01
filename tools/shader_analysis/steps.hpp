@@ -1,6 +1,7 @@
 #pragma once
 // Private diagnostic stream. No literals, program addresses, shader source or memory bytes.
 // Keep the real lowering and both IR passes independent of this approximation.
+#include "offline_commands.hpp"
 #include "gpu/submission.hpp"
 #include <algorithm>
 #include <string_view>
@@ -29,12 +30,7 @@ inline void check_submission() {
         if (commands.words.empty()) throw std::runtime_error("empty submission");
         std::vector<Snapshot> snapshots;
         for (const auto& r : capture.resources) snapshots.push_back({r.address, r.bytes});
-        CommandReducer reducer;
-        const Submission input{commands.words, snapshots};
-        const auto first = commands.words.front();
-        const auto events = first == 0xc0001200 || first == 0xc004105c
-            ? reducer.reduce_frame(input, commands.address, FramePolicy::generic).events
-            : reducer.reduce_generic_ordered(input, commands.address);
+        const auto events = OfflineCommands(commands, snapshots).reduce(FramePolicy::generic);
         size_t draws = 0;
         for (const auto& item : events)
             if (const auto* event = std::get_if<CommandEvent>(&item); event && event->is_reduced_draw())

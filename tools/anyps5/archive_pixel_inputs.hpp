@@ -54,7 +54,7 @@ struct PixelInputs : VectorMemory {
         regs[r] = std::move(value);
     }
 
-    void interpolate(const ShaderRecompiler::RdnaInstruction& i, PixelStage& out, unsigned region, auto require) {
+    void interpolate(const ShaderRecompiler::RdnaInstruction& i, PixelStageBuilder& out, unsigned region, auto require) {
         using namespace ShaderRecompiler;
         const auto reg = i.destination.reg, attr = i.source1.value, lane = i.source2.value;
         const auto id = 1 + 4*attr + lane;
@@ -126,17 +126,21 @@ struct PixelInputs : VectorMemory {
         const bool lz = i.imageSampleFlags == (RdnaImageSampleFlagLevelZero |
                                               (sample_offset ? RdnaImageSampleFlagOffset : 0u));
         const bool lod = i.imageSampleFlags == RdnaImageSampleFlagLod;
+        const bool bias = i.imageSampleFlags == RdnaImageSampleFlagBias;
         const bool volume = i.imageDimension == RdnaImageDimension::Dim3D;
         const auto image = i.source1.reg, sampler = i.source2.reg;
         const auto mask = i.imageDmask, dst = i.destination.reg;
         if (i.imageDimension == RdnaImageDimension::Dim2DArray)
             unsupported(i,"unsupported array or cube sampling");
+        // Bias adjusts an implicit derivative. A per-lane select around
+        // the sample would lose helper participation.
+        if (bias) require(i.op == RdnaOpcode::ImageSample && !volume && active.empty());
         if (!active.empty()) require(!gathering && (lz || lod || wqm));
         if ((sample_offset && (volume || !lz)) || (!offset && (i.imageSampleFlags & RdnaImageSampleFlagOffset)))
             unsupported(i,"unsupported offset sample mode");
         if (!gathering && !lz && !lod && !wqm) unsupported(i,"implicit derivatives require whole-quad mode");
         const auto opcode = sample_offset ? 0xf0dc0000u : offset ? 0xf15c0000u : gathering ? 0xf11c0000u :
-                            lod ? 0xf0900000u : lz ? 0xf09c0000u : 0xf0800000u;
+                            bias ? 0xf0940000u : lod ? 0xf0900000u : lz ? 0xf09c0000u : 0xf0800000u;
         require(i.family == RdnaInstructionFamily::MIMG && mask &&
                 (volume || i.imageDimension == RdnaImageDimension::Dim2D) &&
                 (gathering ? (!volume && std::has_single_bit(mask)) : (lz || lod || wqm)) &&
@@ -156,18 +160,20 @@ struct PixelInputs : VectorMemory {
         }
         const auto suffix = texture(out,pair,require);
         const auto value = "texel" + std::to_string(i.programCounter);
-        // Offset precedes U,V. Explicit LOD follows all coordinates and
+        // Bias or offset precedes U,V. Explicit LOD follows all coordinates and
         // may itself be non-contiguous in the NSA extension.
+        const unsigned first = offset || bias;
         auto arg = [&](unsigned n) {
-            return get(address(i,n,2+volume+lod+offset,require),require);
+            return get(address(i,n,2+volume+lod+first,require),require);
         };
         const auto coords = std::string(volume ? "float3(" : "float2(") +
-                "as_type<float>(" + arg(offset) + "), as_type<float>(" + arg(offset+1) + ")" +
+                "as_type<float>(" + arg(first) + "), as_type<float>(" + arg(first+1) + ")" +
                 (volume ? ", as_type<float>(" + arg(2) + ")" : "") + ")";
         if (gathering || sample_offset) {
             base_texels(body,"image"+suffix,coords,offset ? arg(0) : "",value,mask,gathering,active);
         } else {
             const std::string level = lod ? ", level(as_type<float>(" + arg(2+volume) + "))" :
+                                      bias ? ", bias(as_type<float>(" + arg(0) + "))" :
                                       lz ? ", level(0.0f)" : "";
             auto read = "image" + suffix + ".sample(state" + suffix + ", " + coords + level + ")";
             if (!active.empty()) read = "(" + active + ") ? " + read + " : float4(0.0f)";
@@ -177,7 +183,7 @@ struct PixelInputs : VectorMemory {
         texel(dst,gathering ? 15u : mask,value,[&](unsigned r, auto x){ put(r,std::move(x),require); });
     }
 
-    void finish(PixelStage& out, const PixelRequest& request, std::string& args, auto require) const {
+    void finish(PixelStageBuilder& out, const PixelRequest& request, std::string& args, auto require) const {
         require(issued == retired && std::ranges::all_of(partial, [](unsigned n){ return !n; }));
         const bool linear = request.linked && (request.input_enable & 32u);
         if (smooth_inputs || out.flat_inputs) {

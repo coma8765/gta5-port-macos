@@ -20,6 +20,17 @@ inline void require_vertex(bool ok) {
     if (!ok) throw std::runtime_error("unsupported_scoped_effect_vertex");
 }
 
+struct ColorAdjustment {
+    std::array<float,4> bias{}, scale{};
+};
+
+// Legacy GFX10 MAD and MAC round the product before adding. Avoid
+// contraction on both the vertex position and the pixel color paths.
+inline float effect_mad(float a, float b, float c) {
+    const volatile float product = a*b;
+    return product+c;
+}
+
 enum class EffectParameter { uv, rgba };
 
 // GFX10 wave64 primitive shader for one primitive. Straight
@@ -27,7 +38,7 @@ enum class EffectParameter { uv, rgba };
 // and read-after-write checks, never by dereferencing the encoded pointers.
 inline ScopedEffectVertex run_effect_lane(std::span<const uint8_t> program,
         std::span<const uint32_t> user, unsigned lane, auto&& input,
-        uint32_t vertex_id, EffectParameter parameter) {
+        uint32_t vertex_id, EffectParameter parameter, ColorAdjustment* adjustment = nullptr) {
     using W = uint32_t;
     using Q = uint64_t;
     require_vertex(lane < 3 && user.size() <= 32 && !(program.size() & 3));
@@ -99,11 +110,8 @@ inline ScopedEffectVertex run_effect_lane(std::span<const uint8_t> program,
         return f;
     };
 
-    // GFX10 V_MAD_F32/V_MAC_F32 round the product first. Host FMA
-    // contraction can move a rectangle edge by one float ULP.
     auto mad = [&](W a, W b, W c) {
-        const volatile float product = as_float(a) * as_float(b);
-        return std::bit_cast<W>(product + as_float(c));
+        return std::bit_cast<W>(effect_mad(as_float(a),as_float(b),as_float(c)));
     };
 
     set(3, 0x103);
@@ -114,12 +122,14 @@ inline ScopedEffectVertex run_effect_lane(std::span<const uint8_t> program,
     put(5, vertex_id);
     put(8, 0); // instance zero
     bool allocated{}, primitive{}, position{}, color{}, secondary{}, scc{}, compared{};
+    bool bias{}, scale{};
     ScopedEffectVertex result;
     for (unsigned step = 0; step < 256; ++step) {
         const auto word = next(), op = word >> 16;
         const unsigned dst = (word >> 16) & 127, x = word & 255, y = (word >> 8) & 255;
         if (word == 0xbf810000) {
-            require_vertex(primitive && position && color && secondary);
+            require_vertex(primitive && position && color && secondary &&
+                           (!adjustment || (bias && scale)));
             return result;
         }
         if (op == 0xbfa0 || op == 0xbf8c || op == 0xbf80) continue;
@@ -155,6 +165,14 @@ inline ScopedEffectVertex run_effect_lane(std::span<const uint8_t> program,
                 result.opacity = rgba[3];
                 break;
             }
+            case 0x22f:
+                require_vertex(adjustment && parameter == EffectParameter::rgba);
+                emit(adjustment->bias, bias);
+                break;
+            case 0x23f:
+                require_vertex(adjustment && parameter == EffectParameter::rgba);
+                emit(adjustment->scale, scale);
+                break;
             default: require_vertex(false);
             }
         } else if ((word & 0xff000000u) == 0xf4000000u) {

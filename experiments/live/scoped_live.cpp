@@ -390,11 +390,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
     ScopedGrowth::install(engine, growth_stub);
     allow(growth_stop);
     ScopedBsearch searches;
+    const auto* search_option = std::getenv("PS5_EXPERIMENT_BSEARCH");
+    const bool specialize_search = search_option && std::string_view(search_option) == "1";
     constexpr auto search_stub = callbacks + 0x140;
     static_assert(search_stub > growth_stop + 1 && ScopedBsearch::stop(search_stub) + 1 < callbacks + page);
     ScopedBsearch::install(engine, search_stub);
     allow(ScopedBsearch::stop(search_stub));
-    ScopedQsort sorts(options.qsort_limit());
+    const auto* proofs = std::getenv("PS5_EXPERIMENT_CALLBACK_PROOFS");
+    ScopedQsort sorts(options.qsort_limit(), proofs && std::string_view(proofs) == "1");
     constexpr auto sort_stub = callbacks + 0x180;
     static_assert(sort_stub > ScopedBsearch::stop(search_stub) + 1 && ScopedQsort::stop(sort_stub) + 1 < callbacks + page);
     ScopedQsort::install(engine, sort_stub);
@@ -1584,9 +1587,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                     const bool search = nid == services::bsearch_nid;
                     CallbackStep step(search ? probe : nullptr, thread, Family::bsearch);
                     if (search && regs.rdx) {
-                        searches.begin(engine, thread, regs, progress.caller, context.worker.bottom,
-                                       context.worker.top, search_stub, plan.modules);
-                        step.finish(false);
+                        const bool isolated = thread == main_thread && !progress.workers_started;
+                        if (step.completed(searches.begin(engine, thread, regs, progress.caller,
+                                context.worker.bottom, context.worker.top, search_stub, plan.modules,
+                                specialize_search && isolated))) {
+                            session.waits.wake();
+                            complete_service();
+                        }
                         continue;
                     }
                     if (nid == ids[18] && lifetime.handling(regs.fs)) value = lifetime.begin(regs);
@@ -2141,7 +2148,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                               "invalid_qsort_entry");
                         services::sort_u32(engine.memory(), regs.rdi, regs.rsi);
                     } else if (!sorts.begin(engine, thread, regs, progress.caller, context.worker.bottom,
-                                            context.worker.top, sort_stub, &image)) {
+                                            context.worker.top, sort_stub, &image,
+                                            probe ? &probe->sort_checks() : nullptr)) {
                         step.finish(false, options.qsort_limit() == services::ScopedSort::Limit::standard
                                            ? Route::standard_limit : Route::unverified_key);
                         continue;

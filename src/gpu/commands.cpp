@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bitset>
 #include <limits>
+#include <set>
 #include <string_view>
 
 namespace ps5::gpu {
@@ -186,6 +187,281 @@ Word CommandEvent::require(Word absolute) const {
 }
 
 namespace {
+bool direct_sh_table(std::span<const Word> words, const Packet& table) {
+    return words[table.offset] == 0xc0036300 && table.address &&
+           table.address <= (Address{1} << 48) - table.pairs.size() * sizeof(Word);
+}
+
+bool released_table(const Packet& table, const std::set<Address>& releases) {
+    // A previous standalone release can invalidate pre-execution table bytes.
+    const auto first = releases.lower_bound(table.address > 7 ? table.address - 7 : 0);
+    return first != releases.end() && *first < table.address + table.pairs.size() * sizeof(Word);
+}
+
+// The no-restore subset of delayed_grid and fold_indexed_compute. Prove
+// freshness from this list, never from registers left by an earlier launch.
+bool fresh_compute_table(std::span<const Word> words, const Packet& table, Word users,
+                         const RegisterFile& state, const std::set<Address>& releases) {
+    if (!direct_sh_table(words, table) || released_table(table, releases)) return false;
+    for (Word reg = 0x204; reg <= 0x206; ++reg)
+        if (state.get(sh + reg).value_or(0)) return false;
+
+    constexpr std::array<Word, 7> required{0x207, 0x208, 0x209, 0x20c, 0x20d, 0x212, 0x213};
+    std::bitset<required.size()> seen;
+    bool resource3 = false;
+    const auto& pairs = table.pairs;
+    for (size_t i = 0; i < pairs.size(); i += 2) {
+        const auto reg = pairs[i], value = pairs[i+1];
+        // Checksum writes can repeat. Only the zero RSRC3 form is known.
+        if (reg == 0x22a) continue;
+        if (reg == 0x228 && !value) {
+            resource3 = true;
+            continue;
+        }
+        const auto it = std::ranges::find(required, reg);
+        if (it == required.end() || seen.test(it - required.begin())) return false;
+        seen.set(it - required.begin());
+        if (reg <= 0x209 && !value) return false;
+        if (reg == 0x20c && (i+3 >= pairs.size() || pairs[i+2] != 0x20d ||
+                            !(value || pairs[i+3]))) return false;
+        if (reg == 0x213 && ((value >> 1) & 31) != users) return false;
+    }
+    return seen.all() && (users != 16 || resource3);
+}
+
+constexpr size_t graphics_barrier_packets = 11;
+
+// The cache pair from decode_scoped_graphics_sync orders the upcoming
+// buffer launch. It neither completes the previous barrier nor authorizes
+// the rest of an independent_direct_run.
+bool prelaunch_cache_pair(std::span<const Word> words, std::span<const Packet> body,
+                          size_t i, const RegisterFile& state, const std::set<Address>& releases) {
+    constexpr std::array<Word, 10> cache{
+        0xc0004600, 0x2c, 0xc0065800, 0x4000, 0xfffffffe, 0xff, 1, 0, 0x19, 0};
+    if (i + 3 >= body.size()) return false;
+    const auto tail = words.subspan(body[i].offset);
+    const auto& bank = body[i+2];
+    const auto& grid = body[i+3];
+    return tail.size() >= cache.size() && std::ranges::equal(tail.first(cache.size()), cache) &&
+           words[bank.offset] == 0xc0087600 && bank.payload[0] == 0x240 &&
+           words[grid.offset] == 0xc0031500 && grid.payload[0] && grid.payload[1] == 1 &&
+           grid.payload[2] == 1 && grid.payload[3] == 0x41 &&
+           fresh_compute_table(words, body[i-1], 8, state, releases);
+}
+
+// No-restore leading_grid subset. Check the group counts against the
+// volume descriptor as in plan_scoped_r16_upload. This proves packet
+// geometry only, without reading constants or authorizing a memory access.
+bool leading_volume_grid(std::span<const Word> words, std::span<const Packet> body, size_t i,
+                         const RegisterFile& state, const std::set<Address>& releases) {
+    const auto barrier = i + 3;
+    const auto delayed = barrier + graphics_barrier_packets;
+    if (i < 2 || delayed >= body.size()) return false;
+    const auto& bank = body[i-1];
+    const auto& next = body[i+2];
+    const auto grid = body[i].payload;
+    const auto follow = body[delayed].payload;
+    // The ordinary barrier decoder below must consume all eleven packets
+    // and prove scratch ownership before the second dispatch can be emitted.
+    if (words[bank.offset] != 0xc0107600 || bank.payload[0] != 0x240 ||
+        grid[3] != 0x41 ||
+        words[next.offset] != 0xc00e7600 || next.payload[0] != 0x240 ||
+        words[body[barrier].offset] != 0xc0004600 || body[barrier].payload[0] != 0x407 ||
+        words[body[barrier+1].offset] != 0xc0004600 ||
+        words[body[delayed].offset] != 0xc0031500 || !follow[0] ||
+        follow[1] != 1 || follow[2] != 1 || follow[3] != 0x41 ||
+        !fresh_compute_table(words, body[i-2], 16, state, releases) ||
+        !fresh_compute_table(words, body[i+1], 14, state, releases)) return false;
+
+    const auto& first = body[i-2];
+    const auto& second = body[i+1];
+    if (first.address < second.address + second.pairs.size()*sizeof(Word) &&
+        second.address < first.address + first.pairs.size()*sizeof(Word)) return false;
+
+    const auto u = bank.payload.subspan(1);
+    if (state.get(sh+0x212) != 0x402c00c1 || state.get(sh+0x213) != 0xba0 ||
+        state.get(sh+0x207) != 8 || state.get(sh+0x208) != 8 || state.get(sh+0x209) != 1 ||
+        (u[1] & ~0xc00000ffu) != (11u << 20) || (u[2] & ~0x0fffcfffu) ||
+        u[3] != 0xa0900004 || u[4] > 0x1fff || u[5] != 0x700000 || u[6] || u[7]) return false;
+    const Word x = 1 + (u[1] >> 30) + 4 * (u[2] & 4095);
+    const Word y = 1 + (u[2] >> 14), z = 1 + u[4];
+    // Bound each axis before multiplying, including the padded tile count.
+    return x <= 2048 && y <= 2048 && z <= 2048 &&
+           grid[0] == (x+7)/8 && grid[1] == (y+7)/8 && grid[2] == z &&
+           Address(grid[0]) * grid[1] * z <= 65536 &&
+           Address((x+31)/32) * ((y+31)/32) * ((z+31)/32) <= 128 &&
+           (u[9] >> 16) == 2 && u[10] == Address(x)*y*z && u[11] == 0xb004;
+}
+
+// The indexed planner consumes one CX table after the run. The reducer
+// applies its pairs in order, with no observer inside the packet. For a
+// single launch require complete, contiguous color-0 records even when
+// identical. Their INFO word can be replaced with the address. Paired
+// stores still require stable INFO and allow identical partial writes.
+// This proves register state only, not a usable attachment or draw.
+bool ordered_context_restore(std::span<const Word> pairs, const RegisterFile& state, bool single) {
+    constexpr std::array<Word, 16> fields{
+        0x318, 0x31b, 0x31c, 0x31d, 0x31e, 0x31f, 0x321, 0x323,
+        0x324, 0x325, 0x390, 0x398, 0x3a0, 0x3a8, 0x3b0, 0x3b8};
+    bool changed = false;
+    for (size_t i = 0; i < pairs.size(); i += 2) {
+        if (state.get(cx + pairs[i]) == pairs[i+1]) continue;
+        if (single && pairs[i] == 0x31c) continue;
+        if (pairs[i] != 0x318 && pairs[i] != 0x321 && pairs[i] != 0x325) return false;
+        changed = true;
+    }
+    if (!single && !changed) return true;
+
+    std::span<const Word> last;
+    for (size_t i = 0; i < pairs.size();) {
+        if (std::ranges::find(fields, pairs[i]) == fields.end()) {
+            i += 2;
+            continue;
+        }
+        if (pairs.size() - i < 2 * fields.size()) return false;
+        last = pairs.subspan(i, 2 * fields.size());
+        for (size_t j = 0; j < fields.size(); ++j) {
+            if (last[2*j] != fields[j]) return false;
+            if (fields[j] >= 0x390 && fields[j] <= 0x3a8 && last[2*j+1] > 255) return false;
+        }
+        i += last.size();
+    }
+    if (last.empty()) return false;
+    for (size_t i = 0; i < last.size(); i += 2)
+        if (state.get(cx + last[i]) != last[i+1]) return false;
+    return true;
+}
+
+constexpr std::array<Word, 10> partial_flush{
+    0xc0004600, 0x407, 0xc0065800, 0, UINT32_MAX, 0xff, 0, 0, 0x19, 0x103c0};
+
+// A mixed run restores one complete context list, not color records.
+// Check the ordered register layout and the resulting snapshot, not values
+// specific to an attachment or program.
+bool mixed_context_restore(std::span<const Word> pairs, const RegisterFile& state) {
+    constexpr std::array<Word, 16> fields{
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x1a, 0x1b,
+        0x1c, 0x1d, 0x1e, 0x02, 0x05, 0x07, 0x0b, 0x0a};
+    if (pairs.size() != fields.size() * 2) return false;
+    for (size_t i = 0; i < fields.size(); ++i)
+        if (pairs[2*i] != fields[i] || state.get(cx + fields[i]) != pairs[2*i+1]) return false;
+    return true;
+}
+
+// Only paired buffer stores own the stronger acquire. Both ordinary
+// forms require a restore. This does not prove any dispatch writes.
+bool direct_run_flush(std::span<const Word> words, std::span<const Packet> packets,
+                      size_t i, const RegisterFile& state, const std::set<Address>& releases,
+                      std::span<const OrderedEvent> ordered, size_t validated_cache) {
+    const auto tail = words.subspan(packets[i].offset);
+    if (i < 4 || tail.size() < partial_flush.size()) return false;
+    const auto flush = tail.first(partial_flush.size());
+    const bool ordinary = flush.back() == partial_flush.back();
+    if (!ordinary && flush.back() != 0x103e0) return false;
+    if (!std::equal(flush.begin(), flush.end()-1, partial_flush.begin())) return false;
+
+    // Register writes do not end a run of launches.
+    auto dispatch_from_end = [&](size_t n) {
+        if (ordered.size() < n) return false;
+        const auto* event = std::get_if<CommandEvent>(&ordered[ordered.size()-n]);
+        return event && event->kind == CommandKind::dispatch;
+    };
+    const bool mixed = ordinary && dispatch_from_end(2);
+    const size_t count = ordinary && !mixed ? 1 : 2;
+    if (ordered.size() < count || dispatch_from_end(count+1)) return false;
+    const auto* restore = words[packets[i-1].offset] == 0xc0039f00 ? &packets[i-1] : nullptr;
+    if (ordinary && !restore) return false;
+    if (restore) {
+        if (!restore->address ||
+            restore->address > (Address{1} << 48) - restore->pairs.size() * sizeof(Word) ||
+            released_table(*restore, releases)) return false;
+        if (mixed ? !mixed_context_restore(restore->pairs, state)
+                  : !ordered_context_restore(restore->pairs, state, ordinary)) return false;
+    }
+
+    auto overlaps = [](const Packet& a, const Packet& b) {
+        return a.address < b.address + b.pairs.size() * sizeof(Word) &&
+               b.address < a.address + a.pairs.size() * sizeof(Word);
+    };
+    const size_t end = restore ? i-1 : i;
+    const size_t length = count * 3 + (mixed ? 2 : 0);
+    if (end < length) return false;
+    const size_t start = end - length;
+    // Only the already validated prelaunch pair may separate the
+    // first table from its bank. The second binding must be adjacent.
+    if (mixed && validated_cache != start+1) return false;
+    const auto launches = ordered.last(count);
+    for (size_t n = 0; n < count; ++n) {
+        const auto* launch = std::get_if<CommandEvent>(&launches[n]);
+        const size_t j = n == 0 ? start : end-3;
+        const size_t bank_index = j + (mixed && n == 0 ? 3 : 1);
+        const auto& table = packets[j];
+        const auto& bank = packets[bank_index];
+        const auto& grid = packets[bank_index+1];
+        const Word users = ordinary && n == count-1 ? 12 : 8;
+        if (words[grid.offset] != 0xc0031500 || grid.payload[1] != 1 || grid.payload[3] != 0x41 ||
+            words[bank.offset] != (users == 12 ? 0xc00c7600 : 0xc0087600) || bank.payload[0] != 0x240 ||
+            !launch || launch->kind != CommandKind::dispatch || launch->offset != grid.offset ||
+            !launch->state || !fresh_compute_table(words, table, users, *launch->state, releases)) return false;
+        for (size_t k = 0; k < table.pairs.size(); k += 2)
+            if (table.pairs[k] != 0x22a && launch->get(sh + table.pairs[k]) != table.pairs[k+1])
+                return false;
+        for (size_t k = 0; k < users; ++k)
+            if (launch->get(sh + 0x240 + k) != bank.payload[k+1]) return false;
+        if (restore && overlaps(table, *restore)) return false;
+    }
+    return count == 1 || !overlaps(packets[start], packets[end-3]);
+}
+
+bool terminated_marker(const Packet& p) {
+    // scoped_copy::append_marker zero-pads the terminated text to a word.
+    bool terminated = false;
+    for (Word word : p.payload) {
+        if (terminated) return false;
+        for (unsigned byte = 0; byte < 4; ++byte, word >>= 8) {
+            if (!(word & 0xff)) terminated = true;
+            else if (terminated) return false;
+        }
+    }
+    return terminated;
+}
+
+// Return only the enclosed sync packets for the marked direct runs in
+// scoped_indexed_plan.hpp. Reduction already checked the table resource,
+// command aliases and dispatches, and froze each grid's register state.
+std::span<const Packet> marked_grid_flush(std::span<const Word> words,
+                                         std::span<const Packet> packets, size_t i, bool image) {
+    bool partial = image;
+    if (!image) {
+        if (i < 3) return {};
+        const bool paired = words[packets[i-2].offset] == 0xc00c7600;
+        const size_t prefix = paired ? 5 : 3;
+        if (i < prefix) return {};
+        const auto& table = packets[i-prefix];
+        if (!direct_sh_table(words, table)) return {};
+        // The second launch inherits the SH table but replaces all twelve users.
+        for (size_t j = i-prefix+1; j < i; j += 2) {
+            const auto& bank = packets[j];
+            const auto& grid = packets[j+1];
+            if (words[bank.offset] != (paired ? 0xc00c7600 : 0xc0087600) || bank.payload[0] != 0x240 ||
+                words[grid.offset] != 0xc0031500 || grid.payload[3] != 0x41)
+                return {};
+        }
+        partial = paired;
+    }
+
+    constexpr std::array<Word, 15> flush{
+        0xc0004600, 0x407,
+        0xc0004600, 0x410,
+        0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x380,
+        0xc0017904, 0x342, 0xc2000000};
+    const auto expected = std::span{flush}.subspan(partial ? 0 : 2);
+    const auto tail = words.subspan(packets[i].offset + 1 + packets[i].payload.size());
+    if (tail.size() < expected.size() ||
+        !std::ranges::equal(tail.first(expected.size()), expected)) return {};
+    return packets.subspan(i+1, partial ? 3 : 2);
+}
+
 // Decode only the forms emitted by runtime/agc_{event,scratch,patch,acquire}.hpp.
 // Compare the entire header, including the special 0x04 flags on both DCB tags.
 SyncEvent decode_generic_standalone(const Packet& p, Word header) {
@@ -227,6 +503,90 @@ SyncEvent decode_generic_standalone(const Packet& p, Word header) {
         return {SyncOp::standalone_release, p.offset, address, 0, 0, w[1], w[0], raw, value};
     }
     throw Error{"unsupported_sync", p.offset};
+}
+
+// Both graphics barriers have the same ordered scratch effects. Keep
+// original packet offsets and cache controls, including both WRITE_DATA acquires.
+void record_scratch(std::span<const Packet> packets, Address label, std::vector<OrderedEvent>& ordered) {
+    ordered.emplace_back(SyncEvent{SyncOp::nop, packets[0].offset, label, 32});
+    SyncEvent clear{SyncOp::write_data, packets[1].offset, label, 4};
+    // Immediate DMA is journaled as a symbolic dword write, never executed.
+    std::ranges::copy(packets[1].payload, clear.standalone_words.begin());
+    ordered.emplace_back(clear);
+    ordered.emplace_back(SyncEvent{SyncOp::release_mem, packets[2].offset, label, 4, 1, 0, packets[2].payload[0]});
+    ordered.emplace_back(SyncEvent{SyncOp::wait_begin, packets[3].offset, label, 4});
+    ordered.emplace_back(SyncEvent{SyncOp::wait_reg_mem, packets[4].offset, label, 4, 1, UINT32_MAX});
+    ordered.emplace_back(SyncEvent{SyncOp::wait_end, packets[5].offset});
+    for (const auto& acquire : packets.subspan(6))
+        ordered.emplace_back(decode_generic_standalone(acquire, 0xc0065800));
+}
+
+// The zero-initialized subset of indexed_write_label. Require ownership
+// by this physical NOP even if every address in a forged sequence agrees.
+bool record_marked_barrier(std::span<const Word> words, Address commands,
+                           std::span<const Packet> packets, std::vector<OrderedEvent>& ordered) {
+    if (!commands || packets.size() < 12) return false;
+    const auto at = packets.front().offset;
+    const auto nop = at + 6;
+    const Address label = (commands + nop * 4 + 11) & ~Address{7};
+    const Word lo = Word(label), hi = Word(label >> 32);
+    const Word blocks = ((lo & 255) + 32 + 255) / 256;
+    const auto gcr = packets[10].payload.back();
+    if (gcr != 0x300 && gcr != 0x320) return false;
+    const std::array<Word, 62> envelope{
+        0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x2e,
+        0xc0081000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xc0033700, 0x100200, lo, hi, 0,
+        0xc0064900, 0x52d, 0x20010000, lo, hi, 1, 0, 0,
+        0xc0027904, 0x342, 0xc8010000 | hi, lo,
+        0xc0053c00, 0x13, lo, hi, 1, UINT32_MAX, 0x19,
+        0xc0017904, 0x342, 0xc8000000,
+        0xc0065800, 0x80000000, blocks, 0, Word(label >> 8), Word(label >> 40), 0x19, 0x9000,
+        0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, gcr,
+        0xc0017904, 0x342, 0xc2000000};
+    const auto remaining = words.subspan(at);
+    if (remaining.size() < envelope.size() ||
+        !std::ranges::equal(remaining.first(envelope.size()), envelope)) return false;
+    for (const auto& event : packets.first(3))
+        ordered.emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
+    record_scratch(packets.subspan(3, 8), label, ordered);
+    return true;
+}
+
+// The contiguous, zero-initialized subset of indexed_barrier and
+// decode_scoped_graphics_sync. No restores, external labels or range grants.
+// Validate the entire envelope before recording even the first event.
+bool record_graphics_barrier(std::span<const Word> words, Address commands,
+                             std::span<const Packet> packets, std::vector<OrderedEvent>& ordered) {
+    constexpr std::array<Word, 8> events{
+        0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x2e, 0xc0004600, 0x2c};
+    const auto at = packets.front().offset;
+    const auto tail = words.subspan(at);
+    if (!commands || tail.size() < events.size() + 47 ||
+        !std::ranges::equal(tail.first(events.size()), events)) return false;
+
+    const auto nop = at + events.size();
+    const Address label = (commands + nop * 4 + 11) & ~Address{7};
+    const Word lo = Word(label), hi = Word(label >> 32);
+    // Only the two graphics GCRs from decode_scoped_graphics_sync.
+    // Keep the original acquire intact for record_scratch.
+    const auto payload = words.subspan(nop, 47);
+    const Word gcr = payload.back();
+    if (gcr != 0x103c0 && gcr != 0x103e0) return false;
+    const std::array<Word, 47> scratch{
+        0xc0081000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xc0055000, 0xc0000000, 0, 0, lo, hi, 4,
+        0xc0064900, 0x06000514, 0x20000000, lo, hi, 1, 0, 0,
+        0xc0027904, 0x342, 0xc8010000 | hi, lo,
+        0xc0053c00, 0x06000013, lo, hi, 1, UINT32_MAX, 0x19,
+        0xc0017904, 0x342, 0xc8000000,
+        0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, gcr};
+    if (!std::ranges::equal(payload, scratch)) return false;
+
+    for (const auto& event : packets.first(4))
+        ordered.emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
+    record_scratch(packets.subspan(4, 7), label, ordered);
+    return true;
 }
 
 SyncEvent decode_sync(const Packet& p, Word header, Address commands) {
@@ -366,17 +726,70 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         }
         return *pending;
     };
-    for (const auto& p : body) {
+    // Only adjacent marked image runs can retain their SH table. Packet
+    // indices expire on any intervening operation, including a register write.
+    size_t image_marker = body.size(), replacement_bank = body.size();
+    auto marker = [&](size_t i) {
+        return i < body.size() && (input.words[body[i].offset] & 0xc000ffff) == 0xc000102c;
+    };
+    // A scratch write requires command ownership throughout the
+    // submission. Index reads and standalone releases can also alias it.
+    auto overlaps_commands = [&](Address address, size_t bytes) {
+        return bytes && (address < commands ? commands - address < bytes
+                                             : address - commands < input.words.size_bytes());
+    };
+    size_t indexed_marker = body.size(), delayed_grid = body.size();
+    size_t prelaunch_event = body.size(), validated_cache = body.size();
+    std::set<Address> releases;
+    bool scratch_owned = false, command_alias = false;
+    auto check_alias = [&](Address address, size_t bytes, size_t offset) {
+        if (!overlaps_commands(address, bytes)) return;
+        if (scratch_owned) throw Error{"sync_label", offset, address, bytes};
+        command_alias = true;
+    };
+    auto owns_commands = [&] {
+        if (!scratch_owned && std::ranges::any_of(input.snapshots, [&](const Snapshot& r) {
+                return overlaps_commands(r.address, r.data.size());
+            })) command_alias = true;
+        return !command_alias;
+    };
+    auto record_flush = [&](std::span<const Packet> flush) {
+        // Keep 0x407 local to validated runs, outside generic sync decoding.
+        for (const auto& event : flush.first(flush.size()-1))
+            ordered->emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
+        const auto& acquire = flush.back();
+        ordered->emplace_back(decode_generic_standalone(acquire, input.words[acquire.offset]));
+    };
+    for (size_t i = 0; i < body.size(); ++i) {
+        const auto& p = body[i];
         const auto header = input.words[p.offset];
+        if (!frame && policy == FramePolicy::generic && !sync.active() && marker(i)) {
+            if (!terminated_marker(p)) throw Error{"unsupported_operation", p.offset};
+            if (i == indexed_marker) {
+                if (!owns_commands() || !record_marked_barrier(input.words, commands, body.subspan(i+1), *ordered))
+                    throw Error{"unsupported_operation", p.offset};
+                scratch_owned = true;
+                i += 12; // Three events, eight scratch packets and the marker pop.
+                continue;
+            }
+            const auto flush = marked_grid_flush(input.words, body, i, i == image_marker);
+            if (flush.empty()) throw Error{"unsupported_operation", p.offset};
+            record_flush(flush);
+            const bool image = i == image_marker;
+            i += flush.size() + 1;
+            if (image) {
+                if (marker(i+1)) image_marker = i+1;
+                else replacement_bank = i+1;
+            }
+            continue;
+        }
         const auto packet = input.words.subspan(p.offset, 1 + p.payload.size());
         const bool draw_op = p.opcode == 0x2d || p.opcode == 0x35 || p.opcode == 0x27;
         if ((header & 0xff) && !(ordered && p.opcode == 0x79) && !(mixed && draw_op))
             throw Error{"unsupported_operation", p.offset};
         // Indirect tables are read from the pre-execution snapshots. A table
         // aliasing the mutable command buffer could see a stale scratch label.
-        if (ordered && !p.pairs.empty() &&
-            (p.address < commands ? commands - p.address < p.pairs.size() * sizeof(Word)
-                                  : p.address - commands < input.words.size_bytes()))
+        if (ordered && overlaps_commands(p.address, p.pairs.size() * sizeof(Word)))
             throw Error{"sync_table_alias", p.offset, p.address, p.pairs.size() * sizeof(Word)};
         auto draw_state = current ? current->draw : DrawState{};
         const bool updated = mixed && draw_state.update(packet, p.offset);
@@ -433,23 +846,104 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 if (!range || (!ordered && draw.count != 3) || operands.initiator != 2 || operands.instances != 1)
                     throw Error{"unsupported_draw", p.offset};
             }
+            if (!frame && policy == FramePolicy::generic && !operands.automatic) {
+                check_alias(operands.address, operands.bytes, p.offset);
+                if (!operands.predicated && !operands.initiator && !(draw_state.type & 0xc0))
+                    indexed_marker = i+1;
+            }
             draw.reduced_offset = draw.offset;
             draw.reduced_state = current;
             emit(draw);
             break;
         }
         case 0x15:
+            if (!frame && policy == FramePolicy::generic && w.size() == 4 && w[2] > 1 &&
+                current && leading_volume_grid(input.words, body, i, *current, releases) && owns_commands()) {
+                emit({CommandKind::dispatch, p.offset, w[0], current, false, w[1], w[2]});
+                continue;
+            }
             // agc_compute_dispatch may also set USE_THREAD_DIMENSIONS.
-            if (w.size() != 4 || !w[0] || w[1] != 1 || w[2] != 1 ||
+            if (w.size() != 4 || !w[0] || !w[1] || w[2] != 1 ||
                 (w[3] != 0x41 && w[3] != 0x61))
                 throw Error{"unsupported_dispatch", p.offset};
-            emit({CommandKind::dispatch, p.offset, w[0], current, w[3] == 0x61});
+            // Unmarked direct runs in scoped_indexed_plan own different
+            // flushes. Only the nine-user form requires a preceding draw.
+            if (!frame && policy == FramePolicy::generic && i >= 2 &&
+                w[3] == 0x41 && w[0] <= UINT32_MAX / w[1] && body[i-1].payload[0] == 0x240) {
+                constexpr std::array<Word, 12> full{
+                    0xc0004600, 0x407, 0xc0004600, 0x410,
+                    0xc0065800, 0x02007fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x8000};
+                const auto bank = input.words[body[i-1].offset];
+                const auto tail = input.words.subspan(p.offset + 5);
+                auto matches = [&](Word users, std::span<const Word> flush) {
+                    return tail.size() >= flush.size() && std::ranges::equal(tail.first(flush.size()), flush) &&
+                           fresh_compute_table(input.words, body[i-2], users, *current, releases) && owns_commands();
+                };
+                if ((bank == 0xc0097600 && indexed_marker < i && matches(9, full)) ||
+                    (bank == 0xc00c7600 && matches(12, partial_flush))) {
+                    const size_t packets = bank == 0xc0097600 ? 3 : 2;
+                    emit({CommandKind::dispatch, p.offset, w[0], current, false, w[1], w[2]});
+                    record_flush(body.subspan(i+1, packets));
+                    i += packets;
+                    continue;
+                }
+            }
+            // independent_direct_run permits an immediate fourteen-user
+            // replacement only when that grid has its own marked flush.
+            if (!frame && policy == FramePolicy::generic && w[3] == 0x41 && i >= 2 &&
+                input.words[body[i-1].offset] == 0xc00e7600 && body[i-1].payload[0] == 0x240 &&
+                (direct_sh_table(input.words, body[i-2]) ||
+                 (i-1 == replacement_bank && marker(i+1))) &&
+                w[0] <= UINT32_MAX / w[1]) {
+                image_marker = i+1;
+            } else if (w[1] != 1 && (i != delayed_grid || w[3] != 0x41 || w[0] > UINT32_MAX / w[1])) {
+                throw Error{"unsupported_dispatch", p.offset};
+            }
+            emit({CommandKind::dispatch, p.offset, w[0], current, w[3] == 0x61, w[1], w[2]});
             break;
         default:
             if (!ordered) throw Error{"unsupported_operation", p.offset};
+            if (i == prelaunch_event && !sync.active() && current &&
+                prelaunch_cache_pair(input.words, body, i, *current, releases)) {
+                validated_cache = i;
+                record_flush(body.subspan(i, 2));
+                ++i;
+                continue;
+            }
             if (policy == FramePolicy::generic && !sync.active() &&
                 (header == 0xc0065800u || header == 0xc0064900u)) {
-                ordered->emplace_back(decode_generic_standalone(p, header));
+                const auto event = decode_generic_standalone(p, header);
+                if (!frame && event.kind == SyncOp::standalone_release && event.address) {
+                    check_alias(event.address, 8, p.offset);
+                    releases.insert(event.address);
+                }
+                ordered->emplace_back(event);
+                continue;
+            }
+            if (!frame && policy == FramePolicy::generic && !sync.active() &&
+                header == 0xc0004600 && w[0] == 0x407 && owns_commands()) {
+                if (current && direct_run_flush(input.words, body, i, *current, releases,
+                                                *ordered, validated_cache)) {
+                    record_flush(body.subspan(i, 2));
+                    ++i;
+                    continue;
+                }
+                if (!record_graphics_barrier(input.words, commands, body.subspan(i), *ordered))
+                    throw Error{"unsupported_sync", p.offset};
+                scratch_owned = true;
+                // These eleven packets journal only sync effects. No SH write
+                // can intervene, and only the immediately following grid qualifies.
+                const auto next = i + graphics_barrier_packets;
+                // Only one SH table may separate this validated barrier
+                // from the event. The table is applied by the normal loop.
+                prelaunch_event = next + 1;
+                if (i >= 2 && next < body.size() && input.words[body[next].offset] == 0xc0031500 &&
+                    body[next].payload[1] > 1 && input.words[body[i-1].offset] == 0xc00e7600 &&
+                    body[i-1].payload[0] == 0x240 &&
+                    fresh_compute_table(input.words, body[i-2], 14, *current, releases)) {
+                    delayed_grid = next;
+                }
+                i = next - 1;
                 continue;
             }
             const auto event = decode_sync(p, header, commands);

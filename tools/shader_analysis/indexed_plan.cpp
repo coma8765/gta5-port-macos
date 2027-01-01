@@ -1,6 +1,7 @@
 // Cross-check captured registers against exact relocated programs. No
 // execution, descriptor binding or presentation is implied.
-#include "../../experiments/live/scoped_indexed_draw.hpp"
+#include "offline_commands.hpp"
+#include "indexed_images.hpp"
 #include <set>
 #include <string>
 #include <string_view>
@@ -10,15 +11,19 @@ namespace {
 using namespace ps5;
 using namespace ps5::runtime::live_profile;
 
-// Only inspect a straight display stream. Compute, independent passes
+// Only inspect a straight display stream. Independent passes
 // and conditional execution need their own memory and control proofs.
-std::string program_pairs(const gpu::SubmissionCapture& capture, const ScopedIndexedPlan& plan) try {
-    if (plan.pre_wait_count || plan.offscreen_draw || !plan.dispatches.empty() ||
-        plan.draws.size() > 128) return {};
+using Entries = std::map<size_t,std::array<gpu::Address,2>>;
+std::string program_pairs(const gpu::SubmissionCapture& capture, const ScopedIndexedPlan& plan,
+                          Entries* entries = nullptr) try {
+    if (plan.draws.empty() || plan.pre_wait_count || plan.offscreen_draw || plan.draws.size() > 128) return {};
+    // Pixel resource inspection needs separate proof of its input bindings.
+    if (entries && !plan.dispatches.empty()) return {};
     const auto& commands = capture.commands;
     std::vector<gpu::Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
-    const auto packets = gpu::inspect({commands.words, memory});
+    const OfflineCommands input(commands, memory);
+    const auto packets = gpu::inspect(input.body);
 
     // Reject possible scratch or release aliases even if the recorded
     // values happen to agree. A write can span up to eight bytes.
@@ -31,6 +36,7 @@ std::string program_pairs(const gpu::SubmissionCapture& capture, const ScopedInd
         const auto it = writes.lower_bound(start > 7 ? start - 7 : 0);
         return it == writes.end() || (*it >= start && *it - start >= size);
     };
+    if (!plan.dispatches.empty()) indexed_images::verify(capture, plan, packets, input, stable);
     auto index = [&](const gpu::Resource& resource) {
         if (!stable(resource.address, resource.bytes.size())) throw std::runtime_error("aliased program");
         return std::to_string(&resource - capture.resources.data());
@@ -40,8 +46,9 @@ std::string program_pairs(const gpu::SubmissionCapture& capture, const ScopedInd
     size_t next = 0;
     for (const auto& p : packets) {
         if (p.opcode == 0x20 || p.opcode == 0x3f) return {};
+        if ((p.opcode == 0x63 || (!plan.dispatches.empty() && (p.opcode == 0x64 || p.opcode == 0x9f))) &&
+            !stable(p.address, p.pairs.size() * sizeof(gpu::Word))) return {};
         if (p.opcode == 0x63) {
-            if (!stable(p.address, p.pairs.size() * sizeof(gpu::Word))) return {};
             for (size_t j = 0; j < p.pairs.size(); j += 2) {
                 if (p.pairs[j] >= 0x400) return {};
                 sh[p.pairs[j]] = p.pairs[j+1];
@@ -49,11 +56,13 @@ std::string program_pairs(const gpu::SubmissionCapture& capture, const ScopedInd
         } else if (p.opcode == 0x76) {
             for (size_t j = 1; j < p.payload.size(); ++j) sh[p.payload[0]+j-1] = p.payload[j];
         }
-        if (p.offset != plan.draws[next]) continue;
+        const auto at = input.start + p.offset;
+        if (at != plan.draws[next]) continue;
         if (p.opcode != 0x27 && p.opcode != 0x35) return {};
         for (const bool primitive : {true, false}) {
-            const auto program = indexed_detail::program(capture, sh, primitive, p.offset);
+            const auto program = indexed_detail::program(capture, sh, primitive, at);
             if (program.entry != program.code.address) return {};
+            if (entries) (*entries)[at][primitive ? 0 : 1] = program.entry;
             result += "\t" + index(program.header) + "\t" + index(program.code);
         }
         if (++next == plan.draws.size()) return result;
@@ -64,6 +73,19 @@ std::string program_pairs(const gpu::SubmissionCapture& capture, const ScopedInd
 } catch (const std::runtime_error&) {
     return {};
 }
+}
+
+// Only publish entries after the entire ordered pass has been checked,
+// including the full header register pair and writes aliasing code or SH.
+Entries draw_entries(const ps5::gpu::SubmissionCapture& capture) try {
+    Entries entries;
+    const auto plan = ps5::runtime::live_profile::plan_scoped_indexed(capture);
+    if (program_pairs(capture,plan,&entries).empty()) return {};
+    return entries;
+} catch (const ps5::gpu::Error&) {
+    return {};
+} catch (const std::runtime_error&) {
+    return {};
 }
 
 std::string indexed_plan(const ps5::gpu::SubmissionCapture& capture) {

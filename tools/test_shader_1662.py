@@ -1,4 +1,4 @@
-"""Generated pixel predicates only. Run with python3 -B tools/test_shader_1662.py --probe FILE.
+"""Generated pixel predicate and lane tests. Run with python3 -B tools/test_shader_1662.py --probe FILE.
 
 Pass --source to inspect generated MSL with --pixel-inspect. For extra constexpr
 checks use --prepare DIR to write a private copy of probe.cpp with the comparison
@@ -81,6 +81,37 @@ def prepare(out):
         f.write(probe + '\n' + '\n'.join(checks) + '\n')
 
 
+def position_spills(vcc):
+    # Raw center occupies v0:v1, position XY occupies v2:v3. Snapshot s4,
+    # replace its value, then replace only the second lane of the spill.
+    def write(lane, src=4, reg=3):
+        return 0xD7610000 | reg, (128 + lane) << 9 | src
+
+    def reload(lane):
+        return 0xD7600006, (128 + lane) << 9 | 259
+
+    spills = (0xBE840381, *write(0), 0xBE840382, *write(31), *write(31, 131))
+    for lane, bits in [(0, 1), (31, 3)]:
+        yield f'position-lane-{lane}', (*spills, *reload(lane), 0x7E000206), [
+            f'uint r40 = {bits}u;', 'uint4(r40,']
+    y = 0x7E000303
+    full = 0x7E060281
+    yield 'position-redefined', (y, *write(0), full, y), [
+        'r0 = as_type<uint>(position.y)', 'r12 = 1u;', 'r16 = r12;', 'uint4(r16,']
+    yield 'position-mixed', (*write(0), y), 'VMovB32'
+    yield 'position-untouched', (*write(0), *reload(1)), 'VReadlaneB32'
+    yield 'position-stale', (*write(0), full, *reload(0)), 'VReadlaneB32'
+    yield 'position-defined', (full, *write(0)), 'VWritelaneB32'
+    yield 'position-conditional', (*vcc, 0xBF860001, full, *write(0)), 'VWritelaneB32'
+    yield 'position-conditional-reload', (*write(0), *vcc, 0xBF860001, full, *reload(0)), 'VReadlaneB32'
+    yield 'position-partial', (0xBEFC0300, 0xC80C0500, *write(0)), 'VWritelaneB32'
+    yield 'position-guarded', (*vcc, 0xBF860002, *write(0), MOV0), 'VWritelaneB32'
+    yield 'position-pending', (0x7E0002F2, 0x7E0202F2, 0xF09C0108, 0x00400300,
+                               *write(0)), 'VWritelaneB32'
+    yield 'position-pending-source', (0xF4280100, 0xFA000010, *write(0)), 'VWritelaneB32'
+    yield 'center-reserved', (*write(0, reg=1), MOV0), 'VWritelaneB32'
+
+
 def fixtures():
     # Each positive specifies the relevant pieces of the emitted expression.
     for index, (op, a, b, _) in enumerate(FLOATS):
@@ -93,6 +124,7 @@ def fixtures():
             'uint r0 = 2147483648u;', 'uint r8 = 1u;', f'bool p16 = {expr};', '(p16) ? 1u : 0u']
 
     vcc = sdwa(13, 128, 0, 0x86860000)
+    yield from position_spills(vcc)
     pair = sdwa(3, 128, 1, 0x06860000, 6)
     nlt = sdwa(14, 1, 0, 0x86060000)
     init = (MOV0, *mov(1, 0xBF800000))
@@ -121,10 +153,35 @@ def fixtures():
     yield 'mixed', (*init, *pair, *vcc, sop2(17, VCC, VCC, 6), *select(VCC)), [
         'bool p28 = p20 || p12;', '(p28) ? 1u : 0u']
 
+    # At entry the current lane is in EXEC. Check both the lane select and
+    # the scalar select against the same wave-uniform XOR result.
+    read_scc = sop2(10, 2, 129, 128)
+    for a in (128, 126):
+        for b in (128, 126):
+            left, right = ('true' if src == 126 else 'false' for src in (a, b))
+            yield f'xor-{a}-{b}', (sop2(19, VCC, a, b), read_scc, *select(VCC)), [
+                f'bool p0 = {left} != {right};', 'uint p4 = p0 ? 1u : 0u;', '(p0) ? 1u : 0u']
+    for dst in (6, VCC):
+        yield f'xor-alias-{dst}', (*init, *pair, *vcc, sop2(19, dst, 6, VCC), *select(dst)), [
+            'bool p28 = p12 != p20;', '(p28) ? 1u : 0u']
+    varying = (MOV0, 0x7E020302, *nlt)
+    lane_xor = (*varying, scalar(6, 129, 129), sop2(19, VCC, VCC, 126))
+    yield 'xor-lane', (*lane_xor, *select(VCC)), ['bool p20 = p8 != true;', '(p20) ? 1u : 0u']
+    yield 'xor-self', (*varying, sop2(19, VCC, VCC, VCC), read_scc, *select(VCC)), [
+        'uint p20 = false ? 1u : 0u;', '(false) ? 1u : 0u']
+    yield 'xor-wave-scc', (*lane_xor, read_scc), 'SCselectB32'
+    yield 'xor-wave-vcc', (*lane_xor, 0xBF860001, MOV1), 'SCbranchVccz'
+    yield 'xor-undefined', (MOV0, sop2(19, VCC, 6, 6)), 'SXorB64'
+    yield 'xor-conditional', (*init, *vcc, 0xBF860002, *pair, sop2(19, VCC, 6, VCC)), 'SXorB64'
+    yield 'xor-conflict', (*init, *pair, *vcc, 0xBF860001, sop2(19, 6, 6, VCC), *select(6)), 'VCndmaskB32'
+    yield 'xor-helper', (MOV0, 0xBE88047E, 0xBEFE0A7E, *vcc, restore(8),
+                         sop2(19, VCC, VCC, 126), read_scc), 'SCselectB32'
+
     # A negative must reach the stated direct translation stop. Decode errors
     # or an incidental missing export do not satisfy it.
     for word in [6, 7]:
         overwrite = 0xBE800380 | word << 16
+        yield f'xor-stale-{word}', (*init, *pair, overwrite, sop2(19, VCC, 6, 6)), 'SXorB64'
         yield f'overwrite{word}', (*init, *pair, overwrite, *select(6)), 'VCndmaskB32'
         yield f'clobber{word}', (*init, *nlt, save(6, VCC), overwrite, restore(6)), 'SMovB32'
     yield 'before', select(VCC), 'VCndmaskB32'

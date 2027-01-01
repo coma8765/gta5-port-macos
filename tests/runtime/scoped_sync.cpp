@@ -397,6 +397,7 @@ constexpr auto blank_stream() {
 #include "scoped_triangle_test.hpp"
 #include "scoped_effect_vertex_test.hpp"
 #include "scoped_effect_pixel_test.hpp"
+#include "scoped_vertex_reads_test.hpp"
 
 int main() try {
     if (cpu::fexcore_primary_available()) gpu_alias_journal(*cpu::fexcore());
@@ -680,6 +681,7 @@ int main() try {
     test_scoped_triangle();
     test_scoped_effect_vertex();
     test_scoped_effect_pixel();
+    test_scoped_vertex_reads();
     test_scoped_effect_raster();
     test_scoped_chain(*engine,mappings,store,snapshot,recapture);
     test_wave_dispatch(*engine,mappings,store,snapshot);

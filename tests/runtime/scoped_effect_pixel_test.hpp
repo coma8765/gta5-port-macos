@@ -4,6 +4,22 @@
 #include "scoped_effect_raster.hpp"
 
 namespace {
+// gfx1010 Wave64. Interpolate attr0 into v[2:5], attr1.w into v6 and
+// attr2/attr3 into v[8:11]/v[12:15]. Accumulate and pack in place.
+constexpr auto adjusted_pixel_program() {
+    return std::array<uint32_t,42>{
+        0xbf800000,0xbefc0300,
+        0xc8080000,0xc80c0100,0xc8100200,0xc8140300,0xc8180700,
+        0xc8200800,0xc8240900,0xc8280a00,0xc82c0b00,
+        0xc8300c00,0xc8340d00,0xc8380e00,0xc83c0f00,
+        0xc8090001,0xc80d0101,0xc8110201,0xc8150301,0xc8190701,
+        0xc8210801,0xc8250901,0xc8290a01,0xc82d0b01,
+        0xc8310c01,0xc8350d01,0xc8390e01,0xc83d0f01,
+        0xd51f8008,0x0202050c,0xd51f8009,0x0202070d,
+        0xd51f800a,0x0202090e,0xd51f800b,0x02020b0f,
+        0x10160d0b,0x5e101308,0x5e14170a,0xf8001c0f,0x0a08,0xbf810000};
+}
+
 // Three separate float4 streams, gathered in nonconsecutive order.
 // Every vertex has zero alpha product, but interior samples do not.
 void test_chain_alpha_draw(std::span<const uint8_t> ps) {
@@ -58,6 +74,63 @@ void test_chain_alpha_draw(std::span<const uint8_t> ps) {
     reject(draw.pixel_count,2);
     reject(vs[17],0xf8000213); // no second alpha
     reject(ids.back(),4); // last index beyond all three views
+
+    // The product of two varying red channels is zero at each vertex.
+    // At (1,0) both planes equal 0.5. Clamp alpha to 1 BEFORE multiplying
+    // by 0.5 opacity. This also exercises both ends of the RGB clamp.
+    {
+        const auto ps4=adjusted_pixel_program();
+        std::array<W,28> vs4{
+            0xbefc03ff,0x1003,0xbf900009,0xbefe0481,0xf8000941,0,0xbefe0487,
+            0xe00c2000,0x80020105,0xe00c2000,0x80030805,0xe00c2000,0x80040c05,
+            0xe00c2000,0x80051005,0xe00c2000,0x80061405,
+            0xf80008cf,0x04030201,0xf800020f,0x0b0a0908,0xf800021f,0x0f0e0d0c,
+            0xf800022f,0x13121110,0xf800023f,0x17161514,0xbf810000};
+        auto adjusted=draw;
+        adjusted.input_count=4;
+        adjusted.interpolants={0,1,2,3};
+        adjusted.vertex_count=20;
+        adjusted.vertex[12]=0x40000;
+        adjusted.vertex[16]=0x50000;
+        for (unsigned base : {12,16}) {
+            adjusted.vertex[base+1]=16<<16;
+            adjusted.vertex[base+2]=4;
+            adjusted.vertex[base+3]=0x4dfac;
+        }
+        float bias=-.5f;
+        auto read=[&](uint64_t at,size_t n) {
+            const auto i=(at&65535)/16, stream=at>>16;
+            check(n==16 && i<4 && i!=1 && stream>=1 && stream<=5);
+            const Vec value = stream==1 ? positions[i] :
+                stream==2 ? Vec{float(i==2),.25f,1,1} :
+                stream==3 ? Vec{0,0,0,.5f} :
+                stream==4 ? Vec{0,bias,0,0} : Vec{float(i!=2),1,2,2};
+            return std::bit_cast<std::array<uint8_t,16>>(value);
+        };
+        std::vector<uint8_t> target(surface.size);
+        unsigned staged=0;
+        auto render=[&] {
+            stage_chain_alpha(cx,adjusted,std::bit_cast<std::array<uint8_t,sizeof(vs4)>>(vs4),
+                std::bit_cast<std::array<uint8_t,sizeof(ps4)>>(ps4),read,surface,remaining,
+                [&]{++staged; return std::span(target);});
+        };
+        render();
+        check(staged==1 && target[offset]==32 && !target[offset+1] &&
+              target[offset+2]==128 && target[offset+3]==128);
+        auto invalid=[&] {
+            bool failed=false;
+            try { render(); } catch (const std::runtime_error&) { failed=true; }
+            check(failed && staged==1);
+        };
+        std::swap(adjusted.interpolants[2],adjusted.interpolants[3]);
+        invalid();
+        std::swap(adjusted.interpolants[2],adjusted.interpolants[3]);
+        vs4[25]=0xf800022f;
+        invalid();
+        vs4[25]=0xf800023f;
+        bias=std::numeric_limits<float>::infinity();
+        invalid();
+    }
 
     // Previously 65 * 64 MiB exceeded the 4 GiB budget, even with a
     // one-tile scissor. Verify exact exhaustion and no write on failure.
@@ -119,22 +192,25 @@ void test_chain_alpha_pixel() {
             0xbf8cc07f,0xbf800000,reverse ? mul(a,w,a) : mul(a,a,w),
             pack(r,r,g),pack(b,b,a),0xf8001c0f,r|(b<<8),0xbf810000};
     };
-    auto validate=[](const auto& code) {
-        scoped_detail::validate_chain_alpha_pixel(std::bit_cast<std::array<uint8_t,sizeof(code)>>(code));
+    auto validate=[](const auto& code,bool adjusted=false) {
+        scoped_detail::validate_chain_alpha_pixel(std::bit_cast<std::array<uint8_t,sizeof(code)>>(code),adjusted);
     };
     const auto code=program({2,3,4,5,6},false);
     validate(code);
     test_chain_alpha_draw(std::bit_cast<std::array<uint8_t,sizeof(code)>>(code));
     validate(program({13,7,31,8,0},true)); // v0 reused on its last barycentric read
-    auto reject=[&](size_t at,W word) {
-        auto bad=code;
-        bad[at]=word;
-        try { validate(bad); }
+    auto invalid=[&](const auto& bad,bool adjusted) {
+        try { validate(bad,adjusted); }
         catch (const std::runtime_error& e) {
             check(std::string_view(e.what())=="unsupported_scoped_chain_alpha_pixel");
             return;
         }
         throw std::runtime_error("invalid_chain_alpha_pixel_accepted");
+    };
+    auto reject=[&](size_t at,W word) {
+        auto bad=code;
+        bad[at]=word;
+        invalid(bad,false);
     };
     reject(1,0xbefc0302); // primitive mask must be s0
     reject(2,p1(0,0)); // clobber barycentric x
@@ -152,6 +228,39 @@ void test_chain_alpha_pixel() {
     reject(17,code[17]^0x800); // missing DONE
     reject(18,0x204); // reversed export
     reject(19,0xbf800000);
+
+    const auto adjusted=adjusted_pixel_program();
+    validate(adjusted,true);
+    invalid(adjusted,false);
+    invalid(code,true);
+    auto swapped=adjusted;
+    swapped[29]=0x00021902; // v2 * v12 with unused SRC2 encoded as zero
+    swapped[36]=mul(6,6,11);
+    swapped[38]=pack(10,10,6);
+    validate(swapped,true);
+    auto refuse=[&](size_t at,W word) {
+        auto bad=adjusted;
+        bad[at]=word;
+        invalid(bad,true);
+    };
+    refuse(11,p1(8,12)); // overwrite the accumulator's partial value
+    refuse(27,p2(15,14));
+    refuse(28,0xd51f8009); // wrong accumulator channel
+    refuse(28,0xd51f800c); // accumulator aliases a multiplicand
+    refuse(28,0xd51f0008); // missing CLAMP
+    refuse(28,0xd52b8008); // fused MAC
+    refuse(28,0xd51f8108); // ABS
+    refuse(29,0x2202050c); // NEG
+    refuse(29,0x0a02050c); // output scale
+    refuse(29,0x0206050c); // unexpected SRC2
+    refuse(29,0x0202050d); // attr3.y instead of attr3.x
+    refuse(29,0x0202040c); // scalar source
+    refuse(37,pack(8,2,3)); // bypass adjusted RG
+    auto early=adjusted;
+    early[34]=mul(5,5,6);
+    early[35]=adjusted[34];
+    early[36]=adjusted[35];
+    invalid(early,true); // alpha multiplication before the clamp
 }
 
 void test_scoped_effect_pixel() {

@@ -1,4 +1,5 @@
 #pragma once
+#include "native_program.hpp"
 #ifdef PS5_ARM_WORKER_SHADOW
 #include "native_worker_shadow.hpp"
 #endif
@@ -59,6 +60,7 @@ public:
     void overlay(Registers&, bool committed_ret = false);
     bool write_pending(int reg, uint64_t value);
 #ifdef PS5_ARM_NATIVE_HEADER
+    arm_native::CallbackProof callback(arm_native::CallbackTarget) const;
     bool arm_direct_memory() const;
     void record_scoped_return();
     bool prepare_arm_session(uint8_t&, std::chrono::steady_clock::time_point);

@@ -110,7 +110,16 @@ void finalize_callbacks() {
     e.write(service, std::array<uint8_t, 2>{0xcc, 0xc3});
     // The newest callback tail calls __cxa_finalize on the same DSO.
     e.write(compare, std::array<uint8_t, 2>{0xeb, 0xde});
-    e.write(compare + 8, std::array<uint8_t, 2>{0xcc, 0xc3});
+    // Append each object's low nibble in guest memory before trapping.
+    e.write(compare + 8, std::to_array<uint8_t>({0x48,0xb8})); // movabs rax,data
+    e.write(compare + 10, std::bit_cast<std::array<uint8_t,8>>(data));
+    constexpr auto logged = compare + 23;
+    e.write(compare + 18, std::to_array<uint8_t>({0xc1,0x20,4, 0x09,0x38, 0xcc,0xc3}));
+    auto effects = [&] {
+        uint32_t value{};
+        check(services::scoped_io::get(e.memory(), data, value));
+        return value;
+    };
     loader::Plan plan;
     plan.modules.emplace_back().module.segments.push_back({0, code, 4096, 4096, 5});
     services::ScopedCxx cxx(plan, uint64_t{});
@@ -121,6 +130,7 @@ void finalize_callbacks() {
     };
     cxx.dispatch(services::atexit_nid, e.memory(), {.rdi=compare});
     add(compare+8, 10, 2);
+    add(compare+8, 9, 7);
     add(compare+8, 11, 7);
     add(compare, 7, 7);
     auto t = e.create({.rip=code, .rsp=top, .rax=42, .rdi=7});
@@ -134,12 +144,12 @@ void finalize_callbacks() {
     };
     auto outer = run(service);
     rejects("invalid_finalize_entry", [&] { start(outer, code+6); });
-    check(!h.active() && cxx.exit_count() == 4);
-    check(start(outer, code+5) && cxx.exit_count() == 3);
+    check(!h.active() && cxx.exit_count() == 5);
+    check(start(outer, code+5) && cxx.exit_count() == 4);
     auto inner = run(service);
     check(inner.rdi == 7 && h.accepts(t, inner, stub+15));
-    check(start(inner, stub+15) && cxx.exit_count() == 2);
-    check(run(compare+8).rdi == 11);
+    check(start(inner, stub+15) && cxx.exit_count() == 3);
+    check(run(logged).rdi == 11 && effects() == 0xb);
     add(compare+8, 12, 7);
     auto stop = ScopedFinalize::stop(stub);
     auto r = run(stop);
@@ -148,18 +158,82 @@ void finalize_callbacks() {
     rejects("invalid_finalize_return", [&] { h.resume(cxx, e, t, stale, data, top); });
     rejects("unsolicited_finalize_return", [&] { h.resume(cxx, e, t+1, r, data, top); });
     check(!h.resume(cxx, e, t, r, data, top));
-    check(run(compare+8).rdi == 12);
+    check(run(logged).rdi == 12 && effects() == 0xbc);
+    check(!h.resume(cxx, e, t, run(stop), data, top));
+    check(run(logged).rdi == 9 && effects() == 0xbc9);
     check(h.resume(cxx, e, t, run(stop), data, top) && h.active(t));
     check(h.resume(cxx, e, t, run(stop), data, top) && !h.active());
     auto done = run(code+5);
     check(done.rax == 42 && done.rsp == top && cxx.exit_count() == 2);
     t = e.create({.rip=code, .rsp=top, .rdi=0});
     check(start(run(service), code+5));
-    check(run(compare+8).rdi == 10);
+    check(run(logged).rdi == 10 && effects() == 0xbc9a);
     check(h.resume(cxx, e, t, run(stop), data, top));
     check(run(code+5).rsp == top && cxx.exit_count() == 1);
     t = e.create({.rip=code, .rsp=top, .rdi=0});
     check(!start(run(service), code+5) && !h.active() && !cxx.take_exit()->takes_argument);
+    check(!cxx.exit_count() && effects() == 0xbc9a);
+}
+
+// Alternate two paused searches on distinct stacks. No admitted owner here:
+// even an exact live body must execute, including later changes and faults.
+void search_fallback(bool specialize) {
+    auto engine = cpu::unicorn();
+    auto& e = *engine;
+    e.map(code, 4096, 5);
+    e.map(data, 4096, 6);
+    e.write(code, std::array<uint8_t, 6>{0xe8,59,0,0,0,0xcc});
+    e.write(service, std::array<uint8_t, 2>{0xcc,0xc3});
+    e.write(compare, services::ascending_u32_key);
+    ScopedBsearch h;
+    h.install(e, stub);
+    loader::Mapping image{};
+    image.bias = code;
+    image.module.segments = {{0, 0, 4096, 4096, 5}};
+    auto put = [&](uint64_t at, uint32_t v) { e.write(at, std::bit_cast<std::array<uint8_t,4>>(v)); };
+    for (unsigned i = 0; i < 3; ++i) put(array + i * 5, i + 1);
+    put(key, 1);
+    put(key + 4, 3);
+    auto run = [&](unsigned t) {
+        return e.run(t, 64, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    };
+    auto start = [&](uint64_t sp, uint64_t k, uint64_t base) {
+        auto t = e.create({.rip=code, .rsp=sp, .rdi=k, .rsi=base, .rdx=3, .rcx=5, .r8=compare});
+        auto x = run(t);
+        check(x.reason == cpu::Reason::service && x.trap_pc == service);
+        auto begin = [&](auto r) {
+            return h.begin(e, t, r, code + 5, data, top, stub, std::span(&image, 1), specialize);
+        };
+        auto overflow = x.state;
+        overflow.rsi = UINT64_MAX - 13;
+        rejects("invalid_bsearch_range", [&] { begin(overflow); });
+        check(!begin(x.state) && h.active(t));
+        return t;
+    };
+    auto step = [&](unsigned t, uint64_t k, unsigned i, bool done) {
+        auto x = run(t);
+        check(x.reason == cpu::Reason::service && x.trap_pc == h.stop(stub));
+        check(x.state.rdi == k && x.state.rsi == array + i * 5);
+        check(h.resume(e, t, x.state, data, top) == done);
+        if (done) {
+            auto end = run(t);
+            check(end.trap_pc == code + 5 && end.state.rax == array + i * 5);
+        }
+    };
+    auto a = start(top, key, array);
+    auto b = start(top - 256, key + 4, array);
+    step(a, key, 1, false);
+    step(b, key + 4, 1, false);
+    step(b, key + 4, 2, true);
+    step(a, key, 0, true);
+    check(!h.active());
+    // Replace the same entry with a comparator that always reports a hit.
+    e.write(compare, std::array<uint8_t,3>{0x31,0xc0,0xc3});
+    step(start(top, key, array), key, 1, true);
+    e.write(compare, services::ascending_u32_key);
+    // Both addresses inaccessible. The first load must fault on the key.
+    auto fault = run(start(top, top, top + 16));
+    check(fault.reason == cpu::Reason::fault && fault.fault_address == top);
 }
 
 void search(bool library) {
@@ -321,8 +395,8 @@ void sort_records() {
 enum class ComparatorCase { exact, modified, truncated, writable, disabled, automatic, no_image };
 
 template<size_t Count>
-void verified_records(ComparatorCase mode, bool execute_only = false,
-                      std::span<const uint8_t> supplied = {}, size_t key_size = 4) {
+auto verified_records(ComparatorCase mode, bool execute_only = false,
+                      std::span<const uint8_t> supplied = {}, size_t key_size = 4, bool reuse = false) {
     constexpr auto stub = code + 512;
     auto engine = cpu::unicorn();
     auto& e = *engine;
@@ -366,7 +440,7 @@ void verified_records(ComparatorCase mode, bool execute_only = false,
     constexpr auto base = top + 11;
     e.write(base, std::bit_cast<Bytes>(source));
     ScopedQsort sort(mode == ComparatorCase::automatic ? Limit::automatic :
-                     mode == ComparatorCase::disabled ? Limit::standard : Limit::live);
+                     mode == ComparatorCase::disabled ? Limit::standard : Limit::live, reuse);
     sort.install(e, stub);
     constexpr uint64_t saved = 0x123456789abcdef0;
     const auto t = e.create({.rip=code, .rsp=top, .rax=saved, .rdi=base,
@@ -386,13 +460,27 @@ void verified_records(ComparatorCase mode, bool execute_only = false,
         ++narrow.rsi;
         check(!services::verified_sort_u32(e.memory(), narrow));
     }
-    const auto completed = sort.begin(e,t,r,code+5,data,top,stub,
-                                      mode == ComparatorCase::no_image ? nullptr : &image);
+    CallbackProfile::SortChecks checks{};
+    auto begin = [&](const cpu::Registers& args, uint64_t caller) {
+        return sort.begin(e,t,args,caller,data,top,stub,
+                          mode == ComparatorCase::no_image ? nullptr : &image, &checks);
+    };
+    auto alias = r;
+    alias.rdi = r.rsp - 32;
+    alias.rsi = 2;
+    rejects("invalid_qsort_entry", [&] { begin(alias,code+5); });
+    rejects("invalid_qsort_entry", [&] { begin(r,code+6); });
+    check(!sort.active() && !checks.decodes && !checks.metadata);
+    const auto completed = begin(r,code+5);
+    check(!checks.metadata && checks.runtime == completed);
+    if (completed) check(checks.decodes == 1 && checks.no_owner == reuse && checks.disabled == !reuse);
+    std::vector<std::pair<uint64_t,uint64_t>> calls;
     check(completed == (mode == ComparatorCase::exact || mode == ComparatorCase::automatic));
     check(sort.active(t) == !completed);
     for (size_t n=0; sort.active(t); ++n) {
         check(n < Count*std::bit_width(Count-1));
         auto reply = run(ScopedQsort::stop(stub));
+        calls.emplace_back(reply.rdi, reply.rsi);
         sort.resume(e,t,reply,data,top);
     }
     const auto done = run(code+5);
@@ -400,7 +488,8 @@ void verified_records(ComparatorCase mode, bool execute_only = false,
         check(e.memory().read(compare,body) == cpu::CopyResult::protected_access);
     Bytes result{};
     e.read(base,result);
-    check(done.rsp == top && done.rax == saved && std::bit_cast<Table>(result) == expected);
+    check(done.rsp == top && done.rax == saved && done.fs == r.fs && std::bit_cast<Table>(result) == expected);
+    return calls;
 }
 
 // Build two synthetic leaf functions. Vary the scratch locations, argument
@@ -793,6 +882,8 @@ void math() {
 int main() try {
     guest_backtrace();
     finalize_callbacks();
+    search_fallback(false);
+    search_fallback(true);
     search(false);
     search(true);
     spilled_comparators();
@@ -803,10 +894,12 @@ int main() try {
     verified_records<4097>(ComparatorCase::automatic);
     verified_records<4990>(ComparatorCase::exact);
     verified_records<4990>(ComparatorCase::exact, true);
-    verified_records<12>(ComparatorCase::modified, true);
-    for (const auto mode : {ComparatorCase::modified, ComparatorCase::truncated, ComparatorCase::writable,
-                            ComparatorCase::disabled, ComparatorCase::no_image})
-        verified_records<12>(mode);
+    for (const auto mode : {ComparatorCase::exact, ComparatorCase::modified, ComparatorCase::truncated,
+                            ComparatorCase::writable, ComparatorCase::disabled, ComparatorCase::no_image})
+        for (bool execute_only : {false,true}) {
+            const auto calls = verified_records<12>(mode,execute_only);
+            check(calls == verified_records<12>(mode,execute_only,{},4,true));
+        }
     json_allocator();
     large_fill();
     math();

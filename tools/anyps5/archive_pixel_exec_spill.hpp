@@ -1,14 +1,36 @@
 #pragma once
 
-#include "RdnaDecoder/RdnaProgram.hpp"
+#include "archive_pixel_exports.hpp"
+#include "archive_program.hpp"
 
 namespace archive_graphics {
+// Registration is resolved after resources() on reduced draws. Check the
+// active entry and decoded bytes once per translation. Fixture inspection
+// has explicit control registers but no submission or registered allocation.
+inline unsigned pixel_lane_width(const PixelRequest& request,
+                                 const ShaderRecompiler::RdnaProgram& program) {
+    if (!request.verified_draw || !request.wave_size) return request.wave_size;
+    if (!request.base || request.base != request.wave_entry) return 0;
+    try {
+        program_pc(request.base,program,0,request.memory,"pixel");
+    } catch (const std::runtime_error&) {
+        return 0; // width-independent operations remain available
+    }
+    return request.wave_size;
+}
+
 // EXEC bits are opaque. Track one WQM snapshot in two distinct lanes,
 // never as scalar expressions or as a whole VGPR. The ordinary lane
 // checks at both ends rule out pending and intervening full VGPR writes.
 struct PixelExecSpill {
     static constexpr unsigned none = ~0u;
     unsigned high = none, low = none, restoring = none;
+
+    // The outer mask stays in the spill lanes. A single intervening
+    // snapshot of live WQM EXEC belongs to the predicate copy stack.
+    unsigned copy = none;
+
+    bool between_stores() const { return high != none && low == none; }
 
     bool contains(unsigned key) const { return key == high || key == low; }
 
@@ -30,13 +52,19 @@ struct PixelExecSpill {
                     require(d.kind == K::VectorRegister && d.reg != i.destination.reg);
                 } else if (next->op == O::SWqmB64 || next->op == O::SWaitcnt || next->op == O::SNop) {
                     continue;
+                } else if (next->op == O::SMovB64) {
+                    require(copy == none && d.kind == K::ScalarRegister && d.reg <= 100 &&
+                            !(d.reg & 1u) && d.reg != saved && next->source0.kind == K::ExecLo &&
+                            next->rawWords[0] == (0xbe80047eu | (d.reg << 16)));
+                    copy = d.reg;
                 } else if (next->op == O::SMovB32 && d.kind == K::M0) {
                     continue;
                 } else {
                     const bool load = next->family == F::SMEM;
                     require(load || next->op == O::SBfmB32 || next->op == O::SMovB32 || next->op == O::SMovkI32);
                     const auto words = load ? next->dataDwordCount : 1u;
-                    require(words && d.kind == K::ScalarRegister && (d.reg+words <= saved || d.reg >= saved+2));
+                    require(words && d.kind == K::ScalarRegister && (d.reg+words <= saved || d.reg >= saved+2) &&
+                            (copy == none || d.reg+words <= copy || d.reg >= copy+2));
                 }
             }
             require(high == none && next && next->source0.kind == K::ScalarRegister &&

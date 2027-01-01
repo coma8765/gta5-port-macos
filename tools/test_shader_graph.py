@@ -22,6 +22,34 @@ def run(probe):
     vertex('late-param', xy + xyz + [vm | 1], exports=after,
            contains=['word56_0', 'word64_2', 'uint r0 = word64_0;'], absent=['word64_3'])
     vertex('early-param', xy + xyz + [vm | 1], 'VMovB32', exports=POSITION + [0x7E0A0309] + PARAM)
+    # An EXECZ-local pair can use bytes already covered by a mandatory
+    # direct buffer binding. Neither VCC word survives the restore.
+    prior = [0xF424000E, 0xFA000000, LOAD_WAIT]
+    cover = [0xF424000E, 0xFA000018, LOAD_WAIT]
+    pair = [0xF4241A8E, 0xFA000010]
+    uses = [0x7E0A026A, 0x7E10026B]
+
+    def pair_arm(body, mask=VCC):
+        return [compare(1, 128, 5), save(20, mask), 0xBF880000 | len(body), *body, restore(20)]
+
+    live = pair_arm(pair + [LOAD_WAIT] + uses)
+    vertex('pair-guard', prior + live + cover,
+           contains=[') ? b20[4] : 0u;', ') ? b20[5] : 0u;'])
+    vertex('pair-empty', pair_arm(pair + [LOAD_WAIT] + uses, 128), absent=['[[buffer('])
+    vertex('pair-full', pair_arm(pair + [LOAD_WAIT] + uses, 126), contains=['b20[4]', 'b20[5]'])
+    vertex('pair-no-slot', live + cover, 'SBufferLoadDwordx2')
+    vertex('pair-short', prior + live + prior, 'SBufferLoadDwordx2')
+    vertex('pair-other-slot', prior + live + [0xF424000C, *cover[1:]], 'SBufferLoadDwordx2')
+    vertex('pair-clobber', prior + [mov(31, 128)] + live + cover, 'SBufferLoadDwordx2')
+    vertex('pair-pending', prior[:-1] + live + cover, 'SBufferLoadDwordx2')
+    vertex('pair-early', prior + pair_arm(pair + uses + [LOAD_WAIT]) + cover, 'VMovB32')
+    vertex('pair-no-wait', prior + pair_arm(pair) + cover, 'SMovB64')
+    vertex('pair-partial', prior + pair_arm(pair + [LOAD_WAIT | 256]) + cover, 'SWaitcnt')
+    vertex('pair-vm', prior + xyz + live + cover + [vm])
+    vertex('pair-vm-early', prior + xyz + live + [0x7E0A0309, vm] + cover, 'VMovB32')
+    for use in uses:
+        vertex('pair-stale', prior + live + [use] + cover, 'VMovB32')
+
     # A live descriptor control selected from two valid definitions.
     load = [0xF4080304, 0xFA000000, LOAD_WAIT]
     choose = [0xBF06800C, sop(0x85000000, 15, 15, 255), 0x4DFAC]
@@ -129,6 +157,25 @@ def run(probe):
     pixel('damage', [*arm, 0xBF880001, 0x7E000281, mov(13, 129), *suffix], 'SCbranchExecz')
     pixel('nested-common', [*arm, save(14, VCC), 0xBF880001, 0x7E000281,
                             mov(22, 129), restore(14), restore(12)])
+    # A guarded literal or comparison replaces VCC inside this arm.
+    # At the join neither the old nor the new definition is reliable.
+    private_word = [mov(106, 255), 0x3E800000]
+    literal_arm = [0xBF068180, 0xBF840003, *private_word, 0x7E0A026A]
+    vertex('literal-guard', literal_arm, contains=['1048576000u', '? r'])
+    vertex('literal-guard-stale', [*literal_arm, 0x7E0A026A], 'VMovB32')
+    vertex('literal-guard-pair', [mov(107, 128), *literal_arm, 0x7E0A026B], 'VMovB32')
+    vertex('literal-guard-replaced', [*literal_arm, mov(106, 129), 0x7E0A026A], contains=['= 1u;'])
+    vertex('conditional-cmp', [0xBF068180, 0xBF840001, compare(0xC2, 128, 5), *select(VCC)],
+           'VCndmaskB32')
+    vertex('literal-guard-nested', [0xBF068180, 0xBF840004, *literal_arm[1:]], 'SMovB32')
+    vertex('literal-guard-masked', [compare(0xC2, 128, 5), save(24, VCC), *private_word], 'SMovB32')
+    vertex('literal-guard-descriptor', [0xBF068180, 0xBF840002, mov(16, 255), 0], 'SMovB32')
+    for op, ins, sign in ((0x7E0A6B05, 'VSinF32', 'false'), (0x7E0A6D05, 'VCosF32', 'true')):
+        vertex('turn', [op], contains=[f'rdna_turn(id, {sign})'])
+        vertex('turn-unready', [*xy, op], ins)
+        vertex('turn-missing', [op + 4], ins)
+        vertex('turn-sdwa', [(op & ~511) | 249, 0x00060605], ins)
+
     primitive_arm = [compare(0xC2, 128, 5), save(24, VCC), 0xBF880001, 0x7E0A0308]
     vertex('vertex-common', [*primitive_arm, *load[:2], restore(24), LOAD_WAIT, 0x7E0A020C],
            contains=['b0[0]', '? r'])
@@ -201,6 +248,70 @@ def run(probe):
     quad = [0xBE98047E, 0xBEFE0A7E, varying, sop2(21, 24, 24, VCC)]
     check(probe, 'quad-filter', terminal(quad, 24, [zero, restore(24), *END],
           restore_word=0xBEFE0A18), contains=['discard_fragment();', '!(p8)'])
+
+    def quad_twice(name, *args, between=(), after=(), first_delta=0, second_delta=0,
+                   expand=0xBEFE0A18, final_pair=24, **kwargs):
+        live = [*after, zero, restore(final_pair), *END]
+        second = [varying, *between, saved[-1], 0xBF840000 | (len(live)+1+second_delta),
+                  expand, *live]
+        check(probe, name, [*quad, 0xBF840000 | (len(second)+1+first_delta),
+                            0xBEFE0A18, *second, *disabled], *args, **kwargs)
+
+    quad_twice('quad-repeat', contains=['bool p12 = !(p8);', 'bool p28 = p12 && !(p24);',
+                                       'if (!p28) discard_fragment();'])
+    quad_twice('quad-disjoint', between=(compare(0xC4, 128, 2),),
+               contains=['bool p32 = p12 && !(p28);', 'if (!p32) discard_fragment();'])
+    quad_twice('quad-third', 'SAndn2B64', after=(varying, saved[-1], 0xBF840006, 0xBEFE0A18))
+    quad_twice('quad-first-exit', 'SAndn2B64', first_delta=1)
+    quad_twice('quad-second-exit', 'SAndn2B64', second_delta=1)
+    quad_twice('quad-expand-pair', 'SAndn2B64', expand=0xBEFE0A16)
+    quad_twice('quad-restore-pair', 'SMovB64', final_pair=22)
+    for half in (0, 1):
+        quad_twice('quad-stale', 'SAndn2B64', between=(mov(VCC + half, 128),))
+        quad_twice('quad-save', 'SMovB32', between=(mov(24 + half, 128),))
+    quad_twice('quad-first-read', 'SLoadDwordx4', between=read)
+    quad_twice('quad-second-read', 'SLoadDwordx4', after=read)
+    quad_twice('quad-vcc-read', 'SBufferLoadDword', after=(0xF4201A8E, 0xFA000010, LOAD_WAIT))
+    quad_twice('quad-incomplete', 'ImageLoad', after=image)
+    quad_twice('quad-derivatives', 'ImageSample', after=(*coords, 0xF0800108, sample[1], vm))
+
+    # WQM sets SCC on each live edge. Select either no rejections or
+    # all of EXEC. A varying vote in either position is insufficient.
+    none = sop2(11, VCC, 128, 126)
+    all_lanes = sop2(11, VCC, 126, 128)
+    def filtered_read(name, *args, first=none, second=none, before=(), wait=LOAD_WAIT,
+                      load=0xF4201A80, guard=(), **kwargs):
+        body = [*guard, load, 0xFA000000, wait, 0x7E00026A, restore(24), *END]
+        suffix = [second, *before, saved[-1], 0xBF840000 | (len(body)+1), 0xBEFE0A18, *body]
+        check(probe, name, [*quad[:2], zero, first, saved[-1], 0xBF840000 | (len(suffix)+1),
+                            0xBEFE0A18, *suffix, *disabled], *args, **kwargs)
+
+    filtered_read('both-live', contains=['b0[0]', 'discard_fragment();'])
+    filtered_read('both-live-pending', 'VMovB32', wait=LOAD_WAIT | 0x100)
+    filtered_read('conditional-read', 'SBufferLoadDword', guard=(0xBF068002, 0xBF840004))
+    filtered_read('first-unknown', 'SBufferLoadDword', first=varying)
+    filtered_read('second-unknown', 'SBufferLoadDword', second=varying)
+    filtered_read('both-unknown', 'SBufferLoadDword', first=varying, second=varying)
+    filtered_read('conditional-rejection', 'SAndn2B64', before=(0xBF068002, 0xBF840001, varying))
+    filtered_read('symbolic-rejection', 'SBufferLoadDword', before=(0xBF068002, none))
+    for half in (0, 1):
+        filtered_read('stale-rejection', 'SAndn2B64', before=(mov(VCC + half, 128),))
+    for first, second in ((all_lanes, none), (none, all_lanes), (varying, all_lanes)):
+        filtered_read('empty-filter', first=first, second=second, load=0xF4201A94,
+                      contains=['discard_fragment();'], absent=['[[buffer('])
+    filtered_read('bad-live-descriptor', 'SBufferLoadDword', load=0xF4201A94)
+
+    # Exhaust one quad, including helper-only rejections and either empty exit.
+    for entry in range(16):
+        for first in range(16):
+            remaining = entry & ~first
+            helpers = 15 if remaining else 0
+            for second in range(16):
+                restored = remaining & ~(second & helpers)
+                kept = sum(bit for bit in (1, 2, 4, 8)
+                           if entry & bit and not first & bit and not second & bit)
+                assert restored == kept
+
     def after_restore(name, steps, *args, **kwargs):
         live = [zero, restore(24), *steps, *END]
         check(probe, name, terminal(quad, 24, live, restore_word=0xBEFE0A18), *args, **kwargs)
@@ -229,6 +340,66 @@ def run(probe):
           restore_word=0xBEFE0A18), 'SAndn2B64')
     check(probe, 'filtered-save', terminal(quad, 24, [mov(25, 129), zero, restore(24), *END],
           restore_word=0xBEFE0A18), 'SMovB32')
+    # EXECZ bypasses the kill when its arm is empty. SCC0 skips the
+    # whole wave only when the updated original coverage is empty.
+    def guarded_kill(name, *args, alternate=False, before=(), after=(), suffix=(),
+                     mask=VCC, outer=24, tail=disabled, first=(zero,), common=(), helpers=(), **kwargs):
+        kill = sop2(21, 24, 24, 126)
+        branch = 0xBF840000 | (len(after) + len(common) + len(suffix) + 2 + len(END))
+        body = [*before, kill, branch, *after]
+        region = (arms(first, body) if alternate else
+                  [save(12, mask), 0xBF880000 | len(body), *body, restore(12)])
+        region[-1:-1] = common
+        check(probe, name, [saved[0], *helpers, zero, varying, *region, *suffix, restore(outer), *END, *tail],
+              *args, **kwargs)
+
+    guarded_kill('kill-first', contains=['bool p20 = !(p8);', 'if (!p20) discard_fragment();'])
+    guarded_kill('kill-complement', alternate=True,
+                 contains=['bool p32 = !(!p8);', 'if (!p32) discard_fragment();'])
+    guarded_kill('kill-live-source', alternate=True, first=[0x7E080281], suffix=[0x7E000304],
+                 contains=['uint r44 = r20;'])
+    guarded_kill('kill-dead-source', before=[0x7E080281], suffix=[0x7E000304], stop='VMovB32')
+    guarded_kill('kill-wave', mask=24, contains=['!(true)', 'discard_fragment();'])
+    guarded_kill('kill-before-high', 'SMovB32', before=[mov(25, 128)])
+    guarded_kill('kill-after-low', 'SMovB32', suffix=[mov(24, 128)])
+    guarded_kill('kill-early-restore', 'SMovB64', after=[restore(12)])
+    guarded_kill('kill-wrong-outer', 'SMovB64', outer=12)
+    guarded_kill('kill-invalid-tail', 'SAndn2B64', tail=[disabled[0], *END])
+    guarded_kill('kill-image', 'ImageSample', after=sample)
+    guarded_kill('kill-read', 'SLoadDwordx4', suffix=read)
+    guarded_kill('kill-common-read', 'SLoadDwordx4', common=read)
+    guarded_kill('kill-helpers', 'SAndn2B64', helpers=[0xBEFE0A7E])
+    guarded_kill('kill-twice', 'SAndn2B64', suffix=[sop2(21, 24, 24, VCC), 0xBF840004])
+    guarded_kill('kill-scc', 'SCbranchScc0', suffix=[0xBF840000])
+
+    # The branch sees a uniform VCC, the update a different, varying VCC.
+    def bypass_kill(name, *args, vote=test, body=(varying,), delta=0, exit_delta=0,
+                    live=END, tail=disabled, **kwargs):
+        branch = 0xBF860000 | (len(body) + 2 + delta)
+        words = [zero, convert, vote, saved[0], branch, *body, saved[-1]]
+        check(probe, name, [*words, 0xBF840004 + exit_delta, restore(24), *live, *tail],
+              *args, **kwargs)
+
+    bypass_kill('vote-kill', contains=['bool p24 = !(p8 && p20);', 'if (!p24) discard_fragment();'])
+    bypass_kill('vote-alias', body=(), contains=['bool p20 = !(p8 && p8);'])
+    null = [0xF8001890, 0, 0xBF810000]
+    bypass_kill('vote-null', 'Exp', live=null, tail=[disabled[0], *null])
+    bypass_kill('vote-null-mismatch', 'SAndn2B64', tail=[disabled[0], *null])
+    bypass_kill('vote-lane', 'SCbranchVccz', vote=varying)
+    bypass_kill('vote-target', 'SAndn2B64', delta=1)
+    bypass_kill('vote-exit', 'SAndn2B64', exit_delta=1)
+    bypass_kill('vote-read', 'SLoadDwordx4', body=(*read, varying))
+    for half in (0, 1):
+        bypass_kill('vote-stale', 'SAndn2B64', body=(varying, mov(VCC + half, 128)))
+        bypass_kill('vote-save', 'SMovB32', body=(mov(24 + half, 128), varying))
+    for entry in range(16):
+        for vote_taken in (False, True):
+            for rejected in range(16):
+                expected = entry if not vote_taken else entry & ~rejected
+                kept = sum(bit for bit in (1, 2, 4, 8)
+                           if entry & bit and not (vote_taken and rejected & bit))
+                assert kept == expected
+
     # A shared target must restore the enclosing pair exactly. A bypassed
     # inner save can be overwritten, but the live outer save is protected.
     nested = [*arm, 0xBF880004, save(14, VCC), 0xBF880002, 0x7E000281]

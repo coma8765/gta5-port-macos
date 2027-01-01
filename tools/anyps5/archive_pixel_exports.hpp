@@ -18,11 +18,75 @@ struct PixelRequest {
     std::optional<unsigned> formats;
     std::optional<unsigned> shader_mask, target_mask;
     std::array<std::optional<unsigned>,8> color_info{};
+    struct Attachment {
+        unsigned lo, hi, dims;
+        bool operator==(const Attachment&) const = default;
+    };
+    std::array<Attachment,8> attachments{};
+
+    static std::optional<Attachment> attachment(auto get, unsigned slot) {
+        const auto lo = get(0xa318 + slot*15), hi = get(0xa390 + slot);
+        const auto dims = get(0xa3b0 + slot);
+        if (!lo || !hi || *hi > 255 || (!*lo && !*hi) || !dims || *dims >> 28)
+            return std::nullopt;
+        return Attachment{*lo,*hi,*dims};
+    }
+
     std::array<unsigned,32> routes{}, vertex_masks{};
     unsigned attributes{}, input_enable{}, input_address{};
     bool linked{}, verified_draw{};
     std::optional<unsigned> float_mode; // SPI_SHADER_PGM_RSRC1_PS
     unsigned wave_size{}; // zero until this draw supplies SPI_PS_IN_CONTROL
+    std::vector<uint32_t> users{};
+    std::span<const ps5::gpu::Snapshot> memory{};
+
+    uint64_t base{}; // exact active PS entry for this allocation only
+    uint64_t wave_entry{}; // active PS when the width was decoded, never a verified base
+
+    static uint64_t active_pixel(auto get) {
+        const auto lo = get(0x2c08), hi = get(0x2c09);
+        if (!lo || !hi || *hi > 255) return 0;
+        return (uint64_t(*hi) << 40) | (uint64_t(*lo) << 8);
+    }
+
+    // Only the initialized prefix of this draw's declared PS user bank
+    // may supply descriptor roots. Never fill missing registers with zero.
+    void resources(auto get, std::span<const ps5::gpu::Snapshot> snapshots) {
+        // Identical program bytes can use different compressed formats.
+        // Before replacing any resources, check the verified export order
+        // and its physical destinations, even for an empty user bank.
+        if (verified_draw) {
+            if (!formats || !shader_mask || !target_mask || get(0xa1c5) != formats ||
+                get(0xa08f) != shader_mask || get(0xa08e) != target_mask)
+                throw std::runtime_error("stale pixel destination state");
+            for (unsigned slot = 0; slot < 8; ++slot) {
+                if (!((*shader_mask >> (4*slot)) & 15)) continue;
+                if (!color_info[slot] || get(0xa31c + slot*15) != color_info[slot] ||
+                    attachment(get,slot) != attachments[slot])
+                    throw std::runtime_error("stale pixel destination state");
+            }
+        }
+        base = 0;
+        // Rebinding resources cannot supply a new width to old draw state.
+        // Check before any early return, including draws without user data.
+        if (wave_size) {
+            const auto control = get(0xa1b6);
+            if (!wave_entry || active_pixel(get) != wave_entry || !control ||
+                *control != (attributes | (wave_size == 32 ? 0x8000u : 0u)))
+                wave_size = 0;
+        }
+        users.clear();
+        memory = snapshots;
+        const auto state = get(0x2c0b);
+        if (!state) return;
+        const unsigned count = ((*state >> 1) & 31) | ((*state >> 22) & 32);
+        if (count > 32) return;
+        for (unsigned n = 0; n < count; ++n) {
+            const auto word = get(0x2c0c+n);
+            if (!word) break;
+            users.push_back(*word);
+        }
+    }
 };
 
 inline PixelRequest pixel_request(auto get, const std::array<unsigned,32>& vertex_masks,
@@ -52,6 +116,7 @@ inline PixelRequest pixel_request(auto get, const std::array<unsigned,32>& verte
         r.attributes = *control & ~0x8000u;
         if (r.attributes > 32) throw std::runtime_error("unsupported_pixel_inputs");
         r.wave_size = (*control & 0x8000u) ? 32 : 64;
+        r.wave_entry = PixelRequest::active_pixel(get);
     }
     for (unsigned n = 0; n < 32; ++n)
         r.routes[n] = get(0xa191+n).value_or(~0u);
@@ -63,6 +128,7 @@ inline PixelRequest pixel_request(auto get, const std::array<unsigned,32>& verte
 inline PixelRequest draw_pixel_request(auto get, const std::array<unsigned,32>& varyings) {
     auto r = pixel_request(get, varyings);
     r.verified_draw = true;
+    if (!r.wave_entry) r.wave_size = 0;
     if (!get(0xa1b3) || !get(0xa1b4) || !get(0xa1b6) || r.attributes > 32)
         throw std::runtime_error("missing or unsupported pixel interpolation state");
     for (unsigned n = 0; n < r.attributes; ++n) {
@@ -76,11 +142,10 @@ inline PixelRequest draw_pixel_request(auto get, const std::array<unsigned,32>& 
         if (!(formats & 15) || (formats & 15) > 9)
             throw std::runtime_error("invalid pixel format for shader mask");
         formats >>= 4;
-        const auto lo = get(0xa318 + slot*15), hi = get(0xa390 + slot);
-        const auto dims = get(0xa3b0 + slot);
-        if (!r.color_info[slot] || !lo || !hi || *hi > 255 || (!*lo && !*hi) ||
-            !dims || *dims >> 28)
+        const auto target = PixelRequest::attachment(get,slot);
+        if (!r.color_info[slot] || !target)
             throw std::runtime_error("missing or invalid pixel attachment metadata");
+        r.attachments[slot] = *target;
     }
     if (formats || !*r.shader_mask)
         throw std::runtime_error("pixel format and shader mask disagree");
@@ -89,8 +154,12 @@ inline PixelRequest draw_pixel_request(auto get, const std::array<unsigned,32>& 
 
 // Formats are SPI nibbles in export order. The pipeline must apply
 // write_mask in physical attachment order, one RGBA nibble per slot.
-struct PixelStage : MetalStage {
+struct PixelStageBuilder : MetalStage {
     unsigned formats{}, write_mask{}, flat_inputs{};
+
+    bool specialized() const {
+        return std::ranges::any_of(reads, [](const Read& r){ return r.predicate.has_value(); });
+    }
 };
 
 // Inline operands are raw DWORDs. A binary64 product has enough bits
@@ -153,14 +222,37 @@ struct PixelExports {
     }
 
     void emit(const ShaderRecompiler::RdnaInstruction& i, const PixelRequest& request,
-              const std::array<unsigned,256>& packed, PixelStage& stage,
+              const std::array<unsigned,256>& packed, PixelStageBuilder& stage,
               std::string& body, auto read) {
         const unsigned index = i.exportTarget, mask = i.exportEnableMask;
         auto fail = [&](const char* why) {
             throw std::runtime_error(std::string(why) + " at byte " + std::to_string(i.programCounter));
         };
-        if (index >= 8 || !mask || (seen & (1u << index))) fail("invalid pixel export target or mask");
+        if (index > 8 || !mask || (mask & ~15u) || (seen & (1u << index)))
+            fail("invalid pixel export target or mask");
         if (i.exportValidMask != (seen == 0) || done) fail("invalid pixel export flags");
+        // A linked varying layout and explicit SPI format can be tested
+        // without attachments. A verified draw or any destination metadata
+        // still requires complete routing state.
+        const bool destination = request.verified_draw ||
+            request.shader_mask || request.target_mask ||
+            std::ranges::any_of(request.color_info, [](auto v){ return v.has_value(); });
+        if (index == 8) {
+            // MRTZ.X is a raw float depth value. Inspect only a leading
+            // depth export followed by color. A bound draw would also
+            // need DB export enables and the viewport depth clamp range.
+            if (seen || i.exportIsLast || i.exportIsCompressed || mask != 1)
+                fail("invalid pixel depth export target or mask");
+            if (request.linked || destination || request.formats)
+                fail("missing pixel render state for depth export");
+            fields += "    float depth [[depth(any)]];\n";
+            body += "    out.depth = as_type<float>(" + read(i.source0) + ");\n";
+            seen |= 1u << index;
+            return;
+        }
+        if ((request.linked && !request.formats) ||
+            (destination && (!request.formats || !request.shader_mask || !request.target_mask)))
+            fail("missing pixel render state");
         seen |= 1u << index;
         done = i.exportIsLast;
 
@@ -194,8 +286,9 @@ struct PixelExports {
             unsigned ordinal = 0;
             for (slot = 0; slot < 8; ++slot)
                 if (((*request.shader_mask >> (4*slot)) & 15) && ordinal++ == index) break;
-            if (slot == 8 || !request.target_mask) fail("invalid pixel export routing");
+            if (slot == 8) fail("invalid pixel export routing");
             const unsigned enabled = ((*request.shader_mask & *request.target_mask) >> (4*slot)) & 15;
+            if (request.verified_draw && !enabled) fail("disabled pixel export target");
             if (request.verified_draw && (enabled & ~writes))
                 fail("pixel export and enabled masks disagree");
             writes &= enabled;
