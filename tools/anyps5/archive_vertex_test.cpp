@@ -2,6 +2,7 @@
 #include "archive_pixel.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
+#include <cstdio>
 #include <iostream>
 #include <string_view>
 #include <vector>
@@ -395,6 +396,34 @@ int main() try {
     constexpr Word save = 0xbe982414, restore = 0xbefe0418, execz = 0xbf880000;
     constexpr Word load = 0xf4240000 | (4u << 6) | 6u, offset = 0xfa000000;
     constexpr Word wait = 0xbf8cc07f, move = 0xbe860305, consume = 0x7e0a0206;
+    // Overwrite v5 after reading its old value. Evaluate the emitted operands
+    // on the host against fixed results, including wrap and masked counts.
+    constexpr Word add_shift = 0xd7470005, rhs = 261u << 9;
+    struct ShiftCase { Word lhs, id, count, expected; };
+    for (ShiftCase t : {ShiftCase{~0u,3,0,2}, {3,4,1,14}, {~0u,3,2,8},
+                        {1,2,31,0x80000000}, {4,3,32,7}, {1,2,33,6}, {1,1,64,2}}) {
+        for (Word reg : {20u,106u,107u}) {
+            const auto text = translate(guarded({0xbe8003ff | (reg << 16),t.lhs,
+                add_shift,reg | rhs | ((128 + t.count) << 18)}));
+            const auto pos = text.find("uint r0 = ");
+            unsigned lhs, count;
+            int end = 0;
+            if (pos == std::string::npos ||
+                std::sscanf(text.c_str()+pos,"uint r0 = (%uu + id) << (%uu & 31u);%n",
+                            &lhs,&count,&end) != 2 || !end ||
+                ((lhs + t.id) << (count & 31u)) != t.expected || !text.contains("7u & r0"))
+                throw std::runtime_error("incorrect primitive add-shift");
+        }
+    }
+    constexpr Word inputs_hi = 107u | rhs | (129u << 18);
+    auto shifted_id = guarded({0xbeeb0381,add_shift,inputs_hi});
+    for (Word bit : {8u,11u,14u,15u}) reject(shifted_id,15,1u << bit);
+    for (Word bit : {27u,29u,31u}) reject(shifted_id,16,1u << bit);
+    reject(shifted_id,16,(261u ^ 300u) << 9); // missing vector
+    reject(shifted_id,16,(129u ^ 261u) << 18); // non-inline shift
+    reject_at(guarded({add_shift,inputs_hi}),14);
+    reject_at(guarded({0xbeeb0381,0x7d840a83,add_shift,inputs_hi}),16);
+    reject_at(guarded({0xbe840381,load,offset,add_shift,inputs_hi ^ 107u ^ 4u}),17);
     // Compare a complete VCC high word, then reuse it before the SCC branch.
     constexpr Word scalar_gt = 0xbf08806b, mov_id = 0x7e0a0308;
     for (Word value : {0u,1u,0x7fffffffu,0x80000000u,~0u}) {

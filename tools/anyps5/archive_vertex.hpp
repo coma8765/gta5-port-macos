@@ -839,7 +839,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 expr = "as_type<uint>(float(" + read(a) + "))";
             else if (i.family == F::VOP1 && i.op == VCvtF32I32)
                 expr = "as_type<uint>(float(as_type<int>(" + read(a) + ")))";
-            else if (i.family == F::VOP3 && i.op == VLshlAddU32)
+            else if (i.family == F::VOP3 && i.op == VAddLshlU32) {
+                check(i.wordCount == 2 && i.sourceCount == 3 &&
+                      (a.kind == K::ScalarRegister || a.kind == K::VccLo || a.kind == K::VccHi) &&
+                      b.kind == K::VectorRegister && c.kind == K::IntegerInlineConstant);
+                expr = "(" + read(a) + " + " + read(b) + ") << (" + read(c) + " & 31u)";
+            } else if (i.family == F::VOP3 && i.op == VLshlAddU32)
                 expr = "(" + read(a) + " << (" + read(b) + " & 31u)) + " + read(c);
             else if (i.family == F::VOP2 && i.op == VAndB32)
                 expr = read(a) + " & " + read(b);
