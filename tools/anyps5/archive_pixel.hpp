@@ -2,6 +2,7 @@
 
 #include "archive_pixel_guarded_read.hpp"
 #include "archive_pixel_math.hpp"
+#include "archive_pixel_loop.hpp"
 #include "archive_sdwa.hpp"
 #include "archive_exec_suffix.hpp"
 #include "archive_alu.hpp"
@@ -87,6 +88,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                !op.opSel && !op.opSelHi && !op.negateHi &&
                (!op.omod || (fp_dest && (op.explicitSdwaDst || scale) && op.omod <= 3));
     };
+    const auto back_edges = PixelLoop::edges(program);
+    std::optional<PixelLoop> loop;
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         exec_spill.check(i,require);
@@ -123,6 +126,23 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32 && i.op != O::SWqmB64);
             if (i.op == O::SWaitcnt && pending && !(i.rawWords[0] & 0x3f00u))
                 require(pred.activity() == PixelPredicates::Activity::active);
+        }
+        if (!loop && !pred.guarded() && !joined_restore && inputs.issued == inputs.retired &&
+            entry_spill.high == entry_spill.none && exec_spill.high == exec_spill.none) {
+            const auto it = back_edges.find(pc);
+            if (it != back_edges.end() && it->second) {
+                PixelLoop candidate;
+                if (candidate.match(program,pc,it->second,pred)) {
+                    loop = std::move(candidate);
+                    loop->begin(pred,inputs,sm,body,require);
+                }
+            }
+        }
+        if (loop && (pc == loop->latch || (loop->exit_test && pc == loop->exit_test))) {
+            loop->branch(pc,pred,inputs,sm,body,require);
+            if (pc == loop->latch) loop.reset();
+            pc += 4;
+            continue;
         }
         const bool mad = i.op == O::VMadF32 || i.op == O::VFmaF32;
         const bool mac64 = i.op == O::VMacF32 && i.family == F::VOP3;
@@ -867,7 +887,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         throw std::runtime_error("unsupported pixel scalar dataflow at byte " + std::to_string(pc) +
                                  " (RDNA op " + std::to_string(opcode) + ")");
     }
-    require(ended && !pred.guarded() && entry_spill.high == entry_spill.none);
+    require(ended && !loop && !pred.guarded() && entry_spill.high == entry_spill.none);
     result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (pred.compare_float) result.source += Compare::float_msl;
     if (unpack) result.source += half_input_msl;

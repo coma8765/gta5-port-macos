@@ -99,6 +99,58 @@ static_assert(rdna_cube(0xff7fffffu, 0u, 0u, 3) == 0xff800000u);
         subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
                        input=source, text=True, check=True)
 
+    def test_counted_loops(self):
+        # Evaluate generated control flow, including carried values and
+        # post-loop consumers. No shader compiler or device is needed.
+        source = """#include <bit>
+using uint = unsigned;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+"""
+        def expect(program, result, declarations=""):
+            text = self.probe([*program, pixel.FULL, 0])
+            body = re.search(r"    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),",
+                             text, re.S)
+            self.assertIsNotNone(body)
+            self.assertEqual(body[1].count("for (;;)"), 1)
+            return f"static_assert([] {{ {declarations}\n{body[1]}return {body[2]};}}() == {result}u);\n"
+        inc, add = 0x810a810a, 0x4a000081
+        for count in (0, 1, 5, 1200):
+            pre = [0xbe8a0380, ZERO, 0xb38a0000 | count, 0xbf840003, add, inc, 0xbf82fffb]
+            source += expect(pre, count)
+            source += expect([*pre, 0x7e00020a], count)
+            post = [0xbe8a0380, ZERO, add, inc, 0xb38a0000 | count, 0xbf85fffc]
+            source += expect(post, max(count, 1))
+        # The comparison uses the old value of the induction register.
+        copied = [0xbe8a0381, ZERO, add, 0xbe8b030a, inc, 0xb40b0003, 0xbf85fffb]
+        source += expect(copied, 4)
+        source += expect([*copied, 0x7e00020b], 4)
+        source += expect([*copied, 0x7e00020a], 5)
+        # Wait for a single immutable count loaded before the loop. The
+        # break checks it before incrementing the actual induction value.
+        bounded = [0xbe8a0380, ZERO, 0xf4000300, 0xfa000000,
+                   0x810b810a, 0xbf8cc07f, 0xbf0a0c0a, 0xbf840003,
+                   add, 0xbe8a030b, 0xbf82fff9]
+        for count in (0, 1, 7):
+            source += expect(bounded, count, f"uint b0[] = {{{count}u}};")
+        subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
+                       input=source, text=True, check=True)
+        for change in (0x810a800a, 0x810a820a, 0xbe8a0380):
+            self.probe([*pre[:-2], change, pre[-1], pixel.FULL, 0], reject="SBranch")
+        # A mask selected in an iteration is usable before the back edge.
+        # It is deliberately unavailable after the last iteration.
+        mask = [0xbe8a0380, ZERO, 0x876a830a, inc, 0xbf066a81, 0x858c807e,
+                0xbf0a840a, *select(12), 0xbf85fff8]
+        self.probe([*mask, pixel.FULL, 0])
+        self.probe([*mask, *select(12), pixel.FULL, 0], reject="VCndmaskB32")
+        # A skipped loop cannot initialize a temporary for the caller.
+        self.probe([*pre[:4], 0x7e080281, *pre[5:], 0x7e000304, pixel.FULL, 0], reject="VMovB32")
+        self.probe([*post[:-1], 0xbf068180, 0xbf85fffb, pixel.FULL, 0], reject="SCbranchScc1")
+        self.probe([*post[:-1], 0xbf85ffff, pixel.FULL, 0], reject="SCbranchScc1")
+        self.probe([*bounded[:2], *bounded[4:6], 0xbf0a020a, *bounded[7:], pixel.FULL, 0],
+                   reject="SCbranchScc0")
+        self.probe([*bounded[:5], 0xbf8c3f70, *bounded[6:], pixel.FULL, 0],
+                   reject="SCmpLtU32")
+
     def test_layout(self):
         for address, center, z in ((0x702, 0, 4), (0x703, 2, 6), (0x72a, 5, 9)):
             linear = address == 0x72a
