@@ -5,6 +5,7 @@ import subprocess
 import unittest
 
 from test_shader_1662 import VCC, compare, restore, save, sdwa, select, sop2
+from test_shader_1662 import scalar as scalar_compare
 from test_shader_1666 import ZERO, read, scalar, vector, vop3, write
 import test_shader_1667 as pixel
 
@@ -457,6 +458,71 @@ struct Image {
                     [*write(1, 127)], [*write(0, 126)]):
             self.probe([*bad, ZERO, pixel.FULL, 0], regs, reject="unsupported pixel")
 
+    def test_orn_exec(self):
+        cmp = compare(0xc5, 128, 2)  # position.x != 0
+        orn = sop2(0x17, 4, VCC, 126)
+        begin = [0xbe88047e, 0xbefe0a7e]
+        end = [restore(8), pixel.FULL, 0]
+        # Overwrite VCC before consuming the snapshot. The helper lanes
+        # participate in WQM even when the entry coverage is a single bit.
+        code = [*begin, cmp, orn, 0xbeea0480, *select(4), *end]
+        for width in (32, 64):
+            regs = {**pixel.state(9), 0xa1b3: 0x302, 0xa1b4: 0x302,
+                    0xa1b6: 0x8000 if width == 32 else 0}
+            stage = self.probe(code, regs)
+            body = re.search(r'    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),',
+                             stage, re.S)
+            self.assertIsNotNone(body)
+            source = """#include <bit>
+#include <initializer_list>
+using uint = unsigned;
+using Mask = unsigned long long;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+constexpr uint run(float x) {
+    struct { float x; } position{x};
+""" + body[1] + 'return ' + body[2] + ';}\n'
+            source += f'constexpr uint width = {width};\n' + """
+static_assert([] {
+    constexpr Mask full = ~Mask(0) >> (64 - width);
+    for (Mask coverage : {Mask(0), Mask(1), Mask(1) << (width-1), full}) {
+        Mask exec = 0;
+        for (uint i = 0; i < width; i += 4)
+            if (coverage & (15ull << i)) exec |= 15ull << i;
+        for (Mask vcc : {Mask(0), 0x5aa55aa5a55aa55aull, full}) {
+            Mask expected = ((vcc & exec) | ~exec) & full;
+            for (uint i = 0; i < width; ++i)
+                if ((exec >> i) & 1)
+                    if (run(float((vcc >> i) & 1)) != ((expected >> i) & 1)) return false;
+        }
+    }
+    return true;
+}());
+"""
+            subprocess.run(['clang++', '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'],
+                           input=source, text=True, check=True)
+
+        suffix = [*select(4), pixel.FULL, 0]
+        self.check_quad(self.probe([cmp, orn, *suffix]))
+        self.probe([orn, *suffix], reject='SOrn2B64')
+        self.probe([cmp, save(6, VCC), cmp, restore(6), orn, *suffix], reject='SOrn2B64')
+        for word in (0xbeea0380, 0xbeeb0380):
+            self.probe([cmp, word, orn, *suffix], reject='SOrn2B64')
+        for word in (0xbe840380, 0xbe850380):
+            self.probe([cmp, orn, word, *suffix], reject='VCndmaskB32')
+        self.probe([cmp, *begin, orn, *select(4), *end], reject='SOrn2B64')
+        self.probe([cmp, save(6, VCC), orn, restore(6), *suffix], reject='SOrn2B64')
+        for bad in (sop2(0x17, 4, 126, VCC), sop2(0x17, 5, VCC, 126),
+                    sop2(0x16, 4, VCC, 126)):
+            self.probe([cmp, bad, *suffix], reject='SOrn2')
+        # Even a uniform zero VCC leaves inactive bits unknown to a lane.
+        uniform = [ZERO, *begin, 0xbeea0480, orn]
+        self.probe([*uniform, 0xbf840001, ZERO, *end], reject='SCbranchScc0')
+        self.probe([*uniform, 0xbeea0404, 0xbf860001, ZERO, *end], reject='SCbranchVccz')
+        self.probe([*uniform, 0xbf068180, 0xbf840001, ZERO, *end])
+        # A checked nonempty return does not authorize a second iteration.
+        loop = [0xbf880005, cmp, orn, 0xbf880002, ZERO, 0xbf82fffa]
+        self.probe([*begin, 0xbe8a047e, *loop, restore(10), *end], reject='at byte 24')
+
     def test_wqm_execz(self):
         begin = [ZERO, 0xbe88047e, 0xbefe0a7e, 0xbe8a047e]
         end = [restore(10), restore(8), pixel.FULL, 0]
@@ -611,6 +677,67 @@ static_assert([] {
             with self.subTest(words=words):
                 self.probe(arm(*words), reject=reason)
         self.probe([ZERO, *arm(copy, wqm, mul, restore(VCC))], reject='SWqmB64')
+
+    def test_direct_exec_filter(self):
+        begin = [0xbe88047e, 0xbefe0a7e, ZERO, 0x7e020283]  # v0=0, v1=3
+        copy, test = 0xbe8a047e, compare(0xc5, 128, 2)  # VCC = position.x != 0
+        direct, complement = sop2(21, 126, 126, VCC), sop2(21, 126, 10, 126)
+        end = [restore(10), restore(8), pixel.FULL, 0]
+        one, two = 0x7e000281, 0x7e000282
+        # With the scalar bypass, the suffix copies v1 even on lanes
+        # which would have been excluded by the skipped filter.
+        cases = [
+            ([copy, test, direct, 0xbf880001, one], lambda x, flag: int(not x)),
+            ([test, save(10, VCC), one, complement, two], lambda x, flag: 1 if x else 2),
+            ([copy, compare(3, 242, 2), scalar_compare(7, 0, 128), 0xbf840004, one,
+              direct, 0xbf880002, 0x7e020282, 0x7e000301],
+             lambda x, flag: 3 if not flag else 1 if x else 2),
+        ]
+        source = """#include <bit>
+using uint = unsigned;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+struct Position { float x; };
+"""
+        for words, expected in cases:
+            stage = self.probe([*begin, *words, *end])
+            if 'rdna_compare' in stage and 'rdna_compare' not in source:
+                helper = re.search(r'inline uint rdna_order.*?\n}\ninline bool rdna_compare.*?\n}', stage, re.S)
+                source += helper[0].replace('inline', 'constexpr') + '\n'
+            body = re.search(r'    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),',
+                             stage, re.S)
+            self.assertIsNotNone(body)
+            for x in (0, 1):
+                for flag in (0, 1):
+                    source += (f'static_assert([] {{ Position position{{{x}}}; uint user_data[] = {{{flag}}};\n'
+                               f'{body[1]}return {body[2]} == {expected(x, flag)}u; }}());\n')
+        subprocess.run(['clang++', '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'],
+                       input=source, text=True, check=True)
+
+        arm = [direct, 0xbf880001, one]
+        for words, reason in (
+            ([copy, *arm], 'SAndn2B64'),
+            ([test, *arm], 'SAndn2B64'),
+            ([copy, test, 0xbeea0380, *arm], 'SAndn2B64'),
+            ([copy, test, 0xbeeb0380, *arm], 'SAndn2B64'),
+            ([copy, test, 0xbe8b0380, *arm], 'SMovB32'),
+            ([copy, test, direct, one], 'SAndn2B64'),
+            ([copy, test, direct, 0xbf880002, one], 'SAndn2B64'),
+            ([copy, test, direct, 0xbf880001, 0xbe860380], 'SMovB32'),
+            ([copy, test, direct, 0xbf880002, 0xf4080000, 0xfa000020], 'unproven pixel scalar read'),
+            ([copy, test, direct, 0xbf880001, 0xbf840000], 'SCbranchScc0'),
+            ([copy, test, direct, 0xbf880001, 0xbf860000], 'SCbranchVccz'),
+        ):
+            with self.subTest(words=words):
+                self.probe([*begin, *words, *end], reject=reason)
+        # The bypass enters the suffix before the local restore. It cannot
+        # establish wave activity for a read on the filtered path.
+        self.probe([*begin, copy, test, scalar_compare(7, 0, 128), 0xbf840005,
+                    direct, 0xbf880004, one, 0xf4080000, 0xfa000020, two, *end],
+                   reject='unproven pixel scalar read')
+        self.probe([*begin, copy, test, *arm, *end[1:]], reject='SAndn2B64')
+        self.probe([*begin, copy, test, *arm, restore(10), pixel.FULL, 0], reject='Exp')
+        self.probe([*begin, copy, test, *arm, restore(10), 0xbf840001, one,
+                    *end[1:]], reject='SCbranchScc0')
 
     def test_invalid_exec_copies(self):
         copy = 0xbe8a047e

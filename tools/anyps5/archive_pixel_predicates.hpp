@@ -36,6 +36,7 @@ struct PixelPredicates {
         unsigned restore_pc{};
         std::bitset<108> first_wait{};
         bool full_wait_after_restore{};
+        unsigned filter_restore{}; // exact EXECZ target, possibly beyond a scalar join
     };
     std::vector<Region> regions;
     // A nested copy is opaque. An unchanged stack of arms proves that
@@ -198,6 +199,53 @@ struct PixelPredicates {
         require(regions.size() < 32 && !condition.empty());
         if (target) forward(pc,target,require);
         regions.push_back({std::move(condition),scc,pc,target,restore,inputs.regs,inputs.packed,{}});
+    }
+
+    // EXEC &= ~VCC consumes a local WQM snapshot, never the original
+    // coverage pair. Only a scalar bypass can enter the filtered suffix
+    // with the full incoming mask. Both paths must use the same restore.
+    void filter(const ShaderRecompiler::RdnaProgram& program, unsigned pc,
+                const Operand& vcc, const PixelInputs& inputs, auto require) {
+        using namespace ShaderRecompiler;
+        require(copies.size() == 1 && !copies.back().depth && !copies.back().restore_pc &&
+                inputs.issued == inputs.retired &&
+                std::ranges::all_of(inputs.partial, [](unsigned n){ return !n; }));
+        const auto pair = copies.back().pair;
+        const auto* branch = FindInstructionAtProgramCounter(program,pc+4);
+        require(branch && branch->op == RdnaOpcode::SCbranchExecz && branch->wordCount == 1 &&
+                branch->unsupportedReason.empty() && branch->branchTarget > pc+8);
+        const auto end = branch->branchTarget;
+        const auto* restore = FindInstructionAtProgramCounter(program,end);
+        require(restore && restore->wordCount == 1 && restore->unsupportedReason.empty() &&
+                restore->rawWords[0] == (0xbefe0400u | pair));
+        unsigned target = end;
+        if (guarded()) {
+            const auto& outer = regions.back();
+            const auto* start = FindInstructionAtProgramCounter(program,outer.start);
+            require(regions.size() == 1 && outer.restore == none && !outer.alternate &&
+                    start && start->op == RdnaOpcode::SCbranchScc0 &&
+                    outer.target > pc+8 && outer.target < end);
+            target = outer.target;
+        }
+        const auto rejected = mask(vcc,require);
+        copies.pop_back();
+        scc.clear(); // a lane bit cannot establish a wave-wide nonzero result
+        enter("!(" + rejected.bit + ")",pc,target,pair,inputs,require);
+        regions.back().filter_restore = end;
+    }
+
+    void filter_join(unsigned pc, PixelInputs& inputs, std::string& body, auto require) {
+        const auto& arm = regions.back();
+        if (!arm.filter_restore || pc != arm.target || pc == arm.filter_restore) return;
+        // Merge the filtered prefix, then the scalar bypass. In the suffix
+        // a lane runs if the wave bypassed the filter or the lane survived.
+        const auto end = arm.filter_restore, pair = arm.restore;
+        const auto active = "(!(" + regions.front().condition + ") || " + arm.condition + ")";
+        join(pc,inputs,body,require);
+        join(pc,inputs,body,require);
+        inputs.guard(0,require);
+        enter(active,pc,end,pair,inputs,require);
+        regions.back().filter_restore = end;
     }
 
     void forget_writes(const Region& region) {
