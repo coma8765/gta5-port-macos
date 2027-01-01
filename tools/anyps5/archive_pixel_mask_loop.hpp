@@ -1,5 +1,6 @@
 #pragma once
 #include "archive_pixel_loop.hpp"
+#include <optional>
 
 namespace archive_graphics {
 
@@ -16,6 +17,7 @@ struct PixelMaskLoop {
     std::vector<PixelLoop> nested;
     unsigned gate{}, split{}, remove{}, limit{}, pair{};
     std::string kept;
+    std::optional<unsigned> split_reg;
 
     static bool increment(const Inst& i, unsigned counter) {
         return i.op == O::SAddI32 && i.family == F::SOP2 && i.wordCount == 1 &&
@@ -178,20 +180,37 @@ struct PixelMaskLoop {
             case O::SCbranchExecz:
                 if (!split || pc != split+4) return false;
                 break;
-            case O::VCndmaskB32:
-                if (!compared || i.family != F::VOP2) return false;
-                [[fallthrough]];
-            case O::VMovB32: case O::VSubrevF32: case O::VMulF32: case O::VMacF32:
-            case O::VSqrtF32: case O::VCvtF32I32: case O::VAddF32: case O::VMadF32:
-            case O::VSinF32: case O::VCosF32: case O::VSubF32: case O::VMadakF32:
-            case O::VMadmkF32: case O::VMinF32: case O::VMaxF32:
+            default:
+                if (i.op == O::VCndmaskB32) {
+                    if (!compared || i.family != F::VOP2) return false;
+                } else if (!arithmetic(i.op)) return false;
                 if (i.destination.kind != K::VectorRegister || i.destination.reg >= 256) return false;
                 work.writes.set(i.destination.reg);
                 break;
-            default: return false;
             }
         }
         return split && split+4 < remove && compared;
+    }
+
+    static bool arithmetic(O op) {
+        switch (op) {
+        case O::VMovB32: case O::VSubrevF32: case O::VMulF32: case O::VMacF32:
+        case O::VSqrtF32: case O::VCvtF32I32: case O::VAddF32: case O::VMadF32:
+        case O::VSinF32: case O::VCosF32: case O::VSubF32: case O::VMadakF32:
+        case O::VMadmkF32: case O::VMinF32: case O::VMaxF32:
+            return true;
+        default: return false;
+        }
+    }
+
+    // EXECZ may skip this entire arm. Only lane-local arithmetic, a
+    // redundant drain and scalar scratch invalidated at the join are safe.
+    static bool retained_effect(const Inst& i) {
+        switch (i.op) {
+        case O::SWaitcnt: return i.rawWords[0] == 0xbf8cc07fu;
+        case O::SMovB32: case O::SAddI32: case O::SMulI32: case O::SCmpLtI32: return true;
+        default: return arithmetic(i.op) && i.destination.kind == K::VectorRegister;
+        }
     }
 
     void begin(PixelPredicates& pred, PixelInputs& inputs, ScalarMemory& sm,
@@ -228,6 +247,11 @@ struct PixelMaskLoop {
             return true;
         }
         if (pc == split) {
+            // Require a fresh definition on this trip, including helpers.
+            // An initial carried value can predate whole-quad expansion.
+            const auto r = i.source1.reg;
+            if (limit && r < work.writes.size() && work.writes[r] && !inputs.regs[r].empty() &&
+                inputs.regs[r] != work.carried(r)) split_reg = r;
             body += "        if (" + read(i.source0) + " != " + read(i.source1) + ") {\n";
             work.transfer(inputs,body,limit != 0,require);
             body += "            " + kept + " = true;\n            break;\n        }\n";

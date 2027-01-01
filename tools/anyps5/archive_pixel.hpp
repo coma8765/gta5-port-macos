@@ -127,6 +127,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     const auto back_edges = PixelLoop::edges(program);
     std::optional<PixelLoop> loop, outer, row;
     std::optional<PixelMaskLoop> mask_loop;
+    unsigned retained_compare = 0, retained_reg = 0, retained_end = 0;
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         uniform_prefix = uniform_prefix && pred.preserves_uniformity(i);
@@ -161,6 +162,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             pc += 4;
             continue;
         }
+        if (pc < retained_end) require(PixelMaskLoop::retained_effect(i));
         if (pred.guarded()) pred.filter_join(pc,inputs,body,require);
         if (pred.guarded() && pred.regions.back().target == pc && pred.regions.back().restore_pc) {
             joined_restore = pred.regions.back().restore_pc;
@@ -338,6 +340,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         if (mask_loop && mask_loop->lower(i,pred,inputs,sm,body,read,require)) {
             if (pc == mask_loop->work.latch) {
                 skip_until = pc+8; // the checked saved-set restore is part of the loop
+                if (mask_loop->split_reg) {
+                    retained_compare = skip_until;
+                    retained_reg = *mask_loop->split_reg;
+                }
                 mask_loop.reset();
                 uniform_values.clear();
                 comparison.reset();
@@ -1002,6 +1008,22 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     entry_spill.high == entry_spill.none);
             if (i.op == O::VCmpxEqU32) require(i.source0.kind == K::IntegerInlineConstant);
             unsigned pair = saved, target;
+            if (pc == retained_compare && i.op == O::VCmpxEqU32) {
+                // The split captured this VGPR before the latch could overwrite
+                // it. Select the comparison writes inside the retained set,
+                // then join the loop's own writes at the same WQM restore.
+                require(!pending && pred.copies.empty() && pred.regions.size() == 1 &&
+                        i.source1.kind == K::VectorRegister && i.source1.reg == retained_reg);
+                auto& arm = pred.regions.back();
+                require(!arm.target && arm.restore != pred.none && arm.start+4 == pc);
+                retained_end = comparison_arm(program,i,arm.restore,require);
+                arm.target = retained_end;
+                const auto bit = define("bool",arm.condition + " && (" +
+                    exec_comparison(i,read,pred.compare_float,require) + ")");
+                pred.enter(bit,pc,retained_end,pred.none,inputs,require);
+                skip_until = pc+8;
+                break;
+            }
             if (pred.copies.empty()) {
                 require(i.op == O::VCmpxNltF32 && !pred.guarded());
                 target = image_restore = PixelCoverage::image_arm(program,i,saved,require);
