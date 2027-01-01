@@ -134,6 +134,23 @@ def main(translator, assembler):
             return code[code.index("vertex vertex_main_out "):]
 
     direct = module("%result = OpSelect %u %selfP %one %zero")
+    complement = module("""
+%loN = OpNot %u %loP
+%hiN = OpNot %u %hiP
+""" + own_bit("N") + "%result = OpSelect %u %selfN %one %zero")
+    check("mixed_complement", complement.replace("OpNot %u %hiP", "OpNot %u %hiT"))
+    check("unpaired_complement", complement.replace("OpNot %u %hiP", "OpCopyObject %u %hiP"))
+    check("reversed_complement", complement.replace("%loN %hiN", "%hiN %loN"))
+    for half in ("loN", "hiN"):
+        check("escape_" + half, complement.replace("%f %value", "%f %" + half))
+    filtered = module("""
+%loF = OpSelect %u %p %loT %zero
+%hiF = OpSelect %u %p %hiT %zero
+""" + own_bit("F") + "%result = OpSelect %u %selfF %one %zero")
+    check("mixed_filter", filtered.replace("%p %hiT", "%p %hiP"))
+    check("other_condition", filtered.replace("%p %hiT", "%true %hiT"))
+    check("nonzero_filter", filtered.replace("%hiT %zero", "%hiT %one"))
+    check("exposed_filter", filtered.replace("%f %value", "%f %hiF"))
     gated = module(GATE)
     # Reuse both original masks after intersecting them. The second
     # intersection is interleaved with extraction of a new ballot.
@@ -215,12 +232,19 @@ OpStore %position %extra"""))
           .replace("OpBranch %merge", "%write = OpCompositeConstruct %v4 %w %w %w %w\n"
                                     "OpStore %extra %write\nOpBranch %merge"))
     check("wrong_arm", module(NESTED.replace("%scope %zero", "%scope %one")))
-    for case, source in (("direct", direct), ("masked", gated), ("nested", module(NESTED))):
+    for case, source in (("direct", direct), ("complement", complement),
+                         ("filtered", filtered), ("masked", gated), ("nested", module(NESTED))):
         # Compare the entire emitted vertex function to a scalar control.
         # Unused placeholders preserve SPIRV-Cross's numbering of local IDs.
         scalar = re.sub(r"OpGroupNonUniformBallot .*", "OpUndef %v4u", source)
         scalar = (scalar.replace("OpLoad %u %lane", "OpUndef %u")
                   .replace("OpINotEqual %b %bitP %zero", "OpCopyObject %b %p")
+                  .replace("OpNot %u %loP", "OpLogicalNot %b %p")
+                  .replace("OpSelect %u %lowerN %loN %hiN", "OpUndef %u")
+                  .replace("OpINotEqual %b %bitN %zero", "OpCopyObject %b %loN")
+                  .replace("OpSelect %u %p %loT %zero", "OpLogicalAnd %b %p %true")
+                  .replace("OpSelect %u %lowerF %loF %hiF", "OpUndef %u")
+                  .replace("OpINotEqual %b %bitF %zero", "OpCopyObject %b %loF")
                   .replace("OpINotEqual %b %bitT %zero", "OpCopyObject %b %true")
                   .replace("OpINotEqual %b %both %zero", "OpCopyObject %b %again"))
         assert check(case, source, True) == check(case + "_scalar", scalar, True, "vertex"), case
