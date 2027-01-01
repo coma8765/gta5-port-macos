@@ -1035,7 +1035,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             // EXEC is true for this invocation. Do not expose a lane-local
             // predicate as a scalar word or as a resource descriptor.
             check(!scc.empty() && (phase == body ||
-                  (parameter_scalar && i.wordCount == 1 && d.kind == K::ScalarRegister &&
+                  (parameter_scalar && i.wordCount == 1 &&
+                   (d.kind == K::ScalarRegister || d.kind == K::VccLo) &&
                    a.kind == K::ExecLo && b.kind == K::IntegerInlineConstant && !b.value &&
                    comparison && comparison.terms.back().op == ScalarOffset::equal)));
             // Read the proven lane mask before either destination word is
@@ -1750,7 +1751,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         // A descriptor select can be scheduled after independent vector
         // work. These instructions preserve SCC and both scalar operands.
         // After POS0 the export-only wait leaves both memory queues
-        // untouched. A validated indexed XY read writes only VGPRs.
+        // untouched. Validated indexed formatted reads write
+        // only VGPRs, even when they snapshot VCC_HI before pair reuse.
         const bool parameter_gap = parameters &&
             ((i.op == SWaitcnt && i.rawWords[0] == 0xbf8cff0fu) ||
              (i.family == F::MUBUF && i.op == BufferLoadFormatXy && i.source2.kind == K::ScalarRegister));
