@@ -493,6 +493,35 @@ int main() try {
     reject_at(guarded({0x7d840a83,add_hi}),15);
     for (Word write : {0x936a8182u,0x816b8182u})
         reject_at(guarded({0x7d840b05,write,0xbf870001,mov_id}),16);
+    constexpr Word max_hi = 0x846b6a14, min_lo = 0x83ea806a;
+    for (Word x : {0u,1u,0x7fffffffu,0x80000000u,~0u}) {
+        for (Word y : {0u,1u,0x7fffffffu,0x80000000u,~0u}) {
+            for (bool maximum : {false,true}) {
+                const auto lhs = std::to_string(x) + "u", rhs_word = std::to_string(y) + "u";
+                const auto cond = maximum ? "as_type<int>(" + lhs + ") > as_type<int>(" + rhs_word + ")" :
+                                            lhs + " < " + rhs_word;
+                // Replace the first input, then consume both halves before branching.
+                const Word op = maximum ? 0x846b6a6b : 0x83ea6b6a;
+                const Word branch = x == y ? 0xbf850001 : 0xbf840001;
+                const auto src = translate(guarded({0xbeeb03ff,maximum ? x : y,0xbeea03ff,maximum ? y : x,
+                    op,0x93066b6a,branch,mov_id}));
+                const auto bit = x == y ? "!(" + cond + ")" : cond;
+                if (!src.contains("r0 = (" + cond + ") ? " + lhs + " : " + rhs_word + ";") ||
+                    !src.contains("r1 = " + (maximum ? rhs_word + " * r0" : "r0 * " + rhs_word) + ";") ||
+                    !src.contains("(" + bit + ") ? r2 : id"))
+                    throw std::runtime_error("scalar extremum or SCC lifetime mismatch");
+            }
+        }
+    }
+    if (!translate(guarded({0xbe940381,0xbeea0382,max_hi,min_lo,select_word})).contains("(2u < 0u) ? 2u : 1u"))
+        throw std::runtime_error("inline minimum did not replace SCC");
+    reject(guarded({0xbeea0381,max_hi}),15,0);
+    for (Word op : {max_hi,min_lo}) {
+        reject_at(guarded({0xbe940381,op}),15);
+        reject_at(guarded({0xbe940381,0x7d840a83,op}),16);
+    }
+    for (Word op : {0x846b8182u,0x83ea8182u})
+        reject_at(guarded({0x7d840b05,op,0xbf870001,mov_id}),16);
     constexpr Word neq20 = 0x7c1a28f9, pair20 = 0x86869480, neq_vcc = 0x7c1ad4f9;
     constexpr Word choose = 0xd5010005, inputs = 261u | (264u << 9);
     for (Word bits : {0u,0x80000000u,0x7fc00000u,0xbf800000u,1u}) {

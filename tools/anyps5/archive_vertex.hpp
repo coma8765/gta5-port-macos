@@ -430,6 +430,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             save(physical(d),std::to_string(value)+"u",scalar_result(sm,i));
             break;
         }
+        case SMaxI32: case SMinU32: {
+            check(phase == body && i.family == F::SOP2);
+            // SCC is the strict comparison of the original words, even on aliasing.
+            const auto x = read(a), y = read(b);
+            scc = i.op == SMaxI32 ? "as_type<int>(" + x + ") > as_type<int>(" + y + ")" :
+                                    x + " < " + y;
+            save(physical(d), emit("(" + scc + ") ? " + x + " : " + y));
+            break;
+        }
         case SAddI32: case SMulI32: {
             check(phase == body && i.family == F::SOP2);
             // Use unsigned words for the low 32 bits, including signed overflow.
