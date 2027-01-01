@@ -207,14 +207,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             return name;
         };
         auto emit_float = [&](std::string value) {
-            // SDWA applies the output multiplier before saturation.
-            switch (i.destination.omod) {
-            case 1: value = "(" + value + ") * 2.0f"; break;
-            case 2: value = "(" + value + ") * 4.0f"; break;
-            case 3: value = "(" + value + ") * 0.5f"; break;
-            }
-            if (i.destination.clamp) value = "saturate(" + value + ")";
-            emit_bits("as_type<uint>(" + value + ")");
+            emit_bits(float_result(i.destination,std::move(value)));
         };
         switch (i.op) {
         case O::SNop:

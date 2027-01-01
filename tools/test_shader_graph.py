@@ -149,6 +149,27 @@ def run(probe):
     vertex('vertex-stale-image', [*xyz_regs, mov(8, 128), 0xF09C0F08, vs_sample, vm], 'ImageSample')
     vertex('vertex-stale-sampler', [*xyz_regs, mov(20, 128), 0xF09C0F08, vs_sample, vm], 'ImageSample')
 
+    def vop3(op, x=261, y=264, z=261):
+        return [op, x | y << 9 | z << 18]
+
+    vertex('log', [0x7E0A4EF9, 0x00260605], contains=['log2(abs(as_type<float>(id)))'])
+    vertex('log-partial', [0x7E0A4EF9, 0x00260505], 'VLogF32')
+    vertex('sub-sat', [0x080A10F9, 0x0606A605],
+           contains=['saturate((as_type<float>(id) - as_type<float>(inst)) * 4.0f)'])
+    vertex('sub-neg-zero', [0x7E0A02FF, 0x80000000, 0x080A10F9, 0x06160605],
+           contains=['2147483648u', '-as_type<float>(r0) - as_type<float>(inst)'])
+    vertex('mad-sat', vop3(0xD5418005), contains=['float p0 =', 'saturate(p0 + as_type<float>(id))'])
+    vertex('fma-sat', vop3(0xD54B8005), contains=['saturate(fma('], absent=['float p0 ='])
+    vertex('mad-pending', xy + vop3(0xD5418005), 'VMadF32')
+    vertex('mad-invalid', vop3(0xD5410805), decode_error='VOP3 source modifiers')
+    vertex('mul24-alias', [0x160A1105], contains=['(id & 0xffffffu) * (inst & 0xffffffu)'])
+    vertex('mad24', vop3(0xD5430005), contains=['(id & 0xffffffu) * (inst & 0xffffffu) + id'])
+    vertex('mad24-pending', xy + vop3(0xD5430005), 'VMadU32U24')
+    vertex('mad24-invalid', vop3(0xD5430805), decode_error='VOP3 source modifiers')
+    for factor, addend in ((0, 0), (0xFFFFFFFF, 0xFE000000), (0xFFFFFF, 0xFFFFFFFE)):
+        vertex('mad24-high', [0x7E0A02FF, factor, 0x7E1002FF, addend, *vop3(0xD5430005, 261, 261, 264)],
+               contains=[f'{factor}u', f'{addend}u', '(r0 & 0xffffffu) * (r0 & 0xffffffu) + r1'])
+
     vertex('reverse', [0x0A0A1105], contains=['as_type<float>(inst) - as_type<float>(id)'])
     vertex('madak', [0x420A1105, 0x3F800000], contains=['float p0 =', 'p0 + as_type<float>(1065353216u)'])
     vertex('fmaak', [0x5A0A1105, 0x3F800000], contains=['fma('])
