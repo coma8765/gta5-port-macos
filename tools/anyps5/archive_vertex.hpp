@@ -4,6 +4,8 @@
 #include "archive_exec_compare.hpp"
 #include "archive_exec_suffix.hpp"
 #include "archive_vertex_exec.hpp"
+#include "archive_vertex_vcc_read.hpp"
+#include "archive_vertex_counter.hpp"
 #include "archive_alu.hpp"
 #include <algorithm>
 #include <array>
@@ -211,6 +213,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     // the proof even if a VGPR is reused for a varying value.
     std::unordered_set<std::string> broadcasts;
     std::unordered_map<std::string,ScalarOffset> selected_ids;
+    std::unordered_map<std::string,unsigned> byte_counts;
     // One scratch VGPR, with a single consumer per saved lane. Leave the
     // ordinary VGPR undefined until a later whole-register definition.
     struct Spill { std::string word; ScalarOffset offset; };
@@ -233,6 +236,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         Extent extent = Extent::unknown;
         bool saved_exec = false;
         ScalarOffset exec_if{}; // captured comparison for SCC ? EXEC : 0
+        int gt_word = -1;
     };
     const LaneMask vertex_exec{"true", true, Extent::full};
     const LaneMask empty_exec{"false", true, Extent::empty};
@@ -257,6 +261,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         bool waiting_pair{};
         bool clobbers_scc{};
         bool local_exec{};
+        VertexVccRead target_read{};
     };
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
@@ -385,6 +390,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         if (g.clobbers_vcc) {
             save(106, {});
             save(107, {});
+        }
+        if (g.target_read.test >= 0) {
+            check(!pending);
+            for (unsigned base : {g.target_read.descriptor,g.target_read.data})
+                for (unsigned n = base; n < base+4; ++n) save(n,{});
         }
         if (g.clobbers_scc) scc.clear();
         guards.pop_back();
@@ -526,7 +536,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         while (!guards.empty() && guards.back().restore == no_restore && guards.back().target == pc)
             join();
         vm.guard(guards.size(),check);
-        bool guarded_pair = false;
+        bool guarded_pair = false, target_read = false;
         bool local_save = false;
         bool local_product = false, local_increment = false;
         if (!guards.empty()) {
@@ -583,6 +593,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                     check(dst + count <= g.restore || dst >= g.restore + 2);
             }
             auto& arm = guards.back();
+            target_read = guards.size() == 1 && arm.target_read.accepts(i,arm.target,check);
             // A scalar branch leaves the incoming EXEC intact. Inside its
             // CMPX region keep the product private to active vector consumers.
             local_save = guards.size() == 1 && arm.restore == no_restore &&
@@ -592,6 +603,33 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             local_increment = arm.local_exec && i.op == SAddI32 && i.wordCount == 1 &&
                 d.kind == K::VccHi && a.kind == K::VccHi &&
                 b.kind == K::IntegerInlineConstant && b.value == 1;
+            if (arm.local_exec && arm.clobbers_scc && i.op == BufferLoadFormatX) {
+                const auto ops = std::span(program.instructions);
+                const auto pos = &i - ops.data();
+                constexpr auto prefix = VertexCounterLoop::prefix_size;
+                check(pos >= prefix && !pending && guards.front().clobbers_vcc);
+                const auto loop = VertexCounterLoop::prove(ops.subspan(pos-prefix),arm.restore,arm.target,
+                                                           sm,vm,arm.before,byte_counts,check);
+                if (byte_counts.at(arm.before[loop.bound]) == 0) {
+                    // An unconditional AND with zero proves empty EXEC for
+                    // every lane. Discard the speculative index ALU. The
+                    // local increment never published SCC and no VM work
+                    // (including waits) has been issued on the real queue.
+                    vgpr = arm.before;
+                    arm.clobbers_scc = false;
+                    skip_until = loop.restore;
+                    pc += 4*i.wordCount;
+                    continue;
+                }
+                // A direct SGPR tuple is not evidence that its view exists
+                // on a wave which skips every iteration. Never add a binding.
+                for (auto base : loop.descriptors)
+                    if (std::ranges::none_of(stage.buffers,[&](const IndexedBuffer& view) {
+                        return view.descriptor == DescriptorRef{-1,base-8} && !view.base_offset &&
+                               view.typed == TypedFormat::none && view.formatted_words;
+                    })) unsupported("guarded counter loop requires conditional buffer binding");
+                unsupported("guarded counter loop requires verified loop-carried values");
+            }
             if (arm.local_exec && pc != arm.target && !local_product && !local_increment)
                 check((i.family == F::VOP1 || i.family == F::VOP2) && d.kind == K::VectorRegister);
             guarded_pair = !partition && guards.size() == 1 && !arm.alternate_end && arm.target && !arm.restore_pc &&
@@ -599,8 +637,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 i.op == SBufferLoadDwordx2 && d.kind == K::VccLo;
             if (arm.waiting_pair)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
+            const bool target_compare = guards.size() == 1 && arm.target_read.compare(i,sm);
             check(local_save || local_product || local_increment || (i.op == SBranch && arm.alternate_end) ||
-                  private_compare || guarded_pair || scalar_arm || local_vcc ||
+                  private_compare || target_read || target_compare || guarded_pair || scalar_arm || local_vcc ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
@@ -1136,6 +1175,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 save(107, {});
                 masks[106] = g.mask;
             }
+            if (guards.size() == 1 && g.mask.gt_word >= 0 && !pending && !required_prefix)
+                g.target_read = {g.target,g.mask.gt_word};
             g.mask = {"!(" + g.mask.condition + ")",true};
             g.target = g.alternate_end;
             g.alternate_end = 0;
@@ -1231,6 +1272,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                          (immediate(a,~0u) && i.op == VCmpLtU32))
                     result = empty_exec;
             }
+            if (guards.empty() && uniform) result.gt_word = vertex_gt_word(i,sm);
             predicate(d, result);
             // Snapshot the comparison now. Its SGPR may be reused before
             // the branch. Only a direct, retired buffer DWORD qualifies.
@@ -1331,6 +1373,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 break;
             }
             scalar_load(sm,stage.reads,params_msl,i,physical(d));
+            if (target_read) guards.back().target_read.validate(stage.reads,check);
             const auto& r = stage.reads.back();
             if (required_prefix && guards.empty() && r.prefix() &&
                 r.slot == required_prefix->slot && r.offset+r.bytes >= required_prefix->end)
@@ -1619,6 +1662,10 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             auto& dst = reg(d);
             dst = emit(expr);
             if (selects_id) selected_ids.emplace(dst,std::move(selects_id));
+            if (guards.empty() && i.op == VAndB32 && i.family == F::VOP2 &&
+                (a.kind == K::LiteralConstant || a.kind == K::IntegerInlineConstant) &&
+                a.value <= 255 && b.kind == K::VectorRegister && !d.explicitSdwaDst)
+                byte_counts.emplace(dst,a.value);
             if (vertex_bytes) vm.vertex_bytes.insert(dst);
             if (uniform_move) broadcasts.insert(dst);
         }

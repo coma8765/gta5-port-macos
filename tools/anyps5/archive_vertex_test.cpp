@@ -307,6 +307,117 @@ void parameter_exports() {
     reject(code,25,0);        // repeated location
 }
 
+void vcc_target_read() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    constexpr Word wait = 0xbf8cc07f, raw = 0xf4080004, buffer = 0xf4280000;
+    auto code = fixture(16,7);
+    code.insert(code.begin()+14,{
+        raw | (40u << 6),0xfa000010,wait,              // s40:43 = descriptor via s8:9
+        buffer | (44u << 6) | 20u,0xfa000020,wait,     // comparison record
+        0x7c0900f9,0x8686b02c,0xbeea0430,             // s48:49 = s44 > 0, copy to VCC
+        0xbf860002,0x7e0a02f2,0xbf820007,             // fallthrough sets v5 and skips both reads
+        raw | (48u << 6),0xfa000010,wait,
+        buffer | (52u << 6) | 24u,0xfa000010,wait,     // adjacent payload on VCCZ only
+        0x7e0a0235});                                  // v5 = s53
+    const auto stage = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+    if (stage.reads.size() != 4 || stage.reads[0].slot != stage.reads[2].slot ||
+        !stage.source.contains("!(rdna_compare(b1[0], 0u, 4u))") ||
+        !stage.source.contains("r1 = b2[1];") || !stage.source.contains("? r1 : r0"))
+        throw std::runtime_error("incorrect VCCZ target join");
+    std::array<Word,2> users{0x1000,0};
+    std::array<Word,4> descriptor{0x2000,16u<<16,3,0x4dfac}, test{}, payload{};
+    auto bytes = [](const auto& a) {
+        return std::span{reinterpret_cast<const uint8_t*>(a.data()),sizeof(a)};
+    };
+    Snapshot memory[]{{0x1010,bytes(descriptor)},{0x2020,bytes(test)},{0x2010,bytes(payload)}};
+    auto missing = [&](std::span<const Snapshot> ranges) {
+        try { archive_graphics::bind(stage.reads,users,ranges); }
+        catch (const Error& e) { if (std::string_view(e.reason) == "missing_range") return; throw; }
+        throw std::runtime_error("accepted missing VCCZ range");
+    };
+    for (Word bits : {1u,0u,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0x7fc00000u,~0u}) {
+        test[0] = bits;
+        const bool skip = std::bit_cast<float>(bits) > 0.0f;
+        const auto limited = std::span(memory).first(2);
+        if (!skip) missing(limited);
+        const auto bound = archive_graphics::bind(stage.reads,users,skip ? limited : std::span(memory));
+        if (bound.size() != 3 || bound.back().data.size() != 16 ||
+            bound.back().data.data() != (skip ? bytes(test) : bytes(payload)).data())
+            throw std::runtime_error("wrong VCCZ bytes after rebind");
+    }
+    // Compare the retired payload's Y into VCC, Z into s52:53 and W
+    // into s54:55. W aliases the high word of the pair it defines.
+    auto pairs = code;
+    constexpr Word gt = 0x7c0900f9, choose = 0xd5010005;
+    constexpr Word select_vcc = 261u | (264u << 9) | (106u << 18);
+    pairs.erase(pairs.begin()+32);
+    pairs.insert(pairs.begin()+32,{gt,0x86860035,gt,0x8686b436,gt,0x8686b637,
+                                   0x87ea347e,choose,select_vcc,0x87ea367e,choose,select_vcc});
+    pairs[25] = 0xbf820012;
+    const auto compared = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(pairs));
+    for (auto part : {"bool mask152 = (true) && (rdna_compare(b2[2], 0u, 4u));",
+                      "bool mask164 = (true) && (rdna_compare(b2[3], 0u, 4u));",
+                      "(mask152) ? inst : id", "(mask164) ? inst : r1",
+                      "(!(rdna_compare(b1[0], 0u, 4u))) ? r2 : r0"})
+        if (!compared.source.contains(part)) throw std::runtime_error(part);
+    test[0] = 0x3f800000u;
+    const auto skipped = archive_graphics::bind(compared.reads,users,std::span(memory).first(2));
+    if (skipped.size() != 3 || skipped.back().data.data() != bytes(test).data())
+        throw std::runtime_error("private comparison bound skipped payload");
+    test[0] = 0;
+    for (Word bits : {0u,0x80000000u,1u,0x3f800000u,0xbf800000u,0x7f800000u,
+                      0xff800000u,0x7fc00001u,0xff800001u}) {
+        payload[2] = bits;
+        payload[3] = bits ^ 0x80000000u;
+        const auto live = archive_graphics::bind(compared.reads,users,memory);
+        for (unsigned n : {2u,3u}) {
+            Word x;
+            std::memcpy(&x,live.back().data.data()+4*n,4);
+            if (x != payload[n] || compare_scalar_f32(ScalarCompare::src_gt_zero,x) !=
+                                   (std::bit_cast<float>(payload[n]) > 0.0f))
+                throw std::runtime_error("incorrect ordered payload compare");
+        }
+    }
+    reject(pairs,31,0x100); // payload still pending
+    reject(pairs,34,1u << 9); // nonzero threshold
+    reject(pairs,35,1); // wrong source component
+    reject(pairs,35,1u << 23); // lane input
+    reject(pairs,35,1u << 8); // unaligned pair
+    reject(pairs,35,4u << 8); // outside the private payload
+    for (unsigned bit = 16; bit < 32; ++bit) reject(pairs,37,1u << bit);
+    auto reversed = pairs;
+    std::swap_ranges(reversed.begin()+34,reversed.begin()+36,reversed.begin()+36);
+    reject(reversed,36,0); // W comparison already killed Z
+    for (Word src : {52u,54u}) {
+        auto escaped = pairs;
+        escaped.insert(escaped.begin()+44,0x87ea007eu | (src << 8));
+        reject(escaped,44,0); // neither mask reaches the common suffix
+    }
+
+    memory[2].data = bytes(payload).first(15);
+    missing(memory);
+    test[0] = 1;
+    memory[0].data = bytes(descriptor).first(15);
+    missing(memory);
+
+    for (unsigned n : {16u,19u,28u,31u}) reject(code,n,0x100); // incomplete LGKM wait
+    reject(code,21,1); // comparison is not word zero
+    reject(code,27,16); // different descriptor
+    reject(code,29,2); // stale descriptor source
+    reject(code,30,4); // unrelated payload
+    reject(code,25,1); // payload escapes to common path
+    for (auto [index,word] : {std::pair{22u,0xbeb10380u}, // stale predicate high
+                              std::pair{23u,0xbeea0380u}, // stale VCC low
+                              std::pair{23u,0xbe890380u}, // changed pointer high
+                              std::pair{33u,0x7e0a0230u}, // descriptor past join
+                              std::pair{33u,0x7e0a0235u}}) {
+        auto stale = code;
+        stale.insert(stale.begin()+index,word);
+        reject(stale,index,0);
+    }
+}
+
 void conditional_scalar_read() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -1208,9 +1319,115 @@ static void vertex_typed_bytes() {
     change(26,0xbf8c3f71); // Y still pending
 }
 
+// Generate a counter loop with independent register allocation. Its six
+// reads are conditional. Only an all-zero bound can skip both views.
+void counter_loop() {
+    Code body{0xf4240106,0xfa000000,0xbf8cc07f, // s4:5, retired
+              0x36640aff,255,                   // v50 = id & 255
+              0xbf068080,0xbf840000};
+    for (Word r = 64; r < 76; ++r) body.push_back(0x7e000280 | (r << 17));
+    const auto seed = body.size();
+    body.insert(body.end(),{0xbeeb0380,0xbe96047e,0x7d22646b,0xbf880000,
+        0x4a420a6b,0x936a6b04,0x816b816b,0x4a40106a,0x4a444081});
+    const auto first = body.size();
+    auto issue = [&](Word base, Word reg, bool wide) {
+        body.push_back(wide ? 0xe00c2000 : 0xe0002000);
+        body.push_back(0x80000000 | ((base/4) << 16) | (reg << 8) | reg);
+    };
+    for (Word r : {32u,33u,34u}) issue(8,r,false);
+    body.insert(body.end(),{0xbf8c3f71,0x7e420d21,0xbf8c3f70,
+        0xd76f0020,0x120u << 18 | 136u << 9 | 0x122u,
+        0x107842ff,0x3f000000,0xd7460020,0x120u << 18 | 129u << 9 | 0x120u,
+        0x4a504081,0x4a584082});
+    const auto second = body.size();
+    for (Word r : {32u,40u,44u}) issue(24,r,true);
+    Word dst = 64;
+    for (Word r : {32u,33u,34u,40u,41u,42u,43u,44u,45u,46u,47u,35u}) {
+        if (r == 32 || r == 40 || r == 44)
+            body.push_back(r == 32 ? 0xbf8c3f72 : r == 40 ? 0xbf8c3f71 : 0xbf8c3f70);
+        body.push_back(0x3e000100 | (dst++ << 17) | (60u << 9) | r);
+    }
+    const auto edge = body.size();
+    body.push_back(0xbf820000 | ((seed+2-edge-1) & 0xffff));
+    body[seed+3] |= body.size()-seed-4;
+    body.push_back(0xbefe0416);
+    body[6] |= body.size()-7;
+    auto verify = [&](const Code& input, bool expected) {
+        auto code = fixture(16,7);
+        code.insert(code.begin()+14,input.begin(),input.end());
+        try { (void)translate(code); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()).starts_with("guarded counter loop requires conditional buffer binding") == expected)
+                return;
+            throw;
+        }
+        throw std::runtime_error("bound a conditional loop view");
+    };
+    verify(body,true);
+    auto single = body;
+    single[4] = 1; // mixed zero/one lanes still require conditional views
+    verify(single,true);
+    for (Word count : {1u,255u}) {
+        auto uniform = body;
+        uniform.insert(uniform.begin()+3,{0x7e0a02ff,count});
+        verify(uniform,true);
+    }
+    auto zero = body;
+    zero[4] = 0;
+    // Give the overwritten index a live incoming value, then consume it
+    // and SCC after restoration. Neither loop descriptor has a valid view.
+    zero.insert(zero.begin()+5,0x7e400287); // v32 = 7
+    zero.insert(zero.end(),{0x85068182,0x7e0a0320});
+    auto code = fixture(16,7);
+    code.insert(code.begin()+14,zero.begin(),zero.end());
+    const auto skipped = archive_graphics::vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+    if (!skipped.buffers.empty() || skipped.reads.size() != 1 || skipped.reads[0].sgpr != 4 ||
+        !skipped.source.contains("(0u == 0u) ? 2u : 1u") || !skipped.source.contains(" = r1;"))
+        throw std::runtime_error("empty counter loop changed bindings or incoming state");
+    auto stale_zero = zero;
+    stale_zero.insert(stale_zero.begin()+5,0x7e640281);
+    verify(stale_zero,false);
+    auto pending = zero;
+    pending.insert(pending.begin()+5,{0xe0002000,0x80061f05}); // outstanding v31
+    pending.push_back(0x7e0a031f);
+    verify(pending,false); // skipped waits cannot retire the earlier read
+    pending.insert(pending.end()-1,0xbf8c3f70);
+    auto drained = fixture(16,7);
+    drained.insert(drained.begin()+14,pending.begin(),pending.end());
+    (void)translate(drained);
+    auto change = [&](size_t pos, Word mask) {
+        auto bad = body;
+        bad[pos] ^= mask;
+        verify(bad,false);
+    };
+    change(4,256);                       // wider bound
+    change(2,0x100);                     // multiplier still pending
+    change(seed,1);                      // nonzero seed
+    change(seed+6,3);                    // wrong step
+    change(seed+3,1);                    // exit skips restore
+    change(first+1,1);                   // wrong index
+    change(first+3,1u << 16);            // different descriptor
+    change(first+6,3);                   // weight still pending
+    change(first+8,1);                   // adjacent element pending
+    change(first+10,1);                  // changed shift source
+    change(second+5,1u << 16);
+    change(second+6,1);                  // first XYZW still pending
+    change(second+7,(64u ^ 50u) << 17);  // clobber bound
+    change(edge-1,1);                    // duplicate component
+    change(edge,1);                       // back edge misses CMPX
+    change(edge+1,2);
+    for (Word stale : {0x7e640280u,0xbe880381u}) {
+        auto bad = body;
+        bad.insert(bad.begin()+5,stale); // replaced bound or descriptor
+        verify(bad,false);
+    }
+}
+
 int main() try {
+    counter_loop();
     vertex_typed_bytes();
     vertex_pc();
+    vcc_target_read();
     conditional_scalar_read();
     scalar_sdwa_min();
     scalar_sdwa_ashr();
