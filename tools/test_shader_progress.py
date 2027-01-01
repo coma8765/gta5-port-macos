@@ -497,6 +497,48 @@ def fixtures(probe, tmp):
         bad[index] ^= {1: 0x61, 2: 0x01000000}.get(index, 1)
         reject_write(str(index), setup, bad)
 
+    # The indexed planner's nine-user launch owns an unmarked pair of
+    # events and a different acquire policy from the marked image runs.
+    nine = [0xc0097600, 0x240] + list(range(9))
+    controls = compute[:3] + [(0x213, 9 << 1)] + compute[4:]
+    paired = [0xc0004600, 0x407, 0xc0004600, 0x410,
+              0xc0065800, 0x02007fc0, 0xfffffffe, 0xff, 1, 0, 25, 0x8000]
+
+    def post_draw(name, regs=controls, before=setup, users=nine, packet=plane, tail=paired,
+                  expected=None):
+        prefix = before + table[:-1] + [len(regs)] + users
+        data = b''.join(struct.pack('<II', *pair) for pair in regs)
+        check_marker('nine-' + name, prefix + packet + tail,
+                     expected or dict(status='blocked', reason='unsupported_dispatch', word=len(prefix)),
+                     [(0x8000, data)])
+
+    post_draw('complete', tail=paired + draw, expected=dict(status='reduced', draws=2))
+    post_draw('scratch', before=setup + scratch, regs=controls + [(0x228, 0), (0x22a, 3), (0x22a, 4)],
+              expected=dict(status='reduced', draws=1))
+    post_draw('orphan', before=draw)
+    post_draw('alias', before=setup + alias_release[:3] + [0x8000] + alias_release[4:])
+    post_draw('command-alias', before=setup + alias_release)
+    post_draw('count', regs=compute)
+    post_draw('conflict', regs=controls + [(0x213, 12 << 1)])
+    post_draw('origin', before=setup + [0xc0017600, 0x205, 1])
+    post_draw('axis', regs=controls[:-1] + [(0x209, 0)])
+    post_draw('stale', before=setup + [0xc0017600, 0x209, 1], regs=controls[:-1])
+    post_draw('short', users=bank)
+    post_draw('twelve', users=[0xc00c7600, 0x240] + list(range(12)))
+    post_draw('base', users=[nine[0], 0x241] + nine[2:])
+    post_draw('gap', users=draw + nine)
+    post_draw('overwrite', users=nine + [0xc0017600, 0x240, 1])
+    post_draw('flags', packet=plane[:-1] + [0x61])
+    post_draw('overflow', packet=[plane[0], 0x80000000, 2, 1, 0x41])
+    for j in (1, 2, 3):
+        post_draw('zero-' + str(j), packet=plane[:j] + [0] + plane[j+1:])
+    post_draw('missing', tail=[])
+    post_draw('no-acquire', tail=paired[:4])
+    post_draw('reversed', tail=paired[2:4] + paired[:2] + paired[4:])
+    post_draw('interrupted', tail=paired[:4] + draw + paired[4:])
+    for j in (1, 3, 5, 6, 7, 8, 9, 10, 11):
+        post_draw('field-' + str(j), tail=paired[:j] + [paired[j] ^ 1] + paired[j+1:])
+
     prefix = [0xc0002f00, 1] + wait + [0xc0017a00, 0x20000243, 0x400] + indexed + indexed
     result = analyze('indexed', '--snapshot', submission(prefix + flip + irq, live=True))['snapshot']
     assert result['command_reduction'] == dict(status='blocked', reason='unsupported_operation', word=2)

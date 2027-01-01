@@ -194,7 +194,7 @@ bool direct_sh_table(std::span<const Word> words, const Packet& table) {
 
 // The no-restore subset of delayed_grid and fold_indexed_compute. Prove
 // freshness from this list, never from registers left by an earlier launch.
-bool delayed_image_table(std::span<const Word> words, const Packet& table,
+bool fresh_compute_table(std::span<const Word> words, const Packet& table, Word users,
                          const RegisterFile& state, const std::set<Address>& releases) {
     if (!direct_sh_table(words, table)) return false;
     // A previous standalone release can invalidate pre-execution table bytes.
@@ -217,7 +217,7 @@ bool delayed_image_table(std::span<const Word> words, const Packet& table,
         if (reg <= 0x209 && !value) return false;
         if (reg == 0x20c && (i+3 >= pairs.size() || pairs[i+2] != 0x20d ||
                             !(value || pairs[i+3]))) return false;
-        if (reg == 0x213 && ((value >> 1) & 31) != 14) return false;
+        if (reg == 0x213 && ((value >> 1) & 31) != users) return false;
     }
     return seen.all();
 }
@@ -556,6 +556,13 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             })) command_alias = true;
         return !command_alias;
     };
+    auto record_flush = [&](std::span<const Packet> flush) {
+        // Keep 0x407 local to validated runs, outside generic sync decoding.
+        for (const auto& event : flush.first(flush.size()-1))
+            ordered->emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
+        const auto& acquire = flush.back();
+        ordered->emplace_back(decode_generic_standalone(acquire, input.words[acquire.offset]));
+    };
     for (size_t i = 0; i < body.size(); ++i) {
         const auto& p = body[i];
         const auto header = input.words[p.offset];
@@ -570,11 +577,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             }
             const auto flush = marked_grid_flush(input.words, body, i, i == image_marker);
             if (flush.empty()) throw Error{"unsupported_operation", p.offset};
-            // Keep 0x407 local to validated runs, outside generic sync decoding.
-            for (const auto& event : flush.first(flush.size()-1))
-                ordered->emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
-            const auto& acquire = flush.back();
-            ordered->emplace_back(decode_generic_standalone(acquire, input.words[acquire.offset]));
+            record_flush(flush);
             const bool image = i == image_marker;
             i += flush.size() + 1;
             if (image) {
@@ -661,6 +664,22 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (w.size() != 4 || !w[0] || !w[1] || w[2] != 1 ||
                 (w[3] != 0x41 && w[3] != 0x61))
                 throw Error{"unsupported_dispatch", p.offset};
+            // scoped_indexed_plan allows this post-draw bank only with
+            // its own table and an immediate, unmarked full-range flush.
+            if (indexed_marker < i && i >= 2 && input.words[body[i-1].offset] == 0xc0097600 &&
+                body[i-1].payload[0] == 0x240 && w[3] == 0x41 && w[0] <= UINT32_MAX / w[1]) {
+                constexpr std::array<Word, 12> flush{
+                    0xc0004600, 0x407, 0xc0004600, 0x410,
+                    0xc0065800, 0x02007fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x8000};
+                const auto tail = input.words.subspan(p.offset + 5);
+                if (tail.size() >= flush.size() && std::ranges::equal(tail.first(flush.size()), flush) &&
+                    fresh_compute_table(input.words, body[i-2], 9, *current, releases) && owns_commands()) {
+                    emit({CommandKind::dispatch, p.offset, w[0], current, false, w[1], w[2]});
+                    record_flush(body.subspan(i+1, 3));
+                    i += 3;
+                    continue;
+                }
+            }
             // independent_direct_run permits an immediate fourteen-user
             // replacement only when that grid has its own marked flush.
             if (!frame && policy == FramePolicy::generic && w[3] == 0x41 && i >= 2 &&
@@ -696,7 +715,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 if (i >= 2 && next < body.size() && input.words[body[next].offset] == 0xc0031500 &&
                     body[next].payload[1] > 1 && input.words[body[i-1].offset] == 0xc00e7600 &&
                     body[i-1].payload[0] == 0x240 &&
-                    delayed_image_table(input.words, body[i-2], *current, releases) && owns_commands()) {
+                    fresh_compute_table(input.words, body[i-2], 14, *current, releases) && owns_commands()) {
                     scratch_owned = true;
                     delayed_grid = next;
                 }
