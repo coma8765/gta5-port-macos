@@ -18,7 +18,14 @@ SAVE, RESTORE = 0xbe96246a, 0xbefe0416
 VM_WAIT = 0xbf8c3f70
 
 
-def paired():
+# An unconditional x4 from s[36:37]+80 into s[48:51], then x2 at +88.
+# The nested copy uses a distinct descriptor destination s[60:63].
+PRIOR = [0xf4080c12, 0xfa000050, LOAD_WAIT, 0xf4240d18, 0xfa000058, LOAD_WAIT]
+RAW = [0xf4080f12, 0xfa000050, LOAD_WAIT]
+PAIR = [0xf4241a9e, 0xfa000058, LOAD_WAIT]
+
+
+def paired(inner=(), suffix=(), replacements=(0x7e0a0308, 0x7e0a0281)):
     # Generate two VCCZ arms. Each converts v6 to an index in v5, loads
     # into v5, then conditionally replaces the result under EXEC.
     def arm(d, offset, replacement):
@@ -29,10 +36,10 @@ def paired():
             0xf4280000 | (d+8) << 6 | base, 0xfa000000,
             0xf4241a80 | base, 0xfa000040, 0xf42c0000 | base, 0xfa000000 | offset, LOAD_WAIT,
             0x7e0a0f06, 0xe0002000, 0x80000505 | (d+4)//4 << 16, VM_WAIT,
-            *NLT, SAVE, 0xbf880001, replacement, RESTORE,
+            *NLT, SAVE, 0xbf880001 + len(inner), *inner, replacement, RESTORE, *suffix,
         ]
 
-    left, right = arm(12, 160, 0x7e0a0308), arm(24, 96, 0x7e0a0281)
+    left, right = arm(12, 160, replacements[0]), arm(24, 96, replacements[1])
     return [
         0xf4080a04, 0xfa000000, LOAD_WAIT, 0xf4200b14, 0xfa000010, LOAD_WAIT,
         0x7c1a58f9, 0x8686b080, 0xbeea0430, 0xbf860001 + len(left),
@@ -64,6 +71,52 @@ class VertexNlt(unittest.TestCase):
         for guard in ('(rdna_compare(0u, b1[0], 13u))', '(!(rdna_compare(0u, b1[0], 13u)))'):
             self.assertIn(guard + ' && ', stage)
         self.assertEqual(stage.count(', 0u, 14u)'), 2)
+        self.check_join(stage)
+
+    def test_nested_reload(self):
+        # Distinguish both VCC arms and both halves of the nested x2.
+        stage = self.lower(PRIOR + paired(RAW + PAIR, replacements=(0x7e0a026a, 0x7e0a026b)))
+        control = self.lower(PRIOR + paired())
+        self.assertEqual(stage.count('[[buffer('), control.count('[[buffer('))
+        for guard in ('(rdna_compare(0u, b2[0], 13u))', '(!(rdna_compare(0u, b2[0], 13u)))'):
+            self.assertEqual(stage.count(guard + ' && (rdna_compare(word'), 6)
+        for slot in ('b28[0]', 'b28[3]', 'b0[0]', 'b0[1]'):
+            self.assertEqual(stage.count(' ? ' + slot + ' : 0u;'), 2)
+        self.check_join(stage)
+        self.lower(PRIOR[:3] + paired(RAW, replacements=(0x7e0a023c, 0x7e0a023f)))
+
+    def test_nested_rejection(self):
+        both = RAW + PAIR
+        # No coverage, adjacent range, different pointer, stale pointer halves.
+        for prior in ([], [PRIOR[0], PRIOR[1]+16, LOAD_WAIT], [PRIOR[0]+1, *PRIOR[1:]],
+                      PRIOR + [mov(36, 128)], PRIOR + [mov(37, 128)]):
+            self.lower(prior + paired(both), 'SLoadDwordx4')
+        for prior in (PRIOR[:3], [*PRIOR[:4], PRIOR[4]+4, LOAD_WAIT]):
+            self.lower(prior + paired(both), 'SBufferLoadDwordx2')
+        self.lower(PRIOR + paired([0xf4080512, *RAW[1:]]), 'SLoadDwordx4')  # overlaps save
+        self.lower(PRIOR + paired(RAW + [PAIR[0]+2, *PAIR[1:]]), 'SBufferLoadDwordx2')
+        self.lower(PRIOR + paired(RAW[:2] + PAIR), 'SBufferLoadDwordx2')
+        self.lower(PRIOR + paired(both[:-1]), 'VMovB32')
+        for index in (2, 5):
+            partial = both.copy()
+            partial[index] |= 0x100
+            self.lower(PRIOR + paired(partial), 'SWaitcnt')
+        for reg in (60, 63, 106, 107):
+            use = [0x7e0a0200 | reg]
+            self.lower(PRIOR + paired(both, suffix=use), 'VMovB32')
+            self.lower(PRIOR + paired(both) + use, 'VMovB32')
+        # The alternate must establish its own address and use its own X.
+        alternate = PRIOR + paired(both)
+        alternate[len(alternate)-1-alternate[::-1].index(RAW[1])] += 4
+        self.lower(alternate, 'SLoadDwordx4')
+        stale = PRIOR + paired(both)
+        stale[stale.index(NLT[1])] = 0x86060008
+        self.lower(stale, 'SLoadDwordx4')
+        wrong = PRIOR + paired(both)
+        wrong[wrong.index(RESTORE)] += 2
+        self.lower(wrong, 'SCbranchVccz|SCbranchExecz')
+
+    def check_join(self, stage):
         helper = re.search(r'inline uint rdna_order.*?inline bool rdna_compare.*?\n}', stage, re.S)
         body = re.search(r'    const uint2 shape0.*?return float4\(as_type<float>\((\w+)\)', stage, re.S)
         code = """#include <bit>
@@ -72,7 +125,12 @@ struct uint2 { uint x, y; };
 template<class T> constexpr T as_type(uint x) { return std::bit_cast<T>(x); }
 """ + helper[0].replace('inline ', 'constexpr ') + """
 constexpr uint run(uint gate, uint value) {
-    uint b1[]{gate}, data0[]{0, value}, inst = 42;
+    uint b1[]{gate}, b2[]{gate}, data0[]{0, value}, inst = 42;
+    uint descriptor[4]{}, payload[]{42, 1};
+    // Constant evaluation rejects even one dereference on a skipped lane.
+    bool skip = as_type<float>(value) < 0;
+    auto b28 = skip ? nullptr : descriptor;
+    auto b0 = skip ? nullptr : payload;
     uint2 shapes[]{{1, 2}};
 """ + body[0].split('return float4')[0] + 'return ' + body[1] + ';}\n'
         for gate, replacement in [(0, 1), (0x80000000, 1), (0x3f800000, 42)]:
