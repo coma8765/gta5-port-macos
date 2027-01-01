@@ -123,21 +123,14 @@ inline uint64_t program(const Entry& entry, uint32_t lo) {
     return (uint64_t(get(sh,low))<<8) | (uint64_t(get(sh,high)&255)<<40);
 }
 
-inline size_t handoff(const Allocation& front) {
-    const auto& words = front.words;
-    require(!get(front.entry.image,72), "unsupported front constants");
-    std::string_view bytes(reinterpret_cast<const char*>(words.data()),words.size()*4);
-    auto trailer = bytes.size() < 24 ? bytes.npos : bytes.rfind("barefoot",bytes.size()-24);
-    require(trailer != bytes.npos, "missing front trailer");
-    uint32_t extent;
-    std::memcpy(&extent,bytes.data()+trailer+20,4);
-    require(extent && !(extent%4) && extent <= trailer, "invalid front executable extent");
+inline RdnaProgram decode_handoff(std::span<const uint32_t> words, size_t extent) {
+    require(extent && !(extent%4) && extent <= words.size_bytes(), "invalid front executable extent");
     size_t end = extent/4;
     while (end && words[end-1] == 0xbf9f0000) --end;
     require(end > 1 && (words[end-1] == 0xbefd2106 || words[end-1] == 0xbe802006),
             "missing S6 handoff");
     // A literal can look like the terminal transfer. Decode from PC zero.
-    const auto decoded = DecodeRdnaFrontProgram(std::span(words).first(end));
+    auto decoded = DecodeRdnaFrontProgram(words.first(end));
     require(decoded.code.size() == end, "mismatched S6 handoff");
     auto clobbers = [](const RdnaOperand& dst, unsigned width) {
         return dst.kind == RdnaOperandKind::ScalarRegister && dst.reg < 8 && dst.reg+width > 6;
@@ -150,7 +143,19 @@ inline size_t handoff(const Allocation& front) {
                 (!IsDirectBranchOpcode(i.op) || i.branchTarget <= (end-1)*4),
                 "unsupported front control flow");
     }
-    return end-1;
+    return decoded;
+}
+
+inline size_t handoff(const Allocation& front) {
+    const auto& words = front.words;
+    require(!get(front.entry.image,72), "unsupported front constants");
+    std::string_view bytes(reinterpret_cast<const char*>(words.data()),words.size()*4);
+    auto trailer = bytes.size() < 24 ? bytes.npos : bytes.rfind("barefoot",bytes.size()-24);
+    require(trailer != bytes.npos, "missing front trailer");
+    uint32_t extent;
+    std::memcpy(&extent,bytes.data()+trailer+20,4);
+    require(extent && !(extent%4) && extent <= trailer, "invalid front executable extent");
+    return decode_handoff(words,extent).code.size()-1;
 }
 
 inline size_t control_flow(std::span<const uint32_t> words, size_t offset) {
