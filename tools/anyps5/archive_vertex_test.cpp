@@ -2805,6 +2805,49 @@ int main() try {
     constexpr Word exec4 = 0x8584807e, choose9 = 0xd5010009;
     constexpr Word args4 = 261u | (264u << 9) | (4u << 18);
     {
+        // Save PARAM0, then replace v7 with rsqrt(v8) and select it or
+        // the vertex id using s4:5 after VCC and SCC have been reused.
+        constexpr Word rsq = 0x7e0e5d08, pick7 = 261u | (263u << 9) | (4u << 18);
+        for (Word input : {0u,0x80000000u}) {
+            const auto text = translate(after_position({0xf8000203,0x0709,init_lo,input,
+                equal_lo,rsq,exec4,lo,choose9,pick7,0xf8000213,0x0709}));
+            unsigned lhs, rhs, bits;
+            const auto source = text.find("uint r4 = ");
+            const auto at = text.find("uint r6 = ");
+            if (source == std::string::npos || at == std::string::npos ||
+                std::sscanf(text.c_str()+source,"uint r4 = %uu;", &bits) != 1 ||
+                std::sscanf(text.c_str()+at,"uint r6 = %uu | %uu;", &lhs,&rhs) != 2 ||
+                (lhs | rhs) != input ||
+                !text.contains("r7 = as_type<uint>(rsqrt(as_type<float>(r4)));") ||
+                !text.contains("r9 = (0u == r6) ? r7 : id;") ||
+                !text.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+                !text.contains("float4(as_type<float>(r5), as_type<float>(r3), 0.0f, 0.0f), "
+                               "float4(as_type<float>(r9), as_type<float>(r7)"))
+                throw std::runtime_error("wrong reciprocal square root, predicate or saved export");
+            const Word mask = (lhs | rhs) == 0 ? ~0u : 0u;
+            const Word root = std::bit_cast<Word>(1.0f / std::sqrt(std::bit_cast<float>(bits)));
+            if (((root & mask) | (13u & ~mask)) != (input ? 13u : 0x3f800000u))
+                throw std::runtime_error("wrong EXEC selection across reciprocal square root");
+        }
+        reject_at(after_position({rsq,exec4}),24);
+        reject_at(after_position({lo,equal_lo,0x88068080,rsq,exec4}),27);
+        reject_at(after_position({lo,equal_lo,0x7e0e5c6a,exec4}),26); // scalar source
+        reject_at(after_position({lo,equal_lo,0x7e0e6708,exec4}),26); // sqrt
+        reject(after_position({lo,equal_lo,0x7e0e5cf9,0x00260608,exec4}),25,0); // SDWA ABS
+        for (Word change : {1u,0x100u,0x10000u})
+            reject_at(after_position({lo,equal_lo,rsq,exec4 ^ change}),26);
+        for (Word half : {4u,5u})
+            reject_at(after_position({lo,equal_lo,rsq,exec4,0x88008180 | (half << 16),
+                                      choose9,pick7}),28);
+        reject_at(after_position({load,offset,lo,equal_lo,rsq,exec4,wait}),28);
+        reject_at(after_position({load_lo,offset,equal_lo,rsq,exec4,wait}),25);
+        (void)translate(after_position({load_lo,offset,wait,equal_lo,rsq,exec4}));
+        reject_at(after_position({xy,args,lo,equal_lo,rsq,exec4,vmwait}),27);
+        reject_at(after_position({xy,args,lo,equal_lo,0x7e105d07,exec4,vmwait}),27); // pending dst
+        reject_at(after_position({xy,args,0xbf8cff0f,lo,equal_lo,rsq,exec4,vmwait}),28);
+        (void)translate(after_position({xy,args,vmwait,lo,equal_lo,rsq,exec4}));
+    }
+    {
         constexpr Word exec_vcc = 0x85ea807e, args_vcc = 261u | (264u << 9) | (106u << 18);
         const Word high = bfm(107,3,2);
         // Compare the independent low word. BFM writes a nonzero mask
