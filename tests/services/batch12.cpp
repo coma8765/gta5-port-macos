@@ -162,6 +162,67 @@ void finalize_callbacks() {
     check(!start(run(service), code+5) && !h.active() && !cxx.take_exit()->takes_argument);
 }
 
+// Alternate two paused searches on distinct stacks. No admitted owner here:
+// even an exact live body must execute, including later changes and faults.
+void search_fallback(bool specialize) {
+    auto engine = cpu::unicorn();
+    auto& e = *engine;
+    e.map(code, 4096, 5);
+    e.map(data, 4096, 6);
+    e.write(code, std::array<uint8_t, 6>{0xe8,59,0,0,0,0xcc});
+    e.write(service, std::array<uint8_t, 2>{0xcc,0xc3});
+    e.write(compare, services::ascending_u32_key);
+    ScopedBsearch h;
+    h.install(e, stub);
+    loader::Mapping image{};
+    image.bias = code;
+    image.module.segments = {{0, 0, 4096, 4096, 5}};
+    auto put = [&](uint64_t at, uint32_t v) { e.write(at, std::bit_cast<std::array<uint8_t,4>>(v)); };
+    for (unsigned i = 0; i < 3; ++i) put(array + i * 5, i + 1);
+    put(key, 1);
+    put(key + 4, 3);
+    auto run = [&](unsigned t) {
+        return e.run(t, 64, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    };
+    auto start = [&](uint64_t sp, uint64_t k, uint64_t base) {
+        auto t = e.create({.rip=code, .rsp=sp, .rdi=k, .rsi=base, .rdx=3, .rcx=5, .r8=compare});
+        auto x = run(t);
+        check(x.reason == cpu::Reason::service && x.trap_pc == service);
+        auto begin = [&](auto r) {
+            return h.begin(e, t, r, code + 5, data, top, stub, std::span(&image, 1), specialize);
+        };
+        auto overflow = x.state;
+        overflow.rsi = UINT64_MAX - 13;
+        rejects("invalid_bsearch_range", [&] { begin(overflow); });
+        check(!begin(x.state) && h.active(t));
+        return t;
+    };
+    auto step = [&](unsigned t, uint64_t k, unsigned i, bool done) {
+        auto x = run(t);
+        check(x.reason == cpu::Reason::service && x.trap_pc == h.stop(stub));
+        check(x.state.rdi == k && x.state.rsi == array + i * 5);
+        check(h.resume(e, t, x.state, data, top) == done);
+        if (done) {
+            auto end = run(t);
+            check(end.trap_pc == code + 5 && end.state.rax == array + i * 5);
+        }
+    };
+    auto a = start(top, key, array);
+    auto b = start(top - 256, key + 4, array);
+    step(a, key, 1, false);
+    step(b, key + 4, 1, false);
+    step(b, key + 4, 2, true);
+    step(a, key, 0, true);
+    check(!h.active());
+    // Replace the same entry with a comparator that always reports a hit.
+    e.write(compare, std::array<uint8_t,3>{0x31,0xc0,0xc3});
+    step(start(top, key, array), key, 1, true);
+    e.write(compare, services::ascending_u32_key);
+    // Both addresses inaccessible. The first load must fault on the key.
+    auto fault = run(start(top, top, top + 16));
+    check(fault.reason == cpu::Reason::fault && fault.fault_address == top);
+}
+
 void search(bool library) {
     auto engine = cpu::unicorn();
     auto& e = *engine;
@@ -808,6 +869,8 @@ void math() {
 int main() try {
     guest_backtrace();
     finalize_callbacks();
+    search_fallback(false);
+    search_fallback(true);
     search(false);
     search(true);
     spilled_comparators();
