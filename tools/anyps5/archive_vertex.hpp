@@ -14,6 +14,7 @@
 #include "archive_vertex_vcc_indirect.hpp"
 #include "archive_vertex_vcc_arms.hpp"
 #include "archive_vertex_join_descriptor.hpp"
+#include "archive_vertex_join_pair.hpp"
 #include "archive_vertex_vcc_fields.hpp"
 #include "archive_vertex_counter_request.hpp"
 #include "archive_alu.hpp"
@@ -287,6 +288,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     ScalarMemory sm(8);
     const RdnaInstruction* wide_compare = nullptr;
     VertexJoinDescriptor joined_descriptor;
+    VertexJoinPair joined_pair;
     VertexExecWide::Views mandatory_views;
     std::bitset<32> mandatory_xy;
     std::vector<unsigned> unconditional_reads, unconditional_xyz;
@@ -1902,9 +1904,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             if (guarded_reload) {
                 auto& arm = guards.back();
                 if (arm.reload) {
-                    if (arm.reload->descriptor == VertexJoinDescriptor::deferred)
-                        unsupported("guarded VCC payload requires unconditional x2 coverage");
-                    arm.reload->load_pair(i,stage.reads,unconditional_reads,state,guards,check);
+                    if (arm.reload->descriptor == VertexJoinDescriptor::deferred) {
+                        if (!state.linked_pairs())
+                            unsupported("guarded VCC payload requires unconditional x2 coverage");
+                        joined_pair.issue(i,*arm.reload,guards,joined_descriptor,check);
+                    } else arm.reload->load_pair(i,stage.reads,unconditional_reads,state,guards,check);
                     arm.clobbers_vcc = true;
                     save(106,{});
                     save(107,{});
@@ -2083,7 +2087,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             if (guarded_reload) {
                 auto& reload = *guards.back().reload;
-                const auto buffer = VertexJoinDescriptor::buffer(reload,stage.reads,check);
+                const auto buffer = joined_pair.buffer(reload,stage.reads,check);
                 auto active = "(" + guards.back().mask.condition + ")";
                 if (guards.size() == 2) active = "(" + guards.front().mask.condition + ") && " + active;
                 // A wider backing read still retires only the two VCC words.
@@ -2386,6 +2390,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                                  std::to_string(required_prefix->load_pc));
     check(!joined_descriptor.issue || joined_descriptor.retired);
     check(phase == finished && !pending && vm.issued == vm.retired);
+    joined_pair.resolve(state,joined_descriptor,stage.reads,unconditional_reads,msl,check);
     vm.textures(stage,params_msl);
     vm.buffers(stage,params_msl,msl,check);
     std::string source = "#include <metal_stdlib>\nusing namespace metal;\n";
