@@ -119,6 +119,53 @@ void directory_runs(const Tree& tree, const fs::path& app) {
     check(!open_directory_run(other, "part", 1) && other.read("part", 0, 1) == Bytes{'x'});
 }
 
+void split_libraries(const Tree& tree, const fs::path& app, const fs::path& source) {
+    for (std::string dir : {"Media/Modules", "Media/Plugins"}) {
+        fs::create_directories(app/dir/"nested");
+        fs::create_directories(source/dir/"nested");
+        const auto path = dir + "/test.prx";
+        std::ofstream(app/path) << "asset";
+        std::ofstream(source/path) << "elf";
+        std::ofstream(app/dir/"only.prx") << "a";
+        std::ofstream(source/dir/"private.prx") << "p";
+        for (auto name : {"data.bin", "other.sprx", "nested/child.prx", "case.prx"})
+            std::ofstream(app/dir/name) << "a";
+        for (auto name : {"data.bin", "other.sprx", "nested/child.prx", "Case.prx"})
+            std::ofstream(source/dir/name) << "s";
+
+        auto entries = tree.list(dir);
+        auto entry = std::ranges::find(entries, "test.prx", &Entry::name);
+        check(entries.size() == 6 && entry != entries.end() && entry->size == 3);
+        auto item = tree.stat(path);
+        check(item && !item->directory && item->size == 3 && tree.read(path, 1, 2) == Bytes{'l', 'f'});
+        check(read_snapshot(tree, path, 3) == Bytes{'e', 'l', 'f'});
+        check(!tree.stat(dir + "/private.prx") && !tree.stat(dir + "/Case.prx"));
+        for (auto name : {"only.prx", "data.bin", "other.sprx", "nested/child.prx", "case.prx"})
+            check(tree.read(dir + "/" + name, 0, 1) == Bytes{'a'});
+
+        // A same-size change of selection must still invalidate a pinned read.
+        std::ofstream(app/path) << "app";
+        expect_error("source_changed", [&] {
+            read_snapshot(tree, path, 3, [&](size_t) { fs::remove(source/path); });
+        });
+        check(read_snapshot(tree, path, 3) == Bytes{'a', 'p', 'p'});
+        expect_error("source_changed", [&] {
+            read_snapshot(tree, path, 3, [&](size_t) { std::ofstream(source/path) << "elf"; });
+        });
+
+        fs::remove(source/path);
+        fs::create_symlink(app/path, source/path);
+        expect_error("not_regular_file", [&] { tree.stat(path); });
+        expect_error("not_regular_file", [&] { tree.list(dir); });
+        fs::remove(source/path);
+        fs::create_directory(source/path);
+        expect_error("not_regular_file", [&] { tree.read(path, 0, 1); });
+        fs::rename(source/dir, source/(dir + ".saved"));
+        fs::create_directory_symlink(app/dir, source/dir);
+        expect_error("not_regular_file", [&] { tree.stat(path); });
+    }
+}
+
 void generated() {
     auto pattern = (fs::temp_directory_path() / "split-XXXXXX").string();
     check(mkdtemp(pattern.data()));
@@ -143,6 +190,7 @@ void generated() {
     verify(root);
     auto tree = open_tree(root);
     directory_runs(*tree, app);
+    split_libraries(*tree, app, source);
     using Params = std::array<uint32_t, 4>;
     check(describe(*tree).user_defined_params == Params{});
     auto params = [&](std::string_view json) {

@@ -9,17 +9,23 @@ counts and failures.
 
 ## Generated controls
 
-Use Python 3.10+ and Capstone 5.0.7. From the repository root run
+Use Python 3.10+ and Capstone 5.0.7. Set `BUILD` to the absolute path of
+the [static Release build](STATIC_COMPILATION_ARCHITECTURE.md#selection-and-launch).
+From the repository root run
 
 ```sh
 python3 -B -m unittest discover -s tools -p 'test_arm_reference*.py'
 python3 -B tools/test_arm_replay.py
-ctest --test-dir "$BUILD" -R 'cpu.arm_(reference|replay)|runtime.(native_checkpoint_graphics|scoped_entry)' --output-on-failure
+cmake --build "$BUILD" --target ps5_live ps5run ps5_native_text scoped_validation_fixture gpu_replay scoped_entry_test
+ctest --test-dir "$BUILD" --no-tests=error --output-on-failure \
+  -R '^(cpu[.]arm_(reference_(static|graph|resume)|replay)|runtime[.](native_checkpoint_graphics|scoped_entry))$'
 ```
 
 The Python tests generate their own instructions, tables and diagnostic
-records. The graphics integration test also needs a built static Release
-configuration and exercises the real stop on a synthetic guest.
+records. Expect four [CPU checks](../../src/cpu/targets.cmake#L472-L479)
+and two runtime tests. The [graphics integration test](../../tests/runtime/native_checkpoint.py)
+uses the static helper to exercise the real checkpoint stop on a synthetic
+guest. A missing or skipped test leaves its coverage unverified.
 
 ## Static comparison
 

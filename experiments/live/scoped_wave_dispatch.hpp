@@ -87,22 +87,32 @@ inline void stage_chain_dispatch(const gpu::SubmissionCapture& capture,
         if (state.offset > words.size() || words.size() - state.offset < 5)
             throw std::runtime_error("invalid_scoped_wave_dispatch");
         const auto p = words.subspan(state.offset, 5);
-        // One Wave64 per group. Require XYZ group IDs directly after user
+        // One Wave64 per group. Pack enabled group IDs directly after user
         // data, no scratch, LDS, extra ABI fields or partial local groups.
         const auto count = (state.resource2 >> 1) & 31u;
         const auto components = 1 + ((state.resource2 >> 11) & 3u);
-        if (p[0] != 0xc0031500 || p[4] != 0x41 || !program.resource1 ||
+        const auto ids = state.resource2 & 0x380u;
+        if (p[0] != 0xc0031500 || (p[4] != 0x41 && p[4] != 0x61) || !program.resource1 ||
+            (ids != 0x80 && ids != 0x380) ||
             (*program.resource1 & 0x33000u) || components > 3 ||
-            state.resource2 != ((count << 1) | 0x380u | ((components-1) << 11)) ||
+            state.resource2 != ((count << 1) | ids | ((components-1) << 11)) ||
             count > state.user.size() ||
             !std::all_of(state.present.begin(), state.present.begin()+count, [](bool present) { return present; }))
             throw std::runtime_error("unsupported_scoped_wave_abi");
+        // AnyPS5 Dispatch.cpp:241. Thread dimensions can only be reduced
+        // to complete groups here. Partial waves require a different mask.
+        std::array<uint32_t,3> grid{p[1],p[2],p[3]};
         size_t groups = 1, lanes = 1;
         for (unsigned i = 0; i < 3; ++i) {
-            if (!p[i+1] || p[i+1] > 4096 / groups ||
-                !state.threads[i] || state.threads[i] > 64 / lanes)
+            if (!state.threads[i] || state.threads[i] > 64 / lanes)
                 throw std::runtime_error("invalid_scoped_wave_grid");
-            groups *= p[i+1];
+            if (p[4] == 0x61) {
+                if (grid[i] % state.threads[i]) throw std::runtime_error("invalid_scoped_wave_grid");
+                grid[i] /= state.threads[i];
+            }
+            if (!grid[i] || grid[i] > 4096 / groups)
+                throw std::runtime_error("invalid_scoped_wave_grid");
+            groups *= grid[i];
             lanes *= state.threads[i];
         }
         if (lanes != 64) throw std::runtime_error("invalid_scoped_wave_grid");
@@ -110,7 +120,7 @@ inline void stage_chain_dispatch(const gpu::SubmissionCapture& capture,
         if (!std::equal(code.begin(), code.begin() + std::min(code.size(), state.code.size()), state.code.begin()))
             throw std::runtime_error("invalid_scoped_wave_code");
         ScopedWaveCache::Key key{program.lo,program.hi,*program.resource1,state.resource2,
-            state.threads,{p[1],p[2],p[3]},fp_control,std::move(code)};
+            state.threads,grid,fp_control,std::move(code)};
         std::array<uint32_t,16> user{};
         std::copy_n(state.user.begin(),count,user.begin());
         if (cache) {
@@ -143,18 +153,24 @@ inline void stage_chain_dispatch(const gpu::SubmissionCapture& capture,
                          uint32_t mask, std::span<uint32_t> data) {
             memory.image(store, descriptor, coords, mask, data);
         };
+        auto buffer = [&](auto descriptor, uint32_t index, const auto& data) {
+            memory.store_buffer(descriptor,index,data);
+        };
+        const unsigned group_ids = ids == 0x80 ? 1 : 3;
         std::array<uint32_t,19> initial{};
         std::copy_n(state.user.begin(), count, initial.begin());
-        for (uint32_t z = 0; z < p[3]; ++z)
-            for (uint32_t y = 0; y < p[2]; ++y)
-                for (uint32_t x = 0; x < p[1]; ++x) {
+        for (uint32_t z = 0; z < grid[2]; ++z)
+            for (uint32_t y = 0; y < grid[1]; ++y)
+                for (uint32_t x = 0; x < grid[0]; ++x) {
                     initial[count] = x;
                     initial[count+1] = y;
                     initial[count+2] = z;
-                    wave.run(std::span(initial).first(count + 3), state.threads, components, scalar, image, memory.provenance());
+                    wave.run(std::span(initial).first(count + group_ids), state.threads, components,
+                             scalar, image, memory.provenance(), group_ids, buffer);
                 }
         memory.stage();
-        if (cache) cache->saved.emplace(std::move(key),user,std::move(memory).save());
+        // The image replay snapshot does not describe buffer writes.
+        if (cache && !memory.has_buffer()) cache->saved.emplace(std::move(key),user,std::move(memory).save());
     } catch (...) {
         memory.diagnose(capture.sequence);
         throw;

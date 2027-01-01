@@ -63,15 +63,16 @@ def check(timed, explicit=False):
 def check_dispatch(lines, records, detailed):
     stats = [list(map(int, line.split()[1:])) for line in lines if line.startswith(b'ARM_DISPATCH ')]
     events = [line.split()[1:] for line in lines if line.startswith(b'ARM_DISPATCH_TRACE ')]
+    transfers = [list(map(int, line.split()[1:])) for line in lines if line.startswith(b'ARM_TRANSFERS ')]
     enabled = detailed and '--dispatch-stats' in sys.argv
     if not enabled:
-        assert not events and not stats
+        assert not events and not stats and not transfers
     fex = [list(map(int, line.split()[1:])) for line in lines if line.startswith(b'FEX_FRAME ')]
     assert [r[0] for r in fex] == [r[0] for r in records]
     if enabled:
         sys.path.append(str(Path(__file__).resolve().parents[2] / 'tools'))
         from arm_runtime_criteria import trace_counts
-        assert len(stats) == len(events) == len(records)
+        assert len(stats) == len(events) == len(transfers) == len(records)
     fully_native = {1: 320*13, 3: 320*13, 7: 8, 8: 0}
     previous = (0, 0, 0, 0)
     for i, (arm, checked) in enumerate(zip(records, fex)):
@@ -88,8 +89,15 @@ def check_dispatch(lines, records, detailed):
             assert (seq, *stats[i][5:]) == trace and stats[i][0] == seq
             assert (trace[2], trace[3], trace[6]) == (entries, calls, reference)
     if enabled:
-        # Six blocks per trip, one outer entry and a final miss at INT3.
-        assert stats[0][1:] == stats[2][1:] == [0, 320*6-1, 0, 1, 1, 1, 0, 0, 0, 0]
+        # Both the admitted owner (O) and adapter (D) can enter once.
+        # Only adapter entries contribute to ARM_DISPATCH.outer.
+        def with_owner(i):
+            counters = stats[i][1:]
+            counters[4] += events[i][1].count(b'O')
+            return counters
+        assert with_owner(0) == with_owner(2) == [0, 320*6-1, 0, 1, 1, 1, 0, 0, 0, 0]
+        assert transfers[0][1:] == transfers[2][1:] == [0, 0, 320*6-1, 0, 0, 0, 0, 0, 0]
+        assert transfers[5][4] == 1  # Live RET to uncompiled text, unlike INT3.
         assert stats[1][6] == 0 and stats[1][7] > 0  # mismatched generation
         # Faulting accesses produce empty calls. Successful data refills
         # on this frame must retry, even when the first attempt retired work.
@@ -98,7 +106,7 @@ def check_dispatch(lines, records, detailed):
         if refills:
             assert stats[4][8] >= refills[4] - refills[3]
         assert stats[5][4] == 1 and stats[5][7] > 0  # uncompiled destination
-        assert stats[6][3:7] == [1, 1, 1, 1]  # redirected RET, then INT3
+        assert with_owner(6)[2:6] == [1, 1, 1, 1]  # redirected RET, then INT3
 
 
 if __name__ == '__main__':

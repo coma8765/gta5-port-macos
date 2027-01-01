@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native
 import arm_prebuild
 from arm_prebuild import ImageUnits
+import native_graph
 import native_warm
 
 
@@ -126,6 +127,75 @@ class Startup(unittest.TestCase):
         def definitions(text):
             return re.findall(r'PS5_ARM_BLOCK void ((?:b|ordinary|graph)\d+)\(Machine& m\)', text)
         self.assertCountEqual(definitions(single), [fn for part in parts for fn in definitions(part)])
+
+    def test_one_continuation_walk_per_static_image(self):
+        # Two calls share a callee. Its nested call enters a loop with a RET exit.
+        main = self.root / 'main'
+        main.write_bytes(bytes.fromhex('e806000000 e801000000 c3 e801000000 c3 75fe c3'))
+        seeds = self.root / 'seeds'
+        seeds.write_text('elf none\n')
+
+        def chain(depth):
+            return bytes.fromhex('e801000000 c3 ' + 'eb00 ' * (depth-1) + 'c3')
+
+        def generate(name):
+            root = self.root / name
+            root.mkdir()
+            callbacks, tables = root / 'callbacks', root / 'tables'
+            callbacks.touch()
+            tables.touch()
+            libraries = []
+            for base, code in ((8192, chain(64)), (12288, chain(65)), (16384, b'\xc3'), (20480, b'\x0f\x0b')):
+                rx = root / f'{base}.rx'
+                rx.write_bytes(code)
+                libraries.append(arm_prebuild.Library(base, base, 'a'*64, rx, callbacks, tables, seeds))
+            report = io.StringIO()
+            with contextlib.redirect_stderr(report):
+                arm_prebuild.generate_images(root / 'program.hpp', main, 4096, 4096, False, (), {}, libraries)
+            files = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+            return files, report.getvalue()
+
+        # Recreate the previous independent walk via the direct emitter API.
+        emit = arm_native.emit
+
+        def rebuild(*args, **kwargs):
+            kwargs.pop('shortcuts', None)
+            return emit(*args, **kwargs)
+
+        with patch.object(arm_native, 'emit', wraps=rebuild) as original:
+            reference = generate('reference')
+        with patch.object(arm_native, 'continuations', wraps=arm_native.continuations) as builds, \
+                patch.object(native_graph, 'select_static', wraps=native_graph.select_static) as selected, \
+                patch.object(arm_native, 'emit', wraps=emit) as emitted:
+            result = generate('shared')
+        self.assertEqual(result, reference)
+        expected = [{0x1010: {0x1005, 0x100a}, 0x1013: {0x1010}}, {0x2084: {0x2005}}, {}, {}, {}]
+        self.assertEqual(builds.call_count, len(expected))
+        for build, plan, before, after, targets in zip(
+                builds.call_args_list, selected.call_args_list, original.call_args_list,
+                emitted.call_args_list, expected, strict=True):
+            self.assertIs(build.args[0], plan.args[0])
+            self.assertIs(plan.args[2], after.kwargs['shortcuts'])
+            self.assertEqual(plan.args[2], targets)
+            self.assertEqual(before.args[4], after.args[4])  # Graph roots, nodes and ordered edges.
+
+    def test_supplied_continuations_still_require_validated_spans(self):
+        inventory = arm_native.inventory([dict(pc=4096, hex='c3', retired=1)], 1)
+        with self.assertRaisesRegex(ValueError, 'unvalidated return continuation'):
+            list(arm_native.emit(*inventory, shortcuts={4096: {4097}}))
+
+    def test_trace_continuations_use_final_inventory(self):
+        # Startup supplies both the callee and the continuation of the ranked CALL.
+        self.evidence([(4096, 1, 'e801000000'), (4101, 1, 'c3'), (4102, 1, 'c3')])
+        trace = self.root / 'trace'
+        trace.write_bytes(b''.join(pc.to_bytes(8, 'little') for pc in [4096, 4102, 4101, 0]*3))
+        for flag in ('--graph-trace', '--region-trace'):
+            with self.subTest(flag=flag), patch.object(arm_native, 'continuations',
+                                                      wraps=arm_native.continuations) as builds:
+                header = self.cli(*self.extended, flag, trace)
+                builds.assert_called_once()
+                self.assertIn('target == 0x1005ULL', header)
+                self.assertIn('!m.memory.text(target)', header)
 
     def test_static_owner_from_bytes_only(self):
         # Conditional branch, fallthrough, join and return. Skip trailing data.
@@ -603,7 +673,7 @@ class Startup(unittest.TestCase):
         self.assertEqual(entries(header), {4093, 4100, 4101})
         self.assertIn('bridge_4094[] = {144,232,1,0,0,0};', header)
         self.assertIn('m.enter(0xffeULL, 6, 2)', header)
-        self.assertIn('8, 0x1004ULL)) return m.refuse(0xfffULL, budget - 1)', header)
+        self.assertRegex(header, r'm\.write<8>\([^\n]+, 0x1004ULL\)\) return m\.refuse\(0xfffULL, budget - 1\)')
         self.assertIn('m.commit(0x1005ULL, budget - 2)', header)
         self.assertIn('return b4101(m)', header)
         # A missing, incomplete or overlapping publication invalidates the

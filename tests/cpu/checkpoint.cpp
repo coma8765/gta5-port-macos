@@ -134,6 +134,19 @@ int main(int argc, char** argv) try {
         catch (const std::runtime_error& e) { require(e.what() == reason); return; }
         throw std::runtime_error("checkpoint_limit_not_enforced");
     };
+    if (cpu::fexcore_primary_available()) {
+        auto aliased = cpu::fexcore();
+        aliased->map_gpu_only(device,page);
+        aliased->write(device,left);
+        require(aliased->map_gpu_alias(device+page,device,page));
+        rejects("unsupported_checkpoint_engine_state", [&] {
+            checkpoint::Archive{}.save(trial.c_str(), {}, [&](auto& ar) { aliased->checkpoint_state(ar); });
+        });
+        Page bytes;
+        aliased->read(device+page,bytes);
+        require(bytes == left && !std::ifstream(trial));
+        require(aliased->unmap_gpu_aliases(std::array{device,device+page},page));
+    }
     if (fex) {
         check_device(*restored);
         restored->protect_data(device, page, 6);

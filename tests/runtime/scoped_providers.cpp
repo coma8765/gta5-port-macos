@@ -366,10 +366,12 @@ void pad_lifecycle(cpu::Engine& engine) {
           call(mode, 1, 1) == inactive, "Pad inactive state");
     stops("pad_not_initialized", [&] { call(services::pad_open_nid, user); });
     check(!call(services::pad_init_nid) && call(close_pad, 1) == bad_handle, "Pad initial handle");
-    stops("pad_already_initialized", [&] { call(services::pad_init_nid); });
+    check(!call(services::pad_init_nid) && call(close_pad, 1) == bad_handle, "Pad repeated init");
     stops("unsupported_pad_configuration", [&] { call(services::pad_open_nid, 1); });
+    stops("unsupported_pad_configuration", [&] { call(services::pad_open_nid, 1, 2); });
+    stops("unsupported_pad_configuration", [&] { call(services::pad_open_nid, user, 3); });
     check(call(services::pad_open_nid, user) == 1, "Pad virtual user");
-    stops("pad_already_open", [&] { call(services::pad_open_nid, user); });
+    check(call(services::pad_open_nid, user) == 0x80920004, "Pad duplicate open");
     check(call(state, 2, out) == bad_handle && load<Sample>(engine, out) == neutral &&
           call(state, 1, out + 1) == invalid && call(state, 1, text) == invalid &&
           load<Sample>(engine, out) == neutral, "Pad default state and checked copy");
@@ -409,7 +411,7 @@ void pad_lifecycle(cpu::Engine& engine) {
           !call(mode, 1, 1) && !call(mode, 1, 5) && call(mode, 1, 6) == invalid &&
           call(orient, 2) == bad_handle && !call(orient, 1), "Pad vibration and orientation");
     check(!call(close_pad, 1) && !call(close_pad, 1) && !call(orient, 1) &&
-          call(services::pad_open_nid, user) == 1, "Pad known handle and reopen");
+          !call(services::pad_init_nid) && call(services::pad_open_nid, user) == 1, "Pad known handle and reopen");
     stops("unsupported_pad_call", [&] { call("306mCg0ibh8"); });
     engine.write(out, original);
 }
@@ -748,10 +750,20 @@ int main() try {
     };
     core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}},
                services::udivti3_nid);
+    for (auto nid : {"-hn1tcVHq5Q", "W6SiVSiCDtI", "mfHdJTIvhuo", "k04jLXu3+Ic", "sMko2YZqDNQ", "MTnuKt7HiN0"})
+        core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}}, nid);
+    for (auto nid : {"vkuuLfhnSZI", "lX+4FNUklF0"})
+        core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}}, nid);
     for (auto nid : {services::worker_nids.back(), services::assert_failure.nid, services::cpp_error.nid})
         core_offer({"libc.prx", "libc", "libc", 0x101, 1, 0x209, NativeStartup::stateless, {}}, nid);
     core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},
                services::scoped_clock_gettime_nid);
+    core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               services::network_posix_nids[2]);
+    core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               "NH6xARDOVv8");
+    core_offer({"libkernel.prx", "libkernel", "libkernel", 0x101, 1, 0x209, NativeStartup::stateless, {}},
+               "04AjkP0jO9U");
     core_offer({"libkernel.prx", "libkernel", "libScePosix", 0x101, 1, 0x209, NativeStartup::stateless, {}},
                services::posix_io_nids[1]);
     core_offer({"libSceSystemService.prx", "libSceSystemService", "libSceSystemService", 0x101, 1, 0x209, NativeStartup::stateless, {}},
@@ -837,8 +849,55 @@ int main() try {
             check(services::scoped_posix::operation(alias.kernel) == alias.posix, "kernel pthread alias");
         }
         check_trap(scoped_usleep_nid);
+        check_trap(services::network_posix_nids[2]);
+        check(std::ranges::none_of(dep->exports, [](const auto& e) {
+            return e.nid == services::network_posix_nids[0];
+        }), "unrelated POSIX export on kernel");
         const auto posix = std::ranges::find(actual.native_dependencies, "libScePosix", &NativeDependency::library);
         check(posix != actual.native_dependencies.end() && posix->dependency == "libkernel.prx", "POSIX worker library");
+        const auto unity = std::ranges::find(actual.native_dependencies, "libkernel_unity", &NativeDependency::library);
+        check(unity != actual.native_dependencies.end() && unity->dependency == "libkernel.prx" &&
+              unity->module == "libkernel" && unity->abi == 0x209 && unity->module_bits == 0x101 &&
+              unity->library_bits == 1 && unity->startup == NativeStartup::stateless &&
+              unity->exports.size() == 2 && unity->exports.front().nid == "WkwEd3N7w0Y" &&
+              unity->exports.front().address == scoped_services + 0x372 &&
+              locations.insert(unity->exports.front().address).second, "missing qualified exception install");
+        check(unity->exports.back().nid == "il03nluKfMk" &&
+              unity->exports.back().address == scoped_services + 0x374 &&
+              locations.insert(unity->exports.back().address).second, "missing qualified exception raise");
+        for (const auto& d : actual.native_dependencies)
+            if (&d != &*unity)
+                for (auto nid : {"WkwEd3N7w0Y", "il03nluKfMk"})
+                    check(!std::ranges::count(d.exports, nid, &NativeExport::nid), "leaked exception offer");
+        services::ScopedExceptions handlers, restored;
+        auto unexpected = [](auto) { throw std::runtime_error("unexpected delivery"); };
+        check(handlers.raise(11, true, unexpected) == 0x80020016 &&
+              handlers.raise(1, false, unexpected) == 0x80020016 &&
+              handlers.raise(30, false, unexpected) == 0x80020003, "invalid signal or target");
+        stops("missing_guest_signal_handler", [&] { handlers.raise(30, true, unexpected); });
+        auto executable = [](uint64_t at) { return at == text || at == text + 4; };
+        for (auto signal : {1u, 4u, 8u, 10u, 11u, 30u}) {
+            check(handlers.install(signal, 0, executable) == 0x80020016 &&
+                  handlers.install(signal, slots, executable) == 0x80020016 &&
+                  !handlers.install(signal, text, executable) &&
+                  handlers.install(signal, text + 4, executable) == 0x80020023, "guest exception handler");
+        }
+        for (auto signal : {0u, 2u, 9u, 31u, UINT32_MAX})
+            check(handlers.install(signal, text, executable) == 0x80020016, "invalid guest signal");
+        check(!restored.install(30, text + 4, executable), "leaked guest handler");
+        auto save = [&](const auto& fields) {
+            check(std::ranges::all_of(fields, [](auto at) { return at == text; }), "replaced guest handler");
+            auto load = [&](auto& output) { output = fields; };
+            stops("checkpoint_exception_handler", [&] {
+                restored.checkpoint(load, [](auto) { return false; });
+            });
+            restored.checkpoint(load, executable);
+        };
+        handlers.checkpoint(save, executable);
+        uint64_t raised{};
+        check(!restored.raise(30, true, [&](uint64_t target) { raised = target; }) && raised == text,
+              "restored exception handler target");
+        check(restored.install(1, text, executable) == 0x80020023, "missing restored handler");
         auto binding = [&](bool kernel, std::string_view nid, uint64_t address) {
             const auto& entries = (kernel ? dep : posix)->exports;
             const auto& other = (kernel ? posix : dep)->exports;
@@ -897,6 +956,21 @@ int main() try {
     for (size_t i=0; i<extended_imports.size(); ++i) {
         const auto& ext = extended_imports[i];
         const auto pc = extended_first + 2*i;
+        if (ext.nid == "3cUUypQzMiI") {
+            loader::Plan throws;
+            auto& bound = throws.bindings.emplace_back();
+            bound.symbol = "vkuuLfhnSZI#A#B";
+            bound.required.module = "libc.prx";
+            bound.required.kind = loader::SymbolKind::function;
+            bound.value = bound.selected.emplace().address = scoped_services + 0x118;
+            bound.decision = loader::BindingDecision::bound;
+            check(extended_terminal(pc) && !extended_terminal(pc, &throws), "typed catch return qualification");
+            bound.deferred = true;
+            check(extended_terminal(pc, &throws), "deferred throw enabled catch");
+            bound.deferred = false;
+            bound.required.module = "other";
+            check(extended_terminal(pc, &throws), "foreign throw enabled catch");
+        }
         if (extended_terminal(pc)) {
             ++extended_stops;
             check(ext.service == ExtendedService::libc && !extended_terminal(pc+1), "terminal identity");
@@ -1123,6 +1197,17 @@ int main() try {
     }
     {
         services::ScopedNp np;
+        constexpr auto web = 0x115, json_id = 0xe7;
+        check(!np.json_loaded() && !np.load(web) && np.loaded(json_id) && np.json_loaded(), "web owns Json2");
+        check(!np.count(json_id) && np.unload(json_id) == 0x805a1001 && np.json_loaded(),
+              "direct unload cannot consume a dependency");
+        check(!np.load(web) && !np.unload(web, true) && np.json_loaded(), "nested web ownership");
+        stops("scoped_np_module_in_use", [&] { np.unload(web, true); });
+        check(np.count(web) == 1 && np.json_loaded(), "busy web release is atomic");
+        check(!np.load(json_id) && !np.unload(json_id, true) && np.json_loaded() &&
+              !np.unload(web) && !np.json_loaded(), "web outlives direct Json2 load");
+        check(!np.load(json_id) && !np.load(web) && !np.unload(web, true) && np.json_loaded() &&
+              !np.unload(json_id) && !np.json_loaded(), "direct Json2 load outlives web");
         const auto& [params, destroy, context, init, term] = services::scoped_np_nids;
         auto call = [&](auto id, uint64_t a, uint64_t b = 0) {
             return np.dispatch(id, engine->memory(), {.rdi = a, .rsi = b});
@@ -1134,8 +1219,9 @@ int main() try {
             check(!np.unload(module,true) && np.count(module)==1, "partial module unload");
             if (module == 0xe7) stops("scoped_np_module_in_use", [&] { np.unload(module,true); });
             check(!np.unload(module) && !np.count(module) && np.unload(module)==0x805a1001 &&
-                  !np.load(module), "offline module reload");
+                  !np.load(module) && !np.unload(module), "offline module reload");
         }
+        check(!np.load(web), "load web for context");
         constexpr auto ctx = output + 48;
         engine->write(output + 20, std::array<uint8_t,4>{7});
         check(!call(params, output) && load<uint32_t>(*engine, output+16) == 700 &&
@@ -1143,9 +1229,10 @@ int main() try {
               load<uint32_t>(*engine, output+32) == 524288, "NP params layout");
         check(!call(context, ctx) && !load<uint64_t>(*engine, ctx) &&
               call(init, output, text) == 0x80553503 && !call(init, output, ctx) &&
-              load<uint64_t>(*engine, ctx) && call(init, output, ctx) == 0x80553511 &&
-              !call(destroy, output) && !call(term, ctx) && !load<uint64_t>(*engine, ctx) &&
-              call(term, ctx) == 0x80553502, "offline NP context");
+              load<uint64_t>(*engine, ctx) && call(init, output, ctx) == 0x80553511, "offline NP context");
+        stops("scoped_np_module_in_use", [&] { np.unload(web); });
+        check(np.json_loaded() && !call(destroy, output) && !call(term, ctx) && !load<uint64_t>(*engine, ctx) &&
+              call(term, ctx) == 0x80553502 && !np.unload(web) && !np.json_loaded(), "offline NP release");
     }
     const auto math_thread = engine->create({.rip = text});
     unsigned primary_count = 0;
@@ -1626,17 +1713,46 @@ int main() try {
             for (auto type : {1, 6, 7, 8}) {
                 b.type = type;
                 const bool valid = type != 8 && suffix[1] != '!' && suffix[3] != '?';
-                check(accepts() == valid, "driver binding local index or relocation validation");
+                check(accepts() == valid, "scoped binding local index or relocation validation");
             }
         }
         b = saved;
         b.selected->identity.identifier = b.symbol.substr(0, 11) + "#A#B";
-        check(!accepts(), "mismatched driver identity");
+        check(!accepts(), "mismatched scoped identity");
         b = saved;
         b.target = 0;
-        check(!accepts(), "missing driver relocation target");
+        check(!accepts(), "missing scoped relocation target");
         b = saved;
     };
+    auto primary = [&]<const auto& Nid>() {
+        constexpr auto slot = std::ranges::find(adapters, Nid, &Adapter::nid);
+        auto b = seed;
+        b.symbol = std::string(Nid) + "#a#Y";
+        b.target = slots + 4080;
+        b.required = {std::string(slot->module) + ".prx", 0x209, "257/1", SymbolKind::function, b.symbol};
+        b.value = slot->trap;
+        b.selected = Provider{b.required, ProviderSource::runtime, b.value};
+        auto matches = [&] { return scoped_primary_binding<Nid>(b, b.value); };
+        check(matches() && !slot->matches(b, b.value), "scoped and staged primary index rules");
+        local_indices(b, matches);
+        auto valid = b;
+        b.value = b.selected->address = slot->trap + 2;
+        check(!matches(), "wrong primary trap");
+        b = valid;
+        b.required.module = b.selected->identity.module = "other.prx";
+        check(!matches(), "wrong primary module");
+        b = valid;
+        b.selected->source = ProviderSource::guest;
+        check(!matches(), "wrong primary source");
+    };
+    primary.operator()<services::direct_map_nid>();
+    primary.operator()<services::thread_pad_construct_nid>();
+    primary.operator()<services::thread_pad_launch_nid>();
+    primary.operator()<services::thread_pad_release_nid>();
+    primary.operator()<services::thread_pad_destroy_nid>();
+    primary.operator()<services::thread_join_nid>();
+    primary.operator()<services::save_dialog_initialize_nid>();
+    primary.operator()<services::save_dialog_update_nid>();
     for (auto nid : multi_submit_nids) {
         auto b = driver_binding(nid);
         check(checked_fallback_offer(b.value, b).nid == nid, "multi-submit binding");
@@ -1676,12 +1792,12 @@ int main() try {
     }
     {
         auto b = driver_binding("W5z4eZrjEas");
-        const auto index = scoped_driver_progression_index(b, b.value);
+        const auto index = scoped_additional_index(b, b.value);
         check(index && services::progression_imports.at(*index).nid == "W5z4eZrjEas" &&
-              !scoped_driver_progression_index(b, b.value + 2), "AGC resource registration binding");
-        local_indices(b, [&] { return scoped_driver_progression_index(b, b.value).has_value(); });
+              !scoped_additional_index(b, b.value + 2), "AGC resource registration binding");
+        local_indices(b, [&] { return scoped_additional_index(b, b.value).has_value(); });
         b.required.module = b.selected->identity.module = "libSceAgc.prx";
-        check(!scoped_driver_progression_index(b, b.value), "wrong module for resource registration");
+        check(!scoped_additional_index(b, b.value), "wrong module for resource registration");
     }
     const auto agc_module = std::ranges::find(actual.native_dependencies, "libSceAgc.prx",
                                               &NativeDependency::dependency);

@@ -18,7 +18,7 @@ CONTROLS = ('cd03', 'cd80', 'cc', 'f4', '0f01d0', '0f01fa', '0f01fb')
 
 def static_seeds():
     # Independently seed each continuation, including after terminal traps.
-    seeds = [16, 32, 64, 80, 176]
+    seeds = [16, 32, 64, 80, 99, 176, 208, 224, 235]
     for k, raw in enumerate(CONTROLS):
         pc = 112 + 8*k
         seeds.extend((pc, pc + len(raw)//2))
@@ -50,6 +50,12 @@ def static_image():
     # Store a dword and reload the whole qword using a padded FS load.
     image = image.ljust(176, b'\xcc') + bytes.fromhex(
         '64c704252000000078563412 66666664488b042520000000 cc')
+    # MOV [RSP-8],RDX; CALL [RSP-8]. Target either INC R11 or its RET at +99.
+    image = image.ljust(208, b'\xcc') + bytes.fromhex('48895424f8 ff5424f8 cc')
+    # Load YMM0 and MXCSR, set ADD flags, then trap. The continuation
+    # saves both banks on the stack, reads FS:32 and falls back at LAHF.
+    image = image.ljust(224, b'\xcc') + bytes.fromhex(
+        'c5fe6f07 0fae5720 01d0 cc c5fe7f0424 0fae5c2420 644c8b1c2520000000 9f cc')
     return image
 
 
@@ -169,10 +175,10 @@ def check_transitions(log, fex, require):
                     not counts['reentry'], 'checked-only loop')
 
 
-def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts=False, guarded=False):
+def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts=False, guarded=False, lazy=True):
     env = {k: v for k, v in os.environ.items() if not k.startswith('PS5_')}
     env.update(PS5_FEX_PRIMARY='1', PS5_FEX_CONTINUOUS='1', PS5_FEX_MULTIBLOCK='1',
-               PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE='1',
+               PS5_FEX_PREFIX_POLLS='1', PS5_FEX_LAZY_STATE=str(int(lazy)),
                PS5_FEX_TIMING=str(int(not benchmark)))
     if transitions:
         env['PS5_FEX_TRANSITIONS'] = '1'
@@ -206,7 +212,11 @@ def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts
         if not ok:
             raise RuntimeError(f'{why}\n{proc.stderr}')
 
+    reports = [dict(item.split('=') for item in line.split()[1:])
+               for line in proc.stderr.splitlines() if line.startswith('FEX_LAZY_STATE ')]
     if reject:
+        if reject in ('--wrong-image', '--split'):
+            require(not reports, 'lazy transfers enabled before admission')
         stats, = [json.loads(line.removeprefix('FEX_STATS ')) for line in proc.stderr.splitlines()
                   if line.startswith('FEX_STATS ')]
         require(stats['dispatches'] == stats['native_instructions'] == stats['fallback_calls'] == 0,
@@ -219,6 +229,11 @@ def run(exe, benchmark=False, reject=None, static=False, transitions=False, cuts
         return [[x-y for x, y in zip(a, b)] for a, b in zip(frames, [[0]*len(frames[0])] + frames)]
 
     if cuts:
+        if lazy and 'RESIDENT_AVAILABLE' in proc.stderr:
+            require(len(reports) == 1 and int(reports[0]['resumes']) > 0 and int(reports[0]['spills']) > 0,
+                    'missing unguarded register reuse or spill')
+        else:
+            require(not reports, 'unexpected lazy register transfers')
         # (whole graph iterations, partial instructions, terminal INT3)
         steps = [(0, 1, 0), (0, 1, 0), (ROUNDS-1, 2, 1)]
         for cut in (2, 3, 4*ROUNDS-1):
@@ -316,6 +331,8 @@ if __name__ == '__main__':
         control = run(sys.argv[1], static=static)
         run(sys.argv[1], static=static, guarded=True)
         run(sys.argv[1], static=static, cuts=True)
+        if static:
+            run(sys.argv[1], static=True, cuts=True, lazy=False)
         if not static:
             if run(sys.argv[1], transitions=True) != control:
                 raise RuntimeError('transition profiling changed guest work or dispatch')

@@ -91,11 +91,11 @@ def lower(i, operand=None):
         slot = f'm.fs + {literal(mem.mem.disp)}'
         if load:
             require(dst.size == src.size == 8 and i.rex & 8)
-            emit(f'uint64_t value; if (!m.read({slot}, 8, value)) return;')
+            emit(f'uint64_t value; if (!m.read<8>({slot}, value)) return;')
             emit(f'{reg(dst.reg)} = value;')
         else:
             require(dst.size == 4 and src.type == X86_OP_IMM and i.imm_size == 4)
-            emit(f'if (!m.write({slot}, 4, {literal(src.imm)})) return;')
+            emit(f'if (!m.write<4>({slot}, {literal(src.imm)})) return;')
         return out, [end], None
     if op in native_cache.OPS:
         require(operand is None)
@@ -119,12 +119,12 @@ def lower(i, operand=None):
                 return byte_read(byte_lane(i, a))
             return f'({reg(a.reg)} & mask({8*a.size}))'
         require(a.type == X86_OP_MEM)
-        emit(f'uint64_t value; if (!m.read({address(a)}, {a.size}, value)) return;')
+        emit(f'uint64_t value; if (!m.read<{a.size}>({address(a)}, value)) return;')
         return 'value'
 
     def write(a, expr):
         if a.type == X86_OP_MEM:
-            emit(f'if (!m.write({address(a)}, {a.size}, {expr})) return;')
+            emit(f'if (!m.write<{a.size}>({address(a)}, {expr})) return;')
             return
         require(a.type == X86_OP_REG)
         if i.reg_name(a.reg) in HIGH_BYTES:
@@ -315,7 +315,7 @@ def lower(i, operand=None):
             value = literal(end)
         if op != 'jmp':
             slot = operand or 'm.r[4] - 8'
-            emit(f'if (!m.write({slot}, 8, {value})) return;')
+            emit(f'if (!m.write<8>({slot}, {value})) return;')
             emit('m.r[4] -= 8;')
         return out, [end] if op == 'push' else [], None
     if a.type == X86_OP_MEM and op in ('add', 'sub', 'and', 'or', 'xor', 'inc', 'dec'):

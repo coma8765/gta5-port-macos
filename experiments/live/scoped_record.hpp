@@ -3,6 +3,7 @@
 #include "profile.hpp"
 #include "scoped_append.hpp"
 #include "scoped_flow.hpp"
+#include "scoped_packets.hpp"
 #include <optional>
 
 namespace ps5::runtime::live_profile {
@@ -98,6 +99,15 @@ inline ScopedContextWords scoped_single_group(const std::array<uint32_t, N>& pac
     result.groups[0] = N;
     result.size = N;
     return result;
+}
+
+// Snapshot the release arguments before a guest allocation callback can
+// reuse the argument slots. Preserve the normal GPU and stack checks.
+inline ScopedContextWords scoped_release_words(cpu::Engine& engine, const cpu::Registers& args,
+                                               ScopedStackBounds stack) {
+    auto plan = scoped_single_group(scoped_release_packet(engine, args, stack));
+    plan.checked_append = true;
+    return plan;
 }
 
 inline ScopedContextWords scoped_indirect_words(const cpu::Registers& regs, uint32_t header) {
@@ -212,7 +222,7 @@ public:
             const auto space = (down - up) / 4;
             const auto available = space > reserved ? space - reserved : 0;
             if (available > UINT32_MAX) throw std::runtime_error("unsupported_agc_command_capacity");
-            // A jump retains the original GPU/stack destination policy after
+            // Checked packets retain the GPU/stack destination policy after
             // growth. Scratch storage is fixed and may never invoke a callback.
             const auto words = std::span(plan_.words).subspan(offset_, need);
             if (plan_.checked_append && (available >= need || (bottom >= stack_.bottom && bottom < stack_.top))) {

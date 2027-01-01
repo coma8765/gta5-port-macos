@@ -176,7 +176,7 @@ def relocate(original, build):
 def check_compile(approved, command, header):
     cc, _, macro = approved
     expected = cc.copy()
-    if header.name == 'resume_data.s':
+    if header.name in ('span_data.s', 'resume_data.s'):
         expected[cc.index(macro)] = '-Qunused-arguments'
         expected[cc.index(str(SOURCE))] = header.name
     else:
@@ -189,6 +189,8 @@ def check_compile(approved, command, header):
 def check_link(approved, command, objects, worker):
     _, link, _ = approved
     i = link.index('-o')
-    expected = [*link[:i], *map(str, objects), '-o', str(worker), *link[i+2:]]
+    # Derive the one permitted segment option from the audited inventory.
+    flags = ['-Wl,-segprot,__PS5_RESUME,r,r'] if any(p.name == 'resume_data.o' for p in objects) else []
+    expected = [*link[:i], *map(str, objects), *flags, '-o', str(worker), *link[i+2:]]
     require(objects and len(objects) == len(set(objects)) and list(map(str, command)) == expected)
     return expected

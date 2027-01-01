@@ -12,7 +12,7 @@ constexpr uint64_t base = 0x2020000, page = 4096;
 void revocation() {
     FexMemory memory;
     auto* p = memory.map(base, 2*page, 6);
-    arm_native::WindowCache windows;
+    cold::WindowCache windows;
     cold::AccessStats stats;
     constexpr auto cross = base + page - 3;
     auto grant = [&] { return cold::Access(memory, windows, stats); };
@@ -62,19 +62,25 @@ auto memory_run(Engine& cpu) {
 }
 
 // Same ring, guest addresses, payload and dependency chain for both paths.
-// The optimized data path uses WindowCache. The cold owner borrows one
-// checked RW extent from the same backing until its next handoff.
+// Each owner uses its own window count.
 template<bool Cold>
 [[gnu::noinline]] uint64_t chase(FexMemory& m, uint64_t addr, unsigned n, cold::AccessStats& stats) {
-    arm_native::WindowCache windows;
-    cold::Access access(m, windows, stats);
-    for (unsigned i=0; i<n; ++i) {
-        auto* p = Cold ? access.resolve(addr, 8, false)
-                       : windows.select(addr).access<false>(m, addr, 8);
-        check(p, "chase fault");
-        std::memcpy(&addr, p, 8);
+    auto run = [&](auto resolve) {
+        for (unsigned i=0; i<n; ++i) {
+            auto* p = resolve(addr);
+            check(p, "chase fault");
+            std::memcpy(&addr, p, 8);
+        }
+        return addr;
+    };
+    if constexpr (Cold) {
+        cold::WindowCache windows;
+        cold::Access access(m, windows, stats);
+        return run([&](uint64_t at) { return access.resolve(at, 8, false); });
+    } else {
+        arm_native::WindowCache windows;
+        return run([&](uint64_t at) { return windows.access<false>(m, at, 8); });
     }
-    return addr;
 }
 
 void ram(unsigned n) {

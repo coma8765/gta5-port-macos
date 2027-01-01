@@ -247,7 +247,7 @@ class Frame:
         self.emit('  regs[4] += 8;')
         self.emit(f'  m.commit(target, m.left - {len(seq)});')
         if index == 1:
-            self.emit(f'  if (target != resume) {{ {self.flags}return; }}')
+            self.emit(f'  if (target != resume) {{ {self.flags}{tail(None, dispatch_stats)} }}')
         else:
             if self.flags:
                 self.emit('  '+self.flags.rstrip())
@@ -255,7 +255,7 @@ class Frame:
             if len(options) <= 4:
                 for pc in sorted(options):
                     self.emit(f'  if (target == {literal(pc)}) {{ {tail(f"b{pc}", dispatch_stats)} }}')
-            self.emit('  return;')
+            self.emit('  ' + tail(None, dispatch_stats))
         self.emit('}')
 
     def render(self, count):
@@ -304,7 +304,7 @@ def trace(seq, blocks, shortcuts, *, dispatch_stats=False, data_offsets=False, c
     try:
         for index, part in enumerate(parts, -1 if outer else 0):
             if dispatch_stats and part is not seq:
-                frame.emit('if (m.links) ++m.links->local;')
+                frame.emit('if (m.links) { ++m.links->local; ++m.links->transfers.fused_local; }')
             frame.block(part, index, shortcuts, outer, dispatch_stats)
             if call_events and index <= 0:
                 frame.emit(call_event(part[-1][2]))

@@ -605,6 +605,7 @@ private:
         uint64_t resumed_service{};
 #ifdef PS5_NATIVE_SCOPED_RET
         uint64_t service_epoch{}, service_rsp{}, caller{};
+        bool owner_pending{};
 #endif
 #endif
 #ifdef PS5_ARM_WORKER_SHADOW
@@ -1549,6 +1550,61 @@ public:
         Engine::map_gpu_only(address,size);
     }
 
+#ifdef PS5_FEXCORE
+    bool map_gpu_alias(uint64_t address, uint64_t source, uint64_t size) override {
+        if (!shared_memory || executing || retirement_depth || !size ||
+            size > UINT64_MAX-std::max(address,source)) return false;
+        join_gpu("mapping");
+        auto& layout = checked.mappings;
+        const auto original = layout.find(source+size);
+        if (original == layout.end() || original->second.start != source || !original->second.device)
+            return false;
+        const auto next = layout.upper_bound(address);
+        if (next != layout.end() && next->second.start < address+size) return false;
+        const auto sparse = checked.next_prt(address);
+        if (sparse != checked.prt.end() && sparse->address < address+size) return false;
+
+        // Stage the checked node first. Only an unattached device mapping
+        // can share bytes without installing a guest CPU view in Unicorn.
+        decltype(checked.mappings) staged;
+        staged.emplace(address+size,CheckedMemory::Mapping{address,0,CheckedMemory::gpu_only,
+                                                          original->second.device});
+        if (!shared_memory->map_gpu_alias(address,source,size)) return false;
+        layout.merge(staged);
+        checked.device_begin = std::min(checked.device_begin,address);
+        checked.device_end = std::max(checked.device_end,address+size);
+#ifdef PS5_ARM_SERVICE_PROBE
+        ++service_mutations;
+#endif
+        return true;
+    }
+
+    bool unmap_gpu_aliases(std::span<const uint64_t> addresses, uint64_t size) override {
+        if (!shared_memory || executing || retirement_depth || !shared_memory->has_gpu_aliases()) return false;
+        join_gpu("mapping");
+        auto& layout = checked.mappings;
+        for (auto at : addresses) {
+            const auto it = layout.find(at+size);
+            if (it == layout.end() || it->second.start != at || !it->second.device) return false;
+        }
+        return shared_memory->unmap_gpu_aliases(addresses,size,[&] {
+            // These pages never had Unicorn translations. Retire all
+            // consumers together while the FEX allocation is still live.
+            if (executor) executor->invalidate_jump_pages();
+            if (uma_reads)
+                for (auto at : addresses) uma_reads->access(at,size,true);
+#ifdef PS5_ARM_NATIVE_HEADER
+            checked.clear_grants();
+#endif
+            checked.invalidate_text();
+            for (auto at : addresses) layout.erase(at+size);
+#ifdef PS5_ARM_SERVICE_PROBE
+            ++service_mutations;
+#endif
+        });
+    }
+#endif
+
 private:
     void ensure_gpu_hook(std::span<const GpuWriteRange> ranges) {
         // Hook ranges are inclusive and test the start of an operand. Include
@@ -1668,6 +1724,12 @@ public:
     bool defer_gpu_writes(std::span<const GpuWriteRange> ranges, std::function<void()> callback) override {
         if (gpu_failure) std::rethrow_exception(gpu_failure);
         if (retire || !callback || ranges.empty()) return false;
+#ifdef PS5_FEXCORE
+        // VA fences cannot observe a conflicting access through another view.
+        if (shared_memory && shared_memory->has_gpu_aliases())
+            for (const auto& r : ranges)
+                if (shared_memory->overlaps_gpu_alias(r.address,r.size)) return false;
+#endif
         fenced.clear();
         std::optional<GpuWriteRange> next_ticket;
         std::vector<GpuLease> readers;
@@ -1801,6 +1863,11 @@ private:
 private:
     void protect_pages(uint64_t address, uint64_t size, unsigned flags, CheckedMemory::GpuAccess gpu) {
         join_gpu("mapping");
+#ifdef PS5_FEXCORE
+        // Decline before protect_data can attach even one device page to Unicorn.
+        if (shared_memory && shared_memory->overlaps_gpu_alias(address,size))
+            throw std::invalid_argument("invalid_data_range");
+#endif
         checked.protect_data(engine.get(), address, size, flags, gpu);
 #ifdef PS5_ARM_SERVICE_PROBE
         ++service_mutations;
@@ -2028,11 +2095,23 @@ private:
 
 public:
 #ifdef PS5_NATIVE_SCOPED_RET
+    void offer_comparison_resume(unsigned thread, const Registers& r) {
+        auto& t = threads.at(thread);
+        t.owner_pending = t.resumed_service && t.resumed_service == r.rip &&
+                          t.service_rsp == r.rsp && !t.caller;
+    }
+    bool consume_owner_resume(unsigned thread) {
+        auto& t = threads.at(thread);
+        return std::exchange(t.owner_pending, false) && admitted && require_admission &&
+               !t.service_stop && t.service_epoch == shared_memory->text_epoch();
+    }
     void offer_scoped_return(unsigned thread, const Exit& trap, uint64_t caller) {
         auto& t = threads.at(thread);
         if (admitted && t.resumed_service && t.resumed_service == trap.state.rip &&
-            trap.reason == Reason::service && trap.detail == "int3" && trap.trap_pc == t.resumed_service - 1)
+            trap.reason == Reason::service && trap.detail == "int3" && trap.trap_pc == t.resumed_service - 1) {
             t.caller = caller;
+            t.owner_pending = caller != 0;
+        }
     }
 #endif
     void reset_thread(unsigned thread, Registers regs) override {
@@ -2046,6 +2125,7 @@ public:
         slot.resumed_service = 0;
 #ifdef PS5_NATIVE_SCOPED_RET
         slot.caller = 0;
+        slot.owner_pending = false;
 #endif
 #endif
         slot.service_stop = 0;
@@ -2209,7 +2289,8 @@ public:
 
         auto cancelled = [&] {
             return std::atomic_ref(self.cancelled).load(std::memory_order_relaxed) ||
-                   policy.cancel.stop_requested();
+                   policy.cancel.stop_requested() ||
+                   (policy.scoped && (policy.scoped->interrupted.load() || self.deadline_expired()));
         };
         auto read = [&](uint64_t address, auto& value) {
             if (self.pending_access(address, sizeof(value))) return false;
@@ -2222,15 +2303,35 @@ public:
         uint16_t stub{};
         float argument;
         std::memcpy(&argument, xmm, sizeof(argument));
-        if (!std::isfinite(argument) || !read(rsp, ret) || !ret || ret >= end - 4111 ||
-            ret == trap || ret == trap + 1 || self.checkpoint == trap + 1) return false;
+        auto* stats = policy.scoped ? policy.scoped->stats : nullptr;
+        if (!std::isfinite(argument)) return false;
+        if (!read(rsp, ret) || !ret || ret >= end - 4111 ||
+            ret == trap || ret == trap + 1 || self.checkpoint == trap + 1) {
+            if (stats) ++stats->stack;
+            return false;
+        }
         const auto helper = policy.admit(policy.context, trap, rsp, run.fs, ret, slot, plt);
-        if (!helper || !read(slot, target) || target != trap ||
+        if (!helper) {
+            if (stats) ++stats->site;
+            return false;
+        }
+        if (!read(slot, target) || target != trap ||
             !read(trap, stub) || stub != 0xc3cc || !memory.text(trap) ||
-            self.checked_return_mapping(trap + 1, rsp, ret) ||
-            generation != memory.text_epoch() || cancelled()) return false;
+            self.checked_return_mapping(trap + 1, rsp, ret) || generation != memory.text_epoch()) {
+            if (stats) ++stats->binding;
+            return false;
+        }
+        if (cancelled()) {
+            if (stats) ++stats->cancelled;
+            return false;
+        }
 
+        const auto start = stats ? Clock::now() : Clock::time_point{};
         const float result = helper(argument);
+        if (stats) {
+            stats->provider += Clock::now() - start;
+            ++stats->direct;
+        }
         std::memcpy(xmm, &result, sizeof(result));
         // The scalar result is now irreversible. The authoritative register
         // bank is live here, so a paused Unicorn context cannot commit RET.
@@ -2444,7 +2545,7 @@ public:
         // Scoped execution has no stop at the caller. The validator debits
         // remaining once on success. Restore the ordinary checkpoint below
         // and execute the rest of this same quantum.
-        if (caller && !stop && !scalar && budget > 1 && !fence_host &&
+        if (caller && !stop && (!scalar || scalar->calls.scoped) && budget > 1 && !fence_host &&
             t.service_epoch == shared_memory->text_epoch() &&
             (!retire || shared_memory->has_gpu_fences()) &&
             checked_service_ret(thread, budget, limit, caller, t.resumed_service, t.service_rsp, true))
@@ -2485,7 +2586,7 @@ public:
                 run.resumed_service = std::exchange(t.resumed_service, 0);
                 if (admitted) {
 #ifdef PS5_ARM_SERVICE_RESUME
-                    if (scalar && deadline == Clock::time_point::max() && run.primary &&
+                    if (scalar && run.primary &&
                         !service_stop && resident_owner(thread) &&
                         uc_reg_read(engine.get(), UC_X86_REG_FS_BASE, &scalar->fs) == UC_ERR_OK)
                         run.scalar = scalar;
@@ -2676,7 +2777,8 @@ public:
         if constexpr (PrimaryFex) {
             t.resumed_service = reason == Reason::service && std::string_view(detail) == "int3" ? regs.rip : 0;
 #ifdef PS5_NATIVE_SCOPED_RET
-            if (t.resumed_service) {
+            t.owner_pending = reason == Reason::budget && !stop && !scalar && !t.service_stop;
+            if (t.resumed_service || t.owner_pending) {
                 t.service_epoch = shared_memory->text_epoch();
                 t.service_rsp = regs.rsp;
             }
@@ -2767,6 +2869,15 @@ public:
                          blocks->iterations, blocks->bytes, blocks->plain_hits);
     }
 
+#ifdef PS5_NATIVE_RESIDENT_DISPATCH
+    void enable_resident_dispatch() {
+        resident_dispatch = true;
+#ifdef PS5_FEXCORE
+        if (executor && executor->enable_lazy_state()) lazy = executor;
+#endif
+    }
+#endif
+
     void enable_native_instruction_guard() {
 #ifdef PS5_NATIVE_CHECKED_GUARD
         if (eligible) return;
@@ -2838,10 +2949,12 @@ public:
 #ifdef UC_X86_OWNED_CODE_RAM
         uc_x86_enable_owned_code_ram(engine.get());
 #endif
-        resident_dispatch = true;
-#ifdef PS5_FEXCORE
-        if (executor && executor->enable_lazy_state()) lazy = executor;
+#ifdef PS5_ARM_NATIVE_HEADER
+        // Static owners activate both banks at admission, even if the
+        // instruction guard is installed earlier or later.
+        if (require_admission) return;
 #endif
+        enable_resident_dispatch();
 #endif
 #endif
     }
@@ -2868,9 +2981,7 @@ public:
 #else
         if (!executor->prepare_arm_session(cancelled, limit)) return false;
 #ifdef PS5_NATIVE_RESIDENT_DISPATCH
-        // Only the static owner keeps registers across quanta at admission.
-        // The instruction guard and lazy FEX state still activate separately.
-        if (require_admission) resident_dispatch = true;
+        if (require_admission) enable_resident_dispatch();
 #endif
 #endif
 #ifdef PS5_ARM_NATIVE_FIXTURE
@@ -2882,6 +2993,35 @@ public:
     bool resident_thread(unsigned thread) const {
         return resident && thread < threads.size() && resident == threads[thread].saved.get();
     }
+#ifdef PS5_ARM_NATIVE_HEADER
+    // Only the paused owner can prove that removing intermediate trampoline
+    // writes and guest loads cannot publish or observe asynchronous work.
+    std::optional<uint32_t> bsearch_flags(unsigned thread, const Registers& r, uint64_t stub,
+                                          size_t stub_size, size_t body_size) const {
+        if (executing || !resident_thread(thread) || !shared_memory || retire || retirement_depth ||
+            retained || gpu_failure || uma_reads || shared_memory->has_gpu_fences() ||
+            shared_memory->has_gpu_aliases() || !checked.immutable_exec_range(stub, stub_size) ||
+            !checked.immutable_exec_range(r.r8, body_size) ||
+            !checked.ordinary_data(r.rsp - 32, 40, true) ||
+            !checked.ordinary_data(r.rdi, 4, false) ||
+            !checked.ordinary_data(r.rsi, r.rdx * r.rcx, false)) return {};
+        uint32_t flags{};
+        read_register(resident, UC_X86_REG_EFLAGS, &flags);
+        if (flags & 0x50100) return {}; // single step, resume or alignment checking
+        // Final ADD RSP,24 restores the positive, 8 mod 16 entry SP.
+        // Neither carry, signed overflow nor a low-nibble carry is possible.
+        return (flags & ~0x8d5u) | (__builtin_parity(unsigned(r.rsp & 255)) ? 0u : 4u);
+    }
+    void finish_bsearch(unsigned thread, uint64_t last, uint32_t flags) {
+        auto* context = threads.at(thread).saved.get();
+        write_register(context, UC_X86_REG_RSI, &last);
+        write_register(context, UC_X86_REG_EFLAGS, &flags);
+    }
+    arm_native::CallbackProof callback(arm_native::CallbackTarget target) const {
+        if (!admitted || !require_admission) return {};
+        return executor->callback(target);
+    }
+#endif
     bool arm_session_active() const {
         return admitted;
     }
@@ -3360,13 +3500,21 @@ public:
     Exit run_with_scalar(unsigned thread, uint64_t budget, Clock::time_point limit, uint64_t stop,
                          NativeScalarService& calls) override {
 #ifdef PS5_NATIVE_COMPILED_SERVICES
-        if (admitted && thread < first_child && (lazy || native.cold_active()) &&
-            (!worker_gpu_pending() || pages.has_gpu_fences()) &&
-            limit == Clock::time_point::max() && calls.admit && calls.max_calls &&
+        bool eligible = !calls.scoped && limit == Clock::time_point::max() &&
+                        (!worker_gpu_pending() || pages.has_gpu_fences());
+#ifdef PS5_NATIVE_SCOPED_RET
+        if (calls.scoped)
+            eligible = limit != Clock::time_point::max() && !stop && budget > 2 &&
+                       !worker_gpu_pending() && !fence_host && !calls.scoped->interrupted.load();
+#endif
+        if (eligible && admitted && thread < first_child && (lazy || native.cold_active()) &&
+            calls.admit && calls.max_calls &&
             !calls.completed && !calls.pending_ret) {
             reject_fence_reentry();
             paused_at_service = false;
-            arm_native::ScalarRun scalar{calls, budget, static_cast<CheckedEngine*>(this), invoke_scalar};
+            // Bounded native dispatch reserves the final deadline poll.
+            arm_native::ScalarRun scalar{calls, budget - bool(calls.scoped),
+                                         static_cast<CheckedEngine*>(this), invoke_scalar};
             return run_owned(thread, budget, limit, stop, &scalar);
         }
 #endif
@@ -3534,6 +3682,13 @@ public:
             auto it = hosts.find(thread);
             if (it == hosts.end()) return run_owned(thread, budget, limit, stop);
             const bool pending_gpu = worker_gpu_pending();
+#if defined(PS5_NATIVE_SCOPED_RET) && !defined(PS5_ARM_WORKER_SHADOW) && !defined(PS5_ARM_SERVICE_PROBE)
+            // A completed budget or offered service continuation can run one
+            // quantum here. run_owned still switches guest contexts and checks
+            // the live return. A first dispatch always starts the worker.
+            if (consume_owner_resume(thread) && !pending_gpu && !stop && budget && it->second)
+                return run_owned(thread, budget, limit, stop);
+#endif
             if (!pending_gpu || worker_fences) {
                 auto& host = it->second;
                 if (!host) {
@@ -3737,6 +3892,46 @@ std::vector<uint64_t> checkpoint_native(Engine& engine, ps5::checkpoint::Archive
     (void)ar;
 #endif
     throw std::runtime_error("checkpoint_native_owner");
+}
+
+arm_native::CallbackProof native_callback(const Engine& engine, arm_native::CallbackTarget target) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (auto* fex = dynamic_cast<const FexEngine*>(&engine)) return fex->callback(target);
+#else
+    (void)engine;
+    (void)target;
+#endif
+    return {};
+}
+
+std::optional<uint32_t> native_bsearch_flags(const Engine& engine, unsigned thread, const Registers& r,
+                                              uint64_t stub, size_t stub_size, size_t body_size) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (auto* fex = dynamic_cast<const FexEngine*>(&engine))
+        return fex->bsearch_flags(thread, r, stub, stub_size, body_size);
+#else
+    (void)engine; (void)thread; (void)r; (void)stub; (void)stub_size; (void)body_size;
+#endif
+    return {};
+}
+
+void finish_native_bsearch(Engine& engine, unsigned thread, uint64_t last, uint32_t flags) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    dynamic_cast<FexEngine&>(engine).finish_bsearch(thread, last, flags);
+#else
+    (void)engine; (void)thread; (void)last; (void)flags;
+    throw std::logic_error("unsupported_native_bsearch");
+#endif
+}
+
+void offer_comparison_resume(Engine& engine, unsigned thread, const Registers& r) {
+#ifdef PS5_NATIVE_SCOPED_RET
+    if (auto* fex = dynamic_cast<FexEngine*>(&engine)) fex->offer_comparison_resume(thread, r);
+#else
+    (void)engine;
+    (void)thread;
+    (void)r;
+#endif
 }
 
 void offer_scoped_return(Engine& engine, unsigned thread, const Exit& trap, uint64_t caller) {

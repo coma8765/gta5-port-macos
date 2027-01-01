@@ -32,6 +32,33 @@ def bind(index, seq, slots):
 
 
 class GraphGrantsTest(unittest.TestCase):
+    def test_block_stack_ranges(self):
+        # Revisit a covered subrange after an outlier forced another check.
+        _, _, (seq,) = plan(('48894500 488b9500100000 8b4d04', ()))
+        guards, refs = arm.bind(seq, 'false')
+        self.assertEqual(set(guards), {0, 1})
+        self.assertIn('window0, 4, 4, 1)', refs[2])
+        # A later group must fit in full, including its final store.
+        for suffix in ('8b4d04 8b5508', '8b4d04 895500'):
+            _, _, (seq,) = plan((BP + '4889ea' + suffix, ()))
+            guards, refs = arm.bind(seq, 'false')
+            self.assertEqual(set(guards), {0, 2})
+            self.assertIn('window2', refs[2])
+            self.assertIn('window2', refs[3])
+
+    def test_block_stack_lifetime(self):
+        for base, read, writes in (
+                (SP, '4889e2', ('40b401', '6689c4', '89c4', '4889c4', '5c', '4883ec08')),
+                (BP, '4889ea', ('40b501', '6689c5', '89c5', '4889e5', '5d', '4883c508'))):
+            for change in ('', *writes):
+                with self.subTest(base=base, change=change):
+                    _, _, (seq,) = plan((base + read + change + base, ()))
+                    guards, refs = arm.bind(seq, 'false')
+                    self.assertEqual('window0' in refs[len(seq)-1], not change)
+        # Reading a non-stack base still ends ordinary grouping.
+        _, _, (seq,) = plan(('488b07 4889fa 488b0f', ()))
+        self.assertFalse(arm.fuse(seq))
+
     def test_pop_rsp_forgets_entry_stack(self):
         probes, slots, _ = plan((SP+'5c', (1,)), (SP, (2,)), (SP, ()))
         self.assertEqual((probes, slots), ([], {}))

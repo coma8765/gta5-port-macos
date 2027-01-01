@@ -70,7 +70,7 @@ ZLIB_LIBRARY_RELEASE:FILEPATH={zlib}
         self.assertIn('-O3', cc)
         self.assertNotIn('@release.rsp', cc)
         objects = []
-        for name in ('program.hpp', 'image0.hpp', 'resumes.hpp', 'resume_data.s'):
+        for name in ('program.hpp', 'image0.hpp', 'resumes.hpp', 'span_data.s', 'resume_data.s'):
             header = self.attempt / name
             obj = header.with_suffix('.o')
             command = cc.copy()
@@ -83,11 +83,25 @@ ZLIB_LIBRARY_RELEASE:FILEPATH={zlib}
             self.assertEqual(audit.check_compile(approved, command, header), command)
             with self.assertRaises(ValueError):
                 audit.check_compile(approved, command + ['-O0'], header)
+            with self.assertRaises(ValueError):
+                audit.check_compile(approved, command + ['-fconstexpr-steps=1280000'], header)
             objects.append(obj)
         worker = self.attempt / 'ps5_live'
         i = link.index('-o')
-        command = [*link[:i], *map(str, objects), '-o', str(worker), *link[i+2:]]
+        flags = ['-Wl,-segprot,__PS5_RESUME,r,r']
+        command = [*link[:i], *map(str, objects), *flags, '-o', str(worker), *link[i+2:]]
         self.assertEqual(audit.check_link(approved, command, objects, worker), command)
+        for invalid in ([], flags * 2, ['-Wl,-segprot,__PS5_RESUME,rw,rw'],
+                        ['-Wl,-segprot,__PS5_RESUME,rx,rx'], [*flags, '-Wl,-no_fixup_chains']):
+            changed = [*link[:i], *map(str, objects), *invalid, '-o', str(worker), *link[i+2:]]
+            with self.subTest(flags=invalid), self.assertRaises(ValueError):
+                audit.check_link(approved, changed, objects, worker)
+        without = [o for o in objects if o.name != 'resume_data.o']
+        plain = [*link[:i], *map(str, without), '-o', str(worker), *link[i+2:]]
+        self.assertEqual(audit.check_link(approved, plain, without, worker), plain)
+        extra = [*link[:i], *map(str, without), *flags, '-o', str(worker), *link[i+2:]]
+        with self.assertRaises(ValueError):
+            audit.check_link(approved, extra, without, worker)
         command[i] = 'recovered.o'
         with self.assertRaises(ValueError):
             audit.check_link(approved, command, objects, worker)

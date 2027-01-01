@@ -121,7 +121,10 @@ void verify_copy_program(auto check, auto reject) {
                   result.grid == std::array<Word,3>{2,3,1});
         }
         words[10] = 4; // local X size, independent of DISPATCH_DIRECT
-        reject([&] { decode(true); });
+        try { decode(true); check(false); }
+        catch (const gpu::Error& e) {
+            check(std::string_view(e.reason) == "invalid_scoped_copy_state" && e.offset == offsets.front());
+        }
         words[10] = 8;
         if (array) {
             const auto shader = decode(true);

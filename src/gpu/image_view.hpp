@@ -9,6 +9,9 @@ struct ImageView {
     std::span<const uint8_t> bytes;
 };
 
+// Integer image loads need the same storage checks without a sampler.
+inline ImageView resolve_image_load(std::span<const Word> image, std::span<const Snapshot> resources);
+
 // AMD RDNA 2 ISA §§8.2 (T# and S#), GFX10.3 SQ_IMG_RSRC_WORD4.
 // Mesa src/amd/common/ac_descriptors.c stores custom pitch minus one in
 // DEPTH and PITCH_MSB. Admit only explicit or naturally 256-byte aligned rows.
@@ -24,6 +27,11 @@ inline ImageView resolve_image(std::span<const Word> image, std::span<const Word
     constexpr Word nearest_ranged[]{0x92, 0x00fff000, 0x05000000, 0};
     if (!std::ranges::equal(sampler, nearest) && !std::ranges::equal(sampler, nearest_ranged))
         throw Error{"unsupported_sampler", 0, 0, 0, "resource"};
+    return resolve_image_load(image, resources);
+}
+
+inline ImageView resolve_image_load(std::span<const Word> image, std::span<const Snapshot> resources) {
+    if (image.size() != 8) throw Error{"invalid_image_descriptor", 0, 0, 0, "resource"};
     // 2D, identity XYZW, resource level one, no compression or tiling.
     constexpr Word fixed[]{0, 56u << 20, 1u << 31, 0x90000fac, 0, 0, 0, 0};
     constexpr Word variable[]{~0u, 0xc00000ff, 0x0fffcfff, 0, 0x3fff, 0, 0, 0};

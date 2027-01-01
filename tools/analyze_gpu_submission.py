@@ -73,12 +73,29 @@ def decode(data):
             base = addr
             words = struct.unpack_from(f"<{n}I", data, pos)
         elif i >= 3:
-            resources.append((addr, addr + size))
+            resources.append((addr, addr + size, pos))
         pos += size
     check(pos == end, "Trailing data before CRC")
     meta = dict(sequence=seq, origin=origin, queue=queue, words=len(words), resources=count,
                 sha256=hashlib.sha256(data).hexdigest())
     return meta, base, words, resources
+
+
+def table_parts(data, resources, addr, size):
+    """Return views in guest address order, or None on the first missing byte."""
+    end = addr + size
+    parts = []
+    for lo, hi, start in resources:
+        if hi <= addr:
+            continue
+        if lo > addr:
+            break
+        stop = min(hi, end)
+        parts.append(data[start + addr - lo:start + stop - lo])
+        if stop == end:
+            return parts
+        addr = stop
+    return None
 
 
 def packets(words):
@@ -224,18 +241,76 @@ def dispatch_shapes(stream, barriers):
     for at, p in stream.items():
         if p[0] != GRID:
             continue
-        if packet(at - 10)[:2] == (0xc0087600, 0x240) and packet(at - 15)[:1] == (SH,):
-            shapes[at] = "direct_8"
+        if (packet(at - 6)[:2] == (0xc0047600, 0x240) and packet(at - 11)[:1] == (SH,)
+                and shapes.get(at - 16) in ("direct_8", "direct_4")):
+            shapes[at] = "direct_4"
+        elif packet(at - 10)[:2] == (0xc0087600, 0x240):
+            if packet(at - 15)[:1] == (SH,):
+                shapes[at] = "direct_8"
+            elif (packet(at - 25)[:1] == (SH,) and packet(at - 20) == (EVENT, 0x2c)
+                  and packet(at - 18) == (ACQUIRE, 0x4000, 0xfffffffe, 0xff, 1, 0, 0x19, 0)
+                  and shapes.get(at - 30) == "direct_4"):
+                shapes[at] = "direct_8"
         elif packet(at - 14)[:2] == (0xc00c7600, 0x240):
             shapes[at] = "direct_12"
+        elif (packet(at - 16)[:2] == (0xc00e7600, 0x240) and packet(at - 21)[:1] == (SH,)
+              and at + len(p) in barriers):
+            shapes[at] = "direct_14"
         elif (packet(at - 18)[:2] == (0xc0107600, 0x240)
               and packet(at - 23)[:1] == (SH,) and at + len(p) in delayed):
             shapes[at] = "leading_16"
     return shapes
 
 
+def compute_layout(sh, gap):
+    """Predict only Snapshotter::packet's indexed DISPATCH_DIRECT layout guard."""
+    # scoped_resources.hpp uses the effective register state, including partial
+    # user restores. Never infer COMPUTE_PGM_RSRC2 from the packet width.
+    control, source = sh.get(0x213, (None, None))
+    program = 0x20c in sh and 0x20d in sh
+    slots = sum(i in sh for i in range(0x240, 0x250))
+    status = "unknown"
+    if control is not None:
+        if control in (0xa0, 0xba0):
+            # The special program-only route requires all 16 user registers.
+            # After a gap a missing register might be present in the live bank.
+            if program and slots == 16:
+                status = "program_only"
+            elif gap is None:
+                status = "unsupported"
+        else:
+            status = {0xb9c: "copy", 0x90: "buffer", 0xb98: "image"}.get(control, "unsupported")
+    return dict(status=status, resource2=control, control_packet=source, program_pair=program,
+                user_slots=slots, last_gap=gap)
+
+
+def check_compute_layouts(result, stream, layouts, note):
+    # An uninterrupted first draw/copy pair skips the indexed layout guard
+    # unless the planner promotes it to ordinary work before a display wait.
+    pair = result.get("first_pair")
+    feedback = None
+    if pair and len(result["dispatches"]) == 1:
+        scratch, end = layouts[pair["events"]]
+        wait = next((at for at, p in stream.items() if p[0] == WAIT), MAX_WORDS)
+        if (scratch == pair["events"] + 2*len(EVENTS) and pair["dispatch"] == end
+                and sum(draw < wait for draw in result["draws"]) == 1):
+            feedback = end
+    for grid in result["dispatches"]:
+        layout = grid["layout"]
+        if result["capture"]["origin"] != 2 or result["capture"]["queue"] != 1:
+            layout["status"] = "unknown"
+        elif grid["word"] == feedback and layout["control_packet"] is not None:
+            layout["status"] = "feedback"
+        elif layout["status"] == "unsupported":
+            note(grid["word"], "unsupported_indexed_compute_layout",
+                 f"Compute control from packet at word {layout['control_packet']} fails the indexed capture guard.",
+                 "follow-on")
+
+
 def analyze(data, root_words=None, link=None, *, require_draw=False):
     meta, base, w, resources = decode(data)
+    resources.sort()  # Sort locally because other decode callers rely on descriptor order.
+    view = memoryview(data)
     stream = packets(w)
     if require_draw:
         check(any(p[0] in DRAW for p in stream.values()),
@@ -272,6 +347,8 @@ def analyze(data, root_words=None, link=None, *, require_draw=False):
     instances, budget = 0, 1 << 24
     scratch_parts = set()
     consumed_events = set()
+    sh, gap = {}, None
+    table_budget = 1 << 20  # Match Snapshotter, including repeated table reads.
     for i, (at, p) in enumerate(stream.items()):
         h = p[0]
         name = "user_write" if is_write(p) else NAMES.get(h, "unclassified")
@@ -284,7 +361,12 @@ def analyze(data, root_words=None, link=None, *, require_draw=False):
             note(at, "unresolved_link", "A raw jump remains in this stream. External commands were not followed.", "limit")
         if h in (WAIT, FLIP):
             counts[name] += 1
+        if h in (JUMP, 0xc0023f01) or name == "unclassified":
+            # A child or an unknown packet can change the effective bank.
+            sh.clear()
+            gap = at
         if h in TABLES:
+            table = None
             counts["tables"] += 1
             addr, n = u64(p, 1), p[4]
             canonical = not addr and p[3:] == (0x80000000, 0)
@@ -292,6 +374,7 @@ def analyze(data, root_words=None, link=None, *, require_draw=False):
                 table_coverage["empty_prefix"] += 1
             elif canonical and h == SH and at - 2*len(EVENTS) in layouts:
                 table_coverage["empty_restore"] += 1
+                table = ()
             elif not (addr and addr % 4 == 0 and p[3] == 0x80000000 and
                       0 < n <= 0x3fff and addr + n * 8 <= 1 << 48):
                 table_coverage["invalid"] += 1
@@ -300,9 +383,26 @@ def analyze(data, root_words=None, link=None, *, require_draw=False):
                 else:
                     note(at, "invalid_table", f"Bad {TABLES[h]} address, control word or pair count.")
             else:
-                covered = any(lo <= addr and addr + n * 8 <= hi for lo, hi in resources)
-                table_coverage["covered" if covered else "not_captured"] += 1
+                size = n * 8
+                table_budget -= size
+                parts = table_parts(view, resources, addr, size)
+                table_coverage["covered" if parts else "not_captured"] += 1
+                if h == SH and parts and table_budget >= 0:
+                    payload = parts[0] if len(parts) == 1 else b"".join(parts)
+                    table = struct.iter_unpack("<II", payload)
+            if h == SH or table_budget < 0:
+                if table is None:
+                    sh.clear()
+                    gap = at
+                else:
+                    for reg, value in table:
+                        if reg < 0x400:
+                            sh[reg] = value, at
         if is_write(p):
+            if table_budget >= 0:
+                for reg, value in enumerate(p[2:], p[1]):
+                    if reg < 0x400:
+                        sh[reg] = value, at
             if not in_bank(p):
                 note(at, "outside_user_bank", "This write cannot be a bounded queue user-register restore.")
             else:
@@ -334,7 +434,8 @@ def analyze(data, root_words=None, link=None, *, require_draw=False):
                 note(at, "dispatch_binding", "No recognized immediate, leading or delayed launch pattern. Check fresh SH and bank ownership.", "follow-on")
             if not all(p[1:4]) or p[4] != 0x41:
                 note(at, "dispatch_fields", "Expected nonzero XYZ dimensions and flags 0x41.")
-            grids.append(dict(word=at, shape=shape, xyz=p[1:4], flags=hex(p[4])))
+            grids.append(dict(word=at, shape=shape, xyz=p[1:4], flags=hex(p[4]),
+                              layout=compute_layout(sh, gap)))
             modes[shape] += 1
             if len(grids) == 257:
                 note(at, "dispatch_limit", "More than 256 dispatches.")
@@ -387,6 +488,7 @@ def analyze(data, root_words=None, link=None, *, require_draw=False):
             scratch.append(dict(word=at, errors=errors, flat_match=flat, physical_match=physical))
 
     check_barriers(result, stream, layouts, restores, paired, candidates, child, note)
+    check_compute_layouts(result, stream, layouts, note)
     counts.update(draws=len(draws), dispatches=len(grids), barriers=len(barriers),
                   immediate_scratch=sum(b["scratch"] == b["after_events"] for b in barriers),
                   scratch=len(scratch), bad_scratch_fields=sum(bool(s["errors"]) for s in scratch),
@@ -524,6 +626,10 @@ def report(r):
         matched = c["dispatches"] - shapes.get("unmatched", 0)
         out.append(f"Recognized launch patterns cover {matched} of {c['dispatches']} dispatches. "
                    "The JSON lists the shape and dimensions of every dispatch.")
+        layouts = Counter(g["layout"]["status"] for g in r["dispatches"])
+        out.append(f"\nThe compute capture layout remains unknown for {layouts['unknown']} of "
+                   f"{c['dispatches']} dispatches. The layout guard predicts {layouts['unsupported']} "
+                   "would fail during resource capture.")
     if r["unclassified_headers"]:
         out.append(f"\nPackets outside the static classifier total {sum(r['unclassified_headers'].values())}.")
     out += ["", "## Static findings", ""]

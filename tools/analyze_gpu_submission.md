@@ -43,6 +43,18 @@ The Python scan continues past a planner rejection to check barriers, scratch un
 
 CSV offsets count 32-bit words from zero. The checks column identifies findings on each packet. JSON includes the dispatch list and evidence for each finding. Static predictions track the supported patterns in `scoped_indexed_plan.hpp`, `scoped_indexed_segments.hpp` and `scoped_delayed_grid.hpp`.
 
+### Register table coverage
+
+For each valid CX, SH or UC reference, `table_coverage` counts `covered` only when the same submission supplies every requested byte. Resources can appear in any descriptor order. Adjacent guest ranges can split a register or value at any byte. The scanner reads in increasing address order and applies repeated SH writes in pair order. A gap of even one byte means `not_captured` and no pairs from that table are applied. Overlapping buffers invalidate the submission.
+
+Coverage describes stored bytes. It does not establish a matching program or a successful reduction. The compute capture check charges every valid reference against its 1 MiB table budget, including repeats. Once exceeded, register evidence stays unknown.
+
+### Compute capture evidence
+
+A recognized launch can still fail during live input capture. Each JSON dispatch has a `layout` object with the observed `COMPUTE_PGM_RSRC2` value and its packet offset, observed program pair presence, observed user slot count and the last offset where register evidence became uncertain. The analyzer folds direct writes and complete SH tables in packet order. It does not read guest memory. A missing table, unresolved child call or unclassified packet discards prior evidence.
+
+The `status` field predicts the input capture route. The `copy`, `buffer`, `image` and `program_only` routes still require live shader and operand checks. A dedicated `feedback` copy skips this guard. Missing evidence is `unknown` and does not fail `--strict`. A predicted `unsupported_indexed_compute_layout` finding at the dispatch is separate from the native planner result and does fail `--strict`.
+
 ## Tests
 
 ```sh

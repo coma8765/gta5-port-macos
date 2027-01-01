@@ -157,25 +157,32 @@ VertexSummary decode_vertex(const SubmissionCapture& capture, const CommandEvent
     return result;
 }
 
-std::optional<ShaderFloatMode> primitive_float_mode(const Resource& header) {
-    if (header.bytes.size() < 96u) return std::nullopt;
-    const auto read = [&](std::size_t offset) {
-        Word value = 0;
-        for (unsigned byte = 0; byte < sizeof(Word); ++byte) value |= Word(header.bytes[offset + byte]) << (8u * byte);
-        return value;
-    };
-    const auto table = Address(read(32u)) | (Address(read(36u)) << 32u);
-    const auto count = header.bytes[92u];
-    if (!table) return std::nullopt;
-    if (count > 64u || table < header.address || table - header.address > header.bytes.size() || count > (header.bytes.size() - static_cast<std::size_t>(table - header.address)) / 8u)
+ShaderFloatMode primitive_float_mode(const Resource& header, const CommandEvent& draw) {
+    // observe_program matched a type-2 header, its relocated SH table and
+    // the draw's 0xc8/0xc9 pair. AnyPS5 7251c7a8 ShaderRegistry::DecodeFloatMode
+    // uses GS RSRC1 and bit 31 for this type, even for a Vertex request.
+    using ps5::gpu::program_detail::read_field;
+    constexpr Word resource = 0x08a;
+    const auto size = header.bytes.size();
+    if (size < 96 || header.bytes[90] != uint8_t(ps5::gpu::fragment_resource::Stage::primitive))
+        throw std::runtime_error("invalid_primitive_header");
+    const auto table = read_field(header, 32, 8) - header.address;
+    const auto count = header.bytes[92];
+    if (table < 96 || table > size || count > (size - table) / 8)
         throw std::runtime_error("invalid_vertex_shader_register_table");
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto position = static_cast<std::size_t>(table - header.address) + i * 8u;
-        if (read(position) != 0x00au) continue;
-        const auto value = read(position + 4u);
-        return ShaderFloatMode{(value >> 12u) & 0xffu, ((value >> 21u) & 1u) != 0u, ((value >> 23u) & 1u) != 0u, ((value >> 31u) & 1u) != 0u};
+    std::optional<Word> flags;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto pos = table + 8*i;
+        if (read_field(header, pos, 4) != resource) continue;
+        if (flags) throw std::runtime_error("ambiguous_primitive_rsrc1");
+        flags = read_field(header, pos+4, 4);
     }
-    return std::nullopt;
+    if (!flags) throw std::runtime_error("missing_primitive_rsrc1");
+    const auto active = draw.get(0x2c00 + resource);
+    if (!active) throw std::runtime_error("missing_draw_primitive_rsrc1");
+    if (*active != *flags) throw std::runtime_error("mismatched_primitive_rsrc1");
+    return {(*flags >> 12) & 0xffu, bool(*flags & (1u << 21)),
+            bool(*flags & (1u << 23)), bool(*flags & (1u << 31))};
 }
 
 template <typename Range, typename Write>
@@ -381,7 +388,7 @@ RecompileRequest vertex_request(const PairPrograms& programs, const CommandEvent
         GraphicsDrawParameters{0u, 0u, 0u, 1u}, std::nullopt, false};
     const GuestContext context{(require_context(draw, 0x2d5u) & 0x00400000u) ? 32u : 64u,
         8u, programs.vertex_users, std::nullopt, std::nullopt, vertex, memory,
-        primitive_float_mode(*programs.vertex.header_resource), {}, {}};
+        primitive_float_mode(*programs.vertex.header_resource, draw), {}, {}};
     return {programs.linked[0].binary, context, Target(), {0u, 0u, 0u, 124u}, graphics, false};
 }
 
@@ -816,6 +823,7 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
 
 } // namespace
 
+#ifndef FIRST_DRAW_REQUEST_TEST
 int main(int argc, char** argv) {
     const bool window = argc == 6 && std::string_view(argv[1]) == "--indexed-window";
     const bool tail = argc == 6 && std::string_view(argv[1]) == "--indexed-tail";
@@ -841,3 +849,4 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+#endif

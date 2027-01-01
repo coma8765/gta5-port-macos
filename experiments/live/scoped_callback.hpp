@@ -137,8 +137,10 @@ public:
         stack.push({pc, regs.rsp, regs.fs, caller});
     }
 
+    bool return_slot(uint64_t pc) const { return pc >= 14 && installed(pc - 14); }
+
     bool finish(uint64_t pc, const cpu::Registers& regs, cpu::GuestMemory& memory) {
-        if (pc < 14 || !installed(pc - 14)) return false;
+        if (!return_slot(pc)) return false;
         if (!active() || owner != &memory) throw std::runtime_error("unsolicited_scoped_callback_return");
         // After the callback's RET and the stack adjustment, the original
         // caller is again on top. The nested CALL left its link two words below.

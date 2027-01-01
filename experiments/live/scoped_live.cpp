@@ -3,6 +3,8 @@
 #include "scoped_live.hpp"
 #include "runtime/selected_executable.hpp"
 #include "service_timer.hpp"
+#include "callback_profile.hpp"
+#include "cpu/native_threads.hpp"
 #include "window_frame.hpp"
 #include "scoped_validation.hpp"
 #include "scoped_compare_progress.hpp"
@@ -16,6 +18,8 @@
 #include "scoped_sync.hpp"
 #include "scoped_record.hpp"
 #include "scoped_growth.hpp"
+#include "scoped_signal.hpp"
+#include "scoped_catch.hpp"
 #include "scoped_bsearch.hpp"
 #include "scoped_finalize.hpp"
 #include "scoped_once.hpp"
@@ -55,6 +59,10 @@
 #include "services/scoped_fusion.hpp"
 #include "services/scoped_fusion_storage.hpp"
 #include "scoped_schedule.hpp"
+#include "cpu/native_service_text.hpp"
+#ifdef PS5_ARM_NATIVE_SERVICES
+#include "scoped_scalar.hpp"
+#endif
 #include "services/scoped_equeue.hpp"
 #include "services/guest_clock.hpp"
 #include "runtime/agc_acquire.hpp"
@@ -79,6 +87,10 @@ namespace ps5::runtime::live_profile {
 namespace {
 using ServiceTimer = BasicServiceTimer<[] { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }>;
 
+using CallbackStep = CallbackProfile::Step<ServiceTimer>;
+using Route = CallbackProfile::Route;
+static_assert(ScopedWorkers::max_workers + 1 <= CallbackProfile::capacity);
+
 // Static owners may be linked after the common CPU archive was built.
 // Bind the exact running image, including its generated native program.
 void native_identity(checkpoint::Hash& hash, const Checkpoints& options) {
@@ -88,7 +100,7 @@ void native_identity(checkpoint::Hash& hash, const Checkpoints& options) {
     for (uint32_t i = 0; i < header->ncmds; ++i) {
         if (command->cmd == LC_UUID) {
             const auto& id = reinterpret_cast<const uuid_command*>(command)->uuid;
-            hash.string("PS5STATE/5/scoped-abi2/services50-http-requests/arm64-checked-fex-v2/x86_64");
+            hash.string("PS5STATE/5/scoped-abi2/services54-exception-handlers/arm64-checked-fex-v2/x86_64");
             hash.add(id, sizeof(id));
             hash.scalar(options.automatic_direct);
             hash.scalar(options.automatic_allocations);
@@ -222,7 +234,7 @@ struct Progress {
     }
 };
 
-void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartup& startup,
+void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& startup,
              const services::NativeObjects& objects, services::ScopedCxx& cxx,
              const services::ScopedProcess& process, const content::Tree& tree,
              const content::Application& application, Progress& progress,
@@ -243,8 +255,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     if (options.automatic_allocations) direct = services::ScopedDirect::large();
     ScopedBatches batches;
     auto& mapper = std::get<services::Batch4>(batches.handlers);
+    ScopedVideo video;
     const auto map_direct = [&](const cpu::Registers& args) {
-        const auto result = address_space.map(engine, args, mapper);
+        const auto result = address_space.map(engine, args, mapper, video.pins());
         progress.mapped_bytes = mappings.mapped_bytes();
         if (result && !progress.map_result) {
             progress.rejected_at_bytes = progress.mapped_bytes;
@@ -254,7 +267,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         return result;
     };
-    ScopedVideo video;
     uint32_t suspended_serial{};
     QueueCompletion completions{gpu::video_slot_count};
     ScopedReadback readback;
@@ -262,6 +274,12 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     ScopedWaveCache wave_cache;
     services::ScopedAudio audio;
     services::ScopedAjm ajm;
+    services::ScopedExceptions exceptions;
+    auto owns_handler = [&](uint64_t address) {
+        return std::ranges::any_of(plan.modules, [&](const auto& owner) {
+            return ScopedThreadExit::executable(owner, address);
+        });
+    };
     services::ScopedPad pad;
     // Leave the pad unbound while the archive is being validated.
     if (host && !options.enabled()) pad.bind(host->pad_source());
@@ -337,12 +355,25 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     allow(callbacks);
     allow(callbacks + 1);
     allow(json_pure_virtual);
+    auto begin_heap = [&] {
+        check(cxx.begin_initializer(engine.memory()) == process.initialize &&
+              cxx.allocator_callbacks() == process.allocator, "invalid_scoped_heap_initializer");
+    };
+    // PRX constructors can allocate before the main CRT reaches _init_env.
+    // Use the same checked main-thread CALL/return sequence as the libraries.
+    // The later CRT call keeps its ordinary verified RET stub.
+    const bool early_heap = process.initialize && !startup.constructors.empty();
+    if (early_heap) {
+        begin_heap();
+        startup.constructors.insert(startup.constructors.begin(), {process.initialize, plan.modules.front().name});
+    }
     ScopedCallbacks initial;
     uint64_t init_trap{};
     for (const auto& [pc, binding] : startup.targets) {
         allowed.insert({pc, pc + 1}, binding);
         if (binding->deferred || binding->required.module != "libc.prx") continue;
         const auto nid = std::string_view(binding->symbol).substr(0, 11);
+        if (early_heap && nid == "bzQExy189ZI") continue;
         if (const auto target = process.replacement(nid)) {
             initial.install(engine, pc, target, nid == services::posix_memalign_nid ||
                                               nid == services::reallocalign_nid);
@@ -359,11 +390,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     ScopedGrowth::install(engine, growth_stub);
     allow(growth_stop);
     ScopedBsearch searches;
+    const auto* search_option = std::getenv("PS5_EXPERIMENT_BSEARCH");
+    const bool specialize_search = search_option && std::string_view(search_option) == "1";
     constexpr auto search_stub = callbacks + 0x140;
     static_assert(search_stub > growth_stop + 1 && ScopedBsearch::stop(search_stub) + 1 < callbacks + page);
     ScopedBsearch::install(engine, search_stub);
     allow(ScopedBsearch::stop(search_stub));
-    ScopedQsort sorts(options.qsort_limit());
+    const auto* proofs = std::getenv("PS5_EXPERIMENT_CALLBACK_PROOFS");
+    ScopedQsort sorts(options.qsort_limit(), proofs && std::string_view(proofs) == "1");
     constexpr auto sort_stub = callbacks + 0x180;
     static_assert(sort_stub > ScopedBsearch::stop(search_stub) + 1 && ScopedQsort::stop(sort_stub) + 1 < callbacks + page);
     ScopedQsort::install(engine, sort_stub);
@@ -388,12 +422,21 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     ScopedInitializers initializers(startup);
     if (initializers.pending()) allow(ScopedInitializers::stop);
     static_assert(ScopedPlugins::stub >= ScopedInitializers::stub + 64);
-    ScopedPlugins plugins(engine, tree, plan, startup, objects, base_registry, allowed);
+    ScopedPlugins plugins(engine, tree, plan, startup, objects, base_registry, allowed, cxx);
     ScopedOnce once;
     constexpr auto once_stub = callbacks + 0x340;
     static_assert(once_stub > ScopedPlugins::finished + 1 && ScopedOnce::stop(once_stub) + 1 < callbacks + page);
     ScopedOnce::install(engine, once_stub);
     allow(ScopedOnce::stop(once_stub));
+    ScopedSignal signals;
+    constexpr auto signal_stub = callbacks + 0x380;
+    static_assert(signal_stub > ScopedOnce::stop(once_stub) + 1 && ScopedSignal::stop(signal_stub) + 1 < callbacks + page);
+    ScopedSignal::install(engine, signal_stub);
+    allow(ScopedSignal::stop(signal_stub));
+    constexpr auto catch_stub = callbacks + 0x3c0;
+    static_assert(catch_stub > ScopedSignal::stop(signal_stub) + 1 &&
+                  catch_stub + ScopedCatch::code.size() <= callbacks + page);
+    engine.write(catch_stub, ScopedCatch::code);
     struct Growth {
         ScopedGrowth link;
         ScopedContextOp op;
@@ -402,7 +445,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         uint64_t caller{};
     };
     std::unordered_map<unsigned, Growth> growing;
+    auto callback_profile = options.load ? nullptr : CallbackProfile::open(progress.retired_submissions, false);
+    CallbackStep constructors(initializers.pending() ? callback_profile.get() : nullptr, 0, Family::initialize);
     const auto main_thread = engine.create(initializers.install(engine));
+    constructors.child(main_thread);
     const std::array threads{main_thread};
     // Startup can generate sample buffers with tens of millions of scalar
     // imports while workers run. Keep the independent wall-clock deadline.
@@ -412,6 +458,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     if (const char* trace = std::getenv("PS5_TRACE_SCOPED_SLICES"); trace && std::string_view(trace) == "1")
         session.enable_scoped_slice_trace();
     session.bind_cancellation(cancelled);
+    auto deliver_signal = [&](const ScopedWorkers::Worker& receiver, uint64_t handler) {
+        session.waits.interrupt_wait(receiver.thread, [&](const Event& pending, uint64_t link) {
+            const auto& saved = pending.exit.state;
+            const auto binding = startup.targets.find(pending.exit.trap_pc);
+            check(binding != startup.targets.end() && binding->second->required.module == "libkernel.prx" &&
+                  saved.fs == receiver.fs, "unsupported_guest_signal_target");
+            const auto nid = binding->second->symbol.substr(0, 11);
+            check((nid == services::scoped_umtx_nid && uint32_t(saved.rsi) == 2 && !saved.r8) ||
+                  services::scoped_posix::operation(nid) == services::scoped_posix::mutex_lock,
+                  "unsupported_guest_signal_target");
+            signals.enter(engine, receiver.thread, saved, link, receiver.bottom, receiver.top, signal_stub, handler);
+        });
+    };
     // Also interrupt a CPU slice already running on the backend.
     std::jthread cancel([&](std::stop_token stop) {
         while (!stop.stop_requested() && !interrupted && !(host && host->closed))
@@ -423,7 +482,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             engine.cancel();
         }
     });
-    if (options.prepare_render) options.prepare_render(session_token);
+    if (options.prepare_render && !options.next_submission) options.prepare_render(session_token);
     // End before the cancellation watcher joins, including on errors.
     struct FinishTiming {
         std::optional<ScopedCpuTiming>& timing;
@@ -450,6 +509,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
     // window. This bounds diagnostic storage regardless of session length.
     std::unordered_map<uint64_t, unsigned> recent;
     unsigned window = 0;
+    auto record_caller = [&](uint64_t ret, unsigned count) {
+        recent[ret] += count;
+        window += count;
+        if (window == 4096) {
+            const auto top_site = std::max_element(recent.begin(), recent.end(),
+                [](auto a, auto b) { return a.second < b.second || (a.second == b.second && a.first > b.first); });
+            progress.busiest_return = top_site->first;
+            progress.busiest_count = top_site->second;
+            progress.window_end += window;
+            window = 0;
+            recent.clear();
+        }
+    };
     bool initialized = false;
     // Only the loader and immutable callback targets are rebuilt. All mutable
     // scoped providers live here, including the file table.
@@ -521,17 +593,20 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         try {
             const auto compute = prepare_chain_compute(engine, mappings, shaders, descriptor,
                 capture, chain, pending_registers, owned);
-            auto& journal = writes.emplace(engine, mappings, compute ? compute->capture : capture, descriptor);
+            auto& journal = writes.emplace(engine, mappings, compute ? compute->capture : capture,
+                                           descriptor, ScopedWriteSet::ChainVm{&vm});
+            const auto scanout = video.pins();
             flip = stage_scoped_chain(capture, chain, journal, clock_ticks,
                 [&](auto packets, ScopedWriteSet& batch, uint32_t, uint32_t) {
                     stage_scoped_chain_draw(engine, mappings, shaders, state, pending_registers,
-                                            packets, batch, owned);
+                                            packets, batch, owned, scanout);
+                    state.draw_seen = true;
                 }, [&](uint32_t handle, uint32_t index) {
                     check(!state.render_target && !state.last_target, "invalid_scoped_render_wait");
                     state.render_target = video.validate_render_wait(engine, mappings, handle, index);
                     state.render_handle = handle;
                     state.render_index = index;
-                }, compute ? &*compute : nullptr, &wave_cache);
+                }, compute ? &*compute : nullptr, &wave_cache, state.draw_seen);
             state.stage(journal);
         } catch (...) {
             dump_scoped_compute_isa(engine, mappings, shaders, descriptor, capture, owned);
@@ -608,6 +683,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         ar(video, audio, ajm, pad, users, web, network, media, json_values, crt, system_extra, offline, additional, np, intent, json, json_init,
            manager, updates, modules, optional, trophy, uds, peripherals, guest_dialogs, av, agc, shaders, system, dialogs,
            posix, flags, queue_registers, attrs, app, playgo, random, counter, kernel, files, queues, apr, heap, libc, batches, libc_core);
+        exceptions.checkpoint(ar, owns_handler);
         heap.checkpoint_usage(ar);
         ar(suspended_serial);
         if (pending) throw std::runtime_error("checkpoint_pending_dispatch");
@@ -650,6 +726,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (pending_compute) throw std::runtime_error("checkpoint_pending_compute");
         if (parked) throw std::runtime_error("checkpoint_pending_scoped_rewind");
         if (json_init.active()) throw std::runtime_error("checkpoint_pending_json_allocator");
+        if (signals.active()) throw std::runtime_error("checkpoint_pending_guest_signal");
         if (notifications.active()) throw std::runtime_error("checkpoint_pending_np_callback");
         if (sorts.active()) throw std::runtime_error("checkpoint_pending_qsort");
         if (finalize.active()) throw std::runtime_error("checkpoint_pending_finalize");
@@ -682,11 +759,41 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             throw std::runtime_error("checkpoint_trigger_passed");
         if (options.interactive_resume(host != nullptr)) pad.bind(host->resume_pad_source());
     }
+    if (options.load) callback_profile = CallbackProfile::open(progress.retired_submissions, true);
+    auto* probe = callback_profile.get();
+    if (probe) {
+        session.measure_engine_time(engine_time);
+#ifdef PS5_ARM_NATIVE_SERVICES
+        // require_arm_owner above guarantees the native thread counters.
+        probe->observe_handoffs(cpu::arm_native::thread_stats(engine).handoffs);
+        session.engine_interval = [probe, &engine](unsigned slot, auto duration) {
+            probe->dispatch(slot, duration, cpu::arm_native::thread_stats(engine).handoffs);
+        };
+#else
+        session.engine_interval = [probe](unsigned slot, auto duration) { probe->dispatch(slot, duration); };
+#endif
+    }
     auto comparisons = ScopedCompareProgress::open();
     if (validation) {
         validation->restored = bool(options.load);
         schedule.observe(validation->lifecycle, validation->restored);
     }
+    cpu::NativeScalarService* offer = nullptr;
+#ifdef PS5_ARM_NATIVE_SERVICES
+    std::optional<ScopedScalarCalls> scalars;
+    if (options.automatic_direct && !options.enabled() && !validation && !comparisons &&
+        !ServiceTimer::active() && !options.gpu_directory && cpu::arm_runtime_available()) {
+        // Restrict CALL, PLT and return to one file-backed executable segment.
+        for (const auto& s : image.module.segments) {
+            if ((s.flags & 3) != 1 || !s.filesz) continue;
+            scalars.emplace(engine, session, image.bias + s.vaddr, image.bias + s.vaddr + s.filesz,
+                            session_token, interrupted);
+            break;
+        }
+    }
+#endif
+    // The restored counter may be non-zero. Bound this continuation alone.
+    auto events_left = options.step_events;
     bool save_pending = options.save != nullptr;
     if (options.gpu_directory) {
         // A save continues with the same writer. A restore never imports a journal.
@@ -696,6 +803,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                 options.native_checkpoint ? ScopedCapture::native_limit : SIZE_MAX, gap);
     }
     while (!interrupted && !cancelled) {
+        if (options.next_submission) {
+            if (!events_left) throw std::runtime_error("submission_step_event_limit");
+            --events_left;
+            if (pending_compute || parked) throw std::runtime_error("submission_step_pending_gpu");
+        }
         if (validation) validation->boundary();
         if (pending_compute) resume_compute();
         if (parked) resume_graphics();
@@ -717,9 +829,29 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         if (options.enabled() || validation) ++progress.events;
         if (validation) validation->lifecycle.boundary(progress.events);
-        auto next = [&] { return session.waits.next(allowed); };
+        auto* request = std::exchange(offer, nullptr);
+        auto next = [&] { return session.waits.next(allowed, request); };
         const auto ticks_before = validation ? session.ticks() : 0;
         auto event = timing ? timing->next(next) : next();
+#ifdef PS5_ARM_NATIVE_SERVICES
+        if (request && (request->completed || request->pending_ret)) {
+            // Every hidden trap has the same proven caller and no wakeups,
+            // callbacks or registry changes. Never cross a diagnostic window.
+            const auto count = unsigned(request->completed);
+            record_caller(scalars->caller, count + bool(request->pending_ret));
+            progress.calls += count;
+            if (count && timing) timing->completed();
+            if (request->pending_ret) {
+                // XMM0 is already committed. Reproduce the ordinary final
+                // stack read without retrying the provider or forcing a RET.
+                std::array<uint8_t, 8> word;
+                check(engine.memory().read(event.exit.state.rsp, word) == cpu::CopyResult::ok &&
+                      std::bit_cast<uint64_t>(word) == request->pending_ret, "changed_scoped_return");
+                complete_service();
+                continue;
+            }
+        }
+#endif
         const bool dispatched = validation && ScopedValidation::dispatched(session, ticks_before, event.thread);
         const auto preserved = validation ? ScopedValidation::sample_preserved(
             engine, event.thread, event.exit, dispatched) : std::nullopt;
@@ -743,19 +875,33 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         progress.caller = 0;
         progress.nid.clear();
         progress.fault = exit.fault_address.value_or(0);
+        if (probe && exit.reason == cpu::Reason::cancelled) probe->cancel();
         if (exit.reason != cpu::Reason::service) throw std::runtime_error(exit.detail);
         auto& context = schedule.select(event);
         auto& bridge = context.bridge;
+        if (pc == ScopedSignal::stop(signal_stub)) {
+            progress.nid = services::raise_exception_nid;
+            signals.finish(engine.memory(), thread, regs);
+            session.waits.finish_interrupt(thread);
+            session.waits.wake();
+            if (thread != main_thread) ++progress.worker_calls;
+            complete_service();
+            continue;
+        }
         if (pc == ScopedOnce::stop(once_stub)) {
             progress.nid = services::execute_once_nid;
+            CallbackStep step(probe, thread, Family::once, true);
             once.resume(engine, thread, regs, context.worker.bottom, context.worker.top);
+            step.finish(true);
             session.waits.wake();
             if (thread != main_thread) ++progress.worker_calls;
             complete_service();
             continue;
         }
         if (pc == ScopedPlugins::finished) {
+            CallbackStep step(probe, thread, plugins.loading() ? Family::initialize : Family::finalize, true);
             auto result = plugins.resume(thread, regs);
+            step.finish(result.has_value());
             if (!result) continue;
             progress.nid = result->loading ? services::load_start_nid : services::stop_unload_nid;
             if (validation) validation->callback_result(result->event, result->value);
@@ -766,7 +912,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         if (pc == ScopedInitializers::stop) {
             check(thread == main_thread && !bridge.active(), "invalid_dependency_return");
+            CallbackStep step(probe, thread, Family::initialize, true);
             initializers.advance(engine, main_thread, regs);
+            if (early_heap && cxx.pending_initializer()) cxx.complete_initializer(process.initialize);
+            step.finish(!initializers.pending());
             continue;
         }
         auto advance_context = [&](Growth& pending, bool resumed) {
@@ -783,12 +932,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             return result;
         };
         auto deliver_np = [&](bool resume, uint64_t caller, services::Batch3* netctl = nullptr) {
-            return notifications.advance(manager, engine, thread, regs, caller, context.worker.bottom,
-                                         context.worker.top, np_stub, resume, [&](uint64_t target) {
+            CallbackStep step(probe, thread, Family::notification, resume);
+            const bool more = notifications.advance(manager, engine, thread, regs, caller,
+                context.worker.bottom, context.worker.top, np_stub, resume, [&](uint64_t target) {
                 return plugins.executable(target) || std::ranges::any_of(plan.modules, [&](const auto& owner) {
                     return ScopedThreadExit::executable(owner, target);
                 });
             }, netctl);
+            step.finish(!more);
+            return more;
         };
         if (pc == ScopedNotification::stop(np_stub)) {
             const bool netctl = notifications.network_poll(thread);
@@ -807,13 +959,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             check(pending != growing.end(), "unsolicited_agc_growth_return");
             progress.nid = pending->second.nid;
             ServiceTimer timer(progress.nid, "libSceAgc.prx", progress.calls, progress.indexed_flips + progress.chain_flips);
+            CallbackStep step(probe, thread, Family::growth, true);
             pending->second.link.finish(engine.memory(), regs);
             const auto result = advance_context(pending->second, true);
+            step.finish(result != 0);
             if (!result) continue;
             std::array<uint8_t, 8> link{};
             check(engine.memory().read(regs.rsp, link) == cpu::CopyResult::ok &&
                   std::bit_cast<uint64_t>(link) == pending->second.caller, "changed_scoped_return");
             if (pending->second.fallback) ++progress.fallback_calls;
+            if (pending->second.nid == scratch_release_nid) ++progress.release_packets;
             growing.erase(pending);
             engine.set_rax(thread, result);
             session.waits.wake();
@@ -824,7 +979,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (pc == ScopedJsonInit::stop(json_stub)) {
             progress.nid = json_init.nid();
             ServiceTimer timer(progress.nid, "libSceJson2.prx", progress.calls, progress.indexed_flips + progress.chain_flips);
-            if (!json_init.resume(engine, thread, regs, context.worker.bottom, context.worker.top, json)) continue;
+            CallbackStep step(probe, thread, Family::json, true);
+            if (!step.completed(json_init.resume(engine, thread, regs, context.worker.bottom,
+                                                 context.worker.top, json))) continue;
             session.waits.wake();
             if (thread != main_thread) ++progress.worker_calls;
             complete_service();
@@ -833,7 +990,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         if (pc == ScopedQsort::stop(sort_stub)) {
             progress.nid = services::qsort_nid;
             ServiceTimer timer(progress.nid, "libc.prx", progress.calls, progress.indexed_flips + progress.chain_flips);
-            if (!sorts.resume(engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
+            CallbackStep step(probe, thread, Family::qsort, true);
+            if (!step.completed(sorts.resume(engine, thread, regs, context.worker.bottom, context.worker.top))) continue;
             session.waits.wake();
             if (thread != main_thread) ++progress.worker_calls;
             complete_service();
@@ -841,15 +999,17 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         if (pc == ScopedFinalize::stop(finalize_stub)) {
             progress.nid = services::cxa_finalize_nid;
-            if (!finalize.resume(cxx, engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
+            CallbackStep step(probe, thread, Family::finalize, true);
+            if (!step.completed(finalize.resume(cxx, engine, thread, regs, context.worker.bottom, context.worker.top))) continue;
             session.waits.wake();
             if (thread != main_thread) ++progress.worker_calls;
             complete_service();
             continue;
         }
         if (pc == ScopedBsearch::stop(search_stub)) {
-            progress.nid = "NesIgTmfF0Q";
-            if (!searches.resume(engine, thread, regs, context.worker.bottom, context.worker.top)) continue;
+            progress.nid = services::bsearch_nid;
+            CallbackStep step(probe, thread, Family::bsearch, true);
+            if (!step.completed(searches.resume(engine, thread, regs, context.worker.bottom, context.worker.top))) continue;
             session.waits.wake();
             if (thread != main_thread) ++progress.worker_calls;
             complete_service();
@@ -858,6 +1018,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         // Keep TLS and the join claim live until all guest destructors return.
         auto finish_thread = [&](uint64_t value, bool via_ret) {
             check(!plugins.pending(thread), "unfinished_plugin_callback");
+            check(!lifetime.handling(regs.fs), "unfinished_guest_catch");
+            check(!signals.active(thread), "unfinished_guest_signal");
             check(!once.active(thread), "unfinished_once_callback");
             check(!notifications.active(thread), "unfinished_np_callback");
             check(!json_init.active(thread), "unfinished_json_allocator");
@@ -866,18 +1028,25 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             check(!searches.active(thread), "unfinished_bsearch");
             check(!growing.contains(thread), "unfinished_agc_growth");
             check(!bridge.active(), "worker_callback_active");
-            if (context.exits.begin(engine, thread, regs, context.worker.bottom, context.worker.top,
-                                    value, via_ret)) return;
+            CallbackStep step(probe, thread, Family::thread_exit);
+            const bool more = context.exits.begin(engine, thread, regs, context.worker.bottom, context.worker.top,
+                                                  value, via_ret);
+            step.finish(!more);
+            if (more) return;
             check(thread != main_thread, via_ret ? "scoped_main_exit" : "scoped_exit");
             schedule.finish(thread, value);
             if (validation) validation->retired();
             ++progress.workers_exited;
         };
         if (pc == ScopedThreadExit::stop) {
+            check(!lifetime.handling(regs.fs), "unfinished_guest_catch");
+            check(!signals.active(thread), "unfinished_guest_signal");
             check(!once.active(thread), "unfinished_once_callback");
             check(!notifications.active(thread) && !json_init.active(thread) && !sorts.active(thread) && !searches.active(thread) && !finalize.active(thread) && !growing.contains(thread) && !bridge.active(),
                   "unfinished_thread_exit_callback");
+            CallbackStep step(probe, thread, Family::thread_exit, true);
             auto value = context.exits.resume(engine, thread, regs);
+            step.finish(value.has_value());
             if (value) {
                 check(thread != main_thread, "scoped_exit");
                 schedule.finish(thread, *value);
@@ -888,6 +1057,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         if (pc == ScopedWorkers::return_trap) {
             check(thread != main_thread && regs.rsp == context.worker.top, "invalid_worker_return");
+            if (probe) probe->worker_exit(thread, true);
             finish_thread(regs.rax, false);
             continue;
         }
@@ -900,11 +1070,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         }
         check(pc != json_pure_virtual, "json_allocator_pure_virtual");
         check(!objects.traps().contains(pc), "unsupported_virtual_call");
-        if (bridge.finish(pc, regs, engine.memory())) {
-            if (init_trap && pc == init_trap + 14) {
+        if (bridge.return_slot(pc)) {
+            const bool initializer = init_trap && pc == init_trap + 14;
+            CallbackStep step(probe, thread, initializer ? Family::initialize : Family::allocator, true);
+            bridge.finish(pc, regs, engine.memory());
+            if (initializer) {
                 cxx.complete_initializer(process.initialize);
                 initialized = true;
             }
+            step.finish(true);
             continue;
         }
         std::array<uint8_t, 8> bytes{};
@@ -923,16 +1097,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         ServiceTimer timer(progress.nid, module, progress.calls, progress.indexed_flips + progress.chain_flips);
         if (validation) validation->caller(progress.caller);
         session.waits.validate(progress.caller);
-        ++recent[progress.caller];
-        if (++window == 4096) {
-            const auto top_site = std::max_element(recent.begin(), recent.end(),
-                [](auto a, auto b) { return a.second < b.second || (a.second == b.second && a.first > b.first); });
-            progress.busiest_return = top_site->first;
-            progress.busiest_count = top_site->second;
-            progress.window_end += window;
-            window = 0;
-            recent.clear();
-        }
+        record_caller(progress.caller, 1);
         const bool worker_tail = thread != main_thread && !bridge.active() &&
             regs.rsp == context.worker.top - 8 && progress.caller == ScopedWorkers::return_trap;
         const bool growth_tail = !growing.empty() && growing.contains(thread) &&
@@ -942,8 +1107,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         });
         check(once.accepts(thread, regs, progress.caller) || finalize.accepts(thread, regs, progress.caller) ||
               notifications.accepts(thread, regs, progress.caller) || json_init.accepts(thread, regs, progress.caller) ||
-              sorts.accepts(thread, regs, progress.caller) || context.exits.accepts(regs, progress.caller) ||
-              growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) ||
+              sorts.accepts(thread, regs, progress.caller) || searches.accepts(thread, regs, progress.caller) ||
+              context.exits.accepts(regs, progress.caller) ||
+              signals.accepts(thread, regs, progress.caller) || growth_tail || worker_tail || bridge.accepts_tail(regs, progress.caller) ||
               (bridge.accepts_nested_call(regs) && (plugin || caller != plan.modules.end())), "invalid_scoped_return");
         const auto& b = [&]() -> const loader::Binding& {
             if (!aliases.empty() && caller != plan.modules.end() && caller->name != target.module)
@@ -972,30 +1138,35 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             check(!initialized && !initializers.pending() && !cxx.pending_initializer() && live_slot(b) &&
                   (plan.modules.size() == 1 || (thread == main_thread && &b == &target &&
                    progress.caller == startup.init_env->return_pc)), "invalid_scoped_init_env");
-            if (pc == init_trap)
-                check(cxx.begin_initializer(engine.memory()) == process.initialize &&
-                      cxx.allocator_callbacks() == process.allocator, "invalid_scoped_heap_initializer");
-            else
+            if (pc == init_trap) begin_heap();
+            else {
+                CallbackStep step(probe, thread, Family::initialize);
                 check(services::init_env(engine.memory(), regs, b.target, progress.caller),
                       "invalid_scoped_init_env");
+                step.finish(true);
+            }
         }
         if (bridge.installed(pc)) {
+            CallbackStep step(probe, thread, pc == init_trap ? Family::initialize : Family::allocator);
             if (nid == services::memalign_nid)
                 check(std::has_single_bit(regs.rdi), "invalid_guest_memalign");
             if (bridge.checks_arguments(pc)) {
                 const auto error = services::ScopedLibcCore::callback_error(nid, engine.memory(), regs, context.error_slot);
                 engine.set_rax(thread, error.value_or(UINT64_MAX));
                 if (error) {
+                    step.finish(true);
                     if (validation) validation->returned(*error);
                     complete_service();
                     continue;
                 }
             }
             bridge.enter(pc, regs, progress.caller);
+            step.finish(false);
             complete_service();
             continue;
         }
         uint64_t value;
+        ScopedTrigInput trig = ScopedTrigInput::other;
         try {
             const bool compute = pc == submit_acb_trap && nid == submit_acb_nid;
             const bool agr = nid == submit_agr_nid && b.required.module == "libSceAgcDriver.prx";
@@ -1033,10 +1204,19 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     if (validation) engine.profile_frame(0);
                     return;
                 }
-                if (progress.capture_path) {
+                if (options.next_submission || progress.capture_path) {
                     std::vector<ScopedDispatchState> states;
                     capture_scoped_state(engine, mappings, shaders, descriptor, capture, owned, &states);
                     std::cerr << "scoped_capture_resources=" << capture.resources.size() << '\n';
+                    if (options.next_submission) {
+                        // No command staging, guest writes, queue acceptance or retirement.
+                        // An empty resource list is evidence of a gap, never a usable shader.
+                        gpu::save_capture(options.next_submission, gpu::encode_submission(capture));
+                        progress.submission = compute ? "compute" : "graphics";
+                        progress.saved = true;
+                        std::cerr << "submission_step_events=" << options.step_events - events_left << '\n';
+                        return;
+                    }
                     if (!compute && !capture.resources.empty()) {
                         try {
                             const auto units = plan_scoped_graphics(capture.commands.words, capture.commands.address);
@@ -1245,7 +1425,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         return;
                     }
                     // Single-descriptor captures cannot describe the pointer and size arrays.
-                    if (progress.capture_path || progress.stream)
+                    if (options.next_submission || progress.capture_path || progress.stream)
                         throw std::runtime_error("unsupported_multi_submit_capture");
                     auto ticket = completions.reserve();
                     completions.publish(ticket, [&] {
@@ -1299,9 +1479,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         } else if constexpr (std::is_same_v<Provider, services::Batch3>) {
                             if (nid == services::Batch3::check_callback_nid && deliver_np(false, progress.caller, &h))
                                 return std::nullopt;
-                            if (nid == services::json_legacy_nid)
-                                return json_init.begin(engine, thread, r, progress.caller, context.worker.bottom,
+                            if (nid == services::json_legacy_nid) {
+                                CallbackStep step(probe, thread, Family::json);
+                                const auto status = json_init.begin(engine, thread, r, progress.caller, context.worker.bottom,
                                     context.worker.top, json_stub, image, json, nid, process.compiled_sdk);
+                                step.finish(status.has_value());
+                                return status;
+                            }
                             return h.dispatch(nid, memory, r, context.error_slot, &media, &json);
                         } else if constexpr (std::is_same_v<Provider, services::Batch4>) {
                             if (Provider::index(nid) == Provider::Fuse) {
@@ -1336,7 +1520,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (b.required.module == "libSceVideoOut.prx") session.waits.notify_queues(queues);
             } else if (pc >= extended_first && pc < extended_end) {
                 const auto& ext = extended_import(pc, b.required.module.value_or(""), nid);
-                if (ext.gate) check(np.supports(ext.gate) ? np.count(ext.gate) != 0 : modules.loaded(ext.gate),
+                if (ext.gate) check(np.supports(ext.gate) ? np.loaded(ext.gate) : modules.loaded(ext.gate),
                                     "extended_module_not_loaded");
                 auto& memory = engine.memory();
                 switch (ext.service) {
@@ -1381,8 +1565,11 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     break;
                 case ExtendedService::kernel:
                     if (system_extra.module_call(nid)) {
+                        CallbackStep step(nid == services::dlsym_nid ? nullptr : probe, thread,
+                                          nid == services::load_start_nid ? Family::initialize : Family::finalize);
                         const auto result = plugins.request(nid, thread, regs, progress.caller,
-                            context.worker.bottom, context.worker.top, progress.events);
+                            context.worker.bottom, context.worker.top, progress.events, !initializers.pending());
+                        step.finish(result.has_value());
                         if (!result) continue;
                         value = *result;
                         break;
@@ -1396,16 +1583,21 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 case ExtendedService::libc: {
                     const auto& ids = services::libc_runtime_nids;
                     value = regs.rax;
-                    if (nid == "NesIgTmfF0Q" && regs.rdx) {
-                        check(regs.r8 >= image.bias && std::ranges::any_of(image.module.segments, [&](const auto& s) {
-                            const auto address = regs.r8 - image.bias;
-                            return (s.flags & 3) == 1 && address >= s.vaddr && address - s.vaddr < s.filesz;
-                        }), "invalid_bsearch_target");
-                        searches.begin(engine, thread, regs, progress.caller, context.worker.bottom,
-                                       context.worker.top, search_stub);
+                    const bool search = nid == services::bsearch_nid;
+                    CallbackStep step(search ? probe : nullptr, thread, Family::bsearch);
+                    if (search && regs.rdx) {
+                        const bool isolated = thread == main_thread && !progress.workers_started;
+                        if (step.completed(searches.begin(engine, thread, regs, progress.caller,
+                                context.worker.bottom, context.worker.top, search_stub, plan.modules,
+                                specialize_search && isolated))) {
+                            session.waits.wake();
+                            complete_service();
+                        }
                         continue;
                     }
-                    if (nid == ids[0]) {
+                    if (nid == ids[18] && lifetime.handling(regs.fs)) value = lifetime.begin(regs);
+                    else if (nid == ids[13]) value = lifetime.uncaught(regs.fs);
+                    else if (nid == ids[0]) {
                         const auto [x,y] = engine.scalar_args(thread);
                         engine.set_scalar_result(thread, crt.scaled_sinh(x,y));
                     } else if (nid == ids[20] || nid == ids[30])
@@ -1413,6 +1605,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     else if (nid == ids[28]) crt.trig(memory,regs,engine.double_arg(thread));
                     else if (registry.contains(pc)) value = registry.invoke(pc, memory, regs);
                     else value = crt.dispatch(nid,memory,regs,stdout_address,files.owns_stream(regs.rdi));
+                    step.finish(true);
                     break;
                 }
                 }
@@ -1422,10 +1615,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = scoped_suspend_point(agc, progress.serials, progress.suspend_points, progress.stream);
                 suspended_serial = progress.serials[0];
                 indexed_queue.suspend(suspended_serial);
-            } else if (const auto idx = b.required.module == "libSceAgcDriver.prx"
-                                            ? scoped_driver_progression_index(b, pc)
-                                            : services::progression_index(b, pc);
-                       idx && services::progression_imports[*idx].group != services::ProviderGroup::basic) {
+            } else if (const auto idx = scoped_additional_index(b, pc)) {
                 const auto& entry = services::progression_imports[*idx];
                 if (entry.group == services::ProviderGroup::agc) {
                     check(agc.initialized(), "invalid_agc_setup");
@@ -1438,7 +1628,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     value = additional.call(entry, engine, thread, regs, !video.validate_wait_vblank(regs.rsi),
                                             intent, offline.extra_save, false, dialogs.save_initialized(), stdout_address);
             } else if (b.required.module == "libc.prx" && nid == services::sinf_nid &&
-                primary_scalar(engine, thread, pc, nid, regs, context.error_slot))
+                primary_scalar(engine, thread, pc, nid, regs, context.error_slot, &trig))
                 value = regs.rax;
             else if (registry.contains(pc))
                 value = registry.invoke(pc, engine.memory(), regs);
@@ -1453,7 +1643,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                                     regs.rdi == services::ScopedPlayGo::module_id ? playgo.load_count() != 0 :
                                     regs.rdi == services::ScopedAppContent::module_id ? app.load_count() != 0 :
                                     regs.rdi == services::ScopedDialogs::module_id ? dialogs.load_count() != 0 :
-                                    np.supports(regs.rdi) ? np.count(regs.rdi) != 0 :
+                                    np.supports(regs.rdi) ? np.loaded(regs.rdi) :
                                     regs.rdi == services::uds_module_id ? uds.loaded() : modules.loaded(regs.rdi);
                 value = loaded ? 0 : 0x805a1001;
             } else if (b.required.module == "libSceSysmodule.prx" && nid == ScopedUpdateModule::unload_nid) {
@@ -1468,11 +1658,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         std::get<services::Batch6>(batches.handlers).reset_share();
                 }
                 else if (np.supports(regs.rdi)) {
+                    const bool had_json = np.json_loaded();
                     value = np.unload(regs.rdi, !json_values.empty() || json_init.live() || json_init.active());
-                    if (!value && !np.count(regs.rdi)) {
-                        if (regs.rdi == 0xe7) json = {};
-                        if (regs.rdi == 0x9d) media.reset(0x9d);
-                    }
+                    if (!value && had_json && !np.json_loaded()) json = {};
+                    if (!value && regs.rdi == 0x9d && !np.loaded(regs.rdi)) media.reset(0x9d);
                 }
                 else {
                     value = modules.unload(regs.rdi);
@@ -1506,8 +1695,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 check(np.json_loaded(), "json_module_not_loaded");
                 check(!json_init.active(), "nested_json_callback");
                 if (json_init.live() && (nid == services::scoped_json_nids[6] || nid == services::scoped_json_nids[8])) {
+                    CallbackStep step(probe, thread, Family::json);
                     const auto status = json_init.begin(engine, thread, regs, progress.caller, context.worker.bottom,
                         context.worker.top, json_stub, image, json, nid, process.compiled_sdk);
+                    step.finish(status.has_value());
                     if (!status) continue;
                     value = *status;
                 } else value = json.dispatch(nid, engine.memory(), regs, json_allocator_vptr);
@@ -1549,7 +1740,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libSceUserService.prx" && std::ranges::count(services::scoped_user_nids, nid))
                 value = users.dispatch(nid, engine.memory(), regs);
             else if (pc == user_trap + 64 && b.required.module == "libkernel.prx" && nid == services::mprotect_nid)
-                value = scoped_detail::protect_image(engine, plan, regs);
+                value = scoped_detail::protect_memory(engine, plan, mappings, direct, regs);
             else if (pc == user_trap + 66 && b.required.module == "libSceAgc.prx" && nid == services::agc_init_nid) {
                 value = agc.initialize(engine.memory(), regs.rdi, regs.rsi);
                 if (!value) progress.agc_version = uint32_t(regs.rsi);
@@ -1576,6 +1767,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 const ScopedStackBounds stack{context.worker.bottom, context.worker.top};
                 auto record = [&](const ScopedContextWords& words, bool fallback = false) {
                     check(!growing.contains(thread), "recursive_agc_growth");
+                    CallbackStep step(probe, thread, Family::growth);
                     Growth work{};
                     work.caller = progress.caller;
                     work.nid = nid;
@@ -1583,6 +1775,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                     work.op.begin(regs.rdi, words, regs.rsp, stack);
                     value = advance_context(work, false);
                     if (!value) growing.emplace(thread, std::move(work));
+                    step.finish(value != 0, fallback ? Route::fallback_provider : Route::ordinary);
                     return value != 0;
                 };
                 if (pc >= fallback_base && pc < fallback_end) {
@@ -1624,7 +1817,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 else if (pc == user_trap + 202 && nid == scratch_write_nid)
                     value = scoped_write_data(engine, regs, stack);
                 else if (pc == user_trap + 204 && nid == scratch_release_nid) {
-                    value = scoped_release_mem(engine, regs, stack);
+                    // A callback may itself record in place, but cannot start another growth.
+                    if (growing.contains(thread)) value = scoped_release_mem(engine, regs, stack);
+                    else if (!record(scoped_release_words(engine, regs, stack))) continue;
                     ++progress.release_packets;
                 } else if (pc == user_trap + 206 && nid == scratch_wait_nid)
                     value = scoped_wait_reg_mem(engine, regs, stack);
@@ -1668,6 +1863,20 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
             } else if (pc == scoped_tls_trap && nid == tls_get_addr_nid && b.required.module == "libkernel.prx") {
                 value = tls_get_addr(engine.memory(), workers.tls_layout(), context.worker.fs, regs);
+            } else if (pc == install_exception_trap && b.required.module == "libkernel.prx" &&
+                       nid == services::install_exception_nid) {
+                value = exceptions.install(uint32_t(regs.rdi), regs.rsi, owns_handler);
+            } else if (pc == raise_exception_trap && b.required.module == "libkernel.prx" &&
+                       nid == services::raise_exception_nid) {
+                const auto* receiver = schedule.live_worker(regs.rdi);
+                value = exceptions.raise(uint32_t(regs.rsi), receiver != nullptr, [&](uint64_t handler) {
+                    const auto id = receiver->thread;
+                    signals.request(id, receiver->fs, handler, session.waits.runnable_for_signal(id),
+                                    [&](uint64_t target) { deliver_signal(*receiver, target); });
+                });
+            } else if (pc == kernel_posix_clock_trap && b.required.module == "libkernel.prx" &&
+                       nid == posix_clock_gettime_nid) {
+                value = network.dispatch(nid, engine.memory(), regs, context.error_slot, web);
             } else if (b.required.module == "libkernel.prx" && nid == posix_equal_nid) {
                 value = regs.rdi == regs.rsi;
             } else if (b.required.module == "libkernel.prx" && nid == posix_detach_nid) {
@@ -1677,7 +1886,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = services::scoped_posix_io(nid, files, engine.memory(), regs, context.error_slot);
             } else if ((b.required.module == "libkernel.prx" && std::ranges::count(services::scoped_kernel_core_nids, nid)) ||
                        (b.required.module == "libc.prx" && nid == services::scoped_clock_nid)) {
-                if (nid == services::scoped_sleep_nid) {
+                if (nid == services::scoped_umtx_nid) {
+                    auto result = services::scoped_umtx(engine.memory(), context.error_slot, session.waits,
+                                                        event, progress.caller);
+                    if (!result) {
+                        signals.parked(thread, regs.fs, [&](uint64_t target) { deliver_signal(context.worker, target); });
+                        continue;
+                    }
+                    value = *result;
+                } else if (nid == services::scoped_sleep_nid) {
                     if (session.waits.delay(event, progress.caller, uint64_t(uint32_t(regs.rdi)) * 1000000)) continue;
                     value = 0;
                 } else if (nid == services::scoped_checked_release_nid) {
@@ -1713,17 +1930,20 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = *result;
                 if (!value && (nid == services::scoped_event_flag_nids[1] || nid == services::scoped_event_flag_nids[2]))
                     session.waits.notify_sleepers([&](uint64_t fs) { return flags.ready(fs); });
-            } else if (services::thread_pad_construct_binding(b, pc)) {
+            } else if (scoped_primary_binding<services::thread_pad_construct_nid>(b, pc)) {
                 thread_pad.construct(engine.memory(), regs.rdi);
                 pad_parent = regs.fs;
                 value = regs.rax;
-            } else if (services::thread_pad_launch_binding(b, pc)) {
+            } else if (scoped_primary_binding<services::thread_pad_launch_nid>(b, pc)) {
                 check(pad_parent == regs.fs, "thread_pad_wrong_owner");
                 if (!thread_pad.released()) {
                     const auto entry = thread_pad.launch_entry(engine.memory(), regs.rdi, regs.rsi);
                     const cpu::Registers child{.rdi = regs.rsi, .rdx = entry, .rcx = regs.rdi};
-                    check(!schedule.create(workers, attrs, child, false, false, initial, scoped_errno_address),
-                          "thread_pad_create_failed");
+                    CallbackStep step(probe, thread, Family::thread_entry);
+                    unsigned slot{};
+                    check(!schedule.create(workers, attrs, child, false, initial, scoped_errno_address,
+                                           probe ? &slot : nullptr), "thread_pad_create_failed");
+                    step.child(slot);
                     check(engine.memory().read(regs.rsi, bytes) == cpu::CopyResult::ok, "thread_pad_invalid_slot");
                     thread_pad.begin_launch(engine.memory(), regs.rdi, regs.rsi, std::bit_cast<uint64_t>(bytes), entry);
                     ++progress.workers_started;
@@ -1732,21 +1952,22 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 }
                 thread_pad.finish_launch(engine.memory(), regs.rdi);
                 value = regs.rax;
-            } else if (services::thread_pad_release_binding(b, pc)) {
+            } else if (scoped_primary_binding<services::thread_pad_release_nid>(b, pc)) {
                 thread_pad.child_release(engine.memory(), regs.rdi, regs.fs);
                 session.waits.notify_sleepers([&](uint64_t fs) { return fs == pad_parent; });
                 value = regs.rax;
-            } else if (services::thread_pad_destroy_binding(b, pc)) {
+            } else if (scoped_primary_binding<services::thread_pad_destroy_nid>(b, pc)) {
                 check(pad_parent == regs.fs, "thread_pad_wrong_owner");
                 thread_pad.destroy(engine.memory(), regs.rdi);
                 pad_parent = 0;
                 value = regs.rax;
-            } else if (services::thread_join_binding(b, pc)) {
+            } else if (scoped_primary_binding<services::thread_join_nid>(b, pc)) {
                 check(!regs.rsi, "unsupported_thread_join_result");
                 value = schedule.join(engine.memory(), regs.fs, regs.rdi, 0);
             } else if (const auto worker_op = scoped_worker_operation(nid);
                        b.required.module == "libkernel.prx" && std::ranges::count(scoped_worker_nids, worker_op)) {
                 if (worker_op == scoped_worker_nids[3]) {
+                    if (probe && thread != main_thread) probe->worker_exit(thread, false);
                     finish_thread(regs.rdi, true);
                     complete_service();
                     if (thread != main_thread) ++progress.worker_calls;
@@ -1756,10 +1977,15 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (worker_op == scoped_worker_nids[2])
                     error = schedule.join(engine.memory(), regs.fs, regs.rdi, regs.rsi);
                 else {
+                    CallbackStep step(probe, thread, Family::thread_entry);
+                    unsigned slot{};
                     error = schedule.create(workers, attrs, regs, worker_op == scoped_worker_nids[0],
-                                            nid == services::thread_create_nid, initial, scoped_errno_address);
-                    if (!error) ++progress.workers_started;
-                    else ++progress.worker_create_errors;
+                                            initial, scoped_errno_address,
+                                            probe ? &slot : nullptr);
+                    if (!error) {
+                        step.child(slot);
+                        ++progress.workers_started;
+                    } else ++progress.worker_create_errors;
                 }
                 value = scoped_worker_result(nid, error);
                 if (validation && error) validation->provider_error();
@@ -1797,7 +2023,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = address_space.unreserve(regs.rdi, regs.rsi, mapper);
             else if (b.required.module == "libkernel.prx" && pc == scoped_services + 0x414 && nid == scoped_query_nid)
                 value = services::scoped_virtual_query(engine.memory(), regs, vm, mappings, direct);
-            else if (services::direct_map_binding(b, pc)) {
+            else if (scoped_primary_binding<services::direct_map_nid>(b, pc)) {
                 // sceKernelMapNamedDirectMemory passes the label after the
                 // return address. Validate it without using it for placement.
                 check(context.worker.top - regs.rsp >= 16 &&
@@ -1806,7 +2032,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = vm.map_anywhere(engine.memory(), regs, map_direct);
                 if (validation && value) validation->provider_error();
             } else if (b.required.module == "libkernel.prx" && nid == services::scoped_map_nid) {
-                value = map_direct(regs);
+                // Without fixed placement the address slot holds a hint.
+                // Use the named mapping's reservation and rollback path.
+                value = services::ScopedVm::can_place_direct(uint32_t(regs.rcx))
+                          ? vm.map_anywhere(engine.memory(), regs, map_direct) : map_direct(regs);
                 if (validation && value) validation->provider_error();
             } else if (b.required.module == "libkernel.prx" && nid == services::scoped_batch_nid) {
                 ++progress.batches;
@@ -1828,9 +2057,33 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 if (!value && (op == services::scoped_posix::cond_signal ||
                                op == services::scoped_posix::cond_broadcast))
                     session.waits.notify_sleepers([&](uint64_t fs) { return posix.condition_signalled(fs); });
+            } else if (b.required.module == "libc.prx" && nid == services::scoped_catch_nids[0]) {
+                check(caller != plan.modules.end() && !plugin && !bridge.active() && !signals.active(thread) &&
+                      !context.exits.active() && !once.active(thread) && !notifications.active(thread) &&
+                      !sorts.active(thread) && !searches.active(thread) && !json_init.active(thread) &&
+                      !finalize.active(thread) && !growing.contains(thread) && !plugins.pending(thread),
+                      "unsupported_guest_throw_context");
+                lifetime.raise(regs, heap, [&](uint64_t token) {
+                    ScopedCatch::transfer(engine, thread, regs, progress.caller, context.worker.bottom,
+                                          context.worker.top, token, catch_stub, *caller, plan);
+                });
+                // The throw never returns to its caller. Resume the checked
+                // guest trampoline without offering a normal service RET.
+                registry.commit();
+                if (thread != main_thread) ++progress.worker_calls;
+                complete_service();
+                continue;
+            } else if (b.required.module == "libc.prx" && nid == services::scoped_catch_nids[1]) {
+                value = lifetime.end(engine.memory(), regs, heap);
+            } else if (b.required.module == "libc.prx" && std::ranges::count(backtrace_nids, nid)) {
+                value = scoped_backtrace(nid, engine.memory(), regs, progress.caller,
+                                         context.worker.bottom, context.worker.top, plan.modules);
             } else if (b.required.module == "libc.prx" && nid == services::cxa_finalize_nid) {
-                if (finalize.begin(cxx, engine, thread, regs, progress.caller, context.worker.bottom,
-                                   context.worker.top, finalize_stub)) continue;
+                CallbackStep step(probe, thread, Family::finalize);
+                const bool more = finalize.begin(cxx, engine, thread, regs, progress.caller, context.worker.bottom,
+                                                 context.worker.top, finalize_stub);
+                step.finish(!more);
+                if (more) continue;
                 value = regs.rax;
             } else if (b.required.module == "libc.prx" && nid == services::bad_cast_d1_nid) {
                 objects.destroy_bad_cast(engine.memory(), regs.rdi);
@@ -1844,8 +2097,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                         return std::ranges::any_of(plan.modules, owns) ||
                                (plugin && std::ranges::any_of(plugin->plan.modules, owns));
                     };
-                    if (once.begin(engine, thread, regs, progress.caller, context.worker.bottom,
-                                   context.worker.top, once_stub, executable)) continue;
+                    CallbackStep step(probe, thread, Family::once);
+                    try {
+                        const bool more = once.begin(engine, thread, regs, progress.caller, context.worker.bottom,
+                                                     context.worker.top, once_stub, executable);
+                        step.finish(!more);
+                        if (more) continue;
+                    } catch (const std::runtime_error& error) {
+                        if (std::string_view(error.what()) == "scoped_lock_wait") step.park();
+                        throw;
+                    }
                     value = 1;
                 } else value = lifetime.dispatch(nid, engine.memory(), regs, heap);
             } else if (b.required.module == "libc.prx" && nid == services::thread_sleep_nid) {
@@ -1855,7 +2116,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 value = 0;
             } else if (b.required.module == "libc.prx" && (nid == services::mutex_try_nid ||
                        nid == services::timed_condition_nid || std::ranges::count(services::scoped_cxx_nids, nid))) {
-                value = cxx.dispatch(nid, engine.memory(), regs);
+                value = cxx.dispatch(nid, engine.memory(), regs, plugin ? &plugin->module() : nullptr);
                 if (!value && (nid == services::scoped_cxx_sync_nids[0] || nid == services::scoped_cxx_sync_nids[4]))
                     session.waits.notify_sleepers([&](uint64_t fs) { return cxx.condition_signalled(fs); });
             } else if (b.required.module == "libc.prx" && nid == services::memset_nid &&
@@ -1877,16 +2138,24 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
             else if (b.required.module == "libc.prx" && nid == services::memcmp_nid)
                 value = services::scoped_memcmp(engine.memory(), regs.rdi, regs.rsi, regs.rdx);
             else if (b.required.module == "libc.prx" && services::batch11_primary(pc - user_trap, nid)) {
-                if (nid == services::qsort_nid && regs.rsi >= 2) {
+                const bool sort = nid == services::qsort_nid;
+                CallbackStep step(sort ? probe : nullptr, thread, Family::qsort);
+                if (sort && regs.rsi >= 2) {
                     check(ScopedThreadExit::executable(image, regs.rcx), "invalid_qsort_target");
                     if (services::verified_sort_u32(engine.memory(), regs)) {
                         check(regs.rdi > regs.rsp + 7 || regs.rdi + (regs.rsi * 4 - 1) < regs.rsp,
                               "invalid_qsort_entry");
                         services::sort_u32(engine.memory(), regs.rdi, regs.rsi);
                     } else if (!sorts.begin(engine, thread, regs, progress.caller, context.worker.bottom,
-                                            context.worker.top, sort_stub, &image)) continue;
+                                            context.worker.top, sort_stub, &image,
+                                            probe ? &probe->sort_checks() : nullptr)) {
+                        step.finish(false, options.qsort_limit() == services::ScopedSort::Limit::standard
+                                           ? Route::standard_limit : Route::unverified_key);
+                        continue;
+                    }
                     value = regs.rax;
                 } else value = services::batch11_dispatch(nid, engine.memory(), regs);
+                step.finish(true);
             } else if (b.required.module == "libc.prx" && nid == services::scoped_vsnprintf_nid)
                 value = services::scoped_vsnprintf(engine.memory(), regs);
             else if (b.required.module == "libc.prx" && nid == services::scoped_printf_nid)
@@ -1895,13 +2164,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 const auto [base, exponent] = engine.scalar_args(thread);
                 engine.set_scalar_result(thread, services::scoped_powf(base, exponent));
                 value = regs.rax;
-            } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs, context.error_slot))
+            } else if (b.required.module == "libc.prx" && primary_scalar(engine, thread, pc, nid, regs, context.error_slot, &trig))
                 value = regs.rax;
             else if (b.required.module == "libSceSystemService.prx" && std::ranges::count(services::scoped_platform_nids, nid))
                 value = progress.platform.dispatch(nid, engine.memory(), regs);
             else if (b.required.module == "libSceSystemService.prx" && nid == services::system_param_nid) {
                 value = scoped_system_param(engine.memory(), uint32_t(regs.rdi), regs.rsi);
-            } else if (services::save_dialog_initialize_binding(b, pc) || services::save_dialog_update_binding(b, pc))
+            } else if (scoped_primary_binding<services::save_dialog_initialize_nid>(b, pc) ||
+                       scoped_primary_binding<services::save_dialog_update_nid>(b, pc))
                 value = dialogs.save(nid, modules.loaded(services::ScopedDialogs::save_module_id));
             else if (b.required.module == "libSceCommonDialog.prx" && nid == services::common_dialog_initialize_nid)
                 value = dialogs.dispatch(nid, engine.memory(), regs.rdi);
@@ -1933,6 +2203,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
                 session.waits.sleep_until_ready(event, progress.caller);
             } else if (reason == "scoped_lock_wait") {
                 session.waits.park(event, progress.caller);
+                if (b.required.module == "libkernel.prx" &&
+                    services::scoped_posix::operation(nid) == services::scoped_posix::mutex_lock)
+                    signals.parked(thread, regs.fs, [&](uint64_t target) { deliver_signal(context.worker, target); });
             } else throw;
             continue;
         }
@@ -1940,7 +2213,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
               std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");
         engine.set_rax(thread, value);
         registry.commit();
-        if (menu.enabled() && b.required.module == "libScePad.prx" &&
+        if (menu.enabled() && b.required.module == "libScePad.prx" && pad.connected(uint32_t(regs.rdi)) &&
             ((nid == services::pad_read_nid && value == 1) ||
              (nid == services::scoped_pad_nids[1] && value == 0))) menu.delivered();
         if (validation) validation->returned(value);
@@ -1954,7 +2227,21 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, const PreparedStartu
         // Offer only a normal image caller, after all service effects commit.
         if (pc != scoped_divide_trap && !bridge.active() && caller != plan.modules.end())
             cpu::offer_scoped_return(engine, thread, exit, progress.caller);
+#ifdef PS5_ARM_NATIVE_SERVICES
+        if (scalars && trig != ScopedTrigInput::other &&
+            scalars->candidate(trig == ScopedTrigInput::finite, request && request->completed) &&
+            thread == main_thread && !progress.workers_started && !plugins.used() && !plugin &&
+            caller == plan.modules.begin() && &b == &target && b.module == image.name &&
+            !pending_compute && !parked && !initializers.pending() && !cxx.pending_initializer() &&
+            !bridge.active() && !context.exits.active() && !once.active(thread) &&
+            !signals.active(thread) && !notifications.active(thread) && !json_init.active(thread) && !sorts.active(thread) &&
+            !finalize.active(thread) && !searches.active(thread) && growing.empty() &&
+            scalars->offer(b, pc, progress.caller, std::min<unsigned>(
+                4096 - window, 1'000'000 - progress.calls % 1'000'000)))
+            offer = &scalars->request;
+#endif
     }
+    if (probe) probe->cancel();
     throw std::runtime_error("cancelled");
 }
 }
@@ -1981,6 +2268,8 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             if (!dir || !*dir || (changes && std::string_view(changes) == "1"))
                 throw std::runtime_error("menu_probe_requires_readback");
         }
+        if (!options.valid_submission_step() || (options.next_submission && host))
+            throw std::runtime_error("invalid_submission_step");
         if (!options.valid_seconds())
             throw std::runtime_error("invalid_scoped_seconds");
         if ((options.large_mappings && (options.enabled() || options.extended_mappings)) ||
@@ -2016,7 +2305,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         const auto libc = read_planned_module(*tree, path, remaining);
         if (!image || !libc) throw std::runtime_error("missing_scoped_module");
         services::NativeObjects objects(*libc, object_base);
-        const auto indexed_tools = indexed_live_tools();
+        const auto indexed_tools = indexed_live_tools(options.window_exporter, options.window_store);
         checkpoint::Hash hash;
         auto module = [&](std::string_view name, const auto& data) {
             if (options.native_checkpoint && data) {
@@ -2079,7 +2368,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         engine = options.prepare_only ? cpu::preparation_engine() : cpu::native_arm64();
         if (!options.prepare_only) cpu::enable_scoped_vdivss(*engine);
         const auto layout = session_heap(options.extended_mappings, hash);
-        const auto startup = prepare_scoped_entry(*engine, plan, *image, objects, layout.arenas, &dependencies,
+        auto startup = prepare_scoped_entry(*engine, plan, *image, objects, layout.arenas, &dependencies,
                                                   options.stop_after_checkpoint ? &replay_guard : nullptr);
         dependencies.clear();
         services::ScopedProcess process;
@@ -2135,8 +2424,11 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         }
     }
     if (options.observe || options.stop_after_checkpoint) progress.report_trace();
+    if (!failure && options.next_submission && !progress.saved)
+        failure = "submission_step_no_capture";
     if (!failure) {
-        progress.print(options.prepare_only ? "prepared" :
+        progress.print(options.next_submission ? "submission_captured" :
+                       options.prepare_only ? "prepared" :
                        options.stop_after_checkpoint ? "checkpoint_saved" :
                        options.skip_draw_flips ? "skip_draw_complete" :
                        progress.menu.complete() ? "menu_probe_complete" : "submission_ready");

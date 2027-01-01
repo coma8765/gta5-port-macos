@@ -115,6 +115,22 @@ int main(int argc, char** argv) {
 #ifdef PS5_ARCHIVE_METAL
     if (argc == 3 && std::string_view(argv[2]) == "--probe-graphics")
         return archive_graphics::replay(argv[1]);
+    const std::string_view probe = argc == 4 ? argv[2] : "";
+    if (probe == "--probe-graphics-counter" || probe == "--probe-graphics-buffer" ||
+        probe == "--probe-graphics-image") {
+        using archive_graphics::OutputKind;
+        const auto kind = probe == "--probe-graphics-counter" ? OutputKind::counter :
+                          probe == "--probe-graphics-buffer" ? OutputKind::buffer : OutputKind::image;
+        Address address{};
+        const std::string_view arg(argv[3]);
+        const auto end = arg.data() + arg.size();
+        const auto [pos,error] = std::from_chars(arg.data(),end,address);
+        if (error != std::errc{} || pos != end || !address) {
+            std::cerr << "invalid_output_address\n";
+            return 2;
+        }
+        return archive_graphics::replay(argv[1],address,kind);
+    }
     if (argc == 3 && std::string_view(argv[2]) == "--check-graphics")
         return archive_graphics::scan(argv[1]);
 #endif

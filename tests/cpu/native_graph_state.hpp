@@ -20,7 +20,7 @@ struct State {
 };
 struct Path {
     std::string_view exit;
-    uint64_t local{}, tails{}, hits{}, misses{};
+    uint64_t local{}, tails{}, hits{}, misses{}, dynamic{};
     bool operator==(const Path&) const = default;
 };
 enum class Refusal { none, protected_write, other };
@@ -113,8 +113,19 @@ Stats RUN_GRAPH(State& s, Run cfg) {
                                  s.pc,cfg.budget,cfg.stop,cfg.service,s.cancel);
     s.blocks = dispatch.blocks - before;
 #ifdef PS5_ARM_DISPATCH_STATS
-    if (cfg.path) *cfg.path = {dispatch.exit,dispatch.links.local,dispatch.links.tails,
-                               dispatch.links.lookup_hits,dispatch.links.lookup_misses};
+    if (cfg.path) {
+        const auto& links = dispatch.links;
+        const auto& t = links.transfers;
+        *cfg.path = {dispatch.exit,links.local,links.tails,links.lookup_hits,links.lookup_misses,t.dynamic};
+        // These paths have no frame fusion. The only stop/service is a
+        // linked final jump, counted in ARM_DISPATCH but not ARM_TRANSFERS.
+        const auto exit = cfg.path->exit;
+        if (t.graph_local != links.local || t.fused_local || t.resume_steps ||
+            t.graph_entries != links.regions || t.graph_charges != links.region_charges ||
+            t.tails + (exit == "stop" || exit == "service") != links.tails ||
+            t.budget != (exit == "budget") || t.refusals != (exit == "refused"))
+            throw std::runtime_error("incorrect graph transfer accounting");
+    }
 #endif
     if (cfg.observe) {
         const bool denied = M::denied_width && memory.read_only_data(M::denied_address,M::denied_width);

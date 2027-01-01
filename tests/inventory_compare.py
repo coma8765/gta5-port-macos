@@ -153,6 +153,14 @@ with tempfile.TemporaryDirectory() as scratch:
     control = startup()
     assert control["deferred_slots"] == 1 and control["startup_issues"] == 0
 
+    # A previously valid selection can disappear before the next inspection.
+    offline = source.rename(root / "offline")
+    startup("entry", "source_io", 1)
+    assert startup("entry", "source_io", 1, mappings=True)["mappings"] is None
+    assert risks(1) is None
+    offline.rename(source)
+    assert startup() == control
+
     def with_segments(raw, segments, bias, tls=None):
         # Move the program header table past the fixture so any appended
         # zero-fill PT_LOADs leave the file-backed segments intact.
@@ -331,7 +339,7 @@ with tempfile.TemporaryDirectory() as scratch:
             assert providers[:len(images)] == [lib["base"] + 1 for lib in images]
             assert all(lib["entry"] == lib["base"] + 3 and lib["base"] - RX >= bias for lib in images)
             if not service:
-                assert (libs / "2.callbacks").read_text() == f"{images[1]['base'] - RX + DATA + 1016} rcx\n"
+                assert (libs / "2.callbacks").read_text() == f"{images[1]['base'] - RX + DATA + 1016} qsort\n"
         inner.unlink()
         return bias
 

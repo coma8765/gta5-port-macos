@@ -1,7 +1,22 @@
 """Prove optional static starts from one straight-line RX row at a time."""
+from typing import NamedTuple
+
 from capstone.x86_const import (X86_INS_CALL, X86_INS_LEA, X86_INS_MOV, X86_INS_NOP,
                                 X86_INS_XOR, X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RIP)
 from fex_regions_aot import REG, decoder
+
+
+# The extractor identifies the declared import, never a mutable slot value.
+CALLBACK_REGISTERS = {'qsort': 'rcx', 'bsearch': 'r8', 'atexit': 'rdi', 'cxa_atexit': 'rdi',
+                      'thread_create': 'rdx', 'posix_thread_create': 'rdx'}
+_LEGACY = {'rcx', 'rdi', 'rdx'}
+
+
+class Callback(NamedTuple):
+    """RX-relative discovery evidence, never permission to invoke the target."""
+    kind: str
+    target: int
+    site: int
 
 
 def _rip(insn, operand):
@@ -16,7 +31,10 @@ def _value(data, base, insn, operand, values, callbacks):
         return values.get(REG.get(insn.reg_name(operand.reg)))
     # Only the immutable, file-backed RX snapshot proves a pointer value.
     slot = _rip(insn, operand)
-    if slot is not None and slot not in callbacks and base <= slot <= base + len(data) - 8:
+    if slot is not None and base <= slot <= base + len(data) - 8:
+        # An unaligned load can also partially overlap an import word.
+        if callbacks and any(start in callbacks for start in range(slot-7, slot+8)):
+            return None
         return int.from_bytes(data[slot-base:slot-base+8], 'little')
 
 
@@ -55,8 +73,10 @@ def _thunk(data, base, target):
 
 
 def pointers(callbacks):
-    """Bind verified import slot -> argument register facts for one image."""
+    """Old register-only snapshots can propose starts but cannot attest a kind."""
     callbacks = dict(callbacks)
+    if any(kind not in CALLBACK_REGISTERS and kind not in _LEGACY for kind in callbacks.values()):
+        raise ValueError('unknown callback import')
 
     def provide(data, base, rows):
         end = base + len(data)
@@ -87,12 +107,16 @@ def pointers(callbacks):
                     yield target - base, 'pointer'
             if (thunk := _thunk(data, base, target)) is not None:
                 slot = thunk
-            register = callbacks.get(slot)
-            if register:
+            kind = callbacks.get(slot)
+            if kind:
+                register = CALLBACK_REGISTERS.get(kind, kind)
                 if values is None:
                     values = _arguments(data, base, body, callbacks)
                 address = values.get(REG[register])
                 if address is not None and base <= address < end:
-                    yield address - base, 'thread' if register == 'rdx' else 'callback'
+                    offset = address - base
+                    if kind in CALLBACK_REGISTERS:
+                        rows.callbacks[offset].add(Callback(kind, offset, call.address - base))
+                    yield offset, 'thread' if register == 'rdx' else 'callback'
 
     return provide

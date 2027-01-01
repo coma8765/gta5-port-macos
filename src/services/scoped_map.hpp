@@ -23,7 +23,8 @@ inline constexpr std::string_view scoped_map_nid = "L-Q3LEjIbgA";
 
 // One paused engine per session. Callers retain ownership of reservations
 // and physical allocations. Mapped releases must go through release_direct.
-// No aliases, backing replacement, or executable pages.
+// Only complete, unpinned device-only views can share one allocation.
+// No virtual replacement or executable pages.
 class ScopedMap : public SessionMapping<ScopedMap> {
     friend struct ReservedMemory;
     friend class ScopedPrt;
@@ -36,12 +37,21 @@ class ScopedMap : public SessionMapping<ScopedMap> {
     struct Mapping {
         uint64_t address, physical, size;
         uint32_t protection, flags;
-        // An unmodified view inherits its allocation's type. Aliases are
-        // disallowed, so a retyped subrange has exactly one owning view.
+        // Retyping is restricted to unshared pages.
         uint32_t type_override = UINT32_MAX;
+        // Copies retain identity. Splits, replacements and restores get fresh identities.
+        // Never let an archive supply a host ownership identity.
+        uint64_t identity = next_mapping_generation();
+        bool alias_group{};
+        bool ordinary() const {
+            return (flags == 0x10 || flags == 0x400010) && type_override == UINT32_MAX;
+        }
+        void checkpoint(auto& ar) { ar(address, physical, size, protection, flags, type_override); }
     };
     std::vector<Mapping> mappings;
     uint64_t used{};
+    // Bound the extra virtual views separately. Only the original consumes backing.
+    uint64_t alias_bytes{};
     // Charge each fresh physical run once. Sparse views and reuse add no backing.
     uint64_t backing_budget = budget;
     bool large_profile{};
@@ -135,7 +145,26 @@ public:
     static constexpr uint64_t fill_limit = 128ull << 20;
     uint64_t generation() const { return revision; }
     uint64_t mapped_bytes() const { return used; }
+    bool has_gpu_aliases() const { return alias_bytes != 0; }
+    bool gpu_alias_overlaps(uint64_t address, uint64_t bytes) const {
+        return has_gpu_aliases() && std::ranges::any_of(mappings, [&](const auto& m) {
+            return m.alias_group && overlaps(address, bytes, m.address, m.size);
+        });
+    }
     std::span<const Mapping> query_mappings() const { return mappings; }
+
+    // Equal addresses and physical offsets can refer to recycled pages.
+    // Some submit descriptors and registered programs live outside direct memory.
+    bool same_owner(const ScopedMap& prior, uint64_t address, uint64_t bytes) const {
+        auto owner = [&](const ScopedMap& table) -> uint64_t {
+            for (const auto& m : table.mappings)
+                if (DirectView{m.address,m.size,m.protection}.contains(address,bytes)) return m.identity;
+            return 0;
+        };
+        const auto id = owner(*this);
+        if (id) return id == owner(prior);
+        return !overlaps_virtual(address,bytes) && !prior.overlaps_virtual(address,bytes);
+    }
 
     // One heap slab can span multiple adjacent physical allocations.
     // map() forbids virtual overlap, so disjoint intersections must sum
@@ -150,6 +179,23 @@ public:
             if (lo < hi) covered += hi - lo;
         }
         return covered == size;
+    }
+
+    // Reasserting existing data permissions must not split or replace a
+    // live view. Check every page and its backing, including both edges.
+    bool unchanged_protection(const ScopedDirect& direct, uint64_t address, uint64_t length,
+                              uint64_t protection) const {
+        if (!address || !length || address >= limit || length > limit - address || (protection & 4))
+            return false;
+        const auto first = address & ~(page - 1);
+        const auto end = (address + length + page - 1) & ~(page - 1);
+        if (!covers_virtual(first, end - first)) return false;
+        for (const auto& m : mappings) {
+            if (!overlaps(first, end - first, m.address, m.size)) continue;
+            if (!m.ordinary() || m.protection != protection || !direct.contains(m.physical, m.size))
+                return false;
+        }
+        return true;
     }
 
     // DirectMemory.cpp:1916-1925,2030-2049. Round outwards to 16 KiB.
@@ -176,7 +222,7 @@ public:
                 next.push_back(m);
                 continue;
             }
-            if (m.flags == shader_flag || !direct.contains(m.physical, m.size)) return exhausted;
+            if (m.alias_group || m.flags == shader_flag || !direct.contains(m.physical, m.size)) return exhausted;
             if (lo > m.address)
                 next.push_back({m.address, m.physical, lo - m.address, m.protection, m.flags, m.type_override});
             next.push_back({lo, m.physical + (lo - m.address), hi - lo, protection, m.flags, type});
@@ -234,6 +280,7 @@ public:
         if (!direct.contains(start, length)) return busy;
         const auto end = start + length;
         uint64_t first = 0, removed = 0;
+        std::vector<uint64_t> group;
         std::vector<Mapping> next;
         try {
             // A cut can split at most one disjoint physical mapping.
@@ -248,6 +295,17 @@ public:
                 next.push_back(m);
                 continue;
             }
+            // AnyPS5 7251c7a8 DirectMemory.cpp:2390. Release every view of
+            // this backing together. Partial group splits remain unsupported.
+            if (m.alias_group) {
+                if (start != m.physical || length != m.size) return busy;
+                for (const auto& pin : pins)
+                    if (overlaps(m.address, length, pin.address, pin.size)) return busy;
+                try { group.push_back(m.address); }
+                catch (const std::bad_alloc&) { return exhausted; }
+                removed = length;
+                continue;
+            }
             if (removed || m.flags == shader_flag || !direct.contains(m.physical, m.size)) return busy;
             const auto left = lo - m.physical, right = hi - m.physical;
             first = m.address + left;
@@ -260,19 +318,23 @@ public:
         }
         if (!removed || removed > used) return busy;
         return direct.release_mapped(start, length, [&] {
-            engine.unmap_data(first, removed);
+            if (group.empty()) engine.unmap_data(first, removed);
+            else {
+                if (!engine.unmap_gpu_aliases(group, length)) return false;
+                alias_bytes -= (group.size() - 1) * length;
+            }
             mappings.swap(next);
             used -= removed;
             changed();
             AllocationTrace::event("unmap", removed);
+            return true;
         });
     }
     // A submitted command extent must belong to one mapping. Engine
     // permissions are independent and must be checked at the time of use.
     std::optional<DirectView> direct_view(uint64_t address, uint64_t size) const {
         for (const auto& m : mappings) {
-            const bool ordinary = (m.flags == 0x10 || m.flags == 0x400010) && m.type_override == UINT32_MAX;
-            DirectView view{m.address, m.size, m.protection, ordinary};
+            DirectView view{m.address, m.size, m.protection, m.ordinary()};
             if (view.contains(address, size)) return view;
         }
         return std::nullopt;
@@ -288,7 +350,7 @@ public:
     // DirectMemory.cpp:290-295,359-386,1437-1441,1554-1584. Bit 1 implies
     // CPU read/write. 0xc2 has neither CPU execute (4) nor GPU bits (0x30).
     uint32_t map(cpu::Engine& engine, const cpu::Registers& r,
-                 auto&& reservation_contains, auto&& physical_contains) {
+                 auto&& reservation_contains, auto&& physical_contains, std::span<const Pin> pins = {}) {
         static_assert(std::endian::native == std::endian::little);
         const auto slot = r.rdi, length = r.rsi, physical = r.r8, alignment = r.r9 ? r.r9 : page;
         const auto prot = uint32_t(r.rdx), flags = uint32_t(r.rcx);
@@ -333,7 +395,8 @@ public:
             !length || length % page || physical % page || physical > INT64_MAX ||
             length > uint64_t(INT64_MAX) - physical || alignment < page || !std::has_single_bit(alignment))
             return PS5_MAP_REJECT(invalid, "arguments");
-        if (length > remaining_backing()) return PS5_MAP_REJECT(exhausted, "budget");
+        const bool can_share = gpu_only && backing_budget == large_budget && !large_profile;
+        if (length > remaining_backing() && !can_share) return PS5_MAP_REJECT(exhausted, "budget");
         std::array<uint8_t, 8> bytes{};
         auto& memory = engine.memory();
         if (!slot || slot > limit - bytes.size() || memory.read(slot, bytes) != cpu::CopyResult::ok)
@@ -345,7 +408,24 @@ public:
         if (!reservation_contains(address, length)) return PS5_MAP_REJECT(exhausted, "reservation", address);
         if (!physical_contains(physical, length)) return PS5_MAP_REJECT(exhausted, "allocation", address);
         if (overlaps_virtual(address, length)) return PS5_MAP_REJECT(exhausted, "virtual_overlap", address);
-        if (overlaps_physical(physical, length)) return PS5_MAP_REJECT(exhausted, "physical_overlap", address);
+        // AnyPS5 7251c7a8 DirectMemory.cpp:1093-1144,1577. Reuse the
+        // same storage only for identical whole device views. A second
+        // zeroed allocation would not preserve guest writes.
+        size_t owner = mappings.size();
+        for (size_t i = 0; i < mappings.size(); ++i) {
+            const auto& m = mappings[i];
+            if (!overlaps(physical, length, m.physical, m.size)) continue;
+            if (!can_share || !m.ordinary() || m.protection != prot ||
+                m.physical != physical || m.size != length)
+                return PS5_MAP_REJECT(exhausted, "physical_overlap", address);
+            for (const auto& pin : pins)
+                if (overlaps(m.address, m.size, pin.address, pin.size))
+                    return PS5_MAP_REJECT(exhausted, "physical_overlap", address);
+            if (owner == mappings.size()) owner = i;
+        }
+        const bool alias = owner != mappings.size();
+        if (length > (alias ? backing_budget - alias_bytes : remaining_backing()))
+            return PS5_MAP_REJECT(exhausted, "budget");
 
         // The fixed result is the input pointer. Validate the complete output
         // with an identical write before map(), which has no rollback API.
@@ -353,16 +433,30 @@ public:
         // A split or checkpoint restore may have reduced spare capacity.
         if (mappings.size() == mappings.capacity()) {
             try {
-                mappings.reserve(std::min<size_t>(backing_budget / page, 2 * mappings.size() + 1));
+                const auto max_records = (backing_budget + alias_bytes + (alias ? length : 0)) / page;
+                mappings.reserve(std::min<size_t>(max_records, 2 * mappings.size() + 1));
             } catch (const std::bad_alloc&) {
                 return PS5_MAP_REJECT(exhausted, "metadata", address);
             }
         }
+        // All fallible metadata work precedes engine publication. Invalidate
+        // snapshots taken before the existing view became shared.
+        if (alias) {
+            if (!engine.map_gpu_alias(address, mappings[owner].address, length))
+                return PS5_MAP_REJECT(exhausted, "physical_overlap", address);
+            for (auto& m : mappings) {
+                if (m.physical != physical) continue;
+                m.alias_group = true;
+                m.identity = next_mapping_generation();
+            }
+            alias_bytes += length;
+        } else {
+            DirectView{address, length, prot}.install(engine);
+            used += length;
+        }
 #undef PS5_MAP_REJECT
-        // Propagate engine failures so the owner discards a failed session.
-        DirectView{address, length, prot}.install(engine);
         mappings.push_back({address, physical, length, prot, flags});
-        used += length;
+        mappings.back().alias_group = alias;
         changed();
         AllocationTrace::event("map", length);
         return 0;
@@ -383,6 +477,7 @@ struct ReservedMemory {
     // Native automatic wire only. The caller has already checked the session
     // identity and visits vm separately. Neither limit is read from the file.
     template<class A> void checkpoint_automatic(A& ar) {
+        if (mappings.has_gpu_aliases()) throw std::runtime_error("checkpoint_gpu_aliases");
         if (mappings.large_profile || mappings.backing_budget != ScopedMap::large_budget ||
             direct.block_limit != ScopedDirect::capacity / ScopedDirect::page)
             throw std::runtime_error("checkpoint_memory_profile");
@@ -452,10 +547,13 @@ struct ReservedMemory {
         mappings = std::move(views);
     }
 
-    uint32_t map(cpu::Engine& engine, const cpu::Registers& args, const auto& amm) {
+    uint32_t map(cpu::Engine& engine, const cpu::Registers& args, const auto& amm,
+                 std::span<const ScopedMap::Pin> pins = {}) {
         return mappings.map(engine, args,
             [&](auto at, auto n) { return !amm.overlaps_amm(at, n) && vm.contains(at, n); },
-            [&](auto offset, auto n) { return direct.contains(offset, n); });
+            [&](auto offset, auto n) {
+                return direct.contains(offset, n) && !direct.overlaps_mapping(offset, offset + n);
+            }, pins);
     }
 
     uint32_t unreserve(uint64_t at, uint64_t size, const auto& amm) {

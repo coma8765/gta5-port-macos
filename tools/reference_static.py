@@ -10,9 +10,11 @@ import gzip
 import hashlib
 from itertools import zip_longest
 import json
+import mmap
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -109,7 +111,7 @@ def write_stream(directory, name, records):
     return dict(rows=count, sha256=h.hexdigest())
 
 
-def snapshot(image, directory, *, main, retained=None):
+def snapshot(image, directory, *, main, retained=None, extractor=None):
     import arm_native as arm
     import arm_static
     import native_graph
@@ -133,6 +135,9 @@ def snapshot(image, directory, *, main, retained=None):
                                            stats=stats, instructions=instructions)
     del observed
     streams = {'decode': write_stream(directory, 'decode', decode(rows, instructions, blocks, spans, stats))}
+    if retained:
+        entries = pre.entry_table(extractor)
+        entries.collect_callbacks(image.base, text.data, rows)
     del rows, instructions
     stats.update(heads=len(blocks), spans=len(spans))
     check(streams['decode']['rows'] == stats['decoded'], 'incomplete decode')
@@ -148,7 +153,9 @@ def snapshot(image, directory, *, main, retained=None):
     pages = native_graph_emit.fixed_pages(graphs, blocks, {})
     pages = native_graph_emit.ordinary_pages(pages, graphs, blocks, {})
     if retained:
-        check_owner(retained, image.base, blocks, spans, compact)
+        if entries.callbacks:
+            entries.add(image.base, len(text.data), blocks, compact)
+        check_owner(retained, image.base, blocks, spans, compact, entries)
     print('graph planned', file=sys.stderr, flush=True)
     variants = reference_graph.records(blocks, graphs, shortcuts, pages, compact)
     streams['variants'] = write_stream(directory, 'variants', variants)
@@ -161,27 +168,94 @@ def snapshot(image, directory, *, main, retained=None):
     return dict(inputs=image.identity(), stats=stats, pages=pages, streams=streams)
 
 
-def check_owner(root, base, blocks, spans, compact):
+def check_entries(path, base, blocks, compact):
+    """Resolve each retained unsigned relocation independently of the writer."""
+    import arm_object
+    count = sum(map(len, blocks.values()))
+    check(path.stat().st_size >= 312, 'retained entries differ')
+    with path.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as obj:
+        def require(condition):
+            check(condition, 'retained entries differ')
+
+        # Single section in the first segment, followed by build version
+        # and symbol commands. Check bounds before following any offsets.
+        data, alignment, relocs, rows = struct.unpack_from('<4I', obj, 32 + 72 + 48)
+        symbols, total, strings, length = struct.unpack_from('<4I', obj, 32 + 152 + 24 + 8)
+        require(data == 312 and alignment == 3 and rows == count and relocs == data + 16 * count)
+        require(symbols == relocs + 8 * count and strings == symbols + 16 * total and
+                strings + length == len(obj) and total > 1)
+        require(obj[:data] == arm_object.prefix(count, 16, total, length))
+        require(obj[strings:strings+14] == b'\0_ps5_entries\0')
+        require(struct.unpack_from('<IBBHQ', obj, symbols) == (1, 0x1f, 1, 0, 0))
+        index = 0
+        for head, seq in blocks.items():
+            for insn, *_ in seq:
+                pc, addend = struct.unpack_from('<QQ', obj, data + 16 * index)
+                offset, flags = struct.unpack_from('<II', obj, relocs + 8 * (count - index - 1))
+                ordinal = flags & 0xffffff
+                require(pc == insn.address and addend == 0 and offset == 16 * index + 8)
+                require(flags >> 24 == 0x0e and 0 < ordinal < total)
+                name, kind, section, desc, value = struct.unpack_from('<IBBHQ', obj, symbols + 16 * ordinal)
+                require((kind, section, desc, value) == (1, 0, 0, 0))
+                target = f'b{head}' if pc == head and head not in compact else f'r{base}'
+                expected = f'__ZN3ps53cpu10arm_native{len(target)}{target}ERNS1_7MachineE\0'.encode()
+                require(obj[strings+name:strings+name+len(expected)] == expected)
+                index += 1
+
+
+def check_spans(path, symbol, spans):
+    """Check the retained single-image rows against discovery, including every addend."""
+    import arm_object
+
+    def require(condition):
+        check(condition, 'retained span descriptors differ')
+
+    count = len(spans)
+    names = b'\0_ps5_spans\0_' + symbol.encode('ascii') + b'\0'
+    names += bytes(-len(names) % 8)
+    header = arm_object.prefix(count, 24, 2, len(names))
+    reloc = len(header) + 24 * count
+    symbols = reloc + 8 * count
+    require(path.stat().st_size == symbols + 32 + len(names))
+    with path.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as obj:
+        require(obj[:len(header)] == header and obj[symbols+32:] == names)
+        require(struct.unpack_from('<IBBHQ', obj, symbols) == (1, 0x1f, 1, 0, 0))
+        require(struct.unpack_from('<IBBHQ', obj, symbols + 16) == (12, 1, 0, 0, 0))
+        offset = 0
+        for i, (pc, data) in enumerate(spans):
+            require(struct.unpack_from('<3Q', obj, len(header) + 24*i) == (pc, offset, len(data)))
+            require(struct.unpack_from('<II', obj, reloc + 8*(count-i-1)) == (24*i + 8, 0x0e000001))
+            offset += len(data)
+
+
+def check_owner(root, base, blocks, spans, compact, entries):
     """Optional exact pin of an existing single-image control before comparing layouts."""
-    from fex_regions_aot import literal
+    import arm_entries
+    import arm_spans
 
     with (root / 'program.hpp').open('r') as owner:
         def expect(line):
             check(owner.readline() == line + '\n', 'retained owner differs')
         expect('#include "shared.hpp"')
-        for j, (_, data) in enumerate(spans):
-            expect(f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};')
-        expect('static constexpr Span spans[] = {')
-        for j, (pc, _) in enumerate(spans):
-            expect(f'  {{{literal(pc)}, bytes_{j}}},')
-        expect('};')
-        expect('static constexpr Entry entries[] = {')
-        for pc, seq in blocks.items():
-            for i, *_ in seq:
-                name = f'b{pc}' if i.address == pc else f'r{base}'
-                expect(f'  {{{literal(i.address)}, {name}}},')
-        expect('};')
+        symbol = f'ps5_spans_{base}'
+        size = sum(len(data) for _, data in spans)
+        expect(f'extern "C" const uint8_t {symbol}[{size}];')
+        check((root / 'span_data.s').read_text() ==
+              f'.section __DATA_CONST,__const\n.private_extern _{symbol}\n_{symbol}:\n.incbin "spans.bin"\n',
+              'retained span assembly differs')
+        check_spans(root / 'spans.o', symbol, spans)
+        with (root / 'spans.bin').open('rb') as payload:
+            for _, data in spans:
+                check(payload.read(len(data)) == data, 'retained span bytes differ')
+            check(not payload.read(1), 'extra retained span bytes')
+        for line in arm_spans.declaration(len(spans)).splitlines():
+            expect(line)
+        for line in arm_entries.declaration(sum(map(len, blocks.values()))).splitlines():
+            expect(line)
+        for line in entries.callback_lines():
+            expect(line)
         check(not owner.read(1), 'unexpected retained tables')
+    check_entries(root / 'entries.o', base, blocks, compact)
     with (root / 'shared.hpp').open() as shared:
         aliases = (line for line in shared if line.startswith('inline constexpr Block '))
         for pc in sorted(compact):
@@ -228,11 +302,12 @@ def capture(args):
         check(not args.retained or len(images) == 1, 'retained pin requires one image')
         root.mkdir(mode=0o700)
         for index, image in enumerate(images):
-            result = snapshot(image, root / str(index), main=index == 0, retained=args.retained)
+            result = snapshot(image, root / str(index), main=index == 0, retained=args.retained,
+                              extractor=args.build_dir / 'ps5_native_text')
             manifest['images'].append(result)
         if args.retained:
             manifest['retained'] = {p.name: pre.digest(p) for p in sorted(args.retained.iterdir())
-                                    if p.suffix in ('.bin', '.hpp', '.s')}
+                                    if p.suffix in ('.bin', '.hpp', '.s') or p.name in ('spans.o', 'entries.o')}
     with (root / 'manifest.json').open('x') as out:
         json.dump(manifest, out, indent=2)
     return summary(manifest)

@@ -4,9 +4,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import resource
 import sys
 import tempfile
+import time
 
 import arm_prebuild as prebuild
 import cold_commands
@@ -33,7 +36,9 @@ class Audit:
         self.build, self.phase = build, phase
         self.clock = Clock()
         self.artifacts = {}
+        self.assembly_ns = 0
         self.invocations = []
+        self.proof_batches = 0
         self.spawned = []
         self.signed = None
         # Check actual subprocess launches too, including on the warm path.
@@ -51,23 +56,42 @@ class Audit:
                     name.startswith('libraries/') for name in self.artifacts))
 
     def record(self, origin, paths):
+        if origin == 'generate':
+            self.generated_bytes = sum(p.stat().st_size for p in paths)
+            self.cpp_bytes = sum(p.stat().st_size for p in paths if p.suffix in ('.hpp', '.inc'))
         for path in paths:
             name = str(path.relative_to(self.stage))
             require(name not in self.artifacts)
             self.artifacts[name] = dict(origin=origin, sha256=prebuild.digest(path))
 
-    def generated(self, headers):
-        require(self.phase == 'cold')
-        # Derive the link inventory before a single compile has run. Resume
-        # tables are assembled separately from their executable handlers.
+    def generated(self, headers, assembly):
+        require(self.phase == 'cold' and headers[0] == self.stage / 'program.hpp')
+        # Reconstruct the complete private inventory, including files read
+        # through #include and .incbin. Never discover link inputs by glob.
+        require(all(h.name == 'resumes.hpp' or re.fullmatch(r'image[0-9]+[.]hpp', h.name)
+                    for h in headers[1:]))
+        expected = {*headers, self.stage / 'shared.hpp'}
+        data = []
+        for directory in dict.fromkeys(h.parent for h in headers[1:]):
+            if directory != self.stage:
+                expected.update(directory / name for name in ('program.hpp', 'shared.hpp'))
+            if directory == self.stage or re.search(rb'extern "C" const uint8_t ps5_spans_[0-9]+\[[0-9]+\];',
+                                                    (directory / 'program.hpp').read_bytes()):
+                data.append(directory / 'span_data.s')
+                expected.add(directory / 'spans.bin')
+        for header in headers[1:]:
+            if header.name == 'resumes.hpp':
+                data.append(header.with_name('resume_data.s'))
+                expected.update(header.with_name(name + '.bin') for name in ('sites', 'values', 'pages', 'chunks'))
+        require(assembly == data)
         inputs = [p for p in files(self.stage) if str(p.relative_to(self.stage)) not in self.artifacts]
-        require(all(p.suffix in ('.hpp', '.inc', '.bin', '.s') for p in inputs))
+        self.tables = [self.stage / name for name in ('spans.o', 'entries.o')]
+        require(set(inputs) == expected.union(data, self.tables))
+        require(all(p.stat().st_size > 0 for p in self.tables))
         self.record('generate', inputs)
-        sources = [*headers, *(h.with_name('resume_data.s') for h in headers if h.name == 'resumes.hpp')]
+        sources = [*headers, *data]
         self.units = {p.with_suffix('.o'): p for p in sources}
-        require(len(sources) == len(self.units) and set(sources) <= set(inputs))
-        require({p for p in inputs if p.name.startswith('image') or p.name in
-                 ('resumes.hpp', 'resume_data.s')} == set(sources[1:]))
+        require(len(sources) == len(self.units))
 
     def compile(self, command, cwd):
         obj = Path(command[command.index('-o') + 1])
@@ -75,7 +99,10 @@ class Audit:
         require(cwd == (source.parent if source.suffix == '.s' else self.build))
         effective = cold_commands.check_compile(self.recipe, command, source)
         require(not os.path.lexists(obj))
+        start = time.monotonic_ns()
         prebuild.run(effective, cwd, 'static_compile_failed')
+        if source.suffix == '.s':  # Serial after the C++ queue drains.
+            self.assembly_ns += time.monotonic_ns() - start
         prebuild.private(obj, directory=False)
         require(obj.stat().st_size > 0)
         self.record('assemble' if source.suffix == '.s' else 'compile', [obj])
@@ -83,9 +110,13 @@ class Audit:
 
     def link(self, command, cwd):
         require(cwd == self.build and not os.path.lexists(self.stage / 'ps5_live'))
-        effective = cold_commands.check_link(self.recipe, command, list(self.units), self.stage / 'ps5_live')
+        owner, *units = self.units
+        spans, entries = self.tables
+        effective = cold_commands.check_link(self.recipe, command, [owner, spans, *units, entries],
+                                             self.stage / 'ps5_live')
         # A miss is insufficient. Every object must have a producer in this
         # attempt, and its bytes must still match at the point of consumption.
+        require(all(self.artifacts[p.name]['origin'] == 'generate' for p in self.tables))
         for obj in self.units:
             require(self.artifacts[str(obj.relative_to(self.stage))]['origin'] in ('compile', 'assemble'))
         for name, row in self.artifacts.items():
@@ -108,12 +139,15 @@ class Audit:
     def finish(self, worker):
         warm = self.phase == 'warm'
         require(warm == (self.signed is None) == (not self.invocations))
-        inspect, = [cmd for cmd in self.spawned if cmd[0] == str(self.build / 'ps5_native_text')]
+        extractor = str(self.build / 'ps5_native_text')
+        proof = [extractor, '--prove-comparators']
+        inspect, = [cmd for cmd in self.spawned if cmd[0] == extractor and cmd != proof]
         expected = [inspect, [prebuild.CODESIGN, '--verify', '--strict',
                               str(worker if warm else self.stage / 'ps5_live')]]
         if not warm:
             require(self.artifacts['ps5_live']['origin'] == 'link'
                     and len(self.invocations) == len(self.units) + 1)
+            expected.extend([proof] * self.proof_batches)
             expected.extend([['/usr/bin/vm_stat'], *self.invocations,
                              [prebuild.CODESIGN, '--force', '--sign', '-', '--options', 'runtime',
                               '--entitlements', str(prebuild.ROOT / 'experiments/cpu/entitlements.plist'),
@@ -121,6 +155,14 @@ class Audit:
         require(Counter(map(tuple, expected)) == Counter(map(tuple, self.spawned)))
         receipt = dict(events=self.clock.finish(), inputs=self.artifacts, commands=self.spawned,
                        signed_sha256=self.signed)
+        if not warm:
+            # Darwin reports bytes. Child maxrss is a single-process high
+            # water mark, distinct from the sampled simultaneous footprint.
+            receipt['production'] = dict(
+                generated_bytes=self.generated_bytes, cpp_bytes=self.cpp_bytes,
+                assembly_ns=self.assembly_ns, worker_bytes=worker.stat().st_size,
+                peak_rss_bytes=max(resource.getrusage(who).ru_maxrss for who in
+                                   (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)))
         with (self.build / (self.phase + '.json')).open('x') as stream:
             json.dump(receipt, stream)
 

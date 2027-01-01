@@ -29,12 +29,41 @@ using Block = void (PS5_ARM_BLOCK *)(Machine&);
 struct Entry { uint64_t pc; Block run; };
 
 // Index by guest page for both data and stack misses. A slot is only
-// a hint. Window::access still checks the full range, epoch and rights.
-class WindowCache {
-    std::array<FexMemory::Window, 128> slots;
+// a hint. Window checks the full range, epoch and rights.
+template<size_t Count>
+class WindowTable {
+    std::array<FexMemory::Window, Count> slots;
 public:
     FexMemory::Window& select(uint64_t address) {
         return slots[(address >> 12) % slots.size()];
+    }
+};
+
+// Static data accesses can use one spare slot on a conflict. Stack
+// misses still select a single window to borrow its writable range.
+class WindowCache : public WindowTable<256> {
+    using Window = FexMemory::Window;
+    template<bool Write>
+    [[gnu::noinline]] uint8_t* resolve(FexMemory& memory, uint64_t address, unsigned width,
+                                       uint64_t* refills) {
+        auto& primary = select(address);
+        if (primary.current(memory)) {
+            // XOR the low page byte with an odd displacement. Its upper
+            // seven bits come from the next page byte, so 256-page strides
+            // spread out without ever selecting the primary itself.
+            auto& other = select(address ^ ((address >> 7) | (1ULL << 12)));
+            if (auto* p = other.probe<Write>(memory, address, width)) return p;
+            // Never displace an unrelated live grant in the alternate.
+            if (!other.current(memory)) return other.miss<Write>(memory, address, width, refills);
+        }
+        return primary.miss<Write>(memory, address, width, refills);
+    }
+public:
+    template<bool Write>
+    [[nodiscard]] uint8_t* access(FexMemory& memory, uint64_t address, unsigned width,
+                                  uint64_t* refills=nullptr) {
+        if (auto* p = select(address).probe<Write>(memory, address, width)) return p;
+        return resolve<Write>(memory, address, width, refills);
     }
 };
 
@@ -52,6 +81,7 @@ struct Program {
     // Borrowed from the same linked owner. The serialized descriptor still
     // identifies the main image, independent of these guest libraries.
     std::span<const Image> libraries{};
+    std::span<const Callback> callbacks{};
 
     bool compatible() const;
     bool matches(std::span<const Span>, FexMemory&) const;
@@ -96,6 +126,10 @@ public:
         uint64_t offset_probes{}, offset_refreshes{}, offset_misses{}, offset_reuses{}, offset_groups{};
 #ifdef PS5_ARM_DISPATCH_STATS
         uint64_t local{}, tails{}, lookup_hits{}, lookup_misses{};
+        struct Transfers {
+            uint64_t graph_local{}, fused_local{}, tails{}, dynamic{}, budget{}, refusals{};
+            uint64_t graph_entries{}, graph_charges{}, resume_steps{};
+        } transfers;
 #endif
     } links;
 #ifdef PS5_ARM_DISPATCH_STATS
@@ -135,6 +169,7 @@ public:
     std::span<const uint64_t> warm_sites() const;
     bool validate_generation(FexMemory&);
     bool admit(FexMemory&);
+    CallbackProof callback(const FexMemory&, CallbackTarget) const;
     // Limit reuse to proven data-only permission changes. Check each
     // image and keep the observation interval local to this executor.
     struct ImageWatch {

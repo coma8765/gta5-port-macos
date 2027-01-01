@@ -50,7 +50,8 @@ void index_functions(ScopedPlugins::Image& image) {
             check(name.size() == 15 && name[11] == '#' && name.ends_with("#A") &&
                   name.find_first_not_of(loader::native_alphabet) == 11, "invalid_plugin_export");
             const auto library = loader::native_alphabet.find(name[12]);
-            check(library != std::string_view::npos && module.module.native_exports->libraries.contains(library),
+            check(library != std::string_view::npos && module.module.native_exports &&
+                  module.module.native_exports->libraries.contains(library),
                   "invalid_plugin_export");
             add(name.substr(0, 11), *pc);
         } else {
@@ -99,9 +100,9 @@ const char* outcome(uint32_t status) {
 
 ScopedPlugins::ScopedPlugins(cpu::Engine& cpu, const content::Tree& files, const loader::Plan& plan,
                              const PreparedStartup& prepared, const services::NativeObjects& objects,
-                             ServiceRegistry& registry, ServiceIndex& traps)
+                             ServiceRegistry& registry, ServiceIndex& traps, services::ScopedCxx& lifetime)
     : engine(cpu), tree(files), base(plan), startup(prepared), objects(objects),
-      providers(registry), allowed(traps) {
+      providers(registry), allowed(traps), cxx(lifetime) {
     const auto* report = std::getenv("PS5_IMPORT_REPORT");
     if (report && std::string_view(report) == "lookups") lookup_sequence = 1;
     if (std::ranges::none_of(startup.targets, [](const auto& entry) {
@@ -110,7 +111,8 @@ ScopedPlugins::ScopedPlugins(cpu::Engine& cpu, const content::Tree& files, const
                    b.symbol.starts_with(services::load_start_nid);
         })) return;
     static_assert(finished + 1 < callbacks + page);
-    install(engine, stub, "invalid_plugin_stub");
+    install(engine, trampoline, "invalid_plugin_stub");
+    engine.write(stub, clear_override);
     allowed.insert({finished, finished + 1});
 }
 
@@ -145,7 +147,7 @@ void ScopedPlugins::record(std::string_view nid, unsigned thread, uint64_t calle
 
 ScopedPlugins::Dispatch* ScopedPlugins::caller(unsigned thread, const cpu::Registers& r, uint64_t pc) {
     // A tail call from the initializer returns to the checked callback stub.
-    if (pending(thread) && r.fs == frame->fs && r.rsp == frame->sp - 32 && pc == link(stub))
+    if (pending(thread) && r.fs == frame->fs && r.rsp == frame->sp - 32 && pc == link(trampoline))
         return &images.at(frame->handle).dispatch.at(frame->calls.front().owner);
     return executable(pc);
 }
@@ -291,8 +293,9 @@ void ScopedPlugins::install_traps(Image& image, const Targets& targets) {
     }
 }
 
-void ScopedPlugins::release(uint32_t handle) {
+void ScopedPlugins::release(uint32_t handle, bool rollback) {
     auto& image = images.at(handle);
+    cxx.detach_plugin(image.plan, rollback);
     for (const auto& [pc, b] : image.targets) {
         if (startup.targets.contains(pc) || --extra_traps.at(pc)) continue;
         extra_traps.erase(pc);
@@ -312,8 +315,31 @@ void ScopedPlugins::release(uint32_t handle) {
     images.erase(handle);
 }
 
+// Compare only the leaf of a selected startup module. Never use a folded
+// spelling for file I/O or for opening a new plugin. Exact names win.
+const loader::Mapping* ScopedPlugins::resident_module(std::span<const loader::Mapping> libraries,
+                                                      std::string_view path) {
+    constexpr std::string_view root = "Media/Modules/";
+    auto eligible = [&](std::string_view name) {
+        return name.starts_with(root) && name.ends_with(".prx") &&
+               name.find('/', root.size()) == name.npos;
+    };
+    if (!eligible(path)) return nullptr;
+    auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : int(c); };
+    const loader::Mapping* found = nullptr;
+    bool ambiguous = false;
+    for (const auto& library : libraries) {
+        if (library.name == path) return &library;
+        if (!eligible(library.name) || !std::ranges::equal(library.name, path, {}, lower, lower)) continue;
+        if (found) ambiguous = true;
+        found = &library;
+    }
+    return ambiguous ? nullptr : found;
+}
+
 std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned thread, const cpu::Registers& r,
-                                               uint64_t caller, uint64_t bottom, uint64_t top, uint64_t event) {
+                                               uint64_t caller, uint64_t bottom, uint64_t top, uint64_t event,
+                                               bool startup_ready) {
     std::string module, symbol;
     bool ambiguous = false, finished_here = false;
     if (lookup_sequence && nid != services::load_start_nid) {
@@ -337,13 +363,31 @@ std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned th
         if (loading && lookup_sequence) module = text;
         if (frame) return busy;
         if (loading) {
-            if (!loader::valid_plugin_path(text)) return missing;
+            const auto* resident = resident_module(std::span(base.modules).subspan(1), text);
+            if (resident) {
+                text = resident->name;
+                if (lookup_sequence) module = text;
+            }
             for (auto& [id, image] : images) {
                 if (image.module().name != text) continue;
                 if (image.references == UINT32_MAX) return exhausted;
                 ++image.references;
                 return id;
             }
+            // Reopen only a selected, initialized library by its exact path.
+            // There is no second file read, mapping or startup transaction.
+            if (resident) {
+                if (!startup_ready) return busy;
+                if (next > INT32_MAX) return exhausted;
+                Image image;
+                image.resident = resident;
+                image.references = 1;
+                try { index_functions(image); }
+                catch (const std::runtime_error&) { return invalid_image; }
+                images.emplace(next, std::move(image));
+                return next++;
+            }
+            if (!loader::valid_plugin_path(text)) return missing;
             const auto bias = loader::plugin_slot(base, [&](uint64_t slot) {
                 return std::ranges::any_of(images, [&](const auto& item) { return item.second.module().bias == slot; });
             });
@@ -384,8 +428,9 @@ std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned th
                 auto& image = images.try_emplace(handle).first->second;
                 image.plan = std::move(plan);
                 map(image, files);
+                cxx.attach_plugin(image.plan);
             } catch (const std::exception&) {
-                if (images.contains(handle)) release(handle);
+                if (images.contains(handle)) release(handle, true);
                 return invalid_image;
             }
             ++next;
@@ -393,9 +438,9 @@ std::optional<uint32_t> ScopedPlugins::request(std::string_view nid, unsigned th
             auto it = images.find(handle);
             if (it == images.end()) return absent;
             auto& image = it->second;
-            if (image.references > 1) {
+            if (image.resident || image.references > 1) {
                 if (r.r9 && !put(engine.memory(), r.r9, uint32_t{})) return fault;
-                --image.references;
+                if (!--image.references) images.erase(it);
                 return 0;
             }
             if (caller >= image.module().bias && caller - image.module().bias < loader::plugin_stride) return busy;
@@ -432,7 +477,7 @@ void ScopedPlugins::launch() {
 std::optional<ScopedPlugins::Result> ScopedPlugins::resume(unsigned thread, const cpu::Registers& r) {
     check(pending(thread) && r.fs == frame->fs && r.rsp == frame->sp && r.rip == finished + 1 &&
           read(engine.memory(), r.rsp, "invalid_plugin_stack") == stub &&
-          read(engine.memory(), r.rsp - 32, "invalid_plugin_stack") == link(stub), "invalid_plugin_return");
+          read(engine.memory(), r.rsp - 32, "invalid_plugin_stack") == link(trampoline), "invalid_plugin_return");
     auto& f = *frame;
     const auto& image = images.at(f.handle);
     const auto& owner = image.dispatch.at(f.calls.front().owner);
@@ -476,7 +521,7 @@ ScopedPlugins::Result ScopedPlugins::finish() {
         record(f.loading ? services::load_start_nid : services::stop_unload_nid, f.thread, f.caller,
                f.event, images.at(f.handle).module().name, f.handle, {}, result);
     if (keep) images.at(f.handle).references = 1;
-    else release(f.handle);
+    else release(f.handle, f.loading);
     return {f.event, result, f.loading};
 }
 }

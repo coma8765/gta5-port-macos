@@ -130,7 +130,9 @@ public:
         auto& slot = windows.select(address);
         const bool hot = slot.hit<Write>(memory, address, width) != nullptr;
         if (!hot) flush(windows, memory);
-        auto* result = slot.access<Write>(memory, address, width);
+        // Replay times primary hits only. A secondary probe can refill a
+        // different slot, so keep the same flush boundary on primary misses.
+        auto* result = windows.access<Write>(memory, address, width);
         if (hot) {
             if (!used) first_grant = slot.grant;
             ++stats.hits;

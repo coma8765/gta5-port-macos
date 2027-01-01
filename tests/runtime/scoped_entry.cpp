@@ -3,6 +3,7 @@
 #include "scoped_live.hpp"
 #include "window.hpp"
 #include "services/scoped_pad.hpp"
+#include "services/scoped_map.hpp"
 #include "session_heap.hpp"
 #include "runtime/session.hpp"
 #include "services/defaults.hpp"
@@ -738,8 +739,10 @@ int main() try {
         segments.push_back({0, region, 0, size, 6});
         auto guest = cpu::unicorn();
         guest->map(bias + region, 2 * size, 6);
+        services::ScopedDirect direct;
+        services::ScopedMap mappings;
         auto protect = [&](uint64_t offset, uint64_t length, uint64_t prot) {
-            return scoped_detail::protect_image(*guest, sample.plan,
+            return scoped_detail::protect_memory(*guest, sample.plan, mappings, direct,
                 {.rdi = bias + offset, .rsi = length, .rdx = prot});
         };
         auto denied = [&](uint64_t offset, uint64_t length, uint64_t prot) {
@@ -763,6 +766,40 @@ int main() try {
         segments.back().flags = 4;
         check(!protect(region, size, 0x11) && guest->gpu_readable(bias + region, size) &&
               !guest->gpu_writable(bias + region, size), "image read");
+
+        constexpr auto base = services::ScopedVm::base;
+        constexpr uint64_t slot = 0x100000;
+        guest->map(slot, size, 6);
+        check(!direct.dispatch(services::scoped_direct_nids[1], guest->memory(),
+                               {.rdi=6*size, .rdx=3, .rcx=slot}), "direct allocation");
+        auto map = [&](uint64_t offset, uint64_t length, uint32_t protection) {
+            guest->write(slot, std::bit_cast<std::array<uint8_t, 8>>(base + offset));
+            check(!mappings.map(*guest, {.rdi=slot, .rsi=length, .rdx=protection, .rcx=0x10, .r8=offset},
+                                [&](auto a, auto n) { return a == base + offset && n == length; },
+                                [&](auto a, auto n) { return direct.contains(a, n); }), "direct map");
+        };
+        map(0, 4*size, 0xf2);
+        map(4*size, size, 0xf2);
+        map(5*size, size, 0x32);
+        const auto prior = mappings;
+        constexpr auto offset = base - bias;
+        const std::array<uint8_t, 2> marker{42, 43};
+        guest->write(base + size, marker);
+        check(!protect(offset, 4*size, 0xf2), "unchanged direct protection");
+        check(!protect(offset + 4*size - 1, 2, 0xf2), "adjacent direct protection");
+        denied(offset, 0, 0xf2);
+        denied(offset, UINT64_MAX, 0xf2);
+        denied(offset, size, 0xf6);
+        denied(offset, size, 0x11);
+        denied(offset + 5*size - 1, 2, 0xf2);
+        denied(offset + 5*size, size + 1, 0x32);
+        direct = {};
+        denied(offset, size, 0xf2);
+        std::array<uint8_t, 2> bytes{};
+        guest->read(base + size, bytes);
+        check(bytes == marker && guest->gpu_writable(base, 4*size) &&
+              mappings.generation() == prior.generation() && mappings.mapped_bytes() == 6*size &&
+              mappings.same_owner(prior, base, 4*size), "changed direct mapping");
     }
     for (bool internal : {false, true}) {
         const Application with_defaults(objects, internal ? services::agc_internal_nid : services::agc_defaults_nid);

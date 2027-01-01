@@ -36,7 +36,7 @@ def elf(kind=3, rx=RX, entry=None, flags=5, second=None, relocations=((DATA + 19
 
 
 def callback_image(module="libc", library="libc", names=("AEJdIVZTEmo",), *,
-                   abi=0x209, version=0x101, info=0x12, addend=0, relocation=7):
+                   abi=0x209, version=0x101, library_version=1, info=0x12, addend=0, relocation=7):
     """Native imports with independent library and module IDs and reversed PLT order."""
     file = bytearray(elf(kind=0xfe10)[:768]) + bytearray(1024)
     struct.pack_into("<H", file, 7, abi)
@@ -50,7 +50,7 @@ def callback_image(module="libc", library="libc", names=("AEJdIVZTEmo",), *,
         return start
 
     tags = [(1, name(module + ".prx")), (0x61000045, 2 << 48 | version << 32 | name(module)),
-            (0x61000049, 3 << 48 | 1 << 32 | name(library))]
+            (0x61000049, 3 << 48 | library_version << 32 | name(library))]
     for i, nid in enumerate(names, 1):
         struct.pack_into("<IB", file, 768 + 512 + i * 24, name(nid + "#D#C"), info)
         struct.pack_into("<QQq", file, 768 + 768 + i * 24, DATA + 1024 - i * 8,
@@ -109,16 +109,19 @@ def run(tool, root):
             facts.unlink()
 
     slot = 0x800000 + DATA + 1016
-    entry.write_bytes(callback_image(names=("AEJdIVZTEmo", "8G2LB+A3rzg", "tsvEmnenz48")))
-    invoke(callbacks=f"{slot - 16} rdi\n{slot - 8} rdi\n{slot} rcx\n")
-    for library, nid in (("libkernel", "6UgtwV+0zb4"), ("libScePosix", "Jmi+9w9u0E4")):
+    comparisons = ("AEJdIVZTEmo", "NesIgTmfF0Q")
+    entry.write_bytes(callback_image(names=(*comparisons, "8G2LB+A3rzg", "tsvEmnenz48")))
+    invoke(callbacks=f"{slot - 24} cxa_atexit\n{slot - 16} atexit\n{slot - 8} bsearch\n{slot} qsort\n")
+    for library, nid, kind in (("libkernel", "6UgtwV+0zb4", "thread_create"),
+                               ("libScePosix", "Jmi+9w9u0E4", "posix_thread_create")):
         entry.write_bytes(callback_image("libkernel", library, (nid,)))
-        invoke(callbacks=f"{slot} rdx\n")
-    for options in (dict(abi=1), dict(version=1), dict(info=0x11), dict(addend=1),
-                    dict(relocation=6), dict(module="other"), dict(library="other"),
-                    dict(names=("6UgtwV+0zb4",))):
-        entry.write_bytes(callback_image(**options))
+        invoke(callbacks=f"{slot} {kind}\n")
+    for options in (dict(abi=1), dict(version=1), dict(library_version=2), dict(info=0x11),
+                    dict(addend=1), dict(relocation=6), dict(module="other"), dict(library="other")):
+        entry.write_bytes(callback_image(names=comparisons, **options))
         invoke(callbacks="")
+    entry.write_bytes(callback_image(names=("6UgtwV+0zb4",)))
+    invoke(callbacks="")
     facts.write_bytes(b"keep")
     invoke(callbacks="", reason="output_create_failed")
     assert facts.read_bytes() == b"keep" and not output.exists()

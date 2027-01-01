@@ -35,7 +35,8 @@ struct IndexedBindingInputs {
     DrawPacket packet;
     Word base;
     IndexedStageInputs vertex, fragment;
-    std::function<void(Address,std::span<uint8_t>)> read;
+    using Read = std::function<void(Address,std::span<uint8_t>)>;
+    Read read;
     std::function<IndexedSampleView()> dcc_sample;
     // Only the independent pass binder supplies this from a checked
     // fragment header. Direct user words and the table stay separate.
@@ -47,6 +48,8 @@ struct IndexedBindingInputs {
     using StreamArray = std::function<void(const IndexedArrayUse&,const Upload&)>;
     StreamArray stream_array{};
     std::optional<IndexedLiteralSampler> literal{};
+    using VertexRead = std::function<void(Address,std::span<uint8_t>,IndexedVertexRead)>;
+    VertexRead read_vertex{};
 };
 
 struct IndexedStream {
@@ -85,13 +88,16 @@ class Resolver {
     void require(bool ok, const char* reason) const {
         if (!ok) throw Error{reason,in.draw.packet_word_offset,0,0,"resource"};
     }
-    std::vector<uint8_t> read(Address address, size_t size, size_t prefix = 0) {
-        require(address && size && prefix <= budget && size <= budget-prefix && in.read,
+    std::vector<uint8_t> read(Address address, size_t size, size_t prefix = 0,
+                              std::optional<IndexedVertexRead> vertex = {}) {
+        require(address && size && prefix <= budget && size <= budget-prefix &&
+                (in.read || (vertex && in.read_vertex)),
                 "invalid_indexed_read");
         check_resource_range(address,size);
         budget -= prefix+size;
         std::vector<uint8_t> result(size);
-        in.read(address,result);
+        if (vertex && in.read_vertex) in.read_vertex(address,result,*vertex);
+        else in.read(address,result);
         return result;
     }
     template<class T> T fetch(Address address) {
@@ -150,7 +156,7 @@ class Resolver {
             const Address size = Address(last-first)*stride+bytes;
             const Address valid = std::min(size,Address(d[2]-first)*stride);
             require(prefix <= budget && size <= budget-prefix,"invalid_indexed_read");
-            auto data = read(address+prefix,valid,prefix);
+            auto data = read(address+prefix,valid,prefix,IndexedVertexRead::buffer);
             budget -= size-valid;
             data.resize(size,0);
             out.streams.push_back({location,(d[3]>>12)&127,stride,instance,prefix,std::move(data)});
@@ -266,17 +272,22 @@ class Resolver {
             const Address base = v[0] | (Address(v[1]&65535)<<32);
             const Word stride = v[1]>>16;
             if (!v[3] && stride == 16) v[3] = 0x4dfac;
-            match(layout.direct_buffers,table.direct_buffers,v);
+            const auto slot = match(layout.direct_buffers,table.direct_buffers,v);
             const Address bytes = Address(stride)*v[2];
             const auto extent = b.buffer_extent[i], bound = b.buffer_read_bound[i];
             require(!b.buffer_written[i] && !b.buffer_atomic[i],"indexed_storage_write");
-            const bool supported = (stride == 16 && v[3] == 0x4dfac) ||
-                                   indexed_typed_storage(vertex,stride,v[3]);
+            const bool typed = indexed_typed_storage(vertex,stride,v[3]);
+            const bool supported = (stride == 16 && v[3] == 0x4dfac) || typed;
             require(!(base%4) && supported && extent && !(extent%4) && extent <= bytes &&
                     (!bound || bound == extent),"invalid_indexed_storage_extent");
             // A reflected minimum does not bound dynamic loads. Supply
             // the complete descriptor and its exact OpArrayLength size.
-            buffers.push_back(read(base,bytes));
+            std::optional<IndexedVertexRead> role;
+            if (vertex && typed) role = IndexedVertexRead::buffer;
+            if (vertex && slot == 0 && layout.buffers == 4 && layout.attributes == 6 &&
+                stride == 16 && v[2] == 4 && v[3] == 0x4dfac)
+                role = IndexedVertexRead::matrix;
+            buffers.push_back(read(base,bytes,0,role));
         }
         require(table.direct_buffers.none() && (image ||
                 (table.direct_images.none() && table.direct_samplers.none())),"unused_indexed_extended_descriptor");

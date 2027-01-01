@@ -32,6 +32,18 @@ class ReportTest(unittest.TestCase):
         _, failures = report.jobs_table([test], [], datetime.now(timezone.utc))
         self.assertIn('Run CTest](https://example.com/job#step:4:1)', failures[0])
 
+    def test_hosted_report_without_physical_results(self):
+        env = dict(GITHUB_RUN_ID='123', RUN_URL='https://example.com/run',
+                   HEAD_SHA='a'*40, BASE_SHA='b'*40,
+                   TESTS=json.dumps(dict(total=3, failed=0, skipped=0, jit=False, names=[])),
+                   COVERAGE=json.dumps(dict(total=10, covered=5, changed=0,
+                                            tested=0, native_excluded=2, ctest=0)))
+        body = report.render([], [], env, datetime.now(timezone.utc))
+        self.assertIn('Hosted CTest** · 3 passed', body)
+        self.assertIn('2 native-only tests unavailable', body)
+        self.assertNotIn('M1', body)
+        self.assertNotIn('No validated frame sample', body)
+
     def test_frame_window(self):
         rows = [b'RT_FRAME ' + json.dumps(dict(sequence=n, backend='metal', status='gpu_completed',
                 output_reused=False, unicorn_us=1000, guest_and_services_us=2000, gpu_us=3000)).encode()

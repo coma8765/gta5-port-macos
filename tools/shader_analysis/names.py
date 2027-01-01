@@ -27,3 +27,21 @@ with out.open("w") as dst:
         for item in sorted(tokens):
             print(f"case RdnaOpcode::{item}:", file=dst)
         print("return true; default: return false; } }", file=dst)
+
+        # The opt-in dependency scan also examines the stage's helper headers.
+        # Preserve the original hint column in the standard analyzer.
+        seen = set()
+        pending = [direct / f"archive_{stage}.hpp"]
+        while pending:
+            path = pending.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            body = path.read_text()
+            tokens.update(set(re.findall(r"\b\w+\b", body)) & opcodes)
+            for helper in re.findall(r'^#include "(archive_\w+\.hpp)"', body, re.M):
+                pending.append(direct / helper)
+        print(f"static bool step_{stage}(RdnaOpcode op) {{ switch(op) {{", file=dst)
+        for item in sorted(tokens):
+            print(f"case RdnaOpcode::{item}:", file=dst)
+        print("return true; default: return false; } }", file=dst)

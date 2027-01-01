@@ -28,13 +28,13 @@ def lower(i, operand=None):
            'if (m.r[1]) {']
     store = op.startswith('rep stos')
     if store:
-        out.append(f'    if (!m.write(m.r[7], {width}, m.r[0])) return;')
+        out.append(f'    if (!m.write<{width}>(m.r[7], m.r[0])) return;')
     elif op == 'rep movsq':
         out.append('    uint64_t word;')
-        out.append('    if (!m.read(m.r[6], 8, word) || !m.write(m.r[7], 8, word)) return;')
+        out.append('    if (!m.read<8>(m.r[6], word) || !m.write<8>(m.r[7], word)) return;')
     else:
         out.append('    uint64_t src, dst;')
-        out.append(f'    if (!m.read(m.r[6], {width}, src) || !m.read(m.r[7], {width}, dst)) return;')
+        out.append(f'    if (!m.read<{width}>(m.r[6], src) || !m.read<{width}>(m.r[7], dst)) return;')
         out.append(f'    if (m.add(src, dst, {width*8}, true)) target = {literal(end)};')
     out.append(f'    const uint64_t step = (m.flags & 0x400) ? -{width}ULL : {width}ULL;')
     if not store:

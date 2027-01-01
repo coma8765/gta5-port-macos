@@ -314,6 +314,10 @@ void FexMemory::replace_ranges(std::vector<GpuWriteRange>& current,
         rights->mark(next, mask, true);
     }
     current.assign(next.begin(), next.end());
+    // Every unmap, rollback or protection change advances code_epoch.
+    // While any GPU restriction is active, isolate each set of ranges.
+    // Once both sets are empty, unchanged mappings can reuse their windows.
+    data_epoch = gpu_ranges.empty() && watched_reads.empty() ? code_epoch : next_epoch();
     if (rights) refresh_segment();
 }
 
@@ -424,9 +428,73 @@ uint8_t* FexMemory::map_region(uint64_t address, uint64_t size, unsigned elf) {
     return region.bytes;
 }
 
+bool FexMemory::overlaps_gpu_alias(uint64_t address, uint64_t size) const {
+    if (!alias_groups || !size) return false;
+    if (size > UINT64_MAX - address) return true;
+    for (auto it = regions.upper_bound(address); it != regions.end() && it->second.start < address+size; ++it)
+        if (it->second.owner->alias_views) return true;
+    return false;
+}
+
+bool FexMemory::map_gpu_alias(uint64_t address, uint64_t source, uint64_t size) {
+    constexpr auto limit = 1ull << 47;
+    if (!address || !source || !size || (address | source | size) % 16384 || has_gpu_fences() ||
+        size > limit || std::max(address,source) > limit-size) return false;
+    const auto it = regions.find(source+size);
+    if (it == regions.end() || it->second.start != source) return false;
+    const auto& r = it->second;
+    if (!r.uniform || r.permissions.front() != gpu_only || r.owner->generation ||
+        r.owner->reservation || r.owner->flags.size() != size/page) return false;
+    const auto next = regions.upper_bound(address);
+    if (next != regions.end() && next->second.start < address+size) return false;
+
+    // Whole aliases share the original bytes and immutable GPU-only flags.
+    // No CPU translation or arena permission is installed at the new VA.
+    regions.try_emplace(next,address+size,address,r);
+    auto& views = r.owner->alias_views;
+    if (!views) {
+        ++alias_groups;
+        views = 1;
+    }
+    ++views;
+    return true;
+}
+
+bool FexMemory::unmap_gpu_aliases(std::span<const uint64_t> addresses, uint64_t size,
+                                  const std::function<void()>& detach) {
+    if (!alias_groups || addresses.size() < 2 || addresses.size() > regions.size() ||
+        !size || has_gpu_fences()) return false;
+    std::vector<uint64_t> sorted(addresses.begin(),addresses.end());
+    std::ranges::sort(sorted);
+    const Allocation* owner{};
+    uint64_t previous{};
+    for (auto at : sorted) {
+        if (at == previous || size > UINT64_MAX-at) return false;
+        const auto it = regions.find(at+size);
+        if (it == regions.end() || it->second.start != at) return false;
+        const auto* current = it->second.owner.get();
+        if (current->alias_views != sorted.size() || (owner && current != owner)) return false;
+        previous = at;
+        owner = current;
+    }
+
+    // Remove every borrowed pointer before freeing the allocation once.
+    detach();
+    tlb.fill({});
+    cache.fill(nullptr);
+    for (auto at : sorted) {
+        bump_text_epoch(cold::Mutation::unmap,at,size);
+        regions.erase(at+size);
+    }
+    data_epoch = code_epoch;
+    live_bytes -= size;
+    --alias_groups;
+    return true;
+}
+
 void FexMemory::discard_unpublished(uint64_t address, uint64_t size) {
     auto it = regions.find(address + size);
-    if (it == regions.end() || it->second.start != address)
+    if (it == regions.end() || it->second.start != address || it->second.owner->alias_views)
         throw std::logic_error("invalid_mapping_rollback");
 #ifdef PS5_ARM_MEMORY_STATS
     Invalidation timer{invalidation_ns};
@@ -467,7 +535,7 @@ void FexMemory::unmap(uint64_t address, uint64_t size, const std::function<void(
     } else {
         // One protected range in CheckedMemory can span several allocations.
         for (auto pos = address; pos < end; ++last) {
-            if (last == regions.end() || last->second.start > pos)
+            if (last == regions.end() || last->second.start > pos || last->second.owner->alias_views)
                 throw std::invalid_argument("invalid_data_unmap");
             const auto& r = last->second;
             const auto stop = std::min(end, last->first);
@@ -548,7 +616,7 @@ void FexMemory::protect(uint64_t address, uint64_t size, unsigned elf) {
         }
         auto pos = address;
         for (auto it = first; pos < end; ++it) {
-            if (it == regions.end() || it->second.start > pos)
+            if (it == regions.end() || it->second.start > pos || it->second.owner->alias_views)
                 throw std::invalid_argument("invalid_data_range");
             auto& region = it->second;
             auto next = std::min(end, it->first);
@@ -598,7 +666,6 @@ void FexMemory::watch_gpu_reads(std::span<const GpuWriteRange> sorted_union) {
     ++arena_activity.watches;
     arena_activity.read_ranges += watched_reads.size();
 #endif
-    data_epoch = next_epoch();
     for (auto& entry : tlb)
         if (entry.tag && watched_page(entry.tag)) entry = {};
 }
@@ -615,7 +682,6 @@ void FexMemory::fence_gpu_pages(std::span<const GpuWriteRange> ranges) {
     ++arena_activity.fences;
     arena_activity.write_ranges += gpu_ranges.size();
 #endif
-    data_epoch = next_epoch();
     for (auto& entry : tlb)
         if (entry.tag && gpu_page(entry.tag)) entry = {};
 }
@@ -626,7 +692,6 @@ void FexMemory::release_gpu_pages() {
     Invalidation timer{invalidation_ns};
     ++arena_activity.releases;
 #endif
-    data_epoch = next_epoch();
     replace_ranges(gpu_ranges, {}, Rights::fence);
 }
 

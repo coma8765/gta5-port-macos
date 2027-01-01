@@ -14,6 +14,12 @@ class IndexedPassMemory {
     ScopedWriteSet& journal;
     const gpu::IndexedAttachment& target;
     size_t draw;
+    void check_input(uint64_t address, size_t bytes) const {
+        gpu::check_resource_range(address,bytes);
+        for (auto r : {target.color,target.keys})
+            if (r.bytes && address < r.address+r.bytes && r.address < address+bytes)
+                throw std::runtime_error("indexed_pass_self_alias");
+    }
 public:
     IndexedPassMemory(ScopedWriteSet& writes, const gpu::IndexedAttachment& attachment, size_t offset=0)
         : journal(writes), target(attachment), draw(offset) {}
@@ -32,11 +38,12 @@ public:
         journal.stream_array({draw,slot,descriptor},upload);
     }
     void read_ordered_image(uint64_t address, std::span<uint8_t> data) const {
-        gpu::check_resource_range(address,data.size());
-        for (auto r : {target.color,target.keys})
-            if (r.bytes && address < r.address+r.bytes && r.address < address+data.size())
-                throw std::runtime_error("indexed_pass_self_alias");
+        check_input(address,data.size());
         journal.read_ordered_image(address,data);
+    }
+    void read_ordered_vertex(uint64_t address, std::span<uint8_t> data, gpu::IndexedVertexRead role) const {
+        check_input(address,data.size());
+        journal.read_ordered_vertex(address,data,draw,role);
     }
 };
 

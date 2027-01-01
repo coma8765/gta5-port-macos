@@ -75,7 +75,7 @@ inline auto observe(const Exit& e) {
                       std::bit_cast<std::array<uint64_t, 12>>(e.state)};
 }
 
-inline auto run(Engine& cpu, Case test, uint32_t lane, unsigned rounds = 1, bool compiled = true) {
+inline auto run(Engine& cpu, Case test, uint32_t lane, unsigned rounds = 1, bool compiled = true, bool scoped = false) {
     auto* native = native_service_text(cpu);
     if (native) enable_native_instruction_guard(cpu);
     const auto entry = code + (rounds > 1 ? 0x60 : test == Case::missing ? 0x20 : 0);
@@ -125,17 +125,20 @@ inline auto run(Engine& cpu, Case test, uint32_t lane, unsigned rounds = 1, bool
     }
 
     const auto budget = test == Case::short_budget ? 2u : 64u;
-    const auto deadline = test == Case::finite_deadline ? Clock::now() + std::chrono::seconds(3) : forever;
+    const auto deadline = scoped || test == Case::finite_deadline ? Clock::now() + std::chrono::seconds(3) : forever;
     const auto stop = test == Case::stop_at_ret ? stub + 1 : 0;
     const bool pending = test == Case::redirected || test == Case::after_cancel;
     const bool nonfinite = !std::isfinite(std::bit_cast<float>(lane));
     const auto* pages = std::getenv("PS5_FEX_GPU_PAGES");
     const bool hit = native && compiled && !nonfinite && (test == Case::normal || test == Case::missing ||
-        (test == Case::unrelated_fence && (!pages || std::string_view(pages) == "1")));
+        (!scoped && test == Case::unrelated_fence && (!pages || std::string_view(pages) == "1")));
     uint64_t hits = 0;
     const auto start = Clock::now();
     auto dispatch = [&](unsigned quantum) {
         NativeScalarService request{&p, Probe::admit, p.cancel.get_token(), test == Case::exhausted ? 0u : rounds};
+        std::atomic_bool interrupted{};
+        NativeScalarService::Scoped owner{interrupted};
+        if (scoped) request.scoped = &owner;
         if (!native || !compiled) return cpu.run(id, quantum, deadline, stop);
         // Snapshot before resuming a pending C3. Missing continuations
         // return directly after replenishing the whole execution budget.
@@ -215,7 +218,7 @@ inline auto run(Engine& cpu, Case test, uint32_t lane, unsigned rounds = 1, bool
                       s.fpcw, s.mxcsr, memory, vectors};
 }
 
-inline void compare(Case test, uint32_t lane = 0x3fa00000) {
+inline void compare(Case test, uint32_t lane = 0x3fa00000, bool scoped = false) {
     std::fprintf(stderr, "compiled service case=%d lane=%08x\n", int(test), lane);
     configure();
 #ifdef PS5_ARM_DISPATCH_STATS
@@ -226,7 +229,7 @@ inline void compare(Case test, uint32_t lane = 0x3fa00000) {
     const auto reference = run(*unicorn(), test, lane);
     auto trial = fexcore();
     check(native_service_text(*trial), "missing compiled service engine");
-    check(reference == run(*trial, test, lane), "compiled service guest state");
+    check(reference == run(*trial, test, lane, 1, true, scoped), "compiled service guest state");
 }
 
 inline void bench(bool compiled, bool miss) {

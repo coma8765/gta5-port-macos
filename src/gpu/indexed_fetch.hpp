@@ -7,6 +7,9 @@
 #include <cstring>
 
 namespace ps5::gpu {
+// Split mappings require the same operand role at capture and binding.
+enum class IndexedVertexRead { buffer, matrix };
+
 // Direct, tightly packed read buffers. Storage reads use the entire
 // declared range, independent of the selected vertex attribute interval.
 inline bool indexed_typed_storage(bool vertex, Word stride, Word format) {

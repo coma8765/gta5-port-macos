@@ -10,6 +10,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace ps5::runtime::live_profile {
@@ -19,7 +20,7 @@ namespace ps5::runtime::live_profile {
 class ScopedWave {
     using Word = uint32_t;
     enum Op {
-        wait, end, jump, if_zero, if_vccz, scalar_move, scalar_ne, load, image_load, image_store,
+        wait, end, jump, if_zero, if_vccz, scalar_move, scalar_ne, load, image_load, image_store, buffer_store,
         move, convert, exponential, logarithm, reciprocal, rsqrt, add, sub, reverse_sub,
         multiply, minimum, maximum, mad, fused, median, shift_add, select, le, ge, ne
     };
@@ -75,6 +76,16 @@ class ScopedWave {
             const Word offset = next();
             require((offset & 0xffe00003) == 0xfa000000 && sgprs(i.a,2) && sgprs(i.dest,i.count));
             i.constant = offset & 0x1fffff;
+            return;
+        } else if (w == 0xe01c2000) {
+            // GFX1010 BUFFER_STORE_FORMAT_XYZW, IDXEN only. No offset,
+            // modifiers, status return or extra address component.
+            const auto args = next();
+            i.op = buffer_store;
+            i.a = args & 255;
+            i.dest = (args >> 8) & 255;
+            i.b = ((args >> 16) & 31) * 4;
+            require((args & 0xffe00000u) == 0x80000000u && i.dest <= 252 && sgprs(i.b,4));
             return;
         } else if ((w & 0xffdff0e7) == 0xf0000000) {
             i.op = w & 0x200000 ? image_store : image_load;
@@ -266,11 +277,14 @@ public:
 
     // Memory callbacks enforce ownership, extent, alias and rollback rules.
     // Initial scalar registers include the ABI's enabled workgroup IDs.
+    template<class Buffer = std::nullptr_t>
     void run(std::span<const Word> initial, std::array<Word,3> threads, unsigned components,
-             auto&& scalar, auto&& image, Provenance* inputs = nullptr) const {
+             auto&& scalar, auto&& image, Provenance* inputs = nullptr, unsigned group_ids = 3,
+             Buffer buffer = nullptr) const {
         if (inputs) {
-            require(initial.size() >= 3 && initial.size() <= 19);
-            inputs->begin(initial.size()-3);
+            require((group_ids == 1 || group_ids == 3) && initial.size() >= group_ids &&
+                    initial.size() - group_ids <= 16);
+            inputs->begin(initial.size() - group_ids);
         }
         require(initial.size() <= 104 && components && components <= 3 &&
                 std::ranges::all_of(threads, [](Word n) { return n && n <= lanes; }) &&
@@ -338,6 +352,19 @@ public:
                     scalar(at,std::span(s).subspan(d,i.count));
                     if (inputs) inputs->loaded(d,i.count);
                     std::fill_n(s_set.begin()+d,i.count,true);
+                    continue;
+                }
+                case buffer_store: {
+                    if constexpr (std::is_same_v<Buffer,std::nullptr_t>) require(false);
+                    else {
+                        ready(s_set,i.b,4);
+                        ready(v_set,i.a,1);
+                        ready(v_set,d,4);
+                        if (inputs) inputs->use(i.b,4);
+                        const std::span<const Word,4> descriptor(s.data()+i.b,4);
+                        for (unsigned k = 0; k < lanes; ++k)
+                            buffer(descriptor,v[i.a][k],std::array<Word,4>{v[d][k],v[d+1][k],v[d+2][k],v[d+3][k]});
+                    }
                     continue;
                 }
                 case image_load: case image_store: {

@@ -1,6 +1,6 @@
 #pragma once
 #include "../gpu/realtime_surface_write.hpp"
-#include "scoped_chain_shader.hpp"
+#include "scoped_triangle_coverage.hpp"
 #include "scoped_chain_arguments.hpp"
 #include "scoped_gpu_failure.hpp"
 #include "scoped_chain_effect.hpp"
@@ -9,17 +9,10 @@
 #include "scoped_write_set.hpp"
 #include "services/scoped_shader.hpp"
 #include <algorithm>
-#include <cmath>
 #include <map>
 #include <optional>
 
 namespace ps5::runtime::live_profile {
-inline void validate_scoped_triangle(const ScopedChainTriangle& triangle) {
-    for (const auto& p : triangle.position)
-        if (!(p[3] == 1 && p[2] >= 0 && p[2] <= 1 && std::abs(p[0]) <= 16 && std::abs(p[1]) <= 16))
-            throw std::runtime_error("unsupported_scoped_triangle_clip");
-}
-
 // One triangle, one sample, flat color, no blending or depth. Use the
 // viewport's pixel centers and the top-left fill rule in fixed point.
 // The original tiled padding and uncovered texels must survive the draw.
@@ -30,50 +23,12 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
         (first ? (!pixels.empty() || original.size() != surface.size) : pixels.size() != surface.size))
         throw std::runtime_error("invalid_scoped_triangle_surface");
     validate_scoped_triangle(triangle);
-    struct Point { int64_t x, y; };
-    Point v[3];
-    const auto& [ox,oy,w,h] = triangle.viewport;
-    const auto width = w ? w : surface.width, height = h ? h : surface.height;
-    for (unsigned i = 0; i < 3; ++i) {
-        const auto& p = triangle.position[i];
-        v[i] = {std::llround(ox * 256 + (1.0 + p[0]) * width * 128),
-                std::llround(oy * 256 + (1.0 - p[1]) * height * 128)};
-    }
-    auto edge = [](Point a, Point b, Point p) {
-        return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-    };
-    const auto area = edge(v[0], v[1], v[2]);
-    if (!area) {
+    const scoped_detail::TriangleCoverage coverage(triangle, surface);
+    if (coverage.degenerate()) {
         if (first) pixels.assign(original.begin(), original.end());
         return;
     }
-    if (area < 0) std::swap(v[1], v[2]);
-    // Each edge is affine in x. Solve its inclusive integer half-plane
-    // once per scanline. Subtract one on excluded edges for exact top-left
-    // coverage, including shared diagonals and horizontal boundaries.
-    struct Span { uint32_t left, right; };
-    auto scan = [&](uint32_t y) {
-        const auto& [left,top,right,bottom] = triangle.scissor;
-        if (y < top || y >= bottom) return Span{};
-        Span row{left, std::min(right,surface.width)};
-        for (unsigned i = 0; i < 3; ++i) {
-            const auto a = v[i], b = v[(i + 1) % 3];
-            const bool inclusive = b.y < a.y || (b.y == a.y && b.x > a.x);
-            const int64_t start = edge(a, b, {128, 256ll * y + 128}) - !inclusive;
-            const int64_t step = 256 * (a.y - b.y);
-            if (start < 0) {
-                if (step <= 0) return Span{};
-                const auto left = 1 + (-start - 1) / step;
-                if (left >= row.right) return Span{};
-                row.left = std::max(row.left, uint32_t(left));
-            } else if (step < 0) {
-                const auto right = 1 + start / -step;
-                if (right <= row.left) return Span{};
-                if (right < row.right) row.right = uint32_t(right);
-            }
-        }
-        return row;
-    };
+    using Span = scoped_detail::TriangleCoverage::Span;
     const auto& offsets = gpu::realtime_detail::tile_offsets<4,128>();
     const auto color = triangle.rgba;
     const std::array<uint32_t,4> block{color,color,color,color};
@@ -88,7 +43,7 @@ inline void raster_scoped_triangle(const ScopedChainTriangle& triangle, gpu::Til
         std::array<Span,128> rows;
         Span full{0, surface.width}, any{surface.width, 0};
         for (uint32_t i = 0; i < count; ++i) {
-            const auto row = rows[i] = scan(y+i);
+            const auto row = rows[i] = coverage.scan(y+i);
             full.left = std::max(full.left, row.left);
             full.right = std::min(full.right, row.right);
             if (row.left < row.right) {
@@ -141,6 +96,7 @@ struct ScopedChainState {
     gpu::DrawState indices;
     uint64_t last_target{}, render_target{};
     uint32_t render_handle{}, render_index{};
+    bool draw_seen{}; // Includes validated inactive indirect draws across REWIND.
     size_t remaining = gpu::max_submission_bytes;
     size_t tables{};
     // The chain parser allows 64 draws of up to 64 MiB each. Preserve
@@ -152,6 +108,7 @@ struct ScopedChainState {
         std::span<const uint8_t> original;
         bool zero_base{};
         std::optional<ScopedChainTriangle> deferred;
+        uint64_t dcc_keys{};
 
         // A first flat primitive can be overwritten before anyone samples
         // it. A read, blend or partial overwrite must see its exact pixels.
@@ -189,7 +146,7 @@ struct ScopedChainState {
         for (auto& [base, prior] : images) {
             const auto size = prior.pixels.empty() ? prior.original.size() : prior.pixels.size();
             if (at >= base + size || at + n <= base) continue;
-            if (target == base || at < base || n > size - (at-base))
+            if (prior.dcc_keys || target == base || at < base || n > size - (at-base))
                 throw std::runtime_error("scoped_chain_input_alias");
             prior.materialize();
             const auto source = prior.pixels.empty() ? prior.original : std::span<const uint8_t>(prior.pixels);
@@ -198,10 +155,25 @@ struct ScopedChainState {
         }
         return guest(at, n);
     }
+    // Only the current segment owns these expanded bytes. A plain read
+    // must never reinterpret compressed memory or an unrelated key plane.
+    std::span<const uint8_t> expanded_texture(gpu::TiledSurface target,
+                                               gpu::TiledSurface source, uint64_t keys) const {
+        const auto layout = gpu::rgba8_dcc_layout(source.address,keys,source.width,source.height);
+        for (auto [at,n] : {layout.color,layout.keys})
+            if (at < target.address+target.size && target.address < at+n)
+                throw std::runtime_error("scoped_chain_input_alias");
+        const auto it = images.find(source.address);
+        if (it == images.end() || it->second.surface != source || it->second.dcc_keys != keys ||
+            it->second.pixels.size() != source.size || it->second.deferred)
+            throw std::runtime_error("missing_scoped_chain_dcc_producer");
+        return it->second.pixels;
+    }
     void stage(ScopedWriteSet& journal) {
         for (auto& [address,image] : images) {
             image.materialize();
-            if (image.pixels.empty() && image.zero_base) journal.stage_unchanged_zero(address);
+            if (image.dcc_keys) journal.finish_chain_dcc(address,image.pixels);
+            else if (image.pixels.empty() && image.zero_base) journal.stage_unchanged_zero(address);
             else {
                 if (image.pixels.empty()) image.pixels.assign(image.original.begin(), image.original.end());
                 journal.stage_owned_chain_surface(address, std::move(image.pixels));
@@ -297,6 +269,16 @@ inline ChainDrawRange reduce_chain_draw(ScopedChainState& state, ScopedQueueRegi
         words = words.subspan(n);
     }
 
+    // Compute bindings are captured independently. A graphics SH table
+    // must not silently override a mask or resource control before dispatch.
+    if (packets.before_compute) require(sh.lower_bound(0x200) == sh.end());
+    if (!words.empty() && words.front()==0xc0042700) {
+        validate_chain_direct(words,require);
+        require(instances==1 && uc.contains(0x242) && uc.at(0x242)==4 && !uc.at(0x24b));
+        ChainDrawRange range{0,words[4]};
+        append_chain_indices(range,indices,words,uc.at(0x24a),input,require);
+        return range;
+    }
     if (!words.empty() && chain_draw_length(words.front()) > 3) {
         const bool indexed = words.front()==0xc0032500 ||
             (words.front()==0xc0017904 && words.size()>=4 && words[3]==0xc0083800);
@@ -314,7 +296,7 @@ inline ChainDrawRange reduce_chain_draw(ScopedChainState& state, ScopedQueueRegi
 inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedMap& mappings,
         const services::ScopedShader& shaders, ScopedChainState& state, ScopedQueueRegisters& registers,
         ChainDrawPackets packets, ScopedWriteSet& journal,
-        auto&& owned) {
+        auto&& owned, std::span<const services::ScopedMap::Pin> scanout = {}) {
     auto& words = packets.words;
     const auto total = words.size();
     auto require = [&](bool ok, unsigned line = __builtin_LINE()) {
@@ -357,7 +339,7 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
         return operand(at,bytes);
     };
     auto c = [&](W key) { return get(cx,key); };
-    // GFX10 CB_COLOR0, SW_64KB_R_X, uncompressed RGBA8, full target.
+    // GFX10 CB_COLOR0, SW_64KB_R_X, single-level RGBA8, full target.
     const auto width = 1 + (c(0x3b0) >> 14), height = 1 + (c(0x3b0) & 0x3fff);
     require(c(0x390) < 256);
     const auto address = (uint64_t(c(0x390)) << 40) | (uint64_t(c(0x318)) << 8);
@@ -365,19 +347,32 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     // The first draw after a render wait must use the validated slot.
     // Later draws may switch to offscreen attachments.
     if (state.render_target && !state.last_target) require(address == state.render_target);
-    require(surface.size <= (64u << 20) && mappings.owns_virtual(address, surface.size) &&
-            engine.gpu_readable(address, surface.size) && engine.gpu_writable(address, surface.size));
-    require(!c(0x31b) && c(0x31c) == 0x8028 && !c(0x31d) && c(0x31e) == 0x48 &&
-            !c(0x31f) && !c(0x321) && !c(0x398) && !c(0x3a0) && !c(0x323) && !c(0x324) && !c(0x325) &&
-            c(0x3b8) == 0x4dc6c000 && c(0x3b0) == (((width-1)<<14) | (height-1)));
+    uint64_t keys = 0;
+    if (c(0x31c) == 0x10008028) {
+        // State.cpp DecodeColorBuffer, single-sample, pipe-aligned DCC.
+        require(c(0x31e) == 0x180028 && c(0x3a8) < 256);
+        keys = (uint64_t(c(0x3a8)) << 40) | (uint64_t(c(0x325)) << 8);
+        require(keys != 0);
+    } else {
+        require(surface.size <= (64u << 20) && mappings.owns_virtual(address, surface.size) &&
+                engine.gpu_readable(address, surface.size) && engine.gpu_writable(address, surface.size));
+        require(c(0x31c) == 0x8028 && c(0x31e) == 0x48 && !c(0x325));
+    }
+    require(!c(0x31b) && !c(0x31d) && !c(0x31f) && !c(0x321) && !c(0x398) && !c(0x3a0) &&
+            !c(0x323) && !c(0x324) && c(0x3b8) == 0x4dc6c000 &&
+            c(0x3b0) == (((width-1)<<14) | (height-1)));
     require(c(0x8e) == 15 && c(0x8f) == 15 && !(c(0x200) & 7) &&
             c(0x206) == 0x43f && c(0x1c5) == 4 && c(0x203) == 0x10);
     auto draw = resolve_chain_draw(c, [&](W reg) { return get(sh,reg); },
         get(uc,0x242), range.first, range.count, width, height, require);
     draw.ids = range.ids;
-    const uint64_t work = uint64_t(surface.size) * (range.count/3);
-    require(work <= state.raster_bytes);
-    state.raster_bytes -= work;
+    // Flat primitives and rectangles retain their full-surface charge.
+    // Blended lists validate their snapped bounds before rasterization.
+    if (draw.rectangle || !draw.raster.blend_equations->enabled) {
+        const uint64_t work = uint64_t(surface.size) * (range.count/3);
+        require(work <= state.raster_bytes);
+        state.raster_bytes -= work;
+    }
     auto program = [&](W slot) {
         const W lo = get(sh, slot), hi = get(sh, slot+1);
         const auto record = shaders.verified_program(engine.memory(), {slot, lo, slot+1, hi}, owned);
@@ -388,13 +383,15 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     };
     const auto vs = program(0xc8), ps = program(8);
     auto& image = state.images[address];
-    if (image.original.empty()) {
+    if (!image.surface.size) {
         require(surface.size <= (64u << 20) - state.bytes);
         state.bytes += surface.size;
         image.surface = surface;
-        image.original = journal.capture_chain_surface(address, surface.size, &image.zero_base);
+        image.dcc_keys = keys;
+        if (keys) image.pixels = journal.capture_chain_dcc(gpu::rgba8_dcc_layout(address,keys,width,height),scanout);
+        else image.original = journal.capture_chain_surface(address, surface.size, &image.zero_base);
     }
-    require(image.surface == surface);
+    require(image.surface == surface && image.dcc_keys == keys);
     // Each shader load consumes its input before the next one. Prior
     // private images are borrowed, guest reads use the protected snapshot.
     std::vector<uint8_t> scratch;
@@ -407,11 +404,14 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     };
     if (draw.rectangle) {
         stage_chain_effect(cx, draw, vs, ps, read, surface,
-            [&](bool clear) { return image.writable(clear); }, &journal);
+            [&](bool clear) { return image.writable(clear); }, &journal, state);
+    } else if (draw.raster.blend_equations->enabled) {
+        require(range.indexed);
+        stage_chain_alpha(cx,draw,vs,ps,read,surface,state.raster_bytes,[&] { return image.writable(false); });
     } else {
         // validate_scoped_triangle proves all vertices are in the depth
         // interval, so enabling depth clamp cannot change coverage.
-        require(!draw.raster.blend_equations->enabled && scoped_detail::chain_filled(c(0x205),false) &&
+        require(scoped_detail::chain_filled(c(0x205),false) &&
                 (c(0x204) == 0xc080000 || c(0x204) == 0x80000));
         stage_chain_triangles(draw,vs,ps,read,[&](const auto& triangle) { image.triangle(triangle); });
     }

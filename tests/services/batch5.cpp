@@ -121,8 +121,14 @@ int main(int argc,char**) {
         CHECK(!call(id,{.rdi=user,.rsi=288}) && m.get(288)==(id==115 || id==116 || id==118));
         CHECK(call(id,{.rsi=288})==0x80960009 && call(id,{.rdi=user,.rsi=4000})==0x80960005);
     }
+    // The single connected offline profile has a 32-bit age-level field.
+    m.set(288,0xdeadbeef00000000ull);
+    const auto untouched=m.bytes;
     CHECK(call(386)==0x80960009);
-    stop(386,{.rdi=user,.rsi=288},"missing_user_age_level");
+    CHECK(call(386,{.rdi=user+1,.rsi=288})==0x80960009 && m.bytes==untouched);
+    for (auto ptr:std::array<uint64_t,4>{0,4000,8189,UINT64_MAX})
+        CHECK(call(386,{.rdi=user,.rsi=ptr})==0x80960005 && m.bytes==untouched);
+    CHECK(!call(386,{.rdi=user,.rsi=288}) && m.get(288)==0xdeadbeefffffffffull);
 
     CHECK(call(232)==0x80bc0031 && call(234)==0x80bc0002);
     CHECK(!call(232,{.rdi=user,.rsi=320}) && call(232,{.rdi=user,.rsi=320})==0x80bc0001);
@@ -134,6 +140,12 @@ int main(int argc,char**) {
     CHECK(!call(239,{.rdi=1,.rsi=384}) && m.get(384)==UINT64_MAX-255);
     CHECK(!call(245,{.rdi=1,.rsi=384}) && !m.get(384));
     CHECK(call(245,{.rdi=1,.rsi=4000})==0x80920001);
+    CHECK(pad.dispatch(pad_open_nid,m,{.rdi=user,.rsi=2})==0x20);
+    m.set(384,UINT64_MAX);
+    CHECK(!call(239,{.rdi=0x20,.rsi=384}) && m.get(384)==UINT64_MAX-255);
+    CHECK(!call(245,{.rdi=0x20,.rsi=384}) && !m.get(384));
+    CHECK(!pad.dispatch(scoped_pad_nids[0],m,{.rdi=0x20}));
+    CHECK(call(245,{.rdi=0x20,.rsi=384})==0x80920003);
     CHECK(!call(400) && call(401)==0x80b80003 && call(418)==0x80b80003 && !call(405) && call(400)==1);
     CHECK(call(401)==0x80b80005 && call(405)==0x80b80004 && call(418)==0x80b8000d);
     CHECK(!call(418,{.rdi=420}) && call(400)==3);

@@ -16,6 +16,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 using namespace ps5::runtime;
 
@@ -437,6 +438,23 @@ void native_options() {
         live_profile::Checkpoints options;
         return options.parse(argv.size(), argv.data());
     };
+    auto step = [](std::initializer_list<std::string> args) {
+        std::vector<std::string> tokens{"ps5_live", "image", "--auto"};
+        tokens.insert(tokens.end(), args);
+        std::vector<char*> argv;
+        for (auto& token : tokens) argv.push_back(token.data());
+        live_profile::Checkpoints options;
+        return options.parse(argv.size(), argv.data()) && options.headless_only() &&
+               options.step_events == 3 && options.native_launch_allowed(true, false) &&
+               !options.native_launch_allowed(true, true);
+    };
+    if (!step({"--native-checkpoint", "--checkpoint-load", "a", "--capture-next-submission", "b", "--step-events", "3"}) ||
+        step({"--capture-next-submission", "b", "--step-events", "3"}) ||
+        step({"--native-checkpoint", "--checkpoint-load", "a", "--step-events", "3"}) ||
+        step({"--native-checkpoint", "--checkpoint-load", "a", "--step-events", "3", "--capture-next-submission", "b", "--capture-submission", "c"}) ||
+        step({"--native-checkpoint", "--checkpoint-load", "a", "--step-events", "3", "--capture-next-submission", "b", "--gpu-capture-dir", "c"}) ||
+        step({"--native-checkpoint", "--checkpoint-load", "a", "--step-events", "3", "--capture-next-submission", "b", "--checkpoint-save", "c", "--checkpoint-after-init"}))
+        throw std::logic_error("invalid checkpoint step options");
     if (!parse("--native-arm64")) throw std::logic_error("missing ARM64 selector");
     for (auto legacy : {"--unicorn", "--experimental-fexcore", "--experimental-fexcore-aot",
                         "--experimental-rosetta", "--experimental-arm64-batching",

@@ -1,9 +1,22 @@
 #pragma once
 #include "scoped_indexed_draw.hpp"
 #include "gpu/indexed_resources.hpp"
+#include <memory>
 
 namespace ps5::runtime::live_profile {
 enum class IndexedBindingScope { direct, independent };
+
+// Both read paths share one immutable projection. Its backing belongs
+// to the synchronous request, or to the retained inventory for a batch.
+inline auto indexed_binding_reader(std::shared_ptr<const std::vector<gpu::Snapshot>> snapshots,
+                                   size_t draw, auto read) {
+    return [snapshots=std::move(snapshots),draw,read](gpu::Address address,std::span<uint8_t> data,auto... role) {
+        const auto expected = gpu::resource_range(address,data.size(),*snapshots);
+        read(address,data,role...);
+        if (!std::ranges::equal(expected,data))
+            throw gpu::Error{"changed_indexed_binding",draw,address,data.size(),"resource"};
+    };
+}
 
 // Borrows the authenticated draw and pass request until synchronous replay.
 // Standard tiles use the same ordered, snapshot-checked read as buffers.
@@ -66,17 +79,25 @@ inline gpu::IndexedBindingInputs indexed_binding_inputs(const auto& request, con
                 request.memory.stream_array(use.slot,use.descriptor,upload);
             };
     }
-    return {draw,pass.index,indexed_detail::get(pass.uc,0x24a),stage(true),stage(false),
-        [&request,snapshots=std::move(snapshots)](gpu::Address address, std::span<uint8_t> data) {
-            const auto expected = gpu::resource_range(address,data.size(),snapshots);
+    auto vertex = stage(true);
+    auto fragment = stage(false);
+    auto views = std::make_shared<const std::vector<gpu::Snapshot>>(std::move(snapshots));
+    gpu::IndexedBindingInputs::VertexRead read_vertex;
+    if constexpr (requires {
+        request.memory.read_ordered_vertex(gpu::Address{},std::span<uint8_t>{},gpu::IndexedVertexRead::buffer);
+    }) {
+        read_vertex = indexed_binding_reader(views,pass.draw,[&request](auto address,auto data,auto role) {
+            request.memory.read_ordered_vertex(address,data,role);
+        });
+    }
+    return {draw,pass.index,indexed_detail::get(pass.uc,0x24a),std::move(vertex),std::move(fragment),
+        indexed_binding_reader(views,pass.draw,[&request](auto address,auto data) {
             request.memory.read_ordered_image(address,data);
-            if (!std::ranges::equal(expected,data))
-                throw gpu::Error{"changed_indexed_binding",request.bindings.draw,address,data.size(),"resource"};
-        },
+        }),
         [&request,&draw] {
             if (!request.bind_dcc_sample) throw gpu::Error{"missing_indexed_sample",request.bindings.draw};
             const auto result = request.bind_dcc_sample(draw);
             return gpu::IndexedSampleView{result.layout,result.tiles};
-        },extended,std::move(rg16),std::move(stream),literal};
+        },extended,std::move(rg16),std::move(stream),literal,std::move(read_vertex)};
 }
 }

@@ -25,6 +25,15 @@ def rows(blocks, *graphs, compact=(), bridges=()):
 
 
 class ExecutionVariants(unittest.TestCase):
+    def test_ordinary_retry_keeps_each_operand(self):
+        blocks, _ = inventory('8907 4889fa 894704')
+        first, _, last = rows(blocks)
+        self.assertEqual(first[6][0], ('retry-each', 'm.affine_ram<1>(regs[7], 0LL, 8)'))
+        self.assertIn('@guard0, 0, 4, 1)', first[6][1])
+        self.assertIsNone(last[6][0])
+        self.assertIn('@guard0, 4, 4, 1)', last[6][1])
+        self.assertEqual(last[4], 2)
+
     def test_join_preserves_both_predecessors_and_ordered_choices(self):
         blocks, graph = plan('7502 eb02 eb00 ffe0')
         reference = rows(blocks, graph)
@@ -68,6 +77,13 @@ class ExecutionVariants(unittest.TestCase):
             self.assertEqual(reference, rows(blocks, graph))
         other, graph = plan('90 488b07 488b4f10 ebf6')
         self.assertNotEqual(reference, rows(other, graph))
+
+    def test_forwarded_registers_on_ingress(self):
+        for loads, expected in [('90', (None, False)), ('c57a1006', (8, True)),
+                                ('c57a1006 c57a100b', (8, True, 9, True))]:
+            blocks, graph = plan(f'{loads} eb00 {loads} ffe0')
+            last = [r for r in rows(blocks, graph) if r[1].startswith('graph/')][-1]
+            self.assertEqual(last[5][4][3:], expected)
 
     def test_carry_and_verified_return(self):
         blocks, graph = plan('e803000000 ffc0 c3 ffc2 c3')

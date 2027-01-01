@@ -19,6 +19,7 @@ from fex_regions_aot import (decoder, REG, LIMIT, RETURNS, valid_text_range, lit
                              X86_OP_MEM, X86_OP_REG)
 from native_integer import lower as integer
 from native_fp import lower as floating
+import graph_scalar
 import native_legacy
 import native_masked
 import native_moves
@@ -141,6 +142,28 @@ def decoded_shape(shape, pc, instructions):
         offset += i.size
 
 
+def ordered_sites(sizes, targets):
+    """Validate all decoded intervals, including sites that did not lower."""
+    sites = sorted(sizes)
+    end = 0
+    for pc in sites:
+        if pc < end:
+            raise ValueError('overlapping instructions')
+        end = pc + sizes[pc]
+
+    # Disjoint intervals leave only the predecessor to check for targets
+    # that are not themselves decoded starts (including empty publications).
+    for target in targets:
+        if target in sizes:
+            continue
+        index = bisect_right(sites, target)
+        if index:
+            pc = sites[index - 1]
+            if target < pc + sizes[pc]:
+                raise ValueError('overlapping instructions')
+    return sites
+
+
 def inventory(rows, count, *, allow_empty=False, image=None, stats=None, instructions=None):
     checked = dict(ud2=0, cpuid=0)
     base, shapes = candidates(rows, count, image=image)
@@ -185,25 +208,28 @@ def inventory(rows, count, *, allow_empty=False, image=None, stats=None, instruc
                   not any(a.type == X86_OP_MEM and a.mem.base == X86_REG_RIP for a in i.operands)):
                 # Only straight-line, location-independent bodies are reusable.
                 bodies[i.bytes] = body
+    del shapes, bodies
     targets.update(observed)
-    if any(pc+j in sizes or pc+j in targets for pc, size in sizes.items() for j in range(1, size)):
-        raise ValueError('overlapping instructions')
+    sites = ordered_sites(sizes, targets)
     if stats is not None:
         stats.update(lowered=len(code), **checked,
                      unsupported=len(sizes)-len(code)-sum(checked.values()))
-    del sizes, targets, shapes, bodies
+    del sizes, targets
     if not code and not allow_empty:
         raise ValueError('no compilable entries')
     blocks = {}
     spans = []
     end = 0
-    for pc in sorted(code):
-        i = code[pc][0]
+    for pc in sites:
+        item = code.get(pc)
+        if item is None:
+            continue
+        i = item[0]
         if pc != end:
             spans.append((pc, bytearray()))
         if pc != end or pc in starts or len(block) == 64:
             block = blocks[pc] = []
-        block.append(code[pc])
+        block.append(item)
         spans[-1][1].extend(i.bytes)
         end = pc+i.size
     return blocks, spans, observed
@@ -239,12 +265,14 @@ def writes_memory(op, index):
             op not in ('cmp', 'test', 'bt', 'idiv', 'div', 'mul', 'imul', 'jmp', 'clflush', 'clwb'))
 
 
-def fuse(seq, stack_singles=False, *, data_singles=False):
+def fuse(seq, stack_singles=False, *, data_singles=False, join_data=False):
     """Group fixed offsets from an unchanged GPR. Never infer alias freedom."""
     # Track ordinary PUSH/POP changes algebraically. Close a group on
     # any explicit register use (even a read) or implicit clobber. REG
     # canonicalizes partial registers, including ESP, BP and SPL.
     active, groups = {}, []
+    # Explicit reads split groups without changing the base definition.
+    ranges = {4: [], 5: []}
     delta = 0
     for j, (i, body, *_) in enumerate(seq):
         op, args = i.mnemonic, i.operands
@@ -267,7 +295,9 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
             if not group or max(group['end'], pos+width) - min(group['start'], pos) > 256:
                 group = active[base] = dict(base=base, start=pos, end=pos+width,
                                             write=False, uses=[])
-                groups.append(group)
+                if join_data and base not in ranges:
+                    ranges[base] = []
+                groups.append((group, ranges.get(base)))
             group['start'] = min(group['start'], pos)
             group['end'] = max(group['end'], pos + width)
             group['write'] |= write
@@ -279,20 +309,54 @@ def fuse(seq, stack_singles=False, *, data_singles=False):
             # which are missing from Capstone's canonical register writes.
             writes = native_region.modified(i, body)
             changed.update(k for k in range(16) if writes & (1 << k))
-        changed.update(REG.get(i.reg_name(a.reg)) for a in args if a.type == X86_OP_REG)
+        explicit = {REG.get(i.reg_name(a.reg)) for a in args if a.type == X86_OP_REG}
         if stack:
             # Dual accesses (PUSH/CALL [mem]) still change the stack.
             delta += stack
             changed.discard(4)
-        for reg in changed:
+            explicit.discard(4)
+        for reg in changed | explicit:
             active.pop(reg, None)
-    return [g for g in groups if len(g['uses']) >= 2 or
+            if reg in ranges and (reg in changed or native_region.modified(i, body) & (1 << reg)):
+                ranges[reg] = []
+
+    # Wait for the last use and rights of each group. Only retryable data
+    # probes may widen. Keep the same span limit and never bridge a gap
+    # or ask a read-only group for write access.
+    retained = []
+    for group, prior in groups:
+        if prior is None:
+            retained.append(group)
+            continue
+        if group['base'] not in (4, 5):
+            if prior:
+                proof = prior[-1]
+                lo = min(proof['start'], group['start'])
+                hi = max(proof['end'], group['end'])
+                if (proof['write'] == group['write'] and hi - lo <= 256 and
+                        proof['start'] <= group['end'] and group['start'] <= proof['end']):
+                    proof.update(start=lo, end=hi, joined=True)
+                    proof['uses'].extend(group['uses'])
+                    continue
+            prior.append(group)
+            retained.append(group)
+            continue
+        for proof in reversed(prior):
+            if (proof['start'] <= group['start'] and group['end'] <= proof['end']
+                    and (proof['write'] or not group['write'])):
+                proof['uses'].extend(group['uses'])
+                break
+        else:
+            prior.append(group)
+            retained.append(group)
+    return [g for g in retained if len(g['uses']) >= 2 or
             (stack_singles if g['base'] in (4, 5) else data_singles)]
 
 
-def bind(seq, resume, *, data=False):
+def bind(seq, resume, *, data=False, retry=None):
+    """Ordinary callers supply a set to collect probes requiring ordered retry."""
     guards, operands = {}, {}
-    for g in fuse(seq, stack_singles=True):
+    for g in fuse(seq, stack_singles=True, join_data=data and retry is not None):
         j, disp, pos, _ = g['uses'][0]
         name = f'window{j}'
         lo, reg, write = g['start'], g['base'], int(g['write'])
@@ -304,6 +368,8 @@ def bind(seq, resume, *, data=False):
         affine = data and reg not in (4, 5)
         if affine:
             guards[j] = name, f'm.affine_ram<{write}>(regs[{reg}], {lo}LL, {size})'
+            if g.get('joined'):
+                retry.add(j)
         else:
             # Distinguish graph admissions from singleton and fused group checks.
             uses = f", {len(g['uses'])}" if data and reg in (4, 5) else ''
@@ -319,7 +385,7 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats, *, tail=nati
     """RET to a compiled continuation in this validated immutable epoch."""
     # Only inventory-produced block entries can be predicted. The ordinary
     # slot read is authoritative, including a pivot or a changed target.
-    yield f'uint64_t target; if (!m.read({slot}, 8, target)) {refusal}'
+    yield f'uint64_t target; if (!m.read<8>({slot}, target)) {refusal}'
     if len(options) > 4:
         yield 'if (auto next = m.recall(regs[4], target)) {'
         yield f'  regs[4] += 8; m.commit(target, {remaining});'
@@ -335,7 +401,7 @@ def verified_ret(slot, options, refusal, remaining, dispatch_stats, *, tail=nati
     # executable mapping before committing anything, including RSP.
     yield f'if (!target || target >= (1ULL << 47) || !m.memory.text(target)) {refusal}'
     yield f'regs[4] += 8; m.commit(target, {remaining});'
-    yield 'return;'
+    yield native_region.tail(None, dispatch_stats)
 
 
 def page_plan(pages, storage):
@@ -346,8 +412,8 @@ def page_plan(pages, storage):
     yield '#endif'
 
 
-def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=False, dispatch_stats=False,
-         stack=False, offsets=None, call_events=False,
+def emit(blocks, spans, observed, regions=None, graphs=(), *, shortcuts=None,
+         compiled_services=False, dispatch_stats=False, stack=False, offsets=None, call_events=False,
          warm=None, warm_fallback_only=False, lazy_flags=False, edge_accounting=False,
          flag_flow=False, frame_offsets=False, data_offsets=False, state_transfer=False, bridges=(),
          arm_runtime=False, image=None, units=None, resume_all=False, mark=lambda stage: None):
@@ -391,13 +457,18 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
     # block with an observed cut. Never publish intervening bytes or gaps.
     shared_resume = f'r{base}' if units else None
     compact = units.compact if units else ()
-    entrypoints, split_blocks = {}, set()
-    for pc, seq in blocks.items():
-        entrypoints[pc] = f'b{pc}'
-        if len(seq) > 1 and (resume_all or any(i.address in observed for i, *_ in seq[1:])):
-            split_blocks.add(pc)
-            for i, *_ in seq[1:]:
-                entrypoints[i.address] = shared_resume or f'r{pc}'
+    linked = units is not None and units.entries is not None
+    if linked:
+        units.entries.add(base, size, blocks, compact)
+        split_blocks = {pc for pc, seq in blocks.items() if len(seq) > 1}
+    else:
+        entrypoints, split_blocks = {}, set()
+        for pc, seq in blocks.items():
+            entrypoints[pc] = f'b{pc}'
+            if len(seq) > 1 and (resume_all or any(i.address in observed for i, *_ in seq[1:])):
+                split_blocks.add(pc)
+                for i, *_ in seq[1:]:
+                    entrypoints[i.address] = shared_resume or f'r{pc}'
     if warm is not None:
         if warm_fallback_only:
             warm = [pc for pc in warm if pc not in entrypoints]
@@ -413,17 +484,17 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         yield '#define PS5_ARM_DATA_OFFSETS 1'
     if units:
         units.stream = units.owner
-    for j, (pc, data) in enumerate(spans):
-        yield f'static constexpr uint8_t bytes_{pc if combined else j}[] = {{' + ','.join(map(str, data)) + '};'
-    if combined:
-        units.stream = units.spans
+    if linked:
+        if spans:
+            payload = units.span_data.add(units.table_directory, base, size, spans)
+            yield f'extern "C" const uint8_t {payload.symbol}[{payload.size}];'
     else:
+        # Standalone fixtures have no assembly step.
+        for j, (_, data) in enumerate(spans):
+            yield f'static constexpr uint8_t bytes_{j}[] = {{' + ','.join(map(str, data)) + '};'
         yield 'static constexpr Span spans[] = {'
-    for j, (pc, data) in enumerate(spans):
-        yield f'  {{{literal(pc)}, bytes_{pc if combined else j}}},'
-    if combined:
-        units.stream = units.owner
-    else:
+        for j, (pc, _) in enumerate(spans):
+            yield f'  {{{literal(pc)}, bytes_{j}}},'
         yield '};'
     if units:
         units.stream = units.shared
@@ -436,12 +507,11 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             yield f'{linkage}PS5_ARM_BLOCK void b{pc}(Machine&);'
 
     def go(target):
-        if target in blocks:
-            return native_region.tail(f'b{target}', dispatch_stats)
-        return 'return;'
+        return native_region.tail(f'b{target}' if target in blocks else None, dispatch_stats)
 
     mark('planning')
-    shortcuts = continuations(blocks)
+    if shortcuts is None:
+        shortcuts = continuations(blocks)
     # Dispatcher::validate checks these executable spans byte-for-byte.
     # Every shortcut must be covered by that proof, including the target
     # placed in a host hint by a direct CALL. No hint crosses a dispatch.
@@ -510,7 +580,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
         end = last.address + last.size
         split = pc in split_blocks and not units
         resume = 'Resume' if split else 'false'
-        guards, operands = bind(seq, resume, data=data_offsets)
+        retry = set()
+        guards, operands = bind(seq, resume, data=data_offsets, retry=retry)
         ordinary = f'ordinary{pc}' if pc in regions or pc in graph_roots else f'b{pc}'
         # Machine::r is fixed for the dispatch. Snapshot only the host
         # pointer, never the guest registers. A guest store or helper call
@@ -554,6 +625,9 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
             yield f'    if (budget && budget < {len(seq)}) {{ [[clang::musttail]] return {target}(m); }}'
         yield '    return;'
         yield '  }'
+        # Only a full block entry executes the entire preceding prefix.
+        # Interior and short-budget resumes must publish both banks.
+        scalar = 0
         for j, (i, body, edges, cc) in enumerate(seq):
             if split:
                 yield f'at_{i.address}:'
@@ -565,8 +639,11 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 name, probe = guards[j]
                 yield f'    if constexpr (!{resume}) {{'
                 yield f'      {name} = {probe};'
-                refuse = ' && !m.data_offsets' if probe.startswith('m.affine_ram<') else ''
-                yield f'      if (!{name}{refuse}) {exit_at}'
+                # A wider probe must fall back to each original access even
+                # on a finite dispatch with runtime data offsets disabled.
+                if j not in retry:
+                    refuse = ' && !m.data_offsets' if probe.startswith('m.affine_ram<') else ''
+                    yield f'      if (!{name}{refuse}) {exit_at}'
                 yield '    }'
             # Fixed pages are required for split workers and exclude memory stats.
             if not units and data_offsets and (j not in operands or split):
@@ -582,6 +659,15 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 body, _, _ = lower(i, operands[j])
             elif arm_runtime and (fixed := native_graph_emit.fixed_read(i)) is not None and (fixed & ~4095) in pages:
                 body, _, _ = lower(i, f'm.fixed_read<{literal(fixed)}, true>()')
+            if graph_scalar.vector_instruction(i):
+                access = graph_scalar.move(i, body)
+                if access is None:
+                    scalar = 0
+                elif access.load:
+                    bit = 1 << access.reg
+                    if scalar & bit:
+                        body = [f'if (!m.load_vec<{access.width}, {resume}>({access.address}, {access.reg})) return;']
+                    scalar |= bit
             for line in body:
                 # Materialize PC and remaining budget only at an edge or a
                 # guard failure. A resume path includes only its own prefix.
@@ -590,6 +676,8 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
                 yield '    ' + native_region.call_event(edges)
             if not edges:  # RET, indirect JMP or indirect CALL.
                 yield f'    m.commit(target, budget - {j+1});'
+                if dispatch_stats:
+                    yield '    m.transfer(false);'
                 if compiled_services and (call := native_region.service_call(i)):
                     if arm_runtime:
                         call = 'if (m.owned) ' + call
@@ -611,20 +699,26 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, compiled_services=
     mark('data')
     if units:
         units.stream = units.owner
-    if combined:
-        units.stream = units.entries
-    else:
+    if not linked:
         yield 'static constexpr Entry entries[] = {'
-    for pc, target in entrypoints.items():
-        yield f'  {{{literal(pc)}, {target}}},'
-    if not combined:
+        for pc, target in entrypoints.items():
+            yield f'  {{{literal(pc)}, {target}}},'
         yield '};'
     if units and (split_blocks or compact):
         from arm_resume import Resumes
+        resumes = Resumes(blocks, shortcuts, pages, predicted, dispatch_stats, lower, verified_ret,
+                          compact=compact)
+        if linked:
+            # Keep the initializer out of the handlers' unit. Otherwise LLVM
+            # walks every target for each step that indexes the table.
+            units.stream = units.parts[0]
+            yield from resumes.heads(shared_resume, linked=True)
+        # Every image has at least two ordinary units. Separate the step
+        # pointers from advance() so LLVM cannot expand the dispatch cycle.
+        step_unit = units.parts[1] if linked else None
         units.stream = units.image('resumes.hpp')
         units.parts.insert(0, units.stream)
-        yield from Resumes(blocks, shortcuts, pages, predicted, dispatch_stats, lower, verified_ret,
-                           compact=compact).emit(shared_resume, directory=units.table_directory, mark=mark)
+        yield from resumes.emit(shared_resume, directory=units.table_directory, step_unit=step_unit, mark=mark)
         units.stream = units.owner
     if bridges:
         yield '#define PS5_ARM_PAGE_BRIDGES 1'
@@ -654,6 +748,8 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
     source.add_argument('--static', type=Path, metavar='RX',
                         help='build an owner from a file-backed RX image without a profile')
     cli.add_argument('--entry', type=lambda x: int(x, 0), help='static guest entry address')
+    cli.add_argument('--static-graph-policy', choices=('pruned', 'structural'),
+                     help='compare offline static graph plans (default: baseline connectivity)')
     cli.add_argument('--base', type=lambda x: int(x, 0))
     cli.add_argument('--blocks', type=int, help='profile or raw row limit (default 1000)')
     cli.add_argument('--arm-runtime', action='store_true',
@@ -715,6 +811,8 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
         args.arm_runtime = True
     elif args.entry is not None:
         cli.error('--entry requires --static')
+    elif args.static_graph_policy:
+        cli.error('--static-graph-policy requires --static')
     if args.call_events and (args.static or not args.graph_trace or not args.startup_text or args.graph_stack_ranges):
         cli.error('--call-events requires a trained graph owner')
     if args.blocks is None:
@@ -777,6 +875,8 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
         if timings is not None:
             timings['discovery_ms'] = (time.monotonic_ns() - start) / 1e6
         mark('planning')
+        if units and units.entries is not None:
+            units.entries.collect_callbacks(text.base, text.data, rows)
     elif args.raw:
         rows = [dict(pc=args.base, hex=args.raw.read_bytes().hex(), retired=1)]
     else:
@@ -864,18 +964,21 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
             raise ValueError('overlapping startup span')
         if args.arm_runtime and not all(text.match(pc, data) for pc, data in checked):
             raise ValueError('native span outside startup text')
+    # The image inventory is final. Selection and emission share even an empty map.
+    shortcuts = continuations(blocks)
     regions = {}
     graphs = []
     weights = {} if args.graph_offsets else None
     if has_graph:
         import native_graph
         if args.static:
-            graphs = native_graph.select_static(blocks, spans, continuations(blocks), args.entry)
+            graphs = native_graph.select_static(blocks, spans, shortcuts, args.entry,
+                                                policy=args.static_graph_policy or 'baseline')
             if not graphs and not library:
                 cli.error('no reachable native graph in static image')
         else:
             words = native_region.trace_words(args.graph_trace)
-            graphs = native_graph.select(blocks, spans, words, continuations(blocks), weights=weights)
+            graphs = native_graph.select(blocks, spans, words, shortcuts, weights=weights)
         print('experimental graphs', len(graphs), 'blocks', sum(len(g.nodes) for g in graphs))
         if args.arm_runtime:
             import graph_offsets
@@ -893,7 +996,6 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
     if args.region_trace:
         if not 1 <= args.regions <= 512:
             cli.error('--regions must be between 1 and 512')
-        shortcuts = continuations(blocks)
         eligible = {pc:seq for pc, seq in blocks.items() if not native_frame.trace(seq, blocks, shortcuts)}
         regions = native_region.select(eligible, native_region.trace_words(args.region_trace), args.regions)
         print('experimental regions', len(regions), 'cloned instructions',
@@ -902,7 +1004,8 @@ def main(*, seeds=(), providers=(), units=None, timings=None):
     with args.output.open('x') as f:
         if units:
             units.start(f, blocks, graphs)
-        for line in emit(blocks, spans, observed, regions, graphs, compiled_services=args.compiled_services,
+        for line in emit(blocks, spans, observed, regions, graphs, shortcuts=shortcuts,
+                         compiled_services=args.compiled_services,
                          dispatch_stats=args.dispatch_stats, stack=args.graph_stack_ranges, call_events=args.call_events,
                          offsets=weights, warm=warm, warm_fallback_only=args.warm_fallback_only,
                          lazy_flags=args.graph_lazy_flags, edge_accounting=args.graph_edge_accounting,

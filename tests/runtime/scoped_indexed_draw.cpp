@@ -1,11 +1,13 @@
 #include "../../experiments/live/scoped_indexed_context_wire.hpp"
 #include "scoped_indexed_compiler_window.hpp"
 #include "scoped_indexed.hpp"
+#include "scoped_indexed_bindings.hpp"
 #include "scoped_resources.hpp"
 #include "scoped_indexed_plan.hpp"
 #include "scoped_write_set.hpp"
 #include "indexed_fragment_cases.hpp"
 
+#include <cstdlib>
 #include <iostream>
 #include <fstream>
 #include <string>
@@ -943,17 +945,19 @@ void split_matrix(bool declared) {
         f.put(header,25,0);
         // Register fresh, unrelocated synthetic metadata. The declared
         // layout has a direct V# at word 0 and table pointers at 4 and 6.
-        if (vs && declared) {
+        if (declared) {
             h.resize(224);
             f.put(header,16,224);
             f.put(header,2,112-8);
+            f.put(header,28,168-112);
+            f.put(header,39,11);
+            std::fill_n(h.begin()+168,22,0xff);
+        }
+        if (vs && declared) {
             f.put(header,12,208-48);
             f.put(header,20,1);
-            f.put(header,28,168-112);
             f.put(header,36,192-144);
-            f.put(header,39,11);
             f.put(header,41,1);
-            std::fill_n(h.begin()+168,22,0xff);
             f.put(header,46,0xffff0004);
             f.put(header,47,6);
             f.put(header,48,0x8000);
@@ -1060,12 +1064,154 @@ void split_matrix(bool declared) {
     ScopedWriteSet alias(engine,mappings,direct,output,&vm);
     alias.protect_vertex_matrix(at,draws.front().vertex_uniform);
     deny("scoped_write_input_alias",[&] { alias.stage(at+40,value); });
+    if (!declared) return;
+
+    // A declared storage V# crosses the same mapping boundary as the
+    // matrix, but has five records and requires its own exact input proof.
+    auto root = original;
+    for (const auto& r : root.resources) engine.write(r.address,r.bytes);
+    root.resources.clear();
+    auto& words = root.commands.words;
+    const auto descriptor = output+16;
+    const auto owned = [&](uint64_t a,size_t n,bool) { return mappings.owns_virtual(a,n); };
+    auto capture = [&](uint64_t address) {
+        words[f.pixel-8] = Word(address);
+        words[f.pixel-7] = Word(address>>32) | (16u<<16);
+        engine.write(root.commands.address,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+        write(descriptor,root.commands.address);
+        write(descriptor+8,uint64_t(words.size()));
+        return IndexedLiveInventory::capture(engine,mappings,registry,root,descriptor,vm,false,0,0,owned);
+    };
+    auto journal = [&](const auto& inputs,const auto& owner) {
+        return ScopedWriteSet(engine,mappings,inputs,descriptor,&owner,owned);
+    };
+    auto error = [&](std::string_view reason, auto action) {
+        try { action(); check(false); }
+        catch (const gpu::Error& e) {
+            check(reason == e.reason);
+            if (reason.ends_with("vertex_buffer")) check(e.offset == f.first);
+        }
+    };
+    // Exercise the production resolver with the exact descriptor proven
+    // by the compiler window. Generic image reads still require one owner.
+    auto resolve = [&](const auto& inputs, ScopedWriteSet& journal, gpu::IndexedAttachment attachment) {
+        IndexedCompilerWindows windows(inputs,target,width,height,true);
+        const auto window = windows.project(0,0,engine.memory(),registry,owned);
+        const auto& pass = window.pass;
+        gpu::CompiledDraw draw{root.queue_id,root.sequence,Word(pass.draw),0,pass.index.count};
+        draw.vertex={.stage=gpu::CompiledStage::vertex,.guest_entry=vs_code,.runtime_abi=14,
+            .bindings={{0,0,gpu::CompiledBindingKind::storage_buffer,gpu::CompiledBindingRole::guest_buffers,
+                        1,false,{words.begin()+f.pixel-8,words.begin()+f.pixel-4},{16},{0},{false},{false}}},
+            .push_constants=std::vector<uint8_t>(20),.memory_offset_dword=4,.shader_data_dwords=5};
+        draw.vertex.vertex_attributes={{0,4,0,4,{vertices,40u<<16,6,0x4dfac}}};
+        draw.vertex.shader_data_user_words={0,1,2,3};
+        std::memcpy(draw.vertex.push_constants.data(),words.data()+f.pixel-8,16);
+        draw.fragment={.stage=gpu::CompiledStage::fragment,.guest_entry=ps_code,.runtime_abi=14};
+        IndexedPassRequest request{window.capture,pass,0,attachment,{},{journal,attachment,pass.draw},{}};
+        return gpu::indexed_resources::Resolver(indexed_binding_inputs(request,draw)).resolve();
+    };
+    {
+        const auto matrix_input = capture(at);
+        check(matrix_input.operands().contains({at,64,IndexedOperand::Source::split_matrix}));
+        error("invalid_indexed_vertex_buffer",[&] {
+            journal(matrix_input,vm).read_ordered_vertex(at,bytes,f.first);
+        });
+        auto generic = journal(matrix_input,vm);
+        deny("invalid_scoped_image_input",[&] { generic.read_ordered_image(at,bytes); });
+        auto valid = journal(matrix_input,vm);
+        const auto bound = resolve(matrix_input,valid,{.color={target,256}});
+        check(bound.vertex.size()==1 && std::ranges::equal(bound.vertex.front(),expected_bytes));
+        valid.commit();
+
+        // A disjoint pending write is legal, but a stale matrix must
+        // invalidate the whole submission before the label is published.
+        auto stale = journal(matrix_input,vm);
+        stale.stage(label,value);
+        resolve(matrix_input,stale,{.color={target,256}});
+        write(at+63,uint8_t{0});
+        error("stale_indexed_dependency",[&] { stale.commit(); });
+        unchanged();
+        write(at+63,expected_bytes.back());
+    }
+    words[f.pixel-6] = 5;
+    words[f.pixel-5] = 0x5204;
+    std::array<uint8_t,80> expected{}, actual{};
+    for (size_t i=0;i<expected.size();++i) expected[i]=uint8_t(3*i+1);
+    check(!mappings.covers_virtual(start+3*tile-40,actual.size()));
+    error("missing_indexed_dependency",[&] { capture(start+3*tile-40); });
+    check(mappings.covers_virtual(start+2*tile-40,actual.size()) &&
+          !engine.gpu_readable(start+2*tile-40,actual.size()));
+    error("missing_indexed_dependency",[&] { capture(start+2*tile-40); });
+    root.commands.address = at+40;
+    error("missing_indexed_dependency",[&] { capture(at); });
+    root.commands.address = original.commands.address;
+    engine.write(at,expected);
+    const auto inputs = capture(at);
+    check(!mappings.owns_virtual(at,actual.size()) &&
+          inputs.operands().contains({at,actual.size(),IndexedOperand::Source::vertex_input}));
+    deny("invalid_scoped_image_input",[&] { journal(inputs,vm).read_ordered_image(at,actual); });
+    error("invalid_indexed_vertex_buffer",[&] {
+        journal(inputs,vm).read_ordered_vertex(at,std::span(actual).first(76),f.first);
+    });
+    error("invalid_indexed_vertex_buffer",[&] {
+        ScopedWriteSet diagnostic(engine,mappings,inputs.diagnostic(),descriptor,&vm);
+        diagnostic.read_ordered_vertex(at,actual,f.first);
+    });
+    error("unreserved_indexed_vertex_buffer",[&] {
+        journal(inputs,adjacent).read_ordered_vertex(at,actual,f.first);
+    });
+    {
+        ScopedWriteSet untyped(engine,mappings,root,descriptor,&vm);
+        untyped.stage(at+40,value);
+        error("invalid_indexed_vertex_buffer",[&] { untyped.read_ordered_vertex(at,actual,f.first); });
+        deny("closed_scoped_write_set",[&] { untyped.commit(); });
+    }
+    deny("scoped_write_input_alias",[&] { journal(inputs,vm).stage(at+40,value); });
+    {
+        auto j = journal(inputs,vm);
+        j.stage(label,value);
+        write(at+79,uint8_t{0});
+        error("stale_indexed_vertex_buffer",[&] { j.read_ordered_vertex(at,actual,f.first); });
+        deny("closed_scoped_write_set",[&] { j.commit(); });
+        unchanged();
+        write(at+79,expected.back());
+    }
+    for (bool revoke : {false,true}) {
+        auto owner = vm;
+        auto j = journal(inputs,owner);
+        j.stage(label,value);
+        j.read_ordered_vertex(at,actual,f.first);
+        check(actual == expected);
+        if (revoke) {
+            check(!owner.munmap(start,4*tile));
+            deny("stale_scoped_copy_reservation",[&] { j.commit(); });
+        } else {
+            write(at,uint8_t{0});
+            error("stale_indexed_dependency",[&] { j.commit(); });
+            write(at,expected.front());
+        }
+        unchanged();
+    }
+    // Exercise the production resolver and ordered pass reader. A generic
+    // image read would reject this exact vertex operand at the boundary.
+    auto feedback = journal(inputs,vm);
+    deny("indexed_pass_self_alias",[&] { resolve(inputs,feedback,{.color={at+40,8}}); });
+    deny("indexed_pass_self_alias",[&] { resolve(inputs,feedback,{.keys={at,8}}); });
+    auto success = journal(inputs,vm);
+    const auto resources = resolve(inputs,success,{.color={target,256}});
+    check(resources.vertex.size()==1 && std::ranges::equal(resources.vertex.front(),expected));
+    success.stage(label,value);
+    unchanged();
+    success.commit();
+    std::array<uint8_t,8> published{};
+    engine.read(label,published);
+    check(published == value);
 }
 }
 
 int main(int argc, char** argv) try {
     // Optional cross-build check using indexed_stage_request_test --write-window.
-    if (argc==4 && std::string_view(argv[1])=="--compiled-window") {
+    if ((argc==4 || argc==6) && std::string_view(argv[1])=="--compiled-window") {
         auto read=[](const char* path) {
             std::ifstream in(path,std::ios::binary);
             check(bool(in));
@@ -1073,7 +1219,7 @@ int main(int argc, char** argv) try {
         };
         const auto capture=gpu::decode_submission(read(argv[2]));
         const auto context=read(argv[3]);
-        const auto tools=indexed_live_tools();
+        const auto tools=argc==6 ? indexed_live_tools(argv[4],argv[5]) : indexed_live_tools();
         check(tools.has_value());
         IndexedWindowBatch batch(*tools,255,2,{});
         auto pass=decode_indexed_context(capture,256,context);
@@ -1099,6 +1245,19 @@ int main(int argc, char** argv) try {
         mixed_bindings(true,true);
         return 0;
     }
+    for (auto name : {"PS5_INDEXED_FIRST_DRAW","PS5_INDEXED_SPIRV_VAL","PS5_INDEXED_TRANSLATE_STAGE"})
+        check(!unsetenv(name));
+    check(!indexed_live_tools());
+    const auto automatic = indexed_live_tools("/tools","/store");
+    check(automatic && automatic->first_draw == "/tools/compiler-x86-build/first_draw" &&
+          automatic->spirv_val == "/tools/spirv-tools-build/tools/spirv-val" &&
+          automatic->translate_stage == "/tools/metal-build/translate_stage" &&
+          automatic->translation_cache == "/store/indexed");
+    check(!setenv("PS5_INDEXED_FIRST_DRAW","/override",1));
+    const auto partial = indexed_live_tools("/tools","/store");
+    check(partial && partial->first_draw == "/override" && partial->spirv_val.empty() &&
+          partial->translate_stage.empty() && partial->translation_cache.empty());
+    check(!unsetenv("PS5_INDEXED_FIRST_DRAW"));
     display_window(false);
     check_array_texture();
     mixed_bindings(true);

@@ -88,8 +88,9 @@ public:
         std::vector<services::ScopedMap::Pin> result;
         if (const auto* group = registration(1)) {
             const auto size = group->surface_size();
-            result.reserve(group->addresses.size());
+            result.reserve(group->addresses.size() + group->metadata.size());
             for (auto base : group->addresses) result.push_back({base, size});
+            for (auto base : group->metadata) result.push_back({base, group->metadata_size()});
         }
         return result;
     }
@@ -205,7 +206,7 @@ public:
     uint64_t dispatch(cpu::Engine& engine, const services::ScopedMap& mappings,
                       std::string_view nid, const cpu::Registers& r, bool flip_pending = false) {
         auto& memory = engine.memory();
-        if (nid == services::video_out_open_nid) return port.open(r.rdi, r.rsi, r.rdx, r.rcx);
+        if (nid == services::video_out_open_nid) return port.open(r.rdi, r.rsi, r.rdx, r.rcx, &memory);
         // AnyPS5 7251c7a8 libSceVideoOut/src/{Output,VideoOutDriver}.cpp
         // and core/libs/SceTypes.hpp. Only the virtual primary port exists.
         const auto& [output_status, close, flip_status, unregister_buffers, wait_vblank] = scoped_video_nids;
@@ -296,6 +297,10 @@ public:
             return buffers.register_buffers(memory, port, uint32_t(r.rdi), uint32_t(r.rsi), uint32_t(r.rdx),
                                             r.rcx, uint32_t(r.r8), r.r9,
                                             uint32_t(category), option, [&](uint64_t address, uint64_t size) {
+                // Scanout pins track virtual ranges. A peer view could overwrite
+                // a pinned color or metadata plane without waiting for its slot.
+                if (mappings.gpu_alias_overlaps(address, size))
+                    throw std::runtime_error("aliased_video_buffer");
                 return mappings.gpu_readable(engine, address, size);
             }, services::VideoBuffers::Policy::scoped);
         }

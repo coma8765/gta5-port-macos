@@ -47,6 +47,7 @@
 #include "services/mount.hpp"
 #include "services/save_stat.hpp"
 #include "services/progression.hpp"
+#include "services/libc_binding.hpp"
 #include "services/format.hpp"
 #include "services/strings.hpp"
 #include "services/compare.hpp"
@@ -303,6 +304,19 @@ constexpr bool valid_registry(std::span<const Adapter> entries) {
     return true;
 }
 static_assert(valid_registry(adapters));
+
+// Use the primary catalog's exact slot and dependency for scoped calls.
+// Adapter::matches remains the staged launcher's uppercase PLT check.
+template<const auto& Nid>
+inline bool scoped_primary_binding(const loader::Binding& b, uint64_t pc) {
+    static_assert(std::ranges::count(adapters, Nid, &Adapter::nid) == 1);
+    constexpr auto entry = std::ranges::find(adapters, Nid, &Adapter::nid);
+    if (pc != entry->trap || !b.target || !b.required.module) return false;
+    const std::string_view dependency = *b.required.module;
+    return dependency.starts_with(entry->module) && dependency.substr(entry->module.size()) == ".prx" &&
+           services::resolved_function_binding(b, pc, dependency, Nid);
+}
+
 // Run once after the mode-specific native and stateful providers. Preserve
 // trap addresses even when a higher-priority provider owns an import.
 inline void offer_progression(loader::LinkOptions& options, bool scoped = false) {
@@ -325,6 +339,19 @@ inline void offer_progression(loader::LinkOptions& options, bool scoped = false)
             }
         }
     }
+}
+
+// Scoped dispatch has already qualified the catalog and checked the live
+// slot. Unlike the staged launcher it admits eager references and the full
+// importer-local alphabet. Only additional providers enter this dispatch.
+inline std::optional<size_t> scoped_additional_index(const loader::Binding& b, uint64_t pc) {
+    if (!b.target || pc < progression_base || (pc & 1)) return {};
+    const auto index = (pc - progression_base) / 2;
+    if (index >= services::progression_imports.size()) return {};
+    const auto& entry = services::progression_imports[index];
+    if (entry.group == services::ProviderGroup::basic || entry.interactive_only() ||
+        !services::resolved_function_binding(b, pc, entry.module, entry.nid)) return {};
+    return index;
 }
 
 inline void offer_primary(loader::LinkOptions& options, Through through, bool dynamic_agc,

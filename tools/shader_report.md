@@ -1,17 +1,58 @@
 # Compare live shader runs
 
-Use the same Release binary, private image, trusted exporter and input sequence
-for both [Automatic launches](https://github.com/coma8765/gta5-port-macos/issues/1490).
-Start cold with an empty library and a new store. Close the window cleanly,
-keep the cold request directory referenced by the store, then restart with
-the same store and a fresh request directory. For the optional control, set
-`LIBRARY` to the directory containing the prepared `index.json`.
+## Collect matching logs
 
-From the same shell as the two launches, run the following commands.
+Run from the repository root in the [static Release environment](../README.md#build-and-test).
+Set `SOURCE` to an authorized package or extracted folder, `TOOL_ROOT` to
+the [trusted shader installation](../docs/user_interface/SHADERS.md#shared-shader-tools)
+and `PRIVATE` to an existing private directory outside the checkout. Use
+absolute paths. Keep the build and source unchanged across launches.
+
+Ask the [static helper](arm_prebuild.py) for the signed worker that matches
+the source. The generic `build/ps5_live` stays unbound. Run the preparation
+and both windowed sessions in the same shell.
 
 ```sh
-"$BUILD/ps5_live" --window "$AW" --auto --shader-library "$LIBRARY" \
+umask 077
+unset PS5_EXPERIMENT_ARM_COLD PS5_FEX_CHECKED_PLAN PS5_SELECTED_EXECUTABLE_SHA256
+WORKER=$(python3 -B tools/arm_prebuild.py --build-dir build --source "$SOURCE") &&
+  RUN=$(mktemp -d "${PRIVATE:?Set PRIVATE}/shaders.XXXXXX") &&
+  mkdir "$RUN/empty"
+```
+
+Continue only if preparation succeeded. Use the same input sequence
+and close the window cleanly each time. The first launch starts with an
+empty shader library and a new store.
+The second reuses the store. The worker creates each request directory.
+Keep both directories because the store references their exports. Check
+each log for `ARM_STATIC_OWNER admitted=1` before comparing the sessions.
+
+```sh
+for phase in cold warm; do
+  PS5_EXPERIMENT_ARM_STATIC=1 "$WORKER" --window "$SOURCE" --auto \
+    --shader-library "$RUN/empty" --shader-requests "$RUN/$phase-requests" \
+    --shader-exporter "$TOOL_ROOT" --shader-store "$RUN/store" \
+    >"$RUN/$phase.log" 2>&1
+done
+```
+
+For an optional control, set `LIBRARY` to the directory containing a
+[prepared index](anyps5/README.md#preparing-a-realtime-shader-index).
+With only `--shader-library`, the window uses the prepared library without
+the store or a compiler for misses.
+
+```sh
+PS5_EXPERIMENT_ARM_STATIC=1 "$WORKER" --window "$SOURCE" --auto --shader-library "$LIBRARY" \
   >"$RUN/prepared.log" 2>&1
+```
+
+## Summarize the logs
+
+Omit `--prepared` and its argument if you skipped the control. If a run
+stopped before creating its request directory, omit that directory option
+and keep the log.
+
+```sh
 python3 -B tools/shader_report.py \
   --cold "$RUN/cold.log" --cold-requests "$RUN/cold-requests" \
   --warm "$RUN/warm.log" --warm-requests "$RUN/warm-requests" \
@@ -113,6 +154,12 @@ See the [performance suite](anyps5/shader-perf.md)
 for matched cold, worker-ready, disk and resident measurements and bytewise
 GPU comparisons. The live report alone cannot prove pixel equivalence or
 gameplay.
+
+For indexed compiler jobs, `indexed_translations` reports jobs and persistent
+stage hits and misses from `INDEXED_TRANSLATIONS`. A hit reuses MSL and ABI
+bytes after SPIR-V validation. This excludes in-job reuse. These counters
+can advance before Metal execution or a flip. Check `indexed_flips` and
+`presentation` separately. Older logs without counters report null.
 
 ## Generated tests
 

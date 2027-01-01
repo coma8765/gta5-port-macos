@@ -83,7 +83,7 @@ def lower(i, operand=None):
         if a.type == X86_OP_REG:
             return f'({reg(a.reg)} & mask({8*a.size}))'
         require(a.type == X86_OP_MEM)
-        emit(f'uint64_t value; if (!m.read({address(a)}, {a.size}, value)) return;')
+        emit(f'uint64_t value; if (!m.read<{a.size}>({address(a)}, value)) return;')
         return 'value'
 
     def assign(a, value):
@@ -96,7 +96,7 @@ def lower(i, operand=None):
     pop_slot = operand or 'm.r[4]'
 
     def push(value):
-        emit(f'if (!m.write({push_slot}, 8, {value})) return;')
+        emit(f'if (!m.write<8>({push_slot}, {value})) return;')
         emit('m.r[4] -= 8;')
 
     if op in ('jmp', 'call') or op in COND:
@@ -108,7 +108,7 @@ def lower(i, operand=None):
     if op in RETURNS:
         # F3 C3 is a near return hint. It consumes one stack word, never RCX.
         require(not args and i.bytes in (b'\xc3', b'\xf3\xc3'))
-        emit(f'uint64_t target; if (!m.read({pop_slot}, 8, target) || !target || target >= (1ULL << 47) || !m.memory.text(target)) return;')
+        emit(f'uint64_t target; if (!m.read<8>({pop_slot}, target) || !target || target >= (1ULL << 47) || !m.memory.text(target)) return;')
         emit('m.r[4] += 8;')
         return out, [], None
     if op in ('push', 'pop'):
@@ -116,7 +116,7 @@ def lower(i, operand=None):
         if op == 'push':
             push(source(args[0]))
         else:
-            emit(f'uint64_t value; if (!m.read({pop_slot}, 8, value)) return;')
+            emit(f'uint64_t value; if (!m.read<8>({pop_slot}, value)) return;')
             # POP RSP overwrites the increment with the value read at old RSP.
             if i.reg_name(args[0].reg) != 'rsp':
                 emit('m.r[4] += 8;')
@@ -132,7 +132,7 @@ def lower(i, operand=None):
                 v = f'sext({v}, {8*b.size})'
             if a.type == X86_OP_MEM:
                 require(op == 'mov' and b.type != X86_OP_MEM)
-                emit(f'if (!m.write({address(a)}, {a.size}, {v})) return;')
+                emit(f'if (!m.write<{a.size}>({address(a)}, {v})) return;')
             else:
                 assign(a, v)
         elif op == 'lea':

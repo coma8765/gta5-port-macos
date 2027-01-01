@@ -296,7 +296,7 @@ if(PS5_FEXCORE)
         set(PS5_ARM_NATIVE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/native_registry.hpp")
         ps5_native_registry("${PS5_ARM_NATIVE_HEADER}" ${PS5_ARM_NATIVE_HEADERS})
     endif()
-    set(arm_lowerers tools/native_legacy.py tools/native_mmx.py tools/native_sse_moves.py
+    set(arm_lowerers tools/graph_scalar.py tools/native_legacy.py tools/native_mmx.py tools/native_sse_moves.py
                      tools/native_sse_packed.py tools/native_sse_scalar.py
                      tools/native_vex.py tools/native_moves.py tools/native_masked.py tools/native_packed.py
                      tools/native_integer.py tools/native_atomic.py tools/native_cache.py tools/native_strings.py tools/native_fp.py tools/native_x87.py)
@@ -470,6 +470,10 @@ if(PS5_FEXCORE)
             add_test(NAME cpu.native_window_replay COMMAND native_window_replay_test)
         endif()
         if(PS5_ARM_STATIC_LAUNCH OR PS5_ARM_NATIVE_FIXTURE)
+            add_test(NAME cpu.native_static_spans COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_spans.py")
+            add_test(NAME cpu.native_static_decode COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_decode.py")
             foreach(suite IN ITEMS reference_static reference_graph reference_resume replay)
                 add_test(NAME cpu.arm_${suite} COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tools/test_arm_${suite}.py")
@@ -484,7 +488,7 @@ if(PS5_FEXCORE)
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_modules.py" "${CMAKE_CURRENT_BINARY_DIR}"
                 DEPENDS tests/cpu/native_modules.py tools/arm_modules.py tools/arm_native.py ${arm_lowerers} tools/native_graph.py
                     tools/native_graph_emit.py tools/graph_offsets.py tools/graph_grants.py tools/graph_state.py
-                    tools/graph_scalar.py tools/graph_flags.py tools/graph_flag_flow.py tools/fex_regions_aot.py VERBATIM)
+                    tools/graph_flags.py tools/graph_flag_flow.py tools/fex_regions_aot.py VERBATIM)
             add_executable(native_modules_test tests/cpu/native_modules.cpp src/cpu/fex_memory.cpp
                            src/cpu/native_module.cpp "${warm_test_header}")
             target_compile_definitions(native_modules_test PRIVATE PS5_ARM_NATIVE_HEADER="${warm_test_header}"
@@ -509,7 +513,7 @@ if(PS5_FEXCORE)
             add_custom_command(OUTPUT "${dynamic_header}"
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_dynamic.py" "${dynamic_header}"
                 DEPENDS tests/cpu/native_dynamic.py tools/arm_native.py tools/native_graph.py tools/native_graph_emit.py
-                        tools/graph_offsets.py tools/graph_grants.py tools/graph_state.py tools/graph_scalar.py
+                        tools/graph_offsets.py tools/graph_grants.py tools/graph_state.py
                         tools/graph_flags.py tools/graph_flag_flow.py ${arm_lowerers} tools/native_region.py
                         tools/native_frame.py tools/fex_regions_aot.py VERBATIM)
             add_executable(native_dynamic_test tests/cpu/native_dynamic.cpp src/cpu/fex_memory.cpp "${dynamic_header}")
@@ -577,7 +581,7 @@ if(PS5_FEXCORE)
                 COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cpu/native_programs.py" ${program_headers}
                 DEPENDS tools/arm_native.py tools/native_region.py tools/native_frame.py ${arm_lowerers}
                         tools/native_graph.py tools/native_graph_emit.py tools/graph_offsets.py tools/graph_grants.py
-                        tools/graph_scalar.py tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
+                        tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
                         tools/fex_regions_aot.py tests/cpu/native_programs.py VERBATIM)
             add_executable(native_programs_test tests/cpu/native_programs.cpp src/cpu/arm_native.cpp
                            src/cpu/fex_memory.cpp ${program_headers})
@@ -658,7 +662,7 @@ if(PS5_FEXCORE)
                         "${CMAKE_CURRENT_BINARY_DIR}" "$<BOOL:${PS5_ARM_MEMORY_STATS}>"
                 DEPENDS src/cpu/arm_native.cpp tests/cpu/native_graph_fixture.py tools/arm_native.py
                         tools/native_graph.py tools/native_graph_emit.py tools/graph_grants.py tools/graph_offsets.py
-                        tools/graph_scalar.py tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
+                        tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
                         tools/native_region.py tools/native_frame.py ${arm_lowerers} tools/fex_regions_aot.py VERBATIM)
             add_executable(native_graph_test tests/cpu/native_graph.cpp src/cpu/fex_memory.cpp ${graph_sources})
             if(PS5_ARM_MEMORY_STATS)
@@ -685,8 +689,6 @@ if(PS5_FEXCORE)
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_tables.py")
             add_test(NAME cpu.native_static_discovery COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_static.py")
-            add_test(NAME cpu.native_static_decode COMMAND "${Python3_EXECUTABLE}" -B
-                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_decode.py")
             add_test(NAME cpu.native_static_resume COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_resume.py")
             add_test(NAME cpu.native_static_schedule COMMAND "${Python3_EXECUTABLE}" -B
@@ -756,7 +758,7 @@ if(PS5_FEXCORE)
                         tools/arm_tables.py tools/arm_switches.py
                         ${arm_lowerers} tools/fex_regions_aot.py
                         tools/native_graph.py tools/native_graph_emit.py tools/graph_offsets.py tools/graph_grants.py
-                        tools/graph_scalar.py tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
+                        tools/graph_state.py tools/graph_flags.py tools/graph_flag_flow.py
                         tools/native_warm.py tests/cpu/native_owner.py VERBATIM)
                 add_executable(${owner_target} tests/cpu/native_owner.cpp src/cpu/arm_native.cpp
                     "${owner_header}" "${owner_image}")

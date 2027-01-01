@@ -1,8 +1,10 @@
 """Synthetic scheduling checks for the static worker."""
+from concurrent.futures import Future
 from contextlib import ExitStack
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
+import os
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -17,35 +19,116 @@ MIB = 1 << 20
 GIB = 1 << 30
 
 
-def full_batches(sizes, cpus, available):
-    batches = []
-    start = 0
-    while start < len(sizes):
-        batch = prebuild.next_batch(sizes, cpus, available, start, [])
-        batches.append(list(batch))
-        start = batch.stop
-    return batches
-
-
 class CompileSchedule(unittest.TestCase):
-    def test_incremental_admission(self):
-        sizes = [MIB, MIB, MIB, 160 * MIB]
-        self.assertEqual(list(prebuild.next_batch(sizes, 2, 8 * GIB, 2, [0])), [2])
-        self.assertFalse(prebuild.next_batch(sizes, 2, 8 * GIB, 3, [0]))
-        self.assertEqual(list(prebuild.next_batch(sizes, 2, 8 * GIB, 3, [])), [3])
+    def simulate(self, sizes, durations, cpus, available):
+        """Finish jobs on a virtual clock so refill checks never depend on thread timing."""
+        now = 0
+        started = []
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            (root / 'shared.hpp').touch()
+            headers = [root / f'unit{i}.hpp' for i in range(len(sizes))]
+            for path, size in zip(headers, sizes):
+                with path.open('wb') as stream:
+                    stream.truncate(size * MIB)
 
-    def test_large_and_mixed(self):
-        plan = full_batches
-        self.assertEqual(plan([160 * MIB] * 3, 8, 8 * GIB), [[0], [1], [2]])
-        self.assertEqual(plan([MIB, MIB, 160 * MIB, MIB, MIB], 8, 8 * GIB),
-                         [[0, 1], [2], [3, 4]])
-        self.assertEqual(plan([16 * MIB] * 3, 8, 4 * GIB), [[0, 1], [2]])
+            def submit(fn, path):
+                i = headers.index(path)
+                started.append((now, i))
+                future = Future()
+                future.end = now + durations[i]
+                future.set_result(fn(path))
+                return future
 
-    def test_small_and_cpu_cap(self):
-        plan = full_batches
-        self.assertEqual(plan([MIB] * 3, 8, 8 * GIB), [[0, 1, 2]])
-        self.assertEqual(plan([MIB] * 3, 2, 8 * GIB), [[0, 1], [2]])
-        self.assertEqual(plan([MIB] * 3, 8, 0), [[0], [1], [2]])
+            def complete(active, return_when):
+                nonlocal now
+                self.assertEqual(return_when, prebuild.FIRST_COMPLETED)
+                self.assertTrue(active)
+                self.assertLessEqual(len(active), cpus)
+                if len(active) > 1:
+                    self.assertLessEqual(sum((512 + 32 * sizes[i]) * MIB for i in active.values()),
+                                         available // 2)
+                now = min(f.end for f in active)
+                return {f for f in active if f.end == now}, None
+
+            stack.enter_context(patch.object(prebuild.os, 'cpu_count', return_value=cpus))
+            stack.enter_context(patch.object(prebuild, 'available_memory', return_value=available))
+            stack.enter_context(patch.object(prebuild.ThreadPoolExecutor, 'submit', side_effect=submit))
+            stack.enter_context(patch.object(prebuild, 'wait', side_effect=complete))
+            result = {}
+            times = prebuild.compile_headers(headers, headers.index, result)
+            self.assertEqual(times, list(range(len(sizes))))
+            self.assertEqual(sorted(i for _, i in started), times)
+            self.assertEqual(sum(result['compile_batches']), len(sizes))
+        return now, started
+
+    def test_backfill_blocked_unit(self):
+        # Two 2048 MiB jobs cannot coexist. A 544 MiB job fits beside either.
+        # Stopping at the second large job leaves six idle slot-ticks over 10 ticks.
+        end, starts = self.simulate([48, 48, 1, 1], [4, 4, 3, 3], 2, 6 * GIB)
+        self.assertEqual(starts, [(0, 0), (0, 2), (3, 3), (4, 1)])
+        self.assertEqual(end, 8)
+
+    def test_all_fit_keeps_input_order(self):
+        sizes = [1, 8, 2, 6]
+        end, starts = self.simulate(sizes, sizes, 4, 8 * GIB)
+        self.assertEqual(starts, [(0, i) for i in range(4)])
+        self.assertEqual(end, 8)
+
+    def test_balanced_work_does_not_cluster_heavy_jobs(self):
+        # Largest-first runs three 4 MiB units together for a 1920 MiB
+        # reservation. Header order finishes just as early with a lower peak.
+        sizes = [1, 4, 4, 1, 2, 4, 4]
+        end, starts = self.simulate(sizes, sizes, 3, 8 * GIB)
+        peak = max(sum(512 + 32 * sizes[i] for start, i in starts
+                       if start <= tick < start + sizes[i]) for tick in range(end))
+        self.assertEqual(peak, 1856)
+        self.assertEqual(end, 8)
+
+    def test_memory_only_block_preserves_earlier_eligible_jobs(self):
+        sizes = [1, 48, 48, 1]
+        _, starts = self.simulate(sizes, [2, 4, 4, 3], 4, 7 * GIB)
+        self.assertEqual(starts, [(0, 0), (0, 1), (0, 3), (4, 2)])
+
+    def test_expensive_tail(self):
+        # Starting the last job after two waves of cheap work takes 10 ticks.
+        end, starts = self.simulate([1] * 6 + [8], [1] * 6 + [8], 3, 8 * GIB)
+        self.assertIn((0, 6), starts)
+        self.assertEqual(end, 8)
+
+    def test_limits_and_isolated_oversize(self):
+        for cpus in (1, 3, os.cpu_count() or 1):
+            with self.subTest(cpus=cpus):
+                self.simulate([1, 160, 16, 2, 160, 16, 1], [3, 1, 5, 2, 3, 2, 1], cpus, 4 * GIB)
+        self.assertEqual(self.simulate([16] * 3, [1] * 3, 3, 4 * GIB),
+                         (2, [(0, 0), (0, 1), (1, 2)]))
+        self.assertEqual(self.simulate([1, 8, 1], [1, 2, 3], 3, 0),
+                         (6, [(0, 0), (1, 1), (3, 2)]))
+
+    @patch.object(prebuild, 'available_memory', return_value=4 * GIB)
+    @patch.object(prebuild.os, 'cpu_count', return_value=3)
+    def test_combined_owner_and_per_image_headers(self, cpu, memory):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            headers = [root / 'program.hpp']
+            headers[0].touch()
+            (root / 'shared.hpp').touch()
+            for name in ('0', '1'):
+                directory = root / name
+                directory.mkdir()
+                for part in ('program.hpp', 'shared.hpp'):
+                    with (directory / part).open('wb') as stream:
+                        stream.truncate((16 if part == 'program.hpp' else 8) * MIB)
+                headers.append(directory / 'image0.hpp')
+                with headers[-1].open('wb') as stream:
+                    stream.truncate(9 * MIB)
+            # The owner fills the 2 GiB budget. Each image costs 1056 MiB with local declarations.
+            result = {}
+            self.assertEqual(prebuild.compile_headers(headers, headers.index, result), [0, 1, 2])
+            self.assertEqual(result['compile_workers'], 1)
+            memory.return_value = 5 * GIB
+            self.assertEqual(prebuild.compile_headers(headers, headers.index, result), [0, 1, 2])
+            self.assertEqual(result['compile_workers'], 2)
 
     @patch.object(subprocess, 'check_output')
     def test_capacity(self, probe):

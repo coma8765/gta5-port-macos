@@ -215,10 +215,11 @@ TRANSFER_SLOT = len(PROGRAMS)
 PROGRAMS.append([(0, '89f8 83c001 eb19'),
                  (32, '4889c2 721b 488916 eb36'), (64, '48895608 eb1a')])
 
-# XMM8 stays pending across the disjoint XMM4 <- XMM0 copy. AX and BL
-# arrive dirty on different paths. SQRTSS preserves the upper lanes of XMM1.
-PROGRAMS.append([(0, '88d0 c57a1006 c5f810e0 7214 6689d0 eb2f'), (32, '88d3 eb1c'),
-                 (64, 'c57a1107 c5f251cb eb16'), (96, '48894708 c5f8114f10 eb15')])
+# A VMOVSS reload must clear bits 63:32 from the preceding VMOVSD.
+# Both streams cross the disjoint XMM4 <- XMM0 copy. AX and BL arrive
+# dirty on different paths. Legacy MOVSS merges XMM9 into XMM1 before SQRTSS.
+PROGRAMS.append([(0, '88d0 c57b1007 c57b104f08 c57a1006 c57a104f10 c5f810e0 7206 6689d0 eb21'),
+                 (32, '88d3 eb1c'), (64, 'c57a1107 f3410f10c9 c5f251cb eb11'), (96, '48894708 c5f8114f10 eb15')])
 
 
 # Six distinct checks, including a write observable through an alias.
@@ -234,6 +235,37 @@ PROGRAMS.append([(0, '83fa01 eb1b'), (32, '4883d0ff eb1a'),
                  (64, '4519c0 eb1b'), (96, '0f92c3 eb1b')])
 
 
+# Enter either root. Both values cross CALL. The callee stores through
+# potential aliases before replacing both values and returning to the join.
+SCALAR_SLOT = len(PROGRAMS)
+PROGRAMS.append([(0, 'c57b1006 c57a100b eb36'), (32, 'c57a1006 c57b100b eb16'),
+                 (64, 'e83b000000 c57b114424f8 c57b114c24f0 c4e3610a1604 eb67'),
+                 (128, 'c57b1107 c57b114f08 c57a1006 c57b100b c3')])
+
+
+def scalar_loop(single=False, barrier=False):
+    # Four blocks of stack transfers. Only the two-stream loop without
+    # a legacy reader can discard three more register writes per lap.
+    images = []
+    for pos in range(0, 128, 32):
+        reg = '44' if single else '4c'
+        read_a, store_a = f'c57b104424{pos:02x}', f'c57b114424{pos+16:02x}'
+        read_b, store_b = f'c57a10{reg}24{pos+8:02x}', f'c57a11{reg}24{pos+24:02x}'
+        body = read_a + (store_a + read_b if single else read_b + store_a) + store_b
+        if barrier:
+            body += ' f3410f10c9'
+        size = len(bytes.fromhex(body))
+        if pos < 96:
+            tail = f'eb{30-size:02x}'
+        else:
+            tail = 'ffc9 0f85' + (-pos-size-8).to_bytes(4, 'little', signed=True).hex()
+        images.append((pos, body + ' ' + tail))
+    return images
+
+
+PROGRAMS.extend([scalar_loop(single=True), scalar_loop(), scalar_loop(barrier=True)])
+
+
 def static_loop():
     images = [(128, 'c3')]
     for pc in range(0, 128, 16):
@@ -241,6 +273,13 @@ def static_loop():
         tail = 'eb00 75fe ffe0' if pc == 112 else 'ffe0'
         images.append((pc, 'e8'+rel.hex()+tail))
     return images
+
+
+def static_cycles():
+    # Enter either side of the INC/DEC cycle, then exit to checked UD2.
+    # The second program nests a DEC EDX self-loop in a DEC ECX loop.
+    return [(160, '85d2 7404 ffc0 eb00 ffc9 75f8 0f0b'),
+            (192, '89c2 eb00 ffca 75fc ffc9 75f4')]
 
 
 def program():
@@ -251,7 +290,7 @@ def program():
     loop = [(0, '48890f eb01'), (6, 'e815000000 ffc9 75f1 e9ec000000'),
             (32, '4c8906 c3')]
     linked = [(0, '41ffe2'), (16, '488907 eb1b'), (32, 'e9e6feffff'), (48, 'ffc0')]
-    programs = (*PROGRAMS, loop, linked, static_loop())
+    programs = (*PROGRAMS, loop, linked, static_loop() + static_cycles())
     image = bytearray([0xcc] * (4096 * ((len(programs)+15)//16)))
     rows = []
     for j, fragments in enumerate(programs):
@@ -261,8 +300,11 @@ def program():
             image[start:start+len(code)] = code
             for i in arm.decoder.disasm(code, BASE+start):
                 rows.append(dict(pc=i.address, hex=code[i.address-BASE-start:].hex(), retired=100))
-    blocks, spans, observed = arm.inventory(rows, len(rows))
-    if sum(len(data) for _, data in spans) != sum(len(bytes.fromhex(raw)) for p in programs for _, raw in p):
+    stats = {}
+    blocks, spans, observed = arm.inventory(rows, len(rows), stats=stats)
+    # Only the checked UD2 after the irreducible cycle is absent.
+    total = sum(len(bytes.fromhex(raw)) for p in programs for _, raw in p)
+    if stats['ud2'] != 1 or sum(len(data) for _, data in spans) + 2 != total:
         raise ValueError('unlowered graph test instruction')
     graphs = []
     for j in range(len(PROGRAMS)+1):
@@ -273,7 +315,7 @@ def program():
             seq = blocks[pc]
             last, _, edges, cc = seq[-1]
             if last.mnemonic == 'ret':
-                kind, possible = 'ret', [start+11]
+                kind, possible = 'ret', [start + (69 if j == SCALAR_SLOT else 11)]
             elif not edges:
                 kind, possible = 'indirect', []
             elif cc is not None:
@@ -284,6 +326,8 @@ def program():
             targets = tuple(pcs.index(q) for q in possible if q in pcs)
             nodes.append(Block(pc, len(seq), last.address+last.size-pc, kind, targets))
         roots = (0, pcs.index(start+11)) if j in (0, 24, len(PROGRAMS)) else (0,)
+        if j == SCALAR_SLOT:
+            roots = (0, pcs.index(start+32))
         seen = set(roots)
         for _ in nodes:
             seen.update(v for u in tuple(seen) for v in nodes[u].successors)
@@ -292,7 +336,7 @@ def program():
         graphs.append(Graph(roots, tuple(nodes)))
     start = BASE + 256*(len(programs)-1)
     subset = {pc: seq for pc, seq in blocks.items() if pc >= start}
-    graphs.extend(select_static(subset, spans, arm.continuations(subset), start))
+    graphs.extend(select_static(subset, spans, arm.continuations(subset), start, policy='structural'))
     return image, blocks, spans, observed, graphs
 
 
@@ -368,7 +412,8 @@ def generate(folder, memory_stats=False):
                     'std::memcpy(regs,' in body or 'regs[2] = ' not in body):
                 raise ValueError('missing direct carry or integer transfer')
             body = output.split(f'void graph{start+256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
-            if 'fp::copy<0>(m, 4, 0);' not in body or ', 4, scalar)' not in body.split('fp::copy<0>(m, 4, 0);')[1]:
+            after_copy = body.partition('fp::copy<0>(m, 4, 0);')[2]
+            if not any('m.write<4>(' in line and ', scalar)' in line for line in after_copy.splitlines()):
                 raise ValueError('missing scalar forwarding through vector copy')
         if ('frame_proof = proof +' in output) != frame:
             raise ValueError('incorrect frame derivation mode')
@@ -400,7 +445,8 @@ def generate(folder, memory_stats=False):
         marker = 'm.publish_scalar(8, scalar)'
         if offsets is not None:
             body = output.split(f'void graph{BASE + 11*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
-            if not all(s in body for s in (marker, ', 4, scalar)', ', 8, scalar)', 'm.write(')):
+            transfers = [line for line in body.splitlines() if ', scalar)' in line]
+            if not all(any(s in line for line in transfers) for s in (marker, 'm.read<4>(', 'm.read<8>(', 'm.write<')):
                 raise ValueError('missing scalar forwarding in graph fixture')
             for j, targets in [(12, [4088, 8184, 8188, 8184]), (13, [4092, 8184, 8192])]:
                 body = output.split(f'void graph{BASE + j*256}(Machine& m) {{', 1)[1].split('\nstatic ', 1)[0]
@@ -430,6 +476,7 @@ def generate(folder, memory_stats=False):
         'constexpr uint8_t image[] = {'+payload+'};\n'
         f'constexpr unsigned frame_slot = {FRAME_SLOT};\n'
         f'constexpr unsigned object_slot = {OBJECT_SLOT};\n'
+        f'constexpr unsigned scalar_slot = {SCALAR_SLOT};\n'
         f'constexpr unsigned carry_slot = {CARRY_SLOT};\n'
         f'constexpr unsigned dispatch_slot = {len(PROGRAMS)};\n'
         f'constexpr unsigned transfer_slot = {TRANSFER_SLOT};\n'

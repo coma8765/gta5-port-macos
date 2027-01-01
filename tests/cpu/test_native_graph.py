@@ -7,6 +7,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 import arm_native as arm
@@ -32,10 +33,113 @@ def choose(blocks, spans, offsets, *, weights=None):
 
 
 class GraphTest(unittest.TestCase):
+    def static_plan(self, blocks, spans, entry, policy='structural'):
+        returns = arm.continuations(blocks)
+        with patch('native_region.trace_words', side_effect=AssertionError('static trace access')):
+            graphs = native_graph.select_static(blocks, spans, returns, entry, policy=policy)
+            backwards = dict(reversed(blocks.items()))
+            self.assertEqual(graphs, native_graph.select_static(
+                backwards, spans, arm.continuations(backwards), entry, policy=policy))
+        self.assertLessEqual(len(graphs), 12)
+        self.assertIn(entry, [graphs[0].nodes[k].pc for k in graphs[0].roots])
+        starts = [pc for pc, _ in spans]
+        seen = set()
+        for graph in graphs:
+            native_graph.validate(graph, blocks, spans, starts, returns)
+            self.assertIsNotNone(native_graph.distances(graph))
+            members = {n.pc for n in graph.nodes}
+            self.assertTrue(seen.isdisjoint(members))
+            seen.update(members)
+        return graphs
+
+    def test_static_cycle_budget(self):
+        # Repeat past the proposal cutoff with the cycle first and last.
+        # Connectivity alone ranks all chains above the independent loop.
+        for count in (12, 60):
+            for cycle in (0, (count+1)*32):
+                with self.subTest(count=count, cycle=cycle):
+                    images = [(k*32, 'eb00'*8 + 'ffe0') for k in range(1, count+1)]
+                    blocks, spans = inventory(images + [(cycle, 'eb0e'), (cycle+16, 'ebee')])
+                    graphs = self.static_plan(blocks, spans, BASE+count*32)
+                    self.assertEqual(len(graphs), 12)
+                    self.assertEqual(len(graphs[0].nodes), 9)
+                    loop, = [g for g in graphs if g.nodes[0].pc == BASE+cycle]
+                    self.assertEqual([(n.pc-BASE, n.successors) for n in loop.nodes],
+                                     [(cycle, (1,)), (cycle+16, (0,))])
+
+    def test_static_pruning_before_cutoff(self):
+        # Seventeen independent jumps compete for eight roots. After
+        # dropping unreachable predecessors every nine-edge chain wins.
+        images = [(k*32, 'eb00'*9 + 'ffe0') for k in range(12)]
+        images += [(k, 'e9' + struct.pack('<i', 768-k-5).hex()) for k in range(512, 648, 8)]
+        blocks, spans = inventory(images + [(768, 'ffe0')])
+        graphs = self.static_plan(blocks, spans, BASE, 'pruned')
+        self.assertEqual({n.pc for g in graphs for n in g.nodes},
+                         {pc for pc in blocks if pc < BASE+512})
+
+    def test_static_register_reuse(self):
+        # Same size and topology. Only the last chain consumes the EAX
+        # produced by its predecessor, instead of the incoming EDX.
+        images = [(k*16, '89f8 eb00 89d1 eb00 41ffe2') for k in range(12)]
+        blocks, spans = inventory(images + [(192, '89f8 eb00 89c1 eb00 41ffe2')])
+        pruned = self.static_plan(blocks, spans, BASE, 'pruned')
+        ranked = self.static_plan(blocks, spans, BASE)
+        self.assertNotIn(BASE+192, [g.nodes[0].pc for g in pruned])
+        self.assertIn(BASE+192, [g.nodes[0].pc for g in ranked])
+
+    def test_static_cycle_edges_and_gaps(self):
+        from native_graph_fixture import static_cycles
+        blocks, spans = inventory(static_cycles())
+        graphs = self.static_plan(blocks, spans, BASE+160)
+        self.assertEqual({n.pc-BASE: tuple(g.nodes[k].pc-BASE for k in n.successors)
+                          for g in graphs for n in g.nodes},
+                         {160: (164, 168), 164: (168,), 168: (164,),
+                          192: (196,), 196: (196, 200), 200: (192,)})
+        # Reject a forged fallthrough that skips the checked gap.
+        i, body, _, cc = blocks[BASE+168][-1]
+        blocks[BASE+168][-1] = i, body, [BASE+164, BASE+192], cc
+        with self.assertRaisesRegex(ValueError, 'inconsistent graph terminator'):
+            native_graph.select_static(blocks, spans, {}, BASE+160, policy='structural')
+
+    def test_static_cut_return_ingress(self):
+        # The first continuation jumps to the fifth. The latter survives
+        # pruning but its cut RET edge must still count as external ingress.
+        images = [(128, 'c3')]
+        for pc in range(0, 80, 16):
+            tail = 'eb3e' if pc == 0 else 'ffe0'
+            images.append((pc, 'e8' + struct.pack('<i', 128-pc-5).hex() + tail))
+        blocks, spans = inventory(images)
+        for policy in ('pruned', 'structural'):
+            graph, = self.static_plan(blocks, spans, BASE, policy)
+            self.assertIn(BASE+69, [graph.nodes[k].pc for k in graph.roots])
+            ret, = [n for n in graph.nodes if n.kind == 'ret']
+            self.assertEqual([graph.nodes[k].pc-BASE for k in ret.successors], [5, 21, 37, 53])
+
+    def test_static_dispatch_after_pruning(self):
+        from native_graph_fixture import static_loop
+        blocks, spans = inventory(static_loop())
+
+        def entries(plans):
+            text = '\n'.join(arm.emit(blocks, spans, set(), graphs=plans, resume_all=True))
+            return text.split('static constexpr Entry entries[] = {')[1]
+
+        for policy in ('pruned', 'structural'):
+            graph, = self.static_plan(blocks, spans, BASE+101, policy)
+            self.assertEqual(len(graph.roots), 8)
+            self.assertIn(BASE+117, [graph.nodes[k].pc for k in graph.roots])
+            ret, = [n for n in graph.nodes if n.kind == 'ret']
+            self.assertEqual(len(ret.successors), 4)
+            self.assertLess(len(graph.nodes), len(blocks))
+            # Every discarded caller and continuation remains dispatchable.
+            self.assertEqual(entries([graph]), entries([]))
+            with self.assertRaisesRegex(ValueError, 'duplicate graph entry'):
+                entries([graph, graph])
+
     def test_static_self_loop(self):
         from native_owner import LOOP
         blocks, spans = inventory([(0, LOOP.hex())])
         graph, = native_graph.select_static(blocks, spans, arm.continuations(blocks), BASE)
+        self.assertEqual(self.static_plan(blocks, spans, BASE), [graph])
         self.assertEqual(graph, native_graph.Graph((0,), (
             native_graph.Block(BASE, 4, 10, 'branch', (0,)),)))
         text = '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], offsets={},
@@ -103,6 +207,7 @@ class GraphTest(unittest.TestCase):
         blocks, spans = inventory([(0, ring)])
         entry = BASE+140
         graphs = native_graph.select_static(blocks, spans, {}, entry)
+        self.assertEqual(self.static_plan(blocks, spans, entry), graphs)
         self.assertEqual(len(graphs), 2)
         roots = [{g.nodes[k].pc for k in g.roots} for g in graphs]
         self.assertIn(entry, roots[0])
@@ -135,12 +240,42 @@ class GraphTest(unittest.TestCase):
         self.assertTrue(markers[-1].endswith(', true);'))
         self.assertEqual(text.count('#ifdef PS5_ARM_MEMORY_STATS'), len(markers))
 
+    def test_ordinary_data_proofs(self):
+        def emitted(raw):
+            blocks, spans = inventory([(0, raw)])
+            return '\n'.join(arm.emit(blocks, spans, set(), offsets={}, data_offsets=True))
+
+        # Two writable groups meet in reverse address order.
+        body = emitted('894704 8b4f04 4889fa 8907 8b1f')
+        self.assertEqual(body.count('m.affine_ram<'), 1)
+        self.assertIn('m.affine_ram<1>(regs[7], 0LL, 8)', body)
+        self.assertEqual(body.count('window0, 4, 4, 1)'), 2)
+        self.assertEqual(body.count('window0, 0, 4, 1)'), 2)
+        self.assertNotIn('if (!window0', body)
+        self.assertIn('m.affine_ram<0>(regs[7], -4LL, 8)', emitted('8b47fc 4889fa 8b0f'))
+        # Two touching groups would exceed the 256-byte bound together.
+        wide = emitted('8b07 8b8ffc000000 4889fa 8b8f00010000')
+        self.assertIn('m.affine_ram<0>(regs[7], 0LL, 256)', wide)
+        self.assertEqual(wide.count('m.affine_operand<'), 2)
+
+        # A read-only prefix remains eligible on a protected page.
+        mixed = emitted('8b07 8b4f04 4889fa 894f08 8b5f08')
+        self.assertIn('m.affine_ram<0>(regs[7], 0LL, 8)', mixed)
+        self.assertIn('m.affine_ram<1>(regs[7], 8LL, 4)', mixed)
+
+        # Partial, helper, implicit and pointer-replacing writes all kill
+        # the prior definition. Indexed operands and gaps stay independent.
+        for raw in ('8b07 40b780 8b0f', '8b07 c5fa2cf9 8b0f', '8b38 41f7f1 8b08',
+                    '488b3f 488b3f', '8b07 4889fa 8b0c57', '8b07 4889fa 8b4f05'):
+            with self.subTest(raw=raw):
+                self.assertNotIn('m.affine_ram<', emitted(raw))
+
     def test_data_offsets(self):
         # A copy reads RSI without changing it. The final load can
         # overwrite RSI after using its old value to address the operand.
         blocks, spans = inventory([(0, '488b4608 4889f2 488b7610 eb00 ebf1')])
         graph, = choose(blocks, spans, [0, 13, 0, None]*3)
-        self.assertFalse(arm.fuse(blocks[BASE]))  # Two ordinary checks.
+        self.assertFalse(arm.fuse(blocks[BASE]))  # No retry capability.
 
         def render(**options):
             return '\n'.join(arm.emit(blocks, spans, set(), graphs=[graph], **options))
@@ -162,10 +297,10 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(fast.count('m.proven_ram<'), 1)
         self.assertIn('m.proven_ram<0>(regs[6], 8LL, 16)', fast)
         self.assertIn('if (!data6) goto R0;', fast)
-        self.assertEqual(fast.count('m.read(m.operand<false, true>'), 2)
+        self.assertEqual(fast.count('m.read<8>(m.operand<false, true>'), 2)
         self.assertIn('data6, 0, 8, 0)', fast)
         self.assertIn('data6, 8, 8, 0)', fast)
-        self.assertEqual(retry.count('m.read('), 2)
+        self.assertEqual(retry.count('m.read<8>('), 2)
         self.assertNotIn('m.operand<', retry)
         combined = render(offsets={}, state_transfer=True, data_offsets=True, frame_offsets=True)
         self.assertIn('m.proven_ram<0>(regs[6], 8LL, 16)', combined)
@@ -247,7 +382,7 @@ class GraphTest(unittest.TestCase):
         fast, retry = body.split('R0:')
         self.assertIn('m.data_offsets ? nullptr : m.affine_ram<1>', retry)
         for variant in (fast, retry):
-            sites = [line for line in variant.splitlines() if 'm.write(' in line]
+            sites = [line for line in variant.splitlines() if 'm.write<' in line]
             self.assertEqual(len(sites), 2)
             self.assertTrue(all('m.publish_scalar(8, scalar);' in line for line in sites))
 
@@ -344,6 +479,22 @@ class GraphTest(unittest.TestCase):
             self.assertFalse(header.exists())
             subprocess.run(cmd + ['--graph-trace', trace], check=True, capture_output=True)
             self.assertIn('uint64_t credit = m.left, visits = 0;', header.read_text())
+
+    def test_static_policy_cli(self):
+        with TemporaryDirectory() as directory:
+            raw = Path(directory) / 'loop'
+            raw.write_bytes(bytes.fromhex('eb00ebfc'))
+            for policy in ('pruned', 'structural'):
+                header = raw.with_suffix('.' + policy)
+                cmd = [sys.executable, '-B', arm.__file__, '--base', hex(BASE),
+                       '--static-graph-policy', policy, '--output', header]
+                rejected = subprocess.run(cmd + ['--raw', raw], text=True, capture_output=True)
+                self.assertIn('--static-graph-policy requires --static', rejected.stderr)
+                self.assertFalse(header.exists())
+                subprocess.run(cmd + ['--static', raw, '--entry', hex(BASE)],
+                               check=True, capture_output=True)
+                self.assertIn(f'return graph{BASE}(m);', header.read_text())
+                self.assertNotIn('m.transfer(', header.read_text())
 
     def test_compiled_services(self):
         # A pending XMM0 crosses two jumps and a direct CALL. The PLT
@@ -459,8 +610,8 @@ class GraphTest(unittest.TestCase):
         graph, = choose(blocks, spans, [0, 6, None]*3)
         graph = replace(graph, roots=(0,))
         # A disjoint XMM copy can run while XMM8 is pending.
-        self.assertIsNone(graph_scalar.plan(graph, blocks, {}).reg)
-        self.assertEqual(graph_scalar.plan(graph, blocks, {}, transfer=True).reg, 8)
+        self.assertFalse(graph_scalar.plan(graph, blocks, {}).regs)
+        self.assertEqual(graph_scalar.plan(graph, blocks, {}, transfer=True).regs, (8,))
         copy, store, legacy = blocks[BASE+6]
         lanes = graph_scalar.lanes
         self.assertEqual(graph_state.effects(*copy), (lanes(1, 4), lanes(0)))
@@ -544,13 +695,13 @@ class GraphTest(unittest.TestCase):
         for tag in (0, 1, 2):
             self.assertIn(f'flag_tag = {tag}; goto L3;', text)
         join = text.split('L3: {')[1].split('\n}')[0]
-        self.assertEqual(join.count('m.read('), 3)  # Load, CMP, RET.
+        self.assertEqual(join.count('m.read<'), 3)  # Load, CMP, RET.
         for line in join.splitlines():
-            if 'if (left' in line or 'm.cancel' in line or 'uint64_t value; if (!m.read(' in line:
+            if 'if (left' in line or 'm.cancel' in line or 'uint64_t value; if (!m.read<' in line:
                 self.assertIn('if (flag_tag == 1) integer::add', line)
                 self.assertIn('if (flag_tag == 2) integer::logic', line)
                 self.assertNotIn('[[clang::always_inline]]', line)
-        self.assertNotIn('flag_tag', next(line for line in join.splitlines() if 'm.write(' in line))
+        self.assertNotIn('flag_tag', next(line for line in join.splitlines() if 'm.write<' in line))
 
     def test_lazy_backedge(self):
         # The backedge reaches a root. A miss in the stack proof, a
@@ -583,7 +734,7 @@ class GraphTest(unittest.TestCase):
         for k in (3, 4):
             body = text.split(f'L{k}: {{')[1].split('\n}')[0]
             for line in body.splitlines():
-                if any(key in line for key in ('if (left', 'm.cancel', 'm.read(', 'm.write(')):
+                if any(key in line for key in ('if (left', 'm.cancel', 'm.read<', 'm.write<')):
                     self.assertIn('if (flag_tag == 1)', line)
                     self.assertIn('if (flag_tag == 2)', line)
             self.assertNotIn('flag_tag = ', body)
@@ -641,7 +792,34 @@ class GraphTest(unittest.TestCase):
             path = [0, 2, 22, None]*left + [0, 12, 22, None]*right
             hits = {}
             graph, = choose(blocks, spans, path, weights=hits)
-            self.assertEqual(graph_scalar.plan(graph, blocks, hits).reg, expected)
+            self.assertEqual(graph_scalar.plan(graph, blocks, hits).regs, (expected,))
+
+    def test_scalar_pair(self):
+        # Each stream has a superseding load. A tie selects the two lowest
+        # indices. A copy observing only XMM0 leaves XMM8 pending.
+        loads = 'c5fa1006 c57a1006 c57a100e '
+        blocks, spans = inventory([(0, loads*2 + 'c5f810e0 eb00 c5791307 ffe0')])
+        graph, = choose(blocks, spans, [0, 30, None]*3)
+        graph = replace(graph, roots=(0,))
+        plan = graph_scalar.plan(graph, blocks, {}, transfer=True)
+        self.assertEqual(plan, graph_scalar.Plan((8, 0), (0, 1 << 8)))
+        self.assertEqual(graph_scalar.plan(graph, blocks, {}), graph_scalar.Plan((0, 8), (0, 0)))
+        lines = list(native_graph_emit.emit(graph, blocks, arm.bind, arm.lower, arm.fuse,
+                                            offsets={}, state_transfer=True))
+        copy = next(j for j, line in enumerate(lines) if 'fp::copy' in line)
+        self.assertEqual(lines[copy-1].strip(), 'm.publish_scalar(0, scalar1);')
+        self.assertTrue(any('m.write<8>' in line and ', scalar)' in line for line in lines[copy:]))
+
+    def test_scalar_partial_join(self):
+        # Only the first root supplies XMM9. Its repeated load qualifies
+        # locally, but only XMM8 can cross both edges into the store.
+        blocks, spans = inventory([(0, 'c57a1006 c57a100b c57b100b eb06 c57b1006 eb00 c5791307 c57b114f08 ffe0')])
+        graph, = choose(blocks, spans, [0, 20, None, 14, 20, None]*3)
+        graph = replace(graph, roots=(0, 1))
+        self.assertEqual(graph_scalar.plan(graph, blocks, {}), graph_scalar.Plan((8, 9), (0, 0, 256)))
+        text = '\n'.join(native_graph_emit.emit(graph, blocks, arm.bind, arm.lower, arm.fuse, offsets={}))
+        self.assertIn('m.publish_scalar(9, scalar1); goto L2;', text)
+        self.assertIn('m.store_vec<8>', text.split('L2:')[1])
 
     def test_scalar_cyclic_join(self):
         # Two external roots load XMM8 at different widths. Both reach
@@ -650,22 +828,22 @@ class GraphTest(unittest.TestCase):
         graph, = choose(blocks, spans, [0, 12, 6, 12, 18, 0, None]*3)
         graph = replace(graph, roots=(0, 1))
         self.assertEqual(graph_scalar.plan(graph, blocks, {}),
-                         graph_scalar.Plan(8, frozenset({2, 3})))
+                         graph_scalar.Plan((8,), (0, 0, 256, 256)))
         # An external entry at the store, or a different lowering on
         # just one predecessor, prevents forwarding at the join.
         direct = replace(graph, roots=(0, 1, 2))
-        self.assertIsNone(graph_scalar.plan(direct, blocks, {}).reg)
+        self.assertFalse(graph_scalar.plan(direct, blocks, {}).regs)
         i, _, out, cc = blocks[BASE+6][0]
         blocks[BASE+6][0] = (i, ['other_vector_helper();'], out, cc)
-        self.assertIsNone(graph_scalar.plan(graph, blocks, {}).reg)
+        self.assertFalse(graph_scalar.plan(graph, blocks, {}).regs)
 
     def test_scalar_barrier(self):
         # An independent XMM0 load preserves XMM8. A vector helper in
         # the same position must force publication before the last store.
-        for middle, expected in [('c5fa1006', 8), ('c5ba58d3', None)]:
+        for middle, expected in [('c5fa1006', (8,)), ('c5ba58d3', ())]:
             blocks, spans = inventory([(0, f'c57a1006 {middle} c5791307 eb00 ffe0')])
             graph, = choose(blocks, spans, [0, 14, None]*3)
-            self.assertEqual(graph_scalar.plan(graph, blocks, {}).reg, expected)
+            self.assertEqual(graph_scalar.plan(graph, blocks, {}).regs, expected)
 
     def test_legacy_xmm_barrier(self):
         # A pending VMOVSS must reach XMM8 before destructive PXOR. A store
@@ -673,7 +851,7 @@ class GraphTest(unittest.TestCase):
         for transfer in (False, True):
             blocks, spans = inventory([(0, 'c57a1006 66450fefc0 c5791307 eb00 ffe0')])
             graph, = choose(blocks, spans, [0, 15, None]*3)
-            self.assertIsNone(graph_scalar.plan(graph, blocks, {}, transfer=transfer).reg)
+            self.assertFalse(graph_scalar.plan(graph, blocks, {}, transfer=transfer).regs)
             read, _ = graph_state.effects(*blocks[BASE][1])
             self.assertTrue(read & graph_scalar.lanes(8))
 

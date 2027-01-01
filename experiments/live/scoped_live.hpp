@@ -8,17 +8,29 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <string_view>
 
 namespace ps5::runtime::live_profile {
 struct Checkpoints {
     const char *load{}, *save{}, *capture{}, *gpu_directory{}, *command_root{};
     const char *shader_library{}, *shader_requests{}, *shader_exporter{}, *shader_store{};
+    // Set only after validating a windowed Automatic installation.
+    std::filesystem::path window_exporter, window_store;
     std::function<void(std::stop_token)> prepare_render;
     SessionRender render;
     uint64_t calls{}, submissions{};
     bool native_checkpoint{}, initialized{}, until_submission{}, stop_after_checkpoint{};
     uint64_t observe{};
+    const char* next_submission{};
+    uint64_t step_events{};
+
+    bool valid_submission_step() const {
+        if (!next_submission && !step_events) return true;
+        return next_submission && step_events && load && native_checkpoint && !save && !observe &&
+               !capture && !gpu_directory && !until_submission && !menu.enabled() &&
+               !skip_draw_flips && !prepare_only && !stop_after_checkpoint;
+    }
     bool prepare_only{}, extended_mappings{}, validate_runtime{}, large_mappings{};
     MenuProbe menu;
     bool explicit_native{};
@@ -46,7 +58,7 @@ struct Checkpoints {
     bool observing(uint64_t completed) const {
         return stop_after_checkpoint || (observe && completed >= observe);
     }
-    bool headless_only() const { return until_submission || skip_draw_flips || menu.enabled(); }
+    bool headless_only() const { return next_submission || until_submission || skip_draw_flips || menu.enabled(); }
     int save_triggers() const {
         return initialized + !!calls + !!submissions;
     }
@@ -113,6 +125,8 @@ struct Checkpoints {
             } else if (flag == "--checkpoint-save" && !save) save = argv[i];
             else if (flag == "--checkpoint-load" && !load) load = argv[i];
             else if (flag == "--gpu-capture-dir" && !gpu_directory) gpu_directory = argv[i];
+            else if (flag == "--capture-next-submission" && !next_submission && !arg.starts_with("--"))
+                next_submission = argv[i];
             else if (flag == "--capture-submission" && !capture) capture = argv[i];
             else if (flag == "--capture-command-root" && !until_submission && !arg.starts_with("--")) {
                 command_root = argv[i];
@@ -134,6 +148,7 @@ struct Checkpoints {
                     divisor_set = true;
                     guest_clock_divisor = static_cast<unsigned>(value);
                 } else if (flag == "--checkpoint-after-calls" && !calls) calls = value;
+                else if (flag == "--step-events" && !step_events) step_events = value;
                 else if (flag == "--checkpoint-after-submission" && !submissions) submissions = value;
                 else if (flag == "--checkpoint-observe-from" && !observe) observe = value;
                 else return false;
@@ -150,6 +165,7 @@ struct Checkpoints {
         // The archive does not cover the large direct-memory budget.
         if (large_mappings && (extended_mappings || enabled())) return false;
         // Native saves are one-shot, after a completed dispatcher iteration.
+        if (!valid_submission_step()) return false;
         if (native_checkpoint != bool(load || save)) return false;
         // A replay observation covers the whole prefix of one fresh execution.
         if (stop_after_checkpoint && (!save || load || observe)) return false;

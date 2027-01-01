@@ -1,9 +1,11 @@
 #pragma once
 
 #include "runtime/kernel_wait.hpp"
+#include "services/scoped_exception.hpp"
 #include "runtime/tls_resolver.hpp"
 #include "scoped_fallback.hpp"
 #include "scoped_extensions.hpp"
+#include "scoped_backtrace.hpp"
 #include "scoped_batches.hpp"
 #include "scoped_video.hpp"
 #include "scoped_schedule.hpp"
@@ -62,6 +64,10 @@ inline constexpr std::string_view scoped_query_nid = "rVjRvHJ0X6c";
 inline constexpr uint64_t scoped_services = traps + 2 * page;
 inline constexpr uint64_t scoped_divide_trap = scoped_services + 0x140;
 inline constexpr uint64_t scoped_tls_trap = scoped_services + 0x342;
+inline constexpr uint64_t raise_exception_trap = scoped_services + 0x374;
+inline constexpr uint64_t install_exception_trap = scoped_services + 0x372;
+inline constexpr uint64_t kernel_posix_clock_trap = scoped_services + 0x376;
+inline constexpr auto posix_clock_gettime_nid = services::network_posix_nids[2];
 inline constexpr uint64_t audio_offset = 0x680, audio2_offset = 0x6a0;
 
 inline constexpr uint64_t ajm_offset = 0x6c0;
@@ -275,6 +281,8 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             }
             if (dep.library == "libkernel") {
                 install_group(std::array{services::kernel_fchmod_nid}, 0x370);
+                // This export is clock_gettime, distinct from sceKernelClockGettime.
+                install_group(std::array{posix_clock_gettime_nid}, kernel_posix_clock_trap - scoped_services);
                 install_group(services::scoped_kernel_core_nids, 0x380);
                 static_assert(0x380 + 2 * services::scoped_kernel_core_nids.size() <= 0x400);
             }
@@ -314,6 +322,10 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             install(services::scoped_vsnprintf_nid);
             install(services::memalign_nid);
             if (core && dep.module == "libc" && dep.library == "libc") {
+                install_group(backtrace_nids, 0x114);
+                install_group(services::scoped_catch_nids, 0x118);
+                static_assert(0x114 + 2 * backtrace_nids.size() <= 0x118);
+                static_assert(0x118 + 2 * services::scoped_catch_nids.size() <= 0x120);
                 install_group(std::array{services::scoped_clock_nid, services::mutex_try_nid,
                     services::timed_condition_nid, services::thread_sleep_nid}, 0x120);
                 install_group(services::scoped_cxx_lifetime_nids, 0x130);
@@ -445,6 +457,11 @@ inline void offer_session_services(loader::LinkOptions& options, const services:
             if (dep.dependency == call.dependency)
                 dep.exports.push_back({std::string(call.nid), SymbolKind::function, call.pc});
     }
+    // Keep this library separate from the kernel and POSIX export groups.
+    catalog.push_back({"libkernel.prx", "libkernel", "libkernel_unity", 0x101, 1, 0x209,
+                       NativeStartup::stateless,
+                       {{services::install_exception_nid, SymbolKind::function, install_exception_trap},
+                        {services::raise_exception_nid, SymbolKind::function, raise_exception_trap}}});
     offer_missing_calls(options);
 }
 
@@ -488,18 +505,25 @@ inline double scoped_pow(double base, double exponent) {
     return result;
 }
 
+enum class ScopedTrigInput { other, finite, nonfinite };
+
 // The startup catalog and live slot checks have already qualified the
 // importer. Keep primary XMM services on their original trap addresses.
 inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, std::string_view nid,
-                           const cpu::Registers& regs, uint64_t errno_address = scoped_errno_address) {
+                           const cpu::Registers& regs, uint64_t errno_address = scoped_errno_address,
+                           ScopedTrigInput* input = nullptr) {
     using namespace services;
+    auto trig = [&](float x, uint32_t& error, auto finite) {
+        if (input) *input = std::isfinite(x) ? ScopedTrigInput::finite : ScopedTrigInput::nonfinite;
+        return scoped_trig(x, error, finite);
+    };
     // Keep repeated sample generation on the same qualified primary adapter.
     if (nid == sinf_nid) {
         constexpr auto sine = std::ranges::find(adapters, sinf_nid, &Adapter::nid);
         static_assert(sine != adapters.end() && sine->module == "libc");
         if (pc != sine->trap) return false;
         uint32_t error{};
-        const auto result = scoped_trig(engine.scalar_args(thread)[0], error, guest_sinf);
+        const auto result = trig(engine.scalar_args(thread)[0], error, guest_sinf);
         publish_scoped_scalar(engine, thread, result, error, errno_address);
         return true;
     }
@@ -532,7 +556,7 @@ inline bool primary_scalar(cpu::Engine& engine, unsigned thread, uint64_t pc, st
     float result;
     uint32_t error{};
     if (nid == asinf_nid) result = scoped_inverse_trig(nid, x, error);
-    else if (nid == cosf_nid) result = scoped_trig(x, error, guest_cosf);
+    else if (nid == cosf_nid) result = trig(x, error, guest_cosf);
     else if (nid == atanf_nid) result = scoped_atan(x);
     else if (nid == atan2f_nid) result = scoped_atan(x, y);
     else if (nid == fmodf_nid) result = guest_fmodf(x, y);

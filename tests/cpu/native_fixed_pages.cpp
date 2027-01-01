@@ -23,19 +23,60 @@ void check(bool ok) {
     if (!ok) throw std::runtime_error("fixed page proof mismatch");
 }
 
+template<unsigned Width>
+static void scalar_transfers() {
+    FexMemory mem;
+    auto* bytes = mem.map(data, 2*page, 6);
+    WindowCache windows;
+    uint8_t cancel{};
+    Machine m{mem, windows, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 2, cancel};
+    constexpr uint64_t pattern = 0xfedcba9876543281ULL;
+    constexpr uint64_t expected = pattern & (UINT64_MAX >> (64 - 8*Width));
+    // Start one byte before the boundary for every multi-byte operand.
+    constexpr auto offset = page - (Width > 1);
+    constexpr auto addr = data + offset;
+    auto transfer = [&](auto operand) {
+        std::memset(bytes + offset - 1, 0xaa, 10);
+        check(m.write<Width>(operand, pattern));
+        check(bytes[offset - 1] == 0xaa && bytes[offset + Width] == 0xaa);
+        for (unsigned i = 0; i < Width; ++i)
+            check(bytes[offset + i] == uint8_t(pattern >> (8*i)));
+        uint64_t value = UINT64_MAX;
+        check(m.read<Width>(operand, value) && value == expected);
+    };
+    transfer(addr);
+    auto* p = m.ram<true>(addr, Width);
+    check(p == bytes + offset);
+    transfer(m.operand<false>(addr, p, 0, Width, true));
+    check(!m.write<Width>(m.operand<false>(addr, p, 0, Width, false), 0));
+    uint64_t value = 42;
+    check(!m.read<Width>(m.operand<false>(addr, p, 0, Width+1, false), value) && value == 42);
+
+    mem.protect(data + page, page, 4);
+    check(!m.write<Width>(addr, 0) && m.read<Width>(addr, value) && value == expected);
+    mem.protect(data + page, page, 6);
+    mem.fence_gpu_pages(std::array{GpuWriteRange{data + page, 1}});
+    auto retry = m.affine_operand<false>(addr, nullptr, 0, Width, true);
+    value = 42;
+    check(!m.write<Width>(retry, 0) && !m.read<Width>(retry, value) && value == 42);
+    mem.release_gpu_pages();
+    check(m.read<Width>(addr, value) && value == expected);
+    transfer(retry);
+}
+
 static PS5_ARM_BLOCK void probe(Machine& m) {
     // Every dispatch, including one on the same owner, starts empty.
     check(m.page_grants[0] == nullptr && m.page_grants[1] == nullptr);
     check(m.enter(code, 3, 3));
-    if (!m.read(m.fixed_read<data + 8>(), 8, m.r[0])) {
+    if (!m.read<8>(m.fixed_read<data + 8>(), m.r[0])) {
         check(m.page_grants[1] == nullptr);
         return m.refuse(code, m.left);
     }
     check(m.page_grants[1] && !m.page_grants[0]);
     // An aliased write must be visible even when the page grant is reused.
-    if (!m.write(data + 8, 4, 0x12345678)) return m.refuse(code + 1, m.left - 1);
-    check(m.read(m.fixed_read<data + 8>(), 4, m.r[1]));
-    if (!m.read(m.fixed_read<data + page>(), 8, m.r[2])) {
+    if (!m.write<4>(data + 8, 0x12345678)) return m.refuse(code + 1, m.left - 1);
+    check(m.read<4>(m.fixed_read<data + 8>(), m.r[1]));
+    if (!m.read<8>(m.fixed_read<data + page>(), m.r[2])) {
         check(!m.page_grants[0]);
         return m.refuse(code + 2, m.left - 2);
     }
@@ -46,13 +87,13 @@ static PS5_ARM_BLOCK void probe(Machine& m) {
 static PS5_ARM_BLOCK void ordinary(Machine& m) {
     check(m.direct_memory == bool(m.r[1]));
     check(!m.page_grants[0] && !m.page_grants[1]);
-    if (!m.read(m.fixed_read<data+8, true>(), 8, m.r[0])) {
+    if (!m.read<8>(m.fixed_read<data+8, true>(), m.r[0])) {
         check(!m.page_grants[1]);
         return m.refuse(code, m.left);
     }
     check(bool(m.page_grants[1]) == m.direct_memory);
-    if (!m.write(data+8, 4, 0x42)) return m.refuse(code+1, m.left-1);
-    check(m.read(m.fixed_read<data+8, true>(), 4, m.r[2]) && m.r[2] == 0x42);
+    if (!m.write<4>(data+8, 0x42)) return m.refuse(code+1, m.left-1);
+    check(m.read<4>(m.fixed_read<data+8, true>(), m.r[2]) && m.r[2] == 0x42);
     m.commit(code+3, 0);
 }
 
@@ -131,7 +172,7 @@ static void ordinary_reads() {
 [[gnu::noinline]] static PS5_ARM_BLOCK void linked_add(Machine& m) {
     if (!m.enter(code, 9, 2)) return;
     uint64_t word;
-    if (!m.read(m.fixed_read<data + 8>(), 8, word)) return m.refuse(code, m.left);
+    if (!m.read<8>(m.fixed_read<data + 8>(), word)) return m.refuse(code, m.left);
     m.r[0] = m.add(m.r[0], word, 64, false);
     m.commit(code, m.left - 2);
 }
@@ -228,6 +269,10 @@ int main(int argc, char** argv) {
         benchmark();
         return 0;
     }
+    scalar_transfers<1>();
+    scalar_transfers<2>();
+    scalar_transfers<4>();
+    scalar_transfers<8>();
     ordinary_reads();
     owner_progress();
     Dispatcher dispatch;
@@ -263,15 +308,15 @@ int main(int argc, char** argv) {
     uint8_t cancel{};
     Machine m{mem, windows, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 2, cancel};
     uint64_t value = 13;
-    check(!m.read(m.fixed_read<data + page - 4>(), 8, value) && value == 13);
+    check(!m.read<8>(m.fixed_read<data + page - 4>(), value) && value == 13);
     check(!m.page_grants[1]);
-    check(m.read(m.fixed_read<data + page - 4>(), 4, value) && m.page_grants[1]);
-    check(!m.read(m.fixed_read<data + page - 4>(), 8, value));
-    check(!m.read(m.fixed_read<1ULL << 47>(), 4, value));
-    check(m.read(m.fixed_read<data + 8>(), 2, value) && value == 0x5678);
-    check(!m.read(m.fixed_read<data + 2*page>(), 4, value));
+    check(m.read<4>(m.fixed_read<data + page - 4>(), value) && m.page_grants[1]);
+    check(!m.read<8>(m.fixed_read<data + page - 4>(), value));
+    check(!m.read<4>(m.fixed_read<1ULL << 47>(), value));
+    check(m.read<2>(m.fixed_read<data + 8>(), value) && value == 0x5678);
+    check(!m.read<4>(m.fixed_read<data + 2*page>(), value));
     m.direct_memory = true;
-    check(!m.read(m.fixed_read<data + page - 4, true>(), 8, value));
-    check(!m.read(m.fixed_read<UINT64_MAX - 2, true>(), 8, value));
+    check(!m.read<8>(m.fixed_read<data + page - 4, true>(), value));
+    check(!m.read<8>(m.fixed_read<UINT64_MAX - 2, true>(), value));
     std::puts("fixed page grants, aliases, boundaries and dispatch invalidation passed");
 }

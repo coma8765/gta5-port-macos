@@ -21,9 +21,8 @@ void check(bool ok) {
     if (!ok) throw std::runtime_error("mapping probe mismatch");
 }
 uint8_t* resolve(WindowCache& cache, FexMemory& memory, Op op) {
-    auto& window = cache.select(op.address);
-    return op.store ? window.access<true>(memory, op.address, width)
-                    : window.access<false>(memory, op.address, width);
+    return op.store ? cache.access<true>(memory, op.address, width)
+                    : cache.access<false>(memory, op.address, width);
 }
 
 struct Counts {

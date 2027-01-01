@@ -49,7 +49,8 @@ public:
             // change the command buffer passed to the runtime for retirement.
             auto copy = original;
             std::optional<gpu::OfflineDisplay> display;
-            if (registration) {
+            // OfflineDisplay cannot describe a separate DCC plane.
+            if (registration && !registration->compressed()) {
                 auto attr = std::bit_cast<std::array<uint32_t, 20>>(registration->attribute);
                 display = gpu::OfflineDisplay{registration->handle, attr[3], attr[4], registration->addresses,
                                               attr[1], attr[5], attr[8], registration->start};

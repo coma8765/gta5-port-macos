@@ -205,7 +205,7 @@ private:
             return no_memory;
         }
         if (const auto error = next.release(start, length)) return error;
-        unmap();
+        if (!unmap()) return busy;
         blocks.swap(next.blocks);
         prefix = next.prefix;
         return 0;

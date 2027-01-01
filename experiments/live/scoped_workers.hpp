@@ -77,7 +77,9 @@ private:
     uint32_t create_impl(const services::ScopedThreadAttrs& attrs, const cpu::Registers& r,
                          bool named, Worker& out, uint64_t* selected, const Worker* retired) {
         auto& memory = engine.memory();
-        if (!r.rdi || !ScopedThreadExit::executable(images.front(), r.rdx)) return 22;
+        if (!r.rdi || !std::ranges::any_of(images, [&](const auto& image) {
+                return ScopedThreadExit::executable(image, r.rdx);
+            })) return 22;
         if (r.rsi && (r.rsi < r.rdi ? r.rdi - r.rsi : r.rsi - r.rdi) < 8) return 22;
         services::ScopedThreadAttrs::Attributes a;
         if (auto error = attrs.for_create(memory, r.rsi, a)) return error;

@@ -169,8 +169,9 @@ Gap classification must never seed discovery.
 
 ## Regression checks for each change
 
-Use Python 3.10+, Capstone 5.0.7 and a separate Release build with testing
-enabled. The offline checks need `ps5_native_text` and `ps5run`.
+Use Python 3.10+ and Capstone 5.0.7. Set `BUILD` to a separate
+[Release build](../../README.md#build-and-test) with testing enabled. The
+offline checks need `ps5_native_text` and `ps5run`.
 
 ```sh
 cmake --build "$BUILD" --target ps5_native_text ps5run --parallel 2

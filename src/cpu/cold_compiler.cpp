@@ -1082,7 +1082,7 @@ struct Compiler::Impl {
     Limits limits{max_entries,capacity};
     enum class Pressure { none, index, slab } pressure{};
     uint64_t cache_generation{};
-    arm_native::WindowCache windows;
+    WindowCache windows;
     AccessStats access;
     std::unique_ptr<CheckedProfile> profile=trace_enabled()?std::make_unique<CheckedProfile>():nullptr;
     std::unique_ptr<CycleProfile> cycles;

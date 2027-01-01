@@ -1,5 +1,6 @@
 #pragma once
 #include "services/allocation.hpp"
+#include "services/callback_nids.hpp"
 #include "services/scoped_system_extra.hpp"
 #include "services/scoped_vsnprintf.hpp"
 #include "services/scoped_scan.hpp"
@@ -34,7 +35,7 @@ inline constexpr std::array<std::string_view,36> libc_runtime_nids{
     "3cUUypQzMiI", // __cxa_begin_catch
     "hMAe+TWS9mQ", // __dynamic_cast
     "SRI6S9B+-a4", // atof
-    "NesIgTmfF0Q", // bsearch
+    bsearch_nid,
     "fffwELXNVFA", // fprintf
     "aZK8lNei-Qw", // fputc
     "gkWgn0p1AfU", // freopen

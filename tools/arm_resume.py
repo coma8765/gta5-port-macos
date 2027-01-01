@@ -52,7 +52,9 @@ def _tables(name, directory, **tables):
     # Keep packed bytes out of Clang's per-translation-unit source offsets.
     # The image base in name distinguishes libraries in the same worker.
     with (directory / 'resume_data.s').open('x') as out:
-        print('.section __DATA_CONST,__const', file=out)
+        # Large pointer-free payloads can push later __DATA_CONST fixups
+        # past the segment's 16-bit chained-fixup page count.
+        print('.section __PS5_RESUME,__const', file=out)
         for key, data in tables.items():
             symbol = f'ps5_{name}_{key}'
             with (directory / f'{key}.bin').open('xb') as payload:
@@ -86,7 +88,8 @@ class Resumes:
 
     def _edge(self, pc):
         target = self._target(pc) if pc in self.ordinals else 'nullptr'
-        return f'm.commit({literal(pc)}, m.left - 1); return {target};'
+        event = 'm.transfer(false); ' if self.dispatch_stats and pc not in self.ordinals else ''
+        return f'm.commit({literal(pc)}, m.left - 1); {event}return {target};'
 
     def _body(self, i, body, edges, cc, last):
         # As with operand<true>, resume grants cover only the actual access.
@@ -104,6 +107,8 @@ class Resumes:
             return text + '[[clang::musttail]] return advance(m, pos + 1);'
         if not edges:
             text += 'm.commit(target, m.left - 1);\n'
+            if self.dispatch_stats:
+                text += 'm.transfer(false);\n'
             if call := native_region.service_call(i):
                 text += 'if (m.owned) ' + call + '\n'
             return text + 'return nullptr;'
@@ -143,7 +148,19 @@ class Resumes:
                 sites.extend(_SITE.pack(i.address - base, end - i.address, *cache[code]))
         return base, sites, values, functions
 
-    def emit(self, name, *, directory=None, mark=lambda stage: None):
+    def heads(self, name, *, linked):
+        if linked:
+            yield f'extern constexpr Block ps5_{name}_heads[] = {{'
+        else:
+            yield 'static constexpr Block heads[] = {'
+        # Compact heads alias this image's resume function. Naming it
+        # directly avoids quadratic alias conversion in large Clang initializers.
+        for pc in self.ordinals:
+            target = name if pc in self.compact else f'b{pc}'
+            yield f'  {target},'
+        yield '};'
+
+    def emit(self, name, *, directory=None, step_unit=None, mark=lambda stage: None):
         mark('planning')
         base, sites, values, functions = self._plan()
         mark('data')
@@ -152,11 +169,15 @@ class Resumes:
 
         # The linked image owns these constants and function pointers.
         # Guest bytes never select either a handler or a C++ target address.
-        yield 'namespace { namespace continuations {'
-        yield 'static constexpr Block heads[] = {'
-        for pc in self.ordinals:
-            yield f'  b{pc},'
-        yield '};'
+        linked = step_unit is not None
+        namespace = f'ps5_{name}_continuations' if linked else 'continuations'
+        if linked:
+            yield f'extern const Block ps5_{name}_heads[{len(self.ordinals)}];'
+            yield f'namespace {namespace} {{'
+            yield f'static constexpr auto& heads = ps5_{name}_heads;'
+        else:
+            yield 'namespace { namespace continuations {'
+            yield from self.heads(name, linked=False)
         pages, chunks = _index(sites)
         yield from _tables(name, directory, sites=sites, values=values, pages=pages, chunks=chunks)
         yield f'static constexpr unsigned rank_size = {_RANK.size};'
@@ -182,8 +203,9 @@ struct Args {
 };
 static Block advance(Machine&, unsigned);
 """
+        linkage = '' if linked else 'static '
         for body, number in functions.items():
-            yield f'static Block step{number}(Machine& m, unsigned pos) {{'
+            yield f'{linkage}Block step{number}(Machine& m, unsigned pos) {{'
             if 'args[' in body:
                 yield '  const Args args{site(pos).args};'
             if 'regs[' in body:
@@ -191,10 +213,20 @@ static Block advance(Machine&, unsigned);
             yield '  ' + body.strip().replace('\n', '\n  ')
             yield '}'
         mark('data')
-        yield 'static constexpr Block (*steps[])(Machine&, unsigned) = {'
-        for number in functions.values():
-            yield f'  step{number},'
-        yield '};'
+        if linked:
+            print(f'namespace {namespace} {{', file=step_unit)
+            for number in functions.values():
+                print(f'Block step{number}(Machine&, unsigned);', file=step_unit)
+            print('extern constexpr Block (*steps[])(Machine&, unsigned) = {', file=step_unit)
+            for number in functions.values():
+                print(f'  step{number},', file=step_unit)
+            print('};\n}', file=step_unit)
+            yield f'extern Block (*const steps[{len(functions)}])(Machine&, unsigned);'
+        else:
+            yield 'static constexpr Block (*steps[])(Machine&, unsigned) = {'
+            for number in functions.values():
+                yield f'  step{number},'
+            yield '};'
         mark('executable')
         yield """
 // A linear successor is linked only within the same admitted block.
@@ -228,14 +260,18 @@ static Block start(Machine& m) {
     const auto row = site(pos);
     if (base + row.offset != m.pc || !m.enter(m.pc, row.bytes, 1)) return nullptr;
     return steps[row.body](m, pos);
-}
-}} // namespace continuations
-
-"""
+}"""
+        yield f'}} // namespace {namespace}\n\n' if linked else '}} // namespace continuations\n\n'
         yield f'PS5_ARM_BLOCK void {name}(Machine& m) {{'
-        yield """
-    if (auto next = continuations::start(m)) {
-"""
+        if self.dispatch_stats:
+            # A completed scalar service replaces the remaining quantum.
+            # As in execute_resolved, subtract replenishment on both sides.
+            yield '    const auto before = m.left - m.replenished;'
+            yield f'    auto next = {namespace}::start(m);'
+            yield '    if (m.links) m.links->transfers.resume_steps += before - (m.left - m.replenished);'
+            yield '    if (next) {'
+        else:
+            yield f'\n    if (auto next = {namespace}::start(m)) {{\n'
         yield '        ' + native_region.tail('next', self.dispatch_stats)
         yield '    }\n}'
         mark('data')

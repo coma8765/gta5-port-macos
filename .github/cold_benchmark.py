@@ -125,6 +125,16 @@ def measure(build, source, env, lease, report):
     report['helper'] = preparation(cold.stderr, False)
     check(report['helper']['total_ms'] <= report['outer_ns'] / 1e6)
     receipt = json.loads((build / 'cold.json').read_bytes())
+    line, = [s for s in cold.stderr.splitlines() if s.startswith('ARM_PREBUILD ')]
+    helper = json.loads(line.partition(' ')[2])
+    images = [json.loads(s.partition(' ')[2]) for s in cold.stderr.splitlines()
+              if s.startswith('ARM_STATIC ')]
+    check(len(images) == 1 + helper.get('library_images', 0))
+    keys = ('decoded', 'lowered', 'capped', 'invalid', 'skipped', 'unsupported')
+    report['inventory'] = {k: sum(im[k] for im in images) for k in keys}
+    report['production'] = dict(receipt['production'], **{k: helper[k] for k in (
+        'discovery_ms', 'generation_ms', 'owner_ms', 'compile_cpu_limit', 'compile_workers',
+        'compile_budget_mib')})
     report.update(cold_stages.reconcile(start, stop, receipt['events']))
     save(build.parent / 'clock.json', dict(start_ns=start, stop_ns=stop, selected=selected))
     return cold.stdout, receipt

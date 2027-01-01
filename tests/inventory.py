@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
+from analyze_imports import names_for
 from inventory import export, inventory, probe, sha256
 from inventory_profile import BACKING, SERVICES, function, registry
 
@@ -98,6 +99,15 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual([e["name"] for e in entries], ["sceVideoOutOpen", None, None])
         self.assertEqual(entries[1]["flags"], ["unmatched_version"])
         self.assertFalse(any(e["callable"] for e in entries))
+
+    def test_reviewed_pad_label(self):
+        pad = function("libScePad", "hv1luiJrqQM")
+        entry, = scan(report((pad, None)))["registry"]
+        labels = names_for(TOOLS.parent, None, None, {pad.library})
+        self.assertEqual(labels.get((pad.library, pad.nid)), "scePadInit")
+        self.assertEqual(entry["name"], "scePadInit")
+        self.assertTrue((TOOLS.parent / entry["name_evidence"]).is_file())
+        self.assertFalse(entry["callable"])
 
     def test_pinned_counts(self):
         rows = list(BACKING.items()) + [(key, desc["trap"]) for key, desc in SERVICES]

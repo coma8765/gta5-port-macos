@@ -61,7 +61,7 @@ void exercise(cpu::Engine& engine) {
     auto create = [&](uint64_t arg, uint32_t error = 0, uint64_t target = output) {
         const auto old = read(target);
         cpu::Registers regs{.rdi = target, .rsi = attr, .rdx = text, .rcx = arg};
-        check(schedule.create(workers, attrs, regs, false, false, initial, errors) == error, "create result");
+        check(schedule.create(workers, attrs, regs, false, initial, errors) == error, "create result");
         const auto handle = read(target);
         if (!error) {
             check(issued.insert(handle).second && read(handle) == handle && read(handle - 16) == seed &&
@@ -103,7 +103,25 @@ void exercise(cpu::Engine& engine) {
     };
 
     std::array<uint64_t, ScopedWorkers::max_workers> handles{};
-    for (unsigned i = 0; i < handles.size(); ++i) handles[i] = create(i + 1);
+    // POSIX creation consumes the same attribute handle as the kernel setter.
+    auto mask = [&](uint64_t value) {
+        check(!attrs.dispatch_kernel(services::scoped_kernel_attr_nids[14], memory,
+                                     {.rdi = attr, .rsi = value}), "kernel affinity attribute");
+    };
+    auto verify_mask = [&](uint64_t handle, uint64_t expected) {
+        check(!kernel.dispatch(services::scoped_get_affinity, memory,
+                               {.rdi = handle, .rsi = result}) && read(result) == expected,
+              "wrong guest worker affinity");
+    };
+    handles[0] = create(1);
+    verify_mask(handles[0], services::FallbackKernel::clip_affinity(UINT64_MAX));
+    mask(0x203c);
+    handles[1] = create(2);
+    verify_mask(handles[1], 0x3c);
+    mask(0x2000);
+    create(3, 22);
+    mask(0x3c);
+    for (unsigned i = 2; i < handles.size(); ++i) handles[i] = create(i + 1);
     create(65, 35); // All slots runnable.
     try {
         join(handles[0]);
@@ -130,7 +148,9 @@ void exercise(cpu::Engine& engine) {
         const uint64_t size = detached ? 32768 : 16384;
         set(10, born_detached);
         set(2, size);
+        mask(detached ? 1 : 2);
         const auto next = create(i);
+        verify_mask(next, detached ? 1 : 2);
         const auto* owner = schedule.live_worker(next);
         Word word{};
         check(memory.read(old, word) == cpu::CopyResult::unmapped && join(old) == 3 &&

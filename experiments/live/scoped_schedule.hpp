@@ -139,8 +139,8 @@ public:
     // exits and consumed joins are eligible. A pending join owns its result
     // through wakeup, so even an exited joinable worker cannot be stolen.
     uint32_t create(ScopedWorkers& workers, const services::ScopedThreadAttrs& attrs,
-                    const cpu::Registers& regs, bool named, bool use_affinity,
-                    const ScopedCallbacks& initial, uint64_t errno_base) {
+                    const cpu::Registers& regs, bool named,
+                    const ScopedCallbacks& initial, uint64_t errno_base, unsigned* created_slot = nullptr) {
         auto candidate = contexts.end();
         if (workers.created >= ScopedWorkers::max_workers) {
             candidate = std::find_if(contexts.begin(), contexts.end(), [](const auto& item) {
@@ -150,7 +150,7 @@ public:
         }
         ScopedWorkers::Worker child{};
         uint64_t selected{};
-        auto error = workers.create_impl(attrs, regs, named, child, use_affinity ? &selected : nullptr,
+        auto error = workers.create_impl(attrs, regs, named, child, &selected,
                                           candidate == contexts.end() ? nullptr : &candidate->second.worker);
         if (error) return error;
         if (candidate == contexts.end()) {
@@ -163,6 +163,7 @@ public:
             start(child, initial, errno_base, selected);
             contexts.at(child.thread).error_slot = slot;
         }
+        if (created_slot) *created_slot = child.thread;
         return 0;
     }
     auto& select(const Event& event) {

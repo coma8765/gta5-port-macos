@@ -48,9 +48,13 @@ inline uint64_t scoped_nop(cpu::Engine& engine, const cpu::Registers& args,
     return scoped_append(engine, args, words, stack);
 }
 
+inline auto scoped_release_packet(cpu::Engine& engine, const cpu::Registers& args, ScopedStackBounds stack) {
+    check_scoped_stack(args.rsp, 48 + sizeof(uint32_t), stack);
+    return agc_release_words(engine, args);
+}
+
 inline uint64_t scoped_release_mem(cpu::Engine& engine, const cpu::Registers& args,
                                    ScopedStackBounds stack = {}) {
-    check_scoped_stack(args.rsp, 48 + sizeof(uint32_t), stack);
-    return scoped_append(engine, args, agc_release_words(engine, args), stack);
+    return scoped_append(engine, args, scoped_release_packet(engine, args, stack), stack);
 }
 }

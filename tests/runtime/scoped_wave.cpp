@@ -16,6 +16,19 @@ static auto no_access = [](auto...) { throw std::runtime_error("unexpected acces
 static U bits(float value) { return std::bit_cast<U>(value); }
 
 int main() {
+    // Indexed FORMAT_XYZW has one address VGPR, four data VGPRs,
+    // a four-SGPR descriptor and inline scalar offset zero.
+    const auto invalid_store=[](U header,U args) {
+        reject([&] { ScopedWave store(std::array<U,3>{header,args,0xbf810000}); });
+    };
+    invalid_store(0xe01c2001,0x80000100); // immediate displacement
+    invalid_store(0xe01c3000,0x80000100); // OFFEN
+    invalid_store(0xe01c2000,0x8000fd00); // fourth data register out of range
+    invalid_store(0xe01c2000,0x801f0100); // descriptor out of range
+    invalid_store(0xe01c2000,0x81000100); // nonzero scalar displacement
+    invalid_store(0xe01c2000,0x80800100); // reserved field
+    reject([] { ScopedWave store(std::array<U,1>{0xe01c2000}); });
+
     // The low half of VCC is zero, the high half is full. A VCCZ branch
     // must inspect both. The second conditional uses an independent SGPR pair.
     std::array<U,19> mask{

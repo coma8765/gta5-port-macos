@@ -15,6 +15,9 @@ inline constexpr std::array<std::string_view, 5> scoped_np_nids{
 };
 
 class ScopedNp {
+    static constexpr uint64_t web = 0x115, json = 0xe7;
+    // Keep only direct loads in checkpoints. CppWebApi imports Json2, so
+    // its dependency remains resident until the last web reference goes away.
     std::array<uint32_t, 4> loads{};
     std::map<uint64_t, uint64_t> contexts;
     uint64_t next = 1;
@@ -28,14 +31,16 @@ public:
         if (it == scoped_np_modules.end()) throw std::runtime_error("unsupported_sysmodule_id");
         return loads[it - scoped_np_modules.begin()];
     }
+    bool loaded(uint64_t id) const { return count(id) || (id == json && count(web)); }
     uint32_t unload(uint64_t id, bool has_json_values = false) {
         if (!count(id)) return 0x805a1001;
-        if (count(id) == 1 && ((id == 0x115 && !contexts.empty()) || (id == 0xe7 && has_json_values)))
+        const bool releases_json = (id == json && !count(web)) || (id == web && !count(json));
+        if (count(id) == 1 && ((id == web && !contexts.empty()) || (releases_json && has_json_values)))
             throw std::runtime_error("scoped_np_module_in_use");
         --loads[std::ranges::find(scoped_np_modules, id) - scoped_np_modules.begin()];
         return 0;
     }
-    bool json_loaded() const { return loads[2] != 0; }
+    bool json_loaded() const { return loaded(json); }
     uint32_t load(uint64_t id) {
         const auto it = std::ranges::find(scoped_np_modules, id);
         if (it == scoped_np_modules.end()) throw std::runtime_error("unsupported_sysmodule_id");

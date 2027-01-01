@@ -30,6 +30,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 
 namespace ps5::cpu::arm_native {
 using integer::mask;
@@ -103,6 +104,22 @@ struct Machine {
         if (trace) trace->record(start);
 #endif
     }
+
+#ifdef PS5_ARM_DISPATCH_STATS
+    // Count the committed edge at its source. Looking up the destination
+    // afterwards can include guard retries and service continuations.
+    void transfer(bool linked) {
+        if (!links) return;
+        if (linked) ++links->tails; // Preserve the unfiltered ARM_DISPATCH total.
+        if (pc == stop || pc == service) return;
+        if (linked) {
+            ++links->transfers.tails; // A compiled head cannot be an INT3.
+        } else {
+            if (const auto* code = memory.text(pc); code && *code == 0xcc) return;
+            ++links->transfers.dynamic;
+        }
+    }
+#endif
 
     // Cold split entries can consume a short budget one instruction at
     // a time. The full stop, service and cancellation guards still apply.
@@ -191,7 +208,7 @@ struct Machine {
 #ifdef PS5_ARM_WINDOW_REPLAY
         if (replay) return replay->access<Write>(windows, memory, addr, size);
 #endif
-        return windows.select(addr).access<Write>(memory, addr, size);
+        return windows.access<Write>(memory, addr, size);
     }
     // The owner publishes rights only for the opt-in, GPU-aware runtime.
     // Never use an immediate grant to construct a persistent window.
@@ -324,7 +341,7 @@ struct Machine {
 #ifdef PS5_ARM_WINDOW_REPLAY
             if (replay) {
                 replay->before_excluded<false>(windows, memory, addr, size);
-                return windows.select(addr).access<false>(memory, addr, size);
+                return windows.access<false>(memory, addr, size);
             }
 #endif
             return window<false>(addr, size);
@@ -364,9 +381,12 @@ struct Machine {
         r[4] += 8;
         pc = scalar->target;
         ++scalar->calls.completed;
-        replenished += scalar->quantum - left;
+        // Scoped execution reserves the final poll and spends the first
+        // charge of the new slice on C3. Neither INT3 nor C3 is native work.
+        const auto next = scalar->quantum - bool(scalar->calls.scoped);
+        replenished += next - left;
         scalar->closed += scalar->quantum - left + 1;
-        left = scalar->quantum;
+        left = next;
     }
 
     template<bool Write, bool BP>
@@ -474,49 +494,32 @@ struct Machine {
 #endif
         return p;
     }
-#ifdef PS5_ARM_MEMORY_SAMPLE
-    // Keep scalar payload instructions in identifiable symbols for PC
-    // attribution. A variable-width memcpy can escape to a shared helper.
-    PS5_MEMORY_BOUNDARY static uint64_t payload_load(const uint8_t* p, unsigned size) {
+    // Keep the width even when Clang outlines a checked access. Fixed-size
+    // copies also support unaligned operands. Sampling isolates just the copy.
+    template<unsigned Width>
+    PS5_MEMORY_BOUNDARY static uint64_t payload_load(const uint8_t* p) {
+        static_assert(Width == 1 || Width == 2 || Width == 4 || Width == 8);
         uint64_t value{};
-        switch (size) {
-        case 1: std::memcpy(&value, p, 1); break;
-        case 2: std::memcpy(&value, p, 2); break;
-        case 4: std::memcpy(&value, p, 4); break;
-        case 8: std::memcpy(&value, p, 8); break;
-        default: std::memcpy(&value, p, size);
-        }
+        std::memcpy(&value, p, Width);
         return value;
     }
-    PS5_MEMORY_BOUNDARY static void payload_store(uint8_t* p, unsigned size, uint64_t value) {
-        switch (size) {
-        case 1: std::memcpy(p, &value, 1); break;
-        case 2: std::memcpy(p, &value, 2); break;
-        case 4: std::memcpy(p, &value, 4); break;
-        case 8: std::memcpy(p, &value, 8); break;
-        default: std::memcpy(p, &value, size);
-        }
+    template<unsigned Width>
+    PS5_MEMORY_BOUNDARY static void payload_store(uint8_t* p, uint64_t value) {
+        static_assert(Width == 1 || Width == 2 || Width == 4 || Width == 8);
+        std::memcpy(p, &value, Width);
     }
-#endif
-    bool read(auto addr, unsigned size, uint64_t& value) const {
-        auto* p = ram<false>(addr, size);
+    template<unsigned Width>
+    bool read(auto addr, uint64_t& value) const {
+        auto* p = ram<false>(addr, Width);
         if (!p) return false;
-#ifdef PS5_ARM_MEMORY_SAMPLE
-        value = payload_load(p, size);
-#else
-        value = 0;
-        std::memcpy(&value, p, size);
-#endif
+        value = payload_load<Width>(p);
         return true;
     }
-    bool write(auto addr, unsigned size, uint64_t value) const {
-        auto* p = ram<true>(addr, size);
+    template<unsigned Width>
+    bool write(auto addr, uint64_t value) const {
+        auto* p = ram<true>(addr, Width);
         if (!p) return false;
-#ifdef PS5_ARM_MEMORY_SAMPLE
-        payload_store(p, size, value);
-#else
-        std::memcpy(p, &value, size);
-#endif
+        payload_store<Width>(p, value);
         return true;
     }
     // read() zero-extended the scalar. The graph owns the sticky dirty bit.
@@ -526,23 +529,29 @@ struct Machine {
         std::memset(high + 16 * dst, 0, 16);
     }
     // Only VMOVSS/SD loads and scalar or low-half stores reach here.
-    template<unsigned Width>
+    template<unsigned Width, bool Full = true>
     bool load_vec(auto addr, unsigned dst) {
-        return load_vec<Width>(modified, addr, dst);
+        return load_vec<Width, Full>(modified, addr, dst);
     }
-    template<unsigned Width>
+    template<unsigned Width, bool Full = true>
     bool load_vec(uint16_t& dirty, auto addr, unsigned dst) {
         static_assert(Width == 4 || Width == 8);
         uint64_t value;
-        if (!read(addr, Width, value)) return false;
-        publish_scalar(dst, value);
-        dirty |= 1u << dst;
+        if (!read<Width>(addr, value)) return false;
+        if constexpr (Full) {
+            publish_scalar(dst, value);
+            dirty |= 1u << dst;
+        } else {
+            // An earlier successful scalar load already dirtied this register
+            // and cleared bits 255:64. Always replace 63:32, even for VMOVSS.
+            std::memcpy(xmm + 16 * dst, &value, sizeof(value));
+        }
         return true;
     }
     template<unsigned Width>
     bool store_vec(auto addr, unsigned src) const {
         static_assert(Width == 4 || Width == 8);
-        return write(addr, Width, fp::lane<Width>(*this, src, 0));
+        return write<Width>(addr, fp::lane<Width>(*this, src, 0));
     }
     uint64_t logic(uint64_t value, unsigned bits) {
         return integer::logic(flags, value, bits);
@@ -580,6 +589,11 @@ static constexpr Program programs[] = {{spans, entries,
     owner_descriptor(PS5_ARM_PROGRAM_ABI, PS5_ARM_GENERATOR_VERSION, PS5_ARM_IMAGE_RANGE, PS5_ARM_IMAGE_SHA256)
 #ifdef PS5_ARM_LIBRARY_IMAGES
     , {}, library_images
+#elif defined(PS5_ARM_CALLBACKS)
+    , {}, {}
+#endif
+#ifdef PS5_ARM_CALLBACKS
+    , callbacks
 #endif
 #elif defined(PS5_ARM_DATA_OFFSETS)
     {.ownership=Ownership::standalone}
@@ -792,6 +806,11 @@ void Dispatcher::report_fallbacks(uint64_t frame) {
                  dispatch.outer, dispatch.entries, checked, dispatch.retries, empty, dispatch.reference);
     std::fprintf(stderr, "ARM_DISPATCH_TRACE %llu %s\n", frame,
                  dispatch.events.empty() ? "-" : dispatch.events.c_str());
+    auto& t = links.transfers;
+    std::fprintf(stderr, "ARM_TRANSFERS %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+                 frame, t.graph_local, t.fused_local, t.tails, t.dynamic, t.budget, t.refusals,
+                 t.graph_entries, t.graph_charges, t.resume_steps);
+    t = {};
     links.local = links.tails = links.lookup_hits = links.lookup_misses = 0;
     dispatch.outer = dispatch.entries = dispatch.retries = dispatch.reference = 0;
     dispatch.events.clear();
@@ -855,7 +874,8 @@ bool Program::compatible() const {
         code.empty() || hints.size() > 4096) return false;
     // The loader bounds the dependency graph to 127 libraries. Local
     // module order need not be address order.
-    if (libraries.size() > 127 || (!libraries.empty() && descriptor.ownership != Ownership::owner))
+    if (libraries.size() > 127 || ((!libraries.empty() || !callbacks.empty()) &&
+            descriptor.ownership != Ownership::owner))
         return false;
     for (size_t i = 0; i < libraries.size(); ++i) {
         const auto& image = libraries[i];
@@ -864,6 +884,20 @@ bool Program::compatible() const {
             return image.base < other.base + other.size && other.base < image.base + image.size;
         };
         if (overlaps(descriptor.image) || std::ranges::any_of(libraries.first(i), overlaps)) return false;
+    }
+    for (size_t i = 0; i < callbacks.size(); ++i) {
+        using Kind = Callback::Kind;
+        const auto& c = callbacks[i];
+        auto key = [](const Callback& row) { return std::tie(row.image, row.offset, row.kind); };
+        if (c.image > libraries.size() || c.kind > Kind::thread_create ||
+            (i && key(callbacks[i-1]) >= key(c))) return false;
+        const auto& image = c.image ? libraries[c.image-1] : descriptor.image;
+        if (c.offset >= image.size) return false;
+        if (c.entry != Callback::no_entry &&
+            (c.entry >= code.size() || code[c.entry].pc != image.base + c.offset || !code[c.entry].run))
+            return false;
+        if (c.unsigned_key && ((c.kind != Kind::qsort && c.kind != Kind::bsearch) ||
+                              (c.unsigned_key != 2 && c.unsigned_key != 4))) return false;
     }
     auto covered = [](std::span<const Span> spans, std::span<const Entry> entries) {
         uint64_t end = 0;
@@ -957,6 +991,38 @@ bool Dispatcher::validate_generation(FexMemory& memory) {
     return selected != nullptr;
 }
 
+CallbackProof Dispatcher::callback(const FexMemory& memory, CallbackTarget target) const {
+    using Status = CallbackProof::Status;
+    if (!admitted || admitted->descriptor.ownership != Ownership::owner) return {};
+    // Only normal owner admission can renew the digest and bridge checks.
+    if (selected != admitted || !owner_generation || owner_generation != memory.text_epoch())
+        return {Status::stale};
+
+    auto matches = [&](const Image& image) {
+        return image.base == target.base && image.size == target.size;
+    };
+    uint16_t image = 0;
+    if (!matches(admitted->descriptor.image)) {
+        auto libraries = admitted->libraries;
+        auto it = std::ranges::find_if(libraries, matches);
+        if (it == libraries.end()) return {Status::wrong_image};
+        image = 1 + (it - libraries.begin());
+    }
+    const auto offset = target.pc - target.base;
+    if (offset >= target.size) return {Status::wrong_image};
+    auto rows = admitted->callbacks;
+    auto it = std::ranges::lower_bound(rows, std::pair{image, uint32_t(offset)}, {},
+        [](const Callback& c) { return std::pair{c.image, c.offset}; });
+    bool found = false;
+    for (; it != rows.end() && it->image == image && it->offset == offset; ++it) {
+        found = true;
+        if (it->kind != target.kind) continue;
+        if (it->unsigned_key) return {Status::proven, it->unsigned_key};
+        return {Status::unsupported};
+    }
+    return {found ? Status::wrong_abi : Status::absent};
+}
+
 bool Dispatcher::admit(FexMemory& memory) {
     if (owner_generation == memory.text_epoch()) return true;
     // A changed registry selection needs its own bounded startup. Only
@@ -1020,10 +1086,10 @@ Exit Dispatcher::run(Bank& bank, FexMemory& memory, uint64_t stop, uint64_t serv
             if (bank.fp_enabled) bank.mxcsr = status;
             bank.dirty |= modified;
             if (scalar) {
-                // A compiled INT3 closes this slice. Its checked RET is
-                // charged by Session, then the caller gets a new slice.
+                // DT-init charges RET in a separate dispatch. Scoped
+                // execution pays both the trap and RET here.
                 bank.left += scalar->closed - closed;
-                bank.left -= scalar->calls.completed - completed;
+                bank.left -= (scalar->calls.completed - completed) * (scalar->calls.scoped ? 2 : 1);
             }
             bank.left -= retired;
         }
@@ -1146,10 +1212,10 @@ uint64_t Dispatcher::execute_resolved(Block b, FexMemory& memory, uint64_t* regs
     if (m.links) {
         dispatch.entries += retired != 0;
         if (scalar && scalar->calls.pending_ret) exit = "stop";
-        else if (m.refused) exit = "refused";
+        else if (m.refused) { ++links.transfers.refusals; exit = "refused"; }
         else if (m.pc == stop) exit = "stop";
         else if (m.pc == service) exit = "service";
-        else if (!m.left) exit = "budget";
+        else if (!m.left) { ++links.transfers.budget; exit = "budget"; }
         else if (std::atomic_ref(cancel).load(std::memory_order_relaxed)) exit = "cancel";
         else exit = b ? "guard" : "unknown";
     }

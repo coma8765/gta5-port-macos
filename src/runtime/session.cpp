@@ -242,6 +242,26 @@ void ThreadWaits::pause(unsigned thread) {
 
 std::span<const unsigned> ThreadWaits::runnable_threads() const { return session.runnable; }
 
+void ThreadWaits::start_interrupt(unsigned thread, uint64_t sp) {
+    interrupted.emplace(thread, Interrupted{sp});
+    session.enqueue(thread);
+}
+
+void ThreadWaits::finish_interrupt(unsigned thread) {
+    const auto it = std::ranges::find_if(sleeping, [&](const Pending& p) {
+        return p.event.thread == thread && original(p);
+    });
+    if (it == sleeping.end()) throw std::runtime_error("missing_interrupted_wait");
+    pause(thread);
+    // Only an actual wake permits the saved service to return. Its caller
+    // and arguments go through the normal retry and validation path.
+    if (interrupted.at(thread).notified) {
+        waiting.push_back(std::move(*it));
+        sleeping.erase(it);
+    }
+    interrupted.erase(thread);
+}
+
 ThreadWaits::Pending ThreadWaits::resume_front() {
     auto pending = std::move(waiting.front());
     waiting.pop_front();
@@ -261,6 +281,20 @@ bool ThreadWaits::delay(const Event& event, uint64_t caller, uint64_t micros) {
     return true;
 }
 Event ThreadWaits::resume_timer() {
+    if (!address_timers.empty() && address_timers.begin()->first == first_timer()) {
+        const auto id = address_timers.begin()->second;
+        const auto it = std::ranges::find_if(sleeping, [&](const Pending& p) {
+            return p.event.thread == id && !original(p);
+        });
+        if (it == sleeping.end()) throw std::runtime_error("missing_timed_address_wait");
+        auto pending = std::move(*it);
+        sleeping.erase(it);
+        address_timers.erase(address_timers.begin());
+        session.enqueue(id);
+        saved_caller = pending.caller;
+        address_expired = true;
+        return std::move(pending.event);
+    }
     const auto first = timers.begin();
     auto pending = std::move(first->second);
     timers.erase(first);
@@ -269,25 +303,30 @@ Event ThreadWaits::resume_timer() {
     return std::move(pending.event);
 }
 
-Event ThreadWaits::next_impl(std::span<const Trap> traps, ServiceIndex* index) {
+Event ThreadWaits::next_impl(std::span<const Trap> traps, ServiceIndex* index,
+                             cpu::NativeScalarService* scoped) {
+    address_expired = false;
     for (;;) {
         if (session.cancelled()) throw std::runtime_error("cancelled");
-        if (timers.empty()) break;
+        if (!has_timer()) break;
         const auto now = Clock::now();
         if (now >= session.current_deadline()) throw std::runtime_error("deadline");
-        const auto first = timers.begin();
-        if (first->first <= services::GuestClock::steady_at(now)) return resume_timer();
+        const auto first = first_timer();
+        if (first <= services::GuestClock::steady_at(now)) return resume_timer();
         if (retries || session.has_runnable()) break;
         // Timers use guest time. Cancellation polling and execution limits
         // stay on the host clock, including when every worker is asleep.
-        const auto wake = services::GuestClock::host_deadline(first->first);
+        const auto wake = services::GuestClock::host_deadline(first);
         std::this_thread::sleep_until(std::min({wake, session.current_deadline(),
                                                 now + std::chrono::milliseconds(10)}));
     }
     saved_caller.reset();
     if (!retries) {
         if (!session.has_runnable()) throw std::runtime_error("scoped_workers_blocked");
-        return session.dispatch_impl(traps, 0, nullptr, index, nullptr, timers.empty() ? nullptr : this);
+        // An ordinary completion can wake or retry a pending import.
+        if (handoff_child || !waiting.empty() || !sleeping.empty() || !queue_waits.empty() || has_timer())
+            scoped = nullptr;
+        return session.dispatch_impl(traps, 0, nullptr, index, nullptr, has_timer() ? this : nullptr, scoped);
     }
     --retries;
     auto pending = resume_front();
@@ -318,7 +357,8 @@ Event Session::dispatch(std::span<const Trap> allowed, uint64_t stop, const Even
 }
 
 Event Session::dispatch_impl(std::span<const Trap> allowed, uint64_t stop, const Event* checked_return,
-                             ServiceIndex* index, [[maybe_unused]] NativeScalarCalls* scalar, ThreadWaits* timed) {
+                             ServiceIndex* index, [[maybe_unused]] NativeScalarCalls* scalar, ThreadWaits* timed,
+                             [[maybe_unused]] cpu::NativeScalarService* scoped) {
 #ifdef PS5_ARM_OUTER_CLOCK
     OuterClock::Scope dispatch_scope(OuterClock::dispatch, checked_return
         ? OuterClock::Kind::checked : OuterClock::Kind::regular);
@@ -330,6 +370,9 @@ Event Session::dispatch_impl(std::span<const Trap> allowed, uint64_t stop, const
     if (scalar && (checked_return || !fast_service_ret || runnable.size() != 1 ||
                    !trace_counts.empty() || scalar_trace || scoped_slice_sequence))
         scalar = nullptr;
+    if (scoped && (!scoped->scoped || runnable.size() != 1 || !trace_counts.empty() ||
+                   scalar_trace || scoped_slice_sequence || worker_evidence))
+        scoped = nullptr;
 #endif
     for (;;) {
         auto thread = runnable[next];
@@ -343,7 +386,7 @@ Event Session::dispatch_impl(std::span<const Trap> allowed, uint64_t stop, const
         }
         // Only cooperative dispatch can deliver a pending import. Recheck
         // after budget exits before charging or rotating another quantum.
-        if (timed && timed->timers.begin()->first <= services::GuestClock::steady_now())
+        if (timed && timed->first_timer() <= services::GuestClock::steady_now())
             return timed->resume_timer();
         ++elapsed;
         if (previous && *previous != thread) ++changes;
@@ -361,6 +404,14 @@ Event Session::dispatch_impl(std::span<const Trap> allowed, uint64_t stop, const
         auto exit = [&] {
             if (fast) return std::move(*fast);
 #ifdef PS5_ARM_NATIVE_SERVICES
+            if (scoped) {
+                // The scoped C3 and caller share one quantum. Reserve that
+                // quantum before allowing any irreversible provider effect.
+                scoped->max_calls = std::min<uint64_t>(scoped->max_calls, max_ticks - elapsed);
+                if (scoped->max_calls)
+                    if (auto* native = cpu::native_service_text(engine))
+                        return native->run_with_scalar(thread, quantum, deadline, stop, *scoped);
+            }
             if (scalar) {
                 auto& request = scalar->request;
                 // Each trap ends its quantum. Reserve both the checked RET and
@@ -376,6 +427,7 @@ Event Session::dispatch_impl(std::span<const Trap> allowed, uint64_t stop, const
         if (measured_engine_time) {
             const auto finished = Clock::now();
             *measured_engine_time += finished - started;
+            if (engine_interval) engine_interval(thread, finished - started);
 #ifdef PS5_ARM_OUTER_CLOCK
             engine_scope.finish(OuterClock::ns(finished), fast.has_value());
 #endif
@@ -384,6 +436,15 @@ Event Session::dispatch_impl(std::span<const Trap> allowed, uint64_t stop, const
         last_state = exit.state;
         if (fast) ++fast_service_returns;
 #ifdef PS5_ARM_NATIVE_SERVICES
+        if (scoped) {
+            if (scoped->completed + bool(scoped->pending_ret) > scoped->max_calls)
+                throw std::logic_error("invalid_scalar_budget");
+            elapsed += scoped->completed;
+            // The provider committed before the return check failed. Let
+            // the owner finish validation at C3 even on deadline expiry.
+            if (scoped->pending_ret) return {thread, std::move(exit)};
+            scoped = nullptr; // never replay a receipt on a budget retry
+        }
         if (scalar && (scalar->request.completed || scalar->request.pending_ret)) {
             const auto& request = scalar->request;
             if (request.completed > request.max_calls ||

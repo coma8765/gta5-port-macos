@@ -44,7 +44,7 @@ def lower(i, operand=None):
 
     def word(a, scalar=False, lane=0):
         if a.type == X86_OP_MEM:
-            vex.body.append(f'uint64_t v; if (!m.read({mem(a)}, 4, v)) return;')
+            vex.body.append(f'uint64_t v; if (!m.read<4>({mem(a)}, v)) return;')
             return 'uint32_t(v)'
         if scalar:
             require(a.type == X86_OP_REG and a.size == 4)
@@ -53,7 +53,7 @@ def lower(i, operand=None):
 
     def qword(a, scalar=False):
         if a.type == X86_OP_MEM:
-            vex.body.append(f'uint64_t v; if (!m.read({mem(a, 8)}, 8, v)) return;')
+            vex.body.append(f'uint64_t v; if (!m.read<8>({mem(a, 8)}, v)) return;')
             return 'v'
         if scalar:
             require(a.type == X86_OP_REG and a.size == 8)

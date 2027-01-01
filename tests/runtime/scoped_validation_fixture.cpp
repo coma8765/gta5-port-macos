@@ -12,6 +12,9 @@ using scoped_fixture::Elf;
 
 enum class Plugin { guest, other, importer, support, platform, dialogs, network };
 constexpr uint32_t support_log = 0x4120;
+bool scalar_mode(std::string_view mode) {
+    return mode == "scalar-ready" || mode == "scalar-mixed" || mode == "scalar-refused";
+}
 bool lookup_mode(std::string_view mode) {
     return mode == "lookup-optional" || mode == "lookup-required";
 }
@@ -97,6 +100,9 @@ Elf plugin(Plugin kind = Plugin::guest) {
         elf.put(pc, 0x800000u + support_log);
         pc += 4;
     };
+    // A module may tail-call a non-null entry override. Never pass the
+    // loader's argument buffer as a function in the third register.
+    if (kind == Plugin::guest) emit({0x48, 0x85, 0xd2, 0x74, 2, 0xff, 0xe2}); // test rdx,rdx; jz +2; jmp rdx
     // Nested guest export or kernel service, before publication.
     emit({0x56, 0xff, 0x15});
     elf.put(pc, int32_t(0x4020 - pc - 4));
@@ -140,7 +146,7 @@ Elf plugin(Plugin kind = Plugin::guest) {
 }
 
 // The loader places both PRXs in this transitive eboot -> outer -> inner chain.
-Elf dependency(bool outer) {
+Elf dependency(bool outer, bool heap = false) {
     Elf elf(0xfe18);
     constexpr uint64_t function = 0x1100, init = 0x1200, array_init = 0x1240;
     constexpr uint64_t state = 0x4100, array = 0x4200, index = 0x4300;
@@ -185,7 +191,7 @@ Elf dependency(bool outer) {
             elf.put(0x9008 + (id - 1) * 24, ((id + 1) << 32) | 7);
         };
         request(1, "inner", "AccessInner#B#B");
-        request(2, "libc", "8G2LB+A3rzg#C#C");
+        request(2, "libc", heap ? "gQX+4GDQjpM#C#C" : "8G2LB+A3rzg#C#C");
         request(3, "libkernel", "vNe1w4diLCs#D#D");
         // A selected defaults service displaces outer's first RX page.
         request(4, "libSceAgc", "2JtWUUiYBXs#E#E");
@@ -204,12 +210,18 @@ Elf dependency(bool outer) {
         emit({0x53});
         rip({0x48, 0x8d, 0x3d}, index);
         rip({0xff, 0x15}, 0x4010); // resolve outer TLS before the main CRT
+        if (heap) {
+            emit({0xbf, 4, 0, 0, 0});
+            rip({0xff, 0x15}, 0x4008); // malloc before main CRT
+            emit({0x8b, 0x00}); // read the initialized word through the returned pointer
+            rip({0x89, 0x05}, state);
+        }
         rip({0xff, 0x15}, 0x4000);
         rip({0x01, 0x05}, state); // add [state],eax
         emit({0x5b, 0x31, 0xc0, 0xc3});
         pc = function;
         emit({0x53, 0x31, 0xff});
-        rip({0xff, 0x15}, 0x4008); // atexit(nullptr) from a PRX
+        if (!heap) rip({0xff, 0x15}, 0x4008); // atexit(nullptr) from a PRX
         rip({0x48, 0x8d, 0x3d}, index);
         rip({0xff, 0x15}, 0x4010); // __tls_get_addr
         emit({0x48, 0x8b, 0x10, 0x48, 0x8b, 0x48, 8, 0x5b}); // rdx=tdata, rcx=tbss
@@ -241,8 +253,12 @@ Elf app(uint32_t iterations, std::string_view mode) {
     constexpr uint64_t entry = 0x1100, init = 0x1200;
     Elf elf(0xfe10);
     elf.put(24, entry);
-    elf.segment(1, 5, 0x1000, 4096, 4096);
-    elf.segment(1, 6, 0x4000, 4096, 4096);
+    const bool search_guards = mode == "search-guards";
+    const bool search_proof = mode == "search-proof", search_effects = mode == "search-effects";
+    const auto rx = scalar_mode(mode) ? 8192 : 4096; // checked RET requires executable lookahead
+    elf.segment(1, 5, 0x1000, rx, rx);
+    const auto data_size = search_proof || search_effects ? 8192 : 4096;
+    elf.segment(1, 6, 0x4000, data_size, data_size);
     elf.segment(1, 4, 0x7000, 0x4000, 0x4000);
 
     uint32_t name = 1;
@@ -280,9 +296,12 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto symbol = plugins ? import(6, "LwG8g3niqwA", true) : 0;
     const auto stop = plugins ? import(7, "QKd0qM58Qes", true) : 0;
     const bool archive = mode == "archive";
-    const bool dependencies = mode == "dependencies";
+    const bool heap = mode == "heap-dependency";
+    const bool reopen = mode == "reopen-dependency";
+    const bool dependencies = mode == "dependencies" || heap || reopen;
     const bool tls = mode == "tls" || dependencies;
-    const bool recycle = mode == "recycle" || mode == "tls";
+    const bool address_wait = mode == "address-wait";
+    const bool recycle = mode == "recycle" || mode == "tls" || address_wait;
     const auto join = recycle ? import(5, "onNY9Byn-W8", true) : 0;
     const auto access = dependencies ? bind(5, "AccessOuter#E#C") : 0;
     const auto tls_get_addr = tls ? import(6, "vNe1w4diLCs", true) : 0;
@@ -301,7 +320,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const bool continuation = reject || (graphics && iterations == 2);
     const auto finish = continuation ? import(11, "onNY9Byn-W8", true) : 0;
     const bool core = mode == "core";
-    const auto once = core ? import(5, "DiGVep5yB5w") : 0;
+    const bool once_targets = mode == "once-targets";
+    const auto once = core || once_targets ? import(5, "DiGVep5yB5w") : 0;
     const auto exception = core ? import(6, "cfAXurvfl5o") : 0;
     const auto retain = core ? import(7, "PsrRUg671K0") : 0;
     const auto drop = core ? import(8, "MQFPAqQPt1s") : 0;
@@ -312,7 +332,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto divide = core ? import(13, "802pFCwC9w0") : 0;
     const bool platform = mode == "platform", offline = mode == "offline", dialogs = mode == "dialogs";
     const bool network = mode == "net-plugin", pathless = mode == "pathless-offline";
-    auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
+    auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u :
+                 archive || clock || tls ? 6u : recycle || once_targets ? 5u : 4u;
     std::array<uint64_t, 6> auxiliary{};
     if (multi) {
         slots = 8;
@@ -320,6 +341,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
                      bind(++slots, "vieBRwlh1Lw#E#C"), bind(++slots, "6UzEidRZwkg#F#D"),
                      bind(++slots, "+T8Xo6LtFJI#F#D"), bind(++slots, "HF3YllT3mXU#F#D")};
     }
+    const auto cosine = scalar_mode(mode) ? import(++slots, "-P6FNMzk2Kc") : 0;
     const auto fatal = mode == "lookup-required" ? import(++slots, "L1SBTkC+Cvw") : 0;
     std::array<uint64_t, 4> libc_threads{};
     if (libc_mode(mode)) {
@@ -418,6 +440,19 @@ Elf app(uint32_t iterations, std::string_view mode) {
         plugin_load = import(++slots, "wzvqT4UqKX8", true);
         plugin_stop = import(++slots, "QKd0qM58Qes", true);
     }
+    const auto umtx = address_wait ? import(++slots, "04AjkP0jO9U", true) : 0;
+    const auto resolve = reopen ? import(++slots, "LwG8g3niqwA", true) : 0;
+    if (reopen) {
+        plugin_load = import(++slots, "wzvqT4UqKX8", true);
+        plugin_stop = import(++slots, "QKd0qM58Qes", true);
+    }
+    const bool proof = mode == "sort-proof";
+    const bool dispatch = mode == "sort-hit" || mode == "sort-miss" || mode == "sort-mixed";
+    const bool sort = dispatch || proof || mode == "sort-native" || mode == "sort-effects";
+    const auto qsort = sort ? import(++slots, "AEJdIVZTEmo") : 0;
+    const auto kernel_clock = mode == "kernel-clock" ? import(++slots, "lLMT9vJAck0", true) : 0;
+    const auto tail = mode == "search-tail" ? import(++slots, "Ovb2dSJOAuE") : 0;
+    const auto bsearch = mode == "search" || search_proof || search_effects || search_guards || tail ? import(++slots, "NesIgTmfF0Q") : 0;
     elf.put(0x7804, slots + 1);
     if (core) tags.insert(tags.end(), {0x61000049, (0x40001ull << 32) + text("libScePosix")});
     if (dependencies) {
@@ -432,7 +467,33 @@ Elf app(uint32_t iterations, std::string_view mode) {
         elf.put(tls_index + 8, 8ull);
         elf.put(0x8800, tls_index);
         elf.put(0x8808, 16ull); // R_X86_64_DTPMOD64 supplies the module ID
-        tags.insert(tags.end(), {7, 0x8800, 8, 24, 9, 24});
+        uint64_t next = 0x8800 + 24;
+        if (heap) {
+            // A process replacement table. The initializer publishes the
+            // address of its call count, malloc returns that address.
+            constexpr uint64_t params = 0x4600, lib = 0x4700, api = 0x4800, ops = 0x4900;
+            elf.segment(0x61000001, 4, params, 0x60, 0x60);
+            elf.put(params, 0x60ull);
+            elf.put(params + 8, 0x54942524full);
+            elf.put(lib, 0xa0ull);
+            elf.put(lib + 8, 0x10000000dull);
+            elf.put(api, 0x78ull);
+            elf.put(api + 8, 2ull);
+            elf.put(ops, 0xc0ull);
+            elf.put(ops + 8, 3ull);
+            auto pointer = [&](uint64_t slot, uint64_t target) {
+                elf.put(next, std::array<uint64_t, 3>{slot, 8, target});
+                next += 24;
+            };
+            pointer(params + 0x38, lib);
+            pointer(lib + 0x30, api);
+            pointer(lib + 0x38, ops);
+            for (unsigned i = 0; i < 12; ++i) {
+                pointer(api + 16 + 8 * i, i == 0 ? 0x1500 : i == 2 ? 0x1520 : init);
+                pointer(ops + 16 + 8 * i, init);
+            }
+        }
+        tags.insert(tags.end(), {7, 0x8800, 8, next - 0x8800, 9, 24});
     }
     if (agc_session) {
         const auto agc = text("libSceAgc"), driver = text("libSceAgcDriver");
@@ -470,6 +531,33 @@ Elf app(uint32_t iterations, std::string_view mode) {
     call(on_exit);
     call(init);
     elf.bytes[init] = 0xc3;
+
+    if (cosine) {
+        // Keep the instruction stream and call site identical. Alternate
+        // cosf(+0) and cosf(+inf) in the mixed control. Check every result,
+        // untouched EAX and sticky guest errno before the terminal marker.
+        const bool mixed = mode == "scalar-mixed", refused = mode == "scalar-refused";
+        auto imm = [&](uint32_t x) { elf.put(pc, x); pc += 4; };
+        constexpr uint32_t infinity = 0x7f800000, one = 0x3f800000, indefinite = 0xffc00000;
+        emit({0xb8}); imm(91); // eax
+        emit({0xb9}); imm(refused ? infinity : 0); // ecx
+        emit({0xba}); imm(refused ? indefinite : one); // edx
+        emit({0xbe}); imm(iterations); // esi
+        emit({0xbb}); imm(0x61003000); // scoped main errno
+        emit({0xc7,0x03}); imm(17);
+        const auto loop = pc;
+        emit({0xc5,0xf9,0x6e,0xc1}); // vmovd xmm0,ecx
+        call(cosine);
+        emit({0xc5,0xf9,0x7e,0xc7, 0x39,0xd7, 0x74,1,0xcc}); // vmovd edi,xmm0; cmp edi,edx
+        emit({0x83,0xf8,91, 0x74,1,0xcc});
+        emit({0x81,0xf1}); imm(mixed ? infinity : 0);
+        emit({0x81,0xf2}); imm(mixed ? indefinite ^ one : 0);
+        emit({0xff,0xce, 0x0f,0x85}); displacement(loop);
+        emit({0x83,0x3b,uint8_t(refused || (mixed && iterations > 1) ? 33 : 17), 0x74,1,0xcc});
+        call(missing);
+        emit({0xc3});
+        return elf;
+    }
 
     auto plugin_args = [&](uint64_t log, uint64_t result) {
         emit({0xbe,4,0,0,0, 0x48,0x8d,0x15}); displacement(log); // size and args
@@ -759,6 +847,240 @@ Elf app(uint32_t iterations, std::string_view mode) {
         return elf;
     }
 
+    if (kernel_clock) {
+        constexpr uint64_t result = 0x4100;
+        elf.put(result + 8, UINT64_MAX);
+        for (uint8_t id : {15, 3}) {
+            emit({0xbf,id,0,0,0, 0x48,0x8d,0x35}); displacement(result);
+            call(kernel_clock);
+        }
+        emit({0x89,0xc7, 0x48,0x8b,0x35}); displacement(result + 8); // errno return and nanoseconds
+        call(missing);
+        emit({0xc3});
+        return elf;
+    }
+    if (search_guards) {
+        // Exact proof, but aliasing, short stride and an unbacked final
+        // record must all decline. Only the middle record is ever touched.
+        constexpr uint64_t key = 0x4120, compare = 0x1800;
+        elf.put(key, 5u);
+        elf.put(0x4ffc, 5u);
+        auto probe = [&](uint64_t k, uint64_t base, uint8_t n, uint8_t stride) {
+            emit({0x48,0x8d,0x3d}); displacement(k);
+            emit({0x48,0x8d,0x35}); displacement(base);
+            emit({0xba,n,0,0,0, 0xb9,stride,0,0,0, 0x4c,0x8d,0x05}); displacement(compare);
+            call(bsearch);
+            if (n) emit({0x48,0x39,0xf0}); // RAX == final RSI
+            else emit({0x48,0x85,0xc0});
+            emit({0x74,1,0xcc});
+        };
+        probe(key, key, 0, 4);
+        probe(key, key, 1, 4);
+        probe(key, 0x4ffc, 1, 2);
+        probe(key, 0x4ff8, 3, 4);
+        call(missing);
+        emit({0xc3});
+        pc = compare;
+        emit({0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3});
+        return elf;
+    }
+    if (search_proof || search_effects) {
+        // Stride seven, with the middle dword split across two pages.
+        constexpr uint64_t base = 0x5000 - 2 - 3 * 7, key = 0x4141, compare = 0x1800;
+        constexpr uint64_t count = 0x4160, expected = 0x4180;
+        unsigned index = 0;
+        for (auto v : {1u,2u,5u,5u,5u,9u,UINT32_MAX}) {
+            elf.put(base + index * 7, v);
+            elf.put(base + index * 7 + 4, uint8_t(index + 1));
+            ++index;
+        }
+        index = 0;
+        for (auto i : {0, 3,1,0, 3,5,6, 3, 3,5,4}) elf.put(expected + 4 * index++, 7 * i);
+        emit({0xe9}); displacement(0x1500);
+        pc = 0x1500;
+        emit({0x48,0x89,0xe3, 0x41,0xbc}); // save rsp, loop in r12d
+        elf.put(pc, iterations); pc += 4;
+        const auto repeat = pc;
+        emit({0x31,0xc0, 0x89,0x05}); displacement(count);
+        auto probe = [&](uint32_t value, uint8_t n, unsigned last, bool hit) {
+            emit({0xb8}); elf.put(pc, value); pc += 4;
+            emit({0x89,0x05}); displacement(key);
+            emit({0x48,0x8d,0x3d}); displacement(key);
+            emit({0x48,0x8d,0x35}); displacement(base);
+            emit({0xba,n,0,0,0, 0xb9,7,0,0,0, 0x4c,0x8d,0x05}); displacement(compare);
+            call(bsearch);
+            emit({0x48,0x39,0xdc,0x74,1,0xcc}); // rsp
+            emit({0x48,0x8d,0x15}); displacement(base + last * 7);
+            emit({0x48,0x39,0xd6,0x74,1,0xcc}); // final rsi
+            if (hit) emit({0x48,0x39,0xd0});
+            else emit({0x48,0x85,0xc0});
+            emit({0x74,1,0xcc});
+            emit({0x48,0x39,0x7c,0x24,0xe0,0x74,1,0xcc}); // saved key
+            emit({0x48,0x39,0x74,0x24,0xe8,0x74,1,0xcc}); // saved record
+            emit({0x48,0x83,0x7c,0x24,0xf0,0,0x74,1,0xcc});
+        };
+        probe(1, 1, 0, true);
+        probe(1, 7, 0, true);
+        probe(UINT32_MAX, 7, 6, true);
+        probe(5, 7, 3, true);
+        probe(6, 7, 4, false);
+        emit({0x8b,0x3d}); displacement(count);
+        emit({0x41,0xff,0xcc,0x0f,0x85}); displacement(repeat);
+        call(missing);
+        emit({0xc3});
+        pc = compare;
+        if (search_effects) {
+            // Check both guest pointers against an independent midpoint trace.
+            emit({0x48,0x8d,0x15}); displacement(key);
+            emit({0x48,0x39,0xd7,0x74,1,0xcc});
+            emit({0x8b,0x05}); displacement(count);
+            emit({0x48,0x8d,0x15}); displacement(expected);
+            emit({0x8b,0x04,0x82,0x48,0x8d,0x15}); displacement(base);
+            emit({0x48,0x01,0xd0,0x48,0x39,0xc6,0x74,1,0xcc});
+            emit({0xff,0x05}); displacement(count);
+        }
+        emit({0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3});
+        return elf;
+    }
+    if (bsearch) {
+        constexpr uint64_t values = 0x4100, key = 0x4120, compare = 0x1800;
+        elf.put(values, std::array<uint32_t, 3>{1,2,3});
+        if (tail) {
+            // The low byte and following zero form a NUL-terminated string.
+            // Jump into strcmp from the comparator, preserving its caller.
+            emit({0x48,0x89,0xe3}); // mov rbx,rsp
+            for (auto k : {3u,4u}) {
+                elf.put(key+4*k, k);
+                emit({0x48,0x8d,0x3d}); displacement(key+4*k);
+                emit({0x48,0x8d,0x35}); displacement(values);
+                emit({0xba,3,0,0,0, 0xb9,4,0,0,0, 0x4c,0x8d,0x05}); displacement(compare);
+                call(bsearch);
+                if (k==3) emit({0x49,0x89,0xc4}); // save exact hit in r12
+            }
+            emit({0x48,0x89,0xc6, 0x4c,0x89,0xe7, 0x48,0x8d,0x15}); displacement(values);
+            emit({0x48,0x29,0xd7, 0x48,0x89,0xe2, 0x48,0x29,0xda}); // hit offset, miss, stack delta
+            call(missing);
+            emit({0xc3});
+            pc = compare;
+            emit({0xe9}); displacement(tail);
+            return elf;
+        }
+        elf.put(key, 2u);
+        for (uint8_t count : {0,3}) {
+            emit({0x48,0x8d,0x3d}); displacement(key);
+            emit({0x48,0x8d,0x35}); displacement(values);
+            emit({0xba,count,0,0,0, 0xb9,4,0,0,0, 0x4c,0x8d,0x05}); displacement(compare);
+            call(bsearch);
+        }
+        emit({0x8b,0x38}); // report the value found by the one comparison
+        call(missing);
+        emit({0xc3});
+        pc = compare;
+        emit({0x8b,0x07,0x2b,0x06,0xc3});
+        return elf;
+    }
+    if (sort) {
+        constexpr uint64_t values = 0x4100, sequence = 0x4120, count = 0x4124, compare = 0x1800;
+        emit({0xe9}); displacement(0x1500);
+        pc = 0x1500;
+        emit({0x41,0xbc}); elf.put(pc, iterations); pc += 4;
+        const auto repeat = pc;
+        auto store = [&](uint64_t at, uint32_t value) {
+            emit({0xb8}); elf.put(pc, value); pc += 4;
+            emit({0x89,0x05}); displacement(at);
+        };
+        store(sequence, 0);
+        store(count, 0);
+        // Eight-byte records bypass the narrow four-byte service.
+        const uint8_t width = proof ? 8 : 4;
+        uint64_t at = values;
+        for (auto v : {2,0,3,1}) {
+            store(at, proof && v == 3 ? 2 : v); // Tie the two records with distinct payloads.
+            if (proof) store(at + 4, 10 + v);
+            at += width;
+        }
+        emit({0x48,0x8d,0x3d}); displacement(values);
+        emit({0xbe,4,0,0,0, 0xba,width,0,0,0, 0x48,0x8d,0x0d}); displacement(compare);
+        if (dispatch) {
+            // The loop counter is positive. Give discovery an edge to the first
+            // body only. Choose the live target at one site from writable data.
+            elf.put(0x4128, unsigned(mode == "sort-mixed"));
+            elf.put(0x412c, unsigned(mode == "sort-miss"));
+            emit({0x45,0x85,0xe4, 0x0f,0x84}); displacement(compare);
+            emit({0x44,0x89,0xe0, 0x23,0x05}); displacement(0x4128);
+            emit({0x0b,0x05}); displacement(0x412c);
+            emit({0xc1,0xe0,8, 0x48,0x01,0xc1}); // rcx += ((r12 & mask) | bias) << 8
+        }
+        call(qsort);
+        for (uint8_t i = 0; i < 4; ++i) {
+            emit({0x8b,0x05}); displacement(values + i * width);
+            const uint8_t expected = proof && i == 3 ? 2 : i;
+            emit({0x83,0xf8,expected, 0x74,1,0xcc});
+            if (proof) {
+                emit({0x8b,0x05}); displacement(values + i * width + 4);
+                emit({0x83,0xf8,uint8_t(i+10), 0x74,1,0xcc});
+            }
+        }
+        if (dispatch) {
+            // Every iteration must append (2,0),(3,1),(0,1),(2,1),(2,3) exactly once.
+            emit({0x81,0x3d}); displacement(sequence - 4);
+            emit({0x9b,0xd1,0x08,0, 0x74,1,0xcc});
+            emit({0x83,0x3d}); displacement(count - 1);
+            emit({5, 0x74,1,0xcc});
+        }
+        emit({0x8b,0x3d}); displacement(sequence);
+        emit({0x8b,0x35}); displacement(count);
+        emit({0x41,0xff,0xcc, 0x0f,0x85}); displacement(repeat);
+        call(missing);
+        emit({0xc3}); // Keep the continuation out of padding and the callback body.
+        for (unsigned i = 0; i < (dispatch ? 2u : 1u); ++i) {
+            pc = compare + i * 256;
+            if (dispatch || mode == "sort-effects") {
+                // Append the two 2-bit keys to a guest word, then increment the call count.
+                emit({0x8b,0x15}); displacement(sequence);
+                emit({0xc1,0xe2,2, 0x03,0x17, 0xc1,0xe2,2, 0x03,0x16});
+                emit({0x89,0x15}); displacement(sequence);
+                emit({0xff,0x05}); displacement(count);
+            }
+            emit({0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3});
+        }
+        return elf;
+    }
+    if (once_targets) {
+        // Register the first RX body as an exit hook too. Registration must
+        // not run it or authorize a synchronous call under the once ABI.
+        constexpr uint64_t flag = 0x4100, log = flag + 4, first = 0x1800;
+        emit({0x48,0x8d,0x3d}); displacement(first);
+        call(on_exit);
+        emit({0x41,0xbc,3,0,0,0}); // three requests at one site
+        const auto repeat = pc;
+        emit({0x48,0x8d,0x3d}); displacement(flag);
+        emit({0x48,0x8d,0x35}); displacement(first);
+        emit({0x48,0x8d,0x15}); displacement(log);
+        // Select the retry body from the first callback's guest write.
+        emit({0x8b,0x02, 0x83,0xe0,1, 0xc1,0xe0,6, 0x48,0x01,0xc6});
+        call(once);
+        emit({0x3b,0x05}); displacement(flag); // result agrees with publication
+        emit({0x74,1,0xcc, 0x41,0xff,0xcc, 0x0f,0x85}); displacement(repeat);
+        emit({0x8b,0x3d}); displacement(flag);
+        emit({0x8b,0x35}); displacement(log);
+        call(missing);
+        for (uint8_t success : {0, 1}) {
+            pc = first + success * 64;
+            emit({0x48,0x09,0xd7, 0x74,1,0xcc}); // both outer arguments null
+            emit({0xc1,0x26,4, 0x83,0x0e,uint8_t(success+1)}); // append 1 or 2
+            // The fifth completed service lands inside the failed attempt.
+            // atexit(nullptr) must not register anything.
+            if (!success) {
+                emit({0x56}); // align the stack
+                call(on_exit);
+                emit({0x5e});
+            }
+            emit({0xb8,success,0,0,0, 0xc3});
+        }
+        return elf;
+    }
+
     if (core) {
         constexpr uint64_t flag = 0x4100, count = 0x4104, callback = 0x1800;
         emit({0xe9}); displacement(0x1500);
@@ -967,14 +1289,27 @@ Elf app(uint32_t iterations, std::string_view mode) {
         edi(page); esi(page);
         emit({0x31,0xd2,0x48,0x8d,0x0d}); displacement(physical); // type 0, rcx=&physical
         checked_call(allocate);
-        arg(packet); esi(page);
-        emit({0xba,0x10,0,0,0,0x31,0xc9}); // fixed reservation, default alignment
-        checked_call(reserve);
-        arg(packet); esi(page);
-        emit({0xba,0x33,0,0,0,0xb9,0x10,0,0,0,0x4c,0x8b,0x05}); displacement(physical);
-        emit({0x45,0x31,0xc9}); // r9d=0
+        const bool anywhere = multi && iterations == 3;
+        if (anywhere) {
+            elf.put(packet, base - page); // unaligned hint, no prior virtual reservation
+            arg(packet); esi(page);
+            emit({0xba,0xf3,0,0,0,0x31,0xc9,0x4c,0x8b,0x05}); displacement(physical);
+            emit({0x41,0xb9,0,0,0x20,0}); // r9d=2 MiB alignment
+        } else {
+            arg(packet); esi(page);
+            emit({0xba,0x10,0,0,0,0x31,0xc9}); // fixed reservation, default alignment
+            checked_call(reserve);
+            arg(packet); esi(page);
+            emit({0xba,0x33,0,0,0,0xb9,0x10,0,0,0,0x4c,0x8b,0x05}); displacement(physical);
+            emit({0x45,0x31,0xc9}); // r9d=0
+        }
         checked_call(map);
         emit({0x48,0x8b,0x3d}); displacement(packet);
+        if (anywhere) {
+            emit({0x48,0xb8}); elf.put(pc,base); pc += 8;
+            emit({0x48,0x39,0xc7}); // cmp rdi,rax
+            require_equal();
+        }
         emit({0x48,0x8d,0x35}); displacement(data);
         emit({0xb9,0xc0,0,0,0,0xf3,0xa5}); // copy 0x300 bytes with rep movsd
         if (multi) {
@@ -1124,13 +1459,64 @@ Elf app(uint32_t iterations, std::string_view mode) {
         call(missing);
         return elf;
     }
+    if (reopen) {
+        // Reopen the exact startup image. A second file on disk alone must
+        // not make it eligible, even when it has an identical export.
+        emit({0xe9}); displacement(0x1600);
+        pc = 0x1600;
+        constexpr uint64_t log = 0x4100, output = 0x4108;
+        auto start = [&](uint64_t at, const auto& path, uint32_t expected) {
+            std::memcpy(elf.bytes.data() + at, path, sizeof(path));
+            emit({0x48,0x8d,0x3d}); displacement(at);
+            plugin_args(log, log+4);
+            expect(plugin_load, expected);
+        };
+        start(0x4200, "/app0/Media/Modules/other.prx", 0x80020002);
+        start(0x4140, "/app0/Media/modules/outer.prx", 0x80020002);
+        start(0x4180, "Media/Modules/outer.PRX", 0x80020002);
+        start(0x4240, "/app0/Media/Modules/OutEr.prx", 1);
+        start(0x4280, "Media/Modules/outer.prx", 1);
+        auto unload = [&] {
+            emit({0xbf,1,0,0,0});
+            plugin_args(log, log+4);
+            expect(plugin_stop, 0);
+        };
+        auto find = [&](uint32_t expected) {
+            constexpr char key[] = "AccessOuter";
+            std::memcpy(elf.bytes.data()+0x42c0, key, sizeof(key));
+            emit({0xbf,1,0,0,0, 0x48,0x8d,0x35}); displacement(0x42c0);
+            emit({0x48,0x8d,0x15}); displacement(output);
+            expect(resolve, expected);
+        };
+        unload();
+        find(0);
+        emit({0xff,0x15}); displacement(output);
+        emit({0x83,0xf8,12,0x74,1,0xcc}); // original constructor state
+        unload();
+        find(0x80020003); // stale handle
+        // The static binding and TLS below must still work.
+    }
     if (dependencies) {
         emit({0x48, 0x8d, 0x3d}); displacement(tls_index);
         call(tls_get_addr);
         emit({0x49, 0x89, 0xc5, 0xc6, 0x00, 77}); // save and dirty main TLS
         call(access);
         emit({0x89, 0xc7, 0x49, 0x8b, 0x75, 0}); // edi=init result, rsi=main TLS
+        if (heap) {
+            emit({0x44, 0x8b, 0x05}); displacement(0x4500); // r8d=initializer count after CRT
+        }
         call(missing);
+        if (heap) {
+            emit({0x0f, 0x0b}); // the diagnostic import must not return
+            pc = 0x1500;
+            emit({0x48, 0x8d, 0x05}); displacement(0x4500);
+            emit({0xff, 0x00}); // ++count
+            emit({0x48, 0x89, 0x05}); displacement(0x4508);
+            emit({0xc3});
+            pc = 0x1520;
+            emit({0x48, 0x8b, 0x05}); displacement(0x4508);
+            emit({0xc3});
+        }
         return elf;
     }
     if (recycle) {
@@ -1146,6 +1532,12 @@ Elf app(uint32_t iterations, std::string_view mode) {
             lookup();
             emit({0x49, 0x89, 0xc5, 0xc6, 0x00, 77}); // save pointer in r13, change main tdata
         }
+        constexpr uint64_t word = 0x4220;
+        auto sync = [&](uint8_t op, uint8_t value) {
+            emit({0x48,0x8d,0x3d}); displacement(word);
+            emit({0xbe,op,0,0,0, 0xba,value,0,0,0, 0x31,0xc9, 0x45,0x31,0xc0});
+            expect(umtx, 0);
+        };
         const auto parent = pc;
         pc = worker;
         if (tls) {
@@ -1157,6 +1549,11 @@ Elf app(uint32_t iterations, std::string_view mode) {
         } else {
             // In the single-child control, keep the parent parked across budgets.
             if (iterations == 1) emit({0xb9,0,0,2,0, 0xff,0xc9, 0x75,0xfc});
+            if (address_wait) {
+                emit({0x57, 0x48,0xff,0x05}); displacement(word); // save arg and publish one
+                sync(3, 1); // wake one matching waiter
+                emit({0x5f});
+            }
             emit({0x48, 0x89, 0xf8, 0xc3}); // mov rax,rdi; ret
         }
         pc = parent;
@@ -1169,6 +1566,13 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0x4c, 0x89, 0xe1, 0x45, 0x31, 0xc0}); // mov rcx,r12; xor r8d,r8d
         call(create);
         check_zero();
+        if (address_wait) {
+            sync(2, 0);
+            emit({0x48,0x8b,0x05}); displacement(word);
+            emit({0x48,0x83,0xf8,1}); // publication must precede return
+            emit({0x0f,0x85}); displacement(fail);
+            sync(2, 0); // the value now differs, so this cannot block
+        }
         emit({0x48, 0x8b, 0x3d}); displacement(handle); // mov rdi,[handle]
         emit({0x48, 0x8d, 0x35}); displacement(result); // lea rsi,[result]
         call(join);
@@ -1184,6 +1588,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
             emit({0x48, 0x8b, 0x3d}); displacement(handle);
         }
         call(missing);
+        if (address_wait) emit({0x0f,0x0b}); // no fallthrough into DT_INIT
         return elf;
     }
     if (archive) {
@@ -1264,9 +1669,13 @@ int main(int argc, char** argv) try {
     const bool bundled = mode == "plugin-bundled";
     const bool entry_overlap = mode == "entry-overlap";
     if (entry_overlap) mode = "dependencies";
-    if (!mode.empty() && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
-        mode != "indirect" && mode != "recycle" && mode != "tls" && mode != "dependencies" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
-        mode != "core" && mode != "platform" && mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+    if (!mode.empty() && !scalar_mode(mode) && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
+        mode != "indirect" && mode != "recycle" && mode != "address-wait" && mode != "tls" && mode != "dependencies" && mode != "heap-dependency" && mode != "reopen-dependency" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
+        mode != "sort-hit" && mode != "sort-miss" && mode != "sort-mixed" &&
+        mode != "sort-proof" && mode != "sort-native" && mode != "sort-effects" && mode != "search-proof" && mode != "search-effects" &&
+        mode != "search-guards" && mode != "search" && mode != "search-tail" && mode != "kernel-clock" &&
+        mode != "core" && mode != "once-targets" && mode != "platform" &&
+        mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();
@@ -1294,11 +1703,12 @@ int main(int argc, char** argv) try {
             write_image(root / "Media/Plugins/invalid.prx", guest);
         }
     }
-    if (mode == "dependencies") {
+    if (mode == "dependencies" || mode == "heap-dependency" || mode == "reopen-dependency") {
         const auto modules = root / "Media/Modules";
         std::filesystem::create_directories(modules);
-        write_image(modules / "outer.prx", dependency(true));
+        write_image(modules / "outer.prx", dependency(true, mode == "heap-dependency"));
         write_image(modules / "inner.prx", dependency(false));
+        if (mode == "reopen-dependency") write_image(modules / "other.prx", dependency(true));
     }
     auto main = app(iterations, mode);
     if (entry_overlap) {

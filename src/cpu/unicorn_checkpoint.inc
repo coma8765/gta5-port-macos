@@ -33,6 +33,11 @@ void CheckedEngine::validate_native_layout() const {
 
 void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_owner) {
     const bool load = ar.loading();
+#ifdef PS5_FEXCORE
+    // The archive stores independent byte ranges with no backing identity.
+    if (shared_memory && shared_memory->has_gpu_aliases())
+        throw std::runtime_error("unsupported_checkpoint_engine_state");
+#endif
 #ifdef PS5_ARM_NATIVE_HEADER
     if (native_owner) {
         if (executing || retirement_depth || retire || gpu_failure || ticket || prior_ticket ||

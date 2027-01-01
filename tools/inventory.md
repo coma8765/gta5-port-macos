@@ -3,9 +3,9 @@
 For a per-application report on startup bindings, unselected PRX files and
 potential dynamic lookups, use the [scoped import analyzer](analyze_imports.md).
 
-Run the generated tests with `python3 -B tests/inventory.py`. Only the
-integration owner runs the private probe. Use a clean build of the stated
-revision and a fresh output directory outside Git. Keep inputs, observations,
+Run the generated tests with `python3 -B tests/inventory.py`. For a private probe, use an
+authorized source, a clean build of the stated revision and a fresh output
+directory outside Git. Keep inputs, observations,
 reports and hashes local.
 
 ```sh
@@ -43,9 +43,12 @@ the supplied source digest and profile and omits pinned count checks.
 
 ## Interactive and scoped coverage
 
-[Animal Well service coverage](../docs/legacy/animal-well-services.csv) lists the
-406 main executable function imports for version 01.000.011, using the
-loader profiles after #866. All 406 imports have interactive providers.
+The [service inventory](../docs/testing/animal-well-services.csv) records
+406 main executable function imports for Animal Well version 01.000.011
+after #866. The [provider regression](../tests/provider_inventories.py)
+checks the bindings recorded there. The [import analyzer](analyze_imports.py)
+uses the same file for labels. See [import evidence](../docs/testing/IMPORTS.md)
+for how to check a binding. The recorded interactive profile bound all 406 imports.
 Filter on `interactive_bound=0` to detect future gaps. A bound slot means the loader selected a provider.
 A provider may support only specific arguments, callers or execution phases.
 An offline provider may return a limited result. A terminal handler stops

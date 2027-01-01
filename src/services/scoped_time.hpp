@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <ctime>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 
@@ -68,10 +69,15 @@ inline uint64_t scoped_time(std::string_view nid, cpu::GuestMemory& memory,
     }
 
     using namespace scoped_calendar;
+    // Callers can supply just the nine standard tm fields. Only our own
+    // per-thread return slots have guaranteed space for the zone extensions.
+    constexpr auto fields = offsetof(GuestTm, padding);
+    static_assert(fields == 9 * sizeof(int32_t));
     int64_t stamp{};
     if (nid == make) {
         Bytes input{};
-        if (!r.rdi || r.rdi > UINT64_MAX - 55 || memory.read(r.rdi, input) != cpu::CopyResult::ok)
+        if (!r.rdi || r.rdi > UINT64_MAX - (fields - 1) ||
+            memory.read(r.rdi, std::span(input).first<fields>()) != cpu::CopyResult::ok)
             return fault();
         // UTC has no DST. Ignore the caller's zone pointer and derived fields.
         stamp = normalize(std::bit_cast<GuestTm>(input));
@@ -105,17 +111,11 @@ inline uint64_t scoped_time(std::string_view nid, cpu::GuestMemory& memory,
                          calendar.tm_mon, int32_t(year), calendar.tm_wday, calendar.tm_yday,
                          0, 0, 0, zone};
     if (nid == make) {
-        // mktime also accepts the existing localtime result as its argument.
-        // Publish the guest zone and normalized fields together or restore it.
-        if (r.rdi <= zone + 3 && zone <= r.rdi + 55) return fault();
-        std::array<uint8_t, 4> prior{};
-        if (memory.read(zone, prior) != cpu::CopyResult::ok || memory.write(zone, utc) != cpu::CopyResult::ok)
-            return fault();
-        if (memory.write(r.rdi, std::bit_cast<Bytes>(result)) != cpu::CopyResult::ok) {
-            if (memory.write(zone, prior) != cpu::CopyResult::ok)
-                throw std::runtime_error("scoped_time_rollback_failed");
-            return fault();
-        }
+        // Preserve any extension already present, including when converting
+        // a localtime result in place. Do not touch the thread's zone name.
+        if (r.rdi <= zone + 3 && zone <= r.rdi + fields - 1) return fault();
+        const auto bytes = std::bit_cast<Bytes>(result);
+        if (memory.write(r.rdi, std::span(bytes).first<fields>()) != cpu::CopyResult::ok) return fault();
         return uint64_t(stamp);
     }
     struct Slot { GuestTm result; std::array<uint8_t, 4> name, reserved; };

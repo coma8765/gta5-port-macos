@@ -1,4 +1,5 @@
 #include "scoped_schedule.hpp"
+#include "scoped_once.hpp"
 #include "runtime/service_index.hpp"
 #include "services/progression.hpp"
 #include "services/scoped_equeue.hpp"
@@ -17,6 +18,252 @@ using namespace ps5::runtime::live_profile;
 namespace {
 void check(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
+}
+
+// Run real RETs through the once trampoline. Two parked imports must retry
+// in order on both wakes, including the wake while the outer flag is busy.
+void once_waiters(bool changed) {
+    constexpr uint64_t text = 0x400000, data = text + page, stub = text + 256;
+    constexpr auto outer = text + 32, alternate = text + 64, inner = text + 96;
+    constexpr auto caller = text + 16, stop = ScopedOnce::stop(stub);
+    auto engine = cpu::unicorn();
+    engine->map(text, page, 5);
+    engine->map(data, page, 6);
+    engine->write(text, std::to_array<uint8_t>({0xcc, 0xc3}));
+    engine->write(caller, std::to_array<uint8_t>({0xcc}));
+    // Increment a target-specific counter and tail-call once on the next
+    // flag. Forward the argument so the nested body can record its own call.
+    auto body = [&](uint64_t pc, uint8_t counter) {
+        engine->write(pc, std::to_array<uint8_t>({
+            0xff,0x46,counter, 0x48,0x89,0xf7, 0x48,0x89,0xf2, 0xbe}));
+        engine->write(pc+10, std::bit_cast<std::array<uint8_t,4>>(uint32_t(inner)));
+        engine->write(pc+14, std::to_array<uint8_t>({0xcc,0xc3}));
+    };
+    body(outer, 4);
+    body(alternate, 8);
+    engine->write(inner, std::to_array<uint8_t>({0xff,0x46,12, 0xb8,1,0,0,0, 0xc3}));
+    ScopedOnce once;
+    once.install(*engine, stub);
+    loader::Mapping image{};
+    image.bias = text;
+    image.module.segments = {{0, 0, 128, page, 5}};
+    auto executable = [&](uint64_t pc) { return ScopedThreadExit::executable(image, pc); };
+    auto& memory = engine->memory();
+    auto word = [&](uint64_t address) {
+        uint32_t value{};
+        check(services::scoped_io::get(memory, address, value), "once read");
+        return value;
+    };
+    std::array<unsigned, 3> ids{};
+    for (unsigned i = 0; i < ids.size(); ++i) {
+        cpu::Registers r{.rip=text, .rsp=data+page-8-i*512, .fs=data+64*(i+1),
+                         .rdi=data, .rsi=changed && !i ? alternate : outer, .rdx=data+4};
+        check(services::scoped_io::put(memory, r.rsp, caller), "once caller");
+        ids[i] = engine->create(r);
+    }
+    runtime::Session session(*engine, ids, 64, 32, std::chrono::steady_clock::now()+std::chrono::seconds(2));
+    std::atomic_bool cancel{};
+    session.bind_cancellation(cancel);
+    auto& waits = session.waits;
+    const auto nested = (changed ? alternate : outer) + 14;
+    const std::array traps{runtime::Trap{text,text+1}, runtime::Trap{caller,caller+1},
+                           runtime::Trap{nested,nested+1}, runtime::Trap{stop,stop+1}};
+    auto next = [&](unsigned i, uint64_t pc) {
+        auto event = waits.next(traps);
+        check(event.thread == ids[i] && event.exit.trap_pc == pc && event.exit.state.fs == data+64*(i+1),
+              "once wake order or TLS");
+        return event;
+    };
+    auto start = [&](const runtime::Event& e, uint64_t link) {
+        waits.validate(link);
+        return once.begin(*engine, e.thread, e.exit.state, link, data, data+page, stub, executable);
+    };
+    check(start(next(0, text), caller), "once owner");
+    auto park = [&](bool retry) {
+        for (unsigned i : {1, 2}) {
+            auto event = next(i, text);
+            check(waits.resumed() == retry, "once replay");
+            try {
+                start(event, caller);
+                throw std::runtime_error("once contender entered");
+            } catch (const std::runtime_error& error) {
+                check(std::string_view(error.what()) == "scoped_lock_wait", "once contention");
+            }
+            waits.park(event, caller);
+        }
+    };
+    park(false);
+    check(start(next(0, nested), stub+15), "nested once");
+    for (bool outer_return : {false, true}) {
+        auto event = next(0, stop);
+        check(!word(data) && word(data+4) == outer_return, "early once publication");
+        check(once.resume(*engine, ids[0], event.exit.state, data, data+page) == 1 &&
+              once.active() != outer_return, "once completion");
+        waits.wake();
+        if (!outer_return) park(true);
+    }
+    cancel = true;
+    try {
+        waits.next(traps);
+        throw std::runtime_error("cancelled once retry");
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()) == "cancelled", "once cancellation");
+    }
+    cancel = false;
+    for (unsigned i : {1, 2}) {
+        check(!start(next(i, text), caller) && waits.resumed(), "published once reentered");
+        engine->set_rax(ids[i], 1);
+    }
+    for (unsigned i : {0, 1, 2}) check(next(i, caller).exit.state.rax == 1, "once result");
+    check(word(data) == 1 && word(data+4) == 1 && word(data+8) == !changed &&
+          word(data+12) == changed && word(data+16) == 1, "once guest effects");
+}
+
+void address_waits() {
+    constexpr uint64_t text = 0x400000, word = text + page, error = word + 16;
+    auto engine = cpu::unicorn();
+    engine->map(text, page, 5);
+    engine->map(word, page, 6);
+    engine->write(text, std::array<uint8_t, 1>{0xcc});
+    auto& memory = engine->memory();
+    check(services::scoped_io::put(memory, word, uint64_t{1} << 32), "address word");
+    std::array<unsigned, 3> threads{};
+    for (unsigned i = 0; i < threads.size(); ++i) {
+        cpu::Registers r{.rip=text, .fs=word+64*(i+1)};
+        r.rdi = word;
+        r.rsi = 2;
+        r.rdx = uint64_t{1} << 32;
+        threads[i] = engine->create(r);
+    }
+    runtime::Session session(*engine, threads, 64, 16, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    auto& waits = session.waits;
+    const std::array traps{runtime::Trap{text, text+1}};
+    auto call = [&](const runtime::Event& event) {
+        return services::scoped_umtx(memory, error, waits, event, 42);
+    };
+    runtime::Event action{};
+    for (auto id : threads) {
+        auto pending = waits.next(traps);
+        check(pending.thread == id && !call(pending), "word wait must block");
+        action = pending;
+    }
+    auto& r = action.exit.state;
+    r.rdx = 0;
+    check(call(action) == 0, "word comparison truncated");
+    r.rdi = 0;
+    uint32_t code{};
+    check(call(action) == UINT32_MAX && services::scoped_io::get(memory, error, code) && code == 14,
+          "null wait errno");
+    r.rsi = 3;
+    check(call(action) == UINT32_MAX, "null wake");
+    r.rdi = word;
+    check(!waits.notify_address(text+1, word, 1) && !waits.notify_address(text, word+8, 1),
+          "unrelated address or import woke waiter");
+    auto resume = [&](unsigned expected) {
+        waits.wake();
+        const auto event = waits.next(traps);
+        waits.validate(42);
+        check(event.thread == expected && call(event) == 0, "wait not completed in order");
+    };
+    waits.interrupt_wait(threads[1], [&](const auto& e, auto caller) {
+        check(e.thread == threads[1] && caller == 42, "wrong interrupted wait");
+    });
+    check(call(action) == 0, "zero count wake");
+    resume(threads[0]);
+    check(waits.notify_address(text, word, 1) == 1, "bounded wake");
+    // The second wake belongs to the interrupted waiter but cannot enqueue
+    // a running handler. Another wake may release the third thread first.
+    check(waits.notify_address(text, word, 5) == 1, "remaining waiter");
+    resume(threads[2]);
+    waits.finish_interrupt(threads[1]);
+    resume(threads[1]);
+    check(!waits.notify_address(text, word, 1), "duplicate wake");
+}
+
+void timed_address_waits() {
+    constexpr uint64_t text = 0x400000, word = text + page, error = word + 16, timeout = word + 32;
+    auto engine = cpu::unicorn();
+    engine->map(text, page, 5);
+    engine->map(word, page, 6);
+    engine->write(text, std::array<uint8_t, 1>{0xcc});
+    auto& memory = engine->memory();
+    check(services::scoped_io::put(memory, word, uint64_t{7}), "timed word");
+    auto limit = [&](uint32_t us) { check(services::scoped_io::put(memory, timeout, us), "timeout input"); };
+    auto thread = [&](uint64_t fs, bool timed) {
+        return engine->create({.rip=text, .fs=fs, .rdi=word, .rsi=2, .rdx=7, .r8=timed ? timeout : 0});
+    };
+    const std::array ids{thread(word+64, true), thread(word+128, false), thread(word+192, true)};
+    runtime::Session session(*engine, std::array{ids[0], ids[1]}, 64, 16, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    auto& waits = session.waits;
+    const std::array traps{runtime::Trap{text, text+1}};
+    auto call = [&](const runtime::Event& e) { return services::scoped_umtx(memory, error, waits, e, 42); };
+    auto failed = [&](const runtime::Event& e, uint32_t expected) {
+        uint32_t code{};
+        check(call(e) == UINT32_MAX && services::scoped_io::get(memory, error, code) && code == expected,
+              "timed wait errno");
+    };
+    const auto first = waits.next(traps);
+    auto other = first;
+    other.exit.state.r8 = UINT64_MAX;
+    failed(other, 14);
+    limit(0);
+    other = first;
+    ++other.exit.state.rdx;
+    check(call(other) == 0, "word mismatch must precede timeout");
+    failed(first, 60);
+    limit(1000000);
+    check(!call(first), "timed wait must block");
+    const auto second = waits.next(traps);
+    check(second.thread == ids[1] && !call(second), "untimed worker cannot progress");
+    check(!waits.notify_address(text, word + 8, 1) && waits.notify_address(text, word, 1) == 1,
+          "timed wake identity");
+
+    waits.wake();
+    const auto resumed = waits.next(traps);
+    waits.validate(42);
+    check(resumed.thread == ids[0] && call(resumed) == 0, "timed FIFO wake");
+    check(waits.notify_address(text, word, 1) == 1, "untimed FIFO wake");
+    waits.wake();
+    const auto ordinary = waits.next(traps);
+    waits.validate(42);
+    check(ordinary.thread == ids[1] && call(ordinary) == 0, "untimed FIFO return");
+    check(!waits.notify_address(text, word, 1), "duplicate timed notification");
+
+    using namespace std::chrono_literals;
+    const services::GuestClock clock(4);
+    runtime::Session expiry(*engine, std::array{ids[2]}, 64, 16, std::chrono::steady_clock::now() + 2s);
+    auto& timer = expiry.waits;
+    const auto third = timer.next(traps);
+    limit(1000);
+    const auto before = services::GuestClock::steady_now();
+    check(!services::scoped_umtx(memory, error, timer, third, 42), "timer must block");
+    const auto expired = timer.next(traps);
+    timer.validate(42);
+    uint32_t code{};
+    check(expired.thread == ids[2] && services::GuestClock::steady_now() - before >= 1ms, "early timeout");
+    check(services::scoped_umtx(memory, error, timer, expired, 42) == UINT32_MAX &&
+          services::scoped_io::get(memory, error, code) && code == 60, "timeout errno");
+    check(!timer.notify_address(text, word, 1), "expired timer woke twice");
+
+    // A handler can wait on the same word while its original untimed
+    // wait still owns the first position. Only the nested wait can expire.
+    runtime::Session nested(*engine, std::array{ids[2]}, 64, 16, std::chrono::steady_clock::now() + 2s);
+    auto& interrupted = nested.waits;
+    auto original = third;
+    original.exit.state.r8 = 0;
+    original.exit.state.rsp = word + 256;
+    interrupted.sleep_until_ready(original, 11);
+    interrupted.interrupt_wait(ids[2], [](const auto&, uint64_t) {});
+    interrupted.sleep_on_address(third, 22, 1000);
+    check(interrupted.notify_address(text, word, 1) == 1, "original lost its wake");
+    const auto inner = interrupted.next(traps);
+    interrupted.validate(22);
+    check(inner.exit.state.r8 == timeout && interrupted.address_timed_out(), "nested deadline lost");
+    interrupted.finish_interrupt(ids[2]);
+    interrupted.wake();
+    const auto outer = interrupted.next(traps);
+    interrupted.validate(11);
+    check(!outer.exit.state.r8 && !interrupted.address_timed_out(), "outer wake became a timeout");
 }
 
 void scaled_timer() {
@@ -79,6 +326,10 @@ void scaled_timer() {
 }
 
 int main() try {
+    once_waiters(false);
+    once_waiters(true);
+    address_waits();
+    timed_address_waits();
     scaled_timer();
     check(services::GuestClock::divisor() == 1, "scaled timer leaked");
     constexpr uint64_t text = 0x400000, data = text + page, slot = data + 64;
@@ -104,6 +355,11 @@ int main() try {
     image.module.segments = {{0, 0, code.size(), page, 5}, {page, page, page, page, 6}};
     image.module.tls = loader::Segment{page, page, 8, 16, 4, 16};
     // Module 2 has no TLS. Module 3 needs a second page below the unchanged main block.
+    auto& dependency = images[1];
+    dependency.bias = 0x600000;
+    dependency.module.segments = {{0, 0, code.size(), page, 5}};
+    engine->map(dependency.bias, page, 5);
+    engine->write(dependency.bias, code);
     auto& library = images.back();
     library.bias = 0x500000;
     library.module.segments = {{0, 0, page, page, 6}};
@@ -142,6 +398,10 @@ int main() try {
     reject(bad, 22);
     bad.rdx = data;
     reject(bad, 22);
+    for (auto target : {dependency.bias + code.size(), dependency.bias + page, library.bias, callbacks}) {
+        bad.rdx = target;
+        reject(bad, 22);
+    }
     bad = r;
     bad.rdi = text;
     reject(bad, 14);
@@ -193,11 +453,15 @@ int main() try {
     r.r8 = UINT64_MAX; // unnamed POSIX create must ignore r8
     check(!attrs.dispatch(ids[4], memory, {.rdi = slot, .rsi = 0}) &&
           !attrs.dispatch(ids[6], memory, {.rdi = slot, .rsi = 3}), "explicit scheduling");
+    // A POSIX worker may start in a resident dependency with the same
+    // per-thread TLS and return trampoline as the main executable.
+    r.rdx = dependency.bias;
     check(!workers.create(attrs, r, false, second) && second.policy == 3 && second.priority == 700 &&
           second.detached && second.fs != first.fs &&
           second.thread != first.thread && second.bottom > first.top && read(r.rdi) == second.fs,
           "worker identities");
     const auto second_return = run(second, r.rcx);
+    r.rdx = text;
     check(read(first.fs - 8) == old_arg && read(data) == 0 &&
           read(workers.tls_layout().resolve(first.fs, 3, 8)) == old_arg &&
           read(workers.tls_layout().resolve(second.fs, 3, 8)) == r.rcx, "shared TLS");
@@ -397,10 +661,20 @@ int main() try {
           schedule.select(child).error_slot == data + 324 && !read(result) && read(child_arg) == seed,
           "parked parent advanced");
     auto& pending_exits = schedule.select(child).exits;
-    add(pending_exits, a);
+    constexpr auto older = data + 1088, newer = older + 8;
+    add(pending_exits, older);
+    add(pending_exits, newer);
     expect([&] { schedule.finish(child.thread, child.exit.state.rax); }, "worker_destructors_pending");
     check(begin(pending_exits, third, child.exit.state), "joined worker exit callback");
-    const auto saved_result = step(pending_exits, third, a);
+    check(!step(pending_exits, third, newer) && !read(older) && !read(result),
+          "join or older destructor ran early");
+    expect_cancel();
+    expect([&] { pending_exits.checkpoint(archive); }, "checkpoint_pending_thread_exit");
+    expect([&] { schedule.finish(child.thread, child_arg); }, "worker_destructors_pending");
+    check(read(third.fs - 8) == newer && !read(older) && !read(result), "interrupted exit changed TLS or join");
+    const auto saved_result = step(pending_exits, third, older);
+    check(!pending_exits.active() && !pending_exits.size() && read(newer) == seed &&
+          !begin(pending_exits, third, child.exit.state), "joined destructor repeated");
     check(saved_result == child_arg && !read(result), "early worker result publication");
     schedule.finish(child.thread, *saved_result);
     check(schedule.detach(third.fs) == 22, "detach stole completed result from joiner");

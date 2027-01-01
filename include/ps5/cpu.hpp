@@ -168,6 +168,11 @@ struct Engine {
     virtual void unmap_module_segment(uint64_t, uint64_t) {
         throw std::runtime_error("unsupported_module_unmap");
     }
+    // Paused owner only. Share one whole GPU-only allocation at a new
+    // address. All views, including the original, must be retired together.
+    // A false return leaves the mappings untouched.
+    [[nodiscard]] virtual bool map_gpu_alias(uint64_t, uint64_t, uint64_t) { return false; }
+    [[nodiscard]] virtual bool unmap_gpu_aliases(std::span<const uint64_t>, uint64_t) { return false; }
 };
 // Initializers and exit handlers use fresh registers on the session owner.
 // Neither creates another logical guest thread.

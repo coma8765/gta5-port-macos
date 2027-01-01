@@ -35,7 +35,9 @@ struct PackageVersions {
 };
 // Open the parent of an app0 and patch0-union pair for a read-only overlay.
 // Otherwise ordinary app directories take precedence over split installs,
-// which expose source/{eboot.bin,sce_module} alongside app0/*.
+// which expose source/{eboot.bin,sce_module} alongside app0/*. Direct .prx
+// files in app0/Media/{Modules,Plugins} use exact counterparts in source
+// when present. Other assets and the visible names still come from app0.
 // Optional diagnostics on unsupported FIH/LIH input only. No launch authority.
 std::shared_ptr<const Tree> open_tree(const std::filesystem::path&,
                                      std::optional<PackageVersions>* versions = nullptr);

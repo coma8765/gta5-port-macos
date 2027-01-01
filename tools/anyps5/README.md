@@ -264,15 +264,16 @@ frame directories intact. The index pins the pack digests and does not copy
 or compile the libraries. A changed pack fails import. Rebuild the index
 after moving or regenerating the inputs.
 
-Use `--shader-library "$PREPARED_INDEX"` for windowed gameplay.
-Optimized windows prepare shaders by default. Use `--no-shader-prep`
-without a store to disable this behavior. Preparation loads these packs before the first draw.
+In an Automatic window, `--shader-library "$PREPARED_INDEX"` alone selects
+the prepared library and disables automatic compiler discovery. A missing
+shader then stops the run. To allow fresh exports, pass a new request
+directory and a trusted exporter as in the [comparison procedure](../shader_report.md).
 The runtime reproduces exact keys from each captured submission. Only packs
 matching the selected toolchain can supply compatible ranges, subject to
 the same translation and range checks as a fresh export. Other toolchains
 remain exact-only. The renderer still creates Metal pipeline states on
-demand. A previously unseen incompatible draw may still trigger an export.
-With preparation disabled, lookup stays exact.
+demand. With an exporter configured, a missing draw can trigger a fresh
+export. With preparation disabled, lookup stays exact.
 
 ### Admitting and restoring live shaders
 
@@ -311,9 +312,30 @@ With preparation disabled, lookup stays exact.
 
 The private store binds each pack to the Metal device, OS and replay ABI
 with a `host-<pack digest>` file. Missing or mismatched pins cause a miss.
-To reuse trusted older requests on this host, rerun the
-[seeding command](../../docs/legacy/live-window.md) with a rebuilt
-`realtime_shader_keys`. Prepared v2 files remain read-only.
+
+### Seed a private store from completed requests
+
+Use [the seeding script](seed_window_store.py) with trusted full exports
+on the current host. Set `PREPARED_INDEX` to the directory containing
+`index.json` and `REQUESTS` to a retained session's request directory.
+Choose a new absolute `SHADER_STORE` path under a private directory you
+own. Run from the repository root with a [Release build](../../README.md#build-and-test).
+
+```sh
+cmake --build build --target realtime_shader_keys
+python3 -B tools/anyps5/seed_window_store.py \
+  --keys build/experiments/gpu/realtime_shader_keys \
+  --index "$PREPARED_INDEX" --requests "$REQUESTS" --store "$SHADER_STORE"
+```
+
+The script scans numbered request directories containing `frame.ps5s`,
+`pack/pack.json` and `export/frame.json`. It skips keys already in the
+prepared index and writes entries referencing the original directories.
+Keep the exports and their workspaces in place. Use `--shader-store "$SHADER_STORE"`
+with the explicit exporter on a later launch. The renderer validates each
+candidate again. The prepared index stays unchanged.
+
+### Generated cache tests
 
 Run the generated tests on macOS without game files or a compiler worker.
 
@@ -566,13 +588,23 @@ validation in `ctest -R indexed.compile`. The test generates its own inputs.
 
 ### Live indexed draws
 
-Configure the trusted host tools before starting the scoped live runner.
-Use absolute executable paths in `PS5_INDEXED_FIRST_DRAW`,
-`PS5_INDEXED_SPIRV_VAL` and `PS5_INDEXED_TRANSLATE_STAGE`. The build selects
-Python and the repository copy of `indexed_pack.py`. Leave all three variables
-unset to keep the compiler disabled. A partial configuration cannot compile
-a draw. The compiler receives private capture data, so use local tools from
-the verified build only.
+A windowed Automatic launch uses the validated window installation for
+`first_draw`, `spirv-val` and `translate_stage`. The build selects Python and
+`indexed_pack.py`. Other launch modes retain the explicit configuration.
+Set all three absolute paths in `PS5_INDEXED_FIRST_DRAW`,
+`PS5_INDEXED_SPIRV_VAL` and `PS5_INDEXED_TRANSLATE_STAGE` to override the
+installation. A partial override cannot compile a draw. Use only trusted
+local tools because the compiler receives private capture data.
+
+Automatic stores successful stage translations in the private
+`.window-shader-store/indexed` directory. The key covers SPIR-V content,
+translation mode and flags, exporter source, translator and validator
+binaries, and the pinned SPIRV-Cross revision. A new job still exports the
+current draw and validates its SPIR-V. It may reuse only MSL and reflection
+data. It checks bindings, interfaces and exports again before sealing a new
+manifest. `INDEXED_TRANSLATIONS` counts persistent stage hits and misses per
+job, separately from ordinary `RT_SHADER_LOOKUP` events and in-job hits.
+Explicit indexed overrides use no persistent store.
 
 Independent draws share one compiler job per submission. For a split
 graphics barrier, the host supplies the joined PS5S and the original 14-word
@@ -623,7 +655,11 @@ scratch directory and pass both paths to
 `scoped_indexed_draw_test --compiled-window FRAME CONTEXT`. This exercises
 global ordinals 255 and 256 through one real compiler job and importer.
 
-With the same tools, run `scoped_indexed_draw_test --display` on a unified
+To test the Automatic paths, unset the three overrides and run
+`scoped_indexed_draw_test --compiled-window FRAME CONTEXT TOOL_ROOT PRIVATE_STORE`
+twice with absolute paths and an initially empty private store.
+
+With the explicit tools, run `scoped_indexed_draw_test --display` on a unified
 memory Metal device. The generated fixture registers both guest stages,
 selects two indexed draws after the render wait, and checks the committed
 BGRA pixel and completion. The `translated_display_draws` audit count

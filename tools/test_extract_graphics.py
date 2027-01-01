@@ -60,6 +60,26 @@ class Extraction(unittest.TestCase):
             self.assertEqual(list(tool.records(record(broken), lambda _: broken)), [])
         self.assertEqual(list(tool.records(record(block(0)), lambda _: block(0))), [])
 
+    def test_compute_requires_a_bounded_unrelocated_entry(self):
+        header = bytearray(block(0)[16:-16])
+        header.extend(struct.pack("<4I", 0x20c, 0, 0x20d, 0))
+        struct.pack_into("<I", header, 64, len(header))
+        struct.pack_into("<Q", header, 32, 64)
+        header[92] = 2
+        payload = bytearray(struct.pack("<QQ", len(header), 16) + header + block(0)[-16:])
+
+        def scan(data, enabled=True):
+            encoded = record(data)
+            return list(tool.records(encoded, lambda b: data if b == encoded[4:] else b"",
+                                     include_compute=enabled))
+
+        self.assertFalse(scan(payload, False))
+        self.assertEqual(scan(payload), [(0, 4, header, block(0)[-16:])])
+        for offset in (16, 32, 92, 96, 100, 104, 108, 112):
+            broken = payload.copy()
+            broken[16+offset] ^= 1
+            self.assertFalse(scan(broken), offset)
+
     def test_both_stages(self):
         try:
             unpack = tool.lz4_decoder()

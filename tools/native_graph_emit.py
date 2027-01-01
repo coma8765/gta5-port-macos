@@ -81,7 +81,8 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
     frame, derived = None, {}
     frame_misses = set()
     object_probes, object_carry, object_slots = {}, set(), {}
-    scalar = None
+    scalars = {}
+    incoming = (0,) * len(nodes)
     if stack or offsets is not None:
         import graph_grants
         if offsets is None:
@@ -109,6 +110,8 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
                             frame_misses.add(v)
             import graph_scalar
             scalar = graph_scalar.plan(graph, blocks, offsets, transfer=state_transfer)
+            scalars = dict(zip(scalar.regs, ('scalar', 'scalar1')))
+            incoming = scalar.incoming
     for key, expr in probes:
         yield f'  const auto entry{key[-1]} = m.r[{key[-1]}];'
         yield f'  auto* const {key} = admit ? {expr} : nullptr;'
@@ -138,8 +141,8 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
         if plan_flags.sources:
             yield from plan_flags.declarations()
     yield '  uint16_t loaded = 0;'
-    if scalar and scalar.reg is not None:
-        yield '  uint64_t scalar;'
+    for var in scalars.values():
+        yield f'  uint64_t {var};'
     # At label k, actual left = credit - steps[k] and count = visits + depth[k].
     # All external roots have both distances zero. Keep exact per-node guards.
     distances = None
@@ -164,6 +167,8 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
     yield '    if (m.links && count) {'
     yield '      ++m.links->regions; m.links->region_blocks += count;'
     yield '      m.links->region_charges += m.left - left;'
+    if dispatch_stats:
+        yield '      ++m.links->transfers.graph_entries; m.links->transfers.graph_charges += m.left - left;'
     yield '    }'
     yield '    m.blocks += count;'
     yield '    if (fault) m.refuse(pc, left); else m.commit(pc, left);'
@@ -189,13 +194,17 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
     # This is a code generation fact, never a runtime validity test.
     # A pending scalar is already dirty in loaded. Publish its bits before
     # every exit or helper that could observe or change the resident bank.
-    pending = False
+    pending = 0
 
-    def publish():
-        return f'm.publish_scalar({scalar.reg}, scalar);'
+    def publish(mask):
+        return ' '.join(f'm.publish_scalar({reg}, {var});'
+                        for reg, var in scalars.items() if mask & (1 << reg))
 
-    def finish(stmt):
-        return '{ ' + publish() + ' ' + stmt + ' }' if pending else stmt
+    def finish(stmt, keep=0):
+        if keep & ~pending:
+            raise ValueError('missing graph scalar on incoming edge')
+        flush = pending & ~keep
+        return '{ ' + publish(flush) + ' ' + stmt + ' }' if flush else stmt
 
     def ingress(u, v):
         label = 'X' if specialized and (u, v) in object_carry else 'L'
@@ -235,13 +244,9 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
                 if increment:
                     adjust += f'visits += {increment}; '
                 stmt = '{ ' + adjust + stmt + ' }'
-        if scalar and v in scalar.incoming:
-            if not pending:
-                raise ValueError('missing graph scalar on incoming edge')
-        else:
-            stmt = finish(stmt)
+        stmt = finish(stmt, incoming[v])
         if dispatch_stats and u is not None:
-            stmt = '{ if (m.links) ++m.links->local; ' + stmt + ' }'
+            stmt = '{ if (m.links) { ++m.links->local; ++m.links->transfers.graph_local; } ' + stmt + ' }'
         if bank:
             stmt = bank.edge(u, v, stmt)
         return plan_flags.edge(u, v, stmt) if plan_flags else stmt
@@ -266,7 +271,7 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
         pc = literal(node.pc)
         seq = blocks[node.pc]
         edges = {nodes[z].pc: z for z in node.successors}
-        pending = scalar is not None and k in scalar.incoming
+        pending = incoming[k]
         steps, depth = distances[k] if distances else (0, 0)
 
         def save(target, done=None, *, fault=False):
@@ -284,7 +289,7 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
         def jump(target):
             if target in edges:
                 return ingress(k, edges[target])
-            link = tail(f'b{target}', dispatch_stats) if target in blocks else 'return;'
+            link = tail(f'b{target}' if target in blocks else None, dispatch_stats)
             stmt = finish(f'{save(literal(target), len(seq))} {link}')
             return plan_flags.edge(k, None, stmt) if plan_flags else stmt
 
@@ -383,23 +388,26 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
             if data_offsets and j not in operands:
                 yield from inventory_marker(i, ordinal)
             access = None
-            if scalar and scalar.reg is not None and graph_scalar.vector_instruction(i):
+            if scalars and graph_scalar.vector_instruction(i):
                 access = graph_scalar.move(i, body)
-                if access is None and pending and graph_scalar.barrier(i, body, state_transfer) & (1 << scalar.reg):
-                    yield '    ' + publish()
-                    pending = False
-                    fault = refusal
+                if access is None and pending:
+                    flush = pending & graph_scalar.barrier(i, body, state_transfer)
+                    if flush:
+                        yield '    ' + publish(flush)
+                        pending &= ~flush
+                        fault = finish(refusal)
             operand = operands.get(j)
-            if access and access.reg == scalar.reg and (access.load or pending):
+            if access and access.reg in scalars and (access.load or pending & (1 << access.reg)):
+                var = scalars[access.reg]
                 addr = operand or access.address
                 operand = None  # Forwarding replaces the entire recognized move.
                 if access.load:
                     # Failed reads leave the old scalar and dirty bits intact.
-                    body = [f'if (!m.read({addr}, {access.width}, scalar)) return;',
+                    body = [f'if (!m.read<{access.width}>({addr}, {var})) return;',
                             f'loaded |= 1u << {access.reg};']
-                    pending = True
+                    pending |= 1 << access.reg
                 else:
-                    body = [f'if (!m.write({addr}, {access.width}, scalar)) return;']
+                    body = [f'if (!m.write<{access.width}>({addr}, {var})) return;']
             elif operand is not None:
                 body, _, _ = lower(i, operand)
             if bank:
@@ -448,7 +456,7 @@ def emit(graph, blocks, bind, lower, fuse, *, ordinal=1, object_study=False, arm
                         if (k, z) in carry:
                             dest = '{ '+dest+' }'
                         yield f'    if (target == {literal(t)}) {dest}'
-                    unknown = finish(indirect_exit(i, save('target', len(seq)), compiled_services))
+                    unknown = finish(indirect_exit(i, save('target', len(seq)), compiled_services, dispatch_stats))
                     yield '    ' + (flow.edge(k, None, unknown) if flow else unknown)
                 elif cc is not None:
                     test = recipe.condition(cc) if recipe else f'integer::cond(flags, {cc})'

@@ -45,15 +45,41 @@ void check_route(size_t index, const loader::LinkOptions& live, const loader::Li
     const auto cached = dynamic_import(b, pc);
     check(cached.matches && cached.service == Service::progression_fallback &&
           cached.operation == index && services::progression_index(b, pc) == index, "wrong dispatch");
+    // Scoped calls use importer-local indices after catalog qualification.
+    // The staged lookup must retain its stricter uppercase PLT contract.
+    b.target = 0x2000;
+    if (entry.interactive_only() || entry.group == services::ProviderGroup::basic) {
+        check(!scoped_additional_index(b, pc), "wrong scoped provider group");
+    } else {
+        auto local = b;
+        for (auto suffix : {"#x#y", "#A#B", "#0#z", "#-#+", "#A#?", "#!#A"}) {
+            local.symbol = std::string(entry.nid) + suffix;
+            local.required.identifier = local.selected->identity.identifier = local.symbol;
+            for (auto type : {7, 1, 6, 8}) {
+                local.type = type;
+                const bool qualified = type != 8 && suffix[1] != '!' && suffix[3] != '?';
+                check((scoped_additional_index(local, pc) == index) == qualified,
+                      "wrong scoped local index or relocation");
+                check(services::progression_index(local, pc).has_value() ==
+                      (type == 7 && suffix[1] == 'A' && suffix[3] == 'B'), "changed staged lookup");
+            }
+        }
+    }
     auto wrong = b;
+    wrong.target = 0;
+    check(!scoped_additional_index(wrong, pc), "missing target");
+    wrong = b;
+    wrong.selected->source = loader::ProviderSource::guest;
+    check(!scoped_additional_index(wrong, pc), "wrong provider source");
+    wrong = b;
     wrong.required.abi = 0;
-    check(!services::progression_index(wrong, pc), "wrong ABI");
+    check(!services::progression_index(wrong, pc) && !scoped_additional_index(wrong, pc), "wrong ABI");
     wrong = b;
     wrong.value = wrong.selected->address = pc + 2;
-    check(!services::progression_index(wrong, pc + 2), "wrong slot");
+    check(!services::progression_index(wrong, pc + 2) && !scoped_additional_index(wrong, pc + 2), "wrong slot");
     wrong = b;
     wrong.selected->identity.module = "other.prx";
-    check(!services::progression_index(wrong, pc), "wrong provider");
+    check(!services::progression_index(wrong, pc) && !scoped_additional_index(wrong, pc), "wrong provider");
 }
 
 // Compare both complete catalogs. Their trampolines differ, but the

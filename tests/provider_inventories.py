@@ -35,7 +35,7 @@ if __name__ == "__main__":
     probe, first, second = sys.argv[1:]
     animal = inventory(probe, first, 408, 5, 9)
     pathless = inventory(probe, second, 1664, 6629, 80)
-    with (Path(__file__).resolve().parents[1] / "docs/legacy/animal-well-services.csv").open() as source:
+    with (Path(__file__).resolve().parents[1] / "docs/testing/animal-well-services.csv").open() as source:
         rows = list(csv.DictReader(source))
     assert len(rows) == 406
     for row in rows:

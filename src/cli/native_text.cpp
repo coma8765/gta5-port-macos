@@ -1,6 +1,7 @@
 #include "provider_catalog.hpp"
 #include "runtime/native_callbacks.hpp"
 #include "runtime/native_seeds.hpp"
+#include "services/integer_comparator.hpp"
 
 #include <cerrno>
 #include <fcntl.h>
@@ -10,6 +11,22 @@
 #include <unistd.h>
 
 namespace {
+// Private batch protocol: one byte of length followed by snapshot bytes,
+// one unsigned key width (zero for unknown) back. Only the runtime proof
+// sets the inspection limit. Never reopen an image after discovery.
+int prove_comparators() {
+    using ps5::services::IntegerComparator;
+    std::array<uint8_t, UINT8_MAX> buffer;
+    static_assert(IntegerComparator::max_bytes <= buffer.size());
+    std::cin.tie(nullptr);
+    for (int size; (size = std::cin.get()) != EOF;) {
+        if (!size || !std::cin.read(reinterpret_cast<char*>(buffer.data()), size)) return 2;
+        const auto length = std::min<size_t>(size, IntegerComparator::max_bytes);
+        std::cout.put(static_cast<char>(IntegerComparator::unsigned_key(std::span(buffer).first(length))));
+    }
+    return std::cin.eof() && std::cout.flush() ? 0 : 2;
+}
+
 void write_new(const char* path, std::span<const uint8_t> bytes) {
     const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) throw std::runtime_error("output_create_failed");
@@ -44,8 +61,8 @@ struct Outputs {
 
 std::string callbacks_for(const ps5::loader::Mapping& image, const ps5::loader::NativeImports& imports) {
     std::ostringstream rows;
-    for (const auto& [slot, reg] : ps5::runtime::callback_slots(image, imports))
-        rows << slot << ' ' << reg << '\n';
+    for (const auto& [slot, kind] : ps5::runtime::callback_slots(image, imports))
+        rows << slot << ' ' << kind << '\n';
     return rows.str();
 }
 
@@ -73,6 +90,7 @@ void write_libraries(Outputs& out, const char* dir, const ps5::content::Tree& tr
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--prove-comparators") return prove_comparators();
     const char *callbacks = nullptr, *tables = nullptr, *seeds = nullptr, *libraries = nullptr;
     for (int i = 3; i < argc; i += 2) {
         if (i+1 >= argc) return 2;

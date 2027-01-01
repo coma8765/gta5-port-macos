@@ -6,11 +6,12 @@
 
 #include <cerrno>
 #include <cmath>
+#include <map>
 
 namespace ps5::services {
 // ps5rs 6122a08e, libc.txt. SysV AMD64, libc module 0x101, library 1.
 inline constexpr std::string_view udivti3_nid = "802pFCwC9w0";
-inline constexpr std::array<std::string_view, 21> libc_core_nids{
+inline constexpr std::array<std::string_view, 25> libc_core_nids{
     "h8GwqPFbu6I", // memset_s
     "g7zzzLDYGw0", // strdup
     "-kU6bB4M-+k", // strspn
@@ -29,7 +30,11 @@ inline constexpr std::array<std::string_view, 21> libc_core_nids{
     "SAd0Z3wKwLA", // tanhf
     "+KSnjvZ0NMc", // srand48
     "5IpoNfxu84U", // lrand48
-    reallocalign_nid, posix_memalign_nid, malloc_stats_fast_nid
+    reallocalign_nid, posix_memalign_nid, malloc_stats_fast_nid,
+    "-hn1tcVHq5Q", // sceLibcMspaceCreate
+    "W6SiVSiCDtI", // sceLibcMspaceDestroy
+    "mfHdJTIvhuo", // sceLibcMspaceMallocStats
+    "k04jLXu3+Ic"  // sceLibcMspaceMallocStatsFast
 };
 
 class ScopedLibcCore {
@@ -37,6 +42,10 @@ class ScopedLibcCore {
     using Regs = cpu::Registers;
     static constexpr size_t limit = 1u << 20;
     uint64_t seed = 0x330e; // Session-owned. The paused service owner serializes all callers.
+
+    // Local to the paused session. A direct mapping or a replacement allocator
+    // does not register an mspace. Only libc's create/destroy calls do that.
+    std::map<uint64_t, uint64_t> mspaces; // handle (base) -> byte count
 
     static void error(Memory& m, uint64_t slot, uint32_t value) {
         if (!scoped_io::put(m, slot, value)) throw std::runtime_error("scoped_errno_write_denied");
@@ -173,8 +182,31 @@ class ScopedLibcCore {
         return posix ? 0 : p;
     }
 
+    // AnyPS5 7251c7a8 libc/src/Mspace.cpp. The opaque handle is never
+    // dereferenced. Each arena needs a 64-byte header and two 16-byte granules.
+    static bool valid_mspace(uint64_t base, uint64_t size) {
+        return base && !(base & 15) && size >= 96 && size <= UINT64_MAX - base;
+    }
+    bool can_create(uint64_t base, uint64_t size) const {
+        if (!valid_mspace(base, size)) return false;
+        auto next = mspaces.lower_bound(base);
+        if (next != mspaces.end() && next->first < base + size) return false;
+        if (next == mspaces.begin()) return true;
+        const auto& [start, bytes] = *std::prev(next);
+        return start + bytes <= base;
+    }
+
 public:
-    template<class A> void checkpoint(A& ar) { ar(seed); }
+    template<class A> void checkpoint(A& ar) {
+        ar(seed, mspaces);
+        if (!ar.loading()) return;
+        uint64_t end = 0;
+        for (const auto& [base, bytes] : mspaces) {
+            if (!valid_mspace(base, bytes) || base < end)
+                throw std::runtime_error("checkpoint_libc_mspace");
+            end = base + bytes;
+        }
+    }
 
     // Validate libc wrapper arguments before forwarding to an application allocator.
     static std::optional<uint64_t> callback_error(std::string_view nid, Memory& m, const Regs& r, uint64_t slot) {
@@ -191,7 +223,8 @@ public:
     uint64_t dispatch(std::string_view nid, cpu::Engine& engine, unsigned thread, const Regs& r,
                       Heap& heap, uint64_t slot, bool custom_allocator) {
         const auto& [fill, dup, span, print, message, transform, wide, narrow, inf, classify, divide,
-                     hyp, exponent, next, scale, tangent, reseed, random, realign, posix, stats] = libc_core_nids;
+                     hyp, exponent, next, scale, tangent, reseed, random, realign, posix, stats,
+                     create, destroy, mstats, mfast] = libc_core_nids;
         auto& m = engine.memory();
         if (nid == fill) {
             // Strings.cpp:1061. A constraint violation leaves the destination untouched.
@@ -276,6 +309,32 @@ public:
         if (nid == random) {
             seed = (seed * 0x5deece66dull + 11) & 0xffffffffffffull;
             return seed >> 17;
+        }
+        if (nid == create) {
+            if ((uint32_t(r.rcx) & ~5u) || !can_create(r.rsi, r.rdx)) {
+                error(m, slot, 22);
+                return 0;
+            }
+            mspaces.emplace(r.rsi, r.rdx);
+            return r.rsi;
+        }
+        if (nid == destroy) {
+            if (mspaces.erase(r.rdi)) return 0;
+            error(m, slot, 22);
+            return UINT32_MAX;
+        }
+        if (nid == mstats || nid == mfast) {
+            // FillStats returns EINVAL directly and leaves errno untouched.
+            if (!r.rsi || input<uint16_t>(m, heap, r.rsi, 0) < 40) return 22;
+            const auto arena = mspaces.find(r.rdi);
+            if (arena == mspaces.end()) return 22;
+            // No mspace allocation APIs are offered yet. Registered arenas
+            // are empty, independent of the process heap's usage counters.
+            const auto size = arena->second;
+            const std::array<uint64_t, 4> values{size, size, 0, 0};
+            if (!allowed(heap, r.rsi, 40) || !scoped_io::put(m, r.rsi + 8, values))
+                throw std::runtime_error("libc_core_write_denied");
+            return 0;
         }
         if (nid == posix || nid == realign || nid == stats) {
             if (custom_allocator) throw std::runtime_error("missing_guest_allocator_callback");

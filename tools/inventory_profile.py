@@ -38,7 +38,7 @@ BACKING = {
 }
 NAMES = {
     function("libSceUserService", "j3YMu1MVNNo"): ("sceUserServiceInitialize", "src/services/user_service.hpp"),
-    function("libScePad", "hv1luiJrqQM"): ("scePadInit", "docs/legacy/plan/ps5-macos-platform/STEP5D.md"),
+    function("libScePad", "hv1luiJrqQM"): ("scePadInit", "docs/testing/IMPORTS.md"),
 }
 
 

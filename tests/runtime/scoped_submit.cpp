@@ -5,6 +5,7 @@
 #include "scoped_write_set.hpp"
 #include "scoped_graphics.hpp"
 #include "scoped_chain_sync.hpp"
+#include "scoped_chain_draw.hpp"
 #include "scoped_copy_plan.hpp"
 #include <string_view>
 
@@ -1014,6 +1015,82 @@ int main() try {
             const bool prepared=!bad_setup && trial!=Trial::invalid && trial!=Trial::unbound;
             const bool drew=trial==Trial::draw_error || trial==Trial::stale || trial==Trial::success || trial==Trial::nested;
             check(waits==unsigned(prepared) && draws==unsigned(drew));
+        }
+        // A second self-contained compute dispatch after a draw must
+        // stage in command order and remain private until the full commit.
+        enum class Mixed { good, bad_action, alias, late_failure, stale, mask, adjacent, conflict };
+        for (auto mode : {Mixed::good,Mixed::bad_action,Mixed::alias,Mixed::late_failure,Mixed::stale,
+                          Mixed::mask,Mixed::adjacent,Mixed::conflict}) {
+            constexpr auto other=dst+512;
+            constexpr auto table_at=sh+128;
+            store(table_at,mode==Mixed::mask ? std::array{0x216u,0xfffffffeu} : std::array{0x8cu,5u});
+            std::array<uint32_t,77> words{};
+            std::copy_n(chain_words.begin(),32,words.begin());
+            std::ranges::copy(indirect(0xc0036300,table_at,1),words.begin()+32);
+            std::copy_n(chain_words.begin()+36,3,words.begin()+37);
+            std::copy_n(chain_words.begin()+8,20,words.begin()+40);
+            words[47]=uint32_t(mode==Mixed::alias ? scalar : other);
+            if (mode==Mixed::bad_action) words[59]=0x43;
+            std::copy_n(chain_words.begin()+36,17,words.begin()+60);
+            if (mode==Mixed::adjacent || mode==Mixed::conflict) {
+                words[71]=0x20010000;
+                words[72]=uint32_t(mode==Mixed::adjacent ? other-4 : other);
+            }
+            auto root=parent;
+            root[3]=0x2f300000u | uint32_t(words.size());
+            store(child,words);
+            store(dst,std::array<uint32_t,64>{});
+            store(other,std::array<uint32_t,64>{});
+            store(labels,std::array{sentinel,sentinel});
+            auto capture=capture_releases(root,root.size());
+            const auto chain=resolve_scoped_chain(*engine,mappings,capture,desc);
+            auto expected=page_bytes();
+            ScopedQueueRegisters pending;
+            unsigned draws=0;
+            try {
+                auto plan=prepare_chain_compute(*engine,mappings,compute,desc,capture,chain,pending,owned);
+                check(plan.has_value());
+                ScopedWriteSet journal(*engine,mappings,plan->capture,desc);
+                auto result=stage_scoped_chain(capture,chain,journal,[] {return tick;},
+                    [&](auto packets,auto& writes,uint32_t,uint32_t) {
+                        check(writes.size()==2+draws && page_bytes()==expected);
+                        ScopedChainState state;
+                        state.instances=1;
+                        reduce_chain_draw(state,pending,packets,[&](uint64_t at,size_t n) {
+                            writes.protect_draw_input(at,n);
+                            std::vector<uint8_t> data(n);
+                            engine->read(at,data);
+                            return data;
+                        },[](bool ok) { if (!ok) throw std::runtime_error("bad_draw_register"); });
+                        if (++draws==2 && mode==Mixed::late_failure)
+                            throw std::runtime_error("synthetic_late_draw");
+                    },[](auto,auto) {},&*plan);
+                check(draws==2 && result.handle==7 && journal.size()==4 && pending.words[0]==uint32_t(other));
+                if (mode==Mixed::stale) {
+                    store(other+4,1u);
+                    expected=page_bytes();
+                }
+                journal.commit();
+                check(mode==Mixed::good || mode==Mixed::adjacent);
+                std::array<uint32_t,64> filled;
+                filled.fill(value);
+                for (auto address : {dst,other})
+                    std::memcpy(expected.data()+(address-base),filled.data(),sizeof(filled));
+                const std::array<uint64_t,2> signals{tick,77};
+                std::memcpy(expected.data()+(labels-base),signals.data(),8);
+                if (mode==Mixed::adjacent) std::memcpy(expected.data()+(other-base-4),signals.data()+1,4);
+                else std::memcpy(expected.data()+(labels-base+8),signals.data()+1,8);
+            } catch (const std::runtime_error& e) {
+                const std::string_view reason=e.what();
+                if (mode==Mixed::good || mode==Mixed::adjacent) throw;
+                check((mode==Mixed::mask && !draws && reason=="bad_draw_register") ||
+                      (mode==Mixed::conflict && draws==1 && reason=="scoped_write_input_alias") ||
+                      (mode==Mixed::bad_action && !draws && reason=="unsupported_scoped_compute_prefix") ||
+                      (mode==Mixed::alias && draws==1 && reason=="scoped_write_input_alias") ||
+                      (mode==Mixed::late_failure && draws==2 && reason=="synthetic_late_draw") ||
+                      (mode==Mixed::stale && draws==2 && reason=="stale_scoped_write_target"));
+            }
+            check(page_bytes()==expected);
         }
     }
     {

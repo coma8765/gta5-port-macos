@@ -57,8 +57,11 @@ def _ordinary(items, blocks, shortcuts, predicted, pages, compact, *, bridge=Fal
             continue
         short = 'resume' if len(seq) > 1 and not bridge else 'return'
         admit = (end - pc, len(seq), short)
-        bindings = _bindings(seq, *arm.bind(seq, 'false', data=True), pages)
+        retry = set()
+        bindings = _bindings(seq, *arm.bind(seq, 'false', data=True, retry=retry), pages)
         for j, (site, binding) in enumerate(zip(seq, bindings)):
+            if j in retry:
+                binding = ('retry-each', binding[0]), binding[1]
             i = site[0]
             target = _exit(site, blocks, shortcuts, predicted) if i is last else None
             row = (i.address, 'bridge' if bridge else 'ordinary', pc, end - i.address,
@@ -148,13 +151,17 @@ def _graph(graph, blocks):
         # arms. A CALL continuation is not a second immediate jump.
         i, _, edges, cc = seq[-1]
         target = (node.kind, successors, edges, cc, native_region.service_call(i))
+        # Keep zero- and one-local records stable. Append the same pair
+        # of fields when this graph has a second forwarded register.
+        forwarded = ()
+        for reg in scalar.regs:
+            forwarded += (reg, bool(scalar.incoming[v] & (1 << reg)))
         for u in incoming[v]:
             source = 'entry' if u is None else nodes[u].pc
             kind = f'graph/{root}/{source}'
             have = 0 if u is None else bank.valid[u] | bank.writes[u][-1]
             proof = (('derived', derived[u, v]) if (u, v) in derived else _proof(frame, u, v))
-            ingress = (_proof(stack, u, v), proof, bank.valid[v] & ~have,
-                       scalar.reg, v in scalar.incoming)
+            ingress = (_proof(stack, u, v), proof, bank.valid[v] & ~have, *(forwarded or (None, False)))
             admit = (start, width, node.steps, 'ordinary', ingress)
             for j, (i, *_) in enumerate(seq):
                 state = (bank.mask(v, j), _flags(flow.states[v][j]), (v, j) in flow.writers)

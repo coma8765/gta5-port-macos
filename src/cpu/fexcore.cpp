@@ -742,6 +742,25 @@ struct FexExecutor::Impl {
     bool primary_execution{}, banks{};
 #endif
     bool detailed_timing{true};
+#ifdef PS5_ARM_NATIVE_HEADER
+    unsigned long long gpr_imports{}, gpr_exports{}, ymm_imports{}, ymm_exports{};
+#endif
+
+    bool transfer_regs(uc_engine* uc, FexRegs regs, FexExit* out) {
+        if (!transfer(uc, *ctx, thread, regs, out)) return false;
+#ifdef PS5_ARM_NATIVE_HEADER
+        // Count registers actually copied, including RSP-only publications,
+        // missing vector inputs and materialization outside dispatch.
+        if (detailed_timing) {
+            gpr_imports += std::popcount(regs.read);
+            gpr_exports += std::popcount(regs.write);
+            ymm_imports += std::popcount(regs.vread);
+            ymm_exports += std::popcount(regs.vwrite);
+        }
+#endif
+        return true;
+    }
+
     bool deadline_500x{};
     unsigned long long deadline_reads{}, deadline_skips{};
     static constexpr uint64_t dispatch_limit = 1024;
@@ -1330,7 +1349,7 @@ struct FexExecutor::Impl {
                         dirty_vectors = live_vectors = 0;
                         ++spills;
                     }
-                    if (!transfer(uc, *ctx, thread, outputs, &out))
+                    if (!transfer_regs(uc, outputs, &out))
                         throw std::runtime_error("fex_guest_export");
 #if defined(PS5_ARM_SERVICE_RESUME) && defined(FEXCORE_CHECKED_VEX_V1)
                     // Publish the exact compact flag export only for a wholly
@@ -1431,7 +1450,7 @@ struct FexExecutor::Impl {
                 if (pending) {
                     ++resumes;
                     inputs.vread = live_vectors;
-                } else if (!transfer(uc, *ctx, thread, inputs, nullptr))
+                } else if (!transfer_regs(uc, inputs, nullptr))
                     throw std::runtime_error("fex_guest_import");
 #ifdef FEXCORE_CHECKED_VEX_V1
                 run.VectorLive = inputs.vread;
@@ -1456,7 +1475,7 @@ struct FexExecutor::Impl {
                 auto* scalar = cold_scalar;
                 if (scalar) {
                     const auto missing = static_cast<uint16_t>(~(run.VectorLive | run.VectorDirty));
-                    if (missing && !transfer(uc, *ctx, thread, {.vread = missing}, nullptr))
+                    if (missing && !transfer_regs(uc, {.vread = missing}, nullptr))
                         throw std::runtime_error("arm_native_vector_import");
                     run.VectorLive |= missing;
                     bank.tls = scalar->fs;
@@ -1484,7 +1503,7 @@ struct FexExecutor::Impl {
                     if (scalar && scalar->calls.pending_ret) return leave(Boundary::stop);
                 }
                 if (vectors.request) {
-                    if (!transfer(uc, *ctx, thread, {.vread = vectors.request}, nullptr))
+                    if (!transfer_regs(uc, {.vread = vectors.request}, nullptr))
                         throw std::runtime_error("cold_vector_import");
                     run.VectorLive |= vectors.request;
                     continue;
@@ -1524,7 +1543,7 @@ struct FexExecutor::Impl {
                 uint64_t n = 0;
                 if (auto b = arm->validate_generation(memory) ? arm->lookup(r.pc) : nullptr) {
                     const auto missing = static_cast<uint16_t>(~(run.VectorLive | run.VectorDirty));
-                    if (missing && !transfer(uc, *ctx, thread, {.vread = missing}, nullptr))
+                    if (missing && !transfer_regs(uc, {.vread = missing}, nullptr))
                         throw std::runtime_error("arm_native_vector_import");
                     run.VectorLive |= missing;
                     uint16_t modified = 0;
@@ -1907,7 +1926,7 @@ struct FexExecutor::Impl {
                 if (missing & sticky) attempt.fp.mxcsr = mxcsr;
             }
             if (!missing || (missing & ~(sticky | legacy | 0xffffULL)) ||
-                !transfer(uc, *ctx, thread, {.vread = static_cast<uint16_t>(missing)}, nullptr))
+                !transfer_regs(uc, {.vread = static_cast<uint16_t>(missing)}, nullptr))
                 throw std::runtime_error("fex_guest_vector_import");
             // Never predict MXCSR/FPCR guards or mark an unimported
             // register live. Dirty outputs already satisfy their reads.
@@ -2507,7 +2526,7 @@ void FexExecutor::materialize(uc_engine* uc) {
 #ifdef PS5_ARM_NATIVE_HEADER
     const auto start = x.arm ? x.arm->transitions.start() : 0;
 #endif
-    if (!transfer(uc, *x.ctx, x.thread, regs, &out))
+    if (!x.transfer_regs(uc, regs, &out))
         throw std::runtime_error("fex_guest_spill");
 #ifdef PS5_ARM_NATIVE_HEADER
     if (x.arm) x.arm->transitions.finish(regs.vwrite ? Transitions::mixed : Transitions::registers, start);
@@ -2707,6 +2726,9 @@ void FexExecutor::frame(uint64_t sequence) {
             if (a.audit) std::fprintf(stderr, "ARM_AUDIT F %llu\n", sequence);
 #endif
             a.report_fallbacks(sequence);
+            std::fprintf(stderr, "ARM_BANKS %llu %llu %llu %llu %llu %llu %llu\n",
+                         sequence, x.gpr_imports, x.gpr_exports, x.ymm_imports, x.ymm_exports,
+                         x.resumes, x.spills);
             std::fprintf(stderr, "ARM_SCOPED_RET %llu %llu\n", sequence, x.scoped_returns);
             std::fprintf(stderr, "ARM_STUB_RET %llu %llu %llu\n",
                          sequence, x.empty_stub_returns, x.guarded_stub_returns);
@@ -2772,6 +2794,10 @@ void FexExecutor::record_scoped_return() {
     if (impl->arm && impl->arm->audit) std::fprintf(stderr, "ARM_AUDIT S scoped\n");
 #endif
     ++impl->scoped_returns;
+}
+
+arm_native::CallbackProof FexExecutor::callback(arm_native::CallbackTarget target) const {
+    return impl->arm ? impl->arm->callback(impl->memory, target) : arm_native::CallbackProof{};
 }
 
 bool FexExecutor::arm_direct_memory() const {
@@ -3089,9 +3115,9 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
     };
     // A bounded quantum was polled at entry. Its next wide poll is
     // immediately before the last charge when it fits one interval.
-    // Leave that charge (and larger or scalar slices) to the adapter.
+    // Leave that charge and larger slices to the adapter.
     const bool bounded = r.deadline != std::chrono::steady_clock::time_point::max();
-    if (bounded && (!x.deadline_500x || r.scalar || r.remaining <= 1 ||
+    if (bounded && (!x.deadline_500x || (r.scalar && !r.scalar->calls.scoped) || r.remaining <= 1 ||
                     r.remaining > Impl::deadline_interval)) return checked();
     if (!x.arm->current(x.memory, x.watch)) return checked();
     auto& cpu = x.thread->CurrentFrame->State;
@@ -3156,7 +3182,7 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
     }
     if (inputs.read || inputs.vread) {
         const auto t = profile.start();
-        if (!transfer(uc, *x.ctx, x.thread, inputs, nullptr))
+        if (!x.transfer_regs(uc, inputs, nullptr))
             throw std::runtime_error("arm_guest_import");
         profile.finish(inputs.read ? Transitions::mixed : Transitions::vector, t);
     }
@@ -3249,6 +3275,11 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
     r.pc = bank.pc;
     r.remaining = bank.left + bounded;
     x.native += x.arm->charges - before;
+    if (scalar && bounded) {
+        // Attribute checked C3s exactly as record_scoped_return() does.
+        x.jumps += scalar->calls.completed;
+        x.scoped_returns += scalar->calls.completed;
+    }
     // Count every committed helper as a service. Neither a checked RET
     // nor an internal edge is a new physical ARM dispatch.
     if (scalar) x.services += scalar->calls.completed + bool(scalar->calls.pending_ret);
@@ -3281,7 +3312,7 @@ FexExecutor::Boundary FexExecutor::run_native(uc_engine* uc, Run& r, Controls& h
             ++x.spills;
         }
         const auto t = profile.start();
-        if (!transfer(uc, *x.ctx, x.thread, publish, &out))
+        if (!x.transfer_regs(uc, publish, &out))
             throw std::runtime_error("arm_guest_export");
         profile.finish(publish.vwrite ? Transitions::mixed : Transitions::registers, t);
         if (result == Boundary::service && r.primary && !bridge.used && x.pending &&
@@ -3407,7 +3438,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r, Controls& han
         // A declined first instruction has left Unicorn untouched. Rewriting
         // even an unchanged RIP would request a translation-loop break.
         FexExit out{r.pc, flags, changed_fp ? &mxcsr : nullptr};
-        if (r.remaining != entry_budget && !transfer(uc, *x.ctx, x.thread, dirty, &out))
+        if (r.remaining != entry_budget && !x.transfer_regs(uc, dirty, &out))
             throw std::runtime_error("fex_export");
         const auto elapsed = now() - start;
         x.native_ns += elapsed;
@@ -3521,7 +3552,7 @@ FexExecutor::Boundary FexExecutor::dispatch(uc_engine* uc, Run& r, Controls& han
                 }
             }
         }
-        if ((need.read || need.vread) && !transfer(uc, *x.ctx, x.thread, need, nullptr))
+        if ((need.read || need.vread) && !x.transfer_regs(uc, need, nullptr))
             throw std::runtime_error("fex_import");
         live.read |= need.read;
         live.vread |= need.vread;

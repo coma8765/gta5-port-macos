@@ -1,39 +1,65 @@
 # CPU experiments
 
+These experiments use fixed synthetic workloads. For every game use
+[Automatic](../../README.md#inspect-and-launch) with static ARM64 recompilation
+or a separate build containing a matching pretrained ARM64 program.
+[First-touch compilation](../../docs/architecture/README.md#how-the-arm64-code-is-prepared)
+generates code during execution in compatible builds without a linked program.
+Standalone FEXCore and Unicorn execution is deprecated. The live build still
+uses them for checked fallback. The probes below measure reference behavior.
+
 ## Serialized Unicorn diagnostics
 
-After building with Unicorn, run `python3 tests/cpu/serialized.py build` for the full comparison. The runner records the last completed stage and reason. Exit 77 indicates a blocked prerequisite. Exit 1 indicates a failed check. CTest covers smoke tests, fault controls and the report contract.
+Use the [Release build](../../README.md#build-and-test) and build all targets
+so that the [runner](../../tests/cpu/serialized.py) can run its required CTest
+controls. Run the timing comparison alone on an idle host.
+
+```sh
+cmake --build build --parallel 4
+ctest --test-dir build --no-tests=error --output-on-failure \
+  -R '^cpu_(control|serialized(_tick|_report)?)$'
+python3 -B tests/cpu/serialized.py build
+```
+
+The report records the last completed stage and reason. Exit 77 indicates a
+blocked prerequisite. Exit 1 indicates a failed check. To isolate a case,
+invoke the generated worker directly.
 
 * `build/ps5_serialized bench` runs the fixed workload in one context.
 * `build/ps5_serialized bench-pair` splits the same total work between two contexts with independent stacks and TLS. Each budget yield or service exit gives the other runnable context a turn. The switch count covers changes of guest context within ticks, summed across each 1,000-tick batch.
 * `build/ps5_serialized 42` replays scheduling seed 42. The full run covers seeds 0 through 99 and measures cancellation after both contexts have resumed and made progress.
 
-The diagnostic benchmark uses 16,384-instruction slices. The separate A/B session test deliberately uses two-instruction slices to force yields in tiny programs. See [integration evidence](../../docs/legacy/plan/ps5-macos-platform/STEP2.md) for the measured results.
+The [diagnostic benchmark](serialized.cpp) uses 16,384-instruction slices.
+The [runner](../../tests/cpu/serialized.py) expects 200,000 locked increments
+per seed, payload 12,345 and independent TLS values 101 and 102. A timing
+result cannot override a failed state check. The [session test](../../tests/integration/session.cpp)
+compares raw and loader-backed programs in A → B → A order. The service
+exits must report EAX values 42, 13 and 42. The caller in B receives −22. Keep these scheduler checks separate
+from [ARM64 worker admission](../../docs/testing/CPU.md).
 
 ## Step 1B CPU comparison
 
-**Neither candidate qualifies for real input.** Keep Unicorn for single-threaded
-diagnostics. Test a backend with coherent guest atomics next, or serialize guest
-threads and rerun the ordering tests. Keep Rosetta restricted to synthetic probes.
-Its direct host calls and unrestricted host memory access rule out guest execution
-even if its TLS and placement failures are addressed.
+The original comparison ruled out both standalone candidates for game
+execution. Concurrent Unicorn engines lost locked increments. The direct
+Rosetta probe failed TLS and placement checks and has unrestricted host
+memory access. Keep these workers restricted to embedded synthetic code.
 
 ## Reproduce on Apple silicon
 
-Use Apple Clang, Rosetta, CMake, Python 3, and llvm-objcopy. The arm64 Unicorn
-2.1.4 wheel provides headers and a static library. Its code stays local. Review
-licensing before distributing binaries. From the repository root, with dependencies
-already present, omit the pip command and set UNICORN_ROOT to your local prefix.
+From the repository root, use the same Release build with Rosetta installed.
+The [comparison targets](CMakeLists.txt) need `llvm-objcopy`. Set
+`-DCPU_OBJCOPY=/absolute/path/to/llvm-objcopy` at configure time to override
+the NDK default. The original run used a Unicorn 2.1.4 wheel. The current
+[checked library](../jit-lock/README.md) includes patches, so record the
+library and build options when comparing results.
 
 ```sh
-python3 -m pip install --target build/deps unicorn==2.1.4
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUNICORN_ROOT="$PWD/build/deps/unicorn"
 cmake --build build --target ps5_unicorn ps5_rosetta
-ctest --test-dir build -R 'cpu_compare|ps5_(unicorn|rosetta)_smoke' --output-on-failure
-python3 experiments/cpu/run.py build/experiments/cpu > build/cpu.jsonl
+ctest --test-dir build --no-tests=error --output-on-failure \
+  -R '^(cpu_compare|ps5_(unicorn|rosetta)_smoke)$'
+python3 -B experiments/cpu/run.py build/experiments/cpu > build/cpu.jsonl
 ```
 
-Set CPU_OBJCOPY if llvm-objcopy is outside PATH and NDK 23.1.7779620.
 CTest checks mapped arithmetic, SIMD, stack, copy and service behavior. Host
 feature queries denied by a sandbox cause a skip. Run the full comparison in a
 normal terminal. **It deliberately faults disposable workers** and can generate
@@ -78,6 +104,8 @@ excluded from the tick. Peak bytes are ru_maxrss in the benchmark process.
 
 ## Local results
 
+These are historical measurements from the Step 1B build described above.
+
 | Path | Tick p50 / p95 in ms, batches 1–3 | Peak bytes | 64 services, µs | IPC, µs |
 |---|---|---:|---:|---:|
 | Unicorn mapped | 1.518 / 1.582 · 1.516 / 1.589 · 1.512 / 1.548 | 5,701,632 | 31.910 | 8.292 |
@@ -101,4 +129,21 @@ Rosetta cold p50/p95 were 7.80/10.25 ms and maximum cancellation 6.51 ms.
 The tick measures a synthetic subset. AVX, game cadence, real software speed,
 complete guest isolation and the guest service ABI remain unverified here.
 
-For the isolated data-only loop accelerator, see [experimental Rosetta CPU usage and results](../../docs/legacy/rosetta-cpu.md). The direct native probe above remains synthetic-only.
+## Compare checked byte loops
+
+The [loop controls](../../tests/cpu/complement_copy.cpp) compare complement
+copy and conditional updates on checked input buffers. The ARM64 path
+runs in the parent. The Rosetta control uses an adjacent signed x86_64
+helper and requires Rosetta 2. Neither is a live CPU selector.
+
+```sh
+cmake --build build --target complement_copy_test
+ctest --test-dir build --no-tests=error --output-on-failure \
+  -R '^cpu[.](complement_copy|arm64_batches|rosetta)$'
+build/complement_copy_test --benchmark
+```
+
+Run the timed command alone after the controls pass. Compare stable and
+changing inputs separately because result reuse changes the work performed.
+For generated graph and adapter measurements see the
+[CPU measurement guide](../../docs/benchmarking/CPU.md).

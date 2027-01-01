@@ -20,6 +20,8 @@ if __name__ == "__main__" and not find_spec("capstone"):
     sys.exit(77)
 
 import analyze_eboot as audit
+import arm_entries
+import arm_object
 import arm_native
 import arm_prebuild
 import arm_static
@@ -31,6 +33,40 @@ def program(code):
     struct.pack_into("<Q", image, 64 + 32, len(code))
     image[512:512+len(code)] = code
     return image
+
+
+def entry_pcs(root):
+    obj = (root / "entries.o").read_bytes()
+    section = arm_object.SECTION.unpack_from(obj, arm_object.HEADER.size + arm_object.SEGMENT.size)
+    size, start = section[3:5]
+    return [pc for pc, in arm_entries.ENTRY.iter_unpack(obj[start:start+size])]
+
+
+def comparator(width):
+    if width == 4:
+        return bytes.fromhex("8b07 3b06 0f97c0 1c00 0fbec0 c3")
+    save = bytes.fromhex("48897424d0 48897c24e8")
+    compare = bytes.fromhex("488b4424e8 0fb700 488b4c24d0 0fb709 39c8")
+    branch = bytes.fromhex("0f8d 06000000 b8ffffffff c3")
+    return save + compare + branch + compare + bytes.fromhex("0f9fc0 0fb6c0 c3")
+
+
+def comparison_image(shared=bytes.fromhex("31 c0 c3"), search=bytes.fromhex("31 c9 c3")):
+    """One shared comparator and one target reachable only through bsearch."""
+    raw = callback_image(names=("AEJdIVZTEmo", "NesIgTmfF0Q"))
+    code = bytearray.fromhex("eb 00")  # Entry graph for worker generation.
+    for arg, slot, target in (("48 8d 0d", DATA+1016, 48), ("4c 8d 05", DATA+1008, 48),
+                              ("4c 8d 05", DATA+1008, 48+len(shared))):
+        code += bytes.fromhex(arg)
+        code += struct.pack("<i", target - len(code) - 4)
+        code += bytes.fromhex("ff 15")
+        code += struct.pack("<i", slot - RX - len(code) - 4)
+    code += b"\xc3"
+    code = code.ljust(48, b"\xcc") + shared + search
+    struct.pack_into("<Q", raw, 24, RX)
+    struct.pack_into("<Q", raw, 64 + 32, len(code))
+    raw[512:512+len(code)] = code
+    return raw
 
 
 class EbootAudit(unittest.TestCase):
@@ -88,6 +124,132 @@ class EbootAudit(unittest.TestCase):
         self.assertEqual(report["images"][0]["default"]["metadata"]["format"], "self")
         self.assertEqual(report["totals"]["decoded"], 2)
 
+    def check_worker_heads(self, img, offsets, libraries=()):
+        frames = []
+        seeds, _ = arm_prebuild.read_seeds(img.seeds, frames=frames)
+        # A compact head shares a resume target with interior instructions.
+        # Check head membership before that distinction is lost in entries.o.
+        with patch.object(arm_entries.Table, "add", autospec=True,
+                          side_effect=arm_entries.Table.add) as add:
+            arm_prebuild.generate_images(self.root / "program.hpp", img.image, img.base,
+                                         img.entry, False, seeds, {}, libraries, frames=frames, extractor=LOADER)
+        expected = {}
+        self.assertCountEqual([call.args[1] for call in add.call_args_list],
+                              [image.base for image in (img, *libraries)])
+        for call in add.call_args_list:
+            _, base, _, blocks, compact = call.args
+            for offset in offsets:
+                pc = base + offset
+                self.assertIn(pc, blocks)
+                expected[pc] = f"r{base}" if pc in compact else f"b{pc}"
+
+        # Resolve the selected PCs in the combined Mach-O table. Each image
+        # has its own resume symbol, even for identical instruction bytes.
+        obj = (self.root / "entries.o").read_bytes()
+        section = arm_object.HEADER.size + arm_object.SEGMENT.size
+        data, _, relocs, count = arm_object.SECTION.unpack_from(obj, section)[4:8]
+        # LC_BUILD_VERSION (24 bytes) precedes LC_SYMTAB.
+        symtab = section + arm_object.SECTION.size + 24
+        symbols, total, strings, _ = struct.unpack_from("<4I", obj, symtab + 8)
+        for index in range(count):
+            pos = index * arm_entries.ENTRY.size
+            pc, addend = struct.unpack_from("<QQ", obj, data + pos)
+            if pc not in expected:
+                continue
+            offset, flags = struct.unpack_from("<II", obj, relocs + 8 * (count - index - 1))
+            self.assertEqual((offset, addend), (pos + arm_entries.RUN, 0))
+            ordinal = flags & 0xffffff
+            self.assertTrue(0 < ordinal < total)
+            self.assertEqual(flags, arm_object.EXTERNAL_POINTER | ordinal)
+            name, *_ = arm_object.SYMBOL.unpack_from(obj, symbols + ordinal * arm_object.SYMBOL.size)
+            target = expected.pop(pc)
+            self.assertEqual(obj[strings+name:].split(b"\0", 1)[0],
+                             f"__ZN3ps53cpu10arm_native{len(target)}{target}ERNS1_7MachineE".encode())
+        self.assertFalse(expected)
+
+    def test_callback_evidence_matches_worker(self):
+        self.source.write_bytes(comparison_image())
+        img, = audit.extract(self.source, LOADER, self.root, False)
+        snapshots = []
+        discover = arm_static.discover
+
+        def record(*args, **kwargs):
+            rows = discover(*args, **kwargs)
+            snapshots.append(sorted(rows, key=lambda r: r["pc"]))
+            return rows
+
+        with patch.object(arm_static, "discover", record):
+            audit.discover(img, self.root / "rows")
+            self.check_worker_heads(img, (48, 51))
+        offline, worker = snapshots
+        self.assertEqual(offline, worker)
+        self.assertEqual(worker[-2]["callbacks"], (("bsearch", 48, 22), ("qsort", 48, 9)))
+        self.assertEqual(worker[-1]["callbacks"], (("bsearch", 51, 35),))
+        self.assertEqual(list(audit.ranges(self.root / "rows"))[-2:], [(48, 3), (51, 3)])
+
+        entries = entry_pcs(self.root)
+        owner = (self.root / "program.hpp").read_text()
+        self.assertEqual(owner.count("Callback::Kind::"), 3)
+        for row in offline:
+            for kind, target, _ in row.get("callbacks", ()):
+                ordinal = entries.index(img.base + target)
+                self.assertIn(f"{{{target}, {ordinal}, 0, Callback::Kind::{kind}, 0}}", owner)
+
+    def test_proof_batch(self):
+        # Each row starts at an independent snapshot. Include the final
+        # truncated prefix at the actual end of the image.
+        for width in (2, 4):
+            body = comparator(width)
+            self.assertEqual(arm_prebuild.prove_comparators(LOADER, body, [0]), {0: width})
+            for end in range(1, len(body)):
+                self.assertEqual(arm_prebuild.prove_comparators(LOADER, body[:end], [0]), {0: 0})
+        sign = comparator(4).replace(b"\x0f\x97", b"\x0f\x9f")
+        branch = comparator(2).replace(b"\x8d\x06", b"\x8d\x07")
+        store = comparator(2).replace(b"\x74\x24", b"\x74\x27")
+        reverse = comparator(2).replace(b"\x39\xc8", b"\x39\xc1")
+        # A return outside the proof window cannot complete the function.
+        overlong = b"\x90" * 90 + comparator(2)
+        data = b"".join(body.ljust(256, b"\xcc") for body in (sign, branch, store, reverse, overlong))
+        offsets = list(range(0, len(data), 256))
+        self.assertEqual(arm_prebuild.prove_comparators(LOADER, data, offsets), dict.fromkeys(offsets, 0))
+        for malformed in (b"\x00", b"\x02\x90"):
+            reply = subprocess.run([LOADER, "--prove-comparators"], input=malformed, capture_output=True)
+            self.assertNotEqual(reply.returncode, 0)
+
+    def test_callbacks_rebased_library_and_checked_target(self):
+        shared = comparator(2)
+        self.source.write_bytes(comparison_image(shared, comparator(4)))
+        img, = audit.extract(self.source, LOADER, self.root, False)
+        delta = -0x100000  # Libraries need not follow the main RX in entry order.
+        slots = self.root / "lib.callbacks"
+        slots.write_text("".join(f"{int(pc)+delta} {kind}\n" for pc, kind in
+                                 (line.split() for line in img.callbacks.read_text().splitlines())))
+        rx = self.root / "lib.image"
+        target = 48 + len(shared)
+        rx.write_bytes(img.image.read_bytes()[:target] + b"\x0f\x0b")
+        lib = arm_prebuild.Library(img.base + delta, img.entry + delta, img.digest,
+                                  rx, slots, img.tables, img.seeds)
+
+        def generate(directory):
+            directory.mkdir()
+            for path in (img.callbacks, img.tables):
+                (directory / path.name).write_bytes(path.read_bytes())
+            header = directory / "program.hpp"
+            arm_prebuild.generate_images(header, img.image, img.base, img.entry, False, (), {}, [lib],
+                                         extractor=LOADER)
+            return header.read_text(), entry_pcs(directory)
+
+        owner, entries = generate(self.root / "first")
+        self.assertEqual(generate(self.root / "repeat"), (owner, entries))
+        self.assertEqual(owner.count("Callback::Kind::"), 6)
+        for i, base in enumerate((img.base, lib.base)):
+            ordinal = entries.index(base + 48)
+            for kind in ("bsearch", "qsort"):
+                self.assertIn(f"{{48, {ordinal}, {i}, Callback::Kind::{kind}, 2}}", owner)
+        self.assertIn(f"{{{target}, {entries.index(img.base + target)}, 0, Callback::Kind::bsearch, 4}}", owner)
+        self.assertNotIn(lib.base + target, entries)
+        self.assertIn(f"{{{target}, Callback::no_entry, 1, Callback::Kind::bsearch, 0}}", owner)
+
     def test_masked_switch_reaches_analyzer_and_worker(self):
         # Append four relative slots to the generated ELF's read-only load.
         # Its existing FDE starts at RX+8. Only the switch reaches the cases.
@@ -110,8 +272,6 @@ class EbootAudit(unittest.TestCase):
         rows = self.root / "rows"
         self.assertEqual(audit.discover(img, rows)["decoded"], 11)
         self.assertEqual(list(audit.ranges(rows))[-2:], [(pc, 3) for pc in cases])
-        frames = []
-        seeds, _ = arm_prebuild.read_seeds(img.seeds, frames=frames)
 
         # Relocate a second copy as a library. Each image can spend four slots.
         delta = 0x100000
@@ -123,12 +283,8 @@ class EbootAudit(unittest.TestCase):
         lib = arm_prebuild.Library(img.base + delta, img.entry + delta, img.digest, img.image,
                                   img.callbacks, library_tables, img.seeds)
         with patch("arm_switches.MAX_SLOTS", 4):
-            arm_prebuild.generate_images(self.root / "combined.hpp", img.image, img.base, img.entry,
-                                         False, seeds, {}, [lib], frames=frames)
-        for index, base in enumerate((img.base, lib.base)):
-            entries = (self.root / str(index) / "entries.inc").read_text()
-            for pc in cases:
-                self.assertIn(f", b{base + pc}}}", entries)
+            self.check_worker_heads(img, cases, [lib])
+        self.assertNotIn("PS5_ARM_CALLBACKS", (self.root / "program.hpp").read_text())
 
         # A legacy extractor supplies the same starts without extents.
         img.seeds.write_text("elf unwind-index\n8 unwind\n")

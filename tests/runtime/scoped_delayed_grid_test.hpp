@@ -150,4 +150,103 @@ static void delayed_grid_tests(std::span<const uint32_t> scratch) {
     denied();
     reg(60,0);
     check(fold().size()==launches.size());
+
+    // Independent dispatches can reach a conditional child before any
+    // draw, then resume with more work after a full graphics barrier.
+    words.clear();
+    draws.clear();
+    launches.clear();
+    constexpr W first_guard = 0x210000, last_guard = 0x210010;
+    resource(first_guard,{0,0});
+    resource(last_guard,{0,0});
+    auto call = [&](W guard) {
+        const auto at = words.size();
+        add({0xc0022000,0x31100,guard,0,0xc0023f01,0x220000,0,0x0f200004,
+             0xc0022000,0x1100,0,0});
+        return at;
+    };
+    auto bind = [&] { add({0xc0036300,narrow,0,0x80000000,7}); };
+    auto direct = [&](W slots) {
+        add({0xc0007600 | (slots << 16),0x240});
+        words.resize(words.size()+slots,W(launches.size()+1));
+        launches.push_back(words.size());
+        add({0xc0031500,2,1,slots == 14 ? 2u : 1u,0x41});
+    };
+    auto flush = [&](W cache) {
+        add({0xc0004600,0x407,0xc0065800,0,UINT32_MAX,0xff,0,0,0x19,cache});
+    };
+    grid(false);
+    const auto early = call(first_guard);
+    barrier();
+    for (W n : {8u,14u}) {
+        bind();
+        direct(n);
+        barrier();
+    }
+    bind();
+    direct(12);
+    bind();
+    direct(12);
+    flush(0x103c0);
+    for (W n : {8u,4u,4u}) {
+        bind();
+        direct(n);
+    }
+    bind();
+    const auto event = words.size();
+    add({0xc0004600,0x2c,0xc0065800,0x4000,0xfffffffe,0xff,1,0,0x19,0});
+    direct(8);
+    bind();
+    direct(12);
+    add({0xc0039f00,cx,0,0x80000000,1});
+    flush(0x103e0);
+    draw();
+    barrier();
+    call(first_guard);
+    const auto late = call(last_guard);
+    barrier();
+    draw();
+    barrier();
+    add({0xc0064900,0x528,0x42000000,0x300000,0,42,0,0});
+    auto raw = c;
+    raw.resources.clear();
+    const auto structural = scoped_detail::scan_indexed(raw,true);
+    const auto resolved = plan_scoped_indexed(c);
+    for (const auto* p : {&structural,&resolved}) {
+        check(p->draws == draws && p->dispatches == launches && !p->handle);
+        check(p->buffer_continuations.empty() && p->sync.acquires == 10);
+    }
+    const auto registers = fold();
+    check(registers.size() == launches.size() && registers[7].user[0] == 8 &&
+          registers[7].user[4] == 6 && registers[8].user[4] == 9);
+    passes.clear();
+    check(scoped_indexed_draws(c,0,0,0,0,0,nullptr,launches,nullptr,&passes).empty());
+    check(passes.size() == draws.size());
+    auto refuse = [&](const auto& input, bool preliminary, size_t fault = SIZE_MAX) {
+        try { (void)scoped_detail::scan_indexed(input,preliminary); check(false); }
+        catch (const gpu::Error& e) { check(fault == SIZE_MAX || e.offset == fault); }
+    };
+    refuse(raw,false,early);
+    for (auto guard : {early,late}) {
+        auto bad = c;
+        auto& bytes = bad.resources[guard == early ? 4 : 5].bytes;
+        bytes.back() = 1;
+        refuse(bad,false,guard);
+        bytes.assign(16,0);
+        refuse(bad,false,guard);
+    }
+    for (bool preliminary : {true,false}) {
+        auto bad = c;
+        bad.commands.words[words.size()-5] = first_guard;
+        refuse(bad,preliminary,words.size()-8); // The last predicate cannot hide an earlier alias.
+        for (auto pos : {early+9,late+13,launches[1]+2,launches[2]+4,launches[4]-15,
+                         launches[6]+3,event+1,event+3,event+8,draws.front()-16}) {
+            bad = c;
+            bad.commands.words[pos] = 0;
+            refuse(bad,preliminary);
+        }
+        bad = c;
+        bad.commands.words.resize(event+7);
+        refuse(bad,preliminary);
+    }
 }

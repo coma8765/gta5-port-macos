@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Offline PS5 shader inventory using the project's extractor, AnyPS5 frontend and direct Metal translators.
 
-Inputs may be an explicit .ffpfsc image or eboot.bin with embedded graphics,
+Inputs may be an explicit .ffpfsc image, eboot.bin or .ps5s resource snapshot,
+a .ps5c compute request,
 directories of shaders, supported UE4 v9 .pak files, a
 GlobalShaderCache-SF_PS5.bin, or stage-labelled RDNA files (pixel-*.bin,
 primitive-*.bin, vertex-*.bin and compute-*.bin). No guest code is run.
@@ -27,7 +28,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 DEFAULT_PROBE = HERE.parent / "build-shaders/shader_probe"
 PIN = "7251c7a862859da6026950850db2287ae027ba14"
-STAGES = ("pixel", "primitive", "vertex", "compute")
+STAGES = ("pixel", "primitive", "vertex", "compute", "gs_front", "gs_back")
 CACHE = "globalshadercache-sf_ps5.bin"
 CHECKS = ("decode", "ir32", "ir64", "direct_msl", "metal")
 MAX_SHADER = 524288
@@ -71,6 +72,9 @@ def load_module(path):
     return module
 
 
+compute_calls = load_module(HERE / "shader_analysis/compute_calls.py")
+
+
 def file_kind(path):
     low = path.name.lower()
     if low == CACHE:
@@ -112,8 +116,10 @@ def candidates(inputs, forced_stage):
             kind = file_kind(path)
             if path.name == "eboot.bin" or path.suffix.lower() == ".ffpfsc":
                 kind = "embedded"
+            elif path.suffix.lower() in (".ps5s", ".ps5c"):
+                kind = "submission"
             if forced_stage:
-                if kind in ("pak", "cache", "embedded") or path.name.lower() == "eboot.bin":
+                if kind in ("pak", "cache", "embedded", "submission") or path.name.lower() == "eboot.bin":
                     raise ValueError("--stage is for raw RDNA shader files only")
                 kind = forced_stage
             if path.resolve() not in seen:
@@ -145,6 +151,7 @@ class Shader:
     values: dict = field(default_factory=dict)
     errors: list = field(default_factory=list)
     forms: Counter = field(default_factory=Counter)
+    dispatch_digest: str = ""
 
 
 def embedded(path, args):
@@ -159,7 +166,8 @@ def embedded(path, args):
     stream = io.BytesIO(result.stdout)
     while line := stream.readline(160):
         stage, layout, header, code, size = line.decode("ascii").split()
-        if (stage not in STAGES or layout not in ("embedded_elf", "paired_tables")
+        if (stage not in STAGES
+                or layout not in ("embedded_elf", "paired_tables", "inline_program")
                 or not 0 < int(size) <= MAX_SHADER or not header.isdigit() or not code.isdigit()):
             raise ValueError("Invalid embedded allocation descriptor")
         payload = stream.read(int(size))
@@ -168,25 +176,104 @@ def embedded(path, args):
         yield stage, "", payload, layout, int(header), int(code)
 
 
-def discover(args, folder):
+def submission(path, args, tag, proofs, request=None, draws=None):
+    """Use only exact relocated header/code resource pairs in a verified PS5S snapshot."""
+    gpu = load_module(HERE / "analyze_gpu_submission.py")
+    data = request or read_small(path, gpu.MAX_BYTES)
+    resources = compute_calls.unpack(data, gpu) if request else gpu.decode(data)[3]
+    spans = {lo: (hi-lo, pos) for lo, hi, pos in resources}
+    if request:
+        yield from submission_programs(data, spans, resources)
+        return
+    geometry = load_module(HERE / "shader_analysis/geometry.py")
+    halves = geometry.allocations(data, spans, MAX_SHADER)
+    try:
+        rows = submission_programs(data, spans)
+        if halves:
+            rows = sorted(rows + halves, key=lambda r: r[4])
+            proofs[tag] = geometry.verify(data, spans, rows, args, Shader, parse_probe)
+    except (ValueError, OSError) as exc:
+        # A rejected primitive registration must not hide independent halves.
+        # Preserve the source error and never treat it as a successful link.
+        proofs[tag] = [(None, None, None, tidy(exc))]
+        yield from halves
+        raise
+    yield from rows
+    if draws is not None:
+        draws.append((data, resources, rows))
+
+
+def submission_programs(data, spans, resources=None):
+    request = resources is not None
+    stages = (("compute", 0x20c), ("pixel", 8), ("primitive", 0xc8))
+    rows = []
+    for index, (address, (size, pos)) in enumerate(spans.items()):
+        if request and index % 2:
+            continue
+        if size < 96 or data[pos:pos+8] != struct.pack("<II", 0x34333231, 24):
+            if request:
+                raise ValueError("Missing compute program header")
+            continue
+        stage, count = data[pos+90], data[pos+92]
+        length, n = struct.unpack_from("<II", data, pos+64)
+        code, = struct.unpack_from("<Q", data, pos+16)
+        sh, = struct.unpack_from("<Q", data, pos+32)
+        if request and (stage or code != resources[index+1][0] or n > 65536):
+            raise ValueError("Mismatched compute allocation")
+        offset = sh - address
+        if stage in (4, 6):
+            continue
+        if (stage >= len(stages) or not address or address % 8 or length != size or size % 8
+                or size > 65536 or not code or code % 256 or code >= 1 << 48
+                or not 0 < n <= MAX_SHADER or n % (4 if request else 16) or count < 2 or offset % 4
+                or not 96 <= offset <= size - count*8):
+            raise ValueError("Invalid captured shader header")
+        name, reg = stages[stage]
+        pairs = list(struct.iter_unpack("<II", data[pos+offset:pos+offset+8*count]))
+        matches = [i for i, (r, _) in enumerate(pairs) if r in (reg, reg+1)]
+        if (len(matches) != 2 or matches[1] != matches[0]+1
+                or pairs[matches[0]] != (reg, (code >> 8) & 0xffffffff)
+                or pairs[matches[1]][0] != reg+1 or pairs[matches[1]][1] & 255 != code >> 40):
+            raise ValueError("Captured shader register pair does not match its code address")
+        if code not in spans or spans[code][0] != n:
+            raise ValueError("Missing or incomplete captured shader code")
+        start = spans[code][1]
+        body = memoryview(data)[start:start+n]
+        if request and index:
+            continue  # A callee ends at its verified return.
+        if not any(word == 0xbf810000 for word, in struct.iter_unpack("<I", body)):
+            raise ValueError("Missing captured shader end marker")
+        rows.append((name, "", body, "compute_request" if request else "submission", pos, start))
+    return rows
+
+
+def discover(args, folder, proofs):
     shaders, sources, records = {}, [], []
     extractor = unpack = None
     for tag, path, kind in candidates(args.inputs, args.stage):
         before = len(records)
         note = ""
+        request = None
+        draws = []
         try:
             if kind == "embedded":
                 if not args.probe.is_file() or not os.access(args.probe, os.X_OK):
                     raise ValueError(NO_PROBE)
                 items = embedded(path, args)
+            elif kind == "submission":
+                if path.suffix.lower() == ".ps5c":
+                    request = read_small(path, (4 << 20) + 40)
+                items = submission(path, args, tag, proofs, request, draws if args.pixel_draws else None)
             elif kind in ("pak", "cache"):
                 if extractor is None:
                     extractor = load_extractor(args.repo)
                 if unpack is None:
                     unpack = extractor.lz4_decoder()
                 data = extractor.read_cache(path) if kind == "pak" else read_small(path, MAX_CACHE)
+                # Older --repo checkouts expose only graphics stages.
+                options = {"include_compute": True} if 0 in extractor.STAGES else {}
                 items = ((extractor.STAGES[s], pos, payload, "global_cache", "", "")
-                         for s, pos, _, payload in extractor.records(data, unpack))
+                         for s, pos, _, payload in extractor.records(data, unpack, **options))
             elif kind in STAGES:
                 items = [(kind, "", read_small(path, MAX_SHADER), "raw", "", "")]
             else:
@@ -195,18 +282,28 @@ def discover(args, folder):
                 if not 0 < len(code) <= MAX_SHADER or len(code) % 4:
                     raise ValueError("Shader must contain 1 to 131072 complete 32-bit words")
                 digest = hashlib.sha256(code).hexdigest()
-                key = stage, digest
+                dispatch = request[8:40].hex() if request else ""
+                key = stage, digest, dispatch
                 if key not in shaders:
                     sid = f"{stage}-{len(shaders)+1:06}"
-                    dest = folder / f"{sid}.bin"
+                    dest = folder / (sid + (".ps5c" if request else ".bin"))
                     if not args.inventory_only:
-                        dest.write_bytes(code)
-                    shaders[key] = Shader(sid, stage, digest, len(code), dest)
+                        dest.write_bytes(request or code)
+                    shaders[key] = Shader(sid, stage, digest, len(code), dest, dispatch_digest=dispatch)
                 shader = shaders[key]
                 shader.refs += 1
-                records.append((tag, offset, shader.id, stage, len(code), digest, layout, header_pos, code_pos))
+                positions = (("", "", header_pos, code_pos) if kind == "submission" else
+                             (header_pos, code_pos, "", ""))
+                records.append((tag, offset, shader.id, stage, len(code), digest, layout, *positions))
+            if draws:
+                pixel = load_module(HERE / "shader_analysis/pixel_draws.py")
+                batch, note = pixel.contexts(*draws.pop(), args, Shader, parse_probe, len(shaders)+1)
+                for shader, header, pos, word in batch:
+                    shaders[("pixel", shader.digest, tag, word)] = shader
+                    records.append((tag, "", shader.id, "pixel", shader.size, shader.digest,
+                                    f"pixel_draw_word_{word}", "", "", header, pos))
             if len(records) == before:
-                note = "No recognized graphics records"
+                note = "No recognized shader records"
         except (ValueError, OSError, ImportError, struct.error, KeyError, AttributeError) as exc:
             note = tidy(exc)
         sources.append((tag, kind or "unknown", len(records)-before, "error" if note else "ok", note))
@@ -218,6 +315,10 @@ def classify(phase, op, mentioned, detail):
     reason = detail.lower()
     if phase == "metal":
         return "metal_compilation"
+    if (phase in ("ir32", "ir64") and op == "SSwappcB64" and
+            "computed/data-dependent s_swappc_b64 call target" in reason and
+            "not statically resolvable" in reason):
+        return "unresolved_call_target"
     if re.search(r"unsupported (?:[\w-]+ ){0,4}(?:operand|modifier)\b|invalid operand kind", reason):
         return "unsupported_operand"
     if phase == "decode":
@@ -247,6 +348,13 @@ def parse_probe(stdout, batch):
         kind, name, *fields = parts
         if kind == "END" and not fields:
             complete.add(name)
+        elif kind == "B" and len(fields) == 2 and lookup[name].stage == "pixel":
+            if not all(n.isdigit() and int(n) <= limit for n, limit in zip(fields, (32, 16))):
+                raise ValueError("Invalid pixel binding requirements")
+            rows[name].append((kind, fields))
+        elif kind == "C" and lookup[name].path.suffix == ".ps5c":
+            compute_calls.validate(fields)
+            rows[name].append((kind, fields))
         elif kind == "I" and len(fields) == 4:
             if not fields[3].isdigit() or int(fields[3]) < 1:
                 raise ValueError("invalid instruction count")
@@ -263,6 +371,14 @@ def parse_probe(stdout, batch):
     for name, shader in lookup.items():
         checks, values, events, forms = {}, {}, [], Counter()
         for kind, fields in rows[name]:
+            if kind == "B":
+                if "user_words" in values:
+                    raise ValueError("Duplicate pixel binding requirements")
+                values["user_words"], values["volume_textures"] = map(int, fields)
+                continue
+            if kind == "C":
+                values.setdefault("compute_calls", []).append(fields)
+                continue
             if kind == "I":
                 family, op, shape, quantity = fields
                 forms[(family, op, shape)] += int(quantity)
@@ -323,11 +439,15 @@ def analyze(args, shaders):
         return
     if not args.probe.is_file() or not os.access(args.probe, os.X_OK):
         raise ValueError(NO_PROBE)
+    if getattr(args, "front_record", None):
+        geometry = load_module(HERE / "shader_analysis/geometry.py")
+        geometry.check_fronts(args, shaders, read_small, MAX_SHADER, parse_probe)
+    shaders = [s for s in shaders if not s.checks]  # Skip contexts already checked separately.
     for base in range(0, len(shaders), args.batch_size):
         part = shaders[base:base+args.batch_size]
         run_batch(part, args)
         if not args.quiet:
-            print(f"Checked {base+len(part):,}/{len(shaders):,} unique shaders", file=sys.stderr)
+            print(f"Checked {base+len(part):,}/{len(shaders):,} analysis contexts", file=sys.stderr)
 
 
 def file_hash(path):
@@ -338,22 +458,34 @@ def file_hash(path):
     return h.hexdigest()
 
 
-def write_report(root, args, shaders, sources, records):
+def write_report(root, args, shaders, sources, records, proofs):
     write_csv(root, "sources.csv", ("source", "type", "records", "status", "detail"), sources)
     write_csv(root, "records.csv", ("source", "cache_record_offset", "shader_id", "stage",
-                                    "bytes", "sha256", "layout", "eboot_header_offset", "eboot_code_offset"), records)
+                                    "bytes", "sha256", "layout", "eboot_header_offset", "eboot_code_offset",
+                                    "submission_header_offset", "submission_code_offset"), records)
     write_csv(root, "shaders.csv", ("shader_id", "stage", "sha256", "bytes", "records",
-              *CHECKS, "instructions", "ir32_blocks", "ir64_blocks", "export_mode"),
+              *CHECKS, "instructions", "ir32_blocks", "ir64_blocks", "export_mode", "user_words", "volume_textures"),
               ((s.id, s.stage, s.digest, s.size, s.refs, *(s.checks[c] for c in CHECKS),
-                *(s.values.get(c, "") for c in ("decode", "ir32", "ir64", "direct_msl"))) for s in shaders))
+                *(s.values.get(c, "") for c in ("decode", "ir32", "ir64", "direct_msl",
+                                               "user_words", "volume_textures"))) for s in shaders))
 
+    if getattr(args, "front_record", None):
+        write_csv(root, "geometry_fronts.csv", ("shader_id", "record_sha256", "executable_bytes",
+                  "handoff_pc_bytes"), ((s.id, *s.values["front"]) for s in shaders if "front" in s.values))
+    compute_calls.report(root, shaders, write_csv)
+    counted = set()
     totals, affected, record_totals = Counter(), Counter(), Counter()
     for s in shaders:
+        allocation = s.stage, s.digest
         for form, n in s.forms.items():
             k = (s.stage, *form)
-            totals[k] += n
-            affected[k] += 1
+            if allocation not in counted:
+                totals[k] += n
+                affected[k] += 1
             record_totals[k] += n * s.refs
+        if s.forms:
+            counted.add(allocation)
+    allocations = {(s.stage, s.digest) for s in shaders}
     write_csv(root, "instructions.csv", ("stage", "family", "opcode", "operands",
               "unique_shader_sites", "affected_unique_shaders", "sites_including_duplicates"),
               ((*k, n, affected[k], record_totals[k]) for k, n in totals.most_common()))
@@ -370,6 +502,10 @@ def write_report(root, args, shaders, sources, records):
         write_csv(root, name+".csv", EVENT_FIELDS, lines)
 
     by_id = {s.id: s for s in shaders}
+
+    def distinct(ids):
+        return len({(by_id[s].stage, by_id[s].digest) for s in ids})
+
     grouped = defaultdict(set)
     opcode_groups, opcode_forms = defaultdict(set), defaultdict(set)
     for sid, stage, phase, category, pc, op, fam, operands, _, detail in events:
@@ -383,11 +519,11 @@ def write_report(root, args, shaders, sources, records):
             opcode_forms[key].add(operands)
     write_csv(root, "rejected_opcodes.csv", ("stage", "phase", "category", "family", "opcode",
               "operand_forms", "affected_unique_shaders", "affected_records", "example_shader"),
-              ((*k, len(opcode_forms[k]), len(ids), sum(by_id[s].refs for s in ids), min(ids))
+              ((*k, len(opcode_forms[k]), distinct(ids), sum(by_id[s].refs for s in ids), min(ids))
                for k, ids in sorted(opcode_groups.items(), key=lambda p: (-len(p[1]), p[0]))))
     write_csv(root, "rejected_forms.csv", ("stage", "phase", "category", "family", "opcode",
               "operands", "reason", "affected_unique_shaders", "affected_records", "example_shader"),
-              ((*k, len(ids), sum(by_id[s].refs for s in ids), min(ids))
+              ((*k, distinct(ids), sum(by_id[s].refs for s in ids), min(ids))
                for k, ids in sorted(grouped.items(), key=lambda p: (-len(p[1]), p[0]))))
 
     states = {c: dict(Counter(s.checks[c] for s in shaders)) for c in CHECKS}
@@ -400,19 +536,29 @@ def write_report(root, args, shaders, sources, records):
         probe_sha256=None if args.inventory_only or not shaders else file_hash(args.probe),
         status="no_inputs" if not shaders else "partial" if incomplete else "complete",
         sources=len(sources), source_errors=source_errors, records=len(records),
-        unique_shaders=len(shaders), duplicate_records=len(records)-len(shaders),
-        stages=dict(Counter(s.stage for s in shaders)),
+        unique_shaders=len(allocations), duplicate_records=len(records)-len(allocations),
+        analysis_contexts=len(shaders),
+        stages=dict(Counter(stage for stage, _ in allocations)),
         decoded_instructions=sum(totals.values()), decoded_instruction_forms=len(totals),
         rejection_signatures=len(grouped), rejection_opcode_groups=len(opcode_groups),
         checks=states, report_rows={k:len(rows) for k,rows in views.items()},
-        unique_shaders_with_failures=len({e[0] for e in events if e[2] != "probe"}),
+        shaders_requiring_volume_binding=sum(bool(s.values.get("volume_textures")) for s in shaders),
+        unique_shaders_with_failures=distinct(e[0] for e in events if e[2] != "probe"),
         limitations=[
-            "Discovery covers recognized raw files, unencrypted UE4 v9 global graphics caches, embedded AMDGPU ELF and supported AGC tables. Other layouts and runtime shaders can be missed.",
-            "Identity is (stage, SHA-256 of allocation bytes). Header and draw-time bindings are outside this diagnostic.",
-            "IR uses default inputs for both wave sizes. Primitive is tested as vertex with user-data base 8. The separate direct MSL path tests pixel and vertex shaders only.",
+            "Discovery covers recognized raw files, PS5S resource pairs, PS5C compute requests, UE4 v9 global caches, embedded AMDGPU ELF and supported AGC tables or inline records. Other layouts and runtime shaders can be missed.",
+            "Identity is (stage, SHA-256 of allocation bytes). Each distinct compute request is checked separately.",
+            "IR uses default inputs for both wave sizes except for verified compute requests and linked geometry. Primitive is tested as vertex with user-data base 8. The separate direct MSL path tests pixel and vertex shaders only.",
+            "Split geometry halves are decoded separately. Linked IR requires a matching fused registration in the same PS5S snapshot.",
+            "Archive replay requires initialized user words. 3D sampling requires a complete linear RGBA8Unorm volume and a supported sampler. Function creation alone does not verify bindings.",
             "Each backend may stop at its first failure per shader. Diagnostic views overlap. Source-mention hints are candidates, not proven opcode failures.",
             "Blocked means an earlier phase failed. Unavailable means no Metal device. A compiled function does not verify rendering."
         ])
+    if any(s.stage in ("gs_front", "gs_back") for s in shaders):
+        geometry = load_module(HERE / "shader_analysis/geometry.py")
+        report["geometry"] = geometry.report(root, records, proofs, write_csv, EVENT_FIELDS, args.inventory_only)
+        report["limitations"].append(
+            "Geometry links require a matching fused PS5S registration. Linked IR uses the primitive "
+            "profile with merged user SGPR count. Allocation checks count the captured primitive separately.")
     if args.live_index:
         live = load_module(HERE / "shader_analysis/live_index.py")
         try:
@@ -439,12 +585,21 @@ def main(argv=None):
     parser.add_argument("--live-index", type=Path, help="Trusted prepared v2 index.json to compare with saved draw packs")
     parser.add_argument("--stage", choices=STAGES, help="Stage for explicitly supplied raw files")
     parser.add_argument("--inventory-only", action="store_true", help="Skip translation. Embedded inputs still require the helper")
+    parser.add_argument("--front-record", action="append", nargs=2, metavar=("SHA256", "FILE"),
+                        help="Verify an original relative front header plus allocation with --no-metal")
+    parser.add_argument("--pixel-draws", action="store_true",
+                        help="Also check each reduced draw in explicit PS5S inputs with --no-metal")
     parser.add_argument("--no-metal", action="store_true", help="Translate to MSL without compiling Metal functions")
     parser.add_argument("--batch-size", default=32, type=int, help="Unique shaders per helper process (1–128)")
     parser.add_argument("--timeout", type=int, default=90, help="Seconds per batch before bisection")
     parser.add_argument("--fail-on-findings", action="store_true", help="Exit 3 on shader failures in a complete run")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
+    if args.front_record and (not args.no_metal or args.inventory_only):
+        parser.error("--front-record requires --no-metal without --inventory-only")
+    if args.pixel_draws and (not args.no_metal or args.inventory_only or args.live_index or
+                             not any(p.suffix.lower() == ".ps5s" for p in args.inputs)):
+        parser.error("--pixel-draws requires --no-metal and a PS5S input without inventory-only or live-index")
     if not 1 <= args.batch_size <= 128 or args.timeout < 1:
         parser.error("Invalid batch size or timeout")
     if args.out.exists() or args.out.is_symlink():
@@ -453,12 +608,13 @@ def main(argv=None):
         args.out.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=args.out.parent, prefix=".shader-analysis-") as temp:
             root = Path(temp).resolve()
-            shaders, sources, records = discover(args, root)
-            if shaders:
+            proofs = {}
+            shaders, sources, records = discover(args, root, proofs)
+            if shaders or args.front_record:
                 analyze(args, shaders)
             stage = root / "report"
             stage.mkdir(mode=0o700)
-            report = write_report(stage, args, shaders, sources, records)
+            report = write_report(stage, args, shaders, sources, records, proofs)
             if args.out.exists() or args.out.is_symlink():
                 raise ValueError("Output appeared during analysis")
             stage.rename(args.out)
@@ -467,7 +623,8 @@ def main(argv=None):
     print(json.dumps({"output": str(args.out.resolve()), **report}, indent=2))
     if report["status"] != "complete":
         return 1
-    return 3 if args.fail_on_findings and report["unique_shaders_with_failures"] else 0
+    failures = report["unique_shaders_with_failures"] or report.get("geometry", {}).get("programs_with_failures")
+    return 3 if args.fail_on_findings and failures else 0
 
 
 if __name__ == "__main__":

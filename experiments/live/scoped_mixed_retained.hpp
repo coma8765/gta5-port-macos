@@ -218,19 +218,22 @@ inline auto prepare_layers(id<MTLCommandQueue> queue, const auto& run,
             charge_module(d.vertex);
             charge_module(d.fragment);
             const auto& draw = modules.emplace_back(std::move(pair.draw));
-            const IndexedPassRequest r{window.capture,pass,ordinal,target,{},{run.journal,target},{}};
+            const IndexedPassRequest r{window.capture,pass,ordinal,target,{},{run.journal,target,pass.draw},{}};
             auto inputs = indexed_binding_inputs(r,draw);
-            // Drop both callbacks borrowing this transient request. Only
-            // projected spans, verified against inventory above, are readable.
+            // Replace every callback borrowing the transient request. Both
+            // readers retain only the projected spans from the inventory.
             inputs.dcc_sample = {};
-            inputs.read = [stop=run.stop,memory=r.memory,at=pass.draw,selected=std::move(selected)](
-                    gpu::Address address,std::span<uint8_t> data) {
-                active(stop);
-                const auto expected = gpu::resource_range(address,data.size(),selected);
-                memory.read_ordered_image(address,data);
-                if (!std::ranges::equal(expected,data))
-                    throw gpu::Error{"changed_indexed_binding",at,address,data.size(),"resource"};
-            };
+            auto views = std::make_shared<const std::vector<gpu::Snapshot>>(std::move(selected));
+            inputs.read = indexed_binding_reader(views,pass.draw,
+                [stop=run.stop,memory=r.memory](auto address,auto data) {
+                    active(stop);
+                    memory.read_ordered_image(address,data);
+                });
+            inputs.read_vertex = indexed_binding_reader(views,pass.draw,
+                [stop=run.stop,memory=r.memory](auto address,auto data,auto role) {
+                    active(stop);
+                    memory.read_ordered_vertex(address,data,role);
+                });
             auto matches=[](const auto& a,const auto& b) {
                 return a.direct_buffers==b.direct_buffers && a.direct_images==b.direct_images &&
                        a.direct_samplers==b.direct_samplers;

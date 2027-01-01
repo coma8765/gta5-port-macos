@@ -1,17 +1,19 @@
 # Scoped library and import analysis
 
-Use this offline check to separate admission failures from deferred calls and
-potential plugin dependencies. It does not execute guest code. Use an authorized
-application tree and keep all reports private. The default `import-report`
-directory is ignored by Git.
+The [analyzer](analyze_imports.py) separates admission failures from deferred
+calls and potential plugin dependencies. Like [source inspection](../docs/testing/INSPECTION.md),
+it never executes guest code. An optional **Automatic** session can supply a
+log of actual requests. Use an authorized application tree and keep all reports
+private. Git ignores the default `import-report` directory.
 
 ## Run the analyzer
 
 Build from the repository root on macOS with Python 3.9 or newer. The import
-target also builds the independent startup inventory probe.
+target also builds the independent startup inventory probe. This separate
+CPU-disabled build is sufficient for offline inspection.
 
 ```sh
-cmake -S . -B build-imports -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=OFF
+cmake -S . -B build-imports -DCMAKE_BUILD_TYPE=Release -DPS5_CPU=OFF -DBUILD_TESTING=ON
 cmake --build build-imports --target ps5_import_probe --parallel 4
 python3 -B tools/analyze_imports.py /path/to/app \
   --build build-imports --all --out /private/tmp/import-report
@@ -42,19 +44,25 @@ loader the parent directory and check which images it selects.
 
 ## Compare one bounded session with static descriptors
 
-Set `PS5_IMPORT_REPORT=lookups` on a local scoped worker to record completed
-loads, symbol requests and unloads on stderr. Keep the log, report and any
-lookup policy private. Use the same application tree and revision for both
-steps. For example, with an existing native ARM64 build and an authorized
-local application, run the following commands separately. A guest stop can
-produce a nonzero worker exit even when the log is usable.
+Use the [static Release build](../README.md#build-and-test) and its Python
+environment for this step. Set `APP` to a single application directory with
+readable ELF files. Keep the tree and checkout unchanged between runs.
+The [prebuild helper](arm_prebuild.py) prepares the signed ARM64 worker.
+`PS5_IMPORT_REPORT=lookups` records completed operations on stderr.
+Run the analyzer separately after the worker exits. A guest stop can produce
+a nonzero exit even when the log is usable.
 
 ```sh
+BUILD=build
+cmake --build "$BUILD" --parallel 4 --target ps5_import_probe ps5_live ps5run
 umask 077
-scratch=$(mktemp -d)
-PS5_IMPORT_REPORT=lookups python3 -B tools/arm_prebuild.py \
-  --source "$APP" --build-dir "$BUILD" --launch --execute-session \
-  --native-arm64 --scoped-seconds 20 2>"$scratch/guest.log"
+scratch=$(mktemp -d) &&
+  PS5_IMPORT_REPORT=lookups python3 -B tools/arm_prebuild.py \
+    --source "${APP:?set APP}" --build-dir "$BUILD" --launch --auto \
+    --scoped-seconds 20 > "$scratch/session.json" 2> "$scratch/guest.log"
+```
+
+```sh
 python3 -B tools/analyze_imports.py "$APP" --build "$BUILD" \
   --lookup-events "$scratch/guest.log" --out "$scratch/report"
 ```
@@ -145,16 +153,20 @@ ctest --test-dir build-imports --output-on-failure --no-tests=error \
   -R '^(content\.overlay|runtime\.(analyze_imports|inventory|import_lookups))$'
 ```
 
-In a Release build configured for static ARM64 launch, compare the interactive
-and scoped catalogs and exercise generated guests. These checks cover successful
-dispatch, rejected graphics packets, terminal calls, offline HTTP, module
-initialization and rollback. They use no external accounts or game files.
+In the static Release build, compare the interactive and scoped catalogs
+and exercise generated guests. The [lookup test](../tests/runtime/lookup_evidence.py)
+checks the policy above. It and the [service fixtures](../tests/runtime/native_service_fixture.py)
+use `--execute-session --native-arm64` for bounded diagnostics. Use Automatic
+for game launches. These checks cover dispatch, rejected graphics packets,
+terminal calls, offline HTTP, module initialization and rollback.
 
 ```sh
-cmake --build "$BUILD" --target ps5_live scoped_validation_fixture progression_batch_test \
+BUILD=build
+cmake --build "$BUILD" --parallel 4 --target ps5_live ps5run ps5_import_probe \
+  scoped_validation_fixture progression_batch_test \
   scoped_network_platform_test scoped_network_test
-ctest --test-dir "$BUILD" --output-on-failure --no-tests=error \
-  -R '^(runtime\.(paired_imports|scoped_(libc|http|imports)_live)|services\.scoped_network(_platform)?)$'
+ctest --test-dir "$BUILD" --parallel 1 --output-on-failure --no-tests=error \
+  -R '^(runtime\.(paired_imports|lookup_evidence|scoped_(libc|http|imports)_live)|services\.scoped_network(_platform)?)$'
 ```
 
 For local comparisons, record the checkout, selected layout, and first

@@ -1,5 +1,6 @@
 """Exercise locally generated ARM64 owners and a checked refusal with no game files."""
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 import hashlib
 import json
 import os
@@ -100,10 +101,11 @@ def check_trace(report, mode, iterations):
         # scoped_extensions.hpp places the kernel group after 83 two-byte slots.
         kernel = 0x70003e00 + 2 * 83
         call(11, 'wzvqT4UqKX8', kernel + 2 * 6, 0x80159d, [0x804200, 4, log, 0, 0, output], 1, 'libkernel.prx')
-        call(12, 'g3PNjYKWqnQ', 0x70003dd4, 0x100001207, [4, log, log, 0, 0, output], 0, remote)
+        # The module receives (size, data, nullptr) at both start and stop.
+        call(12, 'g3PNjYKWqnQ', 0x70003dd4, 0x100001207, [4, log, 0, 0, 0, output], 0, remote)
         call(15, 'QKd0qM58Qes', kernel + 2 * 8, 0x8015c7, [1, 4, log, 0, 0, output], 0, 'libkernel.prx')
         # The plugin leaves its private lifecycle count in ECX after fini.
-        stopped = [4, log, log, 1465, 0, output]
+        stopped = [4, log, 0, 1465, 0, output]
         call(19, 'BOwybKVa3Do', 0x70003dd6, 0x8015d4, stopped, 0, remote)
         call(20, 'g3PNjYKWqnQ', 0x70003dd4, 0x8015e1, stopped, 0x80fc0004, remote)
 
@@ -225,6 +227,130 @@ def check(build, fixture, folder):
             assert boundary['reason'] == 'submission_ready'
             assert boundary['retired_submissions'] == boundary['retired_releases'] == 0
         compare(worker, game)
+
+    # Each switch must leave the other family and lifecycle calls alone.
+    def callback_modes():
+        for proofs, search in product('01', repeat=2):
+            yield proofs, search, dict(env, PS5_CALLBACK_TIMING='1',
+                                       PS5_EXPERIMENT_CALLBACK_PROOFS=proofs,
+                                       PS5_EXPERIMENT_BSEARCH=search)
+
+    # Matching RX entry, changed target on failure, then an already-set flag.
+    # Neither comparator experiment grants a shortcut to a lifecycle callback.
+    game = folder / 'once-targets'
+    subprocess.run([fixture, game, '1', game.name], check=True)
+    worker, _ = prepare(game)
+    states = []
+    for _, _, probe in callback_modes():
+        p = subprocess.run([worker, game, '--execute-session', '--native-arm64', '--validate-runtime'],
+                           env=probe, capture_output=True, text=True, timeout=240)
+        assert p.returncode == 1 and json.loads(p.stdout)['reason'] == 'unresolved_call'
+        assert p.stderr.count('ARM_STATIC_OWNER admitted=1') == 1
+        report, = [json.loads(line) for line in p.stderr.splitlines()
+                   if line.startswith('{"type":"runtime_validation"')]
+        assert report['current']['args'][:2] == [1, 0x12]
+        calls = [e for e in report['history'] if e['nid'] == 'DiGVep5yB5w']
+        assert [e['event'] for e in calls] == [5, 8, 10]
+        assert [e['status'] for e in calls] == ['no_direct_return'] * 2 + ['returned']
+        registration = report['history'][3]
+        assert registration['service'] == 'atexit' and calls[0]['args'][1] == registration['args'][0]
+        assert calls[0]['args'][1] != calls[1]['args'][1]
+        assert calls[2]['result'] == 1 and report['history'][5]['args'][0] == 0
+        line, = [s for s in p.stderr.splitlines() if s.startswith('CALLBACK_TOTAL phase=startup family=once ')]
+        row = {k: int(v) for k, v in (field.split('=') for field in line.split()[3:])}
+        assert (row['requests'], row['native'], row['invocations'], row['returns']) == (3, 1, 2, 2)
+        assert not any(row[k] for k in ('unmatched', 'cancelled', 'pending'))
+        states.append((json.loads(p.stdout), report))
+    assert all(state == states[0] for state in states[1:])
+
+    # A nested service completes before the owner returns. A checkpoint
+    # here would lose the pending flag and its host-side continuation.
+    archive = folder / 'pending-once'
+    p = subprocess.run([worker, game, '--auto', '--native-checkpoint', '--checkpoint-save', archive,
+                        '--checkpoint-after-calls', '5'], env=env, capture_output=True, text=True, timeout=240)
+    assert p.returncode == 1 and json.loads(p.stdout)['reason'] == 'checkpoint_pending_once'
+    assert not archive.exists()
+
+    # Every successful probe checks RAX, final RSI and the residual stack
+    # frame in guest code. The mutable leaf also checks the entire argument trace.
+    for mode in ('search-proof', 'search-effects', 'search-guards'):
+        game = folder / mode
+        subprocess.run([fixture, game, '3', mode], check=True)
+        worker, _ = prepare(game)
+        states = []
+        for _, enabled, probe in callback_modes():
+            p = subprocess.run([worker, game, '--execute-session', '--native-arm64', '--large-mappings',
+                                '--validate-runtime'], env=probe, capture_output=True, text=True, timeout=240)
+            assert p.returncode == 1 and json.loads(p.stdout)['reason'] == 'unresolved_call'
+            report, = [json.loads(line) for line in p.stderr.splitlines()
+                       if line.startswith('{"type":"runtime_validation"')]
+            line, = [s for s in p.stderr.splitlines() if s.startswith('CALLBACK_TOTAL phase=startup family=bsearch ')]
+            row = {k: int(v) for k, v in (field.split('=') for field in line.split()[3:])}
+            fast = mode == 'search-proof' and enabled == '1'
+            guards = mode == 'search-guards'
+            requests, native = (4, 1) if guards else (15, 15 if fast else 0)
+            calls = 3 if guards else 0 if fast else 33
+            assert (row['requests'], row['native'], row['completed']) == (requests, native, requests - native)
+            assert row['prepared'] == row['invocations'] == row['returns'] == calls
+            assert not any(row[k] for k in ('unmatched', 'cancelled', 'pending'))
+            if not guards:
+                assert report['current']['args'][0] == (11 if mode == 'search-effects' else 0)
+            assert report['event'] == requests + calls + 4
+            if mode == 'search-proof':
+                # Eliminated callbacks remove dispatches. Compare all service
+                # arguments, statuses and results independently of event IDs.
+                report = [dict(entry, event=None) for entry in [*report['history'], report['current']]]
+            states.append((json.loads(p.stdout), report))
+        assert all(state == states[0] for state in states[1:]), mode
+
+    # Same signed worker, live registers and service history on both paths.
+    # The effectful comparator records every ordered pair in guest memory.
+    # Same RX and service site, different data. A countdown of four selects
+    # the first body on even iterations in the alternating case.
+    dispatch = {'sort-miss': 0, 'sort-mixed': 10, 'sort-hit': 20}
+    baseline = None
+    for mode in ('sort-proof', 'sort-effects', *dispatch):
+        count = 4 if mode in dispatch else 3
+        game = folder / mode
+        subprocess.run([fixture, game, str(count), mode], check=True)
+        worker, _ = prepare(game)
+        states = []
+        for enabled, _, probe in callback_modes():
+            p = subprocess.run([worker, game, '--execute-session', '--native-arm64', '--large-mappings',
+                                '--validate-runtime'], env=probe, capture_output=True, text=True, timeout=240)
+            assert p.returncode == 1 and json.loads(p.stdout)['reason'] == 'unresolved_call'
+            report, = [json.loads(line) for line in p.stderr.splitlines()
+                       if line.startswith('{"type":"runtime_validation"')]
+            states.append((json.loads(p.stdout), report))
+            line, = [s for s in p.stderr.splitlines() if s.startswith('CALLBACK_TOTAL phase=startup family=qsort ')]
+            q = {k: int(v) for k, v in (field.split('=') for field in line.split()[3:])}
+            assert q['requests'] == count and not q['cancelled'] and not q['unmatched']
+            if mode == 'sort-proof':
+                hits = 3 if enabled == '1' else 0
+                assert q['proof_metadata'] == hits and q['decodes'] == q['proof_runtime'] == 3 - hits
+                assert q['native'] == 3 and not q['invocations']
+            else:
+                if mode == 'sort-effects':
+                    assert q['unsupported' if enabled == '1' else 'metadata_off'] == count
+                assert q['proof_guest'] == q['decodes'] == q['completed'] == count
+                assert q['invocations'] == q['returns'] == 5 * count
+                assert report['current']['args'][:2] == [0x8D19B, 5]
+            if mode in dispatch:
+                assert 'ARM_STATIC_OWNER admitted=1' in p.stderr and not q['native']
+                lines = p.stderr.splitlines()
+                summary, = [s for s in lines if s.startswith('ARM_CHECKED_SUMMARY ')]
+                owner = dict(field.split('=') for field in summary.split()[1:])
+                cpu, = [json.loads(s.removeprefix('FEX_STATS ')) for s in lines if s.startswith('FEX_STATS ')]
+                work = cpu['native_instructions'] + cpu['fallback_instructions']
+                if baseline is None:
+                    baseline = worker, work, int(owner['entries']), int(owner['native_charges'])
+                reference, total, entries, charges = baseline
+                assert worker == reference and work == total
+                # Each compiled comparator retires its 13 instructions in one entry.
+                assert int(owner['entries']) == entries + dispatch[mode]
+                assert int(owner['native_charges']) == charges + 13 * dispatch[mode]
+                assert report['worker_lifecycle'][0]['dispatches'] == 4 + 6 * count
+        assert all(state == states[0] for state in states[1:])
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, other = pool.map(prepare, [a, a])

@@ -1,6 +1,7 @@
 #include "runtime/native_scalar_calls.hpp"
 #include "cpu/native_session.hpp"
 #include "runtime/session.hpp"
+#include "runtime/service_index.hpp"
 
 #include <array>
 #include <bit>
@@ -32,9 +33,10 @@ loader::Binding binding(uint64_t pc, uint64_t slot, std::string nid) {
     return b;
 }
 
-enum class Case { ready, sine, disjoint, repeat, last_tick, short_budget, traced, competing, stale };
+enum class Case { ready, sine, disjoint, repeat, last_tick, short_budget, traced, competing, stale,
+                  tight, poll, interrupted, parked, expired };
 
-void exercise(Case scenario) {
+void exercise(Case scenario, bool scoped = false) {
     auto engine = cpu::fexcore();
     cpu::enable_native_instruction_guard(*engine);
     const bool execute_only = scenario == Case::disjoint;
@@ -94,16 +96,41 @@ void exercise(Case scenario) {
               "nonordinary binding");
     }
     using Clock = std::chrono::steady_clock;
-    const auto limit = scenario == Case::short_budget ? 2u : scenario == Case::repeat ? 5u : 3u;
-    Session session(*engine, std::array{thread}, 64, limit, Clock::time_point::max(), false, true);
+    const auto cost = scoped ? 1u : 2u;
+    const auto limit = scenario == Case::short_budget ? cost : scenario == Case::repeat ? 1 + 2*cost : 1 + cost;
+    // CALL, JMP, INT3. At three charges the trap belongs to the adapter's
+    // last poll. At four, the following C3, MOV, JMP, INT3 exactly fit.
+    const unsigned quantum = scenario == Case::tight ? 4 : scenario == Case::poll ? 3 : 64;
+    const auto deadline = scenario == Case::expired ? Clock::time_point{} : scoped ? Clock::now() + std::chrono::seconds(5) : Clock::time_point::max();
+    Session session(*engine, std::array{thread}, quantum, limit, deadline, false, true);
     Clock::duration measured{};
     session.measure_engine_time(measured);
-    session.enable_fast_service_ret();
+    if (!scoped) session.enable_fast_service_ret();
     if (scenario == Case::traced) session.trace_counts[stub] = 0;
     if (scenario == Case::competing) session.enqueue(engine->create(initial));
-    const auto event = session.dispatch(traps, 0, nullptr, nullptr, &calls);
+    if (scenario == Case::parked) {
+        const auto other = engine->create(initial);
+        session.enqueue(other);
+        session.waits.park({other, {cpu::Reason::service, initial, "int3", stub}}, ret);
+    }
+    std::atomic_bool interrupted{scenario == Case::interrupted};
+    cpu::NativeScalarService::Scoped owner{interrupted};
+    ServiceIndex index;
+    for (auto trap : traps) index.insert(trap);
+    if (scoped) {
+        calls.request.max_calls = 8;
+        calls.request.scoped = &owner;
+    }
+    const auto event = scoped ? session.waits.next(index, &calls.request)
+                              : session.dispatch(traps, 0, nullptr, nullptr, &calls);
+    if (scenario == Case::expired) {
+        check(event.exit.reason == cpu::Reason::cancelled && event.exit.detail == "deadline" &&
+              !session.ticks() && !calls.request.completed, "expired scoped owner");
+        return;
+    }
     const auto hits = scenario == Case::repeat ? 2u : unsigned(scenario == Case::ready ||
-        scenario == Case::sine || scenario == Case::disjoint || scenario == Case::last_tick);
+        scenario == Case::sine || scenario == Case::disjoint || scenario == Case::last_tick ||
+        scenario == Case::tight);
     // The second trap still executes at the dispatch limit. Its helper must
     // remain uncalled when there is no room to return and continue again.
     const bool finished = hits && scenario != Case::last_tick;
@@ -115,9 +142,11 @@ void exercise(Case scenario) {
         expected = scenario == Case::sine ? services::guest_sinf(expected) : services::guest_cosf(expected);
     check(event.exit.state.rax == 31 && std::bit_cast<uint32_t>(engine->scalar_args(thread)[0]) ==
           std::bit_cast<uint32_t>(expected), "incorrect scalar result");
-    check(session.ticks() == 1 + 2 * hits && !session.switches() && session.main_returns() == hits &&
-          session.continued_libc_calls() == hits && session.fast_service_ret_count() == hits &&
-          calls.completed == hits && !calls.pending, "logical dispatch or service count");
+    const auto dynamic = scoped ? 0u : hits;
+    check(session.ticks() == 1 + cost * hits && !session.switches() && session.main_returns() == dynamic &&
+          session.continued_libc_calls() == dynamic && session.fast_service_ret_count() == dynamic &&
+          calls.completed == dynamic && calls.request.completed == hits && !calls.pending,
+          "logical dispatch or service count");
     if (scenario == Case::traced) check(session.trace_counts.at(stub) == 1, "lost trace");
     check(!joined && !direct.known(ret, slot), "published GPU work or warmed paused cache");
     engine->finish_gpu_writes();
@@ -135,4 +164,8 @@ int main() {
     for (const auto scenario : {Case::ready, Case::sine, Case::disjoint, Case::repeat, Case::last_tick,
                                 Case::short_budget, Case::traced, Case::competing, Case::stale})
         exercise(scenario);
+    for (const auto scenario : {Case::ready, Case::sine, Case::repeat, Case::last_tick,
+                                Case::short_budget, Case::traced, Case::competing, Case::stale,
+                                Case::tight, Case::poll, Case::interrupted, Case::parked, Case::expired})
+        exercise(scenario, true);
 }

@@ -19,6 +19,44 @@ bool has(std::string_view text, std::string_view field) {
     return text.find(field) != std::string_view::npos;
 }
 
+void gpu_alias_registration(cpu::Engine& engine) {
+    constexpr uint64_t slot = 0x100000, stack = slot + 24, attribute = slot + 64, entries = slot + 160;
+    constexpr uint64_t tile = 65536, first = 0x9000000000, second = first + tile;
+    constexpr uint64_t color = second + tile, other = color + tile;
+    live::ScopedVideo video;
+    auto mappings = services::ScopedMap::automatic();
+    engine.map(slot, 0x4000, 6);
+    auto store = [&](uint64_t address, auto value) {
+        engine.write(address, std::bit_cast<std::array<uint8_t, sizeof(value)>>(value));
+    };
+    auto map = [&](uint64_t address, uint64_t physical) {
+        auto all = [](auto, auto) { return true; };
+        store(slot, address);
+        check(!mappings.map(engine, {.rdi=slot, .rsi=tile, .rdx=0x30, .rcx=0x10, .r8=physical}, all, all));
+    };
+    map(first, 0);
+    map(second, 0);
+    map(color, tile);
+    map(other, 2 * tile);
+    check(video.dispatch(engine, mappings, services::video_out_open_nid, {.rdi=255}) == 1);
+    store(attribute, std::array<uint32_t, 20>{0, 0, 0, 128, 128, 0, 0, 0, 0, 0x80000000});
+    auto register_pair = [&](uint64_t a, uint64_t b, uint64_t keys = 0) {
+        store(stack + 8, std::array<uint64_t, 2>{keys ? 1u : 0u, 0});
+        store(entries, std::array<uint64_t, 8>{a, keys, 0, 0, b, keys ? keys + 4096 : 0});
+        return video.dispatch(engine, mappings, services::video_buffers_nid,
+                              {.rsp=stack, .rdi=1, .rcx=entries, .r8=2, .r9=attribute});
+    };
+    auto reject = [&](uint64_t a, uint64_t b, uint64_t keys = 0) {
+        try { register_pair(a, b, keys); throw std::logic_error("accepted aliased video plane"); }
+        catch (const std::runtime_error& e) { check(std::string_view(e.what()) == "aliased_video_buffer"); }
+        check(!video.registration(1) && video.pins().empty());
+    };
+    reject(first, second);
+    reject(color, second);
+    reject(color, other, first + 4096);
+    check(!register_pair(color, other) && video.pins().size() == 2);
+}
+
 struct ReadbackMemory final : cpu::GuestMemory {
     std::vector<uint8_t> guest;
     unsigned reads{}, comparisons{};
@@ -230,6 +268,7 @@ void readback_layout() {
 }
 
 int main() try {
+    if (cpu::fexcore_primary_available()) gpu_alias_registration(*cpu::fexcore());
     readback_evidence();
     readback_layout();
     zero_readback();
@@ -287,6 +326,35 @@ int main() try {
             check(call(nid, {.rdi = 1, .rsi = end - 128}) == handle_error);
         }
     };
+    // VideoOutOpen may take a 16-byte service-thread header with an
+    // optional eight-byte affinity mask. Failed opens leave the port free.
+    using Settings = std::array<uint32_t, 6>;
+    auto try_open = [&](uint64_t address) {
+        return cpu::Registers{.rdi=255, .rcx=address};
+    };
+    auto bad_open = [&](uint64_t address) {
+        reject(open, try_open(address), "unsupported_video_out_configuration");
+    };
+    for (auto address : std::array<uint64_t, 3>{end-15, UINT64_MAX-14, UINT64_MAX})
+        bad_open(address);
+    for (auto settings : {Settings{24}, Settings{16, 2}, Settings{16, 0, 0, 0x101},
+                          Settings{16, 1, 255}, Settings{16, 1, 768}, Settings{16, 0, 0, 1},
+                          Settings{16, 0, 0, 1, 0x2000}, Settings{16, 0, 0, 1, 0, 1}}) {
+        store(end-24, settings);
+        bad_open(end-24);
+    }
+    store(end-16, std::array<uint32_t, 4>{16, 0, 0, 1});
+    bad_open(end-16);
+    closed();
+    for (auto settings : {Settings{16, 1, 256, 1, 1}, Settings{16, 1, 767, 1, 0x1fff}}) {
+        store(end-24, settings);
+        check(call(open, try_open(end-24)) == 1);
+        reject(open, try_open(end-24), "video_out_already_open");
+        check(!call(close_port, {.rdi=1}));
+    }
+    store(end-16, std::array<uint32_t, 4>{16, 0, UINT32_MAX, 0});
+    check(call(open, try_open(end-16)) == 1);
+    check(!call(close_port, {.rdi=1}));
     closed();
     engine->protect_data(slot, 0x4000, 6);
     constexpr uint64_t buffer = slot + 512, words = slot + 768;
@@ -733,6 +801,56 @@ int main() try {
     check(video.validate_render_wait(*engine, mappings, handle, 2) == start);
     check(call(unregister, {.rdi=handle}) == 0x80290009u);
     video.retire_blank(services::Counter::frequency());
+    check(!call(unregister, {.rdi=handle}) && video.pins().empty());
+
+    // Each tiled display slot has its own color plane and DCC metadata.
+    // The metadata can be a subrange of a larger mapping.
+    constexpr auto keys = start + 4 * tile;
+    const auto colors_only = mappings;
+    map_tile(keys, tile);
+    auto compressed = [&](uint64_t last) {
+        store(entries, std::array<uint64_t, 12>{start, keys, 0, 0, start + tile, keys + 4096, 0, 0, third, last});
+    };
+    store(stack + 8, std::array<uint64_t, 2>{0x208, 0});
+    auto dcc_attr = set;
+    dcc_attr.rcx = dcc_attr.r8 = 8;
+    check(call(attr, dcc_attr) == dcc_attr.rax);
+    store(stack + 8, std::array<uint64_t, 2>{1, 0});
+    auto reject_metadata = [&](uint64_t last, std::string_view reason) {
+        compressed(last);
+        reject(group, reg, reason);
+        check(!video.registration(handle) && video.pins().empty());
+    };
+    reject_metadata(0, "unsupported_video_buffer_group");
+    reject_metadata(keys+1, "invalid_video_metadata");
+    reject_metadata(UINT64_MAX-4095, "invalid_video_metadata");
+    reject_metadata(start, "overlapping_video_buffers");
+    reject_metadata(keys, "overlapping_video_buffers");
+    reject_metadata(keys+tile, "video_metadata_unmapped");
+    compressed(keys+8192);
+    store(entries+16, uint64_t{1});
+    reject(group, reg, "unsupported_video_buffer");
+    store(entries+16, uint64_t{});
+    store(attribute+48, uint32_t{0xffffffff});
+    reject(group, reg, "unsupported_video_buffer_attribute");
+    store(attribute+48, uint32_t{0x208});
+    store(attribute+4, uint32_t{1});
+    reject(group, reg, "unsupported_video_buffer_attribute");
+    store(attribute+4, uint32_t{});
+    check(!call(group, reg));
+    const auto dcc_pins = video.pins();
+    check(dcc_pins.size() == 6);
+    for (uint32_t i = 0; i != 3; ++i) {
+        check(dcc_pins[i].address == expected[i] && dcc_pins[i].size == tile);
+        check(dcc_pins[i+3].address == keys + i*4096 && dcc_pins[i+3].size == 4096);
+    }
+    reject_wait(handle, 2, "unsupported_compressed_video_surface");
+    checkpoint::Archive{}.save(path, {}, [&](auto& ar) { ar(video); });
+    checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(restored); });
+    check(unlink(path) == 0);
+    check(restored.registration(handle) && *restored.registration(handle) == *video.registration(handle));
+    restored.validate_checkpoint(*engine, mappings);
+    bad_restore(colors_only, "unowned_scoped_surface");
     check(!call(unregister, {.rdi=handle}) && video.pins().empty());
     return 0;
 } catch (const std::runtime_error& e) {

@@ -7,13 +7,14 @@ the actual return slot and comparison with its validated continuation.
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from heapq import heapify, heappop, heappush
+from heapq import heapify, heappop, heappush, nlargest
 
-from fex_regions_aot import COND, LIMIT, RETURNS, TRANSFERS, X86_OP_IMM
+from fex_regions_aot import COND, LIMIT, REG, RETURNS, TRANSFERS, X86_OP_IMM
 from native_strings import REPEATED
 
 MAX_NODES = 64
 MAX_GRAPHS = 768 // MAX_NODES
+MAX_CANDIDATES = 4 * MAX_GRAPHS
 MAX_ROOTS = 8
 MAX_RETURNS = 4
 
@@ -87,7 +88,7 @@ def _edges(seq, continuations):
     raise ValueError('inconsistent graph terminator')
 
 
-def _partition(edges, *, entry=None):
+def _partition(edges, *, entry=None, limit=MAX_GRAPHS, structural=None):
     # Merge the highest-weight neighboring pair. PC order breaks every tie.
     adj = defaultdict(Counter)
     for (u, v), weight in edges.items():
@@ -123,7 +124,68 @@ def _partition(edges, *, entry=None):
         if u in owner and owner[u] == owner.get(v):
             gain[owner[u]] += weight
     order = sorted(gain, key=lambda k: (entry not in groups[k], -gain[k], k))
-    return [groups[k] for k in order if entry is not None or len(groups[k]) >= 2][:MAX_GRAPHS]
+    if structural is not None and len(order) > limit:
+        # Reserve one output budget for dense loops before connectivity
+        # cuts the pool. A connected n-node group needs >= n edges to cycle.
+        def recurring():
+            for k in order:
+                if gain[k] >= len(groups[k]):
+                    cyclic, back = _cycles(_targets(groups[k], structural, edges))
+                    if back:
+                        yield (len(cyclic) + back) / len(groups[k]), gain[k], -k
+
+        reserved = {-key for _, _, key in nlargest(MAX_GRAPHS, recurring())}
+        order.sort(key=lambda k: (entry not in groups[k], k not in reserved))
+    return [groups[k] for k in order if entry is not None or len(groups[k]) >= 2][:limit]
+
+
+def _targets(group, legal, edges):
+    targets = {}
+    for u in group:
+        kind, permitted = legal[u]
+        choices = {v for v in permitted if v in group and (u, v) in edges}
+        if kind == 'ret':
+            choices = sorted(choices, key=lambda v: (-edges[u, v], v))[:MAX_RETURNS]
+        targets[u] = sorted(choices)
+    return targets
+
+
+def _cycles(targets):
+    """Find cyclic components and DFS back edges within one bounded group."""
+    parents = {u: [] for u in targets}
+    for u, dests in targets.items():
+        for v in dests:
+            parents[v].append(u)
+    active, finished, order = set(), set(), []
+    back = 0
+    for start in sorted(targets):
+        todo = [(start, False)]
+        while todo:
+            u, done = todo.pop()
+            if done:
+                active.remove(u)
+                finished.add(u)
+                order.append(u)
+            elif u in active:
+                back += 1
+            elif u not in finished:
+                active.add(u)
+                todo.append((u, True))
+                todo.extend((v, False) for v in targets[u])
+    cyclic = set()
+    for u in reversed(order):
+        if u not in finished:
+            continue
+        component = [u]
+        finished.remove(u)
+        for v in component:
+            for parent in parents[v]:
+                if parent in finished:
+                    finished.remove(parent)
+                    component.append(parent)
+        if len(component) > 1 or u in targets[u]:
+            cyclic.update(component)
+    return cyclic, back
 
 
 def _size(pc, seq, starts, spans):
@@ -163,14 +225,23 @@ def select(blocks, spans, words, continuations, *, weights=None):
     return _graphs(blocks, spans, legal, hot, visits=visits)
 
 
-def select_static(blocks, spans, continuations, entry):
+def select_static(blocks, spans, continuations, entry, *, policy='baseline'):
     """Partition verified adjacencies without collecting or inventing visits."""
     if type(entry) is not int or not 0 < entry < LIMIT:
         raise ValueError('invalid static graph entry')
+    if policy not in ('baseline', 'pruned', 'structural'):
+        raise ValueError('invalid static graph policy')
     legal = {pc: _edges(seq, continuations) for pc, seq in blocks.items()}
     # Each distinct legal adjacency contributes one unit of connectivity.
     edges = {(u, v): 1 for u, (_, targets) in legal.items() for v in targets if v in blocks}
-    return _graphs(blocks, spans, legal, edges, entry=entry)
+    graphs = _graphs(blocks, spans, legal, edges, entry=entry, policy=policy)
+    if policy == 'baseline':
+        return graphs
+
+    starts = [pc for pc, _ in spans]
+    for graph in graphs:
+        validate(graph, blocks, spans, starts, continuations)
+    return graphs
 
 
 def _reachable(roots, targets):
@@ -183,7 +254,7 @@ def _reachable(roots, targets):
     return live
 
 
-def _static_roots(candidates, targets, entry):
+def _static_roots(candidates, targets, entry, cyclic=frozenset()):
     # A closed cycle may have no ingress, or only external exits.
     if not any(targets[u] for u in candidates):
         candidates.add(min(u for u in targets if targets[u]))
@@ -195,7 +266,7 @@ def _static_roots(candidates, targets, entry):
     roots, live = [], set()
     while len(roots) < MAX_ROOTS:
         def rank(u):
-            gain = sum(len(targets[v]) for v in reach[u] - live)
+            gain = sum(len(targets[v]) + 2 * (v in cyclic) for v in reach[u] - live)
             return u != entry, -gain, u
         root = min(reach, key=rank)
         live.update(reach.pop(root))
@@ -203,26 +274,62 @@ def _static_roots(candidates, targets, entry):
     return roots
 
 
-def _graphs(blocks, spans, legal, edges, *, visits=None, entry=None):
+def _registers(seq):
+    """Approximate incoming uses and definitions for ranking only."""
+    uses, defs = set(), set()
+    for i, *_ in seq:
+        reads, writes = i.regs_access()
+        uses.update({REG.get(i.reg_name(r)) for r in reads} - defs)
+        defs.update(REG.get(i.reg_name(r)) for r in writes)
+    return uses - {None}, defs - {None}
+
+
+def _profit(graph, blocks, legal, calls):
+    # Only surviving edges can keep register state local. A changed RSP
+    # or RBP consumed by the next block may require a fresh range proof.
+    targets = {u: node.successors for u, node in enumerate(graph.nodes)}
+    cyclic, back = _cycles(targets)
+    state = [_registers(blocks[n.pc]) for n in graph.nodes]
+    reuse = refresh = repeated = exits = transfers = 0
+    for u, node in enumerate(graph.nodes):
+        if node.kind in ('ret', 'indirect'):
+            exits += 1  # Unmatched return or dynamic lookup.
+        else:
+            exits += len(set(legal[node.pc][1])) - len(node.successors)
+        for v in node.successors:
+            transfers += 1
+            repeated += node.kind == 'call' and calls[graph.nodes[v].pc] > 1
+            carried = state[u][1] & state[v][0]
+            reuse += bool(carried - {4, 5})
+            refresh += bool(carried & {4, 5})
+
+    # Relative priorities, never visit counts. Charge for duplicated
+    # ordinary bodies, wrapper entries and instruction emission.
+    cost = len(graph.nodes) + len(graph.roots) + sum(n.steps for n in graph.nodes) // 8
+    return (4 * transfers + 8 * len(cyclic) + 16 * back + 2 * (repeated + reuse)
+            - exits - refresh - cost)
+
+
+def _graphs(blocks, spans, legal, edges, *, visits=None, entry=None, policy='baseline'):
     starts = [pc for pc, _ in spans]
-    groups = _partition(edges, entry=entry)
+    structural = policy == 'structural'
+    groups = _partition(edges, entry=entry, structural=legal if structural else None,
+                        limit=MAX_GRAPHS if policy == 'baseline' else MAX_CANDIDATES)
     if visits is None:
         owner = {u: k for k, group in enumerate(groups) for u in group}
         external = {entry} | {v for u, v in edges if owner.get(u) != owner.get(v)}
+        if structural:
+            calls = Counter(v for u, v in edges if v in owner and legal[u][0] == 'call')
     graphs = []
+    ranked = []
     for group in groups:
-        targets = {}
-        for u in group:
-            kind, permitted = legal[u]
-            choices = {v for v in permitted if v in group and (u, v) in edges}
-            if kind == 'ret':
-                choices = sorted(choices, key=lambda v: (-edges[u, v], v))[:MAX_RETURNS]
-            targets[u] = sorted(choices)
+        targets = _targets(group, legal, edges)
         if visits is None:
             # Preserve external ingress and starts after a checked gap.
             interior = {v for dests in targets.values() for v in dests}
             candidates = (group - interior) | (group & external)
-            roots = _static_roots(candidates, targets, entry)
+            cyclic = _cycles(targets)[0] if structural else ()
+            roots = _static_roots(candidates, targets, entry, cyclic)
         else:
             # All remaining visits entered from outside the retained edges.
             incoming = {u: visits[u] for u in group}
@@ -231,12 +338,29 @@ def _graphs(blocks, spans, legal, edges, *, visits=None, entry=None):
                     incoming[v] -= edges[u, v]
             roots = sorted(group, key=lambda u: (-incoming[u], -visits[u], u))[:MAX_ROOTS]
         live = _reachable(roots, targets)
+        if policy != 'baseline' and len(roots) < MAX_ROOTS:
+            # Cross-group ingress stays external even if a group is discarded.
+            # Revisit only incoming edges from pruned sources and cut RETs.
+            # Keep existing roots so no reachable path can disappear.
+            extra = {v for u in group for v in legal[u][1]
+                     if v in live and (u not in live or v not in targets[u])}
+            roots = set(roots)
+            roots.update(sorted(extra - roots)[:MAX_ROOTS-len(roots)])
         labels = {u: j for j, u in enumerate(sorted(live))}
         nodes = tuple(Block(u, len(blocks[u]), _size(u, blocks[u], starts, spans),
                             legal[u][0], tuple(labels[v] for v in targets[u]))
                       for u in labels)
-        graphs.append(Graph(tuple(sorted(labels[u] for u in roots)), nodes))
-    return graphs
+        graph = Graph(tuple(sorted(labels[u] for u in roots)), nodes)
+        if policy == 'baseline':
+            graphs.append(graph)
+        else:
+            score = (_profit(graph, blocks, legal, calls) if structural
+                     else sum(len(n.successors) for n in nodes))
+            if entry in live or score > 0:
+                ranked.append((entry not in live, -score, nodes[0].pc, graph))
+    if policy == 'baseline':
+        return graphs
+    return [row[-1] for row in sorted(ranked)[:MAX_GRAPHS]]
 
 
 def validate(graph, blocks, spans, starts, continuations):

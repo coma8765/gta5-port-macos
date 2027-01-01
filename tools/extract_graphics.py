@@ -14,7 +14,7 @@ import struct
 
 
 CACHE_NAME = "GlobalShaderCache-SF_PS5.bin".encode("utf-16le")
-STAGES = {1: "pixel", 2: "primitive"}
+STAGES = {0: "compute", 1: "pixel", 2: "primitive"}
 
 
 def read_cache(path):
@@ -65,7 +65,18 @@ def lz4_decoder():
     return unpack
 
 
-def records(data, unpack):
+def compute_registration(header, code):
+    # Match the unrelocated compute entry accepted by shader_analysis/embedded.cpp.
+    # A stage byte of zero alone can also occur in uninitialized metadata.
+    offset = 32 + struct.unpack_from("<Q", header, 32)[0]
+    count = header[92]
+    return (not any(header[16:24]) and count >= 2 and offset >= 96 and offset % 4 == 0
+            and offset + 8 * count <= len(header)
+            and struct.unpack_from("<4I", header, offset) == (0x20c, 0, 0x20d, 0)
+            and any(word == 0xbf810000 for word, in struct.iter_unpack("<I", code)))
+
+
+def records(data, unpack, *, include_compute=False):
     # Candidate scan, not a complete UE archive parser. The AGC signature
     # must occur literally in the compressed stream near the block start.
     seen = set()
@@ -83,9 +94,11 @@ def records(data, unpack):
                     or struct.unpack_from("<QQ", block, a - 16) != (h, length)):
                 continue
             stage = block[a + 90]
-            if stage in STAGES and pos not in seen:
-                seen.add(pos)
-                yield stage, pos, block[a:a + h], block[a + h:a + h + length]
+            if stage in STAGES and pos not in seen and (stage != 0 or include_compute):
+                header, code = block[a:a + h], block[a + h:a + h + length]
+                if stage != 0 or compute_registration(header, code):
+                    seen.add(pos)
+                    yield stage, pos, header, code
             break
 
 

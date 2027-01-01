@@ -242,7 +242,7 @@ build-static/experiments/gpu/gpu_replay "$run/m.ps5g" > "$run/replay.rgba"
 cmp "$run/original.rgba" "$run/replay.rgba"
 ```
 
-In the [macOS app](../../README.md#step-6-live-ui), choose **Open Capture…**
+In the [macOS app](../../docs/user_interface/README.md#replay-a-capture), choose **Open Capture…**
 and select `m.ps5g` to navigate the same frames and inspect the recorded
 events. The UI renders directly from the validated capture.
 

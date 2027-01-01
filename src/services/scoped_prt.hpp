@@ -73,7 +73,8 @@ class ScopedPrt {
     // committed pages to the pool, and preserve a GPU-only zero view.
     uint32_t unmap(uint64_t address, uint64_t end) {
         // Charge the entire logical cut even if zero chunks can be elided.
-        const auto undo_limit = staged.large_profile ? 512ull << 20 : 256ull << 20;
+        // Automatic and explicit large mappings share the 8 GiB backing profile.
+        const auto undo_limit = staged.backing_budget == ScopedMap::large_budget ? 512ull << 20 : 256ull << 20;
         uint64_t covered = 0;
         auto& ranges = staged.sparse;
         for (const auto& r : ranges) {

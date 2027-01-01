@@ -18,6 +18,7 @@ struct ChainDrawPackets {
     uint64_t inherited_base{};
     gpu::DrawState inherited_indices{};
     std::optional<uint32_t> inherited_offset;
+    bool before_compute{};
     auto begin() const { return words.begin(); }
     auto end() const { return words.end(); }
 };
@@ -43,6 +44,7 @@ inline void update_chain_indices(gpu::DrawState& state, std::span<const uint32_t
 inline size_t chain_draw_length(uint32_t h) {
     switch (h) {
     case 0xc0012d00: return 3;
+    case 0xc0042700: return 6;
     case 0xc0032400: case 0xc0032500: return 5;
     case 0xc0017904: return 16;
     default: return 0;
@@ -74,7 +76,35 @@ inline bool validate_chain_indirect(std::span<const uint32_t> packet, auto&& req
 struct ChainDrawRange {
     uint32_t first{}, count{};
     std::vector<uint32_t> ids;
+    bool indexed{}; // Automatic multi-draw also synthesizes an ID list.
 };
+
+// One 64 KiB tile per triangle against the chain's 4 GiB raster budget.
+inline constexpr uint32_t max_chain_vertices = 3 * (1u<<16);
+
+inline void validate_chain_direct(std::span<const uint32_t> p, auto&& require) {
+    require(p.size()==6 && p[0]==0xc0042700 && (p[2] || p[3]) && p[3]<=0xffff &&
+            p[4] && p[4]<=p[1] && p[4]<=max_chain_vertices && !(p[4]%3) && !p[5]);
+}
+
+// AnyPS5 7251c7a8 Pm4.cpp ResolveDraw. DRAW_INDEX_2 carries its
+// own base and capacity. Only GE_INDX_OFFSET biases the selected IDs.
+inline void append_chain_indices(ChainDrawRange& result, const gpu::DrawState& indices,
+        std::span<const uint32_t> packet, uint32_t offset, auto&& input, auto&& require) {
+    require(!(indices.type&0xc0));
+    gpu::DrawPacket view;
+    try { view=indices.decode(packet,0); }
+    catch (const gpu::Error&) { require(false); }
+    const auto raw=input(view.address,view.bytes);
+    require(raw.size()==view.bytes);
+    result.indexed = true;
+    for (uint32_t j=0;j<view.count;++j) {
+        uint32_t index{};
+        std::memcpy(&index,raw.data()+size_t(j)*view.width,view.width);
+        require(index<=UINT32_MAX-offset);
+        result.ids.push_back(index+offset);
+    }
+}
 
 // AnyPS5 7251c7a8 Execution/include/Pm4.hpp and Driver/Draw/Draw.cpp.
 // Record startVertex, vertexOffset and startInstance are SGPR payloads.
@@ -105,10 +135,7 @@ inline ChainDrawRange chain_indirect_range(std::span<const uint32_t> packet, uin
     const uint64_t extent=uint64_t(records-1)*stride+size;
     const uint64_t at=base+p[1];
     require(extent<=gpu::max_submission_bytes && extent<=limit-at);
-    // Even the smallest attachment consumes one 64 KiB tile per
-    // primitive against the chain's 4 GiB aggregate raster budget.
-    constexpr W max_vertices = 3 * (1u<<16);
-    require(records<=max_vertices/3);
+    require(records<=max_chain_vertices/3);
     const auto data=input(at,extent);
     require(data.size()==extent);
     ChainDrawRange result;
@@ -117,7 +144,7 @@ inline ChainDrawRange chain_indirect_range(std::span<const uint32_t> packet, uin
         std::memcpy(args.data(),data.data()+size_t(i)*stride,size);
         const W count=args[0], instances=args[1];
         if (!count || !instances) continue;
-        require(instances==1 && !(count%3) && count<=max_vertices-result.count);
+        require(instances==1 && !(count%3) && count<=max_chain_vertices-result.count);
         if (!indexed) {
             require(gpu::generic_draw_range(count,indx_offset));
             if (records==1) return {indx_offset,count};
@@ -125,20 +152,8 @@ inline ChainDrawRange chain_indirect_range(std::span<const uint32_t> packet, uin
         } else {
             // Same index window as DRAW_INDEX_OFFSET_2. Reuse the platform
             // capacity, element alignment and 48-bit extent checks.
-            require(!(indices.type&0xc0));
-            gpu::DrawPacket view;
-            try {
-                view=indices.decode(std::array<W,5>{0xc0033500,count,args[2],count,0},0);
-            } catch (const gpu::Error&) {
-                require(false);
-            }
-            const auto raw=input(view.address,view.bytes);
-            require(raw.size()==view.bytes);
-            for (W j=0;j<count;++j) {
-                W index{};
-                std::memcpy(&index,raw.data()+size_t(j)*view.width,view.width);
-                result.ids.push_back(index);
-            }
+            append_chain_indices(result,indices,std::array<W,5>{0xc0033500,count,args[2],count,0},
+                                 0,input,require);
         }
         result.count+=count;
     }

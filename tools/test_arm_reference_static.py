@@ -46,6 +46,7 @@ class StaticReference(unittest.TestCase):
         counts = self.record(self.left, self.root)
         self.assertEqual([counts[k] for k in ('decoded', 'lowered', 'checked', 'ud2', 'sites')],
                          [3, 2, 1, 1, 2])
+        self.assertEqual(ref.read(self.left)['retained']['entries.o'], pre.digest(self.root / 'entries.o'))
         self.record(self.right)
         doc = ref.read(self.right)
         doc['revision'] = 'f' * 40
@@ -53,10 +54,44 @@ class StaticReference(unittest.TestCase):
         self.assertEqual(ref.compare(self.options)['status'], 'match')
         with self.assertRaises(FileExistsError):
             self.record(self.left)
+        for name in ('spans.bin', 'span_data.s', 'spans.o', 'entries.o'):
+            path = self.root / name
+            data = path.read_bytes()
+            path.write_bytes(data[:-1])
+            with self.assertRaisesRegex(ref.Difference, 'retained (span|entries)'):
+                self.record(self.root / ('corrupt-' + name), self.root)
+            path.write_bytes(data)
+        obj = self.root / 'spans.o'
+        data = obj.read_bytes()
+        for i in (312, 320, 328, 336, 340, data.index(b'_ps5_spans_')):
+            obj.write_bytes(data[:i] + bytes([data[i] ^ 1]) + data[i+1:])
+            with self.assertRaisesRegex(ref.Difference, 'retained span descriptors'):
+                self.record(self.root / f'corrupt-span-{i}', self.root)
+        obj.write_bytes(data)
+        obj = self.root / 'entries.o'
+        data = obj.read_bytes()
+        for key, offset in [('pc', 312), ('addend', 320), ('target', data.index(b'ERNS1_7MachineE'))]:
+            obj.write_bytes(data[:offset] + bytes([data[offset] ^ 1]) + data[offset+1:])
+            with self.assertRaisesRegex(ref.Difference, 'retained entries'):
+                self.record(self.root / ('corrupt-' + key), self.root)
+        obj.write_bytes(data)
         owner = self.root / 'program.hpp'
-        owner.write_text(owner.read_text().replace('  {0x', '  {0y', 1))
+        owner.write_text(owner.read_text().replace('_ps5_spans', '_ps5_wrong', 1))
         with self.assertRaisesRegex(ref.Difference, 'retained owner'):
             self.record(self.root / 'corrupt', self.root)
+
+    def test_retained_callback_must_match_evidence(self):
+        # Jump to LEA RDI, [target], call through a declared atexit slot.
+        base = self.image.base
+        self.image.image.write_bytes(bytes.fromhex('eb00 488d3d07000000 ff1501000000 c3 c3'))
+        self.image.callbacks.write_text(f'{base + 16} atexit\n')
+        owner = self.root / 'program.hpp'
+        pre.generate_images(owner, self.image.image, base, base, False, (), {}, [])
+        self.assertIn('Callback::Kind::atexit', owner.read_text())
+        self.record(self.left, self.root)
+        owner.write_text(owner.read_text().replace('Kind::atexit', 'Kind::qsort'))
+        with self.assertRaisesRegex(ref.Difference, 'retained owner'):
+            self.record(self.right, self.root)
 
     def test_first_difference_even_with_equal_counts(self):
         self.record(self.left)
