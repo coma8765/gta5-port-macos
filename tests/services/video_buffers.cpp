@@ -72,6 +72,61 @@ struct Args {
     uint64_t handle{1}, set{}, start{}, buffers{descriptors}, count{2}, attribute{attributes};
     uint64_t category{}, option{};
 };
+
+void metadata_coverage(VideoBuffers::Registration group) {
+    using Write = VideoBuffers::MetadataWrite;
+    constexpr uint64_t page = 4096, bytes = 40 * page, base = 0x40000000;
+    // Guest slots 13..15 are packed in reverse color order. Slot 14 has
+    // its own display metadata, independent of the color allocation.
+    const std::array whole{Write{base, bytes}};
+    auto reject = [&](uint64_t slot, uint64_t color, std::span<const Write> writes,
+                      std::string_view reason) {
+        try { group.validate_metadata_overwrite(slot, color, writes); }
+        catch (const std::runtime_error& error) {
+            check(error.what() == reason, "unexpected metadata overwrite rejection");
+            return;
+        }
+        throw std::runtime_error("accepted invalid metadata overwrite");
+    };
+    constexpr auto mismatch = "video_metadata_slot_mismatch";
+    constexpr auto invalid = "invalid_video_metadata_write";
+    constexpr auto gap = "incomplete_video_metadata";
+    reject(14, second, whole, mismatch); // no metadata on the plain registration
+    group.metadata = {base + bytes, base, base + 2 * bytes};
+    const auto before = group;
+    group.validate_metadata_overwrite(14, second, whole);
+    group.validate_metadata_overwrite(15, first, std::array{Write{base + 2 * bytes, bytes}});
+    reject(12, second, whole, mismatch);
+    reject(16, second, whole, mismatch);
+    reject(14, first, whole, mismatch);
+    reject(14, second, std::array{Write{base + bytes, bytes}}, invalid);
+
+    std::array<Write, 40> pages{};
+    for (size_t i = 0; i < pages.size(); ++i)
+        pages[i] = {base + (pages.size() - 1 - i) * page, page};
+    group.validate_metadata_overwrite(14, second, pages);
+    check(pages.front().address == base + bytes - page, "reordered caller's metadata writes");
+    reject(14, second, std::span(pages).subspan(1), gap); // missing final page
+    pages[7] = pages[8]; // same total byte count, one interior hole
+    reject(14, second, pages, gap);
+    reject(14, second, {}, gap);
+    reject(14, second, std::array{Write{base, bytes - 1}}, gap);
+    reject(14, second, std::array{whole[0], Write{base, 0}}, invalid);
+    reject(14, second, std::array{whole[0], Write{base + bytes, 1}}, invalid);
+    reject(14, second, std::array{Write{base - 1, bytes + 1}}, invalid);
+    reject(14, second, std::array{Write{base, UINT64_MAX}}, invalid);
+    group.validate_metadata_overwrite(14, second,
+        std::array{Write{base + page - 1, bytes - page + 1}, Write{base, page}});
+    check(group == before, "metadata coverage changed registration");
+
+    // A partial second 512-wide block still needs its own page.
+    auto attr = std::bit_cast<std::array<uint32_t, 20>>(group.attribute);
+    attr[3] = 513;
+    attr[4] = 512;
+    group.attribute = std::bit_cast<decltype(group.attribute)>(attr);
+    group.validate_metadata_overwrite(14, second, std::array{Write{base, 2 * page}});
+    reject(14, second, whole, invalid);
+}
 }
 
 int main() {
@@ -191,6 +246,7 @@ int main() {
     auto ranged = *group;
     ranged.start = 13;
     ranged.addresses.insert(ranged.addresses.begin(), second + footprint);
+    metadata_coverage(ranged);
     auto request = frame;
     request.flip.buffer = 14;
     request.rendering_wait = gpu::RenderingWaitRequest{0, 1, 15};
