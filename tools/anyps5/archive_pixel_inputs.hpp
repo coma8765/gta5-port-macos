@@ -54,7 +54,7 @@ struct PixelInputs : VectorMemory {
         regs[r] = std::move(value);
     }
 
-    void interpolate(const ShaderRecompiler::RdnaInstruction& i, PixelStage& out, unsigned region, auto require) {
+    void interpolate(const ShaderRecompiler::RdnaInstruction& i, PixelStageBuilder& out, unsigned region, auto require) {
         using namespace ShaderRecompiler;
         const auto reg = i.destination.reg, attr = i.source1.value, lane = i.source2.value;
         const auto id = 1 + 4*attr + lane;
@@ -177,7 +177,7 @@ struct PixelInputs : VectorMemory {
         texel(dst,gathering ? 15u : mask,value,[&](unsigned r, auto x){ put(r,std::move(x),require); });
     }
 
-    void finish(PixelStage& out, const PixelRequest& request, std::string& args, auto require) const {
+    void finish(PixelStageBuilder& out, const PixelRequest& request, std::string& args, auto require) const {
         require(issued == retired && std::ranges::all_of(partial, [](unsigned n){ return !n; }));
         const bool linear = request.linked && (request.input_enable & 32u);
         if (smooth_inputs || out.flat_inputs) {

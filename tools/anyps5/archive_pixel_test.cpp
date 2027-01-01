@@ -174,6 +174,187 @@ static void uniform_scalar_branches() {
     invalid(direct,request,7);
 }
 
+static void unsigned_scalar_skips() {
+    using namespace ps5::gpu;
+    using Code = std::vector<Word>;
+    constexpr Word wait = 0xbf8cc07f, branch = 0xbf840003;
+    const Word descriptor[]{0x2000,16u<<16,1,0x4dfac};
+    Word words[4]{};
+    const std::array<uint8_t,32> payload{42};
+    Snapshot memory[]{
+        {0x1000,{reinterpret_cast<const uint8_t*>(descriptor),sizeof(descriptor)}},
+        {0x2000,{reinterpret_cast<const uint8_t*>(words),sizeof(words)}},
+        {0x3010,payload}};
+    PixelRequest request;
+    request.formats = 9;
+    auto lower = [&](const Code& code) {
+        return pixel_msl(RdnaInstructionDecoder{}.Decode(code),request);
+    };
+    auto invalid = [&](const Code& code, unsigned pc) {
+        try { lower(code); }
+        catch (const std::runtime_error& e) {
+            if (!std::string_view(e.what()).contains("at byte " + std::to_string(pc))) throw;
+            return;
+        }
+        throw std::runtime_error("accepted invalid unsigned skip");
+    };
+    // First define the result for the taken edge. The fallthrough loads
+    // over it and a shared consumer observes exactly the surviving word.
+    const Code arm{0xbea80381,branch,0xf40c0a04,0xfa000010,wait,
+                   0x7e000228,0xf800180f,0,0xbf810000};
+    for (unsigned form : {0u,1u,2u,3u}) {
+        Code code;
+        if (form == 0) code = {0xbf070580}; // 0 != user s5
+        if (form == 1) code = {0xf4201a80,0xfa000004,wait,0xbf08806a}; // VCC low > 0
+        if (form == 2) code = {0xf4241a80,0xfa000004,wait,0xbf076b80}; // 0 != VCC high
+        if (form == 3) code = {0xf4080800,0xfa000000,wait,0xf4201a90,0xfa000004,
+                               wait,0xbf076a80}; // indirect V#, 0 != VCC low
+        const unsigned bytes = form == 2 ? 8 : form == 3 ? 16 : 32;
+        const bool buffer = form == 1 || form == 2;
+        auto selected = arm;
+        if (buffer) {
+            selected[2] = form == 1 ? 0xf42c0a04 : 0xf4240a04;
+            selected[3] = 0xfa000000;
+        } else if (form == 3) selected[2] = 0xf4080a04;
+        code.insert(code.end(),selected.begin(),selected.end());
+        for (Word value : {0u,1u,0x80000000u,0xffffffffu}) {
+            const bool active = value != 0;
+            request.users = {0x1000,0,0,0,0,value};
+            if (form != 3) std::ranges::copy(descriptor,request.users.begin());
+            std::ranges::fill(words,Word(!active));
+            words[form == 2 ? 2 : 1] = value;
+            request.memory = std::span(memory).first(form ? 2 : 0);
+            const auto stage = lower(code);
+            const auto copy = stage;
+            check(copy.reads.data() != stage.reads.data() || stage.reads.empty());
+            check(stage.specialized() && stage.reads.size() == (form != 0)+(form == 3)+unsigned(active));
+            check(stage.source.contains(active ? " = b8[0];" : " = 1u;"));
+            auto bind_stage = [&] { return archive_graphics::bind(copy.reads,request.users,request.memory); };
+            if (active) {
+                try { bind_stage(); check(false); } catch (const Error&) {}
+                request.users.resize(8);
+                if (buffer) request.users.insert(request.users.end(),{0x3010,16u<<16,2,0x4dfac});
+                else request.users.insert(request.users.end(),{0x3000,0});
+                request.memory = memory;
+                memory[2].data = std::span(payload).first(bytes-1);
+                try { bind_stage(); check(false); } catch (const Error&) {}
+                memory[2].data = payload;
+                const auto bound = bind_stage();
+                check(bound.back().data.data() == payload.data() && bound.back().data.size() == bytes);
+            } else check(bind_stage().size() == copy.reads.size());
+            // The stale edge must fail before touching the old selected pointer.
+            request.users.resize(6);
+            if (!form) request.users[5] = !active;
+            else words[form == 2 ? 2 : 1] = !active;
+            try { bind_stage(); check(false); }
+            catch (const Error& e) { check(std::string_view(e.reason) == "stale_scalar_predicate"); }
+        }
+    }
+    std::ranges::copy(descriptor,request.users.begin());
+    words[1] = 1;
+    Code code{0xf4201a80,0xfa000004,wait,0xbf08806a};
+    code.insert(code.end(),arm.begin(),arm.end());
+    auto bad = code;
+    bad[2] |= 0x100;
+    invalid(bad,12); // producer pending
+    bad = code;
+    bad[8] |= 0x100;
+    invalid(bad,36); // selected result pending
+    bad = code;
+    bad[5] = 0xbf840001;
+    invalid(bad,20); // target inside an instruction
+    bad[5] = 0xbf84ffff;
+    invalid(bad,20);
+    bad = code;
+    bad.insert(bad.begin()+3,0xbeea0480); // mask replaces both scalar words
+    invalid(bad,16);
+    bad = code;
+    bad.insert(bad.begin()+4,0xbeea0480); // SCC already captured
+    check(lower(bad).reads.size() == 2);
+    bad = code;
+    bad.insert(bad.begin()+4,0xbf078005); // a different, unresolved SCC writer
+    request.users.resize(4);
+    invalid(bad,28);
+    request.memory = {};
+    invalid(code,24);
+    // A snapshot of just the issued DWORD proves control, but cannot
+    // supply the direct buffer prefix required by the actual binding.
+    words[1] = 0;
+    Snapshot exact{0x2004,memory[1].data.subspan(4,4)};
+    request.memory = {&exact,1};
+    const auto skipped = lower(code);
+    check(skipped.specialized() && skipped.reads.size() == 1);
+    try { archive_graphics::bind(skipped.reads,request.users,request.memory); check(false); }
+    catch (const Error& e) { check(std::string_view(e.reason) == "missing_range"); }
+    Snapshot conflict[]{exact,memory[1]};
+    request.memory = conflict;
+    try { lower(code); check(false); }
+    catch (const Error& e) { check(std::string_view(e.reason) == "overlapping_snapshot"); }
+    request.memory = std::span(memory).first(2);
+    bad = code;
+    bad.insert(bad.begin()+5,{0xf4200b00,0xfa000000}); // s44 pending across skipped wait
+    bad[11] = 0x7e00022c;
+    invalid(bad,44);
+    invalid({0xbf070580,branch,0xf40c0a04,0xfa000010,wait,0x7e000281,0xf800180f,0,0xbf810000},8);
+}
+
+static void mixed_pixel_controls() {
+    using namespace ps5::gpu;
+    constexpr Word wait = 0xbf8cc07f;
+    Word descriptor[]{0x2000,16u<<16,1,0x4dfac};
+    Word data[]{0,0x3f800000,0,1};
+    const std::array<uint8_t,16> payload{42};
+    const Snapshot memory[]{
+        {0x1000,{reinterpret_cast<const uint8_t*>(descriptor),sizeof(descriptor)}},
+        {0x2000,{reinterpret_cast<const uint8_t*>(data),sizeof(data)}},
+        {0x3010,payload}};
+    PixelRequest request;
+    request.formats = 9;
+    request.users = {0x2000,16u<<16,1,0x4dfac,0,1,0,0,0x3000,0};
+    request.memory = memory;
+    // A floating vote guards the very load used by the SCC decision.
+    // Reject the second specialization before probing that guarded word.
+    const Word vote_first[]{
+        0xf4200a00,0xfa000004,wait,0x7c0900f9,0x86860028,0xbf860003,
+        0xf4241a80,0xfa000008,wait,0xbf076b80,0xbf840003,
+        0xf4080a04,0xfa000010,wait,0x7e000228,0xf800180f,0,0xbf810000};
+    try { pixel_msl(RdnaInstructionDecoder{}.Decode(vote_first),request); check(false); }
+    catch (const std::runtime_error& e) {
+        if (!std::string_view(e.what()).contains("unproven pixel scalar read path at byte 44")) throw;
+    }
+
+    // In the supported order SCC selects the descriptor for the float
+    // predicate. Its child must remain untouched if either check fails.
+    const Word scc_first[]{
+        0xbf070580,0xbf840003,0xf4080800,0xfa000000,wait,
+        0xf4200a10,0xfa000004,wait,0x7c0900f9,0x86860028,0xbf860003,
+        0xf4080a04,0xfa000010,wait,0x7e000228,0xf800180f,0,0xbf810000};
+    request.users[0] = 0x1000;
+    request.users[1] = 0;
+    const auto stage = pixel_msl(RdnaInstructionDecoder{}.Decode(scc_first),request);
+    check(stage.reads.controls.size() == 1 && stage.reads.size() == 3 && stage.reads[1].predicate);
+    auto bind_stage = [&]{ return archive_graphics::bind(stage.reads,request.users,request.memory); };
+    check(bind_stage().back().data.data() == payload.data());
+    auto fails = [&](std::string_view reason) {
+        try { bind_stage(); check(false); }
+        catch (const Error& e) { check(std::string_view(e.reason) == reason); }
+    };
+    request.users[5] = 0;
+    request.users[0] = 0;
+    request.memory = {};
+    fails("stale_scalar_predicate");
+    request.users[5] = 1;
+    fails("invalid_scalar_pointer");
+    request.users[0] = 0x1000;
+    descriptor[3] = 0;
+    request.memory = std::span(memory).first(1);
+    fails("unsupported_buffer_control");
+    descriptor[3] = 0x4dfac;
+    request.memory = std::span(memory).first(2);
+    data[1] = 0;
+    fails("stale_scalar_predicate");
+}
+
 static void sampling() {
     // Generated e32 P1/P2 in v6:7. Export only G and A, packed twice.
     uint32_t uv[]{0xbefc030c,0xc8180000,0xc81c0100,0xc8190001,0xc81d0101,
@@ -438,6 +619,8 @@ int main() {
     pixel_pc();
     resource_reads();
     uniform_scalar_branches();
+    unsigned_scalar_skips();
+    mixed_pixel_controls();
     user_data();
     scalar_and_vector_bits();
     conversions();

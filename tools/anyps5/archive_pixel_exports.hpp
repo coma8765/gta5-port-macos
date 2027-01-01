@@ -110,7 +110,7 @@ inline PixelRequest draw_pixel_request(auto get, const std::array<unsigned,32>& 
 
 // Formats are SPI nibbles in export order. The pipeline must apply
 // write_mask in physical attachment order, one RGBA nibble per slot.
-struct PixelStage : MetalStage {
+struct PixelStageBuilder : MetalStage {
     unsigned formats{}, write_mask{}, flat_inputs{};
 
     bool specialized() const {
@@ -178,7 +178,7 @@ struct PixelExports {
     }
 
     void emit(const ShaderRecompiler::RdnaInstruction& i, const PixelRequest& request,
-              const std::array<unsigned,256>& packed, PixelStage& stage,
+              const std::array<unsigned,256>& packed, PixelStageBuilder& stage,
               std::string& body, auto read) {
         const unsigned index = i.exportTarget, mask = i.exportEnableMask;
         auto fail = [&](const char* why) {

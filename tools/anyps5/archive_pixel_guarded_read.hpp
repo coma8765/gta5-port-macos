@@ -16,7 +16,7 @@ struct PixelReadChoice {
 
     bool select(const ShaderRecompiler::RdnaProgram& program, unsigned pc,
                 const std::string& bit, PixelPredicates& pred, ScalarMemory& sm,
-                const PixelStage& stage, std::string& body, auto require) {
+                const PixelStageBuilder& stage, std::string& body, auto require) {
         using namespace ShaderRecompiler;
         using O = RdnaOpcode;
         const auto* a = FindInstructionAtProgramCounter(program,pc+4);
@@ -59,7 +59,7 @@ struct PixelReadChoice {
         return true;
     }
 
-    void validate(const PixelStage& stage, auto require) const {
+    void validate(const PixelStageBuilder& stage, auto require) const {
         for (unsigned base = 0; base < required.size(); ++base)
             if (required[base]) require(std::ranges::any_of(stage.reads,[&](const Read& r) {
                 return r.prefix() && r.sgpr == base && r.offset+r.bytes >= required[base];
@@ -73,7 +73,7 @@ struct PixelReadChoice {
 // and snapshots. No descriptor bytes are cached across requests.
 inline bool pixel_scalar_read(const ShaderRecompiler::RdnaInstruction& i,
                               PixelPredicates& pred, ScalarMemory& sm,
-                              PixelStage& stage, std::string& args, auto require) {
+                              PixelStageBuilder& stage, std::string& args, auto require) {
     using K = ShaderRecompiler::RdnaOperandKind;
     using Activity = PixelPredicates::Activity;
     switch (pred.activity()) {
