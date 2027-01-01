@@ -133,6 +133,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         bool clobbers_vcc{};
         unsigned alternate_end{};
         bool waiting_pair{};
+        bool clobbers_scc{};
     };
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
@@ -252,6 +253,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             save(106, {});
             save(107, {});
         }
+        if (g.clobbers_scc) scc.clear();
         guards.pop_back();
     };
     auto forward = [&](unsigned target) {
@@ -369,9 +371,20 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             // No scalar memory or saved EXEC pair is involved.
             const bool literal = i.op == SMovB32 && i.wordCount == 2 &&
                 i.rawWords[0] == 0xbeea03ffu && a.kind == K::LiteralConstant;
+            // A scalar branch selects the entire wave without narrowing EXEC.
+            // mask() requires an intact aligned predicate, and predicate()
+            // checks both VCC words for pending loads. Never infer a wave
+            // vote from a varying lane or use vertex_exec inside SAVEEXEC.
+            const bool intersection = i.op == SAndB64 && i.family == F::SOP2 &&
+                i.wordCount == 1 && i.sourceCount == 2 && i.dataDwordCount == 2 &&
+                ((a.kind == K::ExecLo && b.kind == K::ScalarRegister) ||
+                 (b.kind == K::ExecLo && a.kind == K::ScalarRegister));
             const bool local_vcc = guards.size() == 1 && guards.back().restore == no_restore &&
-                d.kind == K::VccLo && (literal || i.family == F::VOPC);
-            if (local_vcc) guards.back().clobbers_vcc = true;
+                d.kind == K::VccLo && (literal || i.family == F::VOPC || intersection);
+            if (local_vcc) {
+                guards.back().clobbers_vcc = true;
+                guards.back().clobbers_scc |= intersection;
+            }
             // A per-lane predicate cannot establish wave activity. Only
             // publish scalar definitions when every enclosing EXECZ is
             // proven to fall through, and never overwrite a live save.
@@ -807,6 +820,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             // Restart from the incoming definitions. The ordinary join
             // now selects the alternate against the completed first arm.
             vgpr.swap(g.before);
+            if (g.clobbers_scc) scc.clear();
             if (g.clobbers_vcc) {
                 save(106, {});
                 save(107, {});

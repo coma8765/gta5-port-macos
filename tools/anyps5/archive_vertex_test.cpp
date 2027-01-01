@@ -1568,9 +1568,74 @@ int main() try {
         if (decode(program).reads.size() != unsigned(cmp == full))
             throw std::runtime_error("saved EXEC select lost SCC");
     }
+    constexpr Word lane3 = 0x7d840a83, copy_mask = 0xbe94046a;
+    // A whole-wave SCC branch leaves EXEC intact. The new VCC must
+    // select only matching lanes, and the skipped arm keeps the old id.
+    constexpr Word intersect = 0x87ea147e, reverse = 0x87ea7e14, scc0 = 0xbf840000;
+    for (Word op : {intersect, reverse}) {
+        for (Word cmp : {full, empty}) {
+            const auto src = translate(guarded({lane3,copy_mask,cmp,scc0 | 3,op,choose,select_vcc}));
+            const auto join = src.find("uint r1 = (");
+            unsigned x, y;
+            int end = 0;
+            if (!src.contains(op == intersect ? "bool mask72 = (true) && (3u == id);" :
+                                                "bool mask72 = (3u == id) && (true);") ||
+                !src.contains("uint r0 = (mask72) ? inst : id;") || join == std::string::npos ||
+                std::sscanf(src.c_str()+join,"uint r1 = (%uu == %uu) ? r0 : id;%n",&x,&y,&end) != 2 || !end)
+                throw std::runtime_error("incorrect guarded intersection");
+            for (uint64_t exec : {0ull, 0x55ull, 0xaaull, 0xffffffffull, ~0ull}) {
+                uint64_t selected = 0;
+                for (unsigned n = 0; n < 64; ++n)
+                    if (x == y && n == 3) selected |= exec & (uint64_t{1} << n);
+                if (selected != (cmp == full ? exec & 8u : 0u))
+                    throw std::runtime_error("incorrect active lanes");
+            }
+        }
+    }
+    // Uniform empty and full pairs can drive either wave vote inside
+    // the arm. Neither vote may reuse the outer comparison at the join.
+    for (Word branch : {scc0 | 1,0xbf860001u}) {
+        for (Word cmp : {empty,full}) {
+            const auto src = translate(guarded({cmp,select_exec,full,scc0 | 3,intersect,branch,mov_id}));
+            if (!src.contains(cmp == full ? "bool mask72 = (true) && (true);" :
+                                            "bool mask72 = (true) && (false);") ||
+                !src.contains("(mask72) ? r0 : id;"))
+                throw std::runtime_error("wrong intersection vote");
+        }
+        reject_at(guarded({full,select_exec,full,scc0 | 1,intersect,branch,mov_id}),19);
+        reject_at(guarded({lane3,copy_mask,full,scc0 | 3,intersect,branch,mov_id}),19);
+    }
+    // The alternate reads incoming VCC, never the first arm's result.
+    for (Word cmp : {empty,full}) {
+        const auto src = translate(guarded({lane3,copy_mask,cmp,0x85ea807e,0xbf860004,
+            intersect,choose,select_vcc,0xbf820002,choose,select_vcc}));
+        if (!src.contains("uint r0 = (mask76) ? inst : id;") ||
+            !src.contains(cmp == full ? "uint r1 = (true) ? inst : id;" : "uint r1 = (false) ? inst : id;") ||
+            !src.contains(cmp == full ? "(!(true)) ? r1 : r0;" : "(!(false)) ? r1 : r0;"))
+            throw std::runtime_error("alternate inherited the wrong predicate");
+    }
+    // The compare snapshots its scalar input before replacing the pair.
+    const auto snapshot = translate(guarded({0xbe940381,neq20,pair20,full,scc0 | 3,
+                                             intersect,0xbf860001,mov_id}));
+    if (!snapshot.contains("bool mask76 = (true) && (rdna_compare(0u, 1u, 13u));") ||
+        !snapshot.contains("(mask76) ? r0 : id;"))
+        throw std::runtime_error("lost scalar comparison at intersection");
+    reject_at(guarded({full,scc0 | 1,intersect}),16);
+    reject_at(guarded({lane3,copy_mask,full,scc0 | 1,intersect | 0x100}),18);
+    reject_at(guarded({lane3,copy_mask,full,scc0 | 1,intersect,choose,select_vcc}),19);
+    reject_at(guarded({lane3,copy_mask,save,execz | 1,intersect,restore}),18);
+    reject_at(guarded({0xbeea247e,execz | 1,intersect,0xbefe046a}),16);
+    for (Word half : {20u,21u}) {
+        const Word write = 0xbe800380 | (half << 16);
+        const Word issue = 0xf4200006 | (half << 6);
+        reject_at(guarded({lane3,copy_mask,write,full,scc0 | 1,intersect}),19);
+        reject_at(guarded({lane3,copy_mask,issue,offset,full,scc0 | 1,intersect,wait}),20);
+        reject_at(guarded({lane3,copy_mask,issue,offset,wait,full,scc0 | 1,intersect}),21);
+    }
+    for (Word issue : {load_lo,load_hi})
+        reject_at(guarded({lane3,copy_mask,issue,offset,full,scc0 | 1,intersect,wait}),20);
     // Select a varying predicate in place. The scalar comparison and
     // lane comparison must both survive subsequent SCC and VCC writes.
-    constexpr Word lane3 = 0x7d840a83, copy_mask = 0xbe94046a;
     for (Word lhs : {0u,2u}) {
         auto text = translate(guarded({lane3,copy_mask,0xbf088180 | lhs,0x7e000000,
                                        in_place,empty,0xbeea0380,choose,inputs | (20u << 18)}));
