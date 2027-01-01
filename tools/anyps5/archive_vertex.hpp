@@ -577,13 +577,22 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             // EXEC is true for this invocation. Do not expose a lane-local
             // predicate as a scalar word or as a resource descriptor.
             check(phase == body && !scc.empty());
-            const bool positive = a.kind == K::ExecLo && immediate(b, 0);
+            // Read the proven lane mask before either destination word is
+            // killed. Only inline integer zero supplies the other pair.
+            const bool from_pair = a.kind == K::ScalarRegister;
+            if (from_pair)
+                check(guards.empty() && i.family == F::SOP2 && i.wordCount == 1 &&
+                      b.kind == K::IntegerInlineConstant && b.value == 0);
+            const auto source = from_pair ? mask(a) : vertex_exec;
+            const bool positive = from_pair || (a.kind == K::ExecLo && immediate(b, 0));
             check(positive || (immediate(a, 0) && b.kind == K::ExecLo));
             const auto& terms = comparison.terms;
             if (terms.size() == 3 && terms[0].op == ScalarOffset::literal &&
                 terms[1].op == ScalarOffset::literal) {
                 const bool active = bool(comparison.resolve({},{})) == positive;
-                predicate(d, active ? vertex_exec : empty_exec);
+                predicate(d, active ? source : empty_exec);
+            } else if (from_pair) {
+                predicate(d, {"(" + scc + ") && (" + source.condition + ")",source.uniform});
             } else predicate(d, {positive ? scc : "!(" + scc + ")",true});
             break;
         }

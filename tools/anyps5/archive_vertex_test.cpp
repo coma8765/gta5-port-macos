@@ -624,6 +624,45 @@ int main() try {
         reject_at(guarded({0x7d840b05,op,0xbf870001,mov_id}),16);
     constexpr Word neq20 = 0x7c1a28f9, pair20 = 0x86869480, neq_vcc = 0x7c1ad4f9;
     constexpr Word choose = 0xd5010005, inputs = 261u | (264u << 9);
+    // Save the incoming EXEC, restore it, then select the saved pair or
+    // zero. Only a proven full mask can authorize the second arm's load.
+    constexpr Word saved_select = 0x85948018, in_place = 0x85948014;
+    for (Word cmp : {full,empty}) {
+        auto program = guarded({0xbe98247e,restore,cmp,0xbf800000,saved_select,
+                                save,execz | 3,load,offset,wait,restore});
+        if (decode(program).reads.size() != unsigned(cmp == full))
+            throw std::runtime_error("saved EXEC select lost SCC");
+    }
+    // Select a varying predicate in place. The scalar comparison and
+    // lane comparison must both survive subsequent SCC and VCC writes.
+    constexpr Word lane3 = 0x7d840a83, copy_mask = 0xbe94046a;
+    for (Word lhs : {0u,2u}) {
+        auto text = translate(guarded({lane3,copy_mask,0xbf088180 | lhs,0x7e000000,
+                                       in_place,empty,0xbeea0380,choose,inputs | (20u << 18)}));
+        const auto at = text.find("uint r0 = ");
+        unsigned x,y,lane;
+        int end = 0;
+        if (at == std::string::npos ||
+            std::sscanf(text.c_str()+at,"uint r0 = ((%uu > %uu) && (%uu == id)) ? inst : id;%n",
+                        &x,&y,&lane,&end) != 3 || !end)
+            throw std::runtime_error("incorrect pair predicate routing");
+        uint64_t active = 0;
+        for (unsigned id = 0; id < 64; ++id)
+            if (x > y && lane == id) active |= uint64_t{1} << id;
+        if (active != (lhs ? 8u : 0u)) throw std::runtime_error("wrong selected lanes");
+    }
+    for (Word half : {20u,21u}) {
+        const Word write = 0xbe800380 | (half << 16);
+        reject_at(guarded({lane3,copy_mask,full,write,in_place}),18);
+        reject_at(guarded({lane3,copy_mask,full,in_place,write,choose,inputs | (20u << 18)}),19);
+        reject_at(guarded({lane3,copy_mask,full,in_place,0x7e0a0200 | half}),18);
+    }
+    reject_at(guarded({lane3,copy_mask,in_place}),16); // no SCC
+    reject_at(guarded({full,in_place}),15); // unknown pair
+    reject_at(guarded({0xbe940381,0xbe950380,full,in_place}),17); // scalar words
+    reject_at(guarded({lane3,copy_mask,full,in_place | 0x100}),17); // inline one
+    reject_at(guarded({lane3,copy_mask,full,in_place | 1}),17); // odd source
+    reject_at(guarded({lane3,copy_mask,full,in_place,save,execz | 3,load,offset,wait,restore}),20);
     for (Word bits : {0u,0x80000000u,0x7fc00000u,0xbf800000u,1u}) {
         const auto expected = "(rdna_compare(0u, " + std::to_string(bits) + "u, 13u)) ? inst : id;";
         for (Word dst : {20u,106u}) {
