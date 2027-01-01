@@ -1937,11 +1937,13 @@ static void draw_lane_width() {
 }
 
 #include "archive_pixel_abs_exec_test.hpp"
+#include "archive_pixel_export_binding_test.hpp"
 
 int main() {
     pixel_abs_exec();
     draw_lane_width();
     pixel_exports();
+    archive_graphics::check_pixel_export_binding();
     carried_intersection();
     pixel_pc();
     resource_reads();

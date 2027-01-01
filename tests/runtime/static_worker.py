@@ -262,9 +262,14 @@ def check(build, fixture, folder):
 
     # Same signed worker, live registers and service history on both paths.
     # The effectful comparator records every ordered pair in guest memory.
-    for mode in ('sort-proof', 'sort-effects'):
+    # Same RX and service site, different data. A countdown of four selects
+    # the first body on even iterations in the alternating case.
+    dispatch = {'sort-miss': 0, 'sort-mixed': 10, 'sort-hit': 20}
+    baseline = None
+    for mode in ('sort-proof', 'sort-effects', *dispatch):
+        count = 4 if mode in dispatch else 3
         game = folder / mode
-        subprocess.run([fixture, game, '3', mode], check=True)
+        subprocess.run([fixture, game, str(count), mode], check=True)
         worker, _ = prepare(game)
         states = []
         for enabled in ('0', '1'):
@@ -277,16 +282,32 @@ def check(build, fixture, folder):
             states.append((json.loads(p.stdout), report))
             line, = [s for s in p.stderr.splitlines() if s.startswith('CALLBACK_TOTAL phase=startup family=qsort ')]
             q = {k: int(v) for k, v in (field.split('=') for field in line.split()[3:])}
-            assert q['requests'] == 3 and not q['cancelled'] and not q['unmatched']
+            assert q['requests'] == count and not q['cancelled'] and not q['unmatched']
             if mode == 'sort-proof':
                 hits = 3 if enabled == '1' else 0
                 assert q['proof_metadata'] == hits and q['decodes'] == q['proof_runtime'] == 3 - hits
                 assert q['native'] == 3 and not q['invocations']
             else:
-                assert q['unsupported' if enabled == '1' else 'metadata_off'] == 3
-                assert q['proof_guest'] == q['decodes'] == q['completed'] == 3
-                assert q['invocations'] == q['returns'] == 15
+                if mode == 'sort-effects':
+                    assert q['unsupported' if enabled == '1' else 'metadata_off'] == count
+                assert q['proof_guest'] == q['decodes'] == q['completed'] == count
+                assert q['invocations'] == q['returns'] == 5 * count
                 assert report['current']['args'][:2] == [0x8D19B, 5]
+            if mode in dispatch:
+                assert 'ARM_STATIC_OWNER admitted=1' in p.stderr and not q['native']
+                lines = p.stderr.splitlines()
+                summary, = [s for s in lines if s.startswith('ARM_CHECKED_SUMMARY ')]
+                owner = dict(field.split('=') for field in summary.split()[1:])
+                cpu, = [json.loads(s.removeprefix('FEX_STATS ')) for s in lines if s.startswith('FEX_STATS ')]
+                work = cpu['native_instructions'] + cpu['fallback_instructions']
+                if baseline is None:
+                    baseline = worker, work, int(owner['entries']), int(owner['native_charges'])
+                reference, total, entries, charges = baseline
+                assert worker == reference and work == total
+                # Each compiled comparator retires its 13 instructions in one entry.
+                assert int(owner['entries']) == entries + dispatch[mode]
+                assert int(owner['native_charges']) == charges + 13 * dispatch[mode]
+                assert report['worker_lifecycle'][0]['dispatches'] == 4 + 6 * count
         assert states[0] == states[1]
 
     with ThreadPoolExecutor(max_workers=2) as pool:

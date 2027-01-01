@@ -1,5 +1,6 @@
 #pragma once
 
+#include "offline_commands.hpp"
 #include "gpu/submission.hpp"
 #include "archive_pixel.hpp"
 #include "archive_vertex.hpp"
@@ -23,6 +24,7 @@ struct Draw {
     const CommandEvent& event;
     std::span<const Snapshot> memory;
     std::span<const Packet> packets;
+    size_t word;
     std::array<Address,2> entries{};
 
     Address verified_entry(size_t index, bool primitive) const {
@@ -93,23 +95,19 @@ inline void analyze(std::string_view stages, auto emit) {
     std::vector<Snapshot> snapshots;
     for (const auto& r : capture.resources) snapshots.push_back({r.address,r.bytes});
     const auto& commands = capture.commands;
-    const Submission input{commands.words,snapshots};
-    CommandReducer reducer;
-    const auto first = commands.words.front();
-    const auto events = first == 0xc0001200 || first == 0xc004105c
-        ? reducer.reduce_frame(input,commands.address,FramePolicy::generic).events
-        : reducer.reduce_ordered(input,commands.address,DrawSupport::mixed);
+    const shader_steps::OfflineCommands input(commands, snapshots);
+    const auto events = input.reduce(FramePolicy::profiled);
     const auto entries = shader_steps::draw_entries(capture);
-    const auto packets = inspect(input);
+    const auto packets = inspect(input.body);
     size_t count = 0;
     for (const auto& item : events) {
         const auto* event = std::get_if<CommandEvent>(&item);
         if (!event || !event->is_reduced_draw()) continue;
         if (++count > 128) throw std::runtime_error("pixel draw limit exceeded");
-        Draw draw{capture,stages,*event,snapshots,packets};
-        if (auto it = entries.find(event->offset); it != entries.end()) draw.entries = it->second;
+        Draw draw{capture,stages,*event,snapshots,packets,input.start + event->offset};
+        if (auto it = entries.find(draw.word); it != entries.end()) draw.entries = it->second;
         if (auto index = draw.program(0x2c08,'p')) emit(draw,*index);
-        else std::cout << "UNMATCHED\t" << event->offset << '\n';
+        else std::cout << "UNMATCHED\t" << draw.word << '\n';
     }
     if (!count) throw std::runtime_error("no reduced pixel draws");
 }

@@ -141,6 +141,84 @@ struct VertexVccRead {
             E::combine(E::shr,raw,{{{E::literal,14}}}),{{{E::literal,4095}}});
     }
 
+    // Track the executed prefix, not just the PC. Vector moves may consume
+    // intermediate results but cannot stand in for a missing scalar producer.
+    enum class FieldStep { initial, low, masked, compared, selected, shifted, consumed, descriptor_read };
+
+    bool advance_field(const ShaderRecompiler::RdnaInstruction& i, const ScalarMemory& sm,
+                       FieldStep& step) const {
+        using namespace ShaderRecompiler;
+        using K = RdnaOperandKind;
+        using F = RdnaInstructionFamily;
+        using enum RdnaOpcode;
+        using enum FieldStep;
+        const auto& a = i.source0;
+        const auto& b = i.source1;
+        const auto& d = i.destination;
+        const auto pc = i.programCounter-start;
+        auto exact = [&](unsigned delta, RdnaOpcode op, F family, unsigned bits) {
+            return pc == delta && i.op == op && i.family == family && i.wordCount == 1 &&
+                   i.rawWords[0] == bits && i.sourceCount == 2;
+        };
+        switch (step) {
+        case initial:
+            if (!nested_field(i,sm)) return false;
+            if (d.kind == K::VccLo) step = low;
+            break;
+        case low:
+            // Same s4 as both extractions. The two VCC words are data.
+            if (!exact(68,SAndB32,F::SOP2,0x876b9f04u) || d.kind != K::VccHi ||
+                a.kind != K::ScalarRegister || a.reg != data ||
+                b.kind != K::IntegerInlineConstant || b.value != 31) return false;
+            step = masked;
+            break;
+        case masked:
+            if (!exact(72,SCmpEqU32,F::SOPC,0xbf066a80u) || a.kind != K::IntegerInlineConstant ||
+                a.value != 0 || b.kind != K::VccLo) return false;
+            step = compared;
+            break;
+        case compared:
+            // Capture bit 26 == 0 in s[0:1] before the shift replaces SCC and VCC_LO.
+            if (!exact(76,SCselectB64,F::SOP2,0x8580807eu) || d.kind != K::ScalarRegister ||
+                d.reg != 0 || a.kind != K::ExecLo || b.kind != K::IntegerInlineConstant || b.value != 0)
+                return false;
+            step = selected;
+            break;
+        case selected:
+            if (!exact(80,SLshlB32,F::SOP2,0x8f6a846bu) || d.kind != K::VccLo ||
+                a.kind != K::VccHi || b.kind != K::IntegerInlineConstant || b.value != 4) return false;
+            step = shifted;
+            break;
+        case shifted:
+            if (pc != 84 || i.op != VCndmaskB32 || i.family != F::VOP3 || i.wordCount != 2 ||
+                i.rawWords[0] != 0xd5010000u || i.rawWords[1] != 0x00020b08u || i.sourceCount != 3 ||
+                d.kind != K::VectorRegister || d.reg != 0 || a.kind != K::VectorRegister || a.reg != 8 ||
+                b.kind != K::VectorRegister || b.reg != 5 || i.source2.kind != K::ScalarRegister ||
+                i.source2.reg != 0) return false;
+            step = consumed;
+            break;
+        case consumed: case descriptor_read: return false;
+        }
+        return true;
+    }
+
+    bool begin_table(const ShaderRecompiler::RdnaInstruction& i, const ScalarMemory& sm,
+                     FieldStep& step) const {
+        using namespace ShaderRecompiler;
+        using K = RdnaOperandKind;
+        const auto& a = i.source0;
+        if (step != FieldStep::consumed || i.programCounter != start+92 ||
+            i.op != RdnaOpcode::SLoadDwordx4 || i.family != RdnaInstructionFamily::SMEM ||
+            i.wordCount != 2 || i.dataDwordCount != 4 || i.sourceCount != 2 ||
+            i.destination.kind != K::ScalarRegister || i.destination.reg != 0 ||
+            a.kind != K::ScalarRegister || !sm.direct(a.reg,2) ||
+            i.source1.kind != K::VccLo || i.memoryOffset ||
+            i.rawWords[0] != (0xf4080000u | (a.reg >> 1)) || i.rawWords[1] != 0xd4000000u)
+            return false;
+        step = FieldStep::descriptor_read;
+        return true;
+    }
+
     // Ordered x > +0 iff the unsigned bits lie in [1, +inf]. Outside
     // that interval at least one of these differences has bit 31 set.
     static ScalarOffset vccz(unsigned load, unsigned word = 0) {
@@ -167,6 +245,37 @@ struct VertexVccRead {
         r.offset = 0;
         r.soffset = E::three(E::select,vccz(test & ~vertex_direct_vcc),inner,{{{E::literal,0}}});
         require(bool(r.soffset));
+    }
+
+    // select_word already substitutes the mandatory +0 DWORD on either
+    // bypass. Require its exact indexed x4 on the same direct table, so
+    // the substituted offset cannot demand even one new byte.
+    void validate_table(std::span<const Read> reads, std::span<const unsigned> mandatory,
+                        auto require) const {
+        using E = ScalarOffset;
+        auto index = [](unsigned load) {
+            return E::combine(E::shl,E::combine(E::bit_and,{{{E::loaded,load,0}}},
+                              {{{E::literal,31}}}),{{{E::literal,4}}});
+        };
+        const auto& table = reads.back();
+        const unsigned word = unsigned(payload)+1;
+        require(word+2 == reads.size());
+        const auto& selected = reads[word];
+        require(selected.soffset && selected.sgpr == table.sgpr+2 &&
+                table.raw && table.parent == -1 && !table.program && !table.offset &&
+                table.bytes == 16 && table.soffset == index(word));
+        for (const auto& prior : reads.first(reads.size()-1)) require(prior.slot != table.slot);
+        require(std::ranges::any_of(mandatory,[&](unsigned m) {
+            const auto& prior = reads[m];
+            if (!prior.raw || prior.parent != -1 || prior.program || prior.offset || !prior.soffset ||
+                prior.sgpr != table.sgpr || prior.bytes != 16) return false;
+            const auto n = prior.soffset.terms.front().value;
+            if (n >= m || prior.soffset != index(n) || std::ranges::find(mandatory,n) == mandatory.end())
+                return false;
+            const auto& base = reads[n];
+            return base.raw && base.parent == -1 && !base.program && !base.soffset &&
+                   base.sgpr == selected.sgpr && !base.offset && base.bytes == 4;
+        }));
     }
 
     void validate(std::vector<Read>& reads, auto require) {

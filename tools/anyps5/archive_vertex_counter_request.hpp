@@ -481,6 +481,13 @@ private:
     friend class VertexCounterLink;
     Wave evaluate(const auto& state, const Draw& prior, unsigned first,
                   unsigned width, std::optional<unsigned> float_mode, bool joined) const {
+        const auto draw = checked_evaluation(state,prior,first,width,float_mode,joined);
+        size_t start = 0;
+        return run_wave(draw,first,width,start,first);
+    }
+
+    Draw checked_evaluation(const auto& state, const Draw& prior, unsigned first,
+                            unsigned width, std::optional<unsigned> float_mode, bool joined) const {
         using ps5::gpu::Error;
         if (!recurrence || (!joined && prior.stride <= 1) || (width != 32 && width != 64) ||
             first % width || first >= prior.vertices)
@@ -489,7 +496,14 @@ private:
             throw Error{"invalid_loop_float_mode",first};
         // Bind once and compare the entire draw before consuming the
         // immutable, lane-major transcript. Never trust caller offsets.
-        const auto draw = checked_draw(state,prior,joined,first);
+        return checked_draw(state,prior,joined,first);
+    }
+
+    // start points at the next unread lane. Only a random-access single
+    // wave needs to skip a prefix. Sequential evaluation carries start
+    // forward, even across waves with no active loop iterations.
+    Wave run_wave(const Draw& draw, unsigned first, unsigned width, size_t& start, unsigned skip = 0) const {
+        using ps5::gpu::Error;
         const bool narrow = draw.stride <= 1;
         const auto& loop = narrow ? join->alternate : *recurrence;
         const unsigned x_words = narrow ? 2 : 3;
@@ -504,27 +518,26 @@ private:
         unsigned prefix = 0;
         for (const auto& v : views) prefix += v.formatted_words;
         std::array<size_t,64> cursor{};
-        size_t start = 0;
-        for (unsigned id = 0; id < first+size; ++id) {
+        for (unsigned i = 0; i < skip; ++i)
+            start += prefix + words*(draw.selected.at(start) & 255u);
+        for (unsigned n = 0; n < size; ++n) {
             const auto count = draw.selected.at(start) & 255u;
-            if (id >= first) {
-                auto& lane = wave.lanes[id-first];
-                lane.count = count;
-                if (joined) {
-                    const auto base = draw.selected[start] >> 8;
-                    size_t word = start+1;
-                    for (unsigned j = 1; j < views.size(); ++j)
-                        for (unsigned k = 0; k < views[j].formatted_words; ++k)
-                            lane.set(join->extra[j-1]+k,draw.selected[word++]);
-                    lane.set(join->bound,count);
-                    lane.set(join->element_base,base);
-                    lane.set(join->weight_base,base + draw.stride*count);
-                    if (draw.first_xy) lane.set(join->high_word,draw.selected[word-1] >> 16);
-                    lane.written.reset();
-                }
-                cursor[id-first] = start+prefix;
-                for (auto u : loop.updates) lane.set(u.destination,0);
+            auto& lane = wave.lanes[n];
+            lane.count = count;
+            if (draw.join) {
+                const auto base = draw.selected[start] >> 8;
+                size_t word = start+1;
+                for (unsigned j = 1; j < views.size(); ++j)
+                    for (unsigned k = 0; k < views[j].formatted_words; ++k)
+                        lane.set(join->extra[j-1]+k,draw.selected[word++]);
+                lane.set(join->bound,count);
+                lane.set(join->element_base,base);
+                lane.set(join->weight_base,base + draw.stride*count);
+                if (draw.first_xy) lane.set(join->high_word,draw.selected[word-1] >> 16);
+                lane.written.reset();
             }
+            cursor[n] = start+prefix;
+            for (auto u : loop.updates) lane.set(u.destination,0);
             start += prefix + words*count;
         }
 

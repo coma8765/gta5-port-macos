@@ -299,7 +299,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     struct Prefix { unsigned slot, end, load_pc; };
     std::optional<Prefix> required_prefix;
     struct GuardedQuad {
-        unsigned dst, slot, first_word;
+        unsigned dst, slot, first_word, base;
+        std::optional<unsigned> literal_dst{};
         bool waiting = true;
     };
     struct Guard {
@@ -315,6 +316,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         bool inverted_save{};
         VertexVccRead target_read{};
         std::optional<LaneMask> nested_pair{};
+        VertexVccRead::FieldStep field_step{};
         std::optional<VertexVccArms> paired{};
         std::optional<VertexVccReload> reload{};
         std::optional<GuardedQuad> quad{};
@@ -452,6 +454,9 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         // earlier flag or either half of the VCC pair after the join.
         if (g.quad) {
             check(!g.quad->waiting);
+            // A known skip never entered this arm. Otherwise the wave
+            // may have written the literal even for inactive lanes.
+            if (g.quad->literal_dst) save(*g.quad->literal_dst,{});
             for (unsigned j = 0; j < 4; ++j) save(g.quad->dst+j,{});
         }
         if (g.reload) {
@@ -617,7 +622,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         vm.guard(guards.size(),check);
         bool guarded_reload = false, guarded_pair = false, target_read = false, paired = false, paired_x = false;
         bool guarded_quad = false, local_save = false;
-        bool nested_raw = false;
+        bool nested_raw = false, nested_table = false;
         bool local_product = false, local_increment = false;
         if (!guards.empty()) {
             for (const auto& g : guards)
@@ -686,10 +691,23 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             auto& arm = guards.back();
             // EXECZ may bypass the entire arm. Only a retired, mandatory
             // descriptor can supply scalar words without a new request.
+            bool quad_literal = false;
             if (arm.inverted_save && arm.target && pc != arm.target) {
                 guarded_quad = i.op == SLoadDwordx4 && guards.size() == 1 && !arm.quad &&
                     !partition && !required_prefix && !pending && vm.issued == vm.retired;
-                check(guarded_quad || (arm.quad && i.op == SWaitcnt) ||
+                if (arm.quad && i.op == SMovB32) {
+                    auto& q = *arm.quad;
+                    const unsigned dst = d.reg;
+                    check(q.waiting && !q.literal_dst && i.family == F::SOP1 &&
+                          i.wordCount == 2 && i.sourceCount == 1 && a.kind == K::LiteralConstant &&
+                          d.kind == K::ScalarRegister && dst < 106 &&
+                          i.rawWords[0] == (0xbe8003ffu | dst << 16) && i.rawWords[1] == a.value &&
+                          (dst < q.dst || dst >= q.dst+4) && (dst & ~1u) != q.base &&
+                          (dst & ~1u) != arm.restore && masks[dst & ~1u].condition.empty());
+                    q.literal_dst = dst;
+                    quad_literal = true;
+                }
+                check(guarded_quad || quad_literal || (arm.quad && i.op == SWaitcnt) ||
                       ((i.family == F::VOP1 || i.family == F::VOP2 || i.family == F::VOP3) &&
                        d.kind == K::VectorRegister));
             }
@@ -766,7 +784,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 if (i.op == SWaitcnt)
                     check(arm.quad->waiting && i.wordCount == 1 &&
                           (i.rawWords[0] == 0xbf8cc07fu || i.rawWords[0] == 0xbf8c0070u));
-                else check(pc == arm.target || (d.kind == K::VectorRegister &&
+                else check(quad_literal || pc == arm.target || (d.kind == K::VectorRegister &&
                     (i.op == VMovB32 || i.op == VMulF32 || i.op == VMacF32 || mad)));
             }
             guarded_quad |= i.op == SBufferLoadDwordx4 && !scalar_arm && guards.size() == 1 &&
@@ -812,20 +830,23 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 if (pending) {
                     check(i.op == SWaitcnt && i.wordCount == 1 && i.rawWords[0] == 0xbf8cc07fu);
                     nested_wait = true;
-                } else if (i.op == SBfeU32) {
-                    check(read_arm.nested_field(i,sm));
+                } else if (i.op == SLoadDwordx4) {
+                    check(read_arm.begin_table(i,sm,arm.field_step));
+                    nested_table = true;
+                } else if (i.op != SBranch && (i.op != VMovB32 || d.kind != K::VectorRegister)) {
+                    check(read_arm.advance_field(i,sm,arm.field_step));
                     nested_field = true;
                     // save() kills the predicate. Restore the incoming vote
                     // only on bypass and discard both halves at the join.
                     arm.clobbers_vcc |= d.kind == K::VccLo;
                     arm.clobbers_scc = true;
-                } else check(i.op == SBranch || (i.op == VMovB32 && d.kind == K::VectorRegister));
+                }
             }
             const bool target_compare = guards.size() == 1 && arm.target_read.compare(i,sm);
             const bool field_group = arm.fields && arm.fields->accepts(pc);
-            check(field_group || guarded_quad || guarded_reload || local_save || local_product || local_increment ||
+            check(field_group || guarded_quad || quad_literal || guarded_reload || local_save || local_product || local_increment ||
                   (i.op == SBranch && arm.alternate_end) ||
-                  nested_raw || nested_wait || nested_field ||
+                  nested_raw || nested_wait || nested_field || nested_table ||
                   private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
@@ -1396,6 +1417,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 save(base+1,{}); // Discard the extracted field before restoring the pair.
                 masks[base] = *g.nested_pair;
                 g.nested_pair.reset();
+                // Discard the private mask or its four-word replacement on bypass.
+                if (g.field_step >= VertexVccRead::FieldStep::selected) {
+                    const unsigned count = g.field_step == VertexVccRead::FieldStep::descriptor_read ? 4 : 2;
+                    for (unsigned n = 0; n < count; ++n) save(n,{});
+                }
             }
             // Restart from the incoming definitions. The ordinary join
             // now selects the alternate against the completed first arm.
@@ -1632,7 +1658,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                     if (raw ? r.raw && r.parent == -1 && !r.program && !r.soffset &&
                               r.offset == offset && r.bytes == 16
                             : r.prefix() && r.offset+r.bytes >= offset+16) {
-                        arm.quad = GuardedQuad{dst,r.slot,raw ? 0 : offset/4};
+                        arm.quad = GuardedQuad{dst,r.slot,raw ? 0 : offset/4,base};
                         break;
                     }
                 }
@@ -1719,6 +1745,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             if (guards.empty()) unconditional_reads.push_back(stage.reads.size()-1);
             if (paired) guards.back().paired->record(stage.reads.back(),physical(d),i.dataDwordCount);
             if (nested_raw) guards.front().target_read.select_word(stage.reads,unconditional_reads,check);
+            if (nested_table) guards.front().target_read.validate_table(stage.reads,unconditional_reads,check);
             if (target_read) guards.back().target_read.validate(stage.reads,check);
             const auto& r = stage.reads.back();
             if (required_prefix && guards.empty() && r.prefix() &&

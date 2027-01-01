@@ -445,7 +445,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
         plugin_stop = import(++slots, "QKd0qM58Qes", true);
     }
     const bool proof = mode == "sort-proof";
-    const bool sort = proof || mode == "sort-native" || mode == "sort-effects";
+    const bool dispatch = mode == "sort-hit" || mode == "sort-miss" || mode == "sort-mixed";
+    const bool sort = dispatch || proof || mode == "sort-native" || mode == "sort-effects";
     const auto qsort = sort ? import(++slots, "AEJdIVZTEmo") : 0;
     const auto kernel_clock = mode == "kernel-clock" ? import(++slots, "lLMT9vJAck0", true) : 0;
     const auto tail = mode == "search-tail" ? import(++slots, "Ovb2dSJOAuE") : 0;
@@ -998,6 +999,16 @@ Elf app(uint32_t iterations, std::string_view mode) {
         }
         emit({0x48,0x8d,0x3d}); displacement(values);
         emit({0xbe,4,0,0,0, 0xba,width,0,0,0, 0x48,0x8d,0x0d}); displacement(compare);
+        if (dispatch) {
+            // The loop counter is positive. Give discovery an edge to the first
+            // body only. Choose the live target at one site from writable data.
+            elf.put(0x4128, unsigned(mode == "sort-mixed"));
+            elf.put(0x412c, unsigned(mode == "sort-miss"));
+            emit({0x45,0x85,0xe4, 0x0f,0x84}); displacement(compare);
+            emit({0x44,0x89,0xe0, 0x23,0x05}); displacement(0x4128);
+            emit({0x0b,0x05}); displacement(0x412c);
+            emit({0xc1,0xe0,8, 0x48,0x01,0xc1}); // rcx += ((r12 & mask) | bias) << 8
+        }
         call(qsort);
         for (uint8_t i = 0; i < 4; ++i) {
             emit({0x8b,0x05}); displacement(values + i * width);
@@ -1008,20 +1019,29 @@ Elf app(uint32_t iterations, std::string_view mode) {
                 emit({0x83,0xf8,uint8_t(i+10), 0x74,1,0xcc});
             }
         }
+        if (dispatch) {
+            // Every iteration must append (2,0),(3,1),(0,1),(2,1),(2,3) exactly once.
+            emit({0x81,0x3d}); displacement(sequence - 4);
+            emit({0x9b,0xd1,0x08,0, 0x74,1,0xcc});
+            emit({0x83,0x3d}); displacement(count - 1);
+            emit({5, 0x74,1,0xcc});
+        }
         emit({0x8b,0x3d}); displacement(sequence);
         emit({0x8b,0x35}); displacement(count);
         emit({0x41,0xff,0xcc, 0x0f,0x85}); displacement(repeat);
         call(missing);
         emit({0xc3}); // Keep the continuation out of padding and the callback body.
-        pc = compare;
-        if (mode == "sort-effects") {
-            // Append the two 2-bit keys to a guest word, then increment the call count.
-            emit({0x8b,0x15}); displacement(sequence);
-            emit({0xc1,0xe2,2, 0x03,0x17, 0xc1,0xe2,2, 0x03,0x16});
-            emit({0x89,0x15}); displacement(sequence);
-            emit({0xff,0x05}); displacement(count);
+        for (unsigned i = 0; i < (dispatch ? 2u : 1u); ++i) {
+            pc = compare + i * 256;
+            if (dispatch || mode == "sort-effects") {
+                // Append the two 2-bit keys to a guest word, then increment the call count.
+                emit({0x8b,0x15}); displacement(sequence);
+                emit({0xc1,0xe2,2, 0x03,0x17, 0xc1,0xe2,2, 0x03,0x16});
+                emit({0x89,0x15}); displacement(sequence);
+                emit({0xff,0x05}); displacement(count);
+            }
+            emit({0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3});
         }
-        emit({0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3});
         return elf;
     }
     if (core) {
@@ -1614,6 +1634,7 @@ int main(int argc, char** argv) try {
     if (entry_overlap) mode = "dependencies";
     if (!mode.empty() && !scalar_mode(mode) && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
         mode != "indirect" && mode != "recycle" && mode != "address-wait" && mode != "tls" && mode != "dependencies" && mode != "heap-dependency" && mode != "reopen-dependency" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
+        mode != "sort-hit" && mode != "sort-miss" && mode != "sort-mixed" &&
         mode != "sort-proof" && mode != "sort-native" && mode != "sort-effects" && mode != "search-proof" && mode != "search-effects" &&
         mode != "search-guards" && mode != "search" && mode != "search-tail" && mode != "kernel-clock" &&
         mode != "core" && mode != "platform" && mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;

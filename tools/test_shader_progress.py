@@ -487,6 +487,44 @@ def fixtures(probe, tmp):
                  0xc0065800, 0x80000000, pages, 0, page, 0, 25, 0x9000] +
                 flush[2:-1] + [gcr] + pop)
 
+    # Empty CX has no backing memory. Only a subsequent indexed packet
+    # qualifies, and both probe modes must report original command words.
+    cx = [0xc0039f00, 0, 0, 0x80000000, 0]
+
+    def pixel_result(words):
+        return subprocess.run([probe, '--no-metal', '--pixel-draws', '-p'],
+                              input=submission(words).read_bytes(), capture_output=True)
+
+    bind = [0xc0027600, 8, 0x20, 0]
+    check_marker('cx', cx + bind + setup, dict(status='reduced', draws=1))
+    pixel = pixel_result(cx + bind + setup)
+    assert pixel.returncode == 0 and b'END\tpixel-1-12' in pixel.stdout.splitlines(), pixel
+    assert pixel_result(cx + setup).stdout == b'UNMATCHED\t8\n'
+    offset_draw = [0xc0012600, 0x9000, 0, 0xc0001300, 3, 0xc0033500, 3, 0, 3, 0]
+    check_marker('cx-offset', cx + setup[:3] + offset_draw, dict(status='reduced', draws=1))
+    check_marker('cx-scratch', cx + setup + write_barrier(14), dict(status='reduced', draws=1))
+    check_marker('cx-index-alias', cx + setup[:5] + [0x3000] + setup[6:] + write_barrier(14),
+                 dict(status='blocked', reason='sync_label', word=8))
+    prefix_release = [0xc0064900, 0x52d, 0x20010000, 0x3008, 0, 1, 0, 0]
+    check_marker('cx-release-alias', cx + prefix_release + setup + write_barrier(22),
+                 dict(status='blocked', reason='sync_label', word=5))
+    check_marker('cx-missing', cx + missing + setup,
+                 dict(status='blocked', reason='missing_range', word=5), [])
+    for tag, words, at in [
+            ('mode', cx[:3] + [0, 0] + setup, 0),
+            ('flags', [cx[0] | 1] + cx[1:] + setup, 0),
+            ('low', [cx[0], 4] + cx[2:] + setup, 0),
+            ('high', cx[:2] + [1] + cx[3:] + setup, 0),
+            ('sh', [0xc0036300] + cx[1:] + setup, 0),
+            ('uc', [0xc0036400] + cx[1:] + setup, 0),
+            ('repeat', cx + cx + setup, 5),
+            ('later', bind + cx + setup, 4),
+            ('auto', cx + draw, 0),
+            ('payload', cx + [0xc0067600, 0] + indexed + draw, 0)]:
+        check_marker('cx-' + tag, words, dict(status='blocked', reason='unsupported_table', word=at))
+        pixel = pixel_result(words)
+        assert pixel.returncode == 2 and pixel.stderr.strip() == b'unsupported_table', tag
+
     scratch = write_barrier(len(setup))
     check_marker('write', setup + scratch + draw, dict(status='reduced', draws=2))
     crossing = draw * 13 + setup
@@ -769,6 +807,9 @@ def fixtures(probe, tmp):
     match = pairs('ordered-pair', update)
     assert match == [dict(word=14, pixel='pixel-000001', primitive='primitive-000002'),
                      dict(word=25, pixel='pixel-000001', primitive='primitive-000003')], match
+    assert pairs('cx-pairs', update, cx) == [dict(row, word=row['word'] + 5) for row in match]
+    assert pairs('cx-absent', [], cx) is None
+    assert pairs('cx-conflict', [(0x7100, raw(0xc8, 0x60, 0xc9, 0x10000))], cx) is None
     assert pairs('stale-hi', [(0x7100, raw(0xc8, 0x60, 0xc9, 0x10000))]) is None
     assert pairs('absent-table', []) is None
     assert pairs('no-program', update, inputs=assets[:-2]) is None

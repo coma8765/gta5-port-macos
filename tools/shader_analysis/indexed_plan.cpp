@@ -1,5 +1,6 @@
 // Cross-check captured registers against exact relocated programs. No
 // execution, descriptor binding or presentation is implied.
+#include "offline_commands.hpp"
 #include "../../experiments/live/scoped_indexed_draw.hpp"
 #include <set>
 #include <string>
@@ -20,7 +21,8 @@ std::string program_pairs(const gpu::SubmissionCapture& capture, const ScopedInd
     const auto& commands = capture.commands;
     std::vector<gpu::Snapshot> memory;
     for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
-    const auto packets = gpu::inspect({commands.words, memory});
+    const OfflineCommands input(commands, memory);
+    const auto packets = gpu::inspect(input.body);
 
     // Reject possible scratch or release aliases even if the recorded
     // values happen to agree. A write can span up to eight bytes.
@@ -51,12 +53,13 @@ std::string program_pairs(const gpu::SubmissionCapture& capture, const ScopedInd
         } else if (p.opcode == 0x76) {
             for (size_t j = 1; j < p.payload.size(); ++j) sh[p.payload[0]+j-1] = p.payload[j];
         }
-        if (p.offset != plan.draws[next]) continue;
+        const auto at = input.start + p.offset;
+        if (at != plan.draws[next]) continue;
         if (p.opcode != 0x27 && p.opcode != 0x35) return {};
         for (const bool primitive : {true, false}) {
-            const auto program = indexed_detail::program(capture, sh, primitive, p.offset);
+            const auto program = indexed_detail::program(capture, sh, primitive, at);
             if (program.entry != program.code.address) return {};
-            if (entries) (*entries)[p.offset][primitive ? 0 : 1] = program.entry;
+            if (entries) (*entries)[at][primitive ? 0 : 1] = program.entry;
             result += "\t" + index(program.header) + "\t" + index(program.code);
         }
         if (++next == plan.draws.size()) return result;

@@ -89,6 +89,53 @@ a proof, including insufficient record width for a proven key. Otherwise
 live guards and lookup. Compare it separately from `entry_cpu_ns`, which
 also covers snapshot, sorting and commit for synchronous entries.
 
+## Side-effecting compiled comparisons
+
+The [dispatch regression](https://github.com/coma8765/gta5-port-macos/issues/1617)
+uses one signed static worker. Generate three applications with the same RX
+image and different writable selectors. Each sort resets four keys and checks
+the sorted values, the count and all five ordered pairs written by the guest.
+Only the first of two equivalent comparator bodies has a discovery edge.
+`sort-hit` calls it every time, `sort-miss` calls the checked body and
+`sort-mixed` alternates at the same call site. Use an even iteration count.
+
+```sh
+# Release static build, with the environment from README.md
+for mode in sort-hit sort-mixed sort-miss; do
+    game="$DIR/$mode"
+    "$BUILD/scoped_validation_fixture" "$game" 12000 "$mode"
+    python3 -B tools/arm_prebuild.py --build-dir "$BUILD" --source "$game" > "$game.worker"
+done
+```
+
+With the host benchmark lease held, run each prepared worker with
+`PS5_EXPERIMENT_ARM_STATIC=1` and the arguments below. Expect exit 1 at
+the generated unresolved import. Keep validation output local.
+
+```sh
+"$(cat "$game.worker")" "$game" --execute-session --native-arm64 --large-mappings --validate-runtime
+```
+
+Set `PS5_FEX_TIMING`, `PS5_CALLBACK_TIMING` and
+`PS5_EXPERIMENT_SCOPED_CPU_TIMING` to 1 for a separate diagnostic pass.
+Check admission and `CALLBACK_TOTAL` for one guest request, five invocations,
+five returns and zero synchronous sorts per operation. Compare
+`ARM_CHECKED_SUMMARY` to the miss run. Each compiled comparison adds one
+productive entry and 13 native charges. Check equal total work by summing
+`native_instructions` and `fallback_instructions` in `FEX_STATS`.
+For elapsed time set the three switches to 0, reverse the distribution order
+on alternate passes and divide process wall time by completed sorts.
+
+On master `9f7cb397`, the generated owner test starts immediately after
+the checked CALL. [Dispatcher::run](../../src/cpu/arm_native.cpp) makes one
+outer probe and passes the resolved block straight to `execute_resolved`.
+The dynamic miss after RET is for the uncompiled continuation. A second
+selection at service entry would still need to validate the live target
+when scheduled. There was no duplicate comparator entry dispatch to remove.
+The [trampoline](https://github.com/coma8765/gta5-port-macos/issues/1583)
+and [general indirect lookup](https://github.com/coma8765/gta5-port-macos/issues/1575)
+remain separate work. Recheck these counts when either path changes.
+
 ## Static bsearch experiment
 
 Set `PS5_EXPERIMENT_BSEARCH=1` to try synchronous searches before the

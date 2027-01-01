@@ -37,6 +37,9 @@ struct Session {
         extra[80] = 0xe8;
         constexpr uint32_t displacement = 8200 - 85;
         std::memcpy(extra + 81, &displacement, sizeof(displacement));
+        constexpr uint8_t compare[]{0x8b,0x07,0x89,0x02,0x2b,0x06,0xc3};
+        std::memcpy(extra + 128, compare, sizeof(compare));
+        std::memcpy(extra + 160, compare, sizeof(compare)); // Identical uncompiled target.
         extra[4094] = 0x90;
         extra[4095] = 0xc5;
         tail[0] = 0xfa;
@@ -228,6 +231,78 @@ struct Session {
               bank.left == 1 && regs[4] == slot + 8 && saved() == other, "CALL wrote protected stack");
     }
 };
+
+// Start at the state left by the checked CALL. The continuation is executable
+// but outside the generated entry table, just like the pair trampoline.
+void comparator_checks() {
+    using namespace arm_native;
+    Session session;
+    session.load(44, true);
+    auto& d = session.dispatcher;
+    auto& memory = session.memory;
+    constexpr uint64_t data = 0x300000, target = other + 128, link = other + 192;
+    auto* bytes = memory.map(data, 4096, 6);
+    const uint32_t operands[]{9, 2};
+    std::memcpy(bytes, operands, sizeof(operands));
+    std::memcpy(bytes + 8, &link, sizeof(link));
+    check(d.admit(memory) && d.lookup(target) && !d.lookup(target + 32), "comparison admission");
+    d.trace_links = true;
+    uint64_t regs[16]{};
+    uint8_t lo[256]{}, hi[256]{}, cancel{};
+    Bank bank{regs, lo, hi, target, 8, 123, 0x43, 0x1f80, true};
+    regs[0] = target;
+    regs[2] = data + 16;
+    regs[4] = data + 8;
+    regs[6] = data + 4;
+    regs[7] = data;
+    regs[12] = 42;
+    auto expected = std::to_array(regs);
+    expected[0] = 7;
+    expected[4] += 8;
+    unsigned fallbacks{};
+    auto run = [&](uint64_t stop = link, bool pending = false) {
+        return d.run(bank, memory, stop, 0, cancel, pending, false, &fallbacks,
+                     [](void* p, Bank&) { ++*static_cast<unsigned*>(p); return false; });
+    };
+    check(run(target) == arm_native::Exit::stop, "entry stop");
+    cancel = 1;
+    check(run() == arm_native::Exit::cancelled, "entry cancellation");
+    cancel = 0;
+    bank.left = 0;
+    check(run() == arm_native::Exit::yield, "empty comparison budget");
+    bank.left = 8;
+    check(run(link, true) == arm_native::Exit::fence && !d.probes && !fallbacks && bank.left == 8 &&
+          bank.pc == target && bank.flags == 0x43 && !bytes[16], "comparison crossed boundary");
+    check(run() == arm_native::Exit::stop && d.probes == 1 && d.entries == 1 && d.charges == 4 &&
+          d.progress.dynamic_misses == 1 && !fallbacks && bank.pc == link && bank.left == 4 &&
+          std::ranges::equal(regs, expected) && bank.flags == 2 && bank.tls == 123 &&
+          !bank.dirty && !std::memcmp(bytes + 8, &link, sizeof(link)) &&
+          !std::memcmp(bytes + 16, operands, sizeof(uint32_t)),
+          "unexpected comparison dispatch");
+
+    // Reuse the frame with a different target, then a short budget.
+    regs[4] = data + 8;
+    bytes[16] = 0;
+    bank.pc = regs[0] = target + 32;
+    check(run() == arm_native::Exit::unsupported && fallbacks == 1 && d.progress.missing == 1 &&
+          bank.pc == target + 32 && bank.left == 4 && !bytes[16], "target miss consumed work");
+    bank.pc = regs[0] = target;
+    bank.left = 1;
+    check(run() == arm_native::Exit::unsupported && fallbacks == 2 && bank.left == 1 &&
+          bank.pc == target && !bytes[16], "short comparison partially committed");
+
+    // A failed rhs load after the write must offer exactly that instruction
+    // to checked execution. A later epoch change must not replay the prefix.
+    regs[6] = data + 4096;
+    bank.left = 8;
+    check(run() == arm_native::Exit::unsupported && fallbacks == 3 && bank.left == 6 &&
+          bank.pc == target + 4 && regs[0] == 9 && regs[4] == data + 8 &&
+          bytes[16] == 9 && d.charges == 6, "lost committed comparison prefix");
+    bytes[16] = 42;
+    memory.bump_text_epoch();
+    check(run() == arm_native::Exit::invalidated && bank.pc == target + 4 && bank.left == 6 &&
+          fallbacks == 3 && bytes[16] == 42, "invalidated comparison replayed");
+}
 
 void library_checks() {
     using namespace arm_native;
@@ -469,6 +544,7 @@ void interface_checks() {
 }
 
 int main() {
+    comparator_checks();
     interface_checks();
     library_checks();
     Session writable(7);

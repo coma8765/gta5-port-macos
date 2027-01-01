@@ -711,7 +711,58 @@ static void nested_vcc_word() {
         }
 }
 
+// Generated TABLE_BASE and nested VCCZ arm from test_vertex_vcc_direct.
+// The bypass can use the original entry even with no second table present.
+static void nested_vcc_table() {
+    const Word code[]{
+        0x8710ff03u,0x000000ffu,0x9391ff03u,0x00080008u,0x8f128c11u,0x887c1012u,
+        0xbf900009u,0x819211c0u,0x90fe12c1u,0xf8000941u,0x00000000u,0xbf8cff0fu,
+        0x819210c0u,0x90fe12c1u,0xf4000d0fu,0xfa000000u,0xbf8cc07fu,0x876b9f34u,
+        0x8f6a846bu,0xf4080e0eu,0xd4000000u,0xbf8cc07fu,0xf4280c0cu,0xfa000040u,
+        0xbf8cc07fu,0x7c0900f9u,0x86860030u,0xbf860003u,0x7e0a0281u,0x7e100282u,
+        0xbf82001du,0xf428010cu,0xfa000020u,0xbf8cc07fu,0x7c0900f9u,0x86860005u,
+        0x7c0900f9u,0x86868406u,0x7c0900f9u,0x86868607u,0xbf860012u,0xf400010fu,
+        0xfa000004u,0xbf8cc07fu,0x9385ff04u,0x000c000eu,0x93eaff04u,0x0001001au,
+        0x876b9f04u,0xbf066a80u,0x8580807eu,0x8f6a846bu,0xd5010000u,0x00020b08u,
+        0xf408000eu,0xd4000000u,0xbf8cc07fu,0x7e0a0203u,0xbf820001u,0x7e0a0283u,
+        0xf80008cfu,0x08050805u,0xbf810000u};
+    auto stage = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+    Word users[24]{}, votes[20]{}, raw[]{2, 31}, old[]{1,2,3,4}, next[]{5,6,7,8};
+    users[16] = 0x1000;
+    users[17] = 16u << 16;
+    users[18] = 5;
+    users[19] = 0x4dfac;
+    users[20] = 0x2000;
+    users[22] = 0x3000;
+    auto run = [&](Word outer, Word inner, unsigned bytes, Word expected) {
+        votes[16] = outer;
+        votes[9] = inner;
+        Snapshot mem[]{{0x1000,{reinterpret_cast<const uint8_t*>(votes),sizeof(votes)}},
+                       {0x3000,{reinterpret_cast<const uint8_t*>(raw),bytes ? 8u : 4u}},
+                       {0x2020,{reinterpret_cast<const uint8_t*>(old),16}},
+                       {0x21f0,{reinterpret_cast<const uint8_t*>(next),bytes}}};
+        try {
+            auto buffers = archive_graphics::bind(stage.reads,users,mem);
+            auto b = std::ranges::find(buffers,stage.reads.back().slot,&Bound::slot);
+            require(expected && b != buffers.end() && b->data.size() == 16);
+            Word last;
+            std::memcpy(&last,b->data.data()+12,4);
+            require(last == expected);
+        } catch (const Error& e) {
+            require(!expected && std::string_view(e.reason) == "missing_range" &&
+                   e.address == 0x21f0 && e.bytes == 16);
+        }
+    };
+    run(1,1,0,4);
+    run(0,0,0,4);
+    run(0,1,15,0);
+    run(0,1,16,8);
+    raw[1] = 2;
+    run(0,1,16,4);
+}
+
 int main() try {
+    nested_vcc_table();
     nested_vcc_word();
     guarded_pair_bindings();
     linked_pair_translation();
