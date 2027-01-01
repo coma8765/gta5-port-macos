@@ -15,6 +15,8 @@
 #include "archive_vertex_vcc_fields.hpp"
 #include "archive_vertex_counter_request.hpp"
 #include "archive_alu.hpp"
+#include "archive_vertex_xy_select.hpp"
+#include "archive_vertex_scaled_mac.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -540,8 +542,9 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                                 c.kind == K::VectorRegister && d.omod == 1 &&
                                 (i.rawWords[0] & 0xffffff00u) == 0xd5410000u &&
                                 (i.rawWords[1] >> 27) == 1u;
-        const bool neg_mac = i.family == F::VOP3 && i.op == VMacF32;
-        if (neg_mac) {
+        const bool vop3_mac = i.family == F::VOP3 && i.op == VMacF32;
+        const bool scaled_mac = vertex_scaled_mac(i);
+        if (vop3_mac && !scaled_mac) {
             // The decoder takes the accumulator from VDST and ignores the SRC2 field.
             const bool separate = i.opcodeId == 0x11f &&
                 (a.kind == K::VectorRegister || a.kind == K::ScalarRegister);
@@ -571,9 +574,9 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         auto plain = [&](const Arg& x, bool src0 = false, bool dest = false) {
             const bool fp = mad || fp_sdwa || ((extrema || select) && !dest);
             check((!x.absolute || (!dest && (fp || rcp_abs || (src0 && (abs_gt || abs_lt))))) &&
-                  (!x.negate || (!dest && (fp || move || neg_add || neg_mac || (src0 && neg_exp)))) &&
+                  (!x.negate || (!dest && (fp || move || neg_add || vop3_mac || (src0 && neg_exp)))) &&
                   !x.negateHi && (!x.clamp || (dest && (fp || clamp_max))) &&
-                  (!x.omod || (dest && (scaled_add || scaled_mad || (fp_sdwa && x.omod <= 3)))) &&
+                  (!x.omod || (dest && (scaled_add || scaled_mad || scaled_mac || (fp_sdwa && x.omod <= 3)))) &&
                   !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext &&
                   (x.sdwaSel == 6 || (src0 && move && x.sdwaSel < 6)));
         };
@@ -619,8 +622,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             const bool pair_out = i.op == VMadU64U32 || i.op == VAddcU32;
             const auto reserved = pair_out ? 0x8000u : mad ? 0x7800u :
                                   extrema ? 0xf800u : select ? 0xfc00u : 0xff00u;
-            const auto modifiers = mad ? 0x18000000u : select || neg_mac ? 0x98000000u : 0xf8000000u;
-            check(!(i.rawWords[0] & reserved) && (scaled_mad || !(i.rawWords[1] & modifiers)));
+            const auto modifiers = mad ? 0x18000000u : select || vop3_mac ? 0x98000000u : 0xf8000000u;
+            check(!(i.rawWords[0] & reserved) && (scaled_mad || scaled_mac || !(i.rawWords[1] & modifiers)));
         }
         if (partition && pc == partition->complement) {
             auto& g = guards.back();
@@ -2248,13 +2251,13 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             } else if (i.family == F::VOP2 && (i.op == VSubF32 || i.op == VAddF32 || i.op == VMulF32)) {
                 const char* op = i.op == VSubF32 ? " - " : i.op == VAddF32 ? " + " : " * ";
                 expr = float_result(d,as_float(a,bypass_source) + op + as_float(b));
-            } else if (mad || neg_mac || (i.family == F::VOP2 && (i.op == VMacF32 || i.op == VMadmkF32 || i.op == VMadakF32))) {
+            } else if (mad || vop3_mac || (i.family == F::VOP2 && (i.op == VMacF32 || i.op == VMadmkF32 || i.op == VMadakF32))) {
                 // The decoder shares MAC/MK/AK opcodes between separate and fused products.
                 const auto x = as_float(a,bypass_source), y = as_float(b), z = as_float(i.op == VMacF32 ? d : c);
                 if (i.op == VFmaF32 || (!mad && (i.opcodeId & 255u) >= 0x2b))
                     expr = float_result(d,"fma(" + x + ", " + y + ", " + z + ")");
                 else {
-                    separate_mac |= neg_mac || scaled_mad;
+                    separate_mac |= vop3_mac || scaled_mad;
                     auto product = "p" + std::to_string(serial);
                     msl += "    float " + product + " = " + x + " * " + y + ";\n";
                     expr = float_result(d,product + " + " + z);
@@ -2291,7 +2294,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
               a.kind == K::VectorRegister && d.kind == K::VectorRegister) ||
              (i.op == SWaitcnt && i.rawWords[0] == 0xbf8cff0fu) ||
              (i.family == F::MUBUF && i.op == BufferLoadFormatXy && i.source2.kind == K::ScalarRegister));
-        const bool preserves_comparison = parameter_gap || i.op == SNop || neg_mac ||
+        const bool preserves_comparison = parameter_gap || i.op == SNop || vop3_mac ||
+            (phase == body && guards.empty() && vertex_xy_select_gap(program,i,comparison,sm)) ||
             (i.family == F::VOP1 && (i.op == VCvtF32U32 || i.op == VCvtF32I32 ||
                                      i.op == VRcpF32 || i.op == VMovB32)) ||
             (i.family == F::VOP2 && (i.op == VMulF32 || i.op == VAddF32 || i.op == VSubF32 ||
