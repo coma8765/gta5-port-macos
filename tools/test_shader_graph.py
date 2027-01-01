@@ -11,7 +11,7 @@ def run(probe):
         check(probe, name, [*words, *END], *args, **kwargs)
 
     def vertex(name, words, *args, exports=None, **kwargs):
-        check(probe, name, program(words, exports=exports), *args, primitive=True, **kwargs)
+        check(probe, name, program(list(words), exports=exports), *args, primitive=True, **kwargs)
 
     # Two independent transfers. The first partial wait releases v5 but
     # keeps v9 pending. Position and parameter exports see distinct values.
@@ -29,8 +29,25 @@ def run(probe):
     vertex('offset', load + offset + choose + [0xE0042000, 0x14030505, vm],
            contains=['word', 'shape0.y'])
     vertex('unready-offset', load[:-1] + offset, 'SBfeU32')
+    # A subword move must read the old source before overwriting it.
+    vertex('plain', [0x7E0A0305], contains=['uint r0 = id;'])
+    vertex('neg-zero', [0x7E0A0280, 0x7E0A02F9, 0x00160605],
+           contains=['uint r0 = 0u;', 'r0 ^ 0x80000000u'])
+    vertex('pending-move', xy + [0x7E0A02F9, 0x00050605, vm], 'VMovB32')
+    vertex('pending-unrelated', xy + [0x7E100308, vm], contains=['uint r0 = inst;'])
+    vertex('bad-pair-source', sdwa(0xC6, 33, 5, 0x06060000, 24), 'VCmpGeU32')
+    vertex('half-pair', [*sdwa(0xC6, 5, 8, 0x06060000, 24), mov(25, 128), *select(24)],
+           'VCndmaskB32')
+    vertex('modified-uint', sdwa(0xC6, 5, 8, 0x06260000, 24), 'VCmpGeU32')
+    vertex('upper-bit', [0x7E0A02FF, 0x80000000, 0x7E1002FF, 0x7FFFFFFF,
+                         *sdwa(0xC6, 5, 8, 0x06060000, 24), *select(24)],
+           contains=['2147483648u', '2147483647u', 'r0 >= r1'])
+    vertex('equal', [*sdwa(0xC6, 5, 5, 0x06060000, 24), *select(24)], contains=['id >= id'])
+    pixel('fp-zero', [0x7E0202FF, 0x80000000, *sdwa(6, 1, 128, 0x86260000), *select(VCC)],
+          contains=['rdna_compare((r0 & 0x7fffffffu), 0u, 6u)'])
+    pixel('fp-reserved-dst', [0x7E020280, *sdwa(6, 1, 128, 0x86260100)], 'VCmpGeF32')
     # All four sampler words have checked producers.
-    sampler = [0xB0280092, 0x92290C8C | 0x8000, 0x8F2A9885, mov(43, 128)]
+    sampler = [0xB0280092, 0x92298C8C, 0x8F2A9885, mov(43, 128)]
     tex = [0x7E0802F0, 0x7E0A02F0, 0xF09C0108, 0x01400004, vm]
     pixel('sampler', sampler + tex, contains=['image0.sample(state0'])
     pixel('missing-sampler-word', sampler[:-1] + tex, 'ImageSample')

@@ -214,6 +214,14 @@ static void synthesized_descriptors() {
     sampler.define(43,literal(0));
     const auto ref = sampler.composed(40,true);
     require(descriptor<4>(ref,{},{},{}) == std::array<Word,4>{0x92,0,0,0});
+    std::array<Word,4> loaded{0x92,0,0,0};
+    const std::array<Read,1> source{Read{0,0,16,true}};
+    const std::array<Bound,1> binding{Bound{0,bytes(loaded)}};
+    const DescriptorRef indirect{0,0};
+    require(descriptor<4>(indirect,source,binding,{}) == descriptor<4>(ref,{},{},{}));
+    loaded[2] = 0x06000000;
+    require(descriptor<4>(indirect,source,binding,{}) != descriptor<4>(ref,{},{},{}));
+    reject([&]{ descriptor<4>(indirect,source,{},{}); });
     sampler.define(40,literal(1));
     require(descriptor<4>(ref,{},{},{})[0] == 0x92);
     require(descriptor<4>(sampler.composed(40,true),{},{},{})[0] == 1);
