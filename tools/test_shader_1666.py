@@ -104,6 +104,14 @@ def positive():
                         (0, 0x80000000), (0x80000000, 0), (0x7fc01234, 0xffc01234),
                         (0x7f800000, 0xff800000), (0xff800000, 0x7f800000)]:
         yield f"ceil-neg-{x}", (*vector(1, x), 0x7E0044F9, 0x00160601), expected
+    # In-place sqrt, then clamp. Expected binary32 results include +0 for NaN.
+    for x, expected in [(0, 0), (0x80000000, 0), (0x3e800000, 0x3f000000),
+                        (0x3f000000, 0x3f3504f3), (0x3f800000, 0x3f800000),
+                        (0x40800000, 0x3f800000), (0xbf800000, 0),
+                        (0x7f800000, 0x3f800000), (0xff800000, 0), (0x7fc01234, 0)]:
+        yield f"sqrt-clamp-{x}", (*vector(0, x), 0x7E0066F9, 0x00062600), expected
+    yield "sqrt-distinct", (ZERO, *vector(3, 0x3e800000), 0x7E0066F9, 0x00062603), 0x3f000000
+    yield "sqrt-plain", (*vector(1, 0x40800000), 0x7E006701), 0x40000000
     yield "fract-neg", (*vector(1, 0x3fa00000), 0x7E0040F9, 0x00160601), 0x3f400000
     yield "fract-limit", (*vector(1, 0xb1000000), 0x7E004101), 0x3f7fffff
     yield "fract-scale", (*vector(1, 0x3f400000), 0x7E0040F9, 0x00066601), 0x3f800000
@@ -160,6 +168,16 @@ def negative():
                            ("plain", 0x00060600), ("reserved", 0x01160600)]:
         yield f"ceil-{name}", (ZERO,), (0x7E0044F9, modifier)
     yield "ceil-undefined", (), (0x7E0044F9, 0x00160608)
+    for name, modifier in [
+        ("unclamped", 0x00060600), ("double", 0x00066600), ("quad", 0x0006a600),
+        ("half", 0x0006e600), ("partial", 0x00062500), ("preserve", 0x00063600),
+        ("subword", 0x00052600), ("sext", 0x000e2600), ("neg", 0x00162600),
+        ("abs", 0x00262600), ("reserved", 0x00462600), ("upper", 0x01062600),
+    ]:
+        yield f"sqrt-{name}", (ZERO,), (0x7E0066F9, modifier)
+    yield "sqrt-scalar", scalar(4, 0), (0x7E0066F9, 0x00862604)
+    yield "sqrt-undefined", (), (0x7E0066F9, 0x00062608)
+    yield "sqrt-pending", sample, (0x7E0066F9, 0x00062608)
     yield "fract-reserved", (ZERO,), (0x7E0040F9, 0x01060600)
     yield "uint-clamp", (ZERO,), (0x7E000EF9, 0x00062600)
     yield "after-export", (ZERO, *END[:2]), (0x7E000F00,)
@@ -186,11 +204,15 @@ constexpr float ceil(float x) {
 constexpr float floor(float x) { return int(x) - float(x < int(x)); }
 constexpr float fmin(float x, float y) { return x < y ? x : y; }
 constexpr float saturate(float x) { return x > 0 ? fmin(x, 1) : 0; }
-constexpr float rsqrt(float x) {
+constexpr double root_of(float x) {
+    if (x < 0) return as_type<float>(0x7fc00000u);
+    if (!isfinite(x) || x == 0) return x;
     double root = 1;
     for (int n = 0; n < 12; ++n) root = (root + x / root) * 0.5;
-    return float(1 / root);
+    return root;
 }
+constexpr float sqrt(float x) { return float(root_of(x)); }
+constexpr float rsqrt(float x) { return float(1 / root_of(x)); }
 """
     # Check the emitted median helper itself, including its NaN handling.
     helper = re.search(r"inline uint med3_key.*?inline uint med3_bits.*?\n}", stages["med-plain"], re.S)
@@ -200,6 +222,8 @@ constexpr float rsqrt(float x) {
     for name, _, bits in positive():
         stage = stages[name]
         body = re.search(r"    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((r\d+),", stage, re.S)
+        if name.startswith("sqrt-clamp-") and "saturate(sqrt(" not in stage:
+            raise AssertionError(name)
         if not body:
             raise AssertionError(name)
         header += ('static_assert([] {\n' + body[1] +
@@ -233,6 +257,9 @@ def check(probe, output):
     errors = []
     for name, (_, pc) in cases.items():
         row = rows.get(name)
+        if (name == "sqrt-subword" and row and row[2:4] == ["decode", "failed"] and
+                row[-1] == "VOP1 SDWA source selector 5 of opcode 0x33 at pc 0x4 is not supported"):
+            continue
         if name == "ceil-selector" and row and row[2:4] == ["decode", "failed"] and row[-1] == "VOP1 SDWA selector is invalid":
             continue
         if name == "bfe-scale" and row and row[2:4] == ["decode", "failed"] and "VOP3 source modifiers" in row[-1]:
