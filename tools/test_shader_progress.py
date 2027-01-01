@@ -608,6 +608,48 @@ def fixtures(probe, tmp):
     for j in (1, 3, 4, 5, 6, 7, 8, 9):
         immediate('field-' + str(j), tail=global_flush[:j] + [global_flush[j] ^ 1] + global_flush[j+1:])
 
+    # Two one-dimensional buffer stores, one CX restore and one shared flush.
+    stores = compute[:3] + [(0x213, 8 << 1)] + compute[4:]
+    restore = [0xc0039f00, 0x8200, 0, 0x80000000, 2]
+    strong = global_flush[:-1] + [0x103e0]
+    first = table[:-1] + [len(stores)] + bank + grid
+    second = [table[0], 0x8100, *table[2:4], len(stores)] + bank + grid
+
+    def buffer_pair(name, run=first + second, load=restore, tail=strong, before=(),
+                    left=stores, right=stores, cx=((4, 7), (4, 7)), expected=None):
+        prefix = list(before) + run + load
+        resources = [(addr, b''.join(struct.pack('<II', *pair) for pair in regs))
+                     for addr, regs in [(0x8000, left), (0x8100, right), (0x8200, cx)]]
+        check_marker('stores-' + name, prefix + tail,
+                     expected or dict(status='blocked', reason='unsupported_sync', word=len(prefix)),
+                     resources)
+
+    buffer_pair('complete', expected=dict(status='reduced', draws=0))
+    buffer_pair('draw', before=draw, tail=strong + draw, cx=((4, 7), (5, 8)),
+                expected=dict(status='reduced', draws=2))
+    buffer_pair('stale', right=stores[:-1] + [(0x22a, 0)])
+    buffer_pair('conflict', left=stores[:-1] + [(0x213, 18)])
+    buffer_pair('count', right=direct)
+    buffer_pair('origin', before=[0xc0017600, 0x205, 1])
+    buffer_pair('one', run=first)
+    buffer_pair('three', run=first + first + second)
+    buffer_pair('interrupted', run=first + draw + second)
+    buffer_pair('flags', run=first[:-1] + [0x61] + second)
+    buffer_pair('base', run=first + second[:6] + [0x241] + second[7:])
+    buffer_pair('missing', load=[])
+    buffer_pair('double', load=restore * 2)
+    buffer_pair('uc', load=[0xc0036400] + restore[1:])
+    buffer_pair('cx-conflict', cx=((4, 1), (4, 2)))
+    buffer_pair('overlap', load=[restore[0], 0x8000, *restore[2:]])
+    buffer_pair('command', before=alias)
+    for address in (0x8000, 0x8100, 0x8200):
+        buffer_pair('release-' + str(address), before=release[:3] + [address, 0] + release[5:])
+    buffer_pair('gap', tail=partial + draw + strong[2:])
+    buffer_pair('short', tail=partial)
+    buffer_pair('ordinary', tail=global_flush)
+    for j in (1, 3, 4, 5, 6, 7, 8, 9):
+        buffer_pair('field-' + str(j), tail=strong[:j] + [strong[j] ^ 1] + strong[j+1:])
+
     prefix = [0xc0002f00, 1] + wait + [0xc0017a00, 0x20000243, 0x400] + indexed + indexed
     result = analyze('indexed', '--snapshot', submission(prefix + flip + irq, live=True))['snapshot']
     assert result['command_reduction'] == dict(status='blocked', reason='unsupported_operation', word=2)

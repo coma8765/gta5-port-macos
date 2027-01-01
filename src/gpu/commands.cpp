@@ -192,15 +192,17 @@ bool direct_sh_table(std::span<const Word> words, const Packet& table) {
            table.address <= (Address{1} << 48) - table.pairs.size() * sizeof(Word);
 }
 
+bool released_table(const Packet& table, const std::set<Address>& releases) {
+    // A previous standalone release can invalidate pre-execution table bytes.
+    const auto first = releases.lower_bound(table.address > 7 ? table.address - 7 : 0);
+    return first != releases.end() && *first < table.address + table.pairs.size() * sizeof(Word);
+}
+
 // The no-restore subset of delayed_grid and fold_indexed_compute. Prove
 // freshness from this list, never from registers left by an earlier launch.
 bool fresh_compute_table(std::span<const Word> words, const Packet& table, Word users,
                          const RegisterFile& state, const std::set<Address>& releases) {
-    if (!direct_sh_table(words, table)) return false;
-    // A previous standalone release can invalidate pre-execution table bytes.
-    const auto first = releases.lower_bound(table.address > 7 ? table.address - 7 : 0);
-    if (first != releases.end() && *first < table.address + table.pairs.size() * sizeof(Word))
-        return false;
+    if (!direct_sh_table(words, table) || released_table(table, releases)) return false;
     for (Word reg = 0x204; reg <= 0x206; ++reg)
         if (state.get(sh + reg).value_or(0)) return false;
 
@@ -220,6 +222,39 @@ bool fresh_compute_table(std::span<const Word> words, const Packet& table, Word 
         if (reg == 0x213 && ((value >> 1) & 31) != users) return false;
     }
     return seen.all();
+}
+
+// Two independent buffer stores share one flush in scoped_indexed_plan.
+// Both grids have already frozen their state and the CX load has gone
+// through normal table reduction. None of these writes can change SH origins.
+bool restored_buffer_flush(std::span<const Word> words, std::span<const Packet> packets,
+                           size_t i, const RegisterFile& state, const std::set<Address>& releases) {
+    constexpr std::array<Word, 10> flush{
+        0xc0004600, 0x407, 0xc0065800, 0, UINT32_MAX, 0xff, 0, 0, 0x19, 0x103e0};
+    const auto tail = words.subspan(packets[i].offset);
+    if (i < 7 || (i > 7 && packets[i-8].opcode == 0x15) ||
+        tail.size() < flush.size() || !std::ranges::equal(tail.first(flush.size()), flush))
+        return false;
+
+    const auto& restore = packets[i-1];
+    if (words[restore.offset] != 0xc0039f00 || !restore.address ||
+        restore.address > (Address{1} << 48) - restore.pairs.size() * sizeof(Word) ||
+        released_table(restore, releases)) return false;
+    // Identical restores can repeat. Reject conflicting evidence.
+    for (size_t j = 0; j < restore.pairs.size(); j += 2)
+        if (state.get(cx + restore.pairs[j]) != restore.pairs[j+1]) return false;
+
+    for (size_t j : {i-7, i-4}) {
+        const auto& table = packets[j];
+        const auto& bank = packets[j+1];
+        const auto& grid = packets[j+2];
+        if (words[grid.offset] != 0xc0031500 || grid.payload[1] != 1 || grid.payload[3] != 0x41 ||
+            words[bank.offset] != 0xc0087600 || bank.payload[0] != 0x240 ||
+            !fresh_compute_table(words, table, 8, state, releases)) return false;
+        if (table.address < restore.address + restore.pairs.size() * sizeof(Word) &&
+            restore.address < table.address + table.pairs.size() * sizeof(Word)) return false;
+    }
+    return true;
 }
 
 bool terminated_marker(const Packet& p) {
@@ -720,8 +755,14 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 continue;
             }
             if (!frame && policy == FramePolicy::generic && !sync.active() &&
-                header == 0xc0004600 && w[0] == 0x407 && owns_commands() &&
-                record_graphics_barrier(input.words, commands, body.subspan(i), *ordered)) {
+                header == 0xc0004600 && w[0] == 0x407 && owns_commands()) {
+                if (current && restored_buffer_flush(input.words, body, i, *current, releases)) {
+                    record_flush(body.subspan(i, 2));
+                    ++i;
+                    continue;
+                }
+                if (!record_graphics_barrier(input.words, commands, body.subspan(i), *ordered))
+                    throw Error{"unsupported_sync", p.offset};
                 scratch_owned = true;
                 // These eleven packets journal only sync effects. No SH write
                 // can intervene, and only the immediately following grid qualifies.
