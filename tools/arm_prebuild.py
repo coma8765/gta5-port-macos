@@ -208,10 +208,19 @@ def compact_heads(blocks, graphs):
     # A loop can reach many unrelated blocks. Identify cycles with two
     # iterative DFS passes so even a deep guest graph needs no recursion.
     edges = {pc: [v for v in seq[-1][2] if v in blocks] for pc, seq in blocks.items()}
-    parents = {pc: [] for pc in blocks}
+    # Omit empty rows and allocate a growable list only on the second edge.
+    parents = {}
     for pc, targets in edges.items():
         for dst in targets:
-            parents[dst].append(pc)
+            incoming = parents.get(dst)
+            if incoming is None:
+                parents[dst] = (pc,)
+                continue
+            if len(incoming) == 1:
+                first, = incoming
+                incoming = parents[dst] = []
+                incoming.append(first)
+            incoming.append(pc)
     seen, order = set(), []
     for pc in blocks:
         if pc in seen:
@@ -235,7 +244,7 @@ def compact_heads(blocks, graphs):
         component = [pc]
         seen.remove(pc)
         for target in component:
-            for parent in parents[target]:
+            for parent in parents.get(target, ()):
                 if parent in seen:
                     seen.remove(parent)
                     component.append(parent)

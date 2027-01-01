@@ -174,6 +174,15 @@ def block(*edges, size=1):
 
 
 class LoopSelection(unittest.TestCase):
+    def test_parallel_edges_and_many_predecessors_at_loop_head(self):
+        hub = 1 << 40
+        # Only PC zero closes the loop. The other predecessors have no callers.
+        code = {0: block(hub, hub + 1), hub: block(0)}
+        feeders = range(1, 257)
+        code.update((pc, block(hub, hub)) for pc in feeders)
+        for order in (code, dict(reversed(list(code.items())))):
+            self.assertEqual(prebuild.compact_heads(order, []), set(feeders))
+
     def test_repetition_limit_ignores_pc_and_node_order(self):
         code = {}
         for n in range(prebuild.MAX_LOOP_COPIES):
