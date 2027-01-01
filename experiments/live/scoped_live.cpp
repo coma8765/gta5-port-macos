@@ -293,6 +293,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
     services::ScopedLibcRuntime crt;
     services::ScopedLibcCore libc_core;
     services::ScopedCxxLifetime lifetime;
+    ScopedCatch unwind;
     services::ScopedSystemExtra system_extra;
     services::ScopedOffline offline;
     AdditionalServices additional;
@@ -1596,8 +1597,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                         }
                         continue;
                     }
-                    if (nid == ids[18] && lifetime.handling(regs.fs)) value = lifetime.begin(regs);
-                    else if (nid == ids[13]) value = lifetime.uncaught(regs.fs);
+                    if (nid == ids[18] && lifetime.handling(regs.fs)) {
+                        check(!unwind.cleaning(thread), "invalid_guest_begin_catch");
+                        value = lifetime.begin(regs);
+                    } else if (nid == ids[13]) value = lifetime.uncaught(regs.fs);
                     else if (nid == ids[0]) {
                         const auto [x,y] = engine.scalar_args(thread);
                         engine.set_scalar_result(thread, crt.scaled_sinh(x,y));
@@ -2058,16 +2061,22 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 if (!value && (op == services::scoped_posix::cond_signal ||
                                op == services::scoped_posix::cond_broadcast))
                     session.waits.notify_sleepers([&](uint64_t fs) { return posix.condition_signalled(fs); });
-            } else if (b.required.module == "libc.prx" && nid == services::scoped_catch_nids[0]) {
+            } else if (b.required.module == "libc.prx" && (nid == services::scoped_catch_nids[0] ||
+                       (nid == services::unwind_resume_nid && unwind.cleaning(thread)))) {
                 check(caller != plan.modules.end() && !plugin && !bridge.active() && !signals.active(thread) &&
                       !context.exits.active() && !once.active(thread) && !notifications.active(thread) &&
                       !sorts.active(thread) && !searches.active(thread) && !json_init.active(thread) &&
                       !finalize.active(thread) && !growing.contains(thread) && !plugins.pending(thread),
                       "unsupported_guest_throw_context");
-                lifetime.raise(regs, heap, [&](uint64_t token) {
-                    ScopedCatch::transfer(engine, thread, regs, progress.caller, context.worker.bottom,
-                                          context.worker.top, token, catch_stub, *caller, plan);
-                });
+                if (nid == services::scoped_catch_nids[0]) {
+                    lifetime.raise(regs, heap, [&](uint64_t token) {
+                        unwind.transfer(engine, thread, regs, progress.caller, context.worker.bottom,
+                                        context.worker.top, token, catch_stub, *caller, plan);
+                    });
+                } else {
+                    check(lifetime.uncaught(regs.fs), "invalid_guest_unwind_resume");
+                    unwind.resume(engine, thread, regs, context.worker.bottom, context.worker.top, catch_stub, *caller);
+                }
                 // The throw never returns to its caller. Resume the checked
                 // guest trampoline without offering a normal service RET.
                 registry.commit();
@@ -2075,7 +2084,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 complete_service();
                 continue;
             } else if (b.required.module == "libc.prx" && nid == services::scoped_catch_nids[1]) {
-                value = lifetime.end(engine.memory(), regs, heap);
+                value = lifetime.end(engine.memory(), regs, heap, unwind.cleaning(thread));
             } else if (b.required.module == "libc.prx" && std::ranges::count(backtrace_nids, nid)) {
                 value = scoped_backtrace(nid, engine.memory(), regs, progress.caller,
                                          context.worker.bottom, context.worker.top, plan.modules);

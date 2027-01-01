@@ -131,11 +131,14 @@ inline void check_imports(const loader::Mapping& image, std::span<const loader::
     }
 }
 
-// Two images may import the same terminal service. They share a verified
-// trap but must never receive a return instruction.
+// A checked cleanup resumes through the same guest trampoline as a throw.
+// Without a bound throw, _Unwind_Resume remains a terminal service.
 inline bool returning(uint64_t pc, const loader::Plan* plan = nullptr) {
     return !extended_terminal(pc, plan) &&
-           std::ranges::none_of(scoped_calls, [pc](auto c) { return c.pc == pc && c.terminal; });
+           std::ranges::none_of(scoped_calls, [pc, plan](auto c) {
+               return c.pc == pc && c.terminal &&
+                      !(c.nid == services::unwind_resume_nid && has_guest_throw(plan));
+           });
 }
 
 // __udivti3 returns RDX:RAX. Use the ordinary service scratch register

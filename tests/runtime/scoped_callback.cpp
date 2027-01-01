@@ -3,6 +3,7 @@
 #include "scoped_growth.hpp"
 #include "scoped_signal.hpp"
 #include "scoped_catch.hpp"
+#include "scoped_entry.hpp"
 #include "services/scoped_cxx_lifetime.hpp"
 #include "services/scoped_posix.hpp"
 #include "scoped_np_callbacks.hpp"
@@ -96,7 +97,7 @@ void limits() {
     }
 }
 
-void typed_catch(bool empty_site) {
+void typed_catch(bool empty_site, bool cleanup = false) {
     using namespace runtime::live_profile;
     using services::Heap;
     constexpr uint64_t meta = entry + 8192, child = entry + 256, pad = entry + 64, trampoline = entry + 512;
@@ -174,15 +175,17 @@ void typed_catch(bool empty_site) {
     };
     const auto r = run(child+64);
     auto find = [&](auto regs) {
-        return ScopedCatchTable(image, plan, memory).find(regs, e->jump_state(thread), child+19, stack, top);
+        return ScopedCatchTable(image, plan, memory).find(regs, e->jump_state(thread), child+19, stack, top).front();
     };
     if (empty_site) {
-        // No coverage, a real cleanup and an action with no landing pad
-        // must all stop before an otherwise valid outer catch.
+        // Missing coverage and an action with no landing remain terminal.
         bytes(inner_table, {0xff,0x9b,13,1,4,24,24,0,0});
         reject("unsupported_guest_cleanup", [&] { find(r); });
-        bytes(inner_table+5, {0,48,64,0});
-        reject("unsupported_guest_cleanup", [&] { find(r); });
+        bytes(inner_table+5, {0,48,48,0});
+        check(find(r).landing == child+48 && !find(r).selector, "missing cleanup landing");
+        auto mismatch = r;
+        ++mismatch.rsi;
+        reject("unsupported_guest_catch_type", [&] { find(mismatch); });
         bytes(inner_table+7, {0,1});
         reject("unsupported_guest_cleanup", [&] { find(r); });
         // Only the explicit no-action range covers this call.
@@ -197,8 +200,9 @@ void typed_catch(bool empty_site) {
     wrong = r;
     wrong.rbp = top;
     reject("unsupported_guest_unwind_record", [&] { find(wrong); });
+    // A cleanup without a provable handler runs off the validated frame chain.
     bytes(table+8, {0});
-    reject("unsupported_guest_cleanup", [&] { find(r); });
+    reject("unsupported_guest_unwind_record", [&] { find(r); });
     bytes(table+8, {1});
     dword(table+12, UINT32_MAX/2);
     reject("unbacked_guest_unwind_data", [&] { find(r); });
@@ -210,7 +214,41 @@ void typed_catch(bool empty_site) {
     reject("unbacked_guest_unwind_data", [&] { find(r); });
     image.module.segments.back().flags = 4;
     constexpr uint64_t token = Heap::base;
-    ScopedCatch::transfer(*e, thread, r, child+19, stack, top, token, trampoline, image, plan);
+    ScopedCatch unwind;
+    if (cleanup) {
+        bytes(inner_table+7, {48,0});
+        // The guest passes its landing token in RDI to _Unwind_Resume.
+        bytes(child+48, {0x48,0x89,0xc7,0xe8});
+        dword(child+52, 80-56);
+        const auto resume = std::ranges::find_if(scoped_calls, [](auto c) {
+            return c.nid == services::unwind_resume_nid;
+        });
+        check(resume != scoped_calls.end() && !scoped_detail::returning(resume->pc, &plan),
+              "standalone resume must remain terminal");
+        auto& bound = plan.bindings.emplace_back();
+        bound.symbol = services::scoped_catch_nids.front();
+        bound.required.module = "libc.prx";
+        bound.required.kind = loader::SymbolKind::function;
+        bound.value = bound.selected.emplace().address = child+64;
+        bound.decision = loader::BindingDecision::bound;
+        check(scoped_detail::returning(resume->pc, &plan), "missing cleanup resume return");
+        e->write(child+80, scoped_detail::service_stub(resume->pc, &plan));
+    }
+    unwind.transfer(*e, thread, r, child+19, stack, top, token, trampoline, image, plan);
+    if (cleanup) {
+        const auto state = run(child+80);
+        check(unwind.cleaning(thread) && state.rdi == token && !state.rdx, "wrong cleanup state");
+        auto resume = [&](auto regs) { unwind.resume(*e, thread, regs, stack, top, trampoline, image); };
+        auto invalid = state;
+        ++invalid.rdi;
+        reject("invalid_guest_unwind_resume", [&] { resume(invalid); });
+        invalid = state;
+        ++invalid.fs;
+        reject("invalid_guest_unwind_resume", [&] { resume(invalid); });
+        resume(state);
+        reject("unsupported_libc_unwind_resume", [&] { resume(state); });
+    }
+    check(!unwind.cleaning(thread), "unfinished cleanup");
     const auto done = run(pad);
     check(done.rax == token && done.rdx == 1 && done.rsp == selected.sp && done.rbp == selected.bp &&
           e->jump_state(thread).rbx == 42, "wrong guest landing state");
@@ -623,6 +661,7 @@ int main() try {
     execute(true);
     typed_catch(false);
     typed_catch(true);
+    typed_catch(true, true);
     signal_wait(false);
     signal_wait(true);
     signal_wait(false, true);

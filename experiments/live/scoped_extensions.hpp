@@ -63,6 +63,15 @@ inline constexpr auto extended_imports = [] {
 inline constexpr auto extended_first = traps + 3*page + 0xe00;
 inline constexpr auto extended_end = extended_first + 2*extended_imports.size();
 static_assert(extended_end <= traps + 4*page);
+inline constexpr bool has_guest_throw(const loader::Plan* plan) {
+    return plan && std::ranges::any_of(plan->bindings, [](const auto& b) {
+        return b.decision == loader::BindingDecision::bound && !b.deferred && b.selected &&
+               b.selected->source == loader::ProviderSource::runtime && b.value == b.selected->address &&
+               b.required.module == "libc.prx" && b.required.kind == loader::SymbolKind::function &&
+               b.symbol.starts_with(services::scoped_catch_nids.front()) &&
+               (b.symbol.size() == 11 || b.symbol[11] == '#');
+    });
+}
 // The scoped runtime cannot return guest vtables or throw host C++ errors.
 // Keep these diagnostics as non-returning traps even on a direct guest call.
 inline constexpr bool extended_terminal(uint64_t pc, const loader::Plan* plan = nullptr) {
@@ -72,13 +81,7 @@ inline constexpr bool extended_terminal(uint64_t pc, const loader::Plan* plan = 
     // A lone begin_catch cannot receive an exception from this profile.
     // Keep the original terminal trap unless throw is bound in the plan.
     if (call.nid == "3cUUypQzMiI")
-        return !plan || std::ranges::none_of(plan->bindings, [](const auto& b) {
-            return b.decision == loader::BindingDecision::bound && !b.deferred && b.selected &&
-                   b.selected->source == loader::ProviderSource::runtime && b.value == b.selected->address &&
-                   b.required.module == "libc.prx" && b.required.kind == loader::SymbolKind::function &&
-                   b.symbol.starts_with(services::scoped_catch_nids.front()) &&
-                   (b.symbol.size() == 11 || b.symbol[11] == '#');
-        });
+        return !has_guest_throw(plan);
     constexpr std::array<std::string_view,4> stops{
         "hEQ2Yi4PJXA", "P8F2oavZXtY", "bRujIheWlB0", "V23qt24VPVs"};
     return std::ranges::count(stops, call.nid) != 0;
