@@ -42,7 +42,54 @@ struct PixelPredicates {
     // EXEC still denotes exactly the saved lanes, including WQM helpers.
     struct ExecCopy { unsigned pair; size_t depth; };
     std::vector<ExecCopy> copies;
+    bool expanding{};
     bool local_copy() const { return !copies.empty() && copies.back().depth == regions.size(); }
+    // Only the first arm of an intact whole quad can supply every helper's
+    // operands. Require EXECZ, a fresh local copy and WQM consecutively:
+    // earlier masked writes would need their own merge before expansion.
+    void expand(const ShaderRecompiler::RdnaProgram& program, unsigned pc,
+                const PixelInputs& inputs, auto require) {
+        using namespace ShaderRecompiler;
+        require(regions.size() == 1 && copies.size() == 1 && local_copy());
+        const auto& arm = regions.back();
+        const auto* start = FindInstructionAtProgramCounter(program,arm.start);
+        const auto* restore = FindInstructionAtProgramCounter(program,arm.target);
+        require(start && !arm.alternate && arm.restore != none && !arm.restore_pc &&
+                pc == arm.start + 4*start->wordCount + 8 && arm.target > pc+4 &&
+                restore && restore->rawWords[0] == (0xbefe0400u | arm.restore) &&
+                inputs.issued == inputs.retired &&
+                std::ranges::all_of(inputs.partial, [](unsigned n){ return !n; }));
+        expanding = true;
+        // WQM sets SCC on the live edge only. It proves no wave decision
+        // after reconvergence, and the local EXEC copy remains opaque.
+        scc.clear();
+    }
+
+    void restore_helpers(unsigned pc, const PixelInputs& inputs, std::string& body, auto require) {
+        require(std::ranges::all_of(inputs.partial, [](unsigned n){ return !n; }));
+        auto& arm = regions.back();
+        // Pure expressions run on all four lanes. Preserve helper writes
+        // in the inactive side of the later lane join exactly when any
+        // lane in this quad passed. Never use a wave-wide reduction here.
+        const auto name = "quad" + std::to_string(pc);
+        body += "    bool " + name + " = (";
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            if (lane) body += " | ";
+            body += "quad_shuffle(uint(" + arm.condition + "), ushort(" + std::to_string(lane) + "))";
+        }
+        body += ") != 0u;\n";
+        for (unsigned r = 0; r < arm.before.size(); ++r) {
+            auto& old = arm.before[r];
+            const auto& value = inputs.regs[r];
+            if (value == old || old.empty()) continue;
+            const auto merged = name + "_" + std::to_string(r);
+            body += "    uint " + merged + " = " + name + " ? " + value + " : " + old + ";\n";
+            old = merged;
+            arm.packed_before[r] = 0;
+        }
+        expanding = false;
+    }
+
     bool guarded() const { return !regions.empty(); }
     std::string active_lanes() const {
         std::string result;

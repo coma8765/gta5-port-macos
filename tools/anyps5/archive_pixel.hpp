@@ -47,6 +47,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         return op.kind != K::VectorRegister || uniform_values.contains(value);
     };
     bool cube = false, unpack = false, classify = false, turns = false;
+    bool clean_quad_entry = false;
     bool wqm = false, quad = false, median = false;
     std::string args, body;
     bool pending = false, norm = false, ended = false, pack = false;
@@ -150,7 +151,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         (i.op == O::SMovB64 || i.op == O::SAndn2B64)));
             }
             require(i.family != F::MUBUF && i.family != F::EXP &&
-                    i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32 && i.op != O::SWqmB64);
+                    i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32);
+            if (pred.expanding)
+                require(i.op == O::VRcpF32 || i.op == O::VMulF32 ||
+                        i.op == O::VInterpP1F32 || i.op == O::VInterpP2F32 ||
+                        (i.op == O::SMovB64 && i.destination.kind == K::ExecLo &&
+                         pc < pred.regions.back().target));
         }
         if (!loop && !pred.guarded() && !joined_restore && inputs.issued == inputs.retired &&
             entry_spill.high == entry_spill.none && exec_spill.high == exec_spill.none) {
@@ -471,6 +477,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             } else if (i.destination.kind == K::ExecLo) {
                 if (pred.local_copy()) {
                     require(i.rawWords[0] == (0xbefe0400u | pred.copies.back().pair));
+                    if (pred.expanding) pred.restore_helpers(pc,inputs,body,require);
                     pred.copies.pop_back();
                     break;
                 }
@@ -498,7 +505,18 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             }
             break;
         case O::SWqmB64:
-            require(i.rawWords[0] == 0xbefe0a7e && saved != pred.none && !wqm);
+            require(i.rawWords[0] == 0xbefe0a7e && saved != pred.none);
+            if (pred.guarded()) {
+                require(wqm && clean_quad_entry);
+                pred.expand(program,pc,inputs,require);
+                break;
+            }
+            require(!wqm);
+            // Values written before initial expansion need not exist on
+            // helpers. Do not use them to reconstruct a later quad mask.
+            clean_quad_entry = std::ranges::all_of(inputs.regs, [](const auto& v){ return v.empty(); }) &&
+                               std::ranges::all_of(inputs.partial, [](unsigned n){ return !n; }) &&
+                               pred.conditional.none();
             // Pre-WQM comparisons do not define bits for added helper lanes.
             masks = {};
             uniform_values.clear();
