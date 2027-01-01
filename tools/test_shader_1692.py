@@ -494,6 +494,73 @@ static_assert(quad(1,2,3,4) == 15);
         self.probe([*begin, 0xbe8a047e, restore(10), restore(8), *shuffle, pixel.FULL, 0],
                    reject='VMovB32')
 
+    def test_guarded_quad_reentry(self):
+        wqm = 0xbefe0a7e
+        begin = [0xbe98047e, wqm, pixel.MOV, compare(0xc5, 128, 2), save(6, VCC)]
+        copy = 0xbeea047e
+        mul = 0x100000f4  # v0 *= 2
+        end = [restore(6), restore(24), pixel.FULL, 0]
+
+        def arm(*words):
+            return [*begin, 0xbf880000 | len(words), *words, *end]
+
+        # The local VCC copy replaces the comparison, but its frozen
+        # condition still controls the write after the local restore.
+        stage = self.probe(arm(copy, wqm, mul, 0x7e005500, restore(VCC), 0x7e000281))
+        body = re.search(r'    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),',
+                         stage, re.S)
+        self.assertIsNotNone(body)
+        source = """#include <bit>
+using uint = unsigned;
+using ushort = unsigned short;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+constexpr uint run(uint mask, uint lane) {
+    struct { float x; } position{float((mask >> lane) & 1u)};
+    auto quad_shuffle = [&](uint bit, ushort src) {
+        if (bit != ((mask >> lane) & 1u)) throw 1;
+        return (mask >> src) & 1u;
+    };
+""" + body[1] + 'return ' + body[2] + ';}\n'
+        source += """
+static_assert([] {
+    for (uint mask = 0; mask < 16; ++mask)
+        for (uint lane = 0; lane < 4; ++lane) {
+            uint expected = (mask & (1u << lane)) ? 1u : as_type<uint>(mask ? 0.5f : 1.0f);
+            if (run(mask, lane) != expected) return false;
+        }
+    return true;
+}());
+"""
+        subprocess.run(['clang++', '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'],
+                       input=source, text=True, check=True)
+
+        # CMPX consumes its own copy. P1 and P2 must finish together
+        # before the distinct inner, comparison and outer restores.
+        cmpx = [0xbefc0308, 0xbe98047e, wqm, 0x7e0802f2, 0xbe8a047e, compare(0x14, 128, 2)]
+        interp = [copy, wqm, 0xc8100000, 0xc8110001, restore(VCC)]
+        tail = [restore(10), restore(24), pixel.FULL, 0x04040404]
+        stage = self.probe([*cmpx, 0xbf880005, *interp, *tail])
+        self.assertIn('quad_shuffle(uint(p20)', stage)
+        self.assertIn('quad44 ? as_type<uint>(in.attr0.x) : r12', stage)
+        self.probe([*cmpx, 0xbf880004, *interp[:3], restore(VCC), *tail], reject='SMovB64')
+        sample = [0xf0800108, 0x00400004]
+        self.probe([*cmpx, 0xbf880007, *interp, *sample, *tail], reject='ImageSample')
+        for words, reason in (
+            ([wqm, mul], 'SWqmB64'),
+            ([copy, wqm, mul], 'SMovB64'),
+            ([copy, wqm, mul, restore(6)], 'SMovB64'),
+            ([copy, wqm, 0xbeeb0380, restore(VCC)], 'SMovB32'),
+            ([copy, wqm, 0xbf820001, mul, restore(VCC)], 'SBranch'),
+            ([copy, wqm, *sample, restore(VCC)], 'ImageSample'),
+            ([copy, wqm, mul, restore(VCC), *sample], 'ImageSample'),
+            ([copy, wqm, mul, restore(VCC), *select(VCC)], 'VCndmaskB32'),
+            ([mul, copy, wqm, mul, restore(VCC)], 'SWqmB64'),
+            ([save(8, 126), 0xbf880004, copy, wqm, mul, restore(VCC), restore(8)], 'SWqmB64'),
+        ):
+            with self.subTest(words=words):
+                self.probe(arm(*words), reject=reason)
+        self.probe([ZERO, *arm(copy, wqm, mul, restore(VCC))], reject='SWqmB64')
+
     def test_invalid_exec_copies(self):
         copy = 0xbe8a047e
         begin = [ZERO, 0xbe88047e, 0xbefe0a7e]
