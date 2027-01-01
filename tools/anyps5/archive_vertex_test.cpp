@@ -928,8 +928,42 @@ int main() try {
     for (unsigned bit = 18; bit < 32; ++bit) reject(scalar_case,16,1u << bit);
     reject(negated,15,261u ^ 128u); // inline input
     reject(negated,15,(264u ^ 128u) << 9);
-    // VMUL writes back to its vector input. Only the selected source loses its sign.
+    // VMUL writes back to its vector input. Clamp the signed product only.
     constexpr Word mul5 = 0x100a0af9, abs_scalar = 0x06a60614, clamp_scalar = 0x26862614;
+    constexpr Word signed_clamp = 0x06862614, loaded_clamp = 0x06862604;
+    struct MulCase { Word scalar, input, expected; };
+    for (MulCase t : {MulCase{0xc0000000,0xbe800000,0x3f000000}, // -2 * -0.25
+                      {0xc0000000,0x3e800000,0}, {0x40000000,0xbe800000,0},
+                      {0x40000000,0x3f400000,0x3f800000}, {0x3f000000,0x3f000000,0x3e800000},
+                      {0,0x3f800000,0}, {0x3f800000,0x80000000,0},
+                      {0x7f800000,0x40000000,0x3f800000}, {0xff800000,0x40000000,0},
+                      {0,0x7f800000,0}, {0x7fc01234,0x3f800000,0}, {0x3f800000,0xffc01234,0}}) {
+        const auto text = translate(guarded({0xbe9403ff,t.scalar,0x7e0a02ff,t.input,mul5,signed_clamp}));
+        const auto pos = text.find("uint r0 = ");
+        unsigned input, scalar;
+        int end = 0;
+        if (pos == std::string::npos ||
+            std::sscanf(text.c_str()+pos,"uint r0 = %uu; uint r1 = as_type<uint>("
+                        "saturate(as_type<float>(%uu) * as_type<float>(r0)));%n",&input,&scalar,&end) != 2 ||
+            !end || scalar != t.scalar || input != t.input || !text.contains("7u & r1"))
+            throw std::runtime_error("incorrect clamped product or destination");
+        const float product = std::bit_cast<float>(scalar) * std::bit_cast<float>(input);
+        const float result = product > 0 ? std::min(product,1.0f) : 0.0f;
+        if (std::bit_cast<Word>(result) != t.expected)
+            throw std::runtime_error("clamped binary32 product mismatch");
+    }
+    const auto retired = guarded({load,offset,wait,mul5 ^ ((5u ^ 8u) << 9),loaded_clamp});
+    const auto retired_src = translate(retired);
+    if (!retired_src.contains("r0 = as_type<uint>(saturate(as_type<float>(b4[0]) * as_type<float>(inst)));") ||
+        !retired_src.contains("7u & r0"))
+        throw std::runtime_error("lost retired scalar product");
+    reject_at(guarded({mul5,loaded_clamp}),14);
+    reject_at(guarded({0xbe840381,load,offset,mul5,loaded_clamp}),17);
+    reject_at(guarded({load,offset,wait | 0x100,mul5,loaded_clamp}),17);
+    reject_at(guarded({0xbe940381,full,select_exec,mul5,signed_clamp}),17); // mask replaces s20
+    reject_at(guarded({0xbe940381,0xe0042000,0x80030505,mul5,signed_clamp}),17);
+    for (Word src : {106u,107u,128u,242u})
+        reject_at(guarded({0xbeea0381,0xbeeb0381,mul5,0x06862600u | src}),16);
     constexpr Word abs_vector_lo = 0x2686066a, clamp_lo = 0x2686266a;
     if (!translate(guarded({load_lo,offset,wait,mul5,abs_vector_lo})).contains(
             "as_type<float>(b4[0]) * abs(as_type<float>(id))"))
@@ -956,13 +990,14 @@ int main() try {
         throw std::runtime_error("retired scalar absolute source missing");
     reject_at(guarded({load,offset,mul5,abs_scalar ^ 20u ^ 4u}),16);
     reject_at(guarded({full,select_exec,mul5,clamp_scalar}),16);
-    for (Word flags : {abs_scalar,clamp_scalar,abs_vector_lo,clamp_lo}) {
+    for (Word flags : {abs_scalar,clamp_scalar,signed_clamp,abs_vector_lo,clamp_lo}) {
         const auto valid = guarded({0xbe940381,0xbeea0381,mul5,flags});
         (void)translate(valid);
         for (unsigned bit = 8; bit < 32; ++bit) {
-            // Both clamp states for abs(src1) and the plain multiply are supported.
+            // Skip transitions to another supported multiply.
             if ((bit == 13 && flags != abs_scalar) ||
-                (bit == 21 && flags == abs_scalar) || (bit == 29 && flags == abs_vector_lo)) continue;
+                (bit == 21 && flags == abs_scalar) ||
+                (bit == 29 && (flags == abs_vector_lo || flags == clamp_scalar || flags == signed_clamp))) continue;
             reject(valid,17,1u << bit);
         }
         reject(valid,16,(5u ^ 30u) << 9);
