@@ -38,6 +38,33 @@ struct PixelCoverage {
     unsigned empty{}, pair = PixelPredicates::none;
     std::string keep;
     bool restored{}, arm_filter{}, scalar_filter{}, second_quad_filter{};
+    using Activity = PixelPredicates::Activity;
+    Activity wave = Activity::unresolved;
+
+    // A live SCC1 edge says nothing about whether the host may bind a
+    // resource eagerly. Accumulate facts about original covered lanes,
+    // never the helpers introduced by WQM. A symbolic uniform comparison
+    // still has two possible outcomes at bind time.
+    void filter_wave(const PixelMask& rejected) {
+        if (!second_quad_filter) wave = Activity::active;
+        if (rejected.uniform && rejected.bit == "true") wave = Activity::inactive;
+        else if (wave != Activity::inactive && (!rejected.uniform || rejected.bit != "false"))
+            wave = Activity::unresolved;
+    }
+
+    // Both empty edges have a checked disabled export. When no lane can
+    // survive, skip the dead body but retain the exact restore and single
+    // export for ABI validation. The combined keep bit discards every lane.
+    unsigned live_start(const ShaderRecompiler::RdnaProgram& program, unsigned start) const {
+        using namespace ShaderRecompiler;
+        if (!second_quad_filter || wave != Activity::inactive || empty - start < 16) return start;
+        const auto* restore = FindInstructionAtProgramCounter(program,empty-16);
+        const auto* exp = FindInstructionAtProgramCounter(program,empty-12);
+        if (restore && restore->rawWords[0] == (0xbefe0400u | pair) &&
+            exp && exp->op == RdnaOpcode::Exp && exp->wordCount == 2)
+            return restore->programCounter;
+        return start;
+    }
 
     bool match(const ShaderRecompiler::RdnaProgram& program,
                const ShaderRecompiler::RdnaInstruction& i,
@@ -124,7 +151,8 @@ struct PixelCoverage {
             require(move || i.op == O::Exp || i.op == O::SEndpgm);
         }
         // A discarded wave might have skipped every resource access.
-        if (i.family == F::SMEM)
+        if (i.family == F::SMEM && !(second_quad_filter && wave == Activity::active &&
+            wqm && pred.saved == pair && !pred.guarded() && i.op == O::SBufferLoadDword))
             throw std::runtime_error("unproven pixel scalar read path at byte " +
                                      std::to_string(i.programCounter));
         require(i.programCounter < empty && i.family != F::MIMG && i.family != F::MUBUF &&

@@ -274,6 +274,33 @@ def run(probe):
     quad_twice('quad-vcc-read', 'SBufferLoadDword', after=(0xF4201A8E, 0xFA000010, LOAD_WAIT))
     quad_twice('quad-incomplete', 'ImageLoad', after=image)
     quad_twice('quad-derivatives', 'ImageSample', after=(*coords, 0xF0800108, sample[1], vm))
+
+    # WQM sets SCC on each live edge. Select either no rejections or
+    # all of EXEC. A varying vote in either position is insufficient.
+    none = sop2(11, VCC, 128, 126)
+    all_lanes = sop2(11, VCC, 126, 128)
+    def filtered_read(name, *args, first=none, second=none, before=(), wait=LOAD_WAIT,
+                      load=0xF4201A80, guard=(), **kwargs):
+        body = [*guard, load, 0xFA000000, wait, 0x7E00026A, restore(24), *END]
+        suffix = [second, *before, saved[-1], 0xBF840000 | (len(body)+1), 0xBEFE0A18, *body]
+        check(probe, name, [*quad[:2], zero, first, saved[-1], 0xBF840000 | (len(suffix)+1),
+                            0xBEFE0A18, *suffix, *disabled], *args, **kwargs)
+
+    filtered_read('both-live', contains=['b0[0]', 'discard_fragment();'])
+    filtered_read('both-live-pending', 'VMovB32', wait=LOAD_WAIT | 0x100)
+    filtered_read('conditional-read', 'SBufferLoadDword', guard=(0xBF068002, 0xBF840004))
+    filtered_read('first-unknown', 'SBufferLoadDword', first=varying)
+    filtered_read('second-unknown', 'SBufferLoadDword', second=varying)
+    filtered_read('both-unknown', 'SBufferLoadDword', first=varying, second=varying)
+    filtered_read('conditional-rejection', 'SAndn2B64', before=(0xBF068002, 0xBF840001, varying))
+    filtered_read('symbolic-rejection', 'SBufferLoadDword', before=(0xBF068002, none))
+    for half in (0, 1):
+        filtered_read('stale-rejection', 'SAndn2B64', before=(mov(VCC + half, 128),))
+    for first, second in ((all_lanes, none), (none, all_lanes), (varying, all_lanes)):
+        filtered_read('empty-filter', first=first, second=second, load=0xF4201A94,
+                      contains=['discard_fragment();'], absent=['[[buffer('])
+    filtered_read('bad-live-descriptor', 'SBufferLoadDword', load=0xF4201A94)
+
     # Exhaust one quad, including helper-only rejections and either empty exit.
     for entry in range(16):
         for first in range(16):

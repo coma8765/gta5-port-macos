@@ -562,6 +562,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     break;
                 }
                 const auto survives = "!(" + rejected.bit + ")";
+                if (wqm && !loop && !outer) coverage.filter_wave(rejected);
+                else coverage.wave = PixelPredicates::Activity::unresolved;
                 if (coverage.second_quad_filter) {
                     require(!loop);
                     coverage.keep = define("bool",coverage.keep + " && " + survives);
@@ -572,6 +574,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 if (wqm) saved = dst; // protect the filtered pair until restore
                 pred.scc = "true"; // the surviving arm was entered on SCC1
                 skip_until = pc+12;
+                if (!pending && inputs.issued == inputs.retired)
+                    skip_until = coverage.live_start(program,skip_until);
                 break;
             }
             const auto a = pred.mask(i.source0,require), b = pred.mask(i.source1,require);
