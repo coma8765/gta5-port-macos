@@ -112,7 +112,7 @@ if(BUILD_TESTING)
   endforeach()
   foreach(component bindings vertex pixel smem memory vertex_scc_word vertex_exec_literal_pair vertex_exec_pair vertex_vcc_indirect
                     buffer_writeback pixel_image_rebind pixel_exec_spill vertex_xy_select program_rebind relative
-                    pixel_filtered_quad pixel_filtered_binding vertex_join_pair
+                    pixel_filtered_quad pixel_filtered_binding pixel_sample_vote vertex_join_pair
                     vertex_count_arm vertex_direct_count vertex_scc_word_shape vertex_count_xy
                     pixel_saved_vote pixel_exec_wide_payload pixel_nested_exec_pair pixel_exec_descriptor_pair)
     set(test_target archive_${component}_test)
