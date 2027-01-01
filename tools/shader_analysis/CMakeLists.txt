@@ -77,6 +77,8 @@ if(BUILD_TESTING)
   target_compile_definitions(shader_probe PRIVATE CHECK_COMPUTE_FIXTURE=1)
   add_test(NAME gpu.geometry_front COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/front_boundary/test_boundary.py" "$<TARGET_FILE:shader_probe>")
+  add_test(NAME gpu.indexed_images COMMAND "${Python3_EXECUTABLE}" -B
+    "${EMULATOR_ROOT}/tools/test_indexed_images.py" --probe "$<TARGET_FILE:shader_probe>")
   add_test(NAME gpu.compute_calls COMMAND "${CMAKE_COMMAND}" -E env
     "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
     "${EMULATOR_ROOT}/tools/test_shader_1663.py")
