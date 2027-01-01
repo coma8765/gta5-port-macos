@@ -1,5 +1,6 @@
 #pragma once
 
+#include "archive_pixel_exec_descriptor_272.hpp"
 #include "archive_pixel_predicates.hpp"
 #include "archive_smem.hpp"
 
@@ -163,7 +164,7 @@ inline bool pixel_local_reload(const ShaderRecompiler::RdnaProgram& program,
     const auto& arm = pred.regions.back();
     const auto* save = FindInstructionAtProgramCounter(program,arm.start);
     const auto* restore = FindInstructionAtProgramCounter(program,arm.target);
-    const auto* wait = FindInstructionAtProgramCounter(program,i.programCounter+8);
+    const auto* wait = pixel_exec_descriptor_wait(program,i.programCounter+8);
     if (arm.local_reload != pred.none || arm.restore == pred.none || arm.alternate ||
         !save || save->op != O::SAndSaveexecB64 || !restore ||
         restore->rawWords[0] != (0xbefe0400u | arm.restore) ||
