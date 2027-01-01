@@ -129,6 +129,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     const auto back_edges = PixelLoop::edges(program);
     std::optional<PixelLoop> loop, outer, row;
     std::optional<PixelMaskLoop> mask_loop;
+    std::vector<PixelLoop> retained_loops;
     unsigned retained_compare = 0, retained_reg = 0, retained_end = 0;
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
@@ -164,7 +165,20 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             pc += 4;
             continue;
         }
-        if (pc < retained_end) require(PixelMaskLoop::retained_effect(i));
+        if (pc < retained_end) {
+            if (retained_loops.empty() && back_edges.contains(pc)) {
+                const auto last = back_edges.at(pc);
+                require(last > pc && last < retained_end && !pending && inputs.issued == inputs.retired &&
+                        pred.regions.size() == 2 && pred.regions.back().target == retained_end &&
+                        PixelMaskLoop::retained_pair(retained_loops,program,pc,last));
+            }
+            if (PixelMaskLoop::lower_counted(retained_loops,pc,pred,inputs,sm,body,require)) {
+                if (pc == retained_loops.back().latch) retained_loops.clear();
+                pc += 4;
+                continue;
+            }
+            require(PixelMaskLoop::retained_effect(i));
+        }
         if (pred.guarded()) pred.filter_join(pc,inputs,body,require);
         if (pred.guarded() && pred.regions.back().target == pc && pred.regions.back().restore_pc) {
             joined_restore = pred.regions.back().restore_pc;

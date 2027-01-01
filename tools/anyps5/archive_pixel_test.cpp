@@ -1,4 +1,5 @@
 #include "archive_pixel.hpp"
+#include <bit>
 #include <source_location>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
@@ -818,6 +819,121 @@ static void carried_intersection() {
         check(source.contains("join116_0_100 = p100 ? r112 : mask24v0;"));
         check(source.contains("join116_0 = mask24Kept ? join116_0_100 : mask24v0;"));
     }
+    // The retained comparison selects lanes with v0 == 4. Accumulate
+    // one per inner trip and two per outer trip, including after CMP.
+    auto pair = retained;
+    pair.erase(pair.begin()+27,pair.begin()+29);
+    pair.insert(pair.begin()+27,{
+        0xbe840380,0xbeeb0380,0xbe850387,sop(2,107,107,129),
+        0xbf04836b,0x060000f2,0xbf85fffb,
+        sop(2,4,4,129),0xbf048204,0x060000f4,0xbf85fff6});
+    pair[26] += 9;
+    for (unsigned width : {32u,64u}) for (auto [rows,cols] :
+         {std::pair{0u,1u}, {1u,0u}, {2u,3u}, {3u,2u}, {8u,8u}, {64u,1u}}) {
+        auto fixture = pair;
+        fixture[31] = 0xbf04806b | cols<<8;
+        fixture[35] = 0xbf048004 | rows<<8;
+        const auto program = RdnaInstructionDecoder{}.Decode(fixture);
+        PixelRequest request;
+        request.formats = 9;
+        request.wave_size = width;
+        const auto source = pixel_msl(program,request).source;
+        size_t cursor = 0;
+        auto next = [&](const std::string& fragment) {
+            cursor = source.find(fragment,cursor);
+            check(cursor != std::string::npos);
+            cursor += fragment.size();
+        };
+        next("bool p100 = mask24Kept && (4u == mask24v0);");
+        next("uint loop112 = 0u;");
+        next("uint loop112v0 = mask24v0;");
+        next("for (;;) {");
+        next("uint loop116 = 0u;");
+        next("uint loop116v0 = loop112v0;");
+        next("for (;;) {");
+        next("s120 = loop116 + 1u;");
+        next("p124 = as_type<int>(s120) < as_type<int>(" + std::to_string(cols) + "u);");
+        next("r128 = as_type<uint>(as_type<float>(1065353216u) + as_type<float>(loop116v0));");
+        next("loop116v0 = r128;");
+        next("loop116 = s120;");
+        next("if (!(p124)) break;");
+        next("s136 = loop112 + 1u;");
+        next("p140 = as_type<int>(s136) < as_type<int>(" + std::to_string(rows) + "u);");
+        next("r144 = as_type<uint>(as_type<float>(1073741824u) + as_type<float>(loop116v0));");
+        next("loop112v0 = r144;");
+        next("loop112 = s136;");
+        next("if (!(p140)) break;");
+        next("join152_0_100 = p100 ? loop112v0 : mask24v0;");
+        next("join152_0 = mask24Kept ? join152_0_100 : mask24v0;");
+
+        // Execute the decoded fixture as a wave independently of PixelLoop.
+        // Lane 0 is covered, lanes 1..3 are its WQM helpers. Check every
+        // lane against the closed form for the two emitted post-tests.
+        using O = RdnaOpcode;
+        for (uint64_t matches : {0ull,2ull,5ull,~0ull}) {
+            std::array<float,64> values{};
+            uint64_t active = 0;
+            for (unsigned lane = 0; lane < width; ++lane) {
+                // Nonmatching lanes either left the retained set or kept
+                // a different value. Both must preserve their old bits.
+                const unsigned bits = ((matches >> lane) & 1) ? 4u : (lane & 1 ? 7u : 0u);
+                values[lane] = std::bit_cast<float>(bits);
+                if (bits && bits == program.instructions.at(25).source0.value)
+                    active |= uint64_t{1} << lane;
+            }
+            const auto before = values;
+            std::array<int,108> scalar{};
+            bool scc = false;
+            unsigned budget = 10000;
+            for (unsigned pc = active ? 108 : 152; pc != 152;) {
+                const auto* op = FindInstructionAtProgramCounter(program,pc);
+                check(op && budget--);
+                pc += 4;
+                switch (op->op) {
+                case O::SMovB32: scalar.at(PixelPredicates::physical(op->destination)) = op->source0.value; break;
+                case O::SAddI32:
+                    scalar.at(PixelPredicates::physical(op->destination)) =
+                        scalar.at(PixelPredicates::physical(op->source0)) + int(op->source1.value);
+                    break;
+                case O::SCmpLtI32:
+                    scc = scalar.at(PixelPredicates::physical(op->source0)) < int(op->source1.value);
+                    break;
+                case O::SCbranchScc1: if (scc) pc = op->branchTarget; break;
+                case O::VAddF32:
+                    for (unsigned lane = 0; lane < width; ++lane)
+                        if ((active >> lane) & 1) values[lane] += std::bit_cast<float>(op->source0.value);
+                    break;
+                default: check(false);
+                }
+            }
+            for (unsigned lane = 0; lane < width; ++lane)
+                check(values[lane] == (((matches >> lane) & 1) ?
+                      std::max(1u,rows) * (std::max(1u,cols)+2) : before[lane]));
+        }
+    }
+    for (auto [index,word] : std::initializer_list<std::pair<unsigned,uint32_t>>{
+        {27,0xbe840381}, {28,0xbeeb0381}, // nonzero seeds
+        {30,sop(2,107,107,130)}, {31,0xbf04046b}, // step and dynamic bound
+        {32,sop(2,5,5,129)}, {36,sop(2,5,5,129)}, // stale SCC
+        {33,0xbf85fffa}, {37,0xbf85fff7}, {37,0xbf85fff5}, // conflicting entries
+        {29,sop(2,4,4,129)}, {29,0xbf8cc07f}, {32,0x06000ef2}}) {
+        auto bad = pair;
+        bad[index] = word;
+        reject(bad,9);
+    }
+    auto bad = pair;
+    bad[27] = 0xbe8403ff;
+    bad.insert(bad.begin()+28,0x7fffffffu); // first signed increment would overflow
+    ++bad[26];
+    reject(bad,9);
+    bad = pair;
+    bad.insert(bad.begin()+38,0x7e000205); // scratch escapes the outer latch
+    ++bad[26];
+    reject(bad,9);
+    bad = pair;
+    bad.insert(bad.begin()+6,{0xf4200b00,0xfa000010});
+    reject(bad,9); // unretired scalar load
+
     for (auto [index,word] : std::initializer_list<std::pair<unsigned,uint32_t>>{
         {24,0xbefe040a},{25,0x7da40284},{25,0x7da40006},{25,0x7c020080},
         {26,0xbf880001},{26,0xbf860002},{26,0xbf840002},{26,0xbf800000},

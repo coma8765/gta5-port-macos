@@ -28,9 +28,11 @@ struct PixelMaskLoop {
     // Scalar-only control inside the work set must terminate even with
     // empty EXEC. Require properly nested post-tests with fresh zero seeds,
     // one increment outside any child, and no SCC writes after the test.
-    bool counted(const Program& program, const Inst& edge) {
+    static bool counted(std::vector<PixelLoop>& nested, const Program& program,
+                        const Inst& edge, unsigned minimum) {
         const unsigned first = edge.branchTarget, last = edge.programCounter;
-        if (first <= gate || first >= last || edge.wordCount != 1 || nested.size() >= 2) return false;
+        if (first < minimum || first >= last || edge.wordCount != 1 || nested.size() >= 2 ||
+            edge.family != F::SOPP || !edge.unsupportedReason.empty()) return false;
         for (const auto& child : nested) if (first >= child.entry) return false;
         PixelLoop range;
         range.entry = first;
@@ -41,6 +43,7 @@ struct PixelMaskLoop {
         for (const auto& i : program.instructions) {
             if (i.programCounter < first || i.programCounter >= last) continue;
             if (i.destination.kind == K::VectorRegister) {
+                if (i.destination.reg >= range.writes.size()) return false;
                 range.writes.set(i.destination.reg);
                 continue;
             }
@@ -71,6 +74,37 @@ struct PixelMaskLoop {
         if (!step || step->programCounter >= test->programCounter) return false;
         nested.push_back(range);
         return true;
+    }
+
+    // In the retained arm EXEC stays fixed. Admit exactly two nested
+    // post-tests, with no waits or other control inside either range.
+    // Beginning the outer range invalidates every scalar written inside,
+    // so the inner zero seed must be supplied anew on every outer trip.
+    static bool retained_pair(std::vector<PixelLoop>& nested, const Program& program,
+                              unsigned first, unsigned last) {
+        for (const auto& i : program.instructions) {
+            const auto pc = i.programCounter;
+            if (pc < first || pc > last) continue;
+            if (i.op == O::SCbranchScc1) {
+                if (!counted(nested,program,i,first)) return false;
+            } else if (!retained_effect(i) || i.op == O::SWaitcnt) return false;
+        }
+        return nested.size() == 2 && nested.back().entry == first && nested.back().latch == last;
+    }
+
+    static bool lower_counted(std::vector<PixelLoop>& nested, unsigned pc, PixelPredicates& pred,
+                              PixelInputs& inputs, ScalarMemory& sm, std::string& body, auto require) {
+        for (auto& range : nested) {
+            if (pc == range.entry) {
+                require(pred.literals[range.counter] == "0u");
+                range.begin(pred,inputs,sm,body,require);
+            }
+            if (pc == range.latch) {
+                range.branch(pc,pred,inputs,sm,body,require);
+                return true;
+            }
+        }
+        return false;
     }
 
     bool match(const Program& program, unsigned start, unsigned end, const PixelPredicates& pred) {
@@ -164,7 +198,7 @@ struct PixelMaskLoop {
             }
             case O::SCmpLtI32: break;
             case O::SCbranchScc1:
-                if (split || compared || !counted(program,i)) return false;
+                if (split || compared || !counted(nested,program,i,gate+4)) return false;
                 break;
             case O::VCmpGtF32: case O::VCmpLtF32:
                 if (i.family != F::VOPC || i.destination.kind != K::VccLo) return false;
@@ -225,16 +259,7 @@ struct PixelMaskLoop {
     bool lower(const Inst& i, PixelPredicates& pred, PixelInputs& inputs, ScalarMemory& sm,
                std::string& body, auto read, auto require) {
         const auto pc = i.programCounter;
-        for (auto& range : nested) {
-            if (pc == range.entry) {
-                require(pred.literals[range.counter] == "0u");
-                range.begin(pred,inputs,sm,body,require);
-            }
-            if (pc == range.latch) {
-                range.branch(pc,pred,inputs,sm,body,require);
-                return true;
-            }
-        }
+        if (lower_counted(nested,pc,pred,inputs,sm,body,require)) return true;
         if (pc < gate) return i.op != O::VMovB32;
         if (pc == gate) {
             // At the limit VCC = ~EXEC. VCCZ can go either way, but
