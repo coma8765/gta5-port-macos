@@ -118,22 +118,27 @@ struct VertexVccRead {
                i.rawWords[1] == 0xfa000004u;
     }
 
-    // Only the first instruction after the nested DWORD and its LGKM drain.
+    // Two adjacent fields after the nested DWORD and its LGKM drain.
     // No load intervenes between the outer payload and this conditional read.
     bool nested_field(const ShaderRecompiler::RdnaInstruction& i, const ScalarMemory& sm) const {
         using namespace ShaderRecompiler;
         using K = RdnaOperandKind;
-        constexpr unsigned field = (12u << 16) | 14u;
-        if (i.programCounter != start+52 || payload < 0 || data != 4 ||
+        using E = ScalarOffset;
+        const bool low = i.destination.kind == K::VccLo;
+        const unsigned field = low ? (1u << 16) | 26u : (12u << 16) | 14u;
+        if (i.programCounter != start+(low ? 60 : 52) || payload < 0 || data != 4 ||
             i.op != RdnaOpcode::SBfeU32 || i.family != RdnaInstructionFamily::SOP2 ||
             i.wordCount != 2 || i.sourceCount != 2 ||
-            i.rawWords[0] != 0x9385ff04u || i.rawWords[1] != field ||
+            i.rawWords[0] != (low ? 0x93eaff04u : 0x9385ff04u) || i.rawWords[1] != field ||
             i.source0.kind != K::ScalarRegister || i.source0.reg != data ||
             i.source1.kind != K::LiteralConstant || i.source1.value != field ||
-            i.destination.kind != K::ScalarRegister || i.destination.reg != data+1) return false;
-        const auto x = sm.value(data);
-        return x.terms.size() == 1 && x.terms[0].op == ScalarOffset::loaded &&
-               x.terms[0].value == unsigned(payload)+1 && x.terms[0].word == 0;
+            (!low && (i.destination.kind != K::ScalarRegister || i.destination.reg != data+1))) return false;
+        const E raw{{{E::loaded,unsigned(payload)+1,0}}};
+        if (sm.value(data) != raw) return false;
+        // Two vector moves could also fill the first eight bytes. Require
+        // the live s5 extraction from this very same retired read.
+        return !low || sm.value(data+1) == E::combine(E::bit_and,
+            E::combine(E::shr,raw,{{{E::literal,14}}}),{{{E::literal,4095}}});
     }
 
     // Ordered x > +0 iff the unsigned bits lie in [1, +inf]. Outside

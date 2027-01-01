@@ -16,6 +16,7 @@ USE = [0x7e0a0204, 0x7e100207]
 BASE = [0xf4000d0f, 0xfa000000, LOAD_WAIT]  # s[30:31]+0
 RAW = [0xf400010f, 0xfa000004, LOAD_WAIT]   # s[30:31]+4 into s4
 FIELD = [0x9385ff04, 0x000c000e]  # s5 = s4[25:14], unsigned
+LOW = [0x93eaff04, 0x0001001a]  # VCC_LO = s4[26], unsigned
 VOTES = [GT[0], 0x86860005, GT[0], 0x86868406, GT[0], 0x86868607]
 
 
@@ -130,12 +131,54 @@ static_assert(run(0x7fc00000u, 0x80000000u, 1, 3, 42));
             self.lower(BASE + nested(RAW + [other, field]), 'SBfeU32')
         self.lower(BASE + nested(RAW + [op+0x800000, field]), 'SBfeI32')
         self.lower(BASE + nested(RAW + [0x93858004]), 'SBfeU32')  # inline instead of literal
-        self.lower(BASE + nested(RAW + FIELD + [0x93eaff04, 0x1001a]), 'SBfeU32')
         for prefix in ([], RAW[:2], RAW + [0x7e0a0204], RAW + FIELD):
             self.lower(BASE + nested(prefix + FIELD), 'SBfeU32')
         self.lower(BASE + nested(RAW + [mov(4, 129)] + FIELD), 'SMovB32')
         self.lower(nested(RAW + FIELD), 'SLoadDword')
         self.lower(BASE + nested(RAW, FIELD), 'SBfeU32')
+
+    def test_nested_vcc_low(self):
+        active = RAW + FIELD + LOW
+        # Bypass sees the original (false) inner vote. The active arm can
+        # still consume both results, even when their zero tests disagree.
+        bypass = [0x7e0a0283, 0xbf860001, 0x7e0a0284]
+        cases = ((0, 0), (1 << 26, 1), (0xfbffffff, 0), (0xffffffff, 1))
+        self.check_nested_join(self.lower(BASE + nested(active + [0x7e0a026a], bypass)), 3, cases)
+        alternate = [0x87ea047e, 0xbf860001, 0x7e0a0283]
+        first = ((1 << 26, 0), (0xfbffffff, 4095), (0xffffffff, 4095))
+        self.check_nested_join(self.lower(BASE + nested(active + [0x7e0a0205], alternate)), 41, first)
+        # Observe the shared lowering's last SCC outside the guarded arm.
+        stage = self.lower(active + [0x85068182, 0x7e0a026a, 0x7e100206])
+        self.assertRegex(stage, r'uint (r\d+) = \(b22\[0\] >> 26u\) & 1u;\s+'
+                                r'uint r\d+ = \(\1 != 0u\) \? 2u : 1u;')
+
+    def test_nested_vcc_low_scope(self):
+        active = RAW + FIELD + LOW
+        self.lower(BASE + nested(active + [0x7e0a026b]), 'VMovB32')
+        self.lower(BASE + nested(active + vertex.SELECT), 'VCndmaskB32')
+        for reg in (4, 5, 106, 107):
+            use = [0x7e0a0200 | reg]
+            self.lower(BASE + nested(active, use), 'VMovB32')
+            self.lower(BASE + nested(active) + use, 'VMovB32')
+        self.lower(BASE + nested(active) + vertex.SELECT, 'VCndmaskB32')
+        self.lower([0xbf068080] + BASE + nested(active) + [0xbf840001, 0x7e0a0283], 'SCbranchScc0')
+
+    def test_nested_vcc_low_rejections(self):
+        op, field = LOW
+        prefix = RAW + FIELD
+        for literal in (26, field-1, field+1, field | 32, 2 << 16 | 26,
+                        7 << 16 | 26, field | 0x80000000):
+            self.lower(BASE + nested(prefix + [op, literal]), 'SBfeU32')
+        for other in (op+1, op+0x10000, FIELD[0]):
+            self.lower(BASE + nested(prefix + [other, field]), 'SBfeU32')
+        self.lower(BASE + nested(prefix + [op+0x800000, field]), 'SBfeI32')
+        self.lower(BASE + nested(prefix + [0x93ea8004]), 'SBfeU32')
+        for before in (RAW[:2], RAW, RAW + [0x7e0a0281, 0x7e100282], prefix + LOW):
+            self.lower(BASE + nested(before + LOW), 'SBfeU32')
+        for reg in (4, 5, 106, 107):
+            self.lower(BASE + nested(prefix + [mov(reg, 129)] + LOW), 'SMovB32')
+        self.lower(BASE + nested(prefix, LOW), 'SBfeU32')
+        self.lower(nested(prefix + LOW), 'SLoadDword')
 
     def test_nested_word_rejections(self):
         arm = nested(RAW)
