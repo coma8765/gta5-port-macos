@@ -58,7 +58,8 @@ void host_input() {
         check(pad.dispatch(services::pad_open_nid, memory, {.rdi = services::ScopedUser::initial_user}) == 1);
     };
     auto sample = [&](std::string_view nid, uint32_t buttons, uint8_t left_y, bool host = true) {
-        check(pad.dispatch(nid, memory, {.rdi = 1, .rsi = 8, .rdx = 1}) == (nid == read ? 1u : 0u));
+        const auto result = pad.dispatch(nid, memory, {.rdi = 1, .rsi = 8, .rdx = 1});
+        check(result == (nid == read ? 1u : 0u));
         const auto data = memory.bytes.data() + 8;
         uint32_t observed{};
         uint64_t timestamp{};
@@ -66,6 +67,7 @@ void host_input() {
         std::memcpy(&timestamp, data + 80, sizeof(timestamp));
         check(observed == buttons && data[5] == left_y && data[76] == 1 && data[104] == 1);
         check((timestamp != 0) == host);
+        return result;
     };
 
     struct TestWindow final : runtime::live_profile::Window {
@@ -108,10 +110,10 @@ void host_input() {
     // acknowledges one sample even if no new surface has retired.
     runtime::live_profile::MenuProbe probe;
     check(probe.parse("2,5,8"));
-    start([&] { return window_pad_input(probe.buttons()); });
+    start({});
+    probe.start(pad, 1);
     auto poll = [&](std::string_view nid, uint32_t buttons, uint8_t left_y) {
-        sample(nid, buttons, left_y, false);
-        probe.delivered();
+        probe.observe_read(pad, 1, nid, sample(nid, buttons, left_y, false));
     };
     auto evidence = [&] {
         std::ostringstream report;
@@ -119,30 +121,39 @@ void host_input() {
         return report.str();
     };
     poll(read, 0, 128);
-    check(probe.select(2));
+    check(probe.select(2, [] {}));
     const auto empty = evidence();
     check(empty == R"("menu_deliveries":0,"menu_events":[])");
-    check(pad.dispatch(state, memory, {.rdi = 2, .rsi = 8}) == 0x80920003);
+    const auto disconnected = pad.dispatch(state, memory, {.rdi = 2, .rsi = 8});
+    check(disconnected == 0x80920003);
+    probe.observe_read(pad, 2, state, disconnected);
     check(evidence() == empty);
     memory.writable = false;
-    check(pad.dispatch(state, memory, {.rdi = 1, .rsi = 8}) == 0x80920001);
+    const auto unwritable = pad.dispatch(state, memory, {.rdi = 1, .rsi = 8});
+    check(unwritable == 0x80920001);
+    probe.observe_read(pad, 1, state, unwritable);
     memory.writable = true;
     check(evidence() == empty);
-    check(!probe.select(3));
+    check(!probe.select(3, [] {}));
     poll(state, 0x40, 255);
     check(evidence() == R"("menu_deliveries":1,"menu_events":[{"event":"press","button":"down","surface":3}])");
+    rejects("pad_output_unwritable", [&] { pad.dispatch(read, memory, {.rdi = 1, .rdx = 1}); });
+    check(probe.deliveries == 1);
     poll(read, 0, 128);
     const auto down = evidence();
-    check(!probe.select(4));
+    check(!probe.select(4, [] {}));
     poll(state, 0, 128);
     check(evidence() == down);
-    check(probe.deliveries == 2 && probe.select(5));
+    check(probe.deliveries == 2 && probe.select(5, [] {}));
     rejects("pad_output_unwritable", [&] { pad.dispatch(read, memory, {.rdi = 1, .rsi = 0, .rdx = 1}); });
     check(evidence() == down);
     poll(read, 0x4000, 128);
-    check(!probe.select(7));
+    auto failed = pad.dispatch(state, memory, {.rdi = 1});
+    probe.observe_read(pad, 1, state, failed);
+    check(failed == 0x80920001 && probe.deliveries == 3);
+    check(!probe.select(7, [] {}));
     poll(state, 0, 128);
-    check(probe.select(8) && probe.complete() && probe.deliveries == 4);
+    check(probe.select(8, [] {}) && probe.complete() && probe.deliveries == 4);
     check(evidence() == R"("menu_deliveries":4,"menu_events":[)"
                         R"({"event":"press","button":"down","surface":3},)"
                         R"({"event":"release","button":"down","surface":3},)"

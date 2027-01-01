@@ -277,7 +277,11 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         add_test(NAME runtime.native_checkpoint_graphics COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/native_checkpoint.py" "${CMAKE_BINARY_DIR}"
             "$<TARGET_FILE:scoped_validation_fixture>" "$<TARGET_FILE:gpu_replay>")
-        set_tests_properties(runtime.native_checkpoint_graphics PROPERTIES RUN_SERIAL TRUE TIMEOUT 540)
+        add_test(NAME runtime.native_checkpoint_menu COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/runtime/native_checkpoint_iteration.py"
+            "${PROJECT_SOURCE_DIR}" "${CMAKE_BINARY_DIR}" menu)
+        set_tests_properties(runtime.native_checkpoint_graphics runtime.native_checkpoint_menu
+            PROPERTIES RUN_SERIAL TRUE TIMEOUT 540)
     endif()
     if(TARGET native_owner_test)
         # Reuse the generated owner and its checked gap. Do not race the

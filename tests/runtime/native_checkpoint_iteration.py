@@ -1,4 +1,4 @@
-"""Generated developer loop. Run with python3 -B SCRIPT SOURCE_DIR RELEASE_BUILD_DIR early|late."""
+"""Generated developer loop. Run with python3 -B SCRIPT SOURCE_DIR RELEASE_BUILD_DIR early|late|menu."""
 import hashlib
 import json
 import math
@@ -14,6 +14,7 @@ from time import perf_counter_ns
 
 def main(source, build, placement):
     trigger = {'early': ['--checkpoint-after-calls', '6'],
+               'menu': ['--checkpoint-after-submission', '1'],
                'late': ['--checkpoint-after-submission', '1']}[placement]
     env = {k: v for k, v in os.environ.items() if not k.startswith(('PS5_', 'DYLD_'))}
     env['PS5_FEX_TIMING'] = '1'
@@ -28,11 +29,16 @@ def main(source, build, placement):
                 'worker_calls', 'graphics_submission', 'mapped_bytes', 'command_words',
                 'shader_calls', 'agc_version')
 
-        def launch(mode):
+        def launch(mode, *, probe=False, reverse=False, reason='unresolved_call'):
             args = {'warm': [], 'cold': [],
                     'save': ['--native-checkpoint', '--checkpoint-save', state,
                              *trigger],
                     'load': ['--native-checkpoint', '--checkpoint-load', state]}[mode]
+            if probe:
+                menu = ['--menu-probe-flips', '1,2,3']
+                args = menu + args if reverse else args + menu
+                if reason == 'checkpoint_incompatible':
+                    args += ['--scoped-seconds', '120']
             start = perf_counter_ns()
             p = subprocess.run(command + args, env=env, capture_output=True, text=True, timeout=180)
             wall = (perf_counter_ns() - start) / 1e6
@@ -41,16 +47,25 @@ def main(source, build, placement):
             prebuild, = [json.loads(s.split(' ', 1)[1]) for s in log.splitlines() if s.startswith('ARM_PREBUILD ')]
             assert mode == 'warm' or prebuild['cache_hit'], prebuild
             info = json.loads(p.stdout)
-            assert info['reason'] == 'unresolved_call' and info['nid'] == 'BBBBBBBBBBB', info
+            if probe:
+                assert info['menu_restored_flips'] == info['menu_fresh_surfaces'] == info['menu_captures'] == 0
+                assert not info['menu_events'] and not info['menu_deliveries']
+                assert list(directory.iterdir()) == [stale] and stale.read_bytes() == b'old'
+            assert info['reason'] == reason, info
+            if reason != 'unresolved_call':
+                assert 'checkpoint_load_ms=' not in log and not info['executed'], info
+                return
+            assert info['nid'] == 'BBBBBBBBBBB', info
             assert info['retired_submissions'] == info['retired_releases'] == info['shader_calls'] == 2
             assert info['workers_started'] == info['workers_exited'] == 1 and info['mapped_bytes'] == 16384
             val, = [json.loads(s) for s in log.splitlines() if s.startswith('{"type":"runtime_validation"')]
             record = {'mode': mode, 'wall_ms': wall, 'prebuild_ms': prebuild['total_ms']}
-            if args:
+            if mode in ('save', 'load'):
                 assert 'checkpoint_arm_admitted=1 fex_reference_paths=' in log, log[-1500:]
-                row, = re.findall(r'checkpoint_' + mode + r'_ms=(\d+) calls=(\d+) events=(\d+)', log)
-                record['transfer_ms'], record['calls'], record['events'] = map(int, row)
-            if mode == 'load' and placement == 'late':
+                row, = re.findall(r'checkpoint_' + mode + r'_ms=(\d+) calls=(\d+) events=(\d+) flips=(\d+)', log)
+                record['transfer_ms'], record['calls'], record['events'], record['flips'] = map(int, row)
+                assert record['flips'] == 0
+            if mode == 'load' and placement in ('late', 'menu'):
                 assert any(w['origin'] == 'restored' and w['dispatches'] > 0
                            for w in val['worker_lifecycle'] if w['generation'] > 1)
             return record, {k: info[k] for k in keys}, val
@@ -60,6 +75,28 @@ def main(source, build, placement):
         assert continued == evidence and saved['history'] == full['history'] and saved['current'] == full['current']
         suffix = [c for c in full['history'] if c['event'] > save['events']]
         assert 0 < len(suffix) < len(full['history']) and 0 < save['calls'] < evidence['service_count']
+        if placement == 'menu':
+            # This guest retires releases only. Old files must never turn its
+            # terminal import into input or fresh surface evidence.
+            directory = Path(tmp) / 'readback'
+            directory.mkdir()
+            stale = directory / 'flip-1.ppm'
+            stale.write_bytes(b'old')
+            env['PS5_SCOPED_READBACK_DIR'] = str(directory)
+            runs = []
+            for mode, reverse in [('cold', False), ('load', False), ('load', True)]:
+                record, stop, val = launch(mode, probe=True, reverse=reverse)
+                assert stop == evidence and val['current'] == full['current']
+                assert val['history'] == (suffix if mode == 'load' else full['history'])
+                if mode == 'load':
+                    assert all(record[k] == save[k] for k in ('calls', 'events'))
+                runs.append(record)
+            print(json.dumps(dict(save=save, probes=runs, stop=evidence)))
+            launch('load', probe=True, reason='checkpoint_incompatible')
+            # Only the generated archive in the private temporary directory.
+            state.chmod(0o644)
+            launch('load', probe=True, reverse=True, reason='checkpoint_invalid')
+            return
         history = json.dumps([full['history'], full['current']], sort_keys=True).encode()
         samples = []
         for pair in range(4):

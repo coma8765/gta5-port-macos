@@ -194,7 +194,10 @@ struct Progress {
         if (source_unchanged) std::cout << std::boolalpha << R"("source_unchanged":)" << *source_unchanged << ',';
         if (menu.enabled()) {
             menu.print_input(std::cout);
-            std::cout << R"(,"automatic_dispatches":)" << menu.automatic_dispatches
+            std::cout << R"(,"menu_restored_flips":)" << menu.restored_flips
+                      << R"(,"menu_fresh_surfaces":)" << menu.fresh_surfaces
+                      << R"(,"menu_captures":)" << menu.captures
+                      << R"(,"automatic_dispatches":)" << menu.automatic_dispatches
                       << R"(,"automatic_flips":)" << menu.automatic_flips
                       << R"(,"chain_dispatches":)" << menu.chain_dispatches
                       << R"(,"feedback_dispatches":)" << indexed_audit.feedback_dispatches
@@ -284,7 +287,6 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
     // Leave the pad unbound while the archive is being validated.
     if (host && !options.enabled()) pad.bind(host->pad_source());
     auto& menu = progress.menu;
-    if (menu.enabled()) pad.bind([&] { return window_pad_input(menu.buttons()); });
     services::ScopedUser users;
     services::ScopedWeb web;
     services::ScopedNetwork network;
@@ -543,13 +545,16 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         launch_timing.flip();
         batch_flip(flip.argument, ticks);
         session.begin_scoped_flip_interval(options.flip_watchdog);
-        if (menu.enabled() && !menu.select(video.retired_surface_sequence(flip.index))) return;
-        output_scoped_flip(engine, video, flip.handle, flip.index, readback,
-            host && !host->closed && !interrupted, [&](uint32_t width, uint32_t height, auto&& rgba) {
-                const auto sample = frames.flip(engine_time);
-                host->present(make_window_frame(width, height, rgba), ++window_sequence,
-                              sample.guest_us, flip.gpu_us, sample.runtime_us);
-            });
+        auto output = [&] {
+            output_scoped_flip(engine, video, flip.handle, flip.index, readback,
+                host && !host->closed && !interrupted, [&](uint32_t width, uint32_t height, auto&& rgba) {
+                    const auto sample = frames.flip(engine_time);
+                    host->present(make_window_frame(width, height, rgba), ++window_sequence,
+                                  sample.guest_us, flip.gpu_us, sample.runtime_us);
+                });
+        };
+        if (menu.enabled()) menu.select(video.retired_surface_sequence(flip.index), output);
+        else output();
     };
     const auto clock_ticks = [&] {
         const auto elapsed = services::GuestClock::steady_now().time_since_epoch();
@@ -745,7 +750,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         std::cerr << (load ? "checkpoint_load_ms=" : "checkpoint_save_ms=")
                   << std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - start).count()
-                  << " calls=" << progress.calls << " events=" << progress.events << '\n';
+                  << " calls=" << progress.calls << " events=" << progress.events
+                  << " flips=" << video.retired_flips() << '\n';
     };
     // Native admission examines the fresh loader image, before restoring
     // the execution marker or allowing any guest instruction.
@@ -760,6 +766,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
             throw std::runtime_error("checkpoint_trigger_passed");
         if (options.interactive_resume(host != nullptr)) pad.bind(host->resume_pad_source());
     }
+    if (menu.enabled()) menu.start(pad, video.retired_flips());
     if (options.load) callback_profile = CallbackProfile::open(progress.retired_submissions, true);
     auto* probe = callback_profile.get();
     if (probe) {
@@ -2222,9 +2229,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
               std::bit_cast<uint64_t>(bytes) == progress.caller, "changed_scoped_return");
         engine.set_rax(thread, value);
         registry.commit();
-        if (menu.enabled() && b.required.module == "libScePad.prx" && pad.connected(uint32_t(regs.rdi)) &&
-            ((nid == services::pad_read_nid && value == 1) ||
-             (nid == services::scoped_pad_nids[1] && value == 0))) menu.delivered();
+        if (menu.enabled() && b.required.module == "libScePad.prx")
+            menu.observe_read(pad, uint32_t(regs.rdi), nid, value);
         if (validation) validation->returned(value);
         if (comparisons) comparisons->observe(progress.indexed_flips + progress.chain_flips, thread,
                                               progress.caller, nid, regs, value);
@@ -2271,6 +2277,8 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         return hash.finish();
     };
     try {
+        if (!options.valid_menu_probe() || (options.menu.enabled() && host))
+            throw std::runtime_error("invalid_menu_probe");
         if (options.menu.enabled()) {
             const char* dir = std::getenv("PS5_SCOPED_READBACK_DIR");
             const char* changes = std::getenv("PS5_SCOPED_READBACK_CHANGES");

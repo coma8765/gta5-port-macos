@@ -93,7 +93,13 @@ void menu_probe() {
         for (auto& flag : flags) argv.push_back(flag.data());
         Checkpoints options;
         check(options.parse(static_cast<int>(argv.size()), argv.data()) == valid, "menu probe options");
-        if (valid) check(options.menu.enabled() && !options.enabled(), "menu probe selected checkpoint mode");
+        if (valid) {
+            check(options.menu.enabled() && options.headless_only(), "menu must be headless");
+            if (options.enabled())
+                check(options.load && options.native_launch_allowed(true, false) &&
+                      !options.native_launch_allowed(true, true) && !options.native_launch_allowed(false, false),
+                      "menu restore requires headless Automatic");
+        }
         return options.menu;
     };
     constexpr auto flag = "--menu-probe-flips";
@@ -106,26 +112,64 @@ void menu_probe() {
     parse({flag, "1,2,3", "--checkpoint-save", "file", "--checkpoint-after-init"}, false);
     parse({flag, "1,2,3", "--stop-after-first-submission"}, false);
 
+    const std::vector<std::string> load{"--native-checkpoint", "--checkpoint-load", "state"};
+    auto both_orders = [&](std::vector<std::string> extra, bool valid) {
+        auto flags = load;
+        flags.insert(flags.end(), extra.begin(), extra.end());
+        const std::vector<std::string> menu{flag, "6,7,8"};
+        flags.insert(flags.end(), menu.begin(), menu.end());
+        parse(flags, valid);
+        std::rotate(flags.begin(), flags.end() - menu.size(), flags.end());
+        parse(flags, valid);
+    };
+    both_orders({}, true);
+    for (const auto& other : std::vector<std::vector<std::string>>{
+            {"--checkpoint-save", "next", "--checkpoint-after-init"}, {"--checkpoint-observe-from", "1"},
+            {"--capture-submission", "file"}, {"--gpu-capture-dir", "dir"}, {"--stop-after-first-submission"},
+            {"--skip-draw-flips", "2"}, {"--capture-next-submission", "file", "--step-events", "1"},
+            {"--native-arm64"}, {"--extended-mappings"}, {"--large-mappings"}, {"--shader-library", "dir"},
+            {"--guest-clock-divisor", "2"}, {"--stop-after-checkpoint"}, {flag, "7,8,9"}})
+        both_orders(other, false);
+    for (auto schedule : {"4,6,7", "5,6,7"}) {
+        auto stale = parse({flag, schedule, "--native-checkpoint", "--checkpoint-load", "state"}, true);
+        services::ScopedPad pad;
+        try {
+            stale.start(pad, 5);
+            throw std::logic_error("accepted passed milestone");
+        } catch (const std::runtime_error& error) {
+            check(std::string_view(error.what()) == "menu_probe_target_passed" && !stale.buttons() &&
+                  !stale.fresh_surfaces && !stale.deliveries, "wrong passed milestone failure");
+        }
+    }
+
     auto probe = parse({flag, "2,5,8", "--shader-library", "library", "--validate-runtime", "--extended-mappings"}, true);
     auto reject = [](MenuProbe copy, uint64_t id, std::string_view reason) {
-        try { copy.select(id); }
+        try { copy.select(id, [] {}); }
         catch (const std::runtime_error& e) { check(e.what() == reason, "wrong menu probe failure"); return; }
         throw std::runtime_error("missing menu probe failure");
     };
     probe.delivered();
-    check(!probe.select(1) && !probe.buttons() && !probe.deliveries, "input before menu");
+    check(!probe.select(1, [] {}) && !probe.buttons() && !probe.deliveries, "input before menu");
     reject(probe, 3, "menu_probe_missing_surface");
+    auto collision = probe;
+    try {
+        collision.select(2, [] { throw std::runtime_error("capture_create_failed"); });
+        throw std::logic_error("ignored readback collision");
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()) == "capture_create_failed" && !collision.captures &&
+              !collision.buttons(), "collision armed menu input");
+    }
     for (auto [id, button] : {std::pair{2u, 0x40u}, std::pair{5u, 0x4000u}}) {
-        check(probe.select(id) && probe.buttons() == button, "missing press");
+        check(probe.select(id, [] {}) && probe.buttons() == button, "missing press");
         reject(probe, id + 3, "menu_probe_missing_input");
         probe.delivered();
         check(!probe.buttons(), "missing release");
         reject(probe, id + 3, "menu_probe_missing_input");
         probe.delivered();
         probe.delivered();
-        check(!probe.buttons() && !probe.select(id + 1) && !probe.complete(), "early input");
+        check(!probe.buttons() && !probe.select(id + 1, [] {}) && !probe.complete(), "early input");
     }
-    check(probe.select(8) && probe.complete() && probe.deliveries == 4, "incomplete menu probe");
+    check(probe.select(8, [] {}) && probe.complete() && probe.deliveries == 4, "incomplete menu probe");
 }
 
 void guest_clock_options() {

@@ -106,6 +106,53 @@ or `checkpoint_pending_qsort`, choose a boundary after the operation
 finishes. A checkpoint can contain guest memory. Keep archives and raw
 diagnostics outside Git and follow the [reporting guidance](../SECURITY.md).
 
+### Run a headless menu probe after restore
+
+Read `flips=N` from the save record. Choose three **absolute** VideoOut
+milestones with `N < A < B < C`. Blank flips occupy sequence numbers but
+cannot supply an image. Use a fresh private output directory for each run.
+For example, with a default-timeout archive saved at flip 5, run from the
+repository root with `SOURCE`, `STATE` and `PRIVATE` set locally.
+
+```sh
+frames=$(mktemp -d "${PRIVATE:?}/probe.XXXXXX") || exit 1
+PS5_SCOPED_READBACK_DIR="$frames" PS5_SCOPED_READBACK_CHANGES=0 \
+  python3 -B tools/arm_prebuild.py --build-dir build --source "${SOURCE:?}" \
+  --launch --auto --native-checkpoint --checkpoint-load "${STATE:?}" \
+  --menu-probe-flips 6,7,8
+```
+
+Keep the same verified worker and timeout. A passed first target fails with
+`menu_probe_target_passed` before the guest steps. The probe cannot run in a
+window or alongside a save, observation, submission step, draw skip or GPU
+capture. The script lives only in the new host session.
+
+Input starts neutral. After publishing A, the next two successful connected
+`scePadRead` or `scePadReadState` samples deliver Down and its release.
+B arms Cross and its release. Failed reads consume neither. Allow enough
+flips for both samples before each following target. Missing a required
+surface or release fails the probe.
+
+Compare an uninterrupted launch (omit the checkpoint flags) at the same
+targets. Check `menu_restored_flips`, `menu_fresh_surfaces` and
+`menu_captures` separately from the four `menu_events`. Compare the three
+new `flip-N.ppm` files and their JSON sidecars. Existing files cannot be
+overwritten. Even `menu_probe_complete` requires independent image review
+to establish a menu response.
+
+The [native iteration test](../../tests/runtime/native_checkpoint_iteration.py)
+uses a release-only guest to check the verified restore, skipped prefix and
+absence of fresh frames. The [video test](../../tests/runtime/scoped_video.cpp)
+compares input-dependent pixels and events across a generated VideoOut and
+pad archive at flip 5. Run both with the parser and input controls.
+
+```sh
+cmake --build build --parallel 4 --target ps5_live ps5run ps5_native_text \
+  scoped_validation_fixture scoped_entry_test scoped_video_test pad_test
+ctest --test-dir build --no-tests=error --output-on-failure \
+  -R '^(runtime[.](native_checkpoint_menu|scoped_entry|scoped_video)|services[.]pad)$'
+```
+
 ### Diagnose a native allocation refusal
 
 For `checkpoint_native_allocation`, stderr reports a fixed `cause` without

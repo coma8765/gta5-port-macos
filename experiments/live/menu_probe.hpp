@@ -1,5 +1,8 @@
 #pragma once
 
+#include "services/scoped_pad.hpp"
+#include "window.hpp"
+
 #include <array>
 #include <charconv>
 #include <cstdint>
@@ -18,7 +21,7 @@ struct MenuProbe {
     static constexpr std::array<Button, 2> script{{{0x40, "down"}, {0x4000, "cross"}}};
 
     std::array<uint64_t, 3> targets{};
-    uint64_t sequence{};
+    uint64_t restored_flips{}, sequence{}, fresh_surfaces{};
     std::array<uint64_t, 2 * script.size()> delivery_surfaces{};
     uint64_t automatic_dispatches{}, automatic_flips{}, chain_dispatches{};
     unsigned captures{}, deliveries{};
@@ -42,11 +45,22 @@ struct MenuProbe {
         return false;
     }
 
-    bool select(uint64_t retired) {
+    // Bind only after archive verification. A blank retirement also occupies
+    // an absolute sequence number, even when there is no current surface.
+    void start(services::ScopedPad& pad, uint64_t restored) {
+        restored_flips = sequence = restored;
+        if (targets.front() <= restored) throw std::runtime_error("menu_probe_target_passed");
+        pad.bind([this] { return window_pad_input(buttons()); });
+    }
+
+    bool select(uint64_t retired, auto&& publish) {
+        if (retired <= sequence) throw std::runtime_error("menu_probe_stale_surface");
+        ++fresh_surfaces;
         sequence = retired;
         if (retired < targets.at(captures)) return false;
         if (retired != targets[captures]) throw std::runtime_error("menu_probe_missing_surface");
         if (deliveries != captures * 2) throw std::runtime_error("menu_probe_missing_input");
+        publish(); // A failed or colliding readback cannot arm input or complete the probe.
         ++captures;
         return true;
     }
@@ -57,6 +71,11 @@ struct MenuProbe {
 
     uint32_t buttons() const {
         return pending() && deliveries % 2 == 0 ? script[deliveries / 2].mask : 0;
+    }
+
+    void observe_read(const services::ScopedPad& pad, uint32_t handle, std::string_view nid, uint64_t result) {
+        if (pad.connected(handle) && ((nid == services::pad_read_nid && result == 1) ||
+            (nid == services::scoped_pad_nids[1] && result == 0))) delivered();
     }
 
     void delivered() {

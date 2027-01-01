@@ -108,6 +108,7 @@ public:
                 throw std::runtime_error("unowned_scoped_surface");
     }
 
+    uint64_t retired_flips() const { return flip_count; }
     uint64_t last_flip_ticks() const { return last_counter; }
     const auto& output_requests() const { return requests; }
     uint64_t retired_surface_sequence(uint32_t index) const {
