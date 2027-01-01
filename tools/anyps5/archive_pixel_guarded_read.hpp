@@ -100,6 +100,22 @@ struct PixelReadChoice {
         covered(i,keep,&request,pred,sm,stage,body,require);
     }
 
+    static bool before_drain(const ShaderRecompiler::RdnaInstruction& i) {
+        using namespace ShaderRecompiler;
+        using O = RdnaOpcode;
+        using F = RdnaInstructionFamily;
+        if (i.op == O::SWaitcnt)
+            return i.family == F::SOPP && i.wordCount == 1 && i.rawWords[0] == 0xbf8cc07fu;
+        if (i.destination.kind != RdnaOperandKind::VectorRegister ||
+            (i.family != F::VOP1 && i.family != F::VOP2 && i.family != F::VOP3)) return false;
+        switch (i.op) {
+        case O::VMulF32: case O::VMadF32: case O::VMacF32: case O::VRsqF32:
+        case O::VRcpF32: case O::VLogF32: case O::VExpF32: case O::VMed3F32:
+        case O::VFloorF32: return true;
+        default: return false;
+        }
+    }
+
     // check_complement verified both EXECZ targets and the saved quad.
     // A lane bit gates local uses only. It cannot decide a wave branch.
     // bind() requires the entire prefix on every draw, even on the bypass.
@@ -108,16 +124,18 @@ struct PixelReadChoice {
                   ScalarMemory& sm, const PixelStageBuilder& stage, std::string& body, auto require) {
         using namespace ShaderRecompiler;
         const auto& arm = pred.regions.front();
-        const auto* wait = FindInstructionAtProgramCounter(program,i.programCounter+8);
         require(i.family == RdnaInstructionFamily::SMEM && i.wordCount == 2 &&
                 i.dataDwordCount == 4 && i.source0.kind == RdnaOperandKind::ScalarRegister &&
                 i.destination.kind == RdnaOperandKind::ScalarRegister && (i.rawWords[1] >> 25) == 125 &&
-                waiting.empty() && sm.pending_words().none() && !arm.alternate &&
-                wait && wait->programCounter < arm.target && wait->op == RdnaOpcode::SWaitcnt &&
-                wait->rawWords[0] == 0xbf8cc07fu);
-        // The drain publishes literals, never descriptor definitions.
-        // alternate() forgets all four written words before the other arm.
-        covered(i,arm.condition,nullptr,pred,sm,stage,body,require);
+                waiting.empty() && sm.pending_words().none() && !arm.alternate);
+        if (pred.regions.size() == 1) {
+            const auto* wait = FindInstructionAtProgramCounter(program,i.programCounter+8);
+            require(wait && wait->programCounter < arm.target && wait->op == RdnaOpcode::SWaitcnt &&
+                    wait->rawWords[0] == 0xbf8cc07fu);
+        }
+        // In the nested arm before_drain checks each operation until the
+        // wait. overwrite records both owners so neither join keeps literals.
+        covered(i,pred.active_lanes(),nullptr,pred,sm,stage,body,require);
     }
 
     void validate(const PixelStageBuilder& stage, auto require) const {
