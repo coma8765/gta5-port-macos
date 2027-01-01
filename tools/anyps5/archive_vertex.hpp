@@ -608,8 +608,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 i.op == SBufferLoadDwordx2 && d.kind == K::VccLo;
             if (arm.waiting_pair)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
+            const bool target_compare = guards.size() == 1 && arm.target_read.compare(i,sm);
             check(local_save || local_product || local_increment || (i.op == SBranch && arm.alternate_end) ||
-                  private_compare || target_read || guarded_pair || scalar_arm || local_vcc ||
+                  private_compare || target_read || target_compare || guarded_pair || scalar_arm || local_vcc ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||

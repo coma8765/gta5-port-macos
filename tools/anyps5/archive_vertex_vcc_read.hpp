@@ -4,14 +4,16 @@
 namespace archive_graphics {
 // Preserve the exact retired word behind an explicit (SGPR > 0.0) mask.
 // A later pair copy may outlive both the source and its descriptor SGPRs.
-inline int vertex_gt_word(const ShaderRecompiler::RdnaInstruction& i, const ScalarMemory& sm) {
+inline int vertex_gt_word(const ShaderRecompiler::RdnaInstruction& i, const ScalarMemory& sm,
+                          unsigned word = 0) {
     using K = ShaderRecompiler::RdnaOperandKind;
     if (i.op != ShaderRecompiler::RdnaOpcode::VCmpGtF32 || i.wordCount != 2 ||
+        i.sourceCount != 2 || i.source1.kind != K::IntegerInlineConstant || i.source1.value != 0 ||
         i.rawWords[0] != 0x7c0900f9u || i.source0.kind != K::ScalarRegister ||
         i.destination.kind != K::ScalarRegister ||
         i.rawWords[1] != (0x86868000u | (i.destination.reg << 8) | i.source0.reg)) return -1;
     const auto x = sm.value(i.source0.reg);
-    if (x.terms.size() != 1 || x.terms[0].op != ScalarOffset::loaded || x.terms[0].word) return -1;
+    if (x.terms.size() != 1 || x.terms[0].op != ScalarOffset::loaded || x.terms[0].word != word) return -1;
     return int(x.terms[0].value);
 }
 
@@ -21,6 +23,17 @@ struct VertexVccRead {
     unsigned start{};
     int test = -1;
     unsigned descriptor{}, data{};
+    int payload = -1;
+
+    // Only the two private pairs killed by the outer join. Check the
+    // reaching load before predicate() overwrites the aliased upper pair.
+    bool compare(const ShaderRecompiler::RdnaInstruction& i, const ScalarMemory& sm) const {
+        if (payload < 0 || i.op != ShaderRecompiler::RdnaOpcode::VCmpGtF32) return false;
+        const unsigned dst = i.destination.reg;
+        if (dst != data && dst != data+2) return false;
+        const unsigned word = dst == data ? 2 : 3;
+        return i.source0.reg == data+word && vertex_gt_word(i,sm,word) == payload;
+    }
 
     bool accepts(const ShaderRecompiler::RdnaInstruction& i, unsigned join, auto require) {
         using namespace ShaderRecompiler;
@@ -51,7 +64,7 @@ struct VertexVccRead {
         return true;
     }
 
-    void validate(std::vector<Read>& reads, auto require) const {
+    void validate(std::vector<Read>& reads, auto require) {
         auto& r = reads.back();
         const auto& cmp = reads.at(test);
         if (r.raw) {
@@ -64,6 +77,7 @@ struct VertexVccRead {
             return;
         }
         require(r.parent == int(reads.size())-2 && !r.parent_word && r.offset+16 == cmp.offset);
+        payload = int(reads.size())-1;
         // Bind the previous 16 bytes only for VCCZ. On fallthrough reuse
         // the comparison itself. No snapshot of the skipped bytes is needed.
         // Ordered x > +0 iff the unsigned bits lie in [1, +inf]. Outside

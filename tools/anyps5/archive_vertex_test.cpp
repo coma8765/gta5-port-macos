@@ -346,6 +346,55 @@ void vcc_target_read() {
             bound.back().data.data() != (skip ? bytes(test) : bytes(payload)).data())
             throw std::runtime_error("wrong VCCZ bytes after rebind");
     }
+    // Compare the retired payload's Y into VCC, Z into s52:53 and W
+    // into s54:55. W aliases the high word of the pair it defines.
+    auto pairs = code;
+    constexpr Word gt = 0x7c0900f9, choose = 0xd5010005;
+    constexpr Word select_vcc = 261u | (264u << 9) | (106u << 18);
+    pairs.erase(pairs.begin()+32);
+    pairs.insert(pairs.begin()+32,{gt,0x86860035,gt,0x8686b436,gt,0x8686b637,
+                                   0x87ea347e,choose,select_vcc,0x87ea367e,choose,select_vcc});
+    pairs[25] = 0xbf820012;
+    const auto compared = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(pairs));
+    for (auto part : {"bool mask152 = (true) && (rdna_compare(b2[2], 0u, 4u));",
+                      "bool mask164 = (true) && (rdna_compare(b2[3], 0u, 4u));",
+                      "(mask152) ? inst : id", "(mask164) ? inst : r1",
+                      "(!(rdna_compare(b1[0], 0u, 4u))) ? r2 : r0"})
+        if (!compared.source.contains(part)) throw std::runtime_error(part);
+    test[0] = 0x3f800000u;
+    const auto skipped = archive_graphics::bind(compared.reads,users,std::span(memory).first(2));
+    if (skipped.size() != 3 || skipped.back().data.data() != bytes(test).data())
+        throw std::runtime_error("private comparison bound skipped payload");
+    test[0] = 0;
+    for (Word bits : {0u,0x80000000u,1u,0x3f800000u,0xbf800000u,0x7f800000u,
+                      0xff800000u,0x7fc00001u,0xff800001u}) {
+        payload[2] = bits;
+        payload[3] = bits ^ 0x80000000u;
+        const auto live = archive_graphics::bind(compared.reads,users,memory);
+        for (unsigned n : {2u,3u}) {
+            Word x;
+            std::memcpy(&x,live.back().data.data()+4*n,4);
+            if (x != payload[n] || compare_scalar_f32(ScalarCompare::src_gt_zero,x) !=
+                                   (std::bit_cast<float>(payload[n]) > 0.0f))
+                throw std::runtime_error("incorrect ordered payload compare");
+        }
+    }
+    reject(pairs,31,0x100); // payload still pending
+    reject(pairs,34,1u << 9); // nonzero threshold
+    reject(pairs,35,1); // wrong source component
+    reject(pairs,35,1u << 23); // lane input
+    reject(pairs,35,1u << 8); // unaligned pair
+    reject(pairs,35,4u << 8); // outside the private payload
+    for (unsigned bit = 16; bit < 32; ++bit) reject(pairs,37,1u << bit);
+    auto reversed = pairs;
+    std::swap_ranges(reversed.begin()+34,reversed.begin()+36,reversed.begin()+36);
+    reject(reversed,36,0); // W comparison already killed Z
+    for (Word src : {52u,54u}) {
+        auto escaped = pairs;
+        escaped.insert(escaped.begin()+44,0x87ea007eu | (src << 8));
+        reject(escaped,44,0); // neither mask reaches the common suffix
+    }
+
     memory[2].data = bytes(payload).first(15);
     missing(memory);
     test[0] = 1;
