@@ -531,6 +531,21 @@ class Snapshotter {
         if (z->front() & (1u << 29)) plane(5, 1024, 512, 32768);
     }
 
+    void record_array(const IndexedArrayUse& use) {
+        // The scanner visits every surviving register history consecutively
+        // for one root draw. The journal owns one binding per draw and slot.
+        // Offset zero also denotes nested packets, so it cannot identify a draw.
+        if (use.draw) {
+            for (auto it=result.arrays.rbegin(); it!=result.arrays.rend() && it->draw==use.draw; ++it) {
+                if (it->slot!=use.slot) continue;
+                if (it->descriptor!=use.descriptor)
+                    throw gpu::Error{"invalid_indexed_array_binding",use.draw};
+                return;
+            }
+        }
+        result.arrays.push_back(use);
+    }
+
     // Restrict pointer chasing to the same descriptor encodings consumed by
     // the generic GPU views. A random scalar pair is not a guest allocation.
     void bindings(const Registers& state, bool compute, Word count = 0, bool indexed = false,
@@ -633,7 +648,7 @@ class Snapshotter {
                     if (borrow_images && &words==&state.sh && (*image)[3]==0xd0900fac) {
                         if (!mappings.gpu_readable(engine,base,bytes))
                             throw gpu::Error{"unreadable_indexed_array",draw,base,bytes,"resource"};
-                        result.arrays.push_back({draw,i,*image});
+                        record_array({draw,i,*image});
                         continue;
                     }
                     // A dynamic index can reach any layer. Never substitute
