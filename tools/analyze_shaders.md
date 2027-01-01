@@ -119,6 +119,30 @@ For a straight indexed display pass of up to 128 draws, `program_pairs` lists th
 
 For image stores before the wait, the probe checks each dispatch in order against its compute registration, frozen register table, scalar input and dense image extent. Each output must be disjoint from the captured resources, command buffers, prior outputs and synchronization writes through the last draw. An unknown write range leaves `program_pairs` null. Even when this check succeeds, the probe keeps pixel resource inspection disabled for plans containing dispatches.
 
+### Check a predicated call with queue history
+
+A standalone submission can establish a predicate and still lack the incoming
+graphics state needed by a depth draw. For an ordered capture, supply the
+original stream directory and send the exact target submission on standard
+input. Run the same check without history to distinguish submission-local
+evidence from queue evidence.
+
+```sh
+build-shaders/shader_probe --no-metal --steps-submission \
+  < "$PRIVATE/target.ps5s"
+build-shaders/shader_probe --no-metal --steps-submission \
+  --history "$PRIVATE/stream" < "$PRIVATE/target.ps5s"
+```
+
+Keep the journal and the numbered submission directories together, including
+each frame and its range data. The probe checks the target against the journal
+and validates the preceding queue records before using the inherited graphics
+state. A changed, incomplete or unsupported prefix cannot prove a clean
+context. For a failure in the target, the reducer reports the parent packet's word
+offset. History errors can instead refer to an earlier packet or the journal.
+A later stop
+indicates progress in static command reduction only.
+
 ### Optional bounded CPU capture
 
 The following command executes guest CPU instructions. It requires an ordinary compatible native checkpoint made with the same binary, image, launch settings and host deadline. Diagnostic replay saves use a different identity. Use a new output file outside the source tree.
