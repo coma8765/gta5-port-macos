@@ -353,7 +353,9 @@ bool record_marked_barrier(std::span<const Word> words, Address commands,
         0xc0065800, 0x80000000, blocks, 0, Word(label >> 8), Word(label >> 40), 0x19, 0x9000,
         0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, gcr,
         0xc0017904, 0x342, 0xc2000000};
-    if (!std::ranges::starts_with(words.subspan(at), envelope)) return false;
+    const auto remaining = words.subspan(at);
+    if (remaining.size() < envelope.size() ||
+        !std::ranges::equal(remaining.first(envelope.size()), envelope)) return false;
     for (const auto& event : packets.first(3))
         ordered.emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
     record_scratch(packets.subspan(3, 8), label, ordered);
