@@ -49,6 +49,64 @@ int main() {
         inspect([op, (flags ^ (1 << bit)) | 8], users=(1,), reject="VRcpF32")
 
 
+def check_vcc_forward(inspect):
+    compare = [0x7C1A10F9, 0x86860080]  # 0 != s8
+    zero, jump = 0xBF860000, 0xBF820000
+    first = [0x7E0A0308, 0x7E140281]  # v5 = inst, v10 = 1
+    other = [0x7E100305, 0x7E140282]  # v8 = incoming id, v10 = 2
+    exports = [POSITION[0], 0x050A0805]
+    body = [zero | 3, *first, jump | 2, *other]
+    # Evaluate the actual joined export on the host. v10 has no live-in,
+    # v5 and v8 each retain their incoming value on one edge.
+    code = "using uint = unsigned;\n"
+    for bits, expected in ((0, (7, 7, 2, 7)), (0x3F800000, (13, 13, 1, 13))):
+        out = inspect(compare + body, users=(bits,), exports=exports)
+        if not bits:
+            helper = re.search(r"inline uint rdna_order.*?inline bool rdna_compare.*?\n}", out, re.S)
+            code += helper[0].replace("inline ", "constexpr ") + "\n"
+        values = re.findall(r"as_type<float>\((r\d+)\)", out)
+        assert len(values) == 4
+        code += "static_assert([] { uint id = 7, inst = 13;\n"
+        code += "\n".join(re.findall(r"uint r\d+ = .*?;", out))
+        code += "return " + " && ".join(f"{v} == {n}u" for v, n in zip(values, expected)) + "; }());\n"
+    subprocess.run(["c++", "-std=c++20", "-x", "c++", "-fsyntax-only", "-"],
+                   input=code, text=True, check=True)
+
+    def check(arm, **kwargs):
+        return inspect(compare + arm, users=(1,), **kwargs)
+
+    inspect(compare + body, reject="missing vertex user register s8")
+    inspect([0x7D840A83] + body, reject="SCbranchVccz")  # id == 3 varies
+    check([zero | 3, *first, jump | 1, other[0]], exports=exports, reject="Exp")
+    check([zero | 3, *first, jump | 1, 0x7E10030A], reject="VMovB32")  # sibling definition
+    check([zero | 3, *first, jump, *other], reject="SCbranchVccz")
+    check([zero | 3, *first, jump | 1, *compare], reject="SCbranchVccz")  # middle of compare
+    check([zero | 3, *first, jump | 2, zero | 2, *other], reject="SCbranchVccz")
+    check([zero | 3, *first, jump | 4, zero | 2, first[0], jump | 2, *other], reject="SCbranchVccz")
+    check([zero | 3, *first, jump | 4, zero | 2, first[0], jump | 1, other[0]])
+    check([zero | 3, *first, jump | 2, 0xF40C0304, 0xFA000000], reject="SLoadDwordx8")
+    # The alternate sees the original VCC, but the join cannot publish a
+    # predicate overwritten only on the fallthrough.
+    select = [0xD5010005, 261 | 264 << 9 | 106 << 18]
+    local = [zero | 2, 0x7D840A83, jump | 2, *select]
+    assert "(rdna_compare(0u, 1u, 13u)) ? inst : id;" in check(local)
+    check(local + select, reject="VCndmaskB32")
+    check([0xBF870003, *first, jump | 2, *other], reject="SBranch")
+    # A nested EXEC region cannot authorize the outer jump.
+    check([zero | 5, 0xBE98247E, 0xBF880001, first[0], 0xBEFE0418, jump | 2, *other],
+          reject="SBranch")
+    # Each side must retire its own VMEM. The sibling cannot supply a wait.
+    load = [0xE0042000, 0x80050505]
+    wait = 0xBF8C3F70
+    check([zero | 4, *load, wait, jump | 3, *load, wait])
+    check([zero | 3, *load, jump | 3, *load, wait], reject="SBranch")
+    check([zero | 4, *load, wait, jump | 2, *load], reject="Exp")
+    # A pre-branch read reaches the export only if both arms retire it.
+    check(load + [zero | 2, wait, jump | 1, wait])
+    check(load + [zero | 2, wait, jump | 1, other[1]], reject="Exp")
+    check(load + [zero | 2, other[1], jump | 1, wait], reject="Exp")
+
+
 def check_neq(inspect):
     op, flags = 0x7C1A00F9, 0x86860000
     compare = [op | 8 << 9, flags | 128]  # inline zero != s8, implicit VCC
@@ -312,6 +370,7 @@ def main():
 
         check_indexed_xy(inspect)
         check_reciprocal(inspect)
+        check_vcc_forward(inspect)
         check_neq(inspect)
         check_median(inspect)
         check_multiply(inspect)
