@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from test_shader_1660 import LOAD_WAIT, PARAM, POSITION, mov, program, sop
+from test_shader_1660 import LOAD_WAIT, PARAM, POSITION, bfe, mov, program, sop
 
 
 def check_median(inspect):
@@ -86,6 +86,44 @@ int main() {
         inspect([mul, flags ^ (1 << bit)], users=(0,), reject="VMulF32")
 
 
+def check_indexed_xy(inspect):
+    # Load a descriptor, offset field and condition from one scalar table.
+    table = [0xF40C0304, 0xFA000000, LOAD_WAIT]
+    offset = bfe(107, 16, 5, 8)
+    compare = [0xBF068011]  # s17 == 0
+    choose = [0x850FFF0F, 0x4DFAC]  # s15 = SCC ? s15 : float4
+    median = [0xD557000A, 255 | 16 << 9 | 261 << 18, 0x40000000]
+    other_load = [0xE00C2000, 0x80050C08]  # independent v12:15 from s20:23
+    xy = [0xE0042004, 0x6B030505]  # v5 is the index and first destination
+    wait = [0xBF8C3F70]
+    exports = [POSITION[0], 0x06050605]
+    for work, slot in ((median, 0), (other_load, 1)):
+        prefix = table + offset + compare + work
+        body = prefix + choose + xy + wait
+        out = inspect(body, exports=exports)
+        pc = 4 * program(body).index(xy[0])
+        assert "(b0[5] == 0u) ? b0[3] : 319404u;" in out
+        for lane in range(2):
+            assert (f"word{pc}_{lane} = id < shape{slot}.y ? "
+                    f"data{slot}[id * shape{slot}.x + {lane+1}u] : 0u;") in out
+        assert f"word{pc}_2" not in out
+        # An intervening SCC writer invalidates the comparison proof.
+        inspect(prefix + [0x87128310] + choose + xy + wait, reject="BufferLoadFormatXy")
+        inspect(body[:-1], exports=exports, reject="Exp")
+
+    selected = table + offset + compare + median + choose
+    # A newer comparison replaces the old one even across the same vector work.
+    replaced = table + offset + compare + [0xBF068010] + median + choose
+    out = inspect(replaced + xy + wait, exports=exports)
+    assert "(b0[4] == 0u) ? b0[3] : 319404u;" in out
+    inspect(table[:2] + offset + compare + median + choose + xy + wait, reject="SBfeU32")
+    # Only s23 of the alternate descriptor has a definition.
+    inspect(selected + [mov(23, 128), xy[0], 0x6B050505] + wait, reject="BufferLoadFormatXy")
+    # A lane predicate or a conditional write invalidates the scalar pair.
+    for clobber in ([0x7D840A83], [0xBF840002, mov(106, 255), 4]):
+        inspect(selected + clobber + xy + wait, reject="unproven formatted buffer VCC offset")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", required=True, type=Path)
@@ -115,6 +153,7 @@ def main():
                 passed += 1
             return result
 
+        check_indexed_xy(inspect)
         check_median(inspect)
         check_multiply(inspect)
         getpc = 0xBE801F00
