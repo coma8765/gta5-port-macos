@@ -105,6 +105,9 @@ if(BUILD_TESTING)
   add_test(NAME gpu.vertex_vcc_direct COMMAND "${CMAKE_COMMAND}" -E env
     "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "PS5_TEST_CXX=${CMAKE_CXX_COMPILER}"
     "${Python3_EXECUTABLE}" -B "${direct}/test_vertex_vcc_direct.py")
+  add_test(NAME gpu.vertex_third_wait COMMAND "${CMAKE_COMMAND}" -E env
+    "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "PS5_TEST_CXX=${CMAKE_CXX_COMPILER}"
+    "${Python3_EXECUTABLE}" -B "${direct}/test_vertex_third_wait.py")
   foreach(component bindings vertex pixel smem memory)
     set(test_target archive_${component}_test)
     add_executable(${test_target} "${direct}/${test_target}.cpp")

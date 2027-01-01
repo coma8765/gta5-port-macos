@@ -62,6 +62,62 @@ struct VectorMemory : ReadQueue {
         static_cast<ReadQueue&>(*this) = split.entry;
     }
 
+    // Third fallthrough of a direct x4 VCCZ chain. This is an admission
+    // check only. The ordinary SWaitcnt handler retires the current edge,
+    // alternate() restores its bypass and guard() intersects retirements.
+    bool third_vote_wait(const ShaderRecompiler::RdnaProgram& program,
+                         const ShaderRecompiler::RdnaInstruction& i,
+                         const auto& guards, unsigned no_restore, const auto& vgpr) const {
+        using enum ShaderRecompiler::RdnaOpcode;
+        if (i.op != SWaitcnt || i.wordCount != 1 || i.rawWords[0] != 0xbf8c3f70u ||
+            guards.size() != 3 || skipped.size() != 3 || issued != retired+1) return false;
+        const auto& outer = guards[0];
+        const auto& second = guards[1];
+        const auto& third = guards[2];
+        const auto& read = outer.target_read;
+        if (!outer.alternate_start || outer.alternate_start != read.start ||
+            !second.alternate_start || second.target != outer.target ||
+            third.alternate_end != outer.target || third.alternate_start ||
+            !second.clobbers_vcc || !second.clobbers_scc ||
+            i.programCounter != second.alternate_start+8 ||
+            !read.nested(program,read.start+40)) return false;
+
+        // The previous VCCZ must have skipped the first nested drain.
+        // Only the checked EXEC & payload[2] pair may replace that vote,
+        // immediately followed by VCCZ and this wait. Never use a lane bit.
+        auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(program,pc); };
+        const auto* previous = at(read.start+36);
+        const auto* drain = at(read.start+40);
+        const auto* vote = at(second.alternate_start);
+        const auto* branch = at(second.alternate_start+4);
+        if (!previous || previous->branchTarget != second.alternate_start ||
+            !drain || drain->op != SWaitcnt || drain->rawWords[0] != 0xbf8c3f70u ||
+            !vote || vote->op != SAndB64 || vote->wordCount != 1 ||
+            vote->rawWords[0] != (0x87ea007eu | (read.data << 8)) ||
+            !branch || branch->op != SCbranchVccz || branch->wordCount != 1 ||
+            branch->branchTarget != third.target) return false;
+
+        // Both preceding fallthroughs retired this read. Each taken
+        // edge must have restored its exact serial and destination set.
+        for (unsigned n = 0; n < 3; ++n) {
+            const auto& g = guards[n];
+            const auto& split = skipped[n];
+            if (!g.mask.uniform || g.mask.condition.empty() || g.restore != no_restore ||
+                split.entry.issued != issued || split.entry.retired != retired ||
+                split.entry.pending != pending || (n < 2 && split.first_retired != issued))
+                return false;
+        }
+        unsigned words = 0, first = 0;
+        for (unsigned n = 0; n < pending.size(); ++n) {
+            if (!pending[n]) continue;
+            if (!words) first = n;
+            if (pending[n] != issued || n != first+words || vgpr[n].empty() ||
+                vgpr[n] != third.before[n]) return false;
+            ++words;
+        }
+        return words == 4;
+    }
+
     [[noreturn]] static void unsupported(const ShaderRecompiler::RdnaInstruction& i, const char* reason) {
         throw std::runtime_error(std::string(reason) + " at byte " + std::to_string(i.programCounter));
     }
