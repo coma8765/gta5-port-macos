@@ -3,7 +3,9 @@
 #include "archive_sdwa.hpp"
 #include "archive_exec_compare.hpp"
 #include "archive_exec_suffix.hpp"
+#include "archive_vertex_exec_wide.hpp"
 #include "archive_vertex_exec.hpp"
+#include "archive_vertex_scc_pair.hpp"
 #include "archive_vertex_vcc_read.hpp"
 #include "archive_vertex_vcc_arms.hpp"
 #include "archive_vertex_vcc_fields.hpp"
@@ -275,6 +277,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     VectorMemory vm;
     bool pending = false;
     ScalarMemory sm(8);
+    VertexExecWide::Views mandatory_views;
+    std::bitset<32> mandatory_xy;
     std::vector<unsigned> unconditional_reads;
     enum class Extent { unknown, full, empty };
     struct LaneMask {
@@ -311,14 +315,18 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         bool clobbers_vcc{};
         unsigned alternate_end{}, alternate_start{};
         bool waiting_pair{};
+        std::optional<VertexSccPair> scc_pair{};
         bool clobbers_scc{};
         bool local_exec{};
         bool inverted_save{};
         VertexVccRead target_read{};
         std::optional<LaneMask> nested_pair{};
         VertexVccRead::FieldStep field_step{};
+        unsigned table_ops{};
+        std::optional<LaneMask> upper_vote{};
         std::optional<VertexVccArms> paired{};
         std::optional<VertexVccReload> reload{};
+        std::optional<VertexExecWide> wide{};
         std::optional<GuardedQuad> quad{};
         std::optional<VertexVccFields> fields{};
     };
@@ -452,6 +460,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         }
         // A scalar definition from a skipped arm cannot replace an
         // earlier flag or either half of the VCC pair after the join.
+        if (g.wide) {
+            check(!g.wide->waiting);
+            g.wide->discard(save);
+        }
         if (g.quad) {
             check(!g.quad->waiting);
             // A known skip never entered this arm. Otherwise the wave
@@ -480,6 +492,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             for (unsigned base : {g.target_read.descriptor,g.target_read.data})
                 for (unsigned n = base; n < base+4; ++n) save(n,{});
         }
+        if (g.scc_pair)
+            for (unsigned n = 0; n < 2*g.scc_pair->comparisons; ++n) save(n,{});
         if (g.clobbers_scc) scc.clear();
         guards.pop_back();
     };
@@ -780,6 +794,17 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             guarded_pair = !partition && guards.size() == 1 && !arm.alternate_end && arm.target && !arm.restore_pc &&
                 arm.restore < 106 && arm.mask.extent == Extent::unknown &&
                 i.op == SBufferLoadDwordx2 && d.kind == K::VccLo;
+            if (i.op == SBufferLoadDwordx16 && !scalar_arm && guards.size() == 1 &&
+                arm.restore != no_restore && arm.target && arm.mask.extent == Extent::unknown &&
+                !arm.reload && !arm.local_exec && !partition && !required_prefix && !pending && !arm.quad) {
+                if (!arm.wide) {
+                    arm.wide = VertexExecWide::prove(program,i,arm.target,arm.restore,sm,stage.reads,
+                                                     unconditional_reads,mandatory_views,check);
+                    arm.wide->discard(save);
+                }
+                pc += 4*i.wordCount;
+                continue;
+            }
             if (arm.quad) {
                 if (i.op == SWaitcnt)
                     check(arm.quad->waiting && i.wordCount == 1 &&
@@ -812,7 +837,16 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                        !pending && vm.issued == vm.retired && !partition && !required_prefix) {
                 guarded_reload = true;
             }
-            if (arm.waiting_pair)
+            const bool pair_compare = arm.scc_pair && arm.scc_pair->compare(
+                i,arm.waiting_pair,sm,stage.buffers,mandatory_xy,check);
+            if (!arm.scc_pair && !partition && guards.size() == 1 && arm.restore == no_restore &&
+                !arm.alternate_start && !arm.alternate_end && !arm.paired && !arm.fields &&
+                !pending && !required_prefix && vm.issued == vm.retired &&
+                i.op == SBufferLoadDwordx2 && d.kind == K::VccLo) {
+                arm.scc_pair = VertexSccPair::prove(program,i,arm.target,sm,stage.reads,unconditional_reads,check);
+                guarded_pair = true;
+            }
+            if (arm.waiting_pair && !pair_compare)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
             bool nested_field = false;
             bool nested_wait = !pending && !partition && !required_prefix &&
@@ -834,7 +868,13 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                     check(read_arm.begin_table(i,sm,arm.field_step));
                     nested_table = true;
                 } else if (i.op != SBranch && (i.op != VMovB32 || d.kind != K::VectorRegister)) {
-                    check(read_arm.advance_field(i,sm,arm.field_step));
+                    if (arm.field_step == VertexVccRead::FieldStep::descriptor_read) {
+                        check(read_arm.table_op(i,sm,arm.table_ops));
+                        // Save the word-3 vote before s6 takes the seven-bit field.
+                        if (d.kind == K::ScalarRegister && d.reg == read_arm.data+2)
+                            arm.upper_vote = mask(d);
+                        ++arm.table_ops;
+                    } else check(read_arm.advance_field(i,sm,arm.field_step));
                     nested_field = true;
                     // save() kills the predicate. Restore the incoming vote
                     // only on bypass and discard both halves at the join.
@@ -847,7 +887,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             check(field_group || guarded_quad || quad_literal || guarded_reload || local_save || local_product || local_increment ||
                   (i.op == SBranch && arm.alternate_end) ||
                   nested_raw || nested_wait || nested_field || nested_table ||
-                  private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
+                  pair_compare || private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
@@ -1417,6 +1457,12 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 save(base+1,{}); // Discard the extracted field before restoring the pair.
                 masks[base] = *g.nested_pair;
                 g.nested_pair.reset();
+                if (g.upper_vote) {
+                    save(base+2,{});
+                    save(base+3,{});
+                    masks[base+2] = *g.upper_vote;
+                    g.upper_vote.reset();
+                }
                 // Discard the private mask or its four-word replacement on bypass.
                 if (g.field_step >= VertexVccRead::FieldStep::selected) {
                     const unsigned count = g.field_step == VertexVccRead::FieldStep::descriptor_read ? 4 : 2;
@@ -1692,7 +1738,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 const auto prior = std::ranges::find_if(stage.reads,[&](const Read& r) {
                     return r.prefix() && r.sgpr == a.reg-8;
                 });
-                check(prior != stage.reads.end());
+                check(prior != stage.reads.end() && (!guards.back().scc_pair ||
+                      prior->slot == guards.back().scc_pair->slot));
                 required_prefix = Prefix{prior->slot,unsigned(i.memoryOffset)+8,pc};
                 // No new request on the EXECZ bypass. Keep both halves
                 // undefined until the arm's own LGKM drain, then kill at join.
@@ -1792,6 +1839,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 const auto address = state.vertex_count && i.op == BufferLoadFormatX && guards.empty()
                     ? get(a.reg) : std::string{};
                 vm.buffer_load(i,stage,msl,sm,get,put,check,active,paired_x);
+                if (guards.empty()) {
+                    mandatory_views.record(i,sm);
+                    if (VertexSccPair::direct_xy(i,sm)) mandatory_xy.set(i.source1.reg-8);
+                }
                 if (address == "id" || selected_ids.contains(address)) {
                     const auto ops = std::span(program.instructions).subspan(&i - program.instructions.data());
                     lane_index = formatted_lane_index(ops,state,sm,stage,
@@ -1802,6 +1853,12 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             break;
         }
         case SWaitcnt:
+            if (!guards.empty() && guards.back().wide && guards.back().wide->wait_pc == pc) {
+                auto& arm = guards.back();
+                arm.wide->retire(arm.mask.condition,save,emit);
+                vm.wait((i.rawWords[0] & 15u) | ((i.rawWords[0] >> 10) & 48u));
+                break;
+            }
             if (!guards.empty() && guards.back().quad) {
                 auto& arm = guards.back();
                 auto& q = *arm.quad;
@@ -1833,6 +1890,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                         std::to_string(required_prefix->slot) + "[" + std::to_string(index) + "] : 0u"));
                 }
                 arm.waiting_pair = false;
+                if (arm.scc_pair) required_prefix.reset(); // already covered at issue
                 break;
             }
             // A position-only export wait does not switch masks when

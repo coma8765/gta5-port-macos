@@ -219,6 +219,61 @@ struct VertexVccRead {
         return true;
     }
 
+    // The table's own LGKM wait precedes this straight-line prefix.
+    // A vector move may consume a partial result but cannot replace a step.
+    bool table_op(const ShaderRecompiler::RdnaInstruction& i, const ScalarMemory& sm, unsigned step) const {
+        using namespace ShaderRecompiler;
+        using enum RdnaOpcode;
+        using K = RdnaOperandKind;
+        using F = RdnaInstructionFamily;
+        using E = ScalarOffset;
+        const auto& a = i.source0;
+        const auto& b = i.source1;
+        const auto& d = i.destination;
+        auto reg = [](const auto& x, unsigned n) {
+            if (n == 106) return x.kind == K::VccLo;
+            if (n == 107) return x.kind == K::VccHi;
+            return x.kind == K::ScalarRegister && x.reg == n;
+        };
+        auto op = [&](unsigned delta, RdnaOpcode code, unsigned bits, unsigned dst, unsigned src) {
+            return i.programCounter == start+delta && i.op == code && i.family == F::SOP2 &&
+                   i.rawWords[0] == bits && reg(d,dst) && reg(a,src);
+        };
+        auto literal = [&](unsigned x) {
+            return i.wordCount == 2 && b.kind == K::LiteralConstant && b.value == x && i.rawWords[1] == x;
+        };
+        // Both halves must be defined constants. Their values are data:
+        // the two-bit selector always picks a 12-bit field at 0,16,32 or 48.
+        auto constant = [&](unsigned n) {
+            const auto x = sm.value(n);
+            return x.terms.size() == 1 && x.terms.front().op == E::literal;
+        };
+        if (i.sourceCount != 2) return false;
+        switch (step) {
+        // Keep the original high 13 bits and insert s4[13:7] at bit 12.
+        case 0: return op(104,SAndB32,0x876bff03u,107,3) && literal(0xfff80000u) &&
+                   sm.value(3) == E{{{E::loaded,unsigned(payload)+2,3}}};
+        case 1: return op(112,SBfeU32,0x9386ff04u,6,4) && literal(0x70007u) &&
+                   sm.value(4) == E{{{E::loaded,unsigned(payload)+1,0}}};
+        case 2: return op(120,SLshlB32,0x8f6a8c06u,106,6) && i.wordCount == 1 &&
+                   b.kind == K::IntegerInlineConstant && b.value == 12;
+        case 3: return op(124,SOrB32,0x88076a6bu,7,107) && i.wordCount == 1 && reg(b,106);
+        // s4[6:5] chooses the low twelve bits of one halfword.
+        case 4: return op(128,SBfeU32,0x93eaff04u,106,4) && literal(0x20005u);
+        case 5: return op(136,SLshl4AddU32,0x98eaff6au,106,106) && literal(12u << 16);
+        case 6: return a.kind == K::ScalarRegister && a.reg >= 8 && a.reg <= 100 && !(a.reg & 1) &&
+                   op(144,SBfeU64,0x94ea6a00u | a.reg,106,a.reg) && i.wordCount == 1 &&
+                   i.dataDwordCount == 2 && reg(b,106) && constant(a.reg) && constant(a.reg+1);
+        case 7: return op(148,SOrB32,0x886a6a07u,106,7) && i.wordCount == 1 && reg(b,106);
+        // A zero seven-bit field keeps the original table word.
+        case 8: return i.programCounter == start+152 && i.family == F::SOPC && i.op == SCmpEqU32 &&
+                   i.wordCount == 1 && i.rawWords[0] == 0xbf068006u && reg(a,6) &&
+                   b.kind == K::IntegerInlineConstant && b.value == 0;
+        case 9: return op(156,SCselectB32,0x85036a03u,3,3) && i.wordCount == 1 && reg(b,106);
+        default: return false;
+        }
+    }
+
     // Ordered x > +0 iff the unsigned bits lie in [1, +inf]. Outside
     // that interval at least one of these differences has bit 31 set.
     static ScalarOffset vccz(unsigned load, unsigned word = 0) {
