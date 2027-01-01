@@ -1,6 +1,11 @@
 #pragma once
 
 #include "archive_pixel_guarded_read.hpp"
+#include "archive_pixel_dual_scc_pair.hpp"
+#include "archive_pixel_pair_compare.hpp"
+#include "archive_pixel_pair_multiply.hpp"
+#include "archive_pixel_pair_word.hpp"
+#include "archive_pixel_second_multiply.hpp"
 #include "archive_pixel_nested_exec_pair.hpp"
 #include "archive_pixel_single_exec_pair.hpp"
 #include "archive_pixel_guarded_move.hpp"
@@ -50,6 +55,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     }
     PixelExports exports;
     PixelCoverage coverage;
+    PixelDualSccPair dual_pair;
+    PixelPairCompare pair_compare;
+    PixelPairWord pair_word;
     PixelAbsExec abs_exec;
     PixelInputs inputs(request);
     ScalarMemory sm(0);
@@ -195,8 +203,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         // Ordinary read choices still allow only mask writes or another choice.
         const bool filtered_mad = coverage.second_quad_filter && i.op == O::VMadF32 &&
                                   i.family == F::VOP3 && i.destination.kind == K::VectorRegister;
-        if (!choices.waiting.empty() && !delayed && !filtered_mad && pc >= single_pair.drain &&
-            pc >= cmpx_lt.drain &&
+        const bool pair_arm = pair_compare.contains(pc);
+        // The four conditional words remain unreadable until their common drain.
+        if (pair_arm && !choices.waiting.empty())
+            require(choices.waiting.size() == (pc == pair_compare.compare+136 ? 8 : 4));
+        else if (!choices.waiting.empty() && !delayed && !filtered_mad &&
+                 pc >= single_pair.drain && pc >= cmpx_lt.drain &&
             i.op != O::SWaitcnt && i.op != O::SCbranchVccz) {
             require((i.op == O::SAndB64 || i.op == O::VCmpLtF32) && pred.pair(i.destination));
             for (const auto& word : choices.waiting) require((word.dst & ~1u) != physical(i.destination));
@@ -256,7 +268,17 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         while (pred.guarded() && pc == pred.regions.back().target &&
                (pred.regions.back().restore == pred.none || pred.regions.back().outer_restore))
             pred.join(pc,inputs,body,require);
-        coverage.check_live(i,pred,wqm,request.linked && request.verified_draw,require);
+        // Inspect the successor before contains() retires the pair and clears VCC.
+        const bool pair_mul = pixel_pair_multiply(dual_pair,i,pred,sm,result.reads);
+        if (pair_mul) pair_word.match(program,pc,dual_pair.start,sm,result.reads);
+        if (dual_pair.start && pc == dual_pair.start+28 && !pending && !wqm &&
+            !pred.guarded() && choices.waiting.empty() && inputs.issued == inputs.retired)
+            pair_compare.match(program,pc,coverage,pred,sm,result.reads);
+        const bool dual = dual_pair.contains(pc,pred) || pair_arm;
+        const bool second_mul = pixel_second_multiply(program,pair_word,i);
+        const bool covered_word = pair_word.contains(pc,pred);
+        if (dual || pair_mul || covered_word || second_mul) coverage.check_coordinates(i,false,require);
+        else coverage.check_live(i,pred,wqm,request.linked && request.verified_draw,require);
         if (write_pc == pc) {
             output->emit(i,inputs,body,require);
             pc += 8;
@@ -718,6 +740,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 break;
             }
             if (coverage.match(program,i,pred,wqm)) {
+                if (!wqm && !pending && back_edges.empty() && !pred.guarded() &&
+                    choices.waiting.empty() && inputs.issued == inputs.retired)
+                    dual_pair.filter(program,i,coverage);
                 // The original EXEC copy describes coverage, even when WQM
                 // has added helpers. Snapshot VCC before any aliasing write.
                 require(pred.copies.empty() && !exports.seen && exec_spill.high == exec_spill.none &&
@@ -1054,7 +1079,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 skip_until = pc+24;
                 break;
             }
-            require(choices.waiting.empty());
+            require(choices.waiting.empty() || (pair_arm && i.op == O::SCbranchScc1 &&
+                    pc == pair_compare.compare+16 && choices.waiting.size() == 4));
             if (i.op == O::SCbranchVccnz || i.op == O::SCbranchScc1) condition = pred.invert(condition);
             pred.enter(condition,pc,i.branchTarget,pred.none,inputs,require);
             if (pred.activity() == PixelPredicates::Activity::inactive) skip_until = i.branchTarget;
@@ -1098,7 +1124,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             if (pred.activity() == PixelPredicates::Activity::active && wqm &&
                 exec_spill.low != PixelExecSpill::none && dst <= saved && dst+i.dataDwordCount >= saved+2)
                 saved = pred.none;
-            if (coverage.empty && coverage.wave == PixelPredicates::Activity::unresolved) {
+            if (dual || covered_word) {
+                choices.covered(i,coverage.keep,request.linked ? &request : nullptr,pred,sm,result,body,require);
+                comparison.reset();
+            } else if (coverage.empty && coverage.wave == PixelPredicates::Activity::unresolved) {
                 require(!loop && !outer && !row && choices.waiting.empty());
                 choices.filtered(i,coverage.keep,request,pred,sm,result,body,require);
             } else if (cmpx_lt.load && pc == cmpx_lt.load) {
