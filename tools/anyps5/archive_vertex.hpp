@@ -77,6 +77,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         decltype(vgpr) before;
         unsigned restore_pc{};
         bool clobbers_vcc{};
+        unsigned alternate_end{};
     };
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
@@ -320,7 +321,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 for (const auto& g : guards)
                     check(dst + count <= g.restore || dst >= g.restore + 2);
             }
-            check(scalar_arm || local_vcc || (i.op == SWaitcnt && !pending && guards.size() == 1) ||
+            check((i.op == SBranch && guards.back().alternate_end) || scalar_arm || local_vcc ||
+                  (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
                   (i.op == SMovB64 && d.kind == K::ExecLo) || d.kind == K::VectorRegister);
@@ -658,6 +660,24 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             if (guards.back().mask.extent == Extent::empty) skip_until = i.branchTarget;
             break;
         }
+        case SBranch: {
+            check(!guards.empty() && i.family == F::SOPP && i.wordCount == 1);
+            auto& g = guards.back();
+            check(g.alternate_end && pc+4 == g.target && i.branchTarget == g.alternate_end);
+            vm.alternate(guards.size(),check);
+            // Restart from the incoming definitions. The ordinary join
+            // now selects the alternate against the completed first arm.
+            vgpr.swap(g.before);
+            if (g.clobbers_vcc) {
+                save(106, {});
+                save(107, {});
+                masks[106] = g.mask;
+            }
+            g.mask = {"!(" + g.mask.condition + ")",true};
+            g.target = g.alternate_end;
+            g.alternate_end = 0;
+            break;
+        }
         case SCbranchVccz: case SCbranchVccnz: case SCbranchScc0: case SCbranchScc1: {
             check(phase == body && i.family == F::SOPP && guards.size() < 32);
             forward(i.branchTarget);
@@ -672,7 +692,14 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 break;
             }
             if (i.op == SCbranchVccnz || i.op == SCbranchScc1) bit = "!(" + bit + ")";
-            guards.push_back({{bit},i.branchTarget,no_restore,vgpr});
+            const auto end = i.op == SCbranchVccz ? vcc_forward_join(program,i,check) : 0;
+            if (end) {
+                forward(end);
+                for (const auto& g : guards)
+                    check(g.restore == no_restore && g.target == end && g.mask.uniform);
+            }
+            guards.push_back({end ? masks[106] : LaneMask{bit},i.branchTarget,no_restore,vgpr});
+            guards.back().alternate_end = end;
             break;
         }
         case VCmpEqU32: case VCmpNeU32: case VCmpGtU32: case VCmpGeU32: case VCmpLtU32: case VCmpLeU32:
