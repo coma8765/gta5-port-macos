@@ -2,6 +2,7 @@
 #include <bitset>
 #include "archive_exec_suffix.hpp"
 #include "archive_smem.hpp"
+#include "archive_pair_binding.hpp"
 
 namespace archive_graphics {
 // The uniform comparison is captured before either its source DWORD or
@@ -221,7 +222,7 @@ struct VertexVccReload {
     }
 
     void load_pair(const ShaderRecompiler::RdnaInstruction& i, std::span<const Read> reads,
-                   std::span<const unsigned> unconditional, auto require) {
+                   std::span<const unsigned> unconditional, const auto& state, bool linked, auto require) {
         using K = ShaderRecompiler::RdnaOperandKind;
         require(!waiting && !payload && i.programCounter == pair_pc && i.wordCount == 2 &&
                 i.dataDwordCount == 2 && i.destination.kind == K::VccLo &&
@@ -238,6 +239,14 @@ struct VertexVccReload {
             if (delta > r.bytes-8 || (delta & 3)) continue;
             payload = n;
             payload_word = delta/4;
+            waiting = true;
+            return;
+        }
+        if (linked) {
+            state.check_pair_program();
+            const auto pair = bind_guarded_pair(state,reads,unconditional,descriptor,i.memoryOffset);
+            payload = pair.read;
+            payload_word = pair.word;
             waiting = true;
             return;
         }
