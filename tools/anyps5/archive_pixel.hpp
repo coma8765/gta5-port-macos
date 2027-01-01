@@ -9,7 +9,7 @@
 #include "archive_exec_compare.hpp"
 #include "archive_exec_suffix.hpp"
 #include "archive_alu.hpp"
-#include "archive_smem.hpp"
+#include "archive_relative.hpp"
 #include "archive_program.hpp"
 #include "archive_pixel_exec_spill.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
@@ -116,6 +116,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                !op.opSel && !op.opSelHi && !op.negateHi &&
                (!op.omod || (fp_dest && (op.explicitSdwaDst || scale) && op.omod <= 3));
     };
+    RelativeSource relative;
     const auto back_edges = PixelLoop::edges(program);
     std::optional<PixelLoop> loop, outer, row;
     for (const auto& i : program.instructions) try {
@@ -367,8 +368,14 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 save(read(i.source0));
                 break;
             }
-            require(!pred.guarded() && (i.rawWords[0] >> 8) == 0xbefc03 && result.m0 == 128 &&
-                    i.source0.kind == K::ScalarRegister && sm.interpolation_input(i.source0.reg));
+            require(!pred.guarded() && (i.rawWords[0] >> 8) == 0xbefc03 && result.m0 == 128);
+            if (i.source0.kind != K::ScalarRegister || !sm.interpolation_input(i.source0.reg)) {
+                require(!loop && !outer);
+                relative.set(i,sm,read,require);
+                break;
+            }
+            require(!relative.unused);
+            relative = {}; // interpolation replaces any earlier index
             sm.descriptor_boundary(i.source0.reg);
             result.m0 = i.source0.reg;
             break;
@@ -1033,6 +1040,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             emit_bits("(" + masks[predicate].bit + ") ? " + selected(i.source1) + " : " + selected(i.source0));
             break;
         }
+        case O::VMovrelsB32:
+            require(!loop && !outer);
+            emit_bits(relative.select(i,[&](unsigned n) { return inputs.get(n,require); },require));
+            break;
         case O::VReadfirstlaneB32: {
             require(i.family == F::VOP1 && i.wordCount == 1 && i.source0.kind == K::VectorRegister);
             const auto x = read(i.source0);
@@ -1375,6 +1386,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             exports.emit(i,request,inputs.packed,result,body,read);
             break;
         case O::SEndpgm:
+            require(!relative.unused);
             require(!coverage.empty || pc+4 == coverage.empty);
             exports.finish(request,pc);
             require(i.rawWords[0] == 0xbf810000u);

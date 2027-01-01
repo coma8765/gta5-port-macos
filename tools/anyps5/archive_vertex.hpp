@@ -11,7 +11,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
-#include "archive_smem.hpp"
+#include "archive_relative.hpp"
 #include "archive_program.hpp"
 #include <vector>
 #include <unordered_map>
@@ -82,6 +82,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     std::array<Value, 108> scalar{};
     scalar[3] = counts;
     Value m0 = unknown;
+    RelativeSource relative;
     enum Phase { setup, allocated, prim_mask, exported, waited, body, position, finished };
     Phase phase = setup;
     bool uses_extract64 = false, compare_float = false, turns = false, median = false;
@@ -673,6 +674,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             }
             check(phase == body && ((i.op == SMovB32 && i.family == F::SOP1) ||
                   (i.op == SMovkI32 && i.family == F::SOPK && a.kind == K::IntegerInlineConstant)));
+            if (d.kind == K::M0) {
+                check(guards.empty() && i.op == SMovB32);
+                relative.set(i,sm,read,check);
+                break;
+            }
             // SOPK immediates are already sign-extended by the decoder.
             save(physical(d), read(a), scalar_result(sm,i));
             break;
@@ -938,6 +944,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             }
             break;
         }
+        case VMovrelsB32: {
+            check(phase == body);
+            const auto value = relative.select(i,[&](unsigned n) {
+                check(!vm.pending[n] && !vgpr[n].empty());
+                return vgpr[n];
+            },check);
+            reg(d) = emit(value);
+            break;
+        }
         case VReadfirstlaneB32: {
             check(phase == body && guards.empty() && i.family == F::VOP1 && i.wordCount == 1 &&
                   a.kind == K::VectorRegister && d.kind == K::ScalarRegister);
@@ -1072,6 +1087,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             }
             break;
         case SEndpgm:
+            check(!relative.unused);
             check((phase == position || phase == exported) && primitive_done && !result.empty() && immediate(a, 0));
             phase = finished;
             break;
