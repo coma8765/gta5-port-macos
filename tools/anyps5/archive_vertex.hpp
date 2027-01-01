@@ -701,7 +701,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             }
             auto value = emit(bits);
             save(physical(d), value, scalar_result(sm,i));
-            if (parameters && d.kind == K::VccLo) vcc_index_max = ~0u >> (32-width);
+            // POS0 preserves VCC. Keep the unsigned bound across the export
+            // until overwrite() kills it. Signed fields can be negative.
+            if (primitive_done && guards.empty() && i.family == F::SOP2 &&
+                i.op == SBfeU32 && d.kind == K::VccLo)
+                vcc_index_max = ~0u >> (32-width);
             scc = value + " != 0u";
             break;
         }
