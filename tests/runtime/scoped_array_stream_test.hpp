@@ -6,6 +6,40 @@ void array_stream_test(cpu::Engine& engine, services::ScopedMap& mappings, servi
     using W=uint32_t;
     auto& w=frame.commands.words;
     w[36]=(128u<<14)|32; // 129x129, two layers of four tiles each
+    // A predicated child changes UC but both register histories reach the
+    // same two draws. Each physical draw needs just one array binding.
+    for (bool conflict : {false,true}) {
+        auto sample=frame;
+        auto& words=sample.commands.words;
+        const W child=base+6144;
+        const auto change=conflict ? std::array<W,3>{0xc0017600,0x10,0}
+                                   : std::array<W,3>{0xc0017900,0x24a,2};
+        engine.write(child,std::bit_cast<std::array<uint8_t,12>>(change));
+        words.insert(words.end()-5,{0xc0023f01,child,0,3});
+        words.insert(words.end(),w.end()-5,w.end());
+        engine.write(sample.commands.address,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+        services::ScopedVm reservation;
+        ScopedResourceState queue;
+        auto observe=[&]{
+            return resource_detail::Snapshotter(engine,mappings,sample,registry,queue,nullptr)
+                .independent_dependencies(reservation);
+        };
+        if (conflict) {
+            // Changing the layer count on one path must not select a winner.
+            journal_reject("invalid_indexed_array_binding",observe);
+            check(queue.paths.size()==1 && queue.paths.front().sh.empty());
+            continue;
+        }
+        const auto info=observe();
+        check(queue.paths.size()==2 && queue.paths[0].uc.at(0x24a)!=queue.paths[1].uc.at(0x24a));
+        check(info.missing.empty() && info.overflow.empty());
+        ScopedWriteSet journal(engine,mappings,sample,base+5104,&reservation);
+        for (const auto& request : info.arrays) journal.pin_array(request,{});
+        check(info.arrays.size()==2 && info.arrays[0].draw==words.size()-10 &&
+              info.arrays[1].draw==words.size()-5 && info.arrays[0].descriptor==info.arrays[1].descriptor);
+        journal_reject("invalid_indexed_array_binding",[&]{journal.pin_array(info.arrays.front(),{});});
+        journal_reject("closed_scoped_write_set",[&]{journal.commit();});
+    }
     engine.write(frame.commands.address,{reinterpret_cast<const uint8_t*>(w.data()),w.size()*4});
     services::ScopedVm vm;
     ScopedResourceState state;
