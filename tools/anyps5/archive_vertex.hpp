@@ -69,6 +69,47 @@ inline unsigned spill_descriptor_select(std::span<const ShaderRecompiler::RdnaIn
     return pick.programCounter;
 }
 
+// The comparison and both arms must already be independent of the
+// intervening write. Keep the normal pending-word and VM retirement checks
+// at each instruction. No wait here can make a scalar operand available.
+inline unsigned scheduled_descriptor_select(std::span<const ShaderRecompiler::RdnaInstruction> ops,
+                                            bool pending) {
+    using K = ShaderRecompiler::RdnaOperandKind;
+    using enum ShaderRecompiler::RdnaOpcode;
+    if (ops.size() < 3) return 0;
+    const auto& eq = ops[0];
+    const auto& gap = ops[1];
+    if (eq.op != SCmpEqU32 || eq.source0.kind != K::ScalarRegister ||
+        eq.source1.kind != K::IntegerInlineConstant) return 0;
+
+    unsigned next = 2;
+    if (gap.op == SWaitcnt) {
+        // VM-only partial wait before vector shift-adds. Do not extend
+        // comparison evidence across mixed drains or other memory work.
+        const unsigned wait = gap.rawWords[0] & 0xffffu;
+        if (pending || (wait & 0x3ff0u) != 0x3f70u || !(wait & 0xc00fu)) return 0;
+        while (next < ops.size() && ops[next].op == VLshlAddU32) ++next;
+        if (next == 2 || next == ops.size()) return 0;
+    }
+    const auto& pick = ops[next];
+    if (pick.op != SCselectB32 || pick.destination.kind != K::ScalarRegister ||
+        pick.destination.reg % 4 != 3 || pick.source0.kind != K::ScalarRegister ||
+        pick.source0.reg != pick.destination.reg) return 0;
+    if (gap.op == SWaitcnt)
+        return pick.source1.kind == K::VccLo ? pick.programCounter : 0;
+
+    if (pick.source1.kind != K::ScalarRegister) return 0;
+    if (gap.op == SMovB64 && gap.destination.kind == K::VccLo &&
+        gap.source0.kind == K::ScalarRegister) return pick.programCounter;
+    if (gap.op != SLoadDwordx4 || gap.destination.kind != K::ScalarRegister ||
+        gap.dataDwordCount != 4) return 0;
+    const unsigned dst = gap.destination.reg;
+    auto overlaps = [dst](unsigned r) { return r >= dst && r < dst+4; };
+    // Both the descriptor and the load are four-word aligned.
+    if (overlaps(eq.source0.reg) || overlaps(pick.source1.reg) || overlaps(pick.destination.reg)) return 0;
+    return pick.programCounter;
+}
+
 // Nonlegacy NGG Vertex ABI, no embedded fetch offsets. The pixel stage
 // must consume only components supplied in the varying masks.
 // The draw must provide the original topology and vertex indices.
@@ -119,7 +160,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     std::array<std::string, 108> words{};
     std::string scc;
     ScalarOffset comparison;
-    unsigned spill_select_pc = 0;
+    unsigned descriptor_select_pc = 0;
     bool expect_word_select = false;
     ProgramAdd relocation;
     // A conditional VCC pair may borrow an existing direct buffer slot
@@ -717,8 +758,13 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                   (parameters && i.op == SCmpEqU32 && a.kind == K::IntegerInlineConstant &&
                    b.kind == K::VccLo)));
             comparison = scalar_result(sm,i);
-            spill_select_pc = comparison && !spills.empty() ?
-                spill_descriptor_select(std::span(program.instructions).subspan(&i - program.instructions.data())) : 0;
+            descriptor_select_pc = 0;
+            if (comparison) {
+                const auto ops = std::span(program.instructions).subspan(&i - program.instructions.data());
+                if (!spills.empty()) descriptor_select_pc = spill_descriptor_select(ops);
+                if (!descriptor_select_pc && guards.empty() && phase == body)
+                    descriptor_select_pc = scheduled_descriptor_select(ops,pending);
+            }
             check(!expect_word_select || comparison);
             scc = Compare::integer(i.op,read(a),read(b));
             break;
@@ -1282,7 +1328,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                                      i.op == VAddNcU32)) || select ||
             (i.family == F::VOP3 && (i.op == VMed3F32 || i.op == VMadF32 || i.op == VLshlAddU32)) ||
             (i.family == F::MUBUF && (i.op == BufferLoadFormatXyz || i.op == BufferLoadFormatXyzw));
-        if (i.op != SCmpEqU32 && i.op != SCmpLgU32 && !preserves_comparison && pc >= spill_select_pc)
+        if (i.op != SCmpEqU32 && i.op != SCmpLgU32 && !preserves_comparison && pc >= descriptor_select_pc)
             comparison = {};
         pc += i.wordCount * 4;
     } catch (const ScalarMemory::DataflowError&) {
