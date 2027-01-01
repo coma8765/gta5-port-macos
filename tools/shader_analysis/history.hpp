@@ -228,6 +228,24 @@ inline void check_sync(const SubmissionCapture& capture, std::span<const Snapsho
     }
     require(samples == clocks, "capture_clock_mismatch");
 }
+
+// Every packet after the flip must have its own sync event in parent order.
+// Scratch lives in the command buffer. No registered surface, including a
+// different slot on the same port, can also own a synchronization write.
+inline void check_flip_events(const OfflineDisplay& display, std::span<const Packet> packets,
+                              std::span<const OrderedEvent> events, size_t flip) {
+    const auto start = std::ranges::upper_bound(packets, flip, {}, &Packet::offset);
+    if (start == packets.end() || size_t(packets.end()-start) != events.size())
+        throw Error{"incomplete_sync", flip};
+    for (size_t i = 0; i < events.size(); ++i) {
+        const auto* sync = std::get_if<SyncEvent>(&events[i]);
+        if (!sync || sync->offset != start[i].offset) throw Error{"sync_order", start[i].offset};
+        if (sync->kind != SyncOp::write_data && sync->kind != SyncOp::release_mem &&
+            sync->kind != SyncOp::standalone_release) continue;
+        for (size_t j = 0; j < display.addresses.size(); ++j)
+            DisplayUse{display, display.start + Word(j)}.check_write(sync->address, sync->bytes, sync->offset);
+    }
+}
 } // namespace history
 
 // Keep the proof local to one fresh reducer. No reusable permission or
@@ -270,12 +288,20 @@ public:
                 if (select != 2 && select != 3) continue;
                 const Address address = p.payload[2] | (Address(p.payload[3]) << 32);
                 if (address) {
-                    resource_range(address, 8, memory);
+                    try {
+                        resource_range(address, 8, memory);
+                    } catch (Error& e) {
+                        e.offset = p.offset;
+                        throw;
+                    }
                     clocks += select == 3;
                 }
             }
             require(clocks == entry.clocks, "target_clock_mismatch");
             std::vector<OrderedEvent> events;
+            std::optional<RenderingWaitRequest> waited;
+            std::optional<FlipRequest> flipped;
+            size_t sync_start{};
             CommandReducer reducer;
             reducer.reduce_impl(input, commands.address, &events, nullptr, FramePolicy::generic,
                                 DrawSupport::mixed, [&](std::span<const Word> child) {
@@ -297,8 +323,20 @@ public:
                     commands.words[pos[3].offset] == 0xc0023f01) {
                     display.check_fresh(commands.address, input.words.size_bytes(), pos[3].offset);
                     for (const auto& r : memory) display.check_fresh(r.address, r.data.size(), pos[3].offset);
+                    waited = request;
                 }
+            }, [&](FlipRequest request) -> BufferRange {
+                // The registration is immutable within this submission. The
+                // argument is opaque VideoOut data, never an address to read.
+                if (flipped || !waited || request.offset <= waited->offset || request.mode != 1 ||
+                    request.handle != waited->handle || request.buffer != waited->index)
+                    throw Error{"unsupported_operation", request.offset};
+                flipped = request;
+                sync_start = events.size();
+                return {entry.display->address(request.buffer), entry.display->allocation_size()};
             });
+            if (flipped)
+                check_flip_events(*entry.display, packets, std::span(events).subspan(sync_start), flipped->offset);
             return events;
         }
         throw Error{"missing_capture_target", 0};

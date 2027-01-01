@@ -754,14 +754,15 @@ def fixtures(probe, tmp):
         blocked = f'blocked\t{call_at}\tunsupported_operation'
         returned = f'blocked\t{return_at}\tunsupported_operation'
 
-        def repeat(want, child=full, value=1 << 32, after=(), change=None, **kwargs):
+        def repeat(want, child=full, value=1 << 32, after=(), change=None, clocks=2,
+                   displays=(display,)*3, **kwargs):
             words = enable + jump[:-1] + [0x0f200000 | len(child)] + disable
             assets = dict(memory)
             assets.update({0x18000: bytes(8), 0x19000: raw(*child), 0x1a000: struct.pack('<Q', value)})
             if change:
                 change(words, assets)
             volume(tail + wait + second + words + list(after), want, list(assets.items()),
-                   clocks=2, displays=(display,)*3, **kwargs)
+                   clocks=clocks, displays=displays, **kwargs)
 
         repeat('reduced\t0')
         repeat('reduced\t0', push_cx + bind + pop_cx)
@@ -843,6 +844,95 @@ def fixtures(probe, tmp):
             repeat(f'blocked\t{call_at}\tstale_call_history', first=prior_write)
         scratch = submission(stamp + graphics_barrier(len(stamp)), resources=[(0x4000, bytes(8))])
         repeat(f'blocked\t{call_at}\tstale_call_history', first=scratch.read_bytes())
+
+        # One flip matches the earlier wait. Its argument is opaque, including
+        # the high word. Both scratch labels are local to their physical NOP.
+        request = [0xc004105c, 7, 3, 1, 0x89abcdef, 0x12345678]
+        first_at = return_at + len(request)
+        last_at = first_at + len(barrier)
+        close_at = last_at + len(barrier)
+        first = graphics_barrier(first_at, gcr=0x103e0)
+        last = graphics_barrier(last_at, gcr=0x1c3e1)
+        close = [0xc0064900, 0x06000528, 3 << 29, 0x1c000, 0, 0, 0, 0]
+        interrupt = [0xc0064900, 0x06000528, 0x42000000, 0x1d000, 0, 0, 0, 0]
+        ending = request + first + last + close + interrupt
+
+        def finish(want, suffix=ending, change=None, clocks=3, **kwargs):
+            def attach(words, assets):
+                # A qword allocation overlaps the one-byte image store. Its
+                # size alone would otherwise qualify it as a release target.
+                assets.update({0x100000: bytes(16*16*4), 0x1c000: bytes(8), 0x1d000: bytes(8),
+                               0x20000: bytes(8), 0x1e004: bytes(8)})
+                if change:
+                    change(words, assets)
+            repeat(want, after=suffix, change=attach, clocks=clocks, **kwargs)
+
+        finish('reduced\t0')
+        finish('reduced\t0', child=unbound, value=0)
+        finish('reduced\t0', request[:4] + [0, 0] + ending[len(request):])
+        pair_display = ('display_range 7 16 16 3 2 1048576 1114112 1 16 0\n',)*3
+        finish('reduced\t0', displays=pair_display)
+        finish(returned, request[:2] + [4] + ending[3:], displays=pair_display)
+        # The other registered slot cannot double as a synchronization label.
+        finish(f'blocked\t{close_at+len(close)}\tactive_display_write',
+               ending[:-5] + [0x110000] + interrupt[4:], displays=pair_display,
+               change=lambda p, m: m.update({0x110000: bytes(8)}))
+        finish(blocked, child=unbound)
+        finish(blocked, change=lambda p, m: p.__setitem__(9, 0))
+        finish(missing, displays=())
+        finish(missing, displays=(display, '', display))
+        finish('blocked\t0\tcapture_target_mismatch', stale=True)
+        finish('blocked\t0\ttarget_clock_mismatch', clocks=2)
+        finish(returned, wait + ending)
+        for pos, value in [(0, 0xc004105d), (1, 8), (2, 4), (2, 0xffffffff), (3, 2)]:
+            changed = ending.copy()
+            changed[pos] = value
+            finish(returned, changed)
+        for size in [0, 1023, 1025]:
+            finish(returned, change=lambda p, m: m.update({0x100000: bytes(size)}) if size else m.pop(0x100000))
+        # Even an exact surface extent cannot also supply a predicate.
+        def slot_predicate(words, assets):
+            assets[0x100000] = assets.pop(0x1a000)
+            words[2] = 0x100000
+        finish(returned, change=slot_predicate, displays=('display_range 7 2 1 3 1 1048576 1 2 0\n',)*3)
+
+        def invalid_sync(at):
+            return f'blocked\t{at}\tunsupported_sync'
+
+        for extra in [wait, request, draw, enable, [0xc0017600, 0x240, 0]]:
+            finish(invalid_sync(first_at), request + extra + ending[len(request):])
+            finish(f'blocked\t{return_at+len(ending)}\tunsupported_operation', ending + extra)
+        # Derive every packet boundary independently from the generated
+        # stream. Every proper prefix after the flip must remain incomplete.
+        cursor = len(request)
+        while cursor < len(ending):
+            at_word = return_at + cursor
+            finish(f'blocked\t{at_word}\tincomplete_sync', ending[:cursor],
+                   clocks=2 + int(at_word > close_at))
+            cursor += 2 + ((ending[cursor] >> 16) & 0x3fff)
+        assert cursor == len(ending)
+        for start in [first_at, last_at]:
+            for packet, field in [(0, 1), (2, 1), (4, 1), (6, 1), (8, 1), (18, 4), (25, 5),
+                                  (33, 3), (37, 5), (44, 2), (47, 7)]:
+                changed = ending.copy()
+                changed[start-return_at+packet+field] ^= 1
+                finish(invalid_sync(start+packet), changed)
+        # All label references agree, but they belong to a different NOP.
+        stolen = graphics_barrier(last_at, first[22], 0x1c3e1)
+        finish(invalid_sync(last_at+18), request + first + stolen + close + interrupt)
+        for at_word in (close_at, close_at+len(close)):
+            for pos, value in [(1, 0x528), (3, 0xb000), (3, 0xc000), (3, 0x13000), (3, 0x18000),
+                               (3, 0x19000), (3, 0x1a000), (3, 0x1e004),
+                               (3, 0x14000), (3, 0x20000), (3, 0x50000), (3, 0x100000),
+                               (5, 1), (6, 1), (7, 1)]:
+                changed = ending.copy()
+                changed[at_word-return_at+pos] = value
+                finish(invalid_sync(at_word), changed)
+        finish(invalid_sync(close_at), request + first + last + interrupt + close)
+        finish(invalid_sync(close_at+len(close)), ending[:-5] + [0x1c000] + interrupt[4:])
+        for address, start in [(0x1c000, close_at), (0x1d000, close_at+len(close))]:
+            finish(invalid_sync(start), change=lambda p, m: m.update({address: bytes(16)}))
+            finish(f'blocked\t{start}\tmissing_range', change=lambda p, m: m.pop(address))
 
         volume(tail, 'blocked\t0\tcapture_target_mismatch', stale=True)
         rejected = f'blocked\t{12+at}\tunsupported_dispatch'

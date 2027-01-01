@@ -620,12 +620,13 @@ BufferRange volume_store(call_detail::Evidence& proof, const CommandEvent& launc
     return {plan.address, plan.footprint};
 }
 
-// Both timestamps bracketing an interior wait need separate exact owners.
-// Retain each write in the same ledger as the preceding grids and releases.
-void volume_timestamp(std::span<const Word> words, const Packet& release, call_detail::Evidence& proof) {
+// The timestamps bracketing a wait and both closing releases need distinct
+// qword owners. Keep these writes with the preceding grids and releases.
+void owned_release(std::span<const Word> words, const Packet& release, call_detail::Evidence& proof,
+                   Word control = 0x60000000) {
     using call_detail::require;
     const auto w = release.payload;
-    require(words[release.offset] == 0xc0064900 && w[0] == 0x06000528 && w[1] == 0x60000000 &&
+    require(words[release.offset] == 0xc0064900 && w[0] == 0x06000528 && w[1] == control &&
             !w[4] && !w[5] && !w[6]);
     const BufferRange output{pointer(w.subspan(2)), 8};
     require(output.address && !(output.address % 8));
@@ -703,7 +704,7 @@ bool depth_volume_grid(Submission input, std::span<const Packet> body, size_t i,
     // No consumer can use the pre-store snapshots beyond the release.
     // A following wait requires a separate history proof.
     require(cursor == i+1 && (i+2 == body.size() || words[body[i+2].offset] == 0xc0021018));
-    volume_timestamp(words, body[cursor], proof);
+    owned_release(words, body[cursor], proof);
     return true;
 } catch (const Error&) {
     return false;
@@ -855,23 +856,20 @@ bool record_marked_barrier(std::span<const Word> words, Address commands,
 // decode_scoped_graphics_sync. No restores, external labels or range grants.
 // Validate the entire envelope before recording even the first event.
 bool record_graphics_barrier(std::span<const Word> words, Address commands,
-                             std::span<const Packet> packets, std::vector<OrderedEvent>& ordered) {
-    constexpr std::array<Word, 8> events{
-        0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x2e, 0xc0004600, 0x2c};
+                             std::span<const Packet> packets, std::vector<OrderedEvent>& ordered,
+                             Word flip_gcr = 0) {
+    if (!commands) return false;
     const auto at = packets.front().offset;
     const auto tail = words.subspan(at);
-    if (!commands || tail.size() < events.size() + 47 ||
-        !std::ranges::equal(tail.first(events.size()), events)) return false;
-
-    const auto nop = at + events.size();
+    const auto nop = at + 8;
     const Address label = (commands + nop * 4 + 11) & ~Address{7};
     const Word lo = Word(label), hi = Word(label >> 32);
-    // Only the two graphics GCRs from decode_scoped_graphics_sync.
-    // Keep the original acquire intact for record_scratch.
-    const auto payload = words.subspan(nop, 47);
-    const Word gcr = payload.back();
-    if (gcr != 0x103c0 && gcr != 0x103e0) return false;
-    const std::array<Word, 47> scratch{
+    // Ordinary barriers retain their two graphics GCRs. After a checked
+    // flip each barrier has a single, position-specific cache operation.
+    if (!flip_gcr && (tail.size() < 55 || (tail[54] != 0x103c0 && tail[54] != 0x103e0))) return false;
+    const Word gcr = flip_gcr ? flip_gcr : tail[54];
+    const std::array<Word, 55> expected{
+        0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x2e, 0xc0004600, 0x2c,
         0xc0081000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0xc0055000, 0xc0000000, 0, 0, lo, hi, 4,
         0xc0064900, 0x06000514, 0x20000000, lo, hi, 1, 0, 0,
@@ -879,12 +877,45 @@ bool record_graphics_barrier(std::span<const Word> words, Address commands,
         0xc0053c00, 0x06000013, lo, hi, 1, UINT32_MAX, 0x19,
         0xc0017904, 0x342, 0xc8000000,
         0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, gcr};
-    if (!std::ranges::equal(payload, scratch)) return false;
+    const auto mismatch = std::ranges::mismatch(expected, tail);
+    if (mismatch.in1 != expected.end()) {
+        if (!flip_gcr) return false;
+        if (mismatch.in2 == tail.end()) throw Error{"incomplete_sync", words.size()};
+        const auto offset = at + (mismatch.in2 - tail.begin());
+        const auto next = std::ranges::upper_bound(packets, offset, {}, &Packet::offset);
+        throw Error{"unsupported_sync", next[-1].offset};
+    }
 
     for (const auto& event : packets.first(4))
         ordered.emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
     record_scratch(packets.subspan(4, 7), label, ordered);
     return true;
+}
+
+// The two barriers each own one aligned scratch label inside the protected
+// parent. Only the final timestamp and interrupt may write external memory.
+void record_flip_sync(std::span<const Word> words, Address commands, std::span<const Packet> packets,
+                      call_detail::Evidence& proof, std::vector<OrderedEvent>& ordered) {
+    for (Word gcr : {0x103e0u, 0x1c3e1u}) {
+        if (packets.empty()) throw Error{"incomplete_sync", words.size()};
+        if (!record_graphics_barrier(words, commands, packets, ordered, gcr))
+            throw Error{"unsupported_sync", packets.front().offset};
+        packets = packets.subspan(graphics_barrier_packets);
+    }
+    for (Word control : {0x60000000u, 0x42000000u}) {
+        if (packets.empty()) throw Error{"incomplete_sync", words.size()};
+        const auto& release = packets.front();
+        try {
+            owned_release(words, release, proof, control);
+        } catch (const Error&) {
+            throw Error{"unsupported_sync", release.offset};
+        }
+        auto event = decode_generic_standalone(release, words[release.offset]);
+        event.bytes = 8;
+        ordered.emplace_back(event);
+        packets = packets.subspan(1);
+    }
+    if (!packets.empty()) throw Error{"unsupported_operation", packets.front().offset};
 }
 
 SyncEvent decode_sync(const Packet& p, Word header, Address commands) {
@@ -964,7 +995,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                                                        FrameCommands* frame, FramePolicy policy,
                                                        DrawSupport support,
                                                        const std::function<void(std::span<const Word>)>& depth,
-                                                       const WaitProof& wait) try {
+                                                       const WaitProof& wait, const FlipProof& flip) try {
     auto current = state;
     std::shared_ptr<RegisterFile> pending;
     std::vector<CommandEvent> events;
@@ -1068,8 +1099,23 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     for (size_t i = 0; i < body.size(); ++i) {
         const auto& p = body[i];
         const auto header = input.words[p.offset];
-        // A checked return and reset do not authorize any later work.
-        if (i == second_call + 2) throw Error{"unsupported_operation", p.offset};
+        // Only the checked return and reset can reach this terminal flip.
+        // Reserve its entire allocation against both child and parent reads,
+        // prior stores and every trailing release. No display data is sampled.
+        if (i == second_call + 2) {
+            if (!flip || header != 0xc004105c) throw Error{"unsupported_operation", p.offset};
+            const auto w = p.payload;
+            const auto slot = flip({p.offset, w[0], w[1], w[2], pointer(w.subspan(3))});
+            auto& proof = prefix.proof;
+            try {
+                proof.separate(slot);
+                proof.read_exact(slot);
+            } catch (const Error&) {
+                throw Error{"unsupported_operation", p.offset};
+            }
+            record_flip_sync(input.words, commands, body.subspan(i+1), proof, *ordered);
+            break;
+        }
         if (i == volume_wait && wait) {
             // depth_volume_grid proved the preceding timestamp allocation.
             // Its ordinary sync event must still own that exact parent packet.
@@ -1082,7 +1128,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
 
             const auto& next = body[i+1];
             try {
-                volume_timestamp(input.words, next, proof);
+                owned_release(input.words, next, proof);
             } catch (const Error&) {
                 throw Error{"invalid_wait_release", next.offset};
             }
