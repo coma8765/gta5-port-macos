@@ -600,6 +600,21 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             }
             break;
         }
+        case O::SBitcmp0B32: {
+            const auto raw = i.rawWords[0];
+            const auto index = (raw >> 8) & 255u;
+            require(!loop && !outer && i.family == F::SOPC && i.wordCount == 1 && !i.is64Bit &&
+                    i.sourceCount == 2 && raw >> 16 == 0xbf0c && i.destination.kind == K::Scc &&
+                    i.source0.kind == K::ScalarRegister && i.source0.reg <= 105 &&
+                    i.source0.reg == (raw & 255u) && i.source1.kind == K::IntegerInlineConstant &&
+                    index >= 128 && index <= 208 &&
+                    i.source1.value == (index <= 192 ? index-128u : 192u-index));
+            // Capture the ready word now. A single clear bit proves neither
+            // a whole-word zero nor a binding-time decision about a read.
+            const auto mask = 1u << (i.source1.value & 31u);
+            pred.scc = define("bool","(" + read(i.source0) + " & " + std::to_string(mask) + "u) == 0u");
+            break;
+        }
         case O::SCmpLgU64: {
             require(!loop && !outer && i.family == F::SOPC && i.wordCount == 1 &&
                     i.destination.kind == K::Scc && i.source1.kind == K::ScalarRegister);
