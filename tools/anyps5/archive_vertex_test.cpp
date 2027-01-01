@@ -1978,6 +1978,111 @@ void counter_loop() {
                 catch (const std::runtime_error&) { continue; }
                 throw std::runtime_error("accepted stale overlapping input");
             }
+            if (pending == 1) {
+                // Generate a separate XY address in v1 from v3. The
+                // stride/origin pair and addend share a prefix descriptor.
+                Code indexed(multi.begin(),multi.begin()+partial-3);
+                indexed[8] = 0xf4240106; // s4:5
+                indexed[9] = 0xfa000000;
+                indexed.insert(indexed.begin()+10,{0xf4200b86,0xfa000008}); // s46
+                const auto alu = indexed.size();
+                indexed.insert(indexed.end(),{
+                    0x81eb0580,0xe0082000,0x26000c01, // -origin, XYZ
+                    0xd76d0003,261u | (46u << 9) | (107u << 18),
+                    0x926a8090,0xbf088104,
+                    0xd7460001,259u | (130u << 9) | (131u << 18),
+                    0x342c0682,0xe0042000,0x80071401, // v22, XY in v20:21
+                    0xbf8c3f72});
+                indexed.insert(indexed.end(),exact.begin()+7,exact.begin()+13);
+                indexed.insert(indexed.end(),{0xbf8c3f70,0x7e1402f9,0x50615,
+                                               0x7d8814f9,0x0686806a});
+                indexed.insert(indexed.end(),exact.begin()+13,exact.end());
+                const auto addressed = request(indexed);
+                Word params[]{3,7,8,0}, xy[16*4]{};
+                for (unsigned j = 0; j < 16*4; ++j) xy[j] = 200+j;
+                auto roots = bank;
+                roots[20] = 0x3000;
+                roots[21] = 16u << 16;
+                roots[22] = 16;
+                roots[23] = 0x4dfac;
+                const Snapshot input[]{{0x1000,bytes(params)},ranges[1],ranges[2],ranges[3],
+                    ranges[4],ranges[5],ranges[6],{0x3000,bytes(xy)},memory[2],memory[3]};
+                VertexState lane{.users=roots,.memory=input,.vertex_count=3};
+                const auto step = addressed.step(lane,2,254);
+                if (!step.active || step.indices != proof.indices || step.xy != VertexCounterRequest::XY{20,8,15} ||
+                    step.later.size() != 1 || step.pending_data.size() != 2 ||
+                    step.pending_data.back() != VertexCounterRequest::Words{260,261,0,0} ||
+                    step.pending_descriptors.back()[0] != 0x3000)
+                    throw std::runtime_error("wrong independent XY evidence");
+                addressed.recheck(lane,step);
+                xy[62]++; // untouched Z
+                addressed.recheck(lane,step);
+                for (auto* word : {&xy[60],&xy[61],&params[1]}) {
+                    ++*word;
+                    fails("stale_counter_step",[&]{ addressed.recheck(lane,step); });
+                    --*word;
+                }
+                --params[2];
+                fails("stale_counter_step",[&]{ addressed.recheck(lane,step); });
+                ++params[2];
+                const auto middle = addressed.step(lane,1,0);
+                roots[22]--;
+                fails("stale_counter_step",[&]{ addressed.recheck(lane,middle); });
+                fails("counter_index_bounds",[&]{ addressed.step(lane,2,0); });
+                roots[22]++;
+                roots[23] = 0x14204;
+                fails("unsupported_buffer_control",[&]{ addressed.step(lane,0,0); });
+                roots[23] = 0x4dfac;
+                roots[20] = 0x2400;
+                roots[22] = 3;
+                fails("counter_view_alias",[&]{ addressed.step(lane,0,0); });
+                roots[20] = 0x3000;
+                roots[22] = 16;
+                lane.memory = std::span(input).first(8);
+                const auto inactive = addressed.step(lane,0,0);
+                if (inactive.active || !inactive.xy || inactive.xy->index != 7 || addressed.step(lane,1,1).active)
+                    throw std::runtime_error("XY changed inactive lane");
+                params[0] = 1;
+                if (addressed.step(lane,2,0).active) throw std::runtime_error("ignored stride guard");
+                params[0] = 3;
+                fails("missing_range",[&]{ addressed.step(lane,1,0); });
+                for (auto [origin,bias] : {std::pair{9u,8u}, {0u,1u << 30}, {0u,UINT32_MAX}}) {
+                    params[1] = origin;
+                    params[2] = bias;
+                    fails("counter_index_bounds",[&]{ addressed.step(lane,bias == UINT32_MAX ? 1 : 0,0); });
+                }
+                params[1] = 7;
+                params[2] = 8;
+                lane.memory = lane.memory.first(7);
+                fails("missing_range",[&]{ addressed.step(lane,0,0); });
+
+                auto refuse = [&](const Code& bad) {
+                    auto program = fixture(16,7);
+                    program.insert(program.begin()+14,bad.begin(),bad.end());
+                    try { (void)translate(program); }
+                    catch (const VertexCounterRequest&) { throw; }
+                    catch (const std::runtime_error&) { return; }
+                    throw std::runtime_error("accepted unverified XY address");
+                };
+                for (auto [pos,mask] : {std::pair{0u,256u}, // negate stride
+                        {4u,(46u ^ 43u) << 9}, // key instead of addend
+                        {6u,256u}, {8u,512u}, {8u,1u << 18}, // threshold, shift, constant
+                        {9u,(22u ^ 1u) << 17}, // overwrite address before issue
+                        {10u,0x40000u}, {11u,2u}, // X width, wrong VGPR
+                        {12u,1u}, {19u,1u}, // packed or XY still pending
+                        {21u,1u}, {22u,512u}}) { // wrong component or comparison
+                    auto bad = indexed;
+                    bad[alu+pos] ^= mask;
+                    refuse(bad);
+                }
+                for (Word reg : {5u,46u}) {
+                    auto stale_source = indexed;
+                    // The second selector overwrites its offset scratch.
+                    stale_source[second_key+2] = 0x9380ff2c | (reg << 16);
+                    stale_source[alu+2] = (reg << 24) | 0xc01;
+                    refuse(stale_source);
+                }
+            }
             scalar[0] = 3;
             scalar[1] = 0;
         }
