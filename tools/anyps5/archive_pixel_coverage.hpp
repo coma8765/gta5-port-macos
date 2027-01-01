@@ -200,7 +200,7 @@ struct PixelCoverage {
         using namespace ShaderRecompiler;
         using O = RdnaOpcode;
         using F = RdnaInstructionFamily;
-        if (!empty) return;
+        if (!empty) return check_coordinates(i,wqm && !pred.guarded(),require);
         if (immediate_restore && !restored) require(i.programCounter == immediate_restore);
         // A discarded wave might have skipped every resource access.
         if (i.family == F::SMEM && (restored || !(second_quad_filter &&
@@ -237,6 +237,46 @@ struct PixelCoverage {
             require((wqm || arm_filter || scalar_filter) && i.rawWords[0] == (0xbefe0400u | pair));
             restored = true;
         }
+        check_coordinates(i,wqm && !pred.guarded(),require);
+    }
+
+    // WQM adds lanes. A value computed under exact EXEC (even P1 of
+    // a later P2) need not exist on those helpers. With such a prefix,
+    // accept only coordinates rebuilt by full-quad interpolation. The
+    // ordinary input checks still validate matching channels and waits.
+    bool exact_writes{};
+    std::bitset<256> quad_p1, quad_uv;
+
+    void check_coordinates(const ShaderRecompiler::RdnaInstruction& i,
+                           bool whole_quad, auto require) {
+        using namespace ShaderRecompiler;
+        using O = RdnaOpcode;
+        if (empty && exact_writes && i.op == O::ImageSample &&
+            i.imageSampleFlags != RdnaImageSampleFlagLod) {
+            const unsigned first = i.imageSampleFlags == RdnaImageSampleFlagBias;
+            for (unsigned n = first; n < first+2; ++n) {
+                const auto r = VectorMemory::address(i,n,first+2,require);
+                require(r < quad_uv.size() && quad_uv[r]);
+            }
+        }
+        if (i.op == O::SWqmB64) {
+            quad_p1.reset();
+            quad_uv.reset();
+        }
+        if (i.destination.kind != RdnaOperandKind::VectorRegister) return;
+        if (!whole_quad) exact_writes = true;
+        if (!exact_writes) return;
+        const unsigned dst = i.destination.reg;
+        if (dst >= quad_uv.size()) return; // ordinary operand validation rejects this
+        // Check addresses above before an overlapping sample replaces them.
+        const bool complete = whole_quad && i.op == O::VInterpP2F32 && quad_p1[dst];
+        const unsigned count = std::max(1u,unsigned(i.dataDwordCount));
+        for (unsigned n = dst; n < dst+count && n < quad_uv.size(); ++n) {
+            quad_p1.reset(n);
+            quad_uv.reset(n);
+        }
+        if (whole_quad && i.op == O::VInterpP1F32) quad_p1.set(dst);
+        if (complete) quad_uv.set(dst);
     }
 };
 }
