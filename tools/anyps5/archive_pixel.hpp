@@ -159,7 +159,13 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                (pred.regions.back().restore == pred.none || pred.regions.back().outer_restore))
             pred.join(pc,inputs,body,require);
         coverage.check_live(i,pred,wqm,require);
-        inputs.reject_write(i);
+        // A straight-line saved EXEC differs from activity(), which
+        // tracks scalar branch bypasses. Keep queue and restore checks.
+        const bool empty_exec = !wqm && !loop && !outer && !pred.expanding &&
+            pred.regions.size() == 1 && pred.regions.front().restore != pred.none &&
+            !pred.regions.front().target && pred.regions.front().condition == "false" &&
+            inputs.issued == inputs.retired;
+        const bool masked_write = inputs.masked_write(i,empty_exec);
         // On an unconditional edge directly to a full VM wait, no
         // instruction can consume a local result before that drain. Apply
         // it to this arm only, before guard() restores the incoming queue.
@@ -179,7 +185,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require(pc < r.target || (&r == &pred.regions.back() && pc == r.target &&
                         (i.op == O::SMovB64 || i.op == O::SAndn2B64)));
             }
-            require(i.family != F::MUBUF && i.family != F::EXP &&
+            require((masked_write || i.family != F::MUBUF) && i.family != F::EXP &&
                     i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32);
             // No other control edge or scalar effect may change this mask.
             // SMEM still goes through the wave-activity check below.
@@ -192,6 +198,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         i.op == O::VInterpP1F32 || i.op == O::VInterpP2F32 ||
                         (i.op == O::SMovB64 && i.destination.kind == K::ExecLo &&
                          pc < pred.regions.back().target));
+        }
+        if (masked_write) {
+            pc += 4*i.wordCount;
+            continue;
         }
         if (row && pc == row->entry) {
             require(outer && !loop && inputs.issued == inputs.retired);

@@ -65,15 +65,26 @@ struct VectorMemory : ReadQueue {
         throw std::runtime_error(std::string(reason) + " at byte " + std::to_string(i.programCounter));
     }
 
-    // Snapshot uploads cannot establish ownership or order side effects.
-    // A VM read wait is insufficient even when the result is discarded.
-    static void reject_write(const ShaderRecompiler::RdnaInstruction& i) {
+    // An empty EXEC suppresses vector stores and the atomic return even
+    // without a branch. Admit only index-only buffer ops with zero offset
+    // and a full, unmodified 2D image store. No snapshot can authorize
+    // even one active writer, including a non-returning atomic.
+    static bool masked_write(const ShaderRecompiler::RdnaInstruction& i, bool empty_exec) {
         using enum ShaderRecompiler::RdnaOpcode;
+        const auto first = i.rawWords[0], second = i.rawWords[1];
+        const bool suppressed = empty_exec && i.wordCount == 2 && i.unsupportedReason.empty();
+        const bool indexed = suppressed && (second & 0xffe00000u) == 0x80000000u;
         switch (i.op) {
-        case BufferAtomicAdd: unsupported(i,"unproven writable buffer and atomic ordering");
-        case BufferStoreFormatX: unsupported(i,"unproven writable formatted buffer and store ordering");
-        case ImageStore: unsupported(i,"unproven writable image and store ordering");
-        default: break;
+        case BufferAtomicAdd:
+            if (indexed && (first == 0xe0c82000u || first == 0xe0c86000u)) return true;
+            unsupported(i,"unproven writable buffer and atomic ordering");
+        case BufferStoreFormatX:
+            if (indexed && first == 0xe0102000u) return true;
+            unsupported(i,"unproven writable formatted buffer and store ordering");
+        case ImageStore:
+            if (suppressed && first == 0xf0200f08u && !(second >> 21)) return true;
+            unsupported(i,"unproven writable image and store ordering");
+        default: return false;
         }
     }
 
