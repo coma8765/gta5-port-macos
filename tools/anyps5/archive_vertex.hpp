@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -27,7 +28,59 @@ struct VertexState {
     // Only a draw can authorize specialization. Rebind its reads on every use.
     std::span<const ps5::gpu::Snapshot> memory{};
     std::span<const ps5::gpu::Snapshot> fixture{}; // arithmetic-only --vertex-inspect
+    // Opt in only for a linked, zero-based contiguous draw. Retranslate
+    // whenever its invocation bounds, user bank or immutable bytes change.
+    unsigned vertex_count{};
 };
+
+// Match a single straight-line producer and consumer. Normal lowering
+// still checks readiness, operand modifiers and every relative target.
+inline std::optional<uint32_t> formatted_lane_index(
+        std::span<const ShaderRecompiler::RdnaInstruction> ops, VertexState state,
+        ScalarMemory& sm) {
+    using namespace ShaderRecompiler;
+    using enum RdnaOpcode;
+    using K = RdnaOperandKind;
+    if (ops.size() < 6 || !state.vertex_count || state.memory.empty() || !state.fixture.empty())
+        return {};
+    const auto& load = ops[0];
+    const auto& shift = ops[2];
+    const auto& lane = ops[3];
+    const auto& move = ops[4];
+    const unsigned base = load.source1.reg;
+    if (load.op != BufferLoadFormatX || load.dataDwordCount != 1 ||
+        (load.rawWords[0] & 0xfffff003u) != 0xe0002000u ||
+        (load.rawWords[1] >> 24) != 128 || !sm.direct(base,4) ||
+        load.destination.reg == load.source0.reg || ops[1].op != SWaitcnt ||
+        shift.op != VLshlrevB32 || shift.family != RdnaInstructionFamily::VOP2 ||
+        shift.wordCount != 1 || shift.source0.kind != K::IntegerInlineConstant ||
+        shift.source0.value >= 32 || shift.source1.kind != K::VectorRegister ||
+        shift.source1.reg != load.destination.reg || shift.destination.reg == load.source0.reg ||
+        shift.destination.reg == load.destination.reg ||
+        lane.op != VReadfirstlaneB32 || lane.source0.reg != shift.destination.reg ||
+        (lane.destination.reg >= base && lane.destination.reg < base+4) ||
+        move.op != SMovB32 || move.destination.kind != K::M0 ||
+        move.source0.kind != K::ScalarRegister || move.source0.reg != lane.destination.reg ||
+        ops[5].op != VMovrelsB32) return {};
+
+    const unsigned offset = load.memoryOffset;
+    IndexedBuffer request{sm.reference(base,4),offset+4,1};
+    request.formatted_offset = offset;
+    const auto words = descriptor<4>(request.descriptor,{},{},state.users);
+    const auto view = indexed_view(request,words,state.memory);
+    if (state.vertex_count > view.records) return {};
+    // Equality is required after unsigned DWORD truncation. No particular
+    // invocation is guaranteed to be the first active lane.
+    std::optional<uint32_t> common;
+    for (unsigned id = 0; id < state.vertex_count; ++id) {
+        uint32_t bits;
+        std::memcpy(&bits,view.bytes.data()+size_t(id)*view.stride+offset,sizeof(bits));
+        const uint32_t index = bits << shift.source0.value;
+        if (common && *common != index) return {};
+        common = index;
+    }
+    return common;
+}
 
 // Preserve a scalar equality through independent lane restores up to the
 // descriptor select. The first restored word feeds a vector multiply. Neither
@@ -124,6 +177,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     scalar[3] = counts;
     Value m0 = unknown;
     RelativeSource relative;
+    unsigned lane_pc = 0;
+    std::optional<uint32_t> lane_index;
     enum Phase { setup, allocated, prim_mask, exported, waited, body, position, finished };
     Phase phase = setup;
     bool uses_extract64 = false, compare_float = false, turns = false, median = false;
@@ -1030,6 +1085,10 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             check(phase == body && guards.empty() && i.family == F::VOP1 && i.wordCount == 1 &&
                   a.kind == K::VectorRegister && d.kind == K::ScalarRegister);
             const auto x = read(a);
+            if (lane_index && pc == lane_pc) {
+                save(physical(d),x,{{{ScalarOffset::literal,*lane_index}}});
+                break;
+            }
             if (!broadcasts.contains(x)) unsupported("primitive first active lane requires a uniform source");
             save(physical(d),x);
             break;
@@ -1091,7 +1150,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             };
             if (i.op == ImageLoad) vm.image_load(i,stage,msl,sm,get,put,check);
             else if (i.op == ImageSample) vm.vertex_sample(i,stage,msl,sm,get,put,check);
-            else vm.buffer_load(i,stage,msl,sm,get,put,check,active);
+            else {
+                vm.buffer_load(i,stage,msl,sm,get,put,check,active);
+                if (state.vertex_count && i.op == BufferLoadFormatX && guards.empty() &&
+                    vgpr[a.reg] == "id") {
+                    const auto ops = std::span(program.instructions).subspan(&i - program.instructions.data());
+                    lane_index = formatted_lane_index(ops,state,sm);
+                    if (lane_index) lane_pc = ops[3].programCounter;
+                }
+            }
             break;
         }
         case SWaitcnt:
