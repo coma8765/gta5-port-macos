@@ -93,6 +93,63 @@ int main() try {
     auto decode = [](const Code& words) {
         return archive_graphics::vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(words));
     };
+    // Select EXEC or zero into s20:21 from a constant comparison, then
+    // branch to the exact restore. Observe the scalar result after the join.
+    auto guarded = [](const Code& body) {
+        auto words = fixture(16, 7);
+        words.insert(words.begin()+14, body.begin(), body.end());
+        return words;
+    };
+    auto reject_at = [](const Code& words, unsigned index) {
+        try {
+            (void)translate(words);
+        } catch (const std::runtime_error& e) {
+            if (std::string(e.what()).contains("at byte " + std::to_string(4*index) + " ")) return;
+            throw;
+        }
+        throw std::runtime_error("accepted unsafe guarded scalar operation");
+    };
+    constexpr Word full = 0xbf068080, empty = 0xbf068180, select_exec = 0x8594807e;
+    constexpr Word save = 0xbe982414, restore = 0xbefe0418, execz = 0xbf880000;
+    constexpr Word load = 0xf4240000 | (4u << 6) | 6u, offset = 0xfa000000;
+    constexpr Word wait = 0xbf8cc07f, move = 0xbe860305, consume = 0x7e0a0206;
+    auto arm = guarded({0xbe860381, full, select_exec, save, execz | 4,
+                        load, offset, wait, move, restore, consume});
+    auto taken = decode(arm);
+    if (taken.reads.size() != 1 || taken.reads.front().bytes != 8 ||
+        !taken.source.contains("= b4[1];"))
+        throw std::runtime_error("guarded scalar result lost");
+    reject(arm, 21, 0x100); // partial LGKM wait before move
+    reject(arm, 19, (4u ^ 24u) << 6); // load destroys saved EXEC
+    reject(arm, 22, (6u ^ 25u) << 16); // move destroys saved EXEC high word
+    reject(arm, 23, 2); // mismatched restore
+    arm[19] = load ^ 6u; // absent descriptor at s0
+    reject_at(arm, 19);
+    arm[15] = empty;
+    auto skipped = decode(arm);
+    if (!skipped.reads.empty() || !skipped.source.contains("= 1u;"))
+        throw std::runtime_error("skipped scalar arm changed state");
+    auto nested = guarded({full, select_exec, save, execz | 7,
+                           0xbe9a247e, execz | 4, load, offset, wait, move,
+                           0xbefe041a, restore, consume});
+    if (decode(nested).reads.size() != 1) throw std::runtime_error("nested scalar read lost");
+    reject(nested, 16, 20u ^ 106u); // undefined outer predicate
+    reject(nested, 20, (4u ^ 24u) << 6); // clobber outer save
+    // A taken load stays pending across the restore. A skipped wait
+    // cannot release a request issued before the branch.
+    constexpr Word one = 0xf4200000 | (106u << 6) | 6u, use_vcc = 0x7e0a026a;
+    auto deferred = guarded({0xbe98247e, execz | 2, one, offset, restore, wait, use_vcc});
+    if (!translate(deferred).contains("= b4[0];"))
+        throw std::runtime_error("guarded VCC load lost across restore");
+    reject(deferred, 19, 0x100);
+    reject_at(guarded({one, offset, 0xbe982480, execz | 1, wait, restore, use_vcc}), 20);
+    auto uncertain = guarded({0x7d840a80, 0xbe98246a, execz | 6,
+                              0xbe9a247e, execz | 3, one, offset, wait,
+                              0xbefe041a, restore, use_vcc});
+    reject_at(uncertain, 19); // known inner mask cannot prove outer activity
+    // Lane-varying VCC cannot prove whether the wave executes the move.
+    reject_at(guarded({0xbe860381, 0x7d840a80, 0xbe98246a, execz | 1,
+                       0xbe860382, restore, consume}), 18);
     // Capture an SCC comparison in a lane mask, then overwrite both
     // SCC and VCC before choosing the index used by position and param0.
     Code fields = fixture(16, 7);
