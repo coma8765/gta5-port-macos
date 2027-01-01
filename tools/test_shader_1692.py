@@ -86,6 +86,33 @@ template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x)
                    reject="at byte 12")
         self.probe([*write(37, 129), ZERO, pixel.FULL, 0], reject="wave size")
 
+    def test_registered_lane_width(self):
+        for width, control in ((0, {}), (32, {0xa1b6: 0x8000}), (64, {0xa1b6: 0})):
+            regs = {**pixel.state(9), **control}
+            for lane in (0, 31, 32, 63):
+                code = [*write(lane, 129), *read(lane, 6), 0x7e000206, pixel.FULL, 0]
+                self.probe(code, regs, reject="wave size" if lane >= 32 and width != 64 else None)
+            # Identical code with a changed registration must not reuse a width.
+            pair = [*write(1, 127), ZERO, *write(0, 126), *read(0, 10), *read(1, 11),
+                    0xbefe040a, pixel.FULL, 0]
+            self.probe(pair, regs, reject="wave size" if width != 64 else None)
+        self.probe([*write(0, 129), *write(32, 130), *read(0, 6), 0x7e000206, pixel.FULL, 0], regs)
+        for bad in ([*write(1, 127), *write(1, 126)], [*write(1, 127), *write(1, 129)],
+                    [*write(1, 127), *write(0, 126), *read(0, 10), *read(1, 13)],
+                    [*write(1, 127), *write(0, 126), *read(0, 10), *read(0, 10)],
+                    [*write(1, 127)], [*write(0, 126)]):
+            self.probe([*bad, ZERO, pixel.FULL, 0], regs, reject="unsupported pixel")
+
+    def test_separated_exec(self):
+        start = [0xbe84047e, *write(3, 5)]
+        rest = [*write(2, 4), 0xf4280100, 0xfa000010, 0xbf8cc07f,
+                *read(3, 11), ZERO, *read(2, 10), 0xbefe040a, pixel.FULL, 0]
+        self.probe([*start, 0x92068c8c, 0xbefe0a7e, *rest])
+        self.probe([0xbe84047e, 0xbefe0a7e, *write(3, 5), 0x92068c8c, *rest])
+        for bad in ([*scalar(5, 0)], [*write(3, 4)], [0xbf820001, ZERO],
+                    [*read(3, 11)], [*vector(8, 0)]):
+            self.probe([*start, *bad, 0xbefe0a7e, *rest], reject="unsupported pixel")
+
     def test_modifiers(self):
         self.probe([ZERO, 0x7e0002f9, 0x00560600, pixel.FULL, 0], reject="at byte 4")
         self.probe([ZERO, 0x340000f9, 0x06160600, pixel.FULL, 0], reject="at byte 4")

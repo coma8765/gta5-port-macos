@@ -21,6 +21,7 @@ struct PixelRequest {
     std::array<unsigned,32> routes{}, vertex_masks{};
     unsigned attributes{}, input_enable{}, input_address{};
     bool linked{}, verified_draw{};
+    unsigned wave_size{}; // zero until this draw supplies SPI_PS_IN_CONTROL
 };
 
 inline PixelRequest pixel_request(auto get, const std::array<unsigned,32>& vertex_masks,
@@ -45,7 +46,11 @@ inline PixelRequest pixel_request(auto get, const std::array<unsigned,32>& verte
     r.vertex_masks = vertex_masks;
     r.input_enable = get(0xa1b3).value_or(0);
     r.input_address = get(0xa1b4).value_or(0);
-    r.attributes = get(0xa1b6).value_or(0) & ~0x8000u; // wave32 does not change the route
+    if (const auto control = get(0xa1b6)) {
+        r.attributes = *control & ~0x8000u;
+        if (r.attributes > 32) throw std::runtime_error("unsupported_pixel_inputs");
+        r.wave_size = (*control & 0x8000u) ? 32 : 64;
+    }
     for (unsigned n = 0; n < 32; ++n)
         r.routes[n] = get(0xa191+n).value_or(~0u);
     return r;
