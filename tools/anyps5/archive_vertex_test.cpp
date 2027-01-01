@@ -442,6 +442,100 @@ void vertex_descriptor_pressure() {
     reject(stale,issue+1,0);
 }
 
+void vcc_paired_reads() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    constexpr Word wait = 0xbf8cc07f, raw = 0xf4080004;
+    // s48:49 = 0 != s44. Both the source and the pair are recycled
+    // after the copy to VCC. Only the selected x8 record is available.
+    Code body{raw | (40u << 6),0xfa000000,wait,0xf4200014u | (44u << 6),0xfa000010,wait,
+              0x7c1a58f9,0x8686b080,0xbeea0430,0xbeb00380,0xbeac0380,0xbf86000f};
+    auto arm = [&](Word d, Word offset, Word source) {
+        const Word base = d/2;
+        body.insert(body.end(),{0x7e0c02f2,raw | (d << 6),0xfa000020,
+            raw | ((d+4) << 6),0xfa000030,wait,
+            0xf4280000u | ((d+8) << 6) | base,0xfa000000,
+            0xf4241a80u | base,0xfa000040,0xf42c0000u | base,0xfa000000u | offset,wait,
+            0x7e0a0200u | source});
+    };
+    arm(12,160,0);
+    body.push_back(0xbf82000e);
+    arm(24,96,7);
+    auto code = fixture(16,7);
+    code.insert(code.begin()+14,body.begin(),body.end());
+    const auto stage = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+    if (stage.reads.size() != 12 || !stage.source.contains("r1 = b6[0];") ||
+        !stage.source.contains("r3 = b9[7];") ||
+        !stage.source.contains("(!(rdna_compare(0u, b1[0], 13u))) ? r3 : r1;"))
+        throw std::runtime_error("wrong VCCZ scalar join");
+
+    std::array<Word,2> users{0x1000,0};
+    std::array<Word,4> control{0x2000,16u<<16,2,0x4dfac}, data{0x3000,16u<<16,12,0x4dfac};
+    std::array<Word,1> test{};
+    std::array<uint8_t,16> common{};
+    std::array<uint8_t,32> selected{};
+    auto bytes = [](const auto& a) {
+        return std::span{reinterpret_cast<const uint8_t*>(a.data()),sizeof(a)};
+    };
+    Snapshot memory[]{{0x1000,bytes(control)},{0x2010,bytes(test)},{0x1020,bytes(data)},
+                      {0x1030,common},{0x3000,common},{0x3040,bytes(common).first(8)},{0x30a0,selected}};
+    auto bind_now = [&]{ return archive_graphics::bind(stage.reads,users,memory); };
+    auto bad = [&](std::string_view why) {
+        try { (void)bind_now(); }
+        catch (const Error& e) { if (e.reason == why) return; throw; }
+        throw std::runtime_error("unproven paired scalar range");
+    };
+    for (Word bits : {0u,0x80000000u,1u,0xbf800000u,0x7fc00000u}) {
+        test[0] = bits;
+        memory[6].address = std::bit_cast<float>(bits) != 0.0f ? 0x30a0 : 0x3060;
+        const auto bound = bind_now();
+        for (unsigned slot : {6u,9u})
+            if (bound.at(slot).data.data() != selected.data() || bound.at(slot).data.size() != 32)
+                throw std::runtime_error("wrong VCCZ-selected payload");
+        memory[6].address ^= 0xc0;
+        bad("missing_range");
+    }
+    memory[6].address = 0x30a0;
+    for (unsigned index : {2u,3u,4u,6u}) {
+        const auto view = memory[index].data;
+        memory[index].data = view.first(view.size()-1);
+        bad("missing_range");
+        memory[index].data = view;
+    }
+    data[2] = 11;
+    bad("buffer_bounds");
+    users = {0xfffffff4u,0xffffu};
+    bad("buffer_overflow");
+
+    for (unsigned n : {16u,19u,31u,38u,46u,53u}) reject(code,n,0x100);
+    reject(code,21,1); // nonzero immediate
+    reject(code,22,2); // wrong pair
+    for (Word write : {0xbeb00380u,0xbeb10380u}) {
+        auto stale = code;
+        stale.insert(stale.begin()+22,write);
+        reject(stale,23,0); // compare pair clobbered before the VCC copy
+    }
+    reject(code,23,0xbeb00380u ^ 0xbeea0380u); // stale VCC
+    reject(code,24,0xbeac0380u ^ 0xbe890380u); // stale table pointer
+    reject(code,27,1); // different pointer
+    reject(code,43,16); // different raw range
+    reject(code,48,4); // different common child
+    reject(code,51,2); // wrong descriptor
+    reject(code,52,1); // misaligned offset
+    reject(code,40,2); // join cuts the alternate
+    auto inner = code;
+    inner.insert(inner.begin()+40,{0xbeea247e,0xbf880001,0x7e0a0281,0xbefe046a});
+    inner[25] += 4;
+    (void)translate(inner);
+    reject(inner,41,2); // nested skip escapes the arm
+    reject(inner,43,2); // wrong EXEC restore
+    for (Word reg : {0u,12u,24u,106u,107u}) {
+        auto escaped = code;
+        escaped.insert(escaped.begin()+55,0x7e0a0200u | reg);
+        reject(escaped,55,0);
+    }
+}
+
 void vcc_target_read() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -1827,6 +1921,7 @@ int main() try {
     vertex_typed_bytes();
     vertex_pc();
     vertex_descriptor_pressure();
+    vcc_paired_reads();
     vcc_target_read();
     conditional_scalar_read();
     scalar_sdwa_min();

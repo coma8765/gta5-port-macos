@@ -1,0 +1,128 @@
+#pragma once
+#include <bitset>
+#include "archive_exec_suffix.hpp"
+#include "archive_smem.hpp"
+
+namespace archive_graphics {
+// The uniform comparison is captured before either its source DWORD or
+// its explicit destination pair can be recycled. Only an intact copy to
+// VCC can carry this read index to the split.
+inline int vertex_neq_read(const ScalarMemory& sm, std::span<const Read> reads, unsigned reg) {
+    const auto x = sm.value(reg);
+    if (x.terms.size() != 1 || x.terms[0].op != ScalarOffset::loaded || x.terms[0].word) return -1;
+    const unsigned n = x.terms[0].value;
+    if (n >= reads.size()) return -1;
+    const auto& r = reads[n];
+    if (r.raw || r.soffset || r.bytes != 4 || r.parent_word || unsigned(r.parent) >= n) return -1;
+    const auto& p = reads[r.parent];
+    return p.raw && p.parent == -1 && !p.soffset && !p.program && p.bytes == 16 ? int(n) : -1;
+}
+
+// Both arms read two identical table entries and three fields through
+// the first entry. Only the final x8 displacement depends on the branch.
+struct VertexVccArms {
+    unsigned first, second, join;
+    ScalarOffset selected;
+    std::bitset<108> private_words{};
+
+    static std::optional<VertexVccArms> prove(const ShaderRecompiler::RdnaProgram& program,
+            const ShaderRecompiler::RdnaInstruction& branch, unsigned test, const ScalarMemory& sm, auto require) {
+        using namespace ShaderRecompiler;
+        using enum RdnaOpcode;
+        using K = RdnaOperandKind;
+        auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(program,pc); };
+        const unsigned first = branch.programCounter+4, second = branch.branchTarget;
+        const auto* jump = at(second-4);
+        if (!jump || jump->op != SBranch || jump->wordCount != 1 || second < first+56 ||
+            jump->branchTarget < second+52 || !at(jump->branchTarget)) return {};
+        const unsigned join = jump->branchTarget;
+        auto prefix = [&](unsigned pc) {
+            const auto* mov = at(pc);
+            if (!mov || mov->op != VMovB32 || mov->wordCount != 1 ||
+                (mov->rawWords[0] & 0xfe01ffffu) != 0x7e0002f2u) return false;
+            for (unsigned delta : {20u,48u}) {
+                const auto* wait = at(pc+delta);
+                if (!wait || wait->op != SWaitcnt || wait->rawWords[0] != 0xbf8cc07fu) return false;
+            }
+            unsigned desc = 0;
+            for (auto [delta,op] : {std::pair{4u,0xf4080000u}, {12u,0xf4080000u},
+                                    {24u,0xf4280000u}, {32u,0xf4240000u}, {40u,0xf42c0000u}}) {
+                const auto* i = at(pc+delta);
+                if (!i || !i->unsupportedReason.empty() || i->wordCount != 2 || i->family != RdnaInstructionFamily::SMEM ||
+                    (i->rawWords[0] & 0xffffe000u) != op || (i->rawWords[1] & 0xfff00003u) != 0xfa000000u ||
+                    i->source0.kind != K::ScalarRegister ||
+                    i->destination.kind != (delta == 32 ? K::VccLo : K::ScalarRegister)) return false;
+                const unsigned base = i->source0.reg;
+                if (delta == 4) desc = i->destination.reg;
+                if (delta < 20) {
+                    if (!sm.direct(base,2) || desc < 8 || desc > 96 || (desc & 3) ||
+                        i->destination.reg != desc+(delta-4)/2 || (base < desc+8 && base+2 > desc)) return false;
+                } else if (base != desc) return false;
+                if (delta == 24) {
+                    const unsigned dst = i->destination.reg, pointer = at(pc+4)->source0.reg;
+                    if (dst < desc+8 || dst > 100 || (dst & 3) ||
+                        (pointer < dst+4 && pointer+2 > dst)) return false;
+                }
+                if (delta == 40 && i->destination.reg != 0) return false;
+            }
+            return at(pc+4)->source0.reg == at(pc+12)->source0.reg;
+        };
+        if (!prefix(first) || !prefix(second) || at(first+4)->source0.reg != at(second+4)->source0.reg)
+            return {};
+        for (unsigned delta : {4u,12u,24u,32u})
+            if (at(first+delta)->rawWords[1] != at(second+delta)->rawWords[1]) return {};
+
+        // No exit may bypass the join. Nested EXEC skips stay within
+        // their arm and retain their ordinary save/restore validation.
+        for (auto [pc,end] : {std::pair{first+52,second-4}, {second+52,join}}) {
+            unsigned restore = 0;
+            while (pc < end) {
+                const auto* i = at(pc);
+                if (!i || !i->wordCount || !i->unsupportedReason.empty()) return {};
+                if (i->op == SAndSaveexecB64) {
+                    const auto* skip = at(pc+4);
+                    if (restore || !skip || skip->op != SCbranchExecz) return {};
+                }
+                if (i->destination.kind == K::ExecLo) {
+                    if (pc != restore) return {};
+                    restore = 0;
+                }
+                if (i->family == RdnaInstructionFamily::SOPP && i->op != SWaitcnt) {
+                    if (i->op != SCbranchExecz || i->branchTarget <= pc || i->branchTarget >= end ||
+                        !at(i->branchTarget)) return {};
+                    const auto* save = at(pc-4);
+                    if (!save || save->op != SAndSaveexecB64) return {};
+                    const unsigned saved = save->destination.kind == K::VccLo ? 106 : save->destination.reg;
+                    restore = exec_restore_pc(program,i->branchTarget,saved,require);
+                    if (restore >= end) return {};
+                }
+                pc += 4*i->wordCount;
+            }
+            if (pc != end || restore) return {};
+        }
+        using E = ScalarOffset;
+        // NEQ includes unordered. Both signs of zero take VCCZ.
+        auto nonzero = E::combine(E::bit_and,{{{E::loaded,test}}},{{{E::literal,0x7fffffffu}}});
+        return VertexVccArms{first,second,join,E::three(E::select,nonzero,
+            {{{E::literal,at(first+40)->memoryOffset}}},{{{E::literal,at(second+40)->memoryOffset}}})};
+    }
+
+    bool accepts(unsigned pc) const {
+        for (unsigned start : {first,second})
+            if (pc >= start+4 && pc < start+52) return true;
+        return false;
+    }
+    void record(Read& r, unsigned dst, unsigned count) {
+        for (unsigned n = dst; n < dst+count; ++n) private_words.set(n);
+        if (count == 8) {
+            r.offset = 0;
+            r.soffset = selected;
+        }
+    }
+    void discard(auto save) {
+        for (unsigned n = 0; n < private_words.size(); ++n)
+            if (private_words[n]) save(n,{});
+        private_words.reset();
+    }
+};
+}
