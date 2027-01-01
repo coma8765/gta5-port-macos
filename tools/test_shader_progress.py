@@ -565,11 +565,11 @@ def fixtures(probe, tmp):
             return body + raw(zlib.crc32(body))
 
         def check_history(target, want, first=prior, replace=None, ranges=bytes(16), stale=False, clocks=0,
-                          displays=(), following=None, alter=None):
+                          displays=(), following=None, following_clocks=2, alter=None):
             journal = 'PS5GPU 1\n'
             records = [(first, 1, 1, 1), (prior, 2, 1, 1), (target, 1, 3, clocks)]
             if following:
-                records.append((following, 1, 5, 2))
+                records.append((following, 1, 5, following_clocks))
             for i, (data, queue, serial, samples) in enumerate(records, 1):
                 path = history/str(i)
                 path.mkdir(exist_ok=True)
@@ -1015,6 +1015,91 @@ def fixtures(probe, tmp):
                following=successor(other, {**owners, 0x110000: bytes(8)}))
         history_after_flip('blocked\t0\tunsupported_operation', successor(draw + next_setup))
         history_after_flip(boundary)
+
+        # The previous flip still owns slot 3. The next wait can name slot
+        # 4 only with its own complete allocation and a third timestamp.
+        other_wait = [0xc0021018, 7, 4, 0]
+        after_wait = close[:3] + [0x23000] + close[4:]
+        next_memory = {**owners, 0x23000: bytes(8), 0x110000: bytes(16*16*4)}
+        next_at = len(next_setup)
+        stamp_at = next_at + len(other_wait)
+        barrier_at = stamp_at + len(after_wait)
+        scratch_at = 0x90000 + 4 * (barrier_at + 8 + 1)
+        sync = graphics_barrier(barrier_at, scratch_at + (-scratch_at % 8))
+        restored_at = barrier_at + len(sync)
+
+        def adjacent(want, bank=next_setup, request=other_wait, stamp=after_wait, after=(),
+                     assets=next_memory, registration=pair_display[0], samples=3, **kwargs):
+            data = successor(bank + request + stamp + list(after), assets)
+            finish(want, following=data, following_clocks=samples,
+                   displays=pair_display + (registration,), **kwargs)
+
+        adjacent('reduced\t0')
+        adjacent('reduced\t0', after=sync, child=unbound, value=0)
+        detached = subprocess.check_output([probe, '--no-metal', '--steps-submission'],
+                                           input=successor(next_setup + other_wait + after_wait + sync, next_memory))
+        assert detached.decode().strip() == boundary
+        for field, value in [(1, 8), (2, 3), (2, 2), (2, 5), (2, 0xffffffff)]:
+            bad = other_wait.copy()
+            bad[field] = value
+            adjacent(f'blocked\t{next_at}\tunproven_rendering_wait', request=bad)
+        adjacent(boundary, request=other_wait[:-1] + [1])
+        adjacent(boundary, bank=users + restore + leading + trailing)
+        adjacent(boundary, bank=leading + users + restore + trailing)
+        adjacent(boundary, stamp=[], samples=2)
+        adjacent(f'blocked\t{stamp_at}\tinvalid_wait_release', stamp=other_wait + after_wait)
+        adjacent(f'blocked\t{barrier_at}\tunsupported_operation', after=other_wait)
+        adjacent('blocked\t0\tstale_display_registration', registration='')
+        adjacent('blocked\t0\tstale_display_registration', registration=pair_display[0].replace('16 0\n', '17 0\n'))
+        adjacent('blocked\t0\tqueue_sequence_gap', replace=('suspend 1 4\n', ''))
+        adjacent('blocked\t0\tsuspend_before_retirement', replace=('retire 3\n', ''))
+        adjacent('blocked\t0\tunproven_queue_history', first=submission(draw).read_bytes())
+        adjacent('blocked\t0\ttarget_clock_mismatch', samples=2)
+        adjacent('blocked\t0\ttarget_clock_mismatch', samples=4)
+        for size in (0, 1023, 1025):
+            changed = next_memory.copy()
+            if size:
+                changed[0x110000] = bytes(size)
+            else:
+                del changed[0x110000]
+            adjacent(f'blocked\t{next_at}\tunproven_wait_surface', assets=changed)
+        stale = stamp[:3] + [0x110008] + stamp[4:]
+        adjacent('blocked\t0\tstale_call_history',
+                 first=submission(stale, resources=[(0x110008, bytes(8))]).read_bytes())
+        adjacent('blocked\t0\tstale_mixed_history', assets={**next_memory, 0x100004: bytes(4)})
+        adjacent('blocked\t0\tconflicting_mixed_history', assets={**next_memory, 0x14000: raw(2, 0)})
+        for address in (0x21000, 0x22000, 0x14000, 0x110008):
+            adjacent(f'blocked\t{stamp_at}\tunproven_setup_owner',
+                     stamp=after_wait[:3] + [address] + after_wait[4:])
+        adjacent(f'blocked\t{stamp_at}\tunproven_setup_release',
+                 stamp=after_wait[:3] + [0xb000] + after_wait[4:], assets={**next_memory, 0xb000: raw(1, 0)})
+        adjacent(f'blocked\t{stamp_at}\tunproven_setup_release', stamp=after_wait[:-1] + [1])
+        adjacent(f'blocked\t{restored_at-8}\ttruncated_packet', after=sync[:-1])
+        adjacent(f'blocked\t{barrier_at}\tunsupported_sync', after=sync[:-8])
+        adjacent(f'blocked\t{barrier_at}\tunsupported_sync', after=graphics_barrier(barrier_at, first[22]))
+        # After the barrier, a table cannot consume a timestamp or smuggle
+        # queue tags through the UC bank. A draw still has unknown writes.
+        table = [0xc0036400, 0x24000, 0, 0x80000000, 1]
+        adjacent('reduced\t0', after=sync + table, assets={**next_memory, 0x24000: raw(0x242, 9)})
+        adjacent(f'blocked\t{restored_at}\tunsupported_register', after=sync + table,
+                 assets={**next_memory, 0x24000: raw(0x342, 0)})
+        # Old label bytes are not evidence about the new table contents.
+        adjacent(f'blocked\t{restored_at}\tunproven_setup_owner', after=sync + [table[0], 0x23000] + table[2:],
+                 assets={**next_memory, 0x23000: raw(0x342, 0)})
+        for extra in (other_wait, request, [0xc0031500, 1, 1, 1, 0x41], enable):
+            adjacent(f'blocked\t{restored_at}\tunsupported_operation', after=sync + extra)
+        adjacent(f'blocked\t{restored_at}\tunproven_launch_writes', after=sync + draw)
+        index_setup = [0xc0002f00, 1, 0xc0012600, 0x9000, 0, 0xc0001300, 3,
+                       0xc0017a00, 0x20000243, 0x400]
+        offset_draw = [0xc0033500, 3, 0, 3, 0]
+        draw_at = restored_at + len(index_setup)
+        adjacent(f'blocked\t{draw_at}\tunproven_launch_writes', after=sync + index_setup + offset_draw * 2)
+        adjacent(f'blocked\t{draw_at}\tinvalid_index_extent',
+                 after=sync + index_setup + [offset_draw[0], 3, 1, 3, 0])
+        # NUM_INSTANCES survives a CX pop and retirement. An empty reducer
+        # would instead see a legal three-vertex draw, as in the case above.
+        many = push_cx + [0xc0002f00, 1 << 24] + pop_cx
+        adjacent(f'blocked\t{restored_at}\tunsupported_draw', after=sync + draw, child=many)
 
         volume(tail, 'blocked\t0\tcapture_target_mismatch', stale=True)
         rejected = f'blocked\t{12+at}\tunsupported_dispatch'
