@@ -541,6 +541,87 @@ def fixtures(probe, tmp):
     call(depth, expected='blocked\t4\tunproven_depth_shader_state')
     call(depth, value=0, expected='reduced\t0')
 
+    def history_controls():
+        # An ordered graphics prefix can carry an intervening compute queue
+        # and a suspension. Every record is independently checksummed.
+        history = tmp/'history'
+        history.mkdir()
+        stamp = [0xc0064900, 0x528, 3 << 29, 0x4000, 0, 0, 0, 0]
+        prior = submission(stamp, resources=[(0x4000, bytes(8))]).read_bytes()
+        controls = raw(0, 0x60, 0x200, 0, 0x202, 0, 2, 0, 0x10, 0x183, 0x11, 0x181,
+                       0x12, 0x4000, 0x14, 0x4000, 0x13, 0x6000, 0x15, 0x6000,
+                       0x1a, 1, 0x1b, 1, 0x1c, 1, 0x1d, 1)
+        tables = [(0xd000, controls), (0xe000, raw(0xc8, 0x300, 0xc9, 0)), (0xf000, raw(0x242, 17))]
+        full = (push_cx + [0xc0004600, 0x2c, 0xc0039f00, 0xd000, 0, 0x80000000, 14,
+                           0xc0036300, 0xe000, 0, 0x80000000, 2, 0xc0036400, 0xf000, 0, 0x80000000, 1,
+                           0xc0002f00, 1] + draw + pop_cx)
+
+        def depth_target(child=full, before=(), resources=tables):
+            return call(child, before=before, after=draw, resources=resources,
+                        expected=f'blocked\t{len(before)+4}\tunproven_depth_shader_state')
+
+        def position(data, queue, serial):
+            body = data[:12] + raw(queue, serial) + data[20:-4]
+            return body + raw(zlib.crc32(body))
+
+        def check_history(target, want, first=prior, replace=None, ranges=bytes(16), stale=False):
+            journal = 'PS5GPU 1\n'
+            for i, (data, queue, serial) in enumerate([(first, 1, 1), (prior, 2, 1), (target, 1, 3)], 1):
+                path = history/str(i)
+                path.mkdir(exist_ok=True)
+                data = position(data, queue, serial)
+                (path/'frame.ps5s').write_bytes(data)
+                (path/'ranges.bin').write_bytes(ranges)
+                journal += f'submit {i} {queue} {serial} {zlib.crc32(data[:-4])} {zlib.crc32(ranges)}\n'
+                if i != 3:
+                    journal += 'clock 1\n'
+                journal += f'retire {i}\n'
+                if i == 1:
+                    journal += 'suspend 1 2\n'
+            if replace:
+                assert replace[0] in journal
+                journal = journal.replace(*replace, 1)
+            journal += f'end 3 {zlib.crc32(journal.encode())}\n'
+            (history/'stream.ps5gpu').write_text(journal)
+            result = subprocess.check_output([probe, '--no-metal', '--steps-submission', '--history', history],
+                                             input=position(prior, 1, 3) if stale else data)
+            assert result.decode().strip() == want, (result, want)
+
+        target = depth_target()
+        check_history(target, 'reduced\t1')
+        # The parent count would exceed the vertex budget unless the child
+        # leaves NUM_INSTANCES at one. UC vertex base must survive the pop too.
+        check_history(depth_target(before=[0xc0002f00, 1 << 24]), 'reduced\t1')
+        base = full.copy()
+        base[21] = 2
+        overflow = tables[:2] + [(0xf000, raw(0x242, 17, 0x24a, 0xffffffff))]
+        check_history(depth_target(base, resources=overflow), 'blocked\t12\tunsupported_draw')
+        check_history(depth_target(before=bind), 'blocked\t8\tunproven_depth_shader_state')
+        check_history(depth_target(full[:-3]), 'blocked\t4\tincomplete_depth_pass')
+        check_history(depth_target(full + draw), 'blocked\t4\ttrailing_depth_packet')
+        check_history(depth_target(resources=[(0xd000, controls[:4] + raw(0x61) + controls[8:]), *tables[1:]]),
+                      'blocked\t4\tunsupported_depth_control')
+        for words in [bind, push_cx]:
+            check_history(target, 'blocked\t0\tunproven_queue_history', first=submission(words).read_bytes())
+        check_history(target, 'blocked\t0\tmissing_range', first=submission(stamp).read_bytes())
+        check_history(target, 'blocked\t0\tcapture_target_mismatch', stale=True)
+        check_history(target, 'blocked\t0\tincomplete_capture_ranges', ranges=struct.pack('<QQQQ', 0, 1, 1, 8))
+        alias = struct.pack('<QQQQQ', 1, 0, 0x4000, 8, 0)
+        check_history(target, 'blocked\t0\toverlapping_capture_ranges', ranges=alias)
+        check_history(target, 'blocked\t9\tunknown_capture_record',
+                      replace=('PS5GPU 1\n', 'PS5GPU 1\nmissing_prefix\n'))
+        for old, new, reason in [
+                ('suspend 1 2\n', '', 'queue_sequence_gap'),
+                ('retire 1\n', '', 'suspend_before_retirement'),
+                ('clock 1\n', '', 'capture_clock_mismatch'),
+                ('submit 1 1 1 ', 'submit 1 1 2 ', 'missing_queue_prefix'),
+                ('submit 2 2 1 ', 'submit 2 3 1 ', 'capture_position_mismatch'),
+                ('retire 3\n', '', 'unretired_submission'),
+                ('retire 3', 'clock 2\nretire 3', 'target_clock_mismatch')]:
+            check_history(target, 'blocked\t0\t' + reason, replace=(old, new))
+
+    history_controls()
+
     # Independent scalar broadcast fixture. The read ends exactly at the
     # end of a larger allocation. A one-byte gap or a stale load must fail.
     header = shader_header(0, 0x20c)

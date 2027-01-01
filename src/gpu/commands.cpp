@@ -500,7 +500,7 @@ std::vector<Word> verified_child(Submission input, Address commands, std::span<c
 // ApplyContextState saves and clears CX alone. A balanced pop discards
 // those local writes, leaving SH, UC and instance changes in effect.
 void return_from_child(std::span<const Word> words, std::span<const Snapshot> memory,
-                       RegisterFile& state, auto write) {
+                       RegisterFile& state, auto write, const auto& depth) {
     using call_detail::require;
     bool pushed = false, depth_event = false;
     for (const auto& p : inspect({words, memory})) {
@@ -510,13 +510,15 @@ void return_from_child(std::span<const Word> words, std::span<const Snapshot> me
             require(!pushed && w[0] == 3 && !w[1] && !w[2] && !w[3]);
             pushed = true;
         } else if (header == 0xc0004600 && pushed && !depth_event && w[0] == 0x2c) {
-            // Recognize the depth preamble for diagnostics only. Never
-            // return successfully across an unrepresented child event.
+            // The pop remains blocked until the complete pass is proven inert.
             depth_event = true;
         } else if (header == 0xc0012d00 && pushed && depth_event && w[0] == 3 && w[1] == 2) {
             // offline_depth requires clean graphics queue history. A cleared
             // CX bank does not establish that no pixel shader was inherited.
-            throw Error{"unproven_depth_shader_state", p.offset};
+            if (!depth || state.get(sh + 8) || state.get(sh + 9))
+                throw Error{"unproven_depth_shader_state", p.offset};
+            depth(words);
+            depth_event = false;
         } else if (header == 0xc0011068) {
             require(pushed && !depth_event && w[0] == 2 && !w[1]);
             pushed = false;
@@ -792,7 +794,8 @@ FrameCommands CommandReducer::reduce_frame(Submission input, Address commands, F
 std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address commands,
                                                        std::vector<OrderedEvent>* ordered,
                                                        FrameCommands* frame, FramePolicy policy,
-                                                       DrawSupport support) try {
+                                                       DrawSupport support,
+                                                       const std::function<void(std::span<const Word>)>& depth) try {
     auto current = state;
     std::shared_ptr<RegisterFile> pending;
     std::vector<CommandEvent> events;
@@ -927,7 +930,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             !sync.active() && !called && owns_commands()) {
             try {
                 const auto child = verified_child(input, commands, body, i, *ordered, releases);
-                if (!child.empty()) return_from_child(child, input.snapshots, writable(), write);
+                if (!child.empty()) return_from_child(child, input.snapshots, writable(), write, depth);
                 called = true;
                 continue;
             } catch (const std::runtime_error&) {

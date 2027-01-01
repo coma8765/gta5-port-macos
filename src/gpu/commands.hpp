@@ -2,6 +2,7 @@
 #include <ps5/gpu.hpp>
 #include <array>
 #include <memory>
+#include <functional>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -180,12 +181,15 @@ inline constexpr bool generic_draw_range(Word count, Word first) {
 // One instance per ordered queue. Accept only writes in the consumer's
 // supported layout when a filter is supplied. Failed reductions commit nothing.
 class CommandReducer {
+    friend class OfflineHistory;
+
     bool (*allowed)(Word);
     std::shared_ptr<const RegisterFile> state;
     std::vector<CommandEvent> reduce_impl(Submission, Address, std::vector<OrderedEvent>*,
                                           FrameCommands* frame = nullptr,
                                           FramePolicy policy = FramePolicy::profiled,
-                                          DrawSupport support = DrawSupport::automatic);
+                                          DrawSupport support = DrawSupport::automatic,
+                                          const std::function<void(std::span<const Word>)>& depth = {});
 public:
     explicit CommandReducer(bool (*filter)(Word) = nullptr) : allowed(filter) {}
     std::vector<CommandEvent> reduce(Submission input);

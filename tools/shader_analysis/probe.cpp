@@ -127,6 +127,7 @@ static archive_graphics::MetalStage inspect_vertex(const RdnaProgram& program, c
 }
 
 #include "steps.hpp"
+#include "history.hpp"
 
 struct Shader {
     bool steps = false;
@@ -351,6 +352,29 @@ namespace geometry { std::vector<uint32_t> link(uint32_t& user_words); }
 #endif
 
 int main(int argc,char** argv) {
+    if (argc == 5 && std::string_view(argv[1]) == "--no-metal" &&
+        std::string_view(argv[2]) == "--steps-submission" && std::string_view(argv[3]) == "--history") {
+        using namespace ps5::gpu;
+        try {
+            std::vector<uint8_t> bytes(max_submission_bytes + 1);
+            std::cin.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
+            bytes.resize(std::cin.gcount());
+            const auto events = OfflineHistory::reduce(argv[4], bytes);
+            size_t draws = 0;
+            for (const auto& item : events)
+                if (const auto* event = std::get_if<CommandEvent>(&item); event && event->is_reduced_draw())
+                    ++draws;
+            std::cout << "reduced\t" << draws << '\n';
+        } catch (const Error& e) {
+            std::cout << "blocked\t" << e.offset << '\t' << clean(e.reason) << '\n';
+        } catch (const offline::SyncDecodeError& e) {
+            std::cout << "blocked\t" << e.offset << "\tunproven_queue_history\n";
+        } catch (const std::exception&) {
+            std::cerr << "history read failed\n";
+            return 2;
+        }
+        return std::cout ? 0 : 2;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--no-metal" &&
         std::string_view(argv[2]) == "--steps-submission") {
         try { shader_steps::check_submission(); }
