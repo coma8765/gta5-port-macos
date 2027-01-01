@@ -327,6 +327,10 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
                   (i.op == SMovB64 && d.kind == K::ExecLo) || d.kind == K::VectorRegister);
         }
+        // Once connectivity and POS0 have been emitted, independent
+        // scalar operations can feed parameters without changing exports.
+        const bool parameter_scalar = phase == position && primitive_done &&
+                                      guards.empty() && i.family == F::SOP2;
         // Track the two counts independently, including register reuse.
         // Primitive connectivity must be the unmodified input v0.
         switch (i.op) {
@@ -380,7 +384,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 }
                 break;
             }
-            check(phase == body && b.kind == K::LiteralConstant && !(b.value & ~0x7f001fu));
+            check((phase == body || (parameter_scalar && i.op == SBfeU32)) &&
+                  b.kind == K::LiteralConstant && !(b.value & ~0x7f001fu));
             const unsigned offset = b.value & 31, width = b.value >> 16;
             check(width && width <= 32-offset);
             auto bits = "(" + read(a) + " >> " + std::to_string(offset) + "u) & " +
@@ -412,12 +417,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 }
                 break;
             }
-            // POS0 already owns immutable VGPR expressions. With connectivity
-            // complete, independent scalar logic may feed later parameters.
-            // read/save still require retired inputs and a free destination.
             const bool logic = i.op == SAndB32 || i.op == SOrB32;
-            check(phase == body || (logic && phase == position && primitive_done &&
-                                    guards.empty() && i.family == F::SOP2));
+            const bool shift = i.op == SLshlB32 && b.kind == K::IntegerInlineConstant &&
+                               (d.kind == K::VccLo || d.kind == K::VccHi) &&
+                               (a.kind == K::ScalarRegister || a.kind == K::VccLo || a.kind == K::VccHi);
+            check(phase == body || (parameter_scalar && (logic || shift)));
             std::string expr;
             if (logic)
                 expr = read(a) + (i.op == SAndB32 ? " & " : " | ") + read(b);
