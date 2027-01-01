@@ -90,6 +90,45 @@ inline void check_pixel_bindings() {
         instruction[0] = 0xf09c0f28;
         instruction[1] = 0x00200000; // sampler aliases the second half of T#
         reject("unsupported_layered_descriptors", read);
+        instruction[1] = 24u << 16; // T# s96..103, S# s0..3
+        check(read().rgba[0] == 22);
+        instruction[1] = 25u << 16;
+        reject("unsupported_layered_descriptors", read);
+        instruction[1] = 26u << 21; // S# s104..107 straddles VCC
+        reject("unsupported_layered_descriptors", read);
+        instruction[1] = (25u << 21) | (252u << 8);
+        check(read().rgba[0] == 22); // four results through v255
+        instruction[1] += 1u << 8;
+        reject("unsupported_layered_sample", read);
+        instruction = {0xf09c0828, (25u << 21) | (255u << 8)};
+        check(read().rgba[0] == 22); // alpha alone occupies one VGPR
+        instruction[0] = 0xf09c0928;
+        reject("unsupported_layered_sample", read);
+
+        // Direct image and a sampler loaded from a user pointer into s100..103.
+        instruction = {0xf09c0f28, 25u << 21};
+        ScalarMemory sm(0);
+        std::vector<Read> reads;
+        std::string bindings;
+        sm.load(reads, bindings, false, 8, 100, 4, 0);
+        std::array<Word,10> users{};
+        std::ranges::copy(image, users.begin());
+        users[8] = 0x2000;
+        std::array<uint8_t,16> state{};
+        std::memcpy(state.data(), sampler.data(), state.size());
+        const std::array draw{snapshots[0], Snapshot{users[8], state}};
+        auto preflight = [&] {
+            return preflight_layered_texel(instruction, wqm, std::span(args).first(count),
+                                            sm, reads, users, draw);
+        };
+        try {
+            preflight();
+            throw std::runtime_error("accepted pending sampler load");
+        } catch (const ScalarMemory::DataflowError&) {}
+        sm.wait();
+        check(preflight().rgba.data() == read().rgba.data());
+        state[0] = 0;
+        reject("unsupported_sampler", preflight);
         instruction[1] = 0x00400000;
         reject("unsupported_layered_binding", [&] {
             resolve_layered_texel(instruction, wqm, std::span(args).first(3), {}, sampler, snapshots);

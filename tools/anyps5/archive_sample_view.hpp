@@ -1,6 +1,7 @@
 #pragma once
 #include "archive_bindings.hpp"
 #include "gpu/image_view.hpp"
+#include <bit>
 #include <cmath>
 
 namespace archive_graphics {
@@ -60,6 +61,15 @@ struct LayeredTexel {
     std::span<const uint8_t,4> rgba;
 };
 
+inline std::array<unsigned,2> layered_descriptor_bases(uint32_t word) {
+    const unsigned t = ((word >> 16) & 31) * 4;
+    const unsigned s = ((word >> 21) & 31) * 4;
+    // Both complete descriptors must precede VCC (s106:s107).
+    if (t + 8 > 106 || s + 4 > 106 || (t < s + 4 && s < t + 8))
+        throw ps5::gpu::Error{"unsupported_layered_descriptors", 1, 0, 0, "resource"};
+    return {t, s};
+}
+
 // CPU reference only. Supply the bound T# and S# for this decoded instruction
 // and the consecutive VADDR values in register order (U, V, layer[, LOD]).
 inline LayeredTexel resolve_layered_texel(std::array<uint32_t,2> mimg, bool whole_quad,
@@ -72,12 +82,11 @@ inline LayeredTexel resolve_layered_texel(std::array<uint32_t,2> mimg, bool whol
     // only ordinary full-width samples without NSA, offsets or modifiers.
     const Word dim = (mimg[0] >> 3) & 7;
     const Word op = mimg[0] & ~0xf38u; // exclude DMASK and DIM
-    const Word t = ((mimg[1] >> 16) & 31) * 4;
-    const Word s = ((mimg[1] >> 21) & 31) * 4;
-    if (t + 8 > 106 || s > 104 || (t < s + 4 && s < t + 8))
-        throw Error{"unsupported_layered_descriptors", 1, 0, 0, "resource"};
+    layered_descriptor_bases(mimg[1]);
+    const Word dst = (mimg[1] >> 8) & 255;
+    const Word words = std::popcount(mimg[0] & 0xf00u);
     const bool lod = op == 0xf0900000u;
-    if ((dim != 3 && dim != 5) || !(mimg[0] & 0xf00) || (mimg[1] >> 26) ||
+    if ((dim != 3 && dim != 5) || !words || dst + words > 256 || (mimg[1] >> 26) ||
         (!lod && op != 0xf09c0000u && !(op == 0xf0800000u && whole_quad)) ||
         coords.size() != 3u + lod || (mimg[1] & 255) + coords.size() > 256 ||
         (lod && coords[3] != 0.f))
@@ -123,5 +132,18 @@ inline LayeredTexel resolve_layered_texel(std::array<uint32_t,2> mimg, bool whol
     const auto bytes = resource_range(base, slice * (last + 1), memory);
     const Address offset = slice * layer + row * point(coords[1], height) + 4 * point(coords[0], width);
     return {cube ? LayeredKind::cube : LayeredKind::array2d, layer, bytes.subspan(offset).first<4>()};
+}
+
+// Follow the pixel path's reaching definitions at the sample, including
+// pending-load checks. Resolve both descriptors against the same draw.
+inline LayeredTexel preflight_layered_texel(std::array<uint32_t,2> mimg, bool whole_quad,
+        std::span<const float> coords, ScalarMemory& sm, std::span<const Read> reads,
+        std::span<const uint32_t> user, std::span<const ps5::gpu::Snapshot> memory) {
+    const auto [t, s] = layered_descriptor_bases(mimg[1]);
+    const auto image = sm.reference(t, 8);
+    const auto sampler = sm.composed(s, true);
+    const auto buffers = archive_graphics::bind(reads, user, memory);
+    return resolve_layered_texel(mimg, whole_quad, coords,
+        descriptor<8>(image, reads, buffers, user), descriptor<4>(sampler, reads, buffers, user), memory);
 }
 }
