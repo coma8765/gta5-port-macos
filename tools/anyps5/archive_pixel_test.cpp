@@ -288,6 +288,68 @@ static void uniform_scalar_branches() {
     invalid(direct,request,7);
 }
 
+static void scalar_bit_test() {
+    using ps5::gpu::Word;
+    using Code = std::vector<Word>;
+    auto lower = [](const Code& code) {
+        return pixel_msl(RdnaInstructionDecoder{}.Decode(code),9);
+    };
+    auto invalid = [&](const Code& code, unsigned pc) {
+        try { lower(code); }
+        catch (const std::runtime_error& e) {
+            if (!std::string_view(e.what()).contains("at byte " + std::to_string(pc) + " ")) throw;
+            return;
+        }
+        throw std::runtime_error("accepted invalid scalar bit test");
+    };
+
+    // Independent inline encodings and bit positions, including 32, 64, -1 and -16.
+    struct Case { Word encoding, bit; };
+    for (auto [encoding,bit] : {Case{128,0}, Case{141,13}, Case{159,31}, Case{160,0},
+                               Case{192,0}, Case{193,31}, Case{208,16}}) {
+        for (Word value : {0u,8192u,0x80000001u,0xffffdfffu,0xffffffffu}) {
+            // Overwrite s40 after the comparison. CSELECT must use the captured SCC.
+            const auto stage = lower({0xbea803ff,value,0xbf0c0028u | (encoding << 8),0xbea80380,
+                                      0x85298182,0x7e000229,0xf800180f,0,0xbf810000});
+            const auto prefix = "bool p8 = (" + std::to_string(value) + "u & ";
+            const auto pos = stage.source.find(prefix);
+            check(pos != std::string::npos);
+            const auto mask = std::stoul(stage.source.substr(pos+prefix.size()));
+            check(mask == (1u << bit));
+            check(stage.source.contains(prefix + std::to_string(mask) + "u) == 0u;") &&
+                  stage.source.contains("uint p16 = p8 ? 2u : 1u;"));
+            check(((value & mask) == 0) == (((value >> bit) & 1u) == 0));
+        }
+    }
+    Code branch{0x7e000280,0xbf0c8d05,0xbf840001,0x7e000281,0xf800180f,0,0xbf810000};
+    const auto stage = lower(branch);
+    check(stage.user_words == 6 && !stage.specialized() &&
+          stage.source.contains("bool p4 = (user_data[5] & 8192u) == 0u;") &&
+          stage.source.contains("join16_0 = p4 ? r12 : r0;"));
+    for (Word changed : {1u,0x100u,0x10000u}) {
+        auto program = RdnaInstructionDecoder{}.Decode(branch);
+        program.instructions[1].rawWords[0] ^= changed; // decoded operands or opcode disagree
+        try { pixel_msl(program,9); }
+        catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()).contains("at byte 4 "));
+            continue;
+        }
+        throw std::runtime_error("accepted conflicting scalar bit test encoding");
+    }
+    for (Word bad : {0xbf0c8d28u,0xbf0c8d6au,0xbf0c8d80u,0xbf0c0105u,0xbf0cf005u}) {
+        branch[1] = bad; // undefined SGPR, VCC, inline word, register index, float index
+        invalid(branch,4);
+    }
+
+    Code loaded{0xf4200a00,0xfa000004,0xbf8cc07f,0xbf0c8d28,
+                0x85298182,0x7e000229,0xf800180f,0,0xbf810000};
+    check(lower(loaded).source.contains("bool p12 = (b0[1] & 8192u) == 0u;"));
+    loaded[2] |= 0x100;
+    invalid(loaded,12);
+    loaded.insert(loaded.begin(),0xbea80381); // pending load hides the old s40
+    invalid(loaded,16);
+}
+
 static void unsigned_scalar_skips() {
     using namespace ps5::gpu;
     using Code = std::vector<Word>;
@@ -364,6 +426,18 @@ static void unsigned_scalar_skips() {
             catch (const Error& e) { check(std::string_view(e.reason) == "stale_scalar_predicate"); }
         }
     }
+    // A bit test replaces the whole-word predicate. Even with user data
+    // available, neither outcome authorizes speculative descriptor reads.
+    Code replaced{0xbf070580,0xbf0c8d05};
+    replaced.insert(replaced.end(),arm.begin(),arm.end());
+    request.users = {0,0,0,0,0,1};
+    invalid(replaced,16);
+    request.users[5] = 8192;
+    invalid(replaced,16);
+    replaced.insert(replaced.begin()+2,0xbf070580);
+    check(lower(replaced).reads.size() == 1); // new whole-word SCC reaches the branch
+    request.users[5] = 0;
+    check(lower(replaced).reads.empty());
     std::ranges::copy(descriptor,request.users.begin());
     words[1] = 1;
     Code code{0xf4201a80,0xfa000004,wait,0xbf08806a};
@@ -2011,6 +2085,7 @@ int main() {
     resource_reads();
     filtered_scalar_read();
     uniform_scalar_branches();
+    scalar_bit_test();
     unsigned_scalar_skips();
     mixed_pixel_controls();
     user_data();
