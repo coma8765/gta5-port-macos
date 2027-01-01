@@ -1058,16 +1058,17 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                       i.rawWords[0] == 0x7c02d4f9u && (i.rawWords[1] & 0xffffff00u) == 0x86260000u &&
                       a.kind == K::VectorRegister && b.kind == K::VccLo && d.kind == K::VccLo);
             } else if (abs_gt) {
-                // DWORD abs(src0) > 0. Only the vector form has a proven explicit pair.
+                // Only the explicit pair form accepts a scalar threshold.
+                // read(b) snapshots the DWORD before predicate() replaces both words.
                 check(i.opcodeId == 4 && i.sourceCount == 2 && i.wordCount == 2 &&
-                      (i.rawWords[0] & 511) == 249 &&
-                      b.kind == K::IntegerInlineConstant && immediate(b,0));
+                      (i.rawWords[0] & 511) == 249);
+                const bool zero = b.kind == K::IntegerInlineConstant && immediate(b,0);
                 const auto mod = i.rawWords[1];
                 if (mod & 0x8000u) {
                     check((mod & 0xffff0000u) == 0x86260000u && a.kind == K::VectorRegister &&
-                          d.kind == K::ScalarRegister);
+                          d.kind == K::ScalarRegister && (zero || b.kind == K::ScalarRegister));
                 } else {
-                    check(d.kind == K::VccLo &&
+                    check(zero && d.kind == K::VccLo &&
                           (((mod & 0xffffff00u) == 0x86260000u && a.kind == K::VectorRegister) ||
                            ((mod & 0xffffff00u) == 0x86a60000u && a.kind == K::ScalarRegister)));
                 }
