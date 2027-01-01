@@ -1,6 +1,8 @@
 #pragma once
 #include "scoped_chain_state.hpp"
 #include "scoped_chain_raster.hpp"
+#include "scoped_sample_pixel.hpp"
+#include "scoped_bc3_sample.hpp"
 #include <vector>
 
 namespace ps5::runtime::live_profile {
@@ -23,17 +25,31 @@ inline void stage_chain_alpha(const std::map<uint32_t,uint32_t>& cx,
             (barycentrics == 2 || barycentrics == 0x20) &&
             c(0x1b4) == barycentrics && c(0x1c2) == 1 &&
             draw.input_count == 2 && draw.interpolants[0] == 0 && draw.interpolants[1] == 1 &&
-            draw.pixel_count == 0 && draw.vertex_count <= draw.vertex.size() &&
+            (draw.pixel_count == 0 || draw.pixel_count == 5) && draw.vertex_count <= draw.vertex.size() &&
             gpu::generic_draw_range(r.vertex_count,r.first_vertex) &&
             r.vertex_count % 3 == 0 && draw.ids.size() == r.vertex_count);
-    scoped_detail::validate_chain_alpha_pixel(ps);
+    const bool sampled = draw.pixel_count == 5;
+    scoped_detail::Bc3Surface image{};
+    if (sampled) {
+        const auto offset = scoped_detail::validate_sample_pixel(ps);
+        image = scoped_detail::bc3_surface(scoped_detail::read_sample_binding(
+            std::span(draw.pixel).first<5>(),offset,input));
+        require(image.address+image.size <= surface.address || surface.address+surface.size <= image.address);
+    } else scoped_detail::validate_chain_alpha_pixel(ps);
     // The caller charges one full surface per primitive. Resolve all
     // indices before materializing a deferred destination.
     const auto user = std::span(draw.vertex).first(draw.vertex_count);
     std::vector<scoped_detail::ScopedEffectVertex> vertices(r.vertex_count);
+    const auto parameter = sampled ? scoped_detail::EffectParameter::uv : scoped_detail::EffectParameter::rgba;
     for (uint32_t i=0; i<r.vertex_count; ++i)
-        vertices[i] = scoped_detail::run_effect_lane(vs,user,i%3,input,draw.ids[i],
-                                                    scoped_detail::EffectParameter::rgba);
+        vertices[i] = scoped_detail::run_effect_lane(vs,user,i%3,input,draw.ids[i],parameter);
+    // Take the immutable texture view after all vertex loads. The read
+    // provider can reuse scratch storage on every call.
+    decltype(input(uint64_t{},size_t{})) texture{};
+    if (sampled) {
+        texture = input(image.address,image.size);
+        require(texture.size() == image.size);
+    }
     auto pixels = writable();
     for (uint32_t i=0; i<r.vertex_count; i+=3) {
         const auto& a = vertices[i];
@@ -41,8 +57,16 @@ inline void stage_chain_alpha(const std::map<uint32_t,uint32_t>& cx,
         const auto& d = vertices[i+2];
         const ScopedChainTriangle triangle{{a.position,b.position,d.position},0,
                                            draw.scissor,{r.x,r.y,r.width,r.height}};
-        scoped_detail::raster_chain_source_over(triangle,{a.color,b.color,d.color},surface,pixels,
-                                                {a.opacity,b.opacity,d.opacity});
+        if (sampled) {
+            scoped_detail::raster_chain_blended(triangle,surface,pixels,{a.color[3],b.color[3],d.color[3]},
+                [&](auto plane) {
+                    return scoped_detail::sample_bc3(image,texture,plane(a.uv[0],b.uv[0],d.uv[0]),
+                                                      plane(a.uv[1],b.uv[1],d.uv[1]));
+                });
+        } else {
+            scoped_detail::raster_chain_source_over(triangle,{a.color,b.color,d.color},surface,pixels,
+                                                    {a.opacity,b.opacity,d.opacity});
+        }
     }
 }
 

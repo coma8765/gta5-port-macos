@@ -388,6 +388,8 @@ constexpr auto blank_stream() {
 }
 }
 
+#include "scoped_bc3_test.hpp"
+#include "scoped_bc3_sample_test.hpp"
 #include "scoped_chain_test.hpp"
 #include "scoped_wave_dispatch_test.hpp"
 #include "scoped_wave_buffer_test.hpp"
@@ -672,6 +674,9 @@ int main() try {
         check(rejected && calls == 6 && snapshot() == before);
     }
     test_chain_forwarding();
+    test_scoped_bc3();
+    test_scoped_sample_pixel();
+    test_bc3_sample_draw();
     test_scoped_triangle();
     test_scoped_effect_vertex();
     test_scoped_effect_pixel();
