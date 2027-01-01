@@ -242,7 +242,7 @@ int replay(const char* path) try {
     CommandReducer reducer([](Word r) {
         return r == 0x2cc8 || r == 0x2cc9 || r == 0x2c08 || r == 0x2c09 ||
                (r >= 0x2c0c && r < 0x2c2c) || (r >= 0x2c8c && r < 0x2cac) ||
-               r == 0x2c0b || (r >= 0xa191 && r <= 0xa1b0) ||
+               r == 0x2c0a || r == 0x2c0b || (r >= 0xa191 && r <= 0xa1b0) ||
                r == 0xa1b3 || r == 0xa1b4 || r == 0xa1b6 ||
                r == 0xc242 || r == 0xa1c5 || r == 0xa08e || r == 0xa08f ||
                (r >= 0xa31c && r <= 0xa31c+7*15 && (r-0xa31c)%15 == 0);
