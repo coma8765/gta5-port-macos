@@ -24,6 +24,36 @@ struct PixelPredicates {
     unsigned saved = none; // outer EXEC snapshot for whole-quad mode
     bool compare_float{};
 
+    // Induction over a scalar-controlled prefix, including checked loop
+    // back edges. No entry VGPR is defined except through a position read
+    // (checked at the compare). With unchanged EXEC, each iteration and
+    // either zero-trip edge preserve agreement. Validated image reads use
+    // the same immutable view and coordinates, without implicit derivatives.
+    static bool preserves_uniformity(const ShaderRecompiler::RdnaInstruction& i) {
+        using O = ShaderRecompiler::RdnaOpcode;
+        switch (i.op) {
+        case O::SInstPrefetch: case O::SWaitcnt:
+        case O::SLoadDwordx4: case O::SBufferLoadDword:
+        case O::SBufferLoadDwordx2: case O::SBufferLoadDwordx4:
+        case O::SMovB32: case O::SAddI32: case O::SSubI32: case O::SAndB32:
+        case O::SCmpEqU32: case O::SCmpLtU32: case O::SCselectB64:
+        case O::SCbranchScc0: case O::SCbranchScc1: case O::SBranch:
+        case O::VMovB32: case O::VLshrrevB32: case O::VCvtF32U32:
+        case O::VAddF32: case O::VSubF32: case O::VMulF32: case O::VMacF32:
+        case O::VMadF32: case O::VMinF32: case O::VMaxF32: case O::VRcpF32:
+        case O::VExpF32: case O::VLogF32: case O::VCmpNeqF32: case O::VCmpGtF32:
+        case O::VCndmaskB32: case O::ImageLoad:
+            return true;
+        case O::ImageSample: case O::ImageSampleLz:
+            return i.imageSampleFlags == ShaderRecompiler::RdnaImageSampleFlagLevelZero ||
+                   i.imageSampleFlags == ShaderRecompiler::RdnaImageSampleFlagLod;
+        case O::SMovB64:
+            return i.destination.kind != K::ExecLo;
+        default:
+            return false;
+        }
+    }
+
     enum class Activity { inactive, active, unresolved };
     struct Region {
         std::string condition, entry_scc;
@@ -31,8 +61,10 @@ struct PixelPredicates {
         std::array<std::string,256> before;
         std::array<unsigned,256> packed_before;
         std::bitset<108> written;
+        unsigned local_reload = none; // waited x4 definition valid only before EXEC restore
         bool alternate{};
         bool outer_restore{};
+        bool discarded{};
         unsigned restore_pc{};
         std::bitset<108> first_wait{};
         bool full_wait_after_restore{};
@@ -163,6 +195,20 @@ struct PixelPredicates {
         return operand.reg;
     }
 
+    // A lane bit (even a uniform one) is not the two words of a ballot.
+    // Read both halves through the normal scalar readiness checks.
+    std::array<std::string,2> scalar_pair(Operand low, auto read, auto require) const {
+        require(pair(low));
+        const auto base = physical(low);
+        require(masks[base].bit.empty() && base != saved);
+        for (const auto& copy : copies) require(base != copy.pair);
+        for (const auto& arm : regions) require(base != arm.restore);
+        auto high = low;
+        if (low.kind == K::VccLo) high.kind = K::VccHi;
+        else ++high.reg;
+        return {read(low),read(high)};
+    }
+
     PixelMask mask(const Operand& operand, auto require) const {
         if (operand.kind == K::ExecLo) return {"true",!narrowed()};
         if (operand.kind == K::IntegerInlineConstant && !operand.value) return {"false",true};
@@ -279,11 +325,13 @@ struct PixelPredicates {
     void join(unsigned pc, PixelInputs& inputs, std::string& body, auto require) {
         auto& region = regions.back();
         require(!local_copy() && (!region.target || pc == region.target));
-        if (region.condition == "false" && region.target) {
-            // The branch skipped every instruction in this arm. Restore
-            // even definitions which existed only in the first arm.
+        if (region.discarded || (region.condition == "false" && region.target)) {
+            // Only the opposite arm can export. In a verified lane-local
+            // suffix even a definition exclusive to that arm is sufficient.
+            // Unlike a skipped arm, a discarded arm may have scalar effects.
             inputs.regs = std::move(region.before);
             inputs.packed = region.packed_before;
+            if (region.discarded) forget_writes(region);
             regions.pop_back();
             return;
         }

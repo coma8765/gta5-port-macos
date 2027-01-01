@@ -57,7 +57,7 @@ inline ScalarOffset scalar_result(const ScalarMemory& sm, const ShaderRecompiler
 }
 
 inline void scalar_load(ScalarMemory& sm, std::vector<Read>& reads, std::string& args,
-                        const ShaderRecompiler::RdnaInstruction& i, unsigned dst) {
+                        const ShaderRecompiler::RdnaInstruction& i, unsigned dst, bool pair_tables = false) {
     using K = ShaderRecompiler::RdnaOperandKind;
     const unsigned offset = i.rawWords[1] >> 25;
     // The decoder permits VCC as a raw address pair, never a four-word V#.
@@ -66,6 +66,6 @@ inline void scalar_load(ScalarMemory& sm, std::vector<Read>& reads, std::string&
     if ((!vcc && i.source0.kind != K::ScalarRegister) || (i.rawWords[0] & 0x3e000u) ||
         (i.rawWords[1] & 0x1e00003u) || (offset == 125 && int32_t(i.memoryOffset) < 0))
         throw ScalarMemory::DataflowError();
-    sm.load(reads,args,buffer,vcc ? 106 : i.source0.reg,dst,i.dataDwordCount,i.memoryOffset,offset);
+    sm.load(reads,args,buffer,vcc ? 106 : i.source0.reg,dst,i.dataDwordCount,i.memoryOffset,offset,pair_tables);
 }
 }

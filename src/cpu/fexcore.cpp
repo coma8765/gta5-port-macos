@@ -2796,6 +2796,10 @@ void FexExecutor::record_scoped_return() {
     ++impl->scoped_returns;
 }
 
+arm_native::CallbackProof FexExecutor::callback(arm_native::CallbackTarget target) const {
+    return impl->arm ? impl->arm->callback(impl->memory, target) : arm_native::CallbackProof{};
+}
+
 bool FexExecutor::arm_direct_memory() const {
     return impl->arm && impl->arm->direct_memory;
 }

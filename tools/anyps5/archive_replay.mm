@@ -55,51 +55,44 @@ void entry(const CommandEvent& draw, Word reg, const WordBuffer& code) {
 }
 }
 
-// Fixed diagnostic raster state. The caller owns the stage snapshots and
-// qualifies the nonlegacy passthrough ABI, full EXEC and float export modes.
-Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
-                  const WordBuffer& fragment, std::span<const Snapshot> memory) {
-    if (!draw.is_reduced_draw() || draw.count != 3 || draw.first_vertex() ||
-        draw.require(0xc242) != Word(PrimitiveTopology::triangle_list))
-        throw Error{"unsupported_graphics_range", draw.offset};
-    entry(draw, 0x2cc8, vertex);
-    entry(draw, 0x2c08, fragment);
-    auto user_words = [&](Word base) {
-        std::vector<Word> user;
-        for (Word i = 0; i < 32; ++i) {
-            auto value = draw.get(base + i);
-            if (!value) break;
-            user.push_back(*value);
-        }
-        return user;
-    };
-    const auto vertex_user = user_words(0x2c8c);
-    auto vs = vertex_msl(RdnaInstructionDecoder{}.Decode(vertex.words),
-                         {.users = vertex_user, .memory = memory});
+static std::vector<Word> user_words(const CommandEvent& draw, Word base) {
+    std::vector<Word> user;
+    for (Word i = 0; i < 32; ++i) {
+        auto value = draw.get(base + i);
+        if (!value) break;
+        user.push_back(*value);
+    }
+    return user;
+}
+
+static Pixels render_bound_draw(const CommandEvent& draw, const WordBuffer& fragment,
+        std::span<const Snapshot> memory, PixelWriteback* writeback, std::span<const Word> vertex_user,
+        const MetalStage& vs, std::span<const Bound> vertex_buffers) {
     auto get = [&](unsigned reg){ return draw.get(reg); };
     auto request = pixel_request(get,vs.varyings,true);
     request.resources(get,memory);
-    auto ps = pixel_msl(RdnaInstructionDecoder{}.Decode(fragment.words),request);
+    request.base = fragment.address;
+    auto ps = pixel_msl(RdnaInstructionDecoder{}.Decode(fragment.words),request,writeback);
     // This diagnostic owns one RGBA32Float texture. Never bind an integer
     // output, a second attachment or a different recorded destination to it.
     if (ps.formats > 9 || *request.shader_mask > 15 || !request.color_info[0] ||
         ((*request.color_info[0] >> 2) & 31) != 14 || ((*request.color_info[0] >> 8) & 7) != 7)
         throw Error{"unsupported_pixel_destination",draw.offset};
-    const auto pixel_user = ps.specialized() ? request.users : user_words(0x2c0c);
+    const auto pixel_user = ps.specialized() ? request.users : user_words(draw,0x2c0c);
     std::span<const Word> prefix;
     if (ps.m0 != 128 || ps.user_words)
         prefix = pixel_user_prefix(ps, draw.require(0x2c0b), pixel_user, draw.offset);
-    const auto vertex_buffers = archive_graphics::bind(vs.reads, vertex_user, memory);
     const auto pixel_buffers = archive_graphics::bind(ps.reads, pixel_user, memory);
-    auto indexed = [&](const MetalStage& stage, const auto& buffers, const auto& users) {
+    auto indexed = [&](const MetalStage& stage, const auto& buffers, const auto& users,
+                       unsigned vertex_count = 0) {
         std::vector<BufferView> views;
         for (const auto& request : stage.buffers) {
             auto words = descriptor<4>(request.descriptor, stage.reads, buffers, users);
-            views.push_back(indexed_view(request, words, memory, stage.reads, buffers, users));
+            views.push_back(indexed_view(request, words, memory, stage.reads, buffers, users, vertex_count));
         }
         return views;
     };
-    const auto vertex_indexed = indexed(vs, vertex_buffers, vertex_user);
+    const auto vertex_indexed = indexed(vs, vertex_buffers, vertex_user, draw.count);
     const auto pixel_indexed = indexed(ps, pixel_buffers, pixel_user);
     std::vector<SampleView> vertex_images;
     for (const auto& sample : vs.samples)
@@ -223,6 +216,27 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
             [encoder setFragmentTexture:upload(images[slot], s.volume) atIndex:slot];
             if (!s.load) [encoder setFragmentSamplerState:sampler_for(s.volume) atIndex:slot];
         }
+        id<MTLBuffer> output = nil;
+        id<MTLTexture> image = nil;
+        // One triangle, one sample, one scissored pixel and no helpers
+        // issuing stores gives at most one non-atomic writer.
+        if (writeback && writeback->kind != OutputKind::counter)
+            [encoder setScissorRect:MTLScissorRect{0,side-1,1,1}];
+        const Word zero = 0;
+        if (writeback && writeback->kind == OutputKind::image) {
+            auto storage = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                         width:1 height:1 mipmapped:NO];
+            storage.storageMode = MTLStorageModeShared;
+            storage.usage = MTLTextureUsageShaderWrite;
+            image = [device newTextureWithDescriptor:storage];
+            if (!image) throw Error{"image_allocation",draw.offset};
+            [image replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&zero bytesPerRow:4];
+            [encoder setFragmentTexture:image atIndex:0];
+        } else if (writeback) {
+            output = [device newBufferWithBytes:&zero length:sizeof(zero) options:MTLResourceStorageModeShared];
+            if (!output) throw Error{"output_allocation",draw.offset};
+            [encoder setFragmentBuffer:output offset:0 atIndex:0];
+        }
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:draw.count];
         [encoder endEncoding];
         [commands commit];
@@ -232,11 +246,37 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
         Pixels pixels;
         [target getBytes:pixels.data() bytesPerRow:side*4*sizeof(float)
               fromRegion:MTLRegionMake2D(0,0,side,side) mipmapLevel:0];
+        if (image) [image getBytes:&writeback->value bytesPerRow:4
+                         fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+        else if (output) std::memcpy(&writeback->value,output.contents,sizeof(writeback->value));
         return pixels;
     }
 }
 
-int replay(const char* path) try {
+// Fixed diagnostic raster state. The caller owns the stage snapshots and
+// qualifies the nonlegacy passthrough ABI, full EXEC and float export modes.
+static Pixels render_draw(const CommandEvent& draw, const WordBuffer& vertex,
+                  const WordBuffer& fragment, std::span<const Snapshot> memory, PixelWriteback* writeback) {
+    if (!draw.is_reduced_draw() || draw.count != 3 || draw.first_vertex() ||
+        draw.require(0xc242) != Word(PrimitiveTopology::triangle_list))
+        throw Error{"unsupported_graphics_range", draw.offset};
+    entry(draw, 0x2cc8, vertex);
+    entry(draw, 0x2c08, fragment);
+    const auto vertex_user = user_words(draw,0x2c8c);
+    const VertexState state{.base=vertex.address,.users=vertex_user,.memory=memory,.vertex_count=draw.count};
+    Pixels pixels;
+    state.with_linked_pairs(vertex,[&](const MetalStage& vs, std::span<const Bound> buffers) {
+        pixels = render_bound_draw(draw,fragment,memory,writeback,vertex_user,vs,buffers);
+    });
+    return pixels;
+}
+
+Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
+                  const WordBuffer& fragment, std::span<const Snapshot> memory) {
+    return render_draw(draw,vertex,fragment,memory,nullptr);
+}
+
+int replay(const char* path, uint64_t address, OutputKind kind) try {
     auto capture = decode_submission(load<uint8_t>(path, max_submission_bytes));
     validate_submission(capture);
     if (capture.origin != Origin::generated) throw Error{"generated_only", 8};
@@ -253,7 +293,11 @@ int replay(const char* path) try {
     auto draws = reducer.reduce({capture.commands.words, memory});
     if (draws.size() != 1 || draws.front().offset + 3 != capture.commands.words.size())
         throw Error{"expected_single_draw", 0};
-    const auto pixels = probe_draw(draws.front(), capture.vertex, capture.fragment, memory);
+    std::optional<PixelWriteback> writeback;
+    if (address) writeback.emplace(capture,address,kind);
+    const auto pixels = render_draw(draws.front(),capture.vertex,capture.fragment,memory,
+                                    writeback ? &*writeback : nullptr);
+    if (writeback) std::cout.write(reinterpret_cast<const char*>(&writeback->value),sizeof(writeback->value));
     return std::cout.write(reinterpret_cast<const char*>(pixels.data()), sizeof(pixels)) ? 0 : 1;
 } catch (const Error& e) {
     std::cerr << e.reason << " at " << e.offset << '\n';

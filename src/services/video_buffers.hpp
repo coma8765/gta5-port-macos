@@ -4,6 +4,7 @@
 #include "gpu/video_slots.hpp"
 #include "services/video_out.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -35,6 +36,7 @@ public:
     // Qualified 3840x2160 tiled footprint, including allocator padding.
     static constexpr uint64_t buffer_size = 33423360;
     static constexpr uint64_t alignment = 65536;
+    struct MetadataWrite { uint64_t address, bytes; };
     struct Registration {
         uint32_t handle{};
         std::vector<uint64_t> addresses;
@@ -103,6 +105,27 @@ public:
             if (!compressed()) return 0;
             const auto attr = std::bit_cast<std::array<uint32_t, 20>>(attribute);
             return ((uint64_t(attr[3]) + 511) / 512) * ((uint64_t(attr[4]) + 511) / 512) * 4096;
+        }
+
+        // Supply actual display metadata writes for one overwrite. Coverage
+        // alone establishes neither the DCC contents nor readiness for scanout.
+        void validate_metadata_overwrite(uint64_t slot, uint64_t color,
+                                         std::span<const MetadataWrite> writes) const {
+            if (!compressed() || !gpu::valid_video_range(start, addresses.size()) ||
+                !contains(slot) || addresses[slot - start] != color)
+                throw std::runtime_error("video_metadata_slot_mismatch");
+            validate(Policy::scoped);
+            const auto base = metadata[slot - start], end = base + metadata_size();
+            std::vector<MetadataWrite> ordered(writes.begin(), writes.end());
+            std::ranges::sort(ordered, {}, &MetadataWrite::address);
+            auto covered = base;
+            for (const auto& [address, bytes] : ordered) {
+                if (!bytes || address < base || address >= end || bytes > end - address)
+                    throw std::runtime_error("invalid_video_metadata_write");
+                if (address > covered) throw std::runtime_error("incomplete_video_metadata");
+                covered = std::max(covered, address + bytes);
+            }
+            if (covered != end) throw std::runtime_error("incomplete_video_metadata");
         }
 
         uint64_t validate(Policy policy) const {

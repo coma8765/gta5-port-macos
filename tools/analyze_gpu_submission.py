@@ -81,6 +81,23 @@ def decode(data):
     return meta, base, words, resources
 
 
+def table_parts(data, resources, addr, size):
+    """Return views in guest address order, or None on the first missing byte."""
+    end = addr + size
+    parts = []
+    for lo, hi, start in resources:
+        if hi <= addr:
+            continue
+        if lo > addr:
+            break
+        stop = min(hi, end)
+        parts.append(data[start + addr - lo:start + stop - lo])
+        if stop == end:
+            return parts
+        addr = stop
+    return None
+
+
 def packets(words):
     result = {}
     at = 0
@@ -292,6 +309,8 @@ def check_compute_layouts(result, stream, layouts, note):
 
 def analyze(data, root_words=None, link=None, *, require_draw=False):
     meta, base, w, resources = decode(data)
+    resources.sort()  # Sort locally because other decode callers rely on descriptor order.
+    view = memoryview(data)
     stream = packets(w)
     if require_draw:
         check(any(p[0] in DRAW for p in stream.values()),
@@ -366,11 +385,11 @@ def analyze(data, root_words=None, link=None, *, require_draw=False):
             else:
                 size = n * 8
                 table_budget -= size
-                pos = next((start + addr - lo for lo, hi, start in resources
-                            if lo <= addr and addr + size <= hi), None)
-                table_coverage["covered" if pos is not None else "not_captured"] += 1
-                if h == SH and pos is not None and table_budget >= 0:
-                    table = struct.iter_unpack("<II", memoryview(data)[pos:pos+size])
+                parts = table_parts(view, resources, addr, size)
+                table_coverage["covered" if parts else "not_captured"] += 1
+                if h == SH and parts and table_budget >= 0:
+                    payload = parts[0] if len(parts) == 1 else b"".join(parts)
+                    table = struct.iter_unpack("<II", payload)
             if h == SH or table_budget < 0:
                 if table is None:
                     sh.clear()

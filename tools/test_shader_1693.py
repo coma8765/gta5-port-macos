@@ -49,6 +49,89 @@ int main() {
         inspect([op, (flags ^ (1 << bit)) | 8], users=(1,), reject="VRcpF32")
 
 
+def check_vcc_forward(inspect):
+    compare = [0x7C1A10F9, 0x86860080]  # 0 != s8
+    zero, jump = 0xBF860000, 0xBF820000
+    first = [0x7E0A0308, 0x7E140281]  # v5 = inst, v10 = 1
+    other = [0x7E100305, 0x7E140282]  # v8 = incoming id, v10 = 2
+    exports = [POSITION[0], 0x050A0805]
+    body = [zero | 3, *first, jump | 2, *other]
+    # Evaluate the actual joined export on the host. v10 has no live-in,
+    # v5 and v8 each retain their incoming value on one edge.
+    code = "using uint = unsigned;\n"
+    for bits, expected in ((0, (7, 7, 2, 7)), (0x3F800000, (13, 13, 1, 13))):
+        out = inspect(compare + body, users=(bits,), exports=exports)
+        if not bits:
+            helper = re.search(r"inline uint rdna_order.*?inline bool rdna_compare.*?\n}", out, re.S)
+            code += helper[0].replace("inline ", "constexpr ") + "\n"
+        values = re.findall(r"as_type<float>\((r\d+)\)", out)
+        assert len(values) == 4
+        code += "static_assert([] { uint id = 7, inst = 13;\n"
+        code += "\n".join(re.findall(r"uint r\d+ = .*?;", out))
+        code += "return " + " && ".join(f"{v} == {n}u" for v, n in zip(values, expected)) + "; }());\n"
+    subprocess.run(["c++", "-std=c++20", "-x", "c++", "-fsyntax-only", "-"],
+                   input=code, text=True, check=True)
+
+    def check(arm, **kwargs):
+        return inspect(compare + arm, users=(1,), **kwargs)
+
+    inspect(compare + body, reject="missing vertex user register s8")
+    inspect([0x7D840A83] + body, reject="SCbranchVccz")  # id == 3 varies
+    check([zero | 3, *first, jump | 1, other[0]], exports=exports, reject="Exp")
+    check([zero | 3, *first, jump | 1, 0x7E10030A], reject="VMovB32")  # sibling definition
+    check([zero | 3, *first, jump, *other], reject="SCbranchVccz")
+    check([zero | 3, *first, jump | 1, *compare], reject="SCbranchVccz")  # middle of compare
+    check([zero | 3, *first, jump | 2, zero | 2, *other], reject="SCbranchVccz")
+    check([zero | 3, *first, jump | 4, zero | 2, first[0], jump | 2, *other], reject="SCbranchVccz")
+    check([zero | 3, *first, jump | 4, zero | 2, first[0], jump | 1, other[0]])
+    check([zero | 3, *first, jump | 2, 0xF40C0304, 0xFA000000], reject="SLoadDwordx8")
+    # The alternate sees the original VCC, but the join cannot publish a
+    # predicate overwritten only on the fallthrough.
+    select = [0xD5010005, 261 | 264 << 9 | 106 << 18]
+    local = [zero | 2, 0x7D840A83, jump | 2, *select]
+    assert "(rdna_compare(0u, 1u, 13u)) ? inst : id;" in check(local)
+    check(local + select, reject="VCndmaskB32")
+    check([0xBF870003, *first, jump | 2, *other], reject="SBranch")
+    # A nested EXEC region cannot authorize the outer jump.
+    check([zero | 5, 0xBE98247E, 0xBF880001, first[0], 0xBEFE0418, jump | 2, *other],
+          reject="SBranch")
+    # Each side must retire its own VMEM. The sibling cannot supply a wait.
+    load = [0xE0042000, 0x80050505]
+    wait = 0xBF8C3F70
+    check([zero | 4, *load, wait, jump | 3, *load, wait])
+    check([zero | 3, *load, jump | 3, *load, wait], reject="SBranch")
+    check([zero | 4, *load, wait, jump | 2, *load], reject="Exp")
+    # A pre-branch read reaches the export only if both arms retire it.
+    check(load + [zero | 2, wait, jump | 1, wait])
+    check(load + [zero | 2, wait, jump | 1, other[1]], reject="Exp")
+    check(load + [zero | 2, other[1], jump | 1, wait], reject="Exp")
+
+
+def check_absolute_less(inspect):
+    compare = [0x7C02D4F9, 0x86260005]  # VCC = abs(v5) < old VCC_LO
+    select = [0xD5010005, 261 | 264 << 9 | 106 << 18]
+    values = (0, 0x80000000, 0x3F800000, 0xBF800000, 0x40000000,
+              0x7F800000, 0xFF800000, 0x7FC12345, 0xFFC12345)
+
+    def fp(bits):
+        return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+    code = ""
+    for rhs in values:
+        out = inspect([mov(107, 129), mov(106, 255), rhs] + compare + select)
+        if not code:
+            helper = re.search(r"inline uint rdna_order.*?inline bool rdna_compare.*?\n}", out, re.S)
+            code = "using uint = unsigned;\n" + helper[0].replace("inline ", "constexpr ")
+        expr = re.search(r"uint r0 = (.*?);", out)[1]
+        assert expr == f"(rdna_compare((id & 0x7fffffffu), {rhs}u, 1u)) ? inst : id"
+        code += f"\nconstexpr uint pick{rhs}(uint id, uint inst) {{ return {expr}; }}"
+        for lhs in values:
+            expected = 42 if abs(fp(lhs)) < fp(rhs) else lhs
+            code += f"\nstatic_assert(pick{rhs}({lhs}u, 42u) == {expected}u);"
+    subprocess.run(["c++", "-std=c++20", "-x", "c++", "-fsyntax-only", "-"],
+                   input=code, text=True, check=True)
+
+
 def check_neq(inspect):
     op, flags = 0x7C1A00F9, 0x86860000
     compare = [op | 8 << 9, flags | 128]  # inline zero != s8, implicit VCC
@@ -135,18 +218,43 @@ def check_multiply(inspect):
 using uint = unsigned;
 using std::abs;
 template<class T, class U> T as_type(U x) { return std::bit_cast<T>(x); }
+float saturate(float x) { return std::fmin(1.0f, std::fmax(0.0f, x)); }
 int main() {
 """
     neg_zero, inf, nan = 0x80000000, 0x7F800000, 0x7FC00001
-    for scalar, vector, expected in [
-        (0xC0000000, 0xBFC00000, 0xC0400000), (0x40000000, 0x3FC00000, 0x40400000),
-        (0x40000000, neg_zero, 0), (neg_zero, 0xBF800000, neg_zero),
-        (0xC0000000, 0xFF800000, 0xFF800000), (inf, 0xBF800000, inf),
-        (nan, 0x3F800000, None), (0x40000000, nan, None), (0, inf, None),
+    for control, scalar, vector, expected in [
+        (flags, 0xC0000000, 0xBFC00000, 0xC0400000), (flags, 0x40000000, 0x3FC00000, 0x40400000),
+        (flags, 0x40000000, neg_zero, 0), (flags, neg_zero, 0xBF800000, neg_zero),
+        (flags, 0xC0000000, 0xFF800000, 0xFF800000), (flags, inf, 0xBF800000, inf),
+        (flags, nan, 0x3F800000, None), (flags, 0x40000000, nan, None), (flags, 0, inf, None),
+        (0x06A60608, 0xC0000000, 0xBF000000, 0xBF800000),
+        (0x06A60608, neg_zero, 0xBF800000, neg_zero),
+        (flags | (1 << 13), 0xBF800000, 0xBF000000, 0),
+        (flags | (1 << 13), 0x40000000, 0xBE800000, 0x3F000000),
+        (0x2686066A, 0xC0000000, 0xBF800000, 0xC0000000),
+        (0x2686066A, 0x3F800000, neg_zero, 0),
+        (0x2686066A, nan, 0xBF800000, None),
+        (0x2686266A, 0x40000000, 0xBF800000, 0x3F800000),
+        (0x2686266A, nan, 0xBF800000, 0),
+        (0x2686266B, 0x40000000, 0xBE800000, 0x3F000000),
+        (0x2686266B, 0xBF800000, 0xBF000000, 0),
+        (0x2686266B, 0x40000000, 0xBF800000, 0x3F800000),
+        (0x2686266B, nan, 0xBF800000, 0),
     ]:
-        out = inspect([mul, flags], users=(scalar,))
+        if (control & 255) == 107:
+            out = inspect([mov(107, 255), scalar, mov(106, 128), mul, control, 0x7E100305])
+            assert "uint r1 = r0;" in out
+        elif (control & 255) == 106:
+            out = inspect([0xBEEA03FF, scalar, mul, control])
+        else:
+            out = inspect([mul, control], users=(scalar,))
         expr = re.search(r"uint r0 = (.*?);", out)[1]
-        assert expr == f"as_type<uint>(as_type<float>({scalar}u) * abs(as_type<float>(id)))"
+        x = f"as_type<float>({scalar}u)"
+        product = (f"abs({x}) * as_type<float>(id)" if control == 0x06A60608
+                   else f"{x} * abs(as_type<float>(id))")
+        if control & (1 << 13):
+            product = f"saturate({product})"
+        assert expr == f"as_type<uint>({product})"
         check = "std::isnan(as_type<float>(r))" if expected is None else f"r == {expected}u"
         code += f"{{ uint id = {vector}u, r = {expr}; if (!({check})) return 1; }}\n"
     with tempfile.TemporaryDirectory() as tmp:
@@ -161,10 +269,10 @@ int main() {
 
     inspect([mul, flags], reject="missing vertex user register s8")
     inspect([0x100A0CF9, flags], users=(0,), reject="VMulF32")  # undefined v6
-    # Partial writes, unused policy, clamp, scaling, subwords, extension,
+    # Partial writes, unused policy, scaling, subwords, extension,
     # extra signs/ABS, reserved bits and scalar second operand. Clearing
     # bit 23 selects v8 instead of s8, covered by check_vector_sdwa.
-    for bit in (9, 11, 13, 14, 15, 17, 19, 20, 21, 22, 25, 27, 28, 30, 31):
+    for bit in (9, 11, 14, 15, 17, 19, 20, 21, 22, 25, 27, 28, 30, 31):
         inspect([mul, flags ^ (1 << bit)], users=(0,), reject="VMulF32")
 
 
@@ -294,7 +402,9 @@ def main():
 
         check_indexed_xy(inspect)
         check_reciprocal(inspect)
+        check_vcc_forward(inspect)
         check_neq(inspect)
+        check_absolute_less(inspect)
         check_median(inspect)
         check_multiply(inspect)
         check_vector_sdwa(inspect)
@@ -359,7 +469,16 @@ def main():
             assert ("float p0 =" in out) == (op < 0x2B)
         out = inspect([0xD5410005, 261 | 264 << 9 | 261 << 18 | 5 << 29])
         assert "-as_type<float>(id) * as_type<float>(inst)" in out and "+ -as_type<float>(id)" in out
-        inspect([0xD5410005, 261 | 264 << 9 | 261 << 18 | 1 << 27], reject="VMadF32")
+        # All three operands are VGPRs. Round the product before adding,
+        # then double the result even when the output aliases an input.
+        mad = 261 | 264 << 9 | 261 << 18
+        out = inspect([0xD5410005, mad | 1 << 27])
+        assert "#pragma clang fp contract(off)" in out
+        assert "float p0 = as_type<float>(id) * as_type<float>(inst);" in out
+        assert "uint r0 = as_type<uint>((p0 + as_type<float>(id)) * 2.0f);" in out
+        for mode in (2, 3):
+            inspect([0xD5410005, mad | mode << 27], reject="VMadF32")
+        inspect([0xD5410005, mad | 1 << 27 | 1 << 29], reject="VMadF32")
         product = [0xD5766A05, 261 | 264 << 9 | 128 << 18]
         out = inspect(product + [0xD5010008, 261 | 262 << 9 | 106 << 18])
         assert "id * inst" in out and "mulhi(id, inst)" in out and "(false) ? r1 : r0" in out

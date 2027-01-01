@@ -6,26 +6,6 @@ namespace archive_graphics {
 // For a pure live path, keep helper computations intact and apply the
 // per-fragment coverage bit only at the first export.
 struct PixelCoverage {
-    // Inside WQM the local copy saves the current arm, including any
-    // helpers. EXECZ must skip directly to its restore so no wave vote
-    // is needed. The ordinary guarded path validates every arm effect.
-    static unsigned comparison_arm(const ShaderRecompiler::RdnaProgram& program,
-                                   const ShaderRecompiler::RdnaInstruction& i, unsigned pair, auto require) {
-        using namespace ShaderRecompiler;
-        require(i.family == RdnaInstructionFamily::VOPC && i.destination.kind == RdnaOperandKind::ExecLo);
-        const auto src = i.rawWords[0] & 511u;
-        if (src == 249)
-            require(i.wordCount == 2 && (i.rawWords[1] & 0x7fffff00u) == 0x06060000u);
-        else require(i.wordCount == 1 && (src < 249 || src >= 256));
-        const auto next = i.programCounter + 4*i.wordCount;
-        const auto* branch = FindInstructionAtProgramCounter(program,next);
-        require(branch && branch->op == RdnaOpcode::SCbranchExecz && branch->wordCount == 1 &&
-                branch->unsupportedReason.empty() && branch->branchTarget > next+4);
-        const auto* restore = FindInstructionAtProgramCounter(program,branch->branchTarget);
-        require(restore && restore->rawWords[0] == (0xbefe0400u | pair));
-        return branch->branchTarget;
-    }
-
     // A comparison consuming the original save requires a complete
     // image arm whose original coverage is restored before a full wait.
     static unsigned image_arm(const ShaderRecompiler::RdnaProgram& program,
@@ -56,8 +36,57 @@ struct PixelCoverage {
     }
 
     unsigned empty{}, pair = PixelPredicates::none;
+    unsigned exact_start{}, immediate_restore{};
     std::string keep;
-    bool restored{};
+    bool restored{}, arm_filter{}, scalar_filter{}, second_quad_filter{};
+    bool guarded_compare{};
+    unsigned bound_sample_pc{};
+
+    // Limit scalar specialization to straight-line setup of an implicit
+    // sample. The live path still validates every instruction and wait.
+    unsigned first_sample(const ShaderRecompiler::RdnaProgram& program, unsigned start) const {
+        using O = ShaderRecompiler::RdnaOpcode;
+        for (const auto& op : program.instructions) {
+            if (op.programCounter < start) continue;
+            if (op.programCounter >= empty) break;
+            if (op.op == O::ImageSample && op.imageDimension == ShaderRecompiler::RdnaImageDimension::Dim2D)
+                return op.programCounter;
+            if (op.op != O::SLoadDwordx8 && op.op != O::SLoadDwordx4 && op.op != O::SWaitcnt &&
+                op.op != O::VInterpP1F32 && op.op != O::VInterpP2F32) break;
+        }
+        return 0;
+    }
+
+    using Activity = PixelPredicates::Activity;
+    Activity wave = Activity::unresolved;
+
+    // A live SCC1 edge says nothing about whether the host may bind a
+    // resource eagerly. Accumulate facts about original covered lanes,
+    // never the helpers introduced by WQM. A symbolic uniform comparison
+    // still has two possible outcomes at bind time.
+    void filter_wave(const PixelMask& rejected) {
+        if (!second_quad_filter) wave = Activity::active;
+        if (rejected.uniform && rejected.bit == "true") wave = Activity::inactive;
+        else if (wave != Activity::inactive && (!rejected.uniform || rejected.bit != "false"))
+            wave = Activity::unresolved;
+    }
+
+    // Each empty edge has a checked disabled export. When no lane can
+    // survive, skip the dead body but retain the exact restore and single
+    // export for ABI validation. The combined keep bit discards every lane.
+    unsigned live_start(const ShaderRecompiler::RdnaProgram& program, unsigned start) const {
+        using namespace ShaderRecompiler;
+        // Leave a transition out of WQM to the ordinary EXEC restore.
+        // The caller only shortens the skip with both queues drained.
+        if (immediate_restore) return immediate_restore;
+        if (wave != Activity::inactive || empty - start < 16) return start;
+        const auto* restore = FindInstructionAtProgramCounter(program,empty-16);
+        const auto* exp = FindInstructionAtProgramCounter(program,empty-12);
+        if (restore && restore->rawWords[0] == (0xbefe0400u | pair) &&
+            exp && exp->op == RdnaOpcode::Exp && exp->wordCount == 2)
+            return restore->programCounter;
+        return start;
+    }
 
     bool match(const ShaderRecompiler::RdnaProgram& program,
                const ShaderRecompiler::RdnaInstruction& i,
@@ -65,41 +94,140 @@ struct PixelCoverage {
         using namespace ShaderRecompiler;
         using O = RdnaOpcode;
         using K = RdnaOperandKind;
-        if (empty || i.op != O::SAndn2B64 || pred.guarded() || !pred.pair(i.destination) ||
-            !pred.pair(i.source1)) return false;
+        if (i.op != O::SAndn2B64 || i.wordCount != 1 || !pred.pair(i.destination)) return false;
         const unsigned dst = pred.physical(i.destination);
         const bool saved = dst == pred.saved && pred.pair(i.source0) && pred.physical(i.source0) == dst;
-        if (!saved && !(i.source0.kind == K::ExecLo && !wqm && pred.saved == pred.none)) return false;
         auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(program,pc); };
+        const auto* cmp = i.programCounter >= 4 ? at(i.programCounter-4) : nullptr;
+        const bool fresh = i.source1.kind == K::VccLo && cmp && cmp->wordCount == 1 &&
+            cmp->family == RdnaInstructionFamily::VOPC && cmp->destination.kind == K::VccLo &&
+            (cmp->op == O::VCmpGtF32 || cmp->op == O::VCmpLtF32) &&
+            !pred.masks[pred.physical(i.source1)].bit.empty() &&
+            std::ranges::none_of(program.instructions, [&](const auto& op) {
+                return op.branchTarget == i.programCounter;
+            });
+        // WQM protects the saved pair. An exact EXEC install releases it,
+        // so prove the first result survived through straight-line vector
+        // arithmetic up to the new comparison.
+        const bool repeat = empty && !wqm;
+        if (empty && (restored || second_quad_filter || pred.guarded() ||
+                      dst != pair || i.source1.kind != K::VccLo)) return false;
+        if (repeat) {
+            if (!exact_start || !fresh || cmp->programCounter < exact_start ||
+                !pred.pair(i.source0) || pred.physical(i.source0) != pair ||
+                pair == pred.physical(i.source1) || pred.saved != pred.none) return false;
+            for (unsigned pc = exact_start; pc < cmp->programCounter;) {
+                const auto* op = at(pc);
+                if (!op || !op->wordCount || op->destination.kind != K::VectorRegister ||
+                    (op->op != O::VMadF32 && op->op != O::VFmaF32 && op->op != O::VMacF32 &&
+                     op->op != O::VMovB32)) return false;
+                pc += 4*op->wordCount;
+            }
+        } else if (!saved && !(i.source0.kind == K::ExecLo && !wqm && pred.saved == pred.none))
+            return false;
         const auto* branch = at(i.programCounter+4);
-        const auto* set = at(i.programCounter+8);
+        const bool bypass = pred.guarded() && pred.regions.back().restore == pred.none;
+        const bool guarded_vcc = pred.guarded() && !bypass && fresh;
+        bool immediate = false;
+        if (guarded_vcc) {
+            // EXECZ jumps directly to the inner restore. On that edge no
+            // lane is removed. On fallthrough only active VCC bits count,
+            // so the existing guarded keep expression handles mixed waves.
+            const auto& arm = pred.regions.back();
+            const auto* join = at(arm.target);
+            const auto* save = at(arm.start);
+            const auto* skip = at(arm.start+4);
+            if (!saved || pred.regions.size() != 1 || arm.alternate || arm.restore_pc ||
+                !save || save->op != O::SAndSaveexecB64 || arm.start+8 > cmp->programCounter ||
+                !skip || skip->op != O::SCbranchExecz || skip->branchTarget != arm.target ||
+                arm.target != i.programCounter+8 || !join ||
+                join->rawWords[0] != (0xbefe0400u | arm.restore)) return false;
+        } else if (bypass) {
+            const auto& arm = pred.regions.back();
+            const auto* vote = at(arm.start);
+            const auto* join = at(arm.target);
+            if (wqm || !saved || i.source1.kind != K::VccLo || pred.regions.size() != 1 ||
+                arm.alternate || !vote || vote->op != O::SCbranchVccz ||
+                arm.target != i.programCounter+8 || !join ||
+                join->rawWords[0] != (0xbefe0400u | dst)) return false;
+        } else if (pred.guarded()) {
+            // One ordinary EXEC arm, with no added helpers. EXECZ can
+            // bypass this write only when every bit it removes is zero.
+            // Both paths must reach the checked restore. A deferred
+            // restore still subjects every intervening read to check_live.
+            const auto& arm = pred.regions.back();
+            const auto* join = at(arm.restore_pc ? arm.restore_pc : arm.target);
+            if (wqm || !saved || i.source1.kind != K::ExecLo || pred.regions.size() != 1 ||
+                arm.restore == pred.none || !join || arm.target < i.programCounter+8 ||
+                join->rawWords[0] != (0xbefe0400u | arm.restore)) return false;
+        } else {
+            const auto* set = at(i.programCounter+8);
+            if (!pred.pair(i.source1) || !set || !set->unsupportedReason.empty()) return false;
+            immediate = wqm && !empty && fresh && set->rawWords[0] == (0xbefe0400u | dst);
+            if (!immediate && set->rawWords[0] != ((wqm ? 0xbefe0a00u : 0xbefe0400u) | dst))
+                return false;
+        }
         if (!branch || branch->op != O::SCbranchScc0 || branch->wordCount != 1 ||
-            !set || set->rawWords[0] != ((wqm ? 0xbefe0a00u : 0xbefe0400u) | dst) ||
-            !branch->unsupportedReason.empty() || !set->unsupportedReason.empty()) return false;
+            !branch->unsupportedReason.empty()) return false;
         const auto target = branch->branchTarget;
+        if (empty && target != empty) return false;
         if (target <= i.programCounter+12 || program.instructions.back().programCounter != target+12)
             return false;
         const auto* done = at(target-4);
         const auto* clear = at(target);
         const auto* exp = at(target+4);
         const auto* end = at(target+12);
+        // A matching null export on both exits still needs the ordinary
+        // live export validation. Never infer a color target from it.
+        const auto* live = at(i.programCounter+12);
+        const bool null_exit = bypass && live && live->op == O::Exp && live->wordCount == 2 &&
+            live->rawWords[0] == 0xf8001890u && !live->rawWords[1] && target == i.programCounter+24 &&
+            exp && exp->rawWords[0] == live->rawWords[0];
+        // A disabled MRTZ exit is valid only with the matching leading
+        // depth export on the live path, still checked by PixelExports.
+        const auto* depth = target >= 20 ? at(target-20) : nullptr;
+        const bool depth_exit = exp && exp->rawWords[0] == 0xf8001880u && depth &&
+            depth->op == O::Exp && depth->rawWords[0] == 0xf8001081u &&
+            depth->programCounter > i.programCounter+8 && fresh && (wqm || guarded_vcc) &&
+            std::ranges::none_of(program.instructions, [&](const auto& op) {
+                return op.branchTarget > depth->programCounter && op.branchTarget < target;
+            });
         if (!done || done->op != O::SEndpgm || !clear || clear->rawWords[0] != 0xbefe0480u ||
             !exp || exp->op != O::Exp || exp->wordCount != 2 || !exp->unsupportedReason.empty() ||
-            (exp->rawWords[0] & ~0x470u) != 0xf8001800u ||
-            exp->exportTarget >= 8 || exp->exportEnableMask || !exp->exportValidMask ||
+            (!null_exit && !depth_exit && ((exp->rawWords[0] & ~0x470u) != 0xf8001800u || exp->exportTarget >= 8)) ||
+            exp->exportEnableMask || !exp->exportValidMask ||
             !exp->exportIsLast || exp->rawWords[1] || !end || end->rawWords[0] != 0xbf810000u)
             return false;
+        immediate_restore = immediate ? i.programCounter+8 : 0;
+        exact_start = !empty && !wqm && !pred.guarded() ? i.programCounter+12 : 0;
+        guarded_compare = guarded_vcc;
+        scalar_filter = bypass || guarded_vcc;
+        arm_filter = pred.guarded() && !scalar_filter;
+        // Reuse the conjunction of lane bits for both forms. Exact EXEC
+        // has no further helper work and confers no wave activity proof.
+        second_quad_filter = empty != 0;
+        restored = repeat;
         empty = target;
         pair = dst;
         return true;
     }
 
     void check_live(const ShaderRecompiler::RdnaInstruction& i, const PixelPredicates& pred,
-                    bool wqm, auto require) {
+                    bool wqm, bool verified_draw, auto require) {
         using namespace ShaderRecompiler;
         using O = RdnaOpcode;
         using F = RdnaInstructionFamily;
-        if (!empty) return;
+        if (!empty) return check_coordinates(i,wqm && !pred.guarded(),require);
+        if (immediate_restore && !restored) require(i.programCounter == immediate_restore);
+        // A discarded wave might have skipped every resource access.
+        const bool table = i.programCounter < bound_sample_pc && wave == Activity::active &&
+            (i.op == O::SLoadDwordx8 || i.op == O::SLoadDwordx4);
+        const bool scalar = second_quad_filter && i.op == O::SBufferLoadDword &&
+            (wave == Activity::active || (verified_draw && wave == Activity::unresolved));
+        if (i.family == F::SMEM && (restored || !wqm || pred.saved != pair || pred.guarded() ||
+                                    !(table || scalar)))
+            throw std::runtime_error("unproven pixel scalar read path at byte " +
+                                     std::to_string(i.programCounter));
         if (restored) {
             // A plain lane-local move may prepare an export. The normal
             // operand checks still validate both source and destination.
@@ -107,18 +235,69 @@ struct PixelCoverage {
             const bool move = i.op == O::VMovB32 && i.family == F::VOP1 && (src < 249 || src >= 255);
             require(move || i.op == O::Exp || i.op == O::SEndpgm);
         }
-        // A discarded wave might have skipped every resource access.
-        if (i.family == F::SMEM)
-            throw std::runtime_error("unproven pixel scalar read path at byte " +
-                                     std::to_string(i.programCounter));
-        require(i.programCounter < empty && i.family != F::MIMG && i.family != F::MUBUF &&
+        // Only a proven nonempty wave can require a new binding. The
+        // checked WQM restore retains all helpers when no lanes were
+        // removed. PixelInputs still checks descriptors, sources and VM waits.
+        const bool sample = wave == Activity::active && wqm && pred.saved == pair &&
+            !pred.guarded() && !restored && i.op == O::ImageSample &&
+            i.imageDimension == RdnaImageDimension::Dim2D;
+        require(i.programCounter < empty && (i.family != F::MIMG || sample) && i.family != F::MUBUF &&
                 i.family != F::MTBUF &&
                 i.op != O::SWqmB64 && i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32 &&
                 i.op != O::VReadfirstlaneB32 && !i.source0.dpp && !i.source0.dpp8);
+        // Leave EXEC unchanged until the ordinary arm join, then require
+        // the filtered outer restore. Keep the intervening work lane-local.
+        if ((arm_filter || guarded_compare) && !restored) {
+            const bool vector = i.family == F::VOP1 || i.family == F::VOP2 || i.family == F::VOP3;
+            const bool restore = i.op == O::SMovB64 && (!pred.guarded() ||
+                                 i.programCounter == pred.regions.back().target);
+            require(restore || (vector && i.destination.kind == RdnaOperandKind::VectorRegister));
+        }
         if (i.op == O::SMovB64 && !pred.guarded()) {
-            require(wqm && i.rawWords[0] == (0xbefe0400u | pair));
+            require((wqm || arm_filter || scalar_filter) && i.rawWords[0] == (0xbefe0400u | pair));
             restored = true;
         }
+        check_coordinates(i,wqm && !pred.guarded(),require);
+    }
+
+    // WQM adds lanes. A value computed under exact EXEC (even P1 of
+    // a later P2) need not exist on those helpers. With such a prefix,
+    // accept only coordinates rebuilt by full-quad interpolation. The
+    // ordinary input checks still validate matching channels and waits.
+    bool exact_writes{};
+    std::bitset<256> quad_p1, quad_uv;
+
+    void check_coordinates(const ShaderRecompiler::RdnaInstruction& i,
+                           bool whole_quad, auto require) {
+        using namespace ShaderRecompiler;
+        using O = RdnaOpcode;
+        if (empty && exact_writes && i.op == O::ImageSample &&
+            i.imageSampleFlags != RdnaImageSampleFlagLod) {
+            const unsigned first = i.imageSampleFlags == RdnaImageSampleFlagBias;
+            for (unsigned n = first; n < first+2; ++n) {
+                const auto r = VectorMemory::address(i,n,first+2,require);
+                require(r < quad_uv.size() && quad_uv[r]);
+            }
+        }
+        if (i.op == O::SWqmB64) {
+            quad_p1.reset();
+            quad_uv.reset();
+        }
+        if (i.destination.kind != RdnaOperandKind::VectorRegister) return;
+        if (!whole_quad) exact_writes = true;
+        // Track both phases from the first expansion. A later narrowed
+        // write can require this proof without touching either coordinate.
+        const unsigned dst = i.destination.reg;
+        if (dst >= quad_uv.size()) return; // ordinary operand validation rejects this
+        // Check addresses above before an overlapping sample replaces them.
+        const bool complete = whole_quad && i.op == O::VInterpP2F32 && quad_p1[dst];
+        const unsigned count = std::max(1u,unsigned(i.dataDwordCount));
+        for (unsigned n = dst; n < dst+count && n < quad_uv.size(); ++n) {
+            quad_p1.reset(n);
+            quad_uv.reset(n);
+        }
+        if (whole_quad && i.op == O::VInterpP1F32) quad_p1.set(dst);
+        if (complete) quad_uv.set(dst);
     }
 };
 }
