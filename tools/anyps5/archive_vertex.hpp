@@ -805,6 +805,9 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 } else if (i.op == SBfeU32) {
                     check(read_arm.nested_field(i,sm));
                     nested_field = true;
+                    // save() kills the predicate. Restore the incoming vote
+                    // only on bypass and discard both halves at the join.
+                    arm.clobbers_vcc |= d.kind == K::VccLo;
                     arm.clobbers_scc = true;
                 } else check(i.op == SBranch || (i.op == VMovB32 && d.kind == K::VectorRegister));
             }
