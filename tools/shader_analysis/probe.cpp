@@ -19,7 +19,7 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "archive_vertex.hpp"
 #include "archive_pixel.hpp"
-#include "pixel_draws.hpp"
+#include "pixel_ir.hpp"
 using namespace ShaderRecompiler;
 #include "names.hpp"
 
@@ -178,9 +178,10 @@ struct Shader {
                   << op << '\t' << family << '\t' << args << '\t' << mentioned << '\t' << clean(detail) << '\n';
     }
 
-    void translate(unsigned wave) const {
+    void translate(unsigned wave, const ShaderPixelInputInfo& fragment) const {
         auto phase = "ir" + std::to_string(wave);
         compute_calls::Link link;
+        ControlFlowGraph cfg;
         try {
             if (request) {
                 auto ir = link.translate(program, *request, wave, [&](const auto& site) {
@@ -190,11 +191,10 @@ struct Shader {
                 line(phase,"ok",std::to_string(ir.Blocks().size()));
                 return;
             }
-            auto cfg = GraphBuilder{}.Build(program);
+            cfg = GraphBuilder{}.Build(program);
             TranslateOptions options;
             options.waveSize = wave;
             ShaderVertexInputInfo vertex{};
-            ShaderPixelInputInfo fragment{};
             ShaderComputeInputInfo kernel{};
             if (pixel) {
                 options.stage = ShaderStageKind::Pixel;
@@ -211,7 +211,10 @@ struct Shader {
             auto ir = InstructionTranslator{}.Translate(program, cfg, options);
             if (ir.Blocks().empty()) throw std::runtime_error("empty IR");
             line(phase,"ok",std::to_string(ir.Blocks().size()));
-        } catch (const std::exception& e) { line(phase,"failed","",&e,nullptr,&link); }
+        } catch (const std::exception& e) {
+            const auto* hit = pixel ? pixel_draws::interpolation_site(program, cfg, e.what()) : nullptr;
+            line(phase,"failed","",&e,hit,&link);
+        }
     }
 
     void analyze(const std::filesystem::path& input, bool metal, const char* inspect = nullptr,
@@ -272,8 +275,9 @@ struct Shader {
                      " RSRC1/RSRC2 and USER_SGPR counts, relocated ES/GS entries, S6 handoff and padding)");
             return;
         }
-        translate(32);
-        translate(64);
+        const auto fragment = draw ? pixel_draws::interpolation(*draw) : ShaderPixelInputInfo{};
+        translate(32, fragment);
+        translate(64, fragment);
         if (geometry_users) {
             line("direct_msl","not_applicable");
             line("metal","not_applicable");

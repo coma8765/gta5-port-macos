@@ -22,6 +22,7 @@ struct Draw {
     std::string_view stages;
     const CommandEvent& event;
     std::span<const Snapshot> memory;
+    std::span<const Packet> packets;
     std::array<Address,2> entries{};
 
     Address verified_entry(size_t index, bool primitive) const {
@@ -99,12 +100,13 @@ inline void analyze(std::string_view stages, auto emit) {
         ? reducer.reduce_frame(input,commands.address,FramePolicy::generic).events
         : reducer.reduce_ordered(input,commands.address,DrawSupport::mixed);
     const auto entries = shader_steps::draw_entries(capture);
+    const auto packets = inspect(input);
     size_t count = 0;
     for (const auto& item : events) {
         const auto* event = std::get_if<CommandEvent>(&item);
         if (!event || !event->is_reduced_draw()) continue;
         if (++count > 128) throw std::runtime_error("pixel draw limit exceeded");
-        Draw draw{capture,stages,*event,snapshots};
+        Draw draw{capture,stages,*event,snapshots,packets};
         if (auto it = entries.find(event->offset); it != entries.end()) draw.entries = it->second;
         if (auto index = draw.program(0x2c08,'p')) emit(draw,*index);
         else std::cout << "UNMATCHED\t" << event->offset << '\n';
