@@ -8,6 +8,7 @@
 #include "archive_exec_suffix.hpp"
 #include "archive_alu.hpp"
 #include "archive_smem.hpp"
+#include "archive_program.hpp"
 #include "archive_pixel_exec_spill.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
 #include <array>
@@ -30,6 +31,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     PixelCoverage coverage;
     PixelInputs inputs(request);
     ScalarMemory sm(0);
+    ProgramAdd relocation;
     PixelPredicates pred;
     // Defer binding until VCCZ actually consumes this definition. SGPRs
     // can be recycled in between, so retain their compare-time provenance.
@@ -343,6 +345,28 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require(i.family == F::SOP2 && constant(i.source0) && constant(i.source1));
             const auto mask = (1u << (i.source0.value & 31u)) - 1u;
             save(std::to_string(mask << (i.source1.value & 31u)) + "u");
+            break;
+        }
+        case O::SGetpcB64: {
+            const auto next = program_pc(request.base,program,pc,request.memory,"pixel");
+            require(!pred.guarded() && !loop && i.family == F::SOP1 && i.wordCount == 1 &&
+                    !i.sourceCount && i.destination.kind == K::ScalarRegister && dst < 106 &&
+                    !(dst & 1) && i.rawWords[0] == (0xbe801f00u | (dst << 16)));
+            for (unsigned n = 0; n < 2; ++n) {
+                pred.overwrite(dst+n,require);
+                literals[dst+n] = std::to_string(uint32_t(next.address >> (32*n))) + "u";
+            }
+            sm.program_pair(dst,next);
+            relocation = {next,dst,pc+4};
+            break;
+        }
+        case O::SAddU32: case O::SAddcU32: {
+            require(!pred.guarded() && !loop && i.family == F::SOP2 && !i.is64Bit &&
+                    relocation.match(i));
+            const bool high = i.op == O::SAddcU32;
+            save(std::to_string(high ? uint32_t(relocation.pointer.address >> 32) : relocation.low) + "u");
+            pred.scc = relocation.carry ? "true" : "false";
+            if (high) sm.program_pair(relocation.reg,relocation.pointer);
             break;
         }
         case O::SAddI32: case O::SSubI32: case O::SMulI32:

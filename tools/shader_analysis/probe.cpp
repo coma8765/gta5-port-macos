@@ -116,7 +116,9 @@ static archive_graphics::MetalStage inspect_vertex(const RdnaProgram& program, c
             (!users.empty() && !state.read(reinterpret_cast<char*>(users.data()),bytes-8)))
             throw std::runtime_error("short vertex state");
     }
-    auto stage = archive_graphics::vertex_msl(program, {base, users});
+    const ps5::gpu::Snapshot fixture{base,{reinterpret_cast<const uint8_t*>(program.code.data()),
+                                           program.code.size_bytes()}};
+    auto stage = archive_graphics::vertex_msl(program, {base,users,{},{&fixture,1}});
     for (unsigned n = 0; n < stage.varyings.size(); ++n)
         if (stage.varyings[n]) std::cout << "varying " << n << ' ' << stage.varyings[n] << '\n';
     std::cout << stage.source;

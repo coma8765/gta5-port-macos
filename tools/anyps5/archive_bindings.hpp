@@ -31,6 +31,17 @@ struct ScalarPredicate {
     bool expected;
 };
 
+// Only an intact PC pair can address literal data in its original allocation.
+struct ProgramPointer {
+    uint64_t address, owner, size;
+    bool operator==(const ProgramPointer&) const = default;
+
+    bool contains(uint64_t offset, uint64_t bytes) const {
+        return address >= owner && address-owner < size &&
+               offset < size-(address-owner) && bytes <= size-(address-owner)-offset;
+    }
+};
+
 // Offset and width are bytes. The root is a stage user-data register index.
 // A child reads its pointer (raw S_LOAD) or V# (S_BUFFER_LOAD) from an
 // earlier load, preserving the definition even after register reuse.
@@ -45,6 +56,7 @@ struct Read {
     // bind, including when the skipped arm contributed no requests.
     std::optional<bool> expected_zero_f32{};
     std::optional<ScalarPredicate> predicate{};
+    std::optional<ProgramPointer> program{};
     bool prefix() const { return !raw && parent < 0 && !soffset; }
     bool zero_f32_source() const { return prefix() && bytes == 4; }
 };
@@ -152,6 +164,7 @@ class ScalarMemory {
         bool pending{};
         std::string expression;
         ScalarOffset value{};
+        std::optional<ProgramPointer> program{};
     };
     // GFX10 SGPRs s0..s105 precede the VCC pair. An ordinary
     // descriptor or load may end at s105 but must not straddle VCC.
@@ -239,6 +252,13 @@ public:
         check(reg < regs.size() && !regs[reg].pending);
         regs[reg] = {-2,0,false,{},std::move(value)};
     }
+    void program_pair(unsigned reg, ProgramPointer pointer) {
+        check(reg < general && !(reg & 1));
+        for (unsigned n = 0; n < 2; ++n) {
+            invalidate(reg+n);
+            regs[reg+n].program = pointer;
+        }
+    }
     void invalidate(unsigned reg) { define(reg,{}); }
     std::bitset<108> pending_words() const {
         std::bitset<108> result;
@@ -292,11 +312,18 @@ public:
               (dst <= general-count || (dst >= 106 && dst <= 108-count)) &&
               !(dst % std::min(count,4u)));
         for (unsigned j = 0; j < count; ++j) check(!regs[dst+j].pending);
-        const auto src = reference(base,width);
+        check(base <= regs.size()-width);
+        const auto program = regs[base].program;
+        if (program) {
+            check(!buffer && !dynamic && program == regs[base+1].program &&
+                  program->address % 4 == 0 && program->contains(offset,count*4));
+        }
+        const auto src = program ? DescriptorRef{-1,0} : reference(base,width);
         const bool root = src.load == -1;
         check(root || unsigned(src.load) < reads.size());
         Read request{root ? src.word : reads[src.load].sgpr, offset, count*4, !buffer,
                      src.load, root ? 0 : src.word};
+        request.program = program;
         request.soffset = std::move(dynamic);
         // Bind raw, register-offset and indirect requests as exact subspans. No preceding
         // table bytes or guest pointers are needed by the Metal function.
@@ -309,7 +336,7 @@ public:
             used[previous.slot] = true;
             if (previous.sgpr == request.sgpr && previous.parent == request.parent &&
                 previous.parent_word == request.parent_word && previous.raw == request.raw &&
-                previous.soffset == request.soffset &&
+                previous.soffset == request.soffset && previous.program == program &&
                 (prefix || (previous.offset == offset && previous.bytes == request.bytes))) {
                 request.slot = previous.slot;
                 reuse = true;
@@ -341,7 +368,7 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
     std::array<Range,31> slots{};
     std::vector<std::span<const uint8_t>> resolved;
     for (const auto& r : reads) {
-        const auto& [slot, displacement, bytes, raw, parent, word, output, dynamic, expected, pred] = r;
+        const auto& [slot, displacement, bytes, raw, parent, word, output, dynamic, expected, pred, program] = r;
         if (pred && !predicate_source(r,reads.first(resolved.size()),pred->op,pred->word))
             throw Error{"invalid_scalar_predicate",slot};
         unsigned offset = displacement;
@@ -360,7 +387,17 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
             throw Error{"invalid_scalar_load_width", slot, 0, bytes, "resource"};
         std::array<Word,4> indirect{};
         std::span<const Word> source;
-        if (parent < 0) {
+        if (program) {
+            if (!raw || parent != -1 || word || dynamic || !program->contains(offset,bytes) ||
+                !std::ranges::any_of(memory,[&](const auto& m) {
+                    return m.address == program->owner && m.data.size() == program->size;
+                }))
+                throw Error{"invalid_program_read",slot};
+            resource_range(program->owner,program->size,memory);
+            indirect[0] = uint32_t(program->address);
+            indirect[1] = uint32_t(program->address >> 32);
+            source = indirect;
+        } else if (parent < 0) {
             if (word || slot+width > 32 || slot+width > user_data.size())
                 throw Error{"invalid_scalar_descriptor_slot", slot, 0, 0, "resource"};
             source = user_data.subspan(slot,width);

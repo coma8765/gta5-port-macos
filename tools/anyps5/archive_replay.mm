@@ -75,10 +75,11 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
     };
     const auto vertex_user = user_words(0x2c8c);
     auto vs = vertex_msl(RdnaInstructionDecoder{}.Decode(vertex.words),
-                         {.users = vertex_user, .memory = memory});
+                         {.base = vertex.address, .users = vertex_user, .memory = memory});
     auto get = [&](unsigned reg){ return draw.get(reg); };
     auto request = pixel_request(get,vs.varyings,true);
     request.resources(get,memory);
+    request.base = fragment.address;
     auto ps = pixel_msl(RdnaInstructionDecoder{}.Decode(fragment.words),request);
     // This diagnostic owns one RGBA32Float texture. Never bind an integer
     // output, a second attachment or a different recorded destination to it.

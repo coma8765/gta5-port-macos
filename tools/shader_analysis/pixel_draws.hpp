@@ -4,8 +4,13 @@
 #include "archive_pixel.hpp"
 #include "archive_vertex.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
-#include <iostream>
 #include <cstring>
+#include <map>
+#include <iostream>
+
+namespace shader_steps {
+std::map<size_t,std::array<ps5::gpu::Address,2>> draw_entries(const ps5::gpu::SubmissionCapture&);
+}
 
 namespace pixel_draws {
 using namespace ps5::gpu;
@@ -17,6 +22,12 @@ struct Draw {
     std::string_view stages;
     const CommandEvent& event;
     std::span<const Snapshot> memory;
+    std::array<Address,2> entries{};
+
+    Address verified_entry(size_t index, bool primitive) const {
+        const auto entry = entries[primitive ? 0 : 1];
+        return capture.resources.at(index).address == entry ? entry : 0;
+    }
 
     std::optional<size_t> program(Word reg, char stage) const {
         const auto lo = event.get(reg), hi = event.get(reg+1);
@@ -47,13 +58,27 @@ struct Draw {
             try {
                 ShaderRecompiler::RdnaProgram vertex;
                 ShaderRecompiler::DecodeRdnaProgram(words,vertex);
-                masks = archive_graphics::vertex_msl(vertex).varyings;
+                const auto entry = verified_entry(*primitive,true);
+                std::vector<Word> users;
+                if (const auto state = get(0x2c8b); entry && state) {
+                    const unsigned count = ((*state >> 1) & 31) | ((*state >> 22) & 32);
+                    if (count > 32 || (*state >> 28)) throw std::runtime_error("invalid vertex user bank");
+                    for (unsigned n = 0; n < count; ++n) {
+                        const auto word = get(0x2c8c+n);
+                        if (!word) break;
+                        users.push_back(*word);
+                    }
+                }
+                masks = archive_graphics::vertex_msl(vertex,
+                    entry ? archive_graphics::VertexState{entry,users,memory} :
+                            archive_graphics::VertexState{}).varyings;
             } catch (const std::exception&) {
                 throw std::runtime_error("unproven primitive varying masks");
             }
         }
         auto result = archive_graphics::draw_pixel_request(get,masks);
         result.resources(get,memory);
+        if (auto index = program(0x2c08,'p')) result.base = verified_entry(*index,false);
         return result;
     }
 };
@@ -73,12 +98,14 @@ inline void analyze(std::string_view stages, auto emit) {
     const auto events = first == 0xc0001200 || first == 0xc004105c
         ? reducer.reduce_frame(input,commands.address,FramePolicy::generic).events
         : reducer.reduce_ordered(input,commands.address,DrawSupport::mixed);
+    const auto entries = shader_steps::draw_entries(capture);
     size_t count = 0;
     for (const auto& item : events) {
         const auto* event = std::get_if<CommandEvent>(&item);
         if (!event || !event->is_reduced_draw()) continue;
         if (++count > 128) throw std::runtime_error("pixel draw limit exceeded");
         Draw draw{capture,stages,*event,snapshots};
+        if (auto it = entries.find(event->offset); it != entries.end()) draw.entries = it->second;
         if (auto index = draw.program(0x2c08,'p')) emit(draw,*index);
         else std::cout << "UNMATCHED\t" << event->offset << '\n';
     }
