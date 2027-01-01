@@ -5,7 +5,7 @@
 #include "archive_exec_suffix.hpp"
 #include "archive_vertex_exec.hpp"
 #include "archive_vertex_vcc_read.hpp"
-#include "archive_vertex_counter.hpp"
+#include "archive_vertex_counter_request.hpp"
 #include "archive_alu.hpp"
 #include <algorithm>
 #include <array>
@@ -635,6 +635,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 }
                 // A direct SGPR tuple is not evidence that its view exists
                 // on a wave which skips every iteration. Never add a binding.
+                if (auto request = VertexCounterRequest::match(ops.first(pos),loop,stage,sm,arm.before,pc))
+                    throw *request;
                 for (auto base : loop.descriptors)
                     if (std::ranges::none_of(stage.buffers,[&](const IndexedBuffer& view) {
                         return view.descriptor == DescriptorRef{-1,base-8} && !view.base_offset &&
