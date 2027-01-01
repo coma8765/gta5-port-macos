@@ -2298,7 +2298,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         const auto libc = read_planned_module(*tree, path, remaining);
         if (!image || !libc) throw std::runtime_error("missing_scoped_module");
         services::NativeObjects objects(*libc, object_base);
-        const auto indexed_tools = indexed_live_tools();
+        const auto indexed_tools = indexed_live_tools(options.window_exporter, options.window_store);
         checkpoint::Hash hash;
         auto module = [&](std::string_view name, const auto& data) {
             if (options.native_checkpoint && data) {

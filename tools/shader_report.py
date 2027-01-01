@@ -16,6 +16,7 @@ STAGES = ("setup", "lookup", "restore", "queue", "project", "export", "import",
           "publish", "bind", "pipeline", "replay")
 REASONS = {
     "invalid_shader_game_path",
+    "invalid_scoped_image_input", "unverified_indexed_color_load",
     *(f"{problem}_shader_tool_{name}" for problem in ("missing", "invalid", "untrusted")
       for name in ("root", "worker", "python", "first_draw", "translate_stage", "spirv-val", "spirv-as",
                    "spirv-dis", "metal_bin", "metal", "metallib", "metal-nm", "air-validate")),
@@ -107,6 +108,7 @@ def summary(log, requests=None):
     times = {name: [] for name in TIMERS}
     lookups, jobs, exports, failures = Counter(), Counter(), Counter(), Counter()
     frames, fallbacks, full_imports = {}, set(), set()
+    translations = Counter()
     seen, attempted, failed_attempts = set(), set(), set()
     first_failure = stats = session_stop = None
     cancelled_publication = indexed_flips = None
@@ -115,6 +117,13 @@ def summary(log, requests=None):
     ended = False
     blocked = 0
     for line in log:
+        if line.startswith("INDEXED_TRANSLATIONS "):
+            row = fields(line.split()[1:])
+            if row.keys() != {"hits", "misses"}:
+                raise ValueError("invalid indexed translation counters")
+            translations.update(row)
+            translations["jobs"] += 1
+            continue
         # The drawable callback and final window report are independent of
         # renderer shutdown. Only the explicit callback confirms first display.
         if line in ("WINDOW first_presented=1", "WINDOW first_presented=1\n"):
@@ -306,6 +315,7 @@ def summary(log, requests=None):
     return dict(status=status, ended=ended, session_stop=session_stop,
                 before_first_draw=first_draw is None and not indexed_flips,
                 presentation=presentation, indexed_flips=indexed_flips, cancelled_publication=cancelled_publication,
+                indexed_translations=translations or None,
                 first_draw_sequence=first_draw, first_failure=first_failure,
                 frames=n, completed_draws=sum(frames.values()) if n else None,
                 wait_free_frames=n-blocked if n else None, wait_free_pct=100*(n-blocked)/n if n else None,

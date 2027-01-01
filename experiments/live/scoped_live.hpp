@@ -8,12 +8,15 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <string_view>
 
 namespace ps5::runtime::live_profile {
 struct Checkpoints {
     const char *load{}, *save{}, *capture{}, *gpu_directory{}, *command_root{};
     const char *shader_library{}, *shader_requests{}, *shader_exporter{}, *shader_store{};
+    // Set only after validating a windowed Automatic installation.
+    std::filesystem::path window_exporter, window_store;
     std::function<void(std::stop_token)> prepare_render;
     SessionRender render;
     uint64_t calls{}, submissions{};

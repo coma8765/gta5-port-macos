@@ -588,13 +588,23 @@ validation in `ctest -R indexed.compile`. The test generates its own inputs.
 
 ### Live indexed draws
 
-Configure the trusted host tools before starting the scoped live runner.
-Use absolute executable paths in `PS5_INDEXED_FIRST_DRAW`,
-`PS5_INDEXED_SPIRV_VAL` and `PS5_INDEXED_TRANSLATE_STAGE`. The build selects
-Python and the repository copy of `indexed_pack.py`. Leave all three variables
-unset to keep the compiler disabled. A partial configuration cannot compile
-a draw. The compiler receives private capture data, so use local tools from
-the verified build only.
+A windowed Automatic launch uses the validated window installation for
+`first_draw`, `spirv-val` and `translate_stage`. The build selects Python and
+`indexed_pack.py`. Other launch modes retain the explicit configuration.
+Set all three absolute paths in `PS5_INDEXED_FIRST_DRAW`,
+`PS5_INDEXED_SPIRV_VAL` and `PS5_INDEXED_TRANSLATE_STAGE` to override the
+installation. A partial override cannot compile a draw. Use only trusted
+local tools because the compiler receives private capture data.
+
+Automatic stores successful stage translations in the private
+`.window-shader-store/indexed` directory. The key covers SPIR-V content,
+translation mode and flags, exporter source, translator and validator
+binaries, and the pinned SPIRV-Cross revision. A new job still exports the
+current draw and validates its SPIR-V. It may reuse only MSL and reflection
+data. It checks bindings, interfaces and exports again before sealing a new
+manifest. `INDEXED_TRANSLATIONS` counts persistent stage hits and misses per
+job, separately from ordinary `RT_SHADER_LOOKUP` events and in-job hits.
+Explicit indexed overrides use no persistent store.
 
 Independent draws share one compiler job per submission. For a split
 graphics barrier, the host supplies the joined PS5S and the original 14-word
@@ -645,7 +655,11 @@ scratch directory and pass both paths to
 `scoped_indexed_draw_test --compiled-window FRAME CONTEXT`. This exercises
 global ordinals 255 and 256 through one real compiler job and importer.
 
-With the same tools, run `scoped_indexed_draw_test --display` on a unified
+To test the Automatic paths, unset the three overrides and run
+`scoped_indexed_draw_test --compiled-window FRAME CONTEXT TOOL_ROOT PRIVATE_STORE`
+twice with absolute paths and an initially empty private store.
+
+With the explicit tools, run `scoped_indexed_draw_test --display` on a unified
 memory Metal device. The generated fixture registers both guest stages,
 selects two indexed draws after the render wait, and checks the committed
 BGRA pixel and completion. The `translated_display_draws` audit count

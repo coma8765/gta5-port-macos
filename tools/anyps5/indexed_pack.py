@@ -12,6 +12,7 @@ import tempfile
 import zlib
 
 from frame_manifest import require, sha
+from metal_artifact_cache import ArtifactCache, encode
 from metal_pack import CROSS_REVISION, STAGES, check_reflection, check_varyings, run, stage_abi
 
 ARTIFACTS = {stage + ext for stage in STAGES for ext in (".json", ".abi.json", ".spv", ".metal")}
@@ -84,6 +85,14 @@ def check_module(module, stage, identity, digest, spv):
                     "invalid_indexed_storage")
 
 
+def translation_cache(root, args):
+    """Only validated SPIR-V to MSL/ABI translations cross job boundaries."""
+    require(root.is_absolute(), "invalid_indexed_translation_cache")
+    identity = [CROSS_REVISION, sha(Path(__file__).read_bytes()),
+                sha(Path(args.translate_stage).read_bytes()), sha(Path(args.spirv_val).read_bytes())]
+    return ArtifactCache.from_namespace(root, sha(encode(identity)))
+
+
 class WindowTranslations:
     """Process-local only. The validator, translator, flags and revision are fixed for this job."""
     def __init__(self, args):
@@ -120,6 +129,8 @@ def build_pair(args, snapshot, pair, identity, context=None, translations=None):
         manifest[path.name] = sha(data)
         return data
 
+    store = getattr(args, "store", None)
+    pending = []
     vertex_draw = None
     for stage in STAGES:
         spv = pair / (stage + ".spv")
@@ -134,7 +145,14 @@ def build_pair(args, snapshot, pair, identity, context=None, translations=None):
         if cached is None:
             run(args.spirv_val, "--target-env", "vulkan1.1", spv)
             mode = "indexed-vertex" if stage == "vertex" else stage
-            run(args.translate_stage, spv, mode, metal, abi, "--inline-precise", "--scalar-regions")
+            flags = ["--inline-precise", "--scalar-regions"]
+            outputs = {"msl": metal, "abi": abi}
+            require(not any(os.path.lexists(path) for path in outputs.values()), "unexpected_indexed_artifacts")
+            inputs = [mode, flags, sha(binary)]
+            if store is None or not store.restore(inputs, outputs):
+                run(args.translate_stage, spv, mode, metal, abi, *flags)
+                if store is not None:
+                    pending.append((inputs, outputs))
         else:
             # Never copy metadata, bindings, draw identity or a manifest.
             # New files are pinned and reflected against this draw below.
@@ -160,6 +178,9 @@ def build_pair(args, snapshot, pair, identity, context=None, translations=None):
         path = pair / name
         require(not path.is_symlink() and path.is_file() and sha(path.read_bytes()) == digest,
                 "indexed_artifact_changed")
+    # Publish only after both stages, varyings and exports have been checked.
+    for inputs, outputs in pending:
+        store.store(inputs, outputs)
     # Pin the exact bytes produced from the checked artifacts, never a file in the published pack.
     encoded = (json.dumps(manifest, sort_keys=True) + "\n").encode()
     (pair / "manifest.json").write_bytes(encoded)
@@ -257,12 +278,15 @@ if __name__ == "__main__":
     parser.add_argument("--window", type=Path)
     parser.add_argument("--window-sha256")
     parser.add_argument("--window-count", type=int, default=1)
+    parser.add_argument("--translation-cache", type=Path)
     parser.add_argument("--receipt-fd", type=int, help="inherited compiler pipe for ordered manifest pins")
     for flag in ("--first-draw", "--spirv-val", "--translate-stage"):
         parser.add_argument(flag, required=True, type=Path)
     try:
         args = parser.parse_args()
         require(1 <= args.window_count <= 256, "invalid_window_count")
+        if args.translation_cache is not None:
+            args.store = translation_cache(args.translation_cache, args)
         if args.receipt_fd is None:
             require(args.window_count == 1, "missing_window_channel")
             pack(args)
@@ -275,5 +299,8 @@ if __name__ == "__main__":
                     pipe.write(pack(args))
                 else:
                     stream_windows(args, pipe)
+            if args.translation_cache is not None:
+                with (args.output.parent / "translations").open("x") as counts:
+                    print(args.store.hits, args.store.misses, file=counts)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"indexed_pack: {error}\n")

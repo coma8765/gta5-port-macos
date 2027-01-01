@@ -7,6 +7,7 @@
 #include "scoped_write_set.hpp"
 #include "indexed_fragment_cases.hpp"
 
+#include <cstdlib>
 #include <iostream>
 #include <fstream>
 #include <string>
@@ -1210,7 +1211,7 @@ void split_matrix(bool declared) {
 
 int main(int argc, char** argv) try {
     // Optional cross-build check using indexed_stage_request_test --write-window.
-    if (argc==4 && std::string_view(argv[1])=="--compiled-window") {
+    if ((argc==4 || argc==6) && std::string_view(argv[1])=="--compiled-window") {
         auto read=[](const char* path) {
             std::ifstream in(path,std::ios::binary);
             check(bool(in));
@@ -1218,7 +1219,7 @@ int main(int argc, char** argv) try {
         };
         const auto capture=gpu::decode_submission(read(argv[2]));
         const auto context=read(argv[3]);
-        const auto tools=indexed_live_tools();
+        const auto tools=argc==6 ? indexed_live_tools(argv[4],argv[5]) : indexed_live_tools();
         check(tools.has_value());
         IndexedWindowBatch batch(*tools,255,2,{});
         auto pass=decode_indexed_context(capture,256,context);
@@ -1244,6 +1245,19 @@ int main(int argc, char** argv) try {
         mixed_bindings(true,true);
         return 0;
     }
+    for (auto name : {"PS5_INDEXED_FIRST_DRAW","PS5_INDEXED_SPIRV_VAL","PS5_INDEXED_TRANSLATE_STAGE"})
+        check(!unsetenv(name));
+    check(!indexed_live_tools());
+    const auto automatic = indexed_live_tools("/tools","/store");
+    check(automatic && automatic->first_draw == "/tools/compiler-x86-build/first_draw" &&
+          automatic->spirv_val == "/tools/spirv-tools-build/tools/spirv-val" &&
+          automatic->translate_stage == "/tools/metal-build/translate_stage" &&
+          automatic->translation_cache == "/store/indexed");
+    check(!setenv("PS5_INDEXED_FIRST_DRAW","/override",1));
+    const auto partial = indexed_live_tools("/tools","/store");
+    check(partial && partial->first_draw == "/override" && partial->spirv_val.empty() &&
+          partial->translate_stage.empty() && partial->translation_cache.empty());
+    check(!unsetenv("PS5_INDEXED_FIRST_DRAW"));
     display_window(false);
     check_array_texture();
     mixed_bindings(true);

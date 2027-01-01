@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -20,6 +21,14 @@ namespace ps5::runtime::live_profile {
 namespace {
 namespace fs = std::filesystem;
 constexpr int receipt_fd = 3;
+
+// Diagnostic counters are never part of the receipt or used to authorize a draw.
+void report_translations(const IndexedCompilerTools& tools, const fs::path& directory) {
+    if (tools.translation_cache.empty()) return;
+    unsigned hits{}, misses{};
+    if (std::ifstream(directory / "translations") >> hits >> misses)
+        std::fprintf(stderr, "INDEXED_TRANSLATIONS hits=%u misses=%u\n", hits, misses);
+}
 
 struct CompilerProcess {
     int channel[2]{-1,-1};
@@ -194,6 +203,8 @@ IndexedCompilerJob::IndexedCompilerJob(const IndexedCompilerTools& tools,
         CC_SHA256(link.data(),static_cast<CC_LONG>(link.size_bytes()),link_hash.data());
         args.insert(args.end(),{"--terminal",path,"--terminal-sha256",hex(link_hash)});
     }
+    if (!tools.translation_cache.empty())
+        args.insert(args.end(),{"--translation-cache",tools.translation_cache});
     process.start(std::move(args));
     // IPN1: capture SHA-256 and draw count, then one (ordinal, packet
     // offset, manifest SHA-256) per planned draw. All integers are LE u32.
@@ -216,6 +227,7 @@ IndexedCompilerJob::IndexedCompilerJob(const IndexedCompilerTools& tools,
             throw std::runtime_error("indexed_compiler_draw_mismatch");
         std::copy_n(reply.begin()+at+8,manifests[i].size(),manifests[i].begin());
     }
+    report_translations(tools,directory);
 }
 }
 
@@ -281,6 +293,8 @@ gpu::IndexedPair IndexedWindowBatch::compile(const gpu::SubmissionCapture& captu
             "--translate-stage",tools.translate_stage,"--receipt-fd",std::to_string(receipt_fd),
             "--window",wire,"--window-sha256",hex(context_hash)};
         if (remaining>1) args.insert(args.end(),{"--window-count",std::to_string(remaining)});
+        if (!tools.translation_cache.empty())
+            args.insert(args.end(),{"--translation-cache",tools.translation_cache});
         process.start(std::move(args),remaining>1);
     } else {
         process.advance(hash,context_hash);
@@ -302,6 +316,8 @@ gpu::IndexedPair IndexedWindowBatch::compile(const gpu::SubmissionCapture& captu
         fs::remove_all(job.root());
         ++next;
         state = std::move(current);
+    } else {
+        report_translations(tools,job.directory);
     }
     return pair;
 }
