@@ -5,45 +5,54 @@
 #include <vector>
 
 namespace archive_graphics {
-// RDNA 2 ISA, section on S_WAITCNT (p. 37). MIMG reads retire against
-// VM_CNT in issue order, even if individual VGPR writes arrive earlier.
-// Require a full drain across different instruction families.
+// AMD RDNA 2 ISA, S_WAITCNT, PDF p. 37. All supported VMEM reads,
+// including MIMG and MUBUF, retire VM_CNT in issue order. Individual
+// VGPR writes may arrive earlier. No store or atomic is tracked here.
 struct ReadQueue {
-    enum class Kind { sample, image, buffer, mixed };
-    Kind kind{};
     std::array<unsigned,256> pending{};
     unsigned issued{}, retired{};
 
     void wait(unsigned remaining) {
-        if (issued-retired <= remaining || (remaining && kind == Kind::mixed)) return;
+        if (issued-retired <= remaining) return;
         retired = issued-remaining;
         for (auto& serial : pending) if (serial <= retired) serial = 0;
     }
 
-    void issue(Kind next, auto require) {
+    void issue(auto require) {
         require(issued-retired < 63);
-        if (issued == retired) kind = next;
-        else if (kind != next && (kind == Kind::buffer || next == Kind::buffer))
-            kind = Kind::mixed;
         ++issued;
     }
 };
 
 struct VectorMemory : ReadQueue {
-    // A forward skip may bypass both issues and waits. Before rejoining,
-    // drain any local reads and retain the skipped path's outstanding reads.
-    std::vector<ReadQueue> skipped;
+    struct Split {
+        ReadQueue entry;
+        unsigned first_retired{};
+    };
+    std::vector<Split> skipped;
+
     void guard(size_t depth, auto require) {
         require(depth <= 32);
         while (skipped.size() > depth) {
-            const auto& before = skipped.back();
-            // Local issues must finish before selecting their results.
-            // A wait inside the arm cannot retire the skipped path.
-            require(issued == before.issued || issued == retired);
-            static_cast<ReadQueue&>(*this) = before;
+            const auto& split = skipped.back();
+            // Local issues must have finished before selecting results.
+            // Only the common retired prefix survives both alternatives.
+            require(issued == split.entry.issued || issued == retired);
+            const unsigned common = std::min(retired,split.first_retired);
+            static_cast<ReadQueue&>(*this) = split.entry;
+            if (common > retired) wait(issued-common);
             skipped.pop_back();
         }
-        while (skipped.size() < depth) skipped.push_back(*this);
+        while (skipped.size() < depth) skipped.push_back({*this});
+    }
+
+    void alternate(size_t depth, auto require) {
+        guard(depth,require);
+        require(depth != 0);
+        auto& split = skipped.back();
+        require(issued == split.entry.issued || issued == retired);
+        split.first_retired = std::min(retired,split.entry.issued);
+        static_cast<ReadQueue&>(*this) = split.entry;
     }
 
     [[noreturn]] static void unsupported(const ShaderRecompiler::RdnaInstruction& i, const char* reason) {
@@ -112,7 +121,7 @@ struct VectorMemory : ReadQueue {
         body += "    float4 " + value + " = " + enabled + "all(" + xy + " < " + type + "(" + image +
                 ".get_width(), " + image + ".get_height()" + depth + ")) ? " + image + ".read(" + xy +
                 ", 0u) : float4(0.0f);\n";
-        issue(Kind::image,require);
+        issue(require);
         texel(i.destination.reg,i.imageDmask,value,put);
     }
 
@@ -136,7 +145,7 @@ struct VectorMemory : ReadQueue {
         const auto value = "texel" + std::to_string(i.programCounter);
         body += "    float4 " + value + " = image" + slot + ".sample(state" + slot +
                 ", float2(" + u + ", " + v + "), level(" + level + "));\n";
-        issue(Kind::sample,require);
+        issue(require);
         texel(i.destination.reg,i.imageDmask,value,put);
     }
 
@@ -183,7 +192,7 @@ struct VectorMemory : ReadQueue {
         const auto index = get(i.source0.reg);
         const auto shape = "shape" + id;
         const auto name = "word" + std::to_string(i.programCounter) + "_";
-        issue(Kind::buffer,require);
+        issue(require);
         const auto enabled = active.empty() ? "" : "(" + active + ") && ";
         // Evaluate the index before writing a possibly overlapping VDATA.
         // The binder proves stride, in-record extent and 32-bit arithmetic.

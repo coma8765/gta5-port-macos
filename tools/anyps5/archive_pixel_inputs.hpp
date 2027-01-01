@@ -173,7 +173,7 @@ struct PixelInputs : VectorMemory {
             if (!active.empty()) read = "(" + active + ") ? " + read + " : float4(0.0f)";
             body += "    float4 " + value + " = " + read + ";\n";
         }
-        issue(Kind::sample,require);
+        issue(require);
         texel(dst,gathering ? 15u : mask,value,[&](unsigned r, auto x){ put(r,std::move(x),require); });
     }
 

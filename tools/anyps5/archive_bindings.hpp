@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <cstring>
 #include <source_location>
@@ -197,6 +198,17 @@ public:
         regs[reg] = {-2,0,false,{},std::move(value)};
     }
     void invalidate(unsigned reg) { define(reg,{}); }
+    std::bitset<108> pending_words() const {
+        std::bitset<108> result;
+        for (unsigned n = 0; n < regs.size(); ++n) result[n] = regs[n].pending;
+        return result;
+    }
+    void restore_pending(const std::bitset<108>& words) {
+        for (unsigned n = 0; n < regs.size(); ++n) if (words[n]) {
+            check(regs[n].load >= 0);
+            regs[n].pending = true;
+        }
+    }
     void wait() {
         for (auto& r : regs) r.pending = false;
     }

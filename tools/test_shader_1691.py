@@ -43,7 +43,11 @@ def cases():
     yield 'wait-newest', [*UV, *IMAGE, 0xF0000108, 0x604, VM | 1, 0x7E100306, VM], 'VMovB32'
     mixed = [*XY, *FORMAT, 0xF0000108, 0x604]
     yield 'mixed', [*mixed, VM, COPY], ['r0 < shape0.y', 'data0[r0 * shape0.x + 4u] : 0u']
-    yield 'mixed-partial', [*mixed, VM | 1, COPY, VM], 'VMovB32'
+    yield 'mixed-partial', [*mixed, VM | 1, COPY, VM], ['data0[r0 * shape0.x + 4u]']
+    yield 'mixed-pending', [*mixed, VM | 1, 0x7E100306, VM], 'VMovB32'
+    reverse = [*XY, 0xF0000108, 0x604, *FORMAT, VM | 1]
+    yield 'reverse-mixed', [*reverse, 0x7E100306, VM], ['image0.read(']
+    yield 'reverse-pending', [*reverse, COPY, VM], 'VMovB32'
     yield 'load', [*XY, *IMAGE, VM, 0x7E000301], ['image0.read(xy8, 0u)', 'as_type<uint>(texel8.w)']
     yield 'msaa', [*XY, 0x7E0C0280, 0xF0000130, 4, VM], 'ImageLoad:multisample'
     yield 'array', [*UV, 0x7E0C0280, 0x7E0E0280, 0xF0900718, 0x00400004, VM], 'ImageSample:array'

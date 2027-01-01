@@ -33,6 +33,7 @@ struct PixelPredicates {
         std::bitset<108> written;
         bool alternate{};
         unsigned restore_pc{};
+        std::bitset<108> first_wait{};
     };
     std::vector<Region> regions;
     bool guarded() const { return !regions.empty(); }
@@ -135,7 +136,7 @@ struct PixelPredicates {
         auto& r = regions.back();
         require(!r.alternate);
         // End the first arm and begin the second from the pre-branch queue.
-        inputs.guard(regions.size()-1,require);
+        inputs.alternate(regions.size(),require);
         r.alternate = true;
         r.start = pc;
         r.target = target;

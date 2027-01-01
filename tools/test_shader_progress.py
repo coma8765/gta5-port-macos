@@ -52,7 +52,7 @@ def graph():
     hints = {s.pc:h for s,h,_,_ in progress.contexts(steps)}
     assert 'conditional_scalar_read' in hints[4] and 'buffer_descriptor_rewritten' in hints[12]
     assert 'sampler_descriptor_rewritten' in hints[16]
-    assert hints[24] == ['mixed_vm_wait'] and not hints[32]
+    assert not hints[24] and not hints[32]  # vmcnt(1) retires the older buffer load
     for a, b in [('ImageLoad', 'ImageSample'), ('ImageSample', 'ImageLoad')]:
         images = [mem(0, 'MIMG', a, writes=('v0',)), mem(8, 'MIMG', b, writes=('v1',)),
                   mem(16, 'SOPP', 'SWaitcnt', form='vmcnt=1'),

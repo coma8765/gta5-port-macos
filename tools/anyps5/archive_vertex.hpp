@@ -182,12 +182,13 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         check(i.programCounter == pc && phase != finished && !i.clampResult && i.unsupportedReason.empty());
         const auto &a = i.source0, &b = i.source1, &c = i.source2, &d = i.destination;
         const bool mad = i.family == F::VOP3 && (i.op == VMadF32 || i.op == VFmaF32);
+        const bool select = i.family == F::VOP3 && i.op == VCndmaskB32;
         const bool move = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VMovB32;
         const bool log = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VLogF32;
         const bool fp_sdwa = log || (d.explicitSdwaDst && i.family == F::VOP2 &&
                                     (i.op == VMulF32 || i.op == VSubF32));
         auto plain = [&](const Arg& x, bool extract = false, bool dest = false) {
-            const bool fp = mad || fp_sdwa;
+            const bool fp = mad || fp_sdwa || (select && !dest);
             check((!x.absolute || (!dest && fp)) && (!x.negate || (!dest && (fp || move))) &&
                   !x.negateHi && (!x.clamp || (dest && fp)) &&
                   (!x.omod || (dest && fp_sdwa && x.omod <= 3)) &&
@@ -210,8 +211,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         // Reject reserved modifier combinations ignored by the decoder too.
         if (i.family == F::VOP3) {
             const bool pair_out = i.op == VMadU64U32 || i.op == VAddcU32;
-            check(!(i.rawWords[0] & (pair_out ? 0x8000u : mad ? 0x7800u : 0xff00u)) &&
-                  !(i.rawWords[1] & (mad ? 0x18000000u : 0xf8000000u)));
+            check(!(i.rawWords[0] & (pair_out ? 0x8000u : mad ? 0x7800u : select ? 0xfc00u : 0xff00u)) &&
+                  !(i.rawWords[1] & (mad ? 0x18000000u : select ? 0x98000000u : 0xf8000000u)));
         }
         if (joined_restore && pc == joined_restore) {
             joined_restore = 0;
@@ -706,7 +707,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             else if ((i.family == F::VOP2 || i.family == F::VOP3) && i.op == VCndmaskB32) {
                 auto condition = (i.family == F::VOP3 ? mask(c) : masks[106]).condition;
                 check(!condition.empty());
-                expr = "(" + condition + ") ? " + read(b) + " : " + read(a);
+                expr = "(" + condition + ") ? " + fp_source_bits(b,read(b)) + " : " + fp_source_bits(a,read(a));
             } else if (i.family == F::VOP2 && (i.op == VMinF32 || i.op == VMaxF32)) {
                 const auto src = i.rawWords[0] & 511u;
                 check(src < 249 || src >= 255);

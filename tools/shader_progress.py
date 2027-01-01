@@ -70,7 +70,7 @@ def risks(s):
 def contexts(steps):
     """Textual hints. The linear last writer is not a reaching-definition proof at a join."""
     last, pending = {}, {}
-    guards, issued, retired, kind = [], 0, 0, None
+    guards, issued, retired = [], 0, 0
     for pc, s in steps.items():
         guards = [g for g in guards if g.target > pc]
         hints = []
@@ -98,19 +98,12 @@ def contexts(steps):
             match = re.search(r'vmcnt=(\d+)', s.form)
             if match:
                 count = int(match[1])
-                if not count or kind != 'mixed':
-                    retired = max(retired, issued-count)
-                    pending = {r:n for r,n in pending.items() if n > retired}
+                retired = max(retired, issued-count)
+                pending = {r:n for r,n in pending.items() if n > retired}
         if any(r in pending for r in s.reads):
-            hints.append('mixed_vm_wait' if kind == 'mixed' else 'pending_vm_read')
+            hints.append('pending_vm_read')
         if s.family in ('MIMG', 'MUBUF', 'MTBUF') and s.writes:
-            # Match the probe's partial-wait rule. MIMG sample and load
-            # share retirement order. A buffer/image mix needs a drain.
-            current = 'image' if s.family == 'MIMG' else 'buffer'
-            if issued == retired:
-                kind = current
-            elif kind != current:
-                kind = 'mixed'
+            # All VMEM loads retire the same issue-ordered prefix.
             issued += 1
             for r in s.writes:
                 if r.startswith('v'):
