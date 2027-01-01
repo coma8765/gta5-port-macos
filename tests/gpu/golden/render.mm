@@ -1,36 +1,118 @@
-// Render a translated pixel function with one 2x2 RGBA8 file per Metal slot.
-// Stdout contains only the 16 readback bytes. Diagnostics go to stderr.
+// Offscreen tests for translated AW stages. The complementary entry point only
+// supplies interpolants or records them. The translated entry is unchanged.
 #import <Metal/Metal.h>
-#include <cstdio>
+#include "golden.hpp"
+#include <bit>
+#include <iomanip>
 
-static int fail(const char* step, NSError* error = nil) {
-    std::fprintf(stderr, "%s%s%s\n", step, error ? ": " : "", error.localizedDescription.UTF8String ?: "");
-    return 1;
+namespace golden {
+using archive_graphics::MetalStage;
+
+static void require(bool success, const char* step, NSError* error = nil) {
+    if (success) return;
+    std::string detail = error.localizedDescription.UTF8String ?: "";
+    if (auto pos = detail.find("error: "); pos != std::string::npos) detail.erase(0, pos);
+    throw std::runtime_error(step + (detail.empty() ? std::string{} : ": " + detail));
 }
 
-int main(int argc, char** argv) {
-    @autoreleasepool {
-        if (argc < 3 || argc > 18) return fail("expected a Metal source file and 1 to 16 textures");
-        auto device = MTLCreateSystemDefaultDevice();
-        if (!device) {
-            std::fprintf(stderr, "No Metal device available\n");
-            return 77;
-        }
-        NSError* error = nil;
-        auto source = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:argv[1]]
-                                               encoding:NSUTF8StringEncoding error:&error];
-        if (!source) return fail("read fragment source", error);
-        // Top-left UV origin. Fragment centers hit (1/4, 1/4) through (3/4, 3/4).
-        const char* vertex = R"(
-struct GoldenVertex {
-    float4 position [[position]];
+static constexpr auto cover = R"(
+struct Cover {
+    float4 pos [[position]];
     float4 uv [[user(locn0)]];
+    float4 color [[user(locn1)]];
 };
-vertex GoldenVertex golden_cover(uint id [[vertex_id]]) {
+vertex Cover golden_cover(uint id [[vertex_id]]) {
     float2 uv = float2((id << 1u) & 2u, id & 2u);
-    return {float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), float4(uv, 0, 1)};
+    return {float4(uv * float2(2, -2) + float2(-1, 1), 0, 1),
+            float4(uv, 0.25f, 1), float4(0.75f, 0.5f, 0.25f, 1)};
 }
 )";
+static constexpr auto record = R"(
+struct Varyings {
+    float4 a [[user(locn0)]];
+    float4 b [[user(locn1)]];
+};
+fragment float4 golden_record(Varyings in [[stage_in]]) {
+    return float4(in.b.xy, in.a.x + in.a.z, in.a.y + in.a.w);
+}
+)";
+
+static void vertex_inputs(id<MTLRenderCommandEncoder> encoder, const MetalStage& stage) {
+    // The real primitive program normalizes XY by a float viewport and UV by
+    // an integer extent. Supply a triangle covering exactly the 2x2 target.
+    require(stage.buffers.size() == 2 && stage.samples.empty() && !stage.user_words,
+            "unknown primitive interface");
+    constexpr float extent[] = {2,2};
+    constexpr unsigned dimensions[] = {2,2};
+    constexpr unsigned zero[16]{};
+    for (const auto& r : stage.reads) {
+        require(r.bytes <= sizeof(zero) && r.slot < 31, "unexpected primitive read");
+        [encoder setVertexBytes:zero length:sizeof(zero) atIndex:r.slot];
+    }
+    [encoder setVertexBytes:extent length:sizeof(extent) atIndex:0];
+    [encoder setVertexBytes:dimensions length:sizeof(dimensions) atIndex:4];
+    constexpr unsigned shapes[] = {4,3, 4,3};
+    constexpr float vertices[] = {0,0,0,0, 4,0,4,0, 0,4,0,4};
+    constexpr float colors[] = {.125,.125,.125,.375, .375,.125,.125,.375, .125,.375,.125,.375};
+    [encoder setVertexBytes:shapes length:sizeof(shapes) atIndex:stage.buffers[0].shape_slot];
+    [encoder setVertexBytes:vertices length:sizeof(vertices) atIndex:stage.buffers[0].slot];
+    [encoder setVertexBytes:colors length:sizeof(colors) atIndex:stage.buffers[1].slot];
+}
+
+static void pixel_inputs(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
+                         const MetalStage& stage, unsigned format) {
+    require(stage.buffers.empty() && stage.user_words <= 32, "unknown pixel interface");
+    // Scalar reads include both prefix and isolated loads. Bound the entire
+    // prefix for each slot and use different values for channels and slots.
+    for (const auto& r : stage.reads) {
+        std::array<float,512> data;
+        require(r.slot < 31 && r.bytes <= sizeof(data) &&
+                (!r.prefix() || r.offset <= sizeof(data)-r.bytes), "unexpected scalar binding");
+        for (unsigned i = 0; i < data.size(); ++i) data[i] = (1 + (i + r.slot) % 7) / 8.f;
+        [encoder setFragmentBytes:data.data() length:sizeof(data) atIndex:r.slot];
+    }
+    if (stage.user_words) {
+        uint32_t words[32]{};
+        for (unsigned n = 0; n < stage.user_words; ++n)
+            words[n] = std::bit_cast<uint32_t>((1 + n % 4) / 8.f);
+        if (format == 7 || format == 8) {
+            words[0] = 7; words[1] = 41; words[2] = 93; words[3] = format == 7 ? 231 : uint32_t(-31);
+        }
+        words[12] = words[13] = std::bit_cast<uint32_t>(0.5f);
+        words[14] = std::bit_cast<uint32_t>(0.75f);
+        [encoder setFragmentBytes:words length:sizeof(words) atIndex:stage.user_slot];
+    }
+    auto sampling = [MTLSamplerDescriptor new];
+    sampling.minFilter = sampling.magFilter = MTLSamplerMinMagFilterNearest;
+    sampling.sAddressMode = sampling.tAddressMode = sampling.rAddressMode = MTLSamplerAddressModeClampToEdge;
+    auto sampler = [device newSamplerStateWithDescriptor:sampling];
+    require(sampler != nil, "create sampler");
+    for (unsigned slot = 0; slot < stage.samples.size(); ++slot) {
+        const auto& sample = stage.samples[slot];
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                      width:2 height:2 mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        if (sample.volume) {
+            desc.textureType = MTLTextureType3D;
+            desc.depth = 2;
+        }
+        auto input = [device newTextureWithDescriptor:desc];
+        require(input != nil, "create input texture");
+        uint8_t bytes[32];
+        for (unsigned i = 0; i < sizeof(bytes); ++i) bytes[i] = 17 + (i*37 + slot*53) % 222;
+        [input replaceRegion:MTLRegionMake3D(0,0,0,2,2,desc.depth) mipmapLevel:0 slice:0
+                   withBytes:bytes bytesPerRow:8 bytesPerImage:16];
+        [encoder setFragmentTexture:input atIndex:slot];
+        if (!sample.load) [encoder setFragmentSamplerState:sampler atIndex:slot];
+    }
+}
+
+std::string draw(const MetalStage& stage, const Interface& layout, bool pixel) {
+    @autoreleasepool {
+        static auto device = MTLCreateSystemDefaultDevice();
+        if (!device) return {};
+        std::string source = stage.source + (pixel ? cover : record);
         auto options = [MTLCompileOptions new];
         if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
         else {
@@ -39,55 +121,55 @@ vertex GoldenVertex golden_cover(uint id [[vertex_id]]) {
             options.fastMathEnabled = NO;
 #pragma clang diagnostic pop
         }
-        auto program = [source stringByAppendingString:[NSString stringWithUTF8String:vertex]];
-        auto library = [device newLibraryWithSource:program options:options error:&error];
-        if (!library) return fail("compile Metal", error);
+        NSError* error = nil;
+        auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()]
+                                           options:options error:&error];
+        require(library != nil, "compile Metal", error);
         auto desc = [MTLRenderPipelineDescriptor new];
-        desc.vertexFunction = [library newFunctionWithName:@"golden_cover"];
-        desc.fragmentFunction = [library newFunctionWithName:@"archive_pixel"];
-        if (!desc.vertexFunction || !desc.fragmentFunction) return fail("missing shader entry point");
-        desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        desc.vertexFunction = [library newFunctionWithName:pixel ? @"golden_cover" : @"archive_vertex"];
+        desc.fragmentFunction = [library newFunctionWithName:pixel ? @"archive_pixel" : @"golden_record"];
+        require(desc.vertexFunction && desc.fragmentFunction, "missing shader entry point");
+        const auto format = layout.formats;
+        require(!pixel || (format > 0 && format <= 9 && layout.write_mask && layout.write_mask <= 15),
+                "expected one color target");
+        auto type = format == 7 ? MTLPixelFormatRGBA8Uint : format == 8 ? MTLPixelFormatRGBA8Sint
+                                                                      : MTLPixelFormatRGBA8Unorm;
+        desc.colorAttachments[0].pixelFormat = type;
+        if (pixel) {
+            // Guest R is bit 0. Metal R is bit 3.
+            unsigned mask = 0;
+            for (unsigned c = 0; c < 4; ++c) if (layout.write_mask & (1u << c)) mask |= 8u >> c;
+            desc.colorAttachments[0].writeMask = MTLColorWriteMask(mask);
+        }
         auto pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
-        if (!pipeline) return fail("create render pipeline", error);
-
-        auto texture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                        width:2 height:2 mipmapped:NO];
+        require(pipeline != nil, "create render pipeline", error);
+        auto texture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:type width:2 height:2 mipmapped:NO];
         texture.storageMode = MTLStorageModeShared;
         texture.usage = MTLTextureUsageRenderTarget;
         auto target = [device newTextureWithDescriptor:texture];
-        auto sampling = [MTLSamplerDescriptor new];
-        sampling.minFilter = sampling.magFilter = MTLSamplerMinMagFilterNearest;
-        sampling.sAddressMode = sampling.tAddressMode = MTLSamplerAddressModeClampToEdge;
-        auto sampler = [device newSamplerStateWithDescriptor:sampling];
         auto queue = [device newCommandQueue];
         auto commands = [queue commandBuffer];
-        if (!target || !sampler || !commands) return fail("create Metal resources");
-
+        require(target && commands, "create Metal resources");
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 1, 1);
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(1,0,1,1);
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
-        if (!encoder) return fail("create render encoder");
+        require(encoder != nil, "create render encoder");
         [encoder setRenderPipelineState:pipeline];
-        auto region = MTLRegionMake2D(0, 0, 2, 2);
-        texture.usage = MTLTextureUsageShaderRead;
-        for (int i = 2; i < argc; ++i) {
-            auto data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:argv[i]]];
-            auto input = [device newTextureWithDescriptor:texture];
-            if (data.length != 16 || !input) return fail("invalid or unavailable 2x2 input texture");
-            [input replaceRegion:region mipmapLevel:0 withBytes:data.bytes bytesPerRow:8];
-            [encoder setFragmentTexture:input atIndex:i-2];
-            [encoder setFragmentSamplerState:sampler atIndex:i-2];
-        }
+        if (pixel) pixel_inputs(device, encoder, stage, format);
+        else vertex_inputs(encoder, stage);
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [encoder endEncoding];
         [commands commit];
         [commands waitUntilCompleted];
-        if (commands.status != MTLCommandBufferStatusCompleted) return fail("execute draw", commands.error);
-        unsigned char rgba[16]{};
-        [target getBytes:rgba bytesPerRow:8 fromRegion:region mipmapLevel:0];
-        return std::fwrite(rgba, 1, sizeof(rgba), stdout) == sizeof(rgba) ? 0 : fail("write readback");
+        require(commands.status == MTLCommandBufferStatusCompleted, "execute draw", commands.error);
+        uint8_t rgba[16]{};
+        [target getBytes:rgba bytesPerRow:8 fromRegion:MTLRegionMake2D(0,0,2,2) mipmapLevel:0];
+        std::ostringstream hex;
+        for (auto c : rgba) hex << std::hex << std::setfill('0') << std::setw(2) << unsigned(c);
+        return hex.str();
     }
 }
+} // namespace golden

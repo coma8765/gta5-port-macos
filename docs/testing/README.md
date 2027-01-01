@@ -6,8 +6,9 @@ signed worker runs code compiled before launch. Run the commands below from
 the repository root. After setup, they need no network access or game files.
 
 For shader translator changes, run the [golden shader tests](../../TESTING.md#golden-shader-regression-tests).
-The [generated Animal Well lighting example](SHADER_GOLDENS.md) checks
-descriptor bindings, translated source and offscreen Metal pixels.
+The [Animal Well suite](SHADER_GOLDENS.md) checks 102 embedded programs
+from a local image and verifies 35 offscreen Metal draws. The manifest
+check runs without game files.
 
 ## Check a generated static worker
 
