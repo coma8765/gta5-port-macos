@@ -155,9 +155,18 @@ struct VectorMemory : ReadQueue {
         using namespace ShaderRecompiler;
         const auto count = i.dataDwordCount, dst = i.destination.reg;
         // Index only. Bind any proven scalar offset against the current snapshot.
-        require(i.family == RdnaInstructionFamily::MUBUF && i.wordCount == 2 &&
-                (i.rawWords[0] & 0x3f003u) == 0x2000 && !(i.rawWords[1] & 0x00e00000u) &&
-                count && count <= 4 && dst+count <= pending.size());
+        require(i.wordCount == 2 && count && count <= 4 && dst+count <= pending.size());
+        const bool typed = i.op == RdnaOpcode::TbufferLoadFormatX;
+        if (typed) {
+            // RDNA 2 MTBUF format 22 (32_FLOAT). Preserve the float bits.
+            // One aligned word with IDXEN, no SOFFSET, cache flags or TFE.
+            require(i.family == RdnaInstructionFamily::MTBUF && count == 1 &&
+                    (i.rawWords[0] & 0xfffff003u) == 0xe8b02000u &&
+                    (i.rawWords[1] & 0xffe00000u) == 0x80000000u);
+        } else {
+            require(i.family == RdnaInstructionFamily::MUBUF &&
+                    (i.rawWords[0] & 0x3f003u) == 0x2000 && !(i.rawWords[1] & 0x00e00000u));
+        }
         const bool formatted = i.op == RdnaOpcode::BufferLoadFormatX ||
                                i.op == RdnaOpcode::BufferLoadFormatXy ||
                                i.op == RdnaOpcode::BufferLoadFormatXyz ||
@@ -176,12 +185,13 @@ struct VectorMemory : ReadQueue {
         }
         const auto source = formatted ? sm.composed(i.source1.reg) : sm.reference(i.source1.reg,4);
         auto it = std::ranges::find_if(out.buffers,[&](const auto& b) {
-            return b.descriptor == source && b.base_offset == offset;
+            return b.descriptor == source && b.base_offset == offset && b.typed_float_x == typed;
         });
         const auto id = std::to_string(it-out.buffers.begin());
         if (it == out.buffers.end()) {
             it = out.buffers.insert(it,{source,0,0});
             it->base_offset = std::move(offset);
+            it->typed_float_x = typed;
         }
         it->extent = std::max(it->extent,i.memoryOffset+4*count);
         if (formatted) {

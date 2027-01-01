@@ -63,6 +63,7 @@ struct PixelCoverage {
             throw std::runtime_error("unproven pixel scalar read path at byte " +
                                      std::to_string(i.programCounter));
         require(i.programCounter < empty && i.family != F::MIMG && i.family != F::MUBUF &&
+                i.family != F::MTBUF &&
                 i.op != O::SWqmB64 && i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32 &&
                 i.op != O::VReadfirstlaneB32 && !i.source0.dpp && !i.source0.dpp8);
         if (i.op == O::SMovB64 && !pred.guarded()) {
