@@ -23,6 +23,8 @@ def generate(path, pc, value, hints, *, bridge=False):
         # A direct CALL to the RET on the third page, across two mappings.
         call = b'\xe8' + (8200 - 85).to_bytes(4, 'little')
         rows.append(dict(pc=pc+80, hex=call.hex(), retired=1))
+        # Effectful comparison. Load lhs, record it, subtract rhs, return.
+        rows.append(dict(pc=pc+128, hex='8b0789022b06c3', retired=1))
         # Enter the graph root through an ordinary JMP as well as by lookup.
         # A denied second store can retry per operand only on the owner path.
         from native_graph import Block, Graph
@@ -40,6 +42,7 @@ def generate(path, pc, value, hints, *, bridge=False):
         image = bytearray(8201)
         for start, data in spans + bridge_spans:
             image[start-pc:start-pc+len(data)] = data
+        image[160:167] = image[128:135]
         options['image'] = pc, image
     path.write_text('\n'.join(emit(blocks, spans, observed, warm=hints, bridges=bridges, **options)) + '\n')
 
