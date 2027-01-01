@@ -688,8 +688,14 @@ def fixtures(probe, tmp):
         at = len(tail)
         tail += [0xc0031500, 2, 2, 16, 0x41, 0xc0064900, 0x06000528, 3 << 29, 0x13000, 0, 0, 0, 0]
 
-        def volume(words, want, assets=memory, clocks=1, **kwargs):
-            data = call(full, after=words, resources=assets, expected='blocked\t4\tunproven_depth_shader_state')
+        def volume(words, want, assets=memory, clocks=1, before=(), **kwargs):
+            if before:
+                # Rebuild the three in-command scratch labels at their new offsets.
+                for j in range(len(tail)):
+                    if words[j:j+8] == barrier[:8]:
+                        words[j:j+len(barrier)] = graphics_barrier(len(before) + 12 + j)
+            data = call(full, before=before, after=words, resources=assets,
+                        expected=f'blocked\t{len(before)+4}\tunproven_depth_shader_state')
             check_history(data, want, clocks=clocks, **kwargs)
 
         volume(tail, 'reduced\t0')
@@ -737,6 +743,107 @@ def fixtures(probe, tmp):
         predicate = [0xc0022000, 0x31100, 0xb000, 0]
         jump = [0xc0023f01, 0x19000, 0, 0x0f200000 | len(full)]
         interior(f'blocked\t{wait_at+16}\tunsupported_operation', wait + second + predicate + jump)
+
+        # A second call may follow only the checked wait and its timestamp.
+        # Derive the parent positions from the assembled packets, independent
+        # of how many words the taken child contains.
+        enable = [0xc0022000, 0x31100, 0x1a000, 0]
+        disable = [0xc0022000, 0x1100, 0, 0]
+        call_at = wait_at + len(wait + second + enable)
+        return_at = call_at + len(jump + disable)
+        blocked = f'blocked\t{call_at}\tunsupported_operation'
+        returned = f'blocked\t{return_at}\tunsupported_operation'
+
+        def repeat(want, child=full, value=1 << 32, after=(), change=None, **kwargs):
+            words = enable + jump[:-1] + [0x0f200000 | len(child)] + disable
+            assets = dict(memory)
+            assets.update({0x18000: bytes(8), 0x19000: raw(*child), 0x1a000: struct.pack('<Q', value)})
+            if change:
+                change(words, assets)
+            volume(tail + wait + second + words + list(after), want, list(assets.items()),
+                   clocks=2, displays=(display,)*3, **kwargs)
+
+        repeat('reduced\t0')
+        repeat('reduced\t0', push_cx + bind + pop_cx)
+        repeat(blocked, inner)  # Its one-pair CX table aliases a larger depth table.
+        repeat(returned, after=[0xc004105c, 7, 3, 1, 0, 0])
+        repeat(returned, after=enable + [jump[0], 0x1c000, *jump[2:]] + disable)
+        repeat(returned, after=[0xc0017600, 0x240, 0])
+        # A skipped child needs its own exact extent, but never reads a
+        # table. Changing only the upper predicate word makes it required.
+        unbound = [0xc0036300, 0x1b000, 0, 0x80000000, 1]
+        repeat('reduced\t0', unbound, value=0)
+        repeat(blocked, unbound)
+        repeat(returned, unbound, value=0, after=wait)
+        repeat(blocked, change=lambda p, m: p.__delitem__(slice(8, 12)))
+        for pos, bit in [(5, 2), (7, 1), (7, 1 << 20), (9, 1), (10, 16), (11, 1)]:
+            repeat(blocked, value=0, change=lambda p, m: p.__setitem__(pos, p[pos] ^ bit))
+        for address in (0x19000, 0x1a000):
+            repeat(blocked, value=0, change=lambda p, m: m.pop(address))
+            for delta in (-1, 1):
+                repeat(blocked, value=0, change=lambda p, m: m.__setitem__(
+                    address, bytes(len(m[address]) + delta)))
+        for child in (bind[:-1], push_cx, pop_cx, push_cx + push_cx + pop_cx + pop_cx,
+                      [0xc0023f01, 0x19000, 0, 0x0f200004], enable + jump + disable,
+                      [0xc0023f00, 0xc000, 0, 0x0f200004], stamp, one, draw, [0xc000ff00, 0]):
+            repeat(blocked, child)
+        repeat(f'blocked\t{call_at}\tincomplete_depth_pass', full[:-3])
+        repeat(f'blocked\t{call_at}\ttrailing_depth_packet', full + draw)
+        repeat('blocked\t0\tcapture_target_mismatch', stale=True)
+
+        # The image stores each write one byte. An overlap in the middle
+        # of the IB or table invalidates the entire pre-execution owner.
+        def move(index, dest):
+            def change(words, assets):
+                data = assets.pop(words[index])
+                words[index] = dest
+                if dest not in assets:
+                    assets[dest] = data
+            return change
+
+        for address in (0x13000, 0x18000, 0x20000, 0x30000, 0x40000, 0x50000):
+            repeat(blocked, value=0, change=move(2, address))
+        repeat('reduced\t0', change=lambda p, m: p.__setitem__(2, 0xb000))  # Unchanged first predicate.
+        repeat(blocked, value=0, change=move(5, 0x1fffc))
+        repeat(blocked, bind, change=move(5, 0x2fffc))
+        for address in (0xb000, 0x13000, 0x18000, 0x1a000, 0x19000):
+            repeat(blocked, [unbound[0], address, *unbound[2:]])
+        table_child = [unbound[0], 0x2fffc, *unbound[2:]]
+        repeat(blocked, table_child, change=lambda p, m: m.update({0x2fffc: raw(8, 1)}))
+        repeat('reduced\t0', unbound, change=lambda p, m: m.update({0x1b000: raw(8, 1)}))
+        for size in (7, 9):
+            repeat(blocked, unbound, change=lambda p, m: m.update({0x1b000: bytes(size)}))
+
+        # A generic standalone release can precede the first call. Only
+        # its known qword form with a distinct, exact owner is admissible.
+        label = [0xc0064900, 0x528, 2 << 29, 0x1c000, 0, 1, 0, 0]
+        released = f'blocked\t{call_at+len(label)}\tunsupported_operation'
+        repeat('reduced\t0', before=label, change=lambda p, m: m.update({0x1c000: bytes(8)}))
+        repeat(released, before=label, change=lambda p, m: m.update({0x1c000: bytes(16)}))
+        repeat(released, before=label[:2] + [1 << 29] + label[3:],
+               change=lambda p, m: m.update({0x1c000: bytes(8)}))
+        repeat(released, value=0, before=label[:3] + [0x1a000] + label[4:])
+
+        # The first dispatch's write must survive both the depth return
+        # and the later grids. Give it its own table and a one-byte output.
+        initial = [0xc0036300, 0x1d000, 0, 0x80000000, 8,
+                   0xc00c7600, 0x240, 0x800, 5 << 20, 0, 0xd1800204, 0, 0, 0, 0,
+                   0x12000, 16 << 16, 1, 0x4dfac] + one
+
+        def initial_store(words, assets):
+            assets[0x1d000] = assets[0x15000]
+            move(2, 0x80000)(words, assets)
+
+        repeat(f'blocked\t{call_at+len(initial)}\tunsupported_operation', value=0,
+               before=initial, change=initial_store)
+        repeat('reduced\t0', value=0, before=initial[:7] + [0x900] + initial[8:], change=initial_store)
+        for address in (0x19008, 0x1a000, 0xe000):
+            previous = stamp[:3] + [address] + stamp[4:]
+            prior_write = submission(previous, resources=[(address, bytes(8))]).read_bytes()
+            repeat(f'blocked\t{call_at}\tstale_call_history', first=prior_write)
+        scratch = submission(stamp + graphics_barrier(len(stamp)), resources=[(0x4000, bytes(8))])
+        repeat(f'blocked\t{call_at}\tstale_call_history', first=scratch.read_bytes())
+
         volume(tail, 'blocked\t0\tcapture_target_mismatch', stale=True)
         rejected = f'blocked\t{12+at}\tunsupported_dispatch'
         for pos, value in [(1, 0), (2, 1), (3, 1), (3, 0xffffffff), (4, 0x61),

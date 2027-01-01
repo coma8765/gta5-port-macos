@@ -160,6 +160,7 @@ struct DisplayPrefix {
     const OfflineDisplay* registration{};
     bool continuous{true};
     std::array<bool, video_slot_count> written{};
+    std::set<Address> written_words;
 
     void observe(const Entry& entry) {
         if (registration && entry.display != *registration) continuous = false;
@@ -167,6 +168,12 @@ struct DisplayPrefix {
     }
 
     void write(Address address, size_t bytes) {
+        // The scratch release writes the same dword as the DMA. External
+        // releases write two dwords, even before any display registration.
+        if (written_words.size() <= max_events) {
+            for (size_t i = 0; i < bytes; i += sizeof(Word))
+                written_words.insert(address+i);
+        }
         if (!registration || !continuous) return;
         const auto extent = registration->allocation_size();
         for (size_t i = 0; i < registration->addresses.size(); ++i) {
@@ -174,6 +181,13 @@ struct DisplayPrefix {
             if (address < base ? base-address < bytes : address-base < extent)
                 written[registration->start+i] = true;
         }
+    }
+
+    void check_fresh(Address address, size_t bytes, size_t at) const {
+        if (written_words.size() > max_events) throw Error{"capture_write_limit", at};
+        const auto it = written_words.lower_bound(address > 3 ? address-3 : 0);
+        if (it != written_words.end() && (*it < address || *it-address < bytes))
+            throw Error{"stale_call_history", at};
     }
 };
 
@@ -248,7 +262,8 @@ public:
             const auto& commands = capture.commands;
             Submission input{commands.words, memory};
             size_t clocks = 0;
-            for (const auto& p : inspect(input)) {
+            const auto packets = inspect(input);
+            for (const auto& p : packets) {
                 if (commands.words[p.offset] != 0xc0064900) continue;
                 const auto select = p.payload[1] >> 29;
                 // The reducer checks scratch dwords against their NOP.
@@ -273,6 +288,16 @@ public:
                 DisplayUse slot{*entry.display, request.index};
                 slot.check_write(commands.address, commands.words.size()*sizeof(Word), request.offset);
                 for (auto range : writes) slot.check_write(range.address, range.bytes, request.offset);
+
+                // Only a directly adjacent release, setup and IB can
+                // reopen the snapshot after the wait. Keep the entire
+                // view disjoint from previous queues' synchronization.
+                const auto pos = std::ranges::find(packets, request.offset, &Packet::offset);
+                if (packets.end()-pos >= 4 && commands.words[pos[2].offset] == 0xc0022000 &&
+                    commands.words[pos[3].offset] == 0xc0023f01) {
+                    display.check_fresh(commands.address, input.words.size_bytes(), pos[3].offset);
+                    for (const auto& r : memory) display.check_fresh(r.address, r.data.size(), pos[3].offset);
+                }
             });
             return events;
         }

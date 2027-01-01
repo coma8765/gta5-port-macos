@@ -423,32 +423,10 @@ struct DepthPrefix {
 // The parent reducer has validated the sync stream. Its scratch writes
 // stay inside the command buffer. Account for every external effect before
 // sampling either allocation. Earlier draws have no proven write set here.
-std::vector<Word> verified_child(Submission input, Address commands, std::span<const Packet> body,
-                                 size_t i, std::span<const OrderedEvent> events,
-                                 const std::set<Address>& releases, DepthPrefix& prefix) {
+void verify_call_prefix(Submission input, Address commands, std::span<const Packet> body,
+                        size_t i, std::span<const OrderedEvent> events,
+                        const std::set<Address>& releases, call_detail::Evidence& proof) {
     using call_detail::require;
-    using namespace ps5::runtime::live_profile;
-    require(i && i+1 < body.size() && input.words[body[i-1].offset] == 0xc0022000 &&
-            input.words[body[i+1].offset] == 0xc0022000 && releases.size() <= max_submission_resources &&
-            body[i].payload.size() == 3 && input.snapshots.size() <= max_submission_resources);
-    const auto jump = scoped_predicated_jump(input.words.subspan(body[i-1].offset, 12));
-    require(jump.count <= max_submission_words);
-    // Do not search another IB for registration headers or scalar data.
-    // Exclude whole owners, including a target embedded in a larger range.
-    auto& available = prefix.available;
-    for (auto r : input.snapshots) {
-        const auto reserved = [&](const Packet& packet) {
-            if (packet.opcode != 0x3f || packet.payload.size() != 3) return false;
-            const BufferRange target{pointer(packet.payload), (packet.payload[2] & 0xfffffu) * sizeof(Word)};
-            return call_detail::overlaps(target, {r.address, r.data.size()});
-        };
-        if (!std::ranges::any_of(body.subspan(i+1), reserved)) available.push_back(r);
-    }
-    auto& proof = prefix.proof;
-    proof = {available, {jump.child, jump.count * sizeof(Word)}, {jump.predicate, 8}, {}, {}};
-    const auto child = proof.exact(proof.child);
-    const auto predicate = proof.exact(proof.predicate);
-    require(!call_detail::overlaps(proof.child, proof.predicate));
     for (auto address : releases) proof.writes.push_back({address, 8});
     for (const auto& item : events) {
         const auto* launch = std::get_if<CommandEvent>(&item);
@@ -466,9 +444,7 @@ std::vector<Word> verified_child(Submission input, Address commands, std::span<c
         require(fresh_compute_table(input.words, table, users, *launch->state, releases));
         proof.exact({table.address, table.pairs.size() * sizeof(Word)});
         const auto output = proof.store(*launch, bank.payload.subspan(1));
-        proof.stable(output);
-        for (auto read : proof.inputs) require(!call_detail::overlaps(output, read));
-        proof.writes.push_back(output);
+        proof.record_write(output);
     }
     proof.protect({commands, input.words.size_bytes()});
     for (const auto& packet : body) {
@@ -483,8 +459,66 @@ std::vector<Word> verified_child(Submission input, Address commands, std::span<c
         })) {
         for (auto r : input.snapshots) proof.stable({r.address, r.data.size()});
     }
-    proof.protect(proof.child);
-    proof.protect(proof.predicate);
+}
+
+// Scratch writes are confined to the protected parent. The only other
+// synchronization writers allowed before a second call are fully owned
+// qword labels. A generic release may have a different or unknown extent.
+void verify_call_releases(std::span<const OrderedEvent> events, const call_detail::Evidence& proof) {
+    using call_detail::require;
+    std::set<Address> seen;
+    for (const auto& item : events) {
+        const auto* event = std::get_if<SyncEvent>(&item);
+        if (!event || event->kind != SyncOp::standalone_release) continue;
+        const auto& w = event->standalone_words;
+        require((w[0] & ~0x06000000u) == 0x528 && !w[6] &&
+                (w[1] == 0x40000000 || (w[1] == 0x60000000 && !w[4] && !w[5])) &&
+                event->address && seen.insert(event->address).second);
+        const auto it = std::ranges::find(proof.memory, event->address, &Snapshot::address);
+        require(it != proof.memory.end() && it->data.size() == 8);
+    }
+}
+
+std::vector<Word> verified_child(Submission input, Address commands, std::span<const Packet> body,
+                                 size_t i, std::span<const OrderedEvent> events,
+                                 const std::set<Address>& releases, DepthPrefix& prefix) {
+    using call_detail::require;
+    using namespace ps5::runtime::live_profile;
+    require(i && i+1 < body.size() && input.words[body[i-1].offset] == 0xc0022000 &&
+            input.words[body[i+1].offset] == 0xc0022000 && releases.size() <= max_submission_resources &&
+            body[i].payload.size() == 3 && input.snapshots.size() <= max_submission_resources);
+    const auto jump = scoped_predicated_jump(input.words.subspan(body[i-1].offset, 12));
+    require(jump.count <= max_submission_words);
+    // Never use another IB as registration, scalar or table evidence.
+    // Rebuild only the visible owners, retaining every prior read and write.
+    auto& available = prefix.available;
+    available.clear();
+    for (auto r : input.snapshots) {
+        const auto reserved = [&](const Packet& packet) {
+            if (packet.offset == body[i].offset || packet.opcode != 0x3f || packet.payload.size() != 3)
+                return false;
+            const BufferRange target{pointer(packet.payload), (packet.payload[2] & 0xfffffu) * sizeof(Word)};
+            return call_detail::overlaps(target, {r.address, r.data.size()});
+        };
+        if (!std::ranges::any_of(body, reserved)) available.push_back(r);
+    }
+    auto& proof = prefix.proof;
+    const auto prior_predicate = proof.predicate;
+    proof.memory = available;
+    proof.child = {jump.child, jump.count * sizeof(Word)};
+    proof.predicate = {jump.predicate, 8};
+    require(!call_detail::overlaps(proof.child, proof.predicate));
+    if (prefix.call) {
+        verify_call_releases(events, proof);
+        proof.separate(proof.child);
+        // The same unchanged predicate may be sampled again. Neither
+        // predicate may double as a register table.
+        if (proof.predicate.address != prior_predicate.address) proof.separate(proof.predicate);
+    } else {
+        verify_call_prefix(input, commands, body, i, events, releases, proof);
+    }
+    const auto child = proof.read_exact(proof.child);
+    const auto predicate = proof.read_exact(proof.predicate);
     if (std::ranges::all_of(predicate, [](auto byte) { return byte == 0; })) return {};
     std::vector<Word> words(jump.count);
     std::memcpy(words.data(), child.data(), proof.child.bytes);
@@ -496,9 +530,9 @@ std::vector<Word> verified_child(Submission input, Address commands, std::span<c
         if (p.opcode != 0x63 && p.opcode != 0x64 && p.opcode != 0x9f) continue;
         require(p.payload.size() == 4 && p.payload[3] && p.payload[3] <= 0x3fff);
         const BufferRange table{pointer(p.payload), p.payload[3] * 8ull};
-        require(!call_detail::overlaps(proof.child, table) && !call_detail::overlaps(proof.predicate, table));
-        proof.exact(table);
-        proof.inputs.push_back(table);
+        require(!call_detail::overlaps(proof.child, table) && !call_detail::overlaps(proof.predicate, table) &&
+                !call_detail::overlaps(prior_predicate, table));
+        proof.read_exact(table);
     }
     return words;
 }
@@ -571,10 +605,8 @@ BufferRange volume_store(call_detail::Evidence& proof, const CommandEvent& launc
     const Float4Buffer cb(u.subspan(12), 3);
     const BufferRange constants{cb.address(), cb.size_bytes()};
     auto input = [&](BufferRange range) {
-        for (auto read : proof.inputs) require(!call_detail::overlaps(range, read));
-        const auto data = proof.exact(range);
-        proof.inputs.push_back(range);
-        return data;
+        proof.separate(range);
+        return proof.read_exact(range);
     };
     const auto bytes = input(constants);
     std::array<Word, 12> values{};
@@ -598,8 +630,7 @@ void volume_timestamp(std::span<const Word> words, const Packet& release, call_d
     const BufferRange output{pointer(w.subspan(2)), 8};
     require(output.address && !(output.address % 8));
     proof.exact(output);
-    for (auto read : proof.inputs) require(!call_detail::overlaps(output, read));
-    proof.writes.push_back(output);
+    proof.record_write(output);
 }
 
 // The normal reducer already consumed the predicate reset, three complete
@@ -621,11 +652,6 @@ bool depth_volume_grid(Submission input, std::span<const Packet> body, size_t i,
         // A partial flush starts with the same event but lacks the second.
         require(take(0xc0004600).payload[0] == 0x407 && take(0xc0004600).payload[0] == 0x410);
         cursor += graphics_barrier_packets - 2;
-    };
-    auto output = [&](BufferRange range) {
-        proof.stable(range);
-        for (auto read : proof.inputs) require(!call_detail::overlaps(range, read));
-        proof.writes.push_back(range);
     };
     auto launch = [&](Word side) {
         const Word users = side ? 16 : 12;
@@ -657,9 +683,9 @@ bool depth_volume_grid(Submission input, std::span<const Packet> body, size_t i,
         if (side) {
             const auto target = volume_store(proof, *event, u, side);
             proof.exact(target);
-            output(target);
+            proof.record_write(target);
         } else {
-            output(proof.store(*event, u));
+            proof.record_write(proof.store(*event, u));
             const auto tail = words.subspan(take(0xc0004600).offset);
             require(tail.size() >= partial_flush.size() &&
                     std::ranges::equal(tail.first(partial_flush.size()), partial_flush));
@@ -1015,10 +1041,11 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     size_t indexed_marker = body.size(), delayed_grid = body.size();
     size_t prelaunch_event = body.size(), validated_cache = body.size();
     std::set<Address> releases;
-    // Bound child expansion to one call per submission, without recursion.
+    // Only a journal-proven wait can authorize one more call, at one
+    // precise parent packet. Neither child may call another buffer.
     bool called = false;
     DepthPrefix prefix;
-    size_t volume_wait = body.size();
+    size_t volume_wait = body.size(), second_call = body.size();
     bool scratch_owned = false, command_alias = false;
     auto check_alias = [&](Address address, size_t bytes, size_t offset) {
         if (!overlaps_commands(address, bytes)) return;
@@ -1041,6 +1068,8 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     for (size_t i = 0; i < body.size(); ++i) {
         const auto& p = body[i];
         const auto header = input.words[p.offset];
+        // A checked return and reset do not authorize any later work.
+        if (i == second_call + 2) throw Error{"unsupported_operation", p.offset};
         if (i == volume_wait && wait) {
             // depth_volume_grid proved the preceding timestamp allocation.
             // Its ordinary sync event must still own that exact parent packet.
@@ -1060,17 +1089,15 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             wait({p.offset, p.payload[0], p.payload[1]}, proof.writes);
             ordered->emplace_back(decode_generic_standalone(next, input.words[next.offset]));
 
-            // No post-store snapshot reads. Only inspect the syntax of a
-            // predicate setup before reporting the still unsupported call.
-            i += 2;
-            if (i == body.size()) break;
-            if (input.words[body[i].offset] == 0xc0022000 && i+1 < body.size() &&
-                input.words[body[i+1].offset] == 0xc0023f01) {
-                DrawState local;
-                local.update(input.words.subspan(body[i].offset, 4), body[i].offset);
-                if (local.predicate) ++i;
-            }
-            throw Error{"unsupported_operation", body[i].offset};
+            // Leave both SET_PREDICATION packets to the normal state
+            // reducer. verified_child checks the complete triplet.
+            ++i;
+            if (i+1 == body.size()) break;
+            if (i+2 >= body.size() || input.words[body[i+1].offset] != 0xc0022000 ||
+                input.words[body[i+2].offset] != 0xc0023f01)
+                throw Error{"unsupported_operation", body[i+1].offset};
+            second_call = i+2;
+            continue;
         }
         if (!frame && policy == FramePolicy::generic && !sync.active() && marker(i)) {
             if (!terminated_marker(p)) throw Error{"unsupported_operation", p.offset};
@@ -1103,7 +1130,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (reg == uc + 0x243) pending->draw.type = value;
         };
         if (!frame && mixed && policy == FramePolicy::generic && header == 0xc0023f01 &&
-            !sync.active() && !called && owns_commands()) {
+            !sync.active() && (!called || i == second_call) && owns_commands()) {
             try {
                 const auto child = verified_child(input, commands, body, i, *ordered, releases, prefix);
                 if (!child.empty() && return_from_child(child, input.snapshots, writable(), write, depth))
