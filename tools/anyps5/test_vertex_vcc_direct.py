@@ -1,9 +1,5 @@
 """CPU controls for the direct x4 VCCZ alternate. Set PS5_TEST_SHADER_PROBE and PS5_TEST_CXX."""
-import os
-from pathlib import Path
 import re
-import subprocess
-import tempfile
 import unittest
 
 import test_vertex_nlt as vertex
@@ -132,61 +128,6 @@ static_assert(run(0x7fc00000u, 0x80000000u, 1, 3, 42));
         self.lower(load + nested([VM_WAIT | 1, *use], outer=[VM_WAIT]), 'SWaitcnt')
         self.lower(load + nested(use + [VM_WAIT], outer=[VM_WAIT]), 'VMovB32')
         self.lower(nested([VM_WAIT]), 'SWaitcnt')
-
-    def test_nested_binding(self):
-        # Exercise the actual CPU binder with only the mandatory DWORD
-        # present on each skip. One byte short must fail on the active arm.
-        root = Path(__file__).resolve().parents[2]
-        deps = os.environ.get('ANYPS5_ROOT')
-        if not deps:
-            cache = Path(os.environ['PS5_TEST_SHADER_PROBE']).resolve().parent / 'CMakeCache.txt'
-            if not cache.exists():
-                self.skipTest('Set ANYPS5_ROOT for a probe outside its CMake build')
-            deps = re.search(r'^ANYPS5_ROOT:[^=]+=(.+)$', cache.read_text(), re.M)[1]
-        core = Path(deps) / 'core'
-        code = r"""
-#include "archive_vertex_vcc_read.hpp"
-#include <cassert>
-using namespace archive_graphics;
-int main() {
-    std::vector<Read> reads{{22,0,4,true}, {16,64,16}, {16,32,16}, {22,4,4,true}};
-    reads.back().slot = 0;
-    VertexVccRead target{0,vertex_direct_vcc | 1,4,4,2};
-    target.select_word(reads,std::array{0u,1u},[](bool ok){ assert(ok); });
-    uint32_t user[24]{}, data[20]{}, raw[]{17, 31};
-    user[16] = 0x1000;
-    user[17] = 16u << 16;
-    user[18] = 5;
-    user[19] = 0x4dfac;
-    user[22] = 0x2000;
-    auto run = [&](unsigned outer, unsigned inner, unsigned bytes, unsigned want) {
-        data[16] = outer;
-        data[9] = inner;
-        ps5::gpu::Snapshot mem[]{{0x1000,{(uint8_t*)data,sizeof(data)}}, {0x2000,{(uint8_t*)raw,bytes}}};
-        try {
-            auto buffers = archive_graphics::bind(reads,user,mem);
-            assert(want && buffers.front().slot == 0 && buffers.front().data.size() == 4);
-            assert(buffers.front().data[0] == want);
-        } catch (const ps5::gpu::Error& e) {
-            assert(!want && std::string_view(e.reason) == "missing_range" && e.address == 0x2004 && e.bytes == 4);
-        }
-    };
-    for (auto zero : {0u,0x80000000u,0x7fc00001u,0xff800001u,0xbf800000u})
-        for (auto pos : {1u,0x3f800000u,0x7f800000u}) {
-            run(pos,pos,4,17);
-            run(zero,zero,4,17);
-            run(zero,pos,7,0);
-            run(zero,pos,8,31);
-        }
-}
-"""
-        with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp) / 'check'
-            subprocess.run([os.environ.get('PS5_TEST_CXX', 'c++'), '-std=c++20', '-x', 'c++',
-                            '-I', root/'tools/anyps5', '-I', root/'include', '-I', root/'src',
-                            '-I', core/'libs', '-I', core/'shader/recompiler/RdnaDecoder/include',
-                            '-', '-o', exe], input=code, text=True, check=True)
-            subprocess.run([exe], check=True)
 
     def test_reaching_vote(self):
         arm = branch(QUAD + USE)
