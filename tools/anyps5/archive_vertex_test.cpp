@@ -2071,6 +2071,92 @@ int main() try {
         reject_at(guarded({full,scc0 | 4,clear_hi,load ^ 6u,offset,wait}),17);
         reject_at(guarded({full,scc0 | 1,0xbeeb0308}),16); // no speculative user word
     }
+    {
+        constexpr Word copy = 0xbe96047e, cmpx = 0x7d220a6b, back = 0xbefe0416;
+        constexpr Word clear = 0xbeeb0380, seven = 0x7e0a0287;
+        // Inner signed comparison selects against the incoming vertex ID.
+        // The enclosing whole-wave branch independently selects that result.
+        for (Word cmp : {full,empty}) {
+            auto nested = guarded({cmp,scc0 | 6,clear,copy,cmpx,execz | 1,seven,back});
+            const auto stage = decode(nested);
+            if (!stage.reads.empty() || !stage.source.contains("uint r0 = 7u;") ||
+                !stage.source.contains("r1 = (as_type<int>(0u) < as_type<int>(id)) ? r0 : id;") ||
+                !stage.source.contains(cmp == full ? "(0u == 0u) ? r1 : id;" : "(0u == 1u) ? r1 : id;"))
+                throw std::runtime_error("local EXEC restore lost a branch condition");
+            reject(nested,17,1u << 16); // unaligned save
+            reject(nested,17,2); // not EXEC
+            reject(nested,18,1); // not the proven high word
+            reject(nested,19,1); // wrong target
+            reject(nested,21,2); // different restore pair
+            reject(nested,15,6 ^ 5); // outer edge lands on inner restore
+        }
+        const auto vote = translate(guarded({full,0x85ea807e,0xbf860006,clear,copy,cmpx,execz | 1,seven,back}));
+        if (!vote.contains("(true) ? r1 : id;")) throw std::runtime_error("lost outer VCC vote");
+        for (Word half : {22u,23u}) {
+            const Word init = 0xbe800381 | (half << 16), use = 0x7e0a0200 | half;
+            reject_at(guarded({init,full,scc0 | 6,clear,copy,cmpx,execz | 1,seven,back,use}),23);
+            reject_at(guarded({init,full,scc0 | 6,clear,copy,cmpx,execz | 1,use,back}),21);
+            reject_at(guarded({0xf4200006u | (half << 6),offset,full,scc0 | 6,
+                               clear,copy,cmpx,execz | 1,seven,back,wait}),19);
+            reject_at(guarded({full,scc0 | 6,clear,copy,cmpx,execz | 1,init,back}),20);
+        }
+        reject_at(guarded({full,scc0 | 5,copy,cmpx,execz | 1,seven,back}),16); // undefined high word
+        reject_at(guarded({clear,lane3,full,scc0 | 5,copy,cmpx,execz | 1,seven,back}),18);
+        // Neither half of the incoming s12:15 descriptor can survive a
+        // conditional EXEC save. A disjoint descriptor retains its slot.
+        auto alias = guarded({full,scc0 | 6,clear,0xbe8c047e,cmpx,execz | 1,seven,0xbefe040c,
+                              load,offset,wait});
+        reject_at(alias,22);
+        alias[17] = 0xbe8e047e;
+        alias[21] = 0xbefe040e;
+        reject_at(alias,22);
+        alias[22] = load ^ 2u;
+        const auto other = decode(alias);
+        if (other.reads.size() != 1 || other.reads[0].sgpr != 0 || other.reads[0].slot != 0)
+            throw std::runtime_error("local EXEC save changed an independent descriptor");
+        reject_at(guarded({full,scc0 | 8,clear,copy,cmpx,execz | 3,load,offset,wait,back}),20);
+        reject_at(guarded({full,scc0 | 6,clear,copy,cmpx,execz | 1,0xbf82fffd,back}),20);
+        reject_at(guarded({copy,full,scc0 | 6,clear,copy,cmpx,execz | 1,seven,back,back}),23);
+
+        constexpr Word mul = 0x936a6b04, use_lo = 0x7e0a026a;
+        auto local = guarded({load,offset+8,wait,full,scc0 | 7,clear,copy,cmpx,
+                              execz | 2,mul,use_lo,back,select_word});
+        const auto result = decode(local);
+        if (result.reads.size() != 1 || result.reads[0].sgpr != 4 || result.reads[0].slot != 4 ||
+            result.reads[0].offset != 8 || result.reads[0].bytes != 8 ||
+            !result.source.contains("r0 = ((0u == 0u) && (as_type<int>(0u) < as_type<int>(id))) ? b4[2] * 0u : 0u;") ||
+            !result.source.contains("r1 = r0;") || !result.source.contains("(0u == 0u) ? 2u : 1u"))
+            throw std::runtime_error("local product lost its operands, guard or SCC");
+        try {
+            (void)archive_graphics::bind(result.reads,{},{});
+            throw std::runtime_error("accepted missing scalar product binding");
+        } catch (const ps5::gpu::Error& e) {
+            if (std::string_view(e.reason) != "invalid_scalar_descriptor_slot") throw;
+        }
+        // A nonzero signed high word and the second DWORD of the load.
+        for (Word cmp : {full,empty}) {
+            const auto src = translate(guarded({load,offset,wait,0xbeeb03c1,cmp,scc0 | 6,
+                copy,cmpx,execz | 2,mul+1,use_lo,back}));
+            const std::string active = cmp == full ? "((0u == 0u)" : "((0u == 1u)";
+            if (!src.contains(active + " && (as_type<int>(4294967295u) < as_type<int>(id))) ? b4[1] * 4294967295u : 0u;"))
+                throw std::runtime_error("incorrect signed product guard");
+        }
+        auto partial = local;
+        partial[16] |= 0x100;
+        reject_at(partial,23);
+        reject(local,23,1u << 16); // clobber comparison operand
+        reject(local,23,1u << 8); // wrong multiplier
+        reject(local,23,4 ^ 8); // unbound user word
+        reject(local,24,use_lo ^ 0x816b816bu); // SCC and counter update
+        reject(local,24,use_lo ^ 0xbf82fffcu); // unbounded back edge
+        reject(local,26,select_word ^ use_lo); // after both joins
+        reject_at(guarded({load,offset,wait,full,scc0 | 8,clear,copy,cmpx,
+                           execz | 2,mul,use_lo,back,use_lo}),26); // after inner join
+        reject_at(guarded({load,offset,wait,0xbe840381,full,scc0 | 7,clear,copy,cmpx,
+                           execz | 2,mul,use_lo,back}),24); // overwritten load
+        reject_at(guarded({load,offset,wait,load_lo,offset,full,scc0 | 7,clear,copy,cmpx,
+                           execz | 2,mul,use_lo,back,wait}),25); // pending destination
+    }
     for (Word op : {intersect, reverse}) {
         for (Word cmp : {full, empty}) {
             const auto src = translate(guarded({lane3,copy_mask,cmp,scc0 | 3,op,choose,select_vcc}));
