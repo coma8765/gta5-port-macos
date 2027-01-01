@@ -94,12 +94,59 @@ inline int check_vector_bindings() {
         check(stage.source.contains("r0 < shape0.y ? data0[r0 * shape0.x + " +
                                     std::to_string(n+1) + "u] : 0u"));
     }
+    // MTBUF format 77. VDATA aliases the index. Even XY needs all
+    // sixteen bytes of the format to fit after the immediate offset.
+    for (Word lanes : {2u,3u,4u}) {
+        const Word op = 0xea682004u | ((lanes-1) << 16);
+        auto read = [&](Word first, Word second, Word wait) {
+            return translate({0x7e000281,0x7e020281,first,second,wait,
+                              0xf800180f,(lanes-1)*0x01010101u,0xbf810000});
+        };
+        const auto wide = read(op,0x80030000,0xbf8c3f70);
+        const auto& view = wide.buffers.at(0);
+        check(view.formatted_words == lanes && view.formatted_offset == 4 &&
+              view.extent == 4+4*lanes && wide.source.contains("const device uint* data0"));
+        for (Word n = 0; n < lanes; ++n)
+            check(wide.source.contains("r0 < shape0.y ? data0[r0 * shape0.x + " +
+                                       std::to_string(n+1) + "u] : 0u"));
+        check(!wide.source.contains("word8_" + std::to_string(lanes)));
+        std::array<Word,4> desc{0x2000,24u<<16,2,0x4dfac};
+        auto resolve = [&]{ return indexed_view(view,desc,records); };
+        check(resolve().bytes[24+4*lanes] == 10+lanes);
+        desc[1] = 16u<<16;
+        reject("buffer_bounds",resolve);
+        desc[1] = 24u<<16;
+        desc[2] = UINT32_MAX;
+        reject("buffer_bounds",resolve);
+        desc[2] = 2;
+        const Snapshot short_range[]{{0x2000,records[0].data.first(sizeof(data)-1)}};
+        reject("missing_range",[&]{ (void)indexed_view(view,desc,short_range); });
+        for (Word control : {0x14204u,0x4dfadu,0x4d204u}) {
+            desc[3] = control;
+            reject("unsupported_buffer_control",resolve);
+        }
+        auto invalid = [&](Word first, Word second = 0x80030000u, Word wait = 0xbf8c3f70u) {
+            try { (void)read(first,second,wait); }
+            catch (const std::runtime_error&) { return; }
+            throw std::runtime_error("accepted unsafe typed load");
+        };
+        invalid(op,0x80030000,0xbf8c3f71); // last lane still pending
+        invalid(op ^ 0x2000); // no index
+        invalid(op | 2); // unaligned
+        invalid(op ^ 0x80000); // different conversion
+        invalid(op | 0x4000); // GLC
+        invalid(op,0x81030000); // nonzero SOFFSET
+        invalid(op,0x80830000); // TFE
+        if (lanes == 2) invalid(0xea013008); // IDXEN + OFFEN, float2
+        if (lanes == 3) invalid(0xea6a3000); // IDXEN + OFFEN, float4
+    }
+
     // R32_FLOAT uses one exact word even if the descriptor supplies a
     // different default format. Read the last record and retain -0 bits.
     const auto typed = translate({0x7e080281,0xe8b02004,0x80030004,0xbf8c3f70,
                                   0xf800180f,0,0xbf810000});
     const auto& t = typed.buffers.at(0);
-    check(t.typed_float_x && t.extent == 8 && !t.formatted_words &&
+    check(t.typed == TypedFormat::float_x && t.extent == 8 && !t.formatted_words &&
           typed.source.contains("r0 < shape0.y ? data0[r0 * shape0.x + 1u] : 0u"));
     const std::array<Word,4> floats{0,0x3f800000,0,0x80000000};
     const Snapshot storage[]{{0x2800,{reinterpret_cast<const uint8_t*>(floats.data()),sizeof(floats)}}};

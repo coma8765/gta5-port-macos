@@ -104,6 +104,8 @@ struct Sample {
     bool operator==(const Sample&) const = default;
 };
 
+enum class TypedFormat { none, float_x, float_xy, float_xyzw };
+
 struct IndexedBuffer {
     DescriptorRef descriptor;
     unsigned extent; // largest exclusive byte offset within a record
@@ -111,7 +113,7 @@ struct IndexedBuffer {
     unsigned slot{}, shape_slot{};
     unsigned formatted_offset{};
     ScalarOffset base_offset{};
-    bool typed_float_x{};
+    TypedFormat typed{};
 };
 
 struct MetalStage {
@@ -536,16 +538,26 @@ inline ps5::gpu::BufferView indexed_view(const IndexedBuffer& request,
     const Word stride = words[1] >> 16, count = words[2];
     if (!base || base % 4 || stride >= 0x4000 || stride % 4)
         throw Error{"invalid_indexed_buffer", 0, base, 0, "resource"};
-    // 32_UINT (X or XYZW selectors) or 32_32_32_32_FLOAT, linear,
-    // OOB_SELECT=0. Reject swizzles, other selector mappings and formats.
-    // An R32_FLOAT typed load supplies its own format. Only linear
-    // controls with the first component routed from X are admitted.
-    const bool float_x = request.typed_float_x && (words[3] == 0x16204 || words[3] == 0x16fac);
-    const bool scalar = float_x || words[3] == 0x14204 || words[3] == 0x1014fac;
-    const bool rgba = words[3] == 0x4dfac;
-    if ((!scalar && !rgba) || request.formatted_words > (scalar ? 1u : 4u) ||
-        (request.typed_float_x && (request.formatted_words || request.base_offset)))
-        throw Error{"unsupported_buffer_control", 3, base, 0, "resource"};
+    // Keep typed views separate even when the same SGPRs are used for
+    // both MTBUF and MUBUF. Typed vectors require exact identity routing.
+    const auto control = words[3];
+    const bool scalar = control == 0x14204 || control == 0x1014fac;
+    const bool rgba = control == 0x4dfac;
+    const auto lanes = request.formatted_words;
+    const auto valid = [&] {
+        if (request.typed != TypedFormat::none && request.base_offset) return false;
+        switch (request.typed) {
+        case TypedFormat::none: return (scalar && lanes <= 1) || (rgba && lanes <= 4);
+        case TypedFormat::float_x:
+            // R32_FLOAT supplies its own format. Only X must route from X.
+            return !lanes && (scalar || rgba || control == 0x16204 || control == 0x16fac);
+        case TypedFormat::float_xy: return control == 0x40fac && lanes == 2;
+        case TypedFormat::float_xyzw: return rgba && lanes >= 2 && lanes <= 4;
+        }
+        return false;
+    };
+    if (!valid()) throw Error{"unsupported_buffer_control", 3, base, 0, "resource"};
+    const unsigned format_bytes = rgba ? 16u : control == 0x40fac ? 8u : 4u;
     const Address bytes = Address(stride)*count;
     // A formatted read may select only the first lanes of a full float4.
     // Prove that the entire format fits, including its immediate offset.
@@ -553,7 +565,7 @@ inline ps5::gpu::BufferView indexed_view(const IndexedBuffer& request,
     if (!count || !request.extent || request.extent % 4 || offset % 4 || offset > stride ||
         request.extent > stride-offset ||
         (request.formatted_words && (request.formatted_offset > stride-offset ||
-         (scalar ? 4u : 16u) > stride-offset-request.formatted_offset)) || bytes > UINT32_MAX)
+         format_bytes > stride-offset-request.formatted_offset)) || bytes > UINT32_MAX)
         throw Error{"buffer_bounds", 2, base, request.extent, "resource"};
     const auto contents = resource_range(base,bytes,memory);
     return {base+offset, stride, count, contents.subspan(offset)};

@@ -194,6 +194,20 @@ struct PixelPredicates {
         return operand.reg;
     }
 
+    // A lane bit (even a uniform one) is not the two words of a ballot.
+    // Read both halves through the normal scalar readiness checks.
+    std::array<std::string,2> scalar_pair(Operand low, auto read, auto require) const {
+        require(pair(low));
+        const auto base = physical(low);
+        require(masks[base].bit.empty() && base != saved);
+        for (const auto& copy : copies) require(base != copy.pair);
+        for (const auto& arm : regions) require(base != arm.restore);
+        auto high = low;
+        if (low.kind == K::VccLo) high.kind = K::VccHi;
+        else ++high.reg;
+        return {read(low),read(high)};
+    }
+
     PixelMask mask(const Operand& operand, auto require) const {
         if (operand.kind == K::ExecLo) return {"true",!narrowed()};
         if (operand.kind == K::IntegerInlineConstant && !operand.value) return {"false",true};
