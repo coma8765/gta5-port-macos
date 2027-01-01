@@ -5050,6 +5050,104 @@ int main() try {
         movk_no_wait[30] = set5;
         reject_at(movk_no_wait,32);
         reject(three,32,2);
+        // Replace a stale s11 next to the signed move in s10. Direct
+        // lowering is lane-wise, so probe the last lane of each wave size.
+        constexpr Word use11 = 0x7e0a020b;
+        auto four = three;
+        four[19] = 0xbe8b0389;
+        four[23]++;
+        four.insert(four.begin()+30,bfm(11,12,12));
+        four[32] = use11;
+        for (Word wave : {32u,64u}) for (auto [width,start] : {
+                std::pair{0u,7u},{12u,12u},{1u,31u},{31u,0u},{32u,1u},{33u,32u},
+                {31u,29u},{64u,63u},{65u,80u}}) {
+            auto code = four;
+            code[20] = (lane3 & ~255u) | (128 + wave - 1);
+            code[30] = bfm(11,width,start);
+            // Inline codes 193 and 208 represent -1 and -16.
+            const Word length = width == 65 ? 31 : width % 32;
+            const Word first = start == 80 ? 16 : start % 32;
+            Word value = 0;
+            for (Word bit = first; bit < 32 && bit < first + length; ++bit)
+                value |= 1u << bit;
+            const auto expected = "uint r4 = " + std::to_string(value) + "u;";
+            const auto mixed = decode(code);
+            if (mixed.reads.size() != 1 || !mixed.source.contains(expected) ||
+                !mixed.source.contains("(!(" + std::to_string(wave-1) + "u == id)) ? r4 : id;"))
+                throw std::runtime_error("incorrect private BFM on mixed EXEC");
+            code[20] = empty;
+            code[21] = select_exec;
+            const auto active = translate(code);
+            if (!active.contains(expected) || !active.contains("(true) ? r4 : id;"))
+                throw std::runtime_error("incorrect private BFM on full EXEC");
+            code[20] = full;
+            code.insert(code.begin()+34,use11);
+            if (!translate(code).contains("uint r0 = 9u;"))
+                throw std::runtime_error("skipped BFM replaced prior scalar");
+        }
+        for (Word j = 0; j < 4; ++j) {
+            auto retired = four;
+            retired[32] = use+j;
+            const auto result = decode(retired);
+            if (result.reads.size() != 1 || result.reads[0].offset != 32 ||
+                !result.source.contains("uint r4 = r" + std::to_string(j) + ";"))
+                throw std::runtime_error("BFM changed descriptor retirement");
+            retired[31] = use+j;
+            reject_at(retired,31);
+        }
+        for (Word dst : {2u,3u,4u,5u,6u,7u,8u,9u,10u,20u,21u,24u,25u,106u,107u}) {
+            auto bad = four;
+            bad[30] = bfm(dst,1,2);
+            reject_at(bad,30);
+        }
+        for (Word src : {2u,4u,10u,11u,240u}) for (Word shift : {0u,8u}) {
+            auto bad = four;
+            bad[30] = (bad[30] & ~(255u << shift)) | (src << shift);
+            reject_at(bad,30);
+        }
+        for (unsigned change = 0; change < 9; ++change) {
+            auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(four);
+            for (auto& op : program.instructions) {
+                if (op.rawWords[0] != four[30]) continue;
+                switch (change) {
+                case 0: op.source0.value += 32; break;
+                case 1: op.source1.signedVal = 0; break;
+                case 2: op.rawWords[0] ^= 1u << 23; break;
+                case 3: op.destination.reg = 12; break;
+                case 4: op.wordCount = 2; break;
+                case 5: op.sourceCount = 1; break;
+                case 6: op.opcodeId = 0; break;
+                case 7: op.rawWords[0] ^= 1; break;
+                case 8: op.rawWords[0] ^= 256; break;
+                }
+            }
+            try {
+                (void)archive_graphics::vertex_msl(program);
+                throw std::runtime_error("accepted conflicting BFM decode");
+            } catch (const std::runtime_error& e) {
+                if (!std::string_view(e.what()).contains("at byte 120 ")) throw;
+            }
+        }
+        for (Word consumer : {use2,use3,use10,use11,use,use+1,use+2,use+3}) {
+            auto escape = four;
+            escape.insert(escape.begin()+34,consumer);
+            reject_at(escape,34);
+        }
+        for (Word extra : {set5,wait,four[30]}) {
+            auto bad = four;
+            bad[23]++;
+            bad.insert(bad.begin()+30,extra);
+            reject_at(bad,31);
+        }
+        auto premature = four;
+        premature[29] = four[30];
+        reject_at(premature,29);
+        reject(four,31,0x100);
+        reject(four,33,2);
+        auto overwrite = four;
+        overwrite.insert(overwrite.begin()+34,{0xbe8b0385,use11});
+        if (!translate(overwrite).contains("uint r6 = 5u;"))
+            throw std::runtime_error("private mask survived overwrite");
         auto active = replay;
         active[18] = empty;
         active[19] = select_exec;
