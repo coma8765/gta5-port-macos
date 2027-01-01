@@ -519,6 +519,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         vm.guard(guards.size(),check);
         bool guarded_pair = false;
         bool local_save = false;
+        bool local_product = false;
         if (!guards.empty()) {
             for (const auto& g : guards)
                 check(!g.target || pc < g.target || (&g == &guards.back() && pc == g.target &&
@@ -574,17 +575,20 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             }
             auto& arm = guards.back();
             // A scalar branch leaves the incoming EXEC intact. Inside its
-            // CMPX region only lane-local ALU writes may precede the restore.
+            // CMPX region keep the product private to active vector consumers.
             local_save = guards.size() == 1 && arm.restore == no_restore &&
                 i.op == SMovB64 && d.kind == K::ScalarRegister && a.kind == K::ExecLo;
-            if (arm.local_exec && pc != arm.target)
+            local_product = arm.local_exec && i.op == SMulI32 && i.wordCount == 1 &&
+                d.kind == K::VccLo && a.kind == K::ScalarRegister && b.kind == K::VccHi;
+            if (arm.local_exec && pc != arm.target && !local_product)
                 check((i.family == F::VOP1 || i.family == F::VOP2) && d.kind == K::VectorRegister);
             guarded_pair = !partition && guards.size() == 1 && !arm.alternate_end && arm.target && !arm.restore_pc &&
                 arm.restore < 106 && arm.mask.extent == Extent::unknown &&
                 i.op == SBufferLoadDwordx2 && d.kind == K::VccLo;
             if (arm.waiting_pair)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
-            check(local_save || (i.op == SBranch && arm.alternate_end) || private_compare || guarded_pair || scalar_arm || local_vcc ||
+            check(local_save || local_product || (i.op == SBranch && arm.alternate_end) ||
+                  private_compare || guarded_pair || scalar_arm || local_vcc ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
@@ -765,6 +769,20 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         }
         case SAddI32: case SMulI32: {
             check(phase == body && i.family == F::SOP2);
+            if (local_product) {
+                // Require the retired load itself, not a copied expression
+                // or a new binding. VCC_HI is the unchanged CMPX operand.
+                const auto src = sm.value(physical(a)), high = sm.value(107);
+                check(src.terms.size() == 1 && src.terms[0].op == ScalarOffset::loaded &&
+                      stage.reads.at(src.terms[0].value).prefix() &&
+                      high.terms.size() == 1 && high.terms[0].op == ScalarOffset::literal);
+                const auto active = "(" + guards.front().mask.condition + ") && (" +
+                                    guards.back().mask.condition + ")";
+                // No scalar offset or predicate can escape the inner join.
+                save(106,emit("(" + active + ") ? " + sm.read(a.reg) + " * " + read(b) + " : 0u"));
+                guards.back().clobbers_vcc = true;
+                break;
+            }
             // Use unsigned words for the low 32 bits, including signed overflow.
             const auto x = read(a), y = read(b);
             const auto value = emit(x + (i.op == SAddI32 ? " + " : " * ") + y);

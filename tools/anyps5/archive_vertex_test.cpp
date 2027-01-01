@@ -2117,6 +2117,45 @@ int main() try {
         reject_at(guarded({full,scc0 | 8,clear,copy,cmpx,execz | 3,load,offset,wait,back}),20);
         reject_at(guarded({full,scc0 | 6,clear,copy,cmpx,execz | 1,0xbf82fffd,back}),20);
         reject_at(guarded({copy,full,scc0 | 6,clear,copy,cmpx,execz | 1,seven,back,back}),23);
+
+        constexpr Word mul = 0x936a6b04, use_lo = 0x7e0a026a;
+        auto local = guarded({load,offset+8,wait,full,scc0 | 7,clear,copy,cmpx,
+                              execz | 2,mul,use_lo,back,select_word});
+        const auto result = decode(local);
+        if (result.reads.size() != 1 || result.reads[0].sgpr != 4 || result.reads[0].slot != 4 ||
+            result.reads[0].offset != 8 || result.reads[0].bytes != 8 ||
+            !result.source.contains("r0 = ((0u == 0u) && (as_type<int>(0u) < as_type<int>(id))) ? b4[2] * 0u : 0u;") ||
+            !result.source.contains("r1 = r0;") || !result.source.contains("(0u == 0u) ? 2u : 1u"))
+            throw std::runtime_error("local product lost its operands, guard or SCC");
+        try {
+            (void)archive_graphics::bind(result.reads,{},{});
+            throw std::runtime_error("accepted missing scalar product binding");
+        } catch (const ps5::gpu::Error& e) {
+            if (std::string_view(e.reason) != "invalid_scalar_descriptor_slot") throw;
+        }
+        // A nonzero signed high word and the second DWORD of the load.
+        for (Word cmp : {full,empty}) {
+            const auto src = translate(guarded({load,offset,wait,0xbeeb03c1,cmp,scc0 | 6,
+                copy,cmpx,execz | 2,mul+1,use_lo,back}));
+            const std::string active = cmp == full ? "((0u == 0u)" : "((0u == 1u)";
+            if (!src.contains(active + " && (as_type<int>(4294967295u) < as_type<int>(id))) ? b4[1] * 4294967295u : 0u;"))
+                throw std::runtime_error("incorrect signed product guard");
+        }
+        auto partial = local;
+        partial[16] |= 0x100;
+        reject_at(partial,23);
+        reject(local,23,1u << 16); // clobber comparison operand
+        reject(local,23,1u << 8); // wrong multiplier
+        reject(local,23,4 ^ 8); // unbound user word
+        reject(local,24,use_lo ^ 0x816b816bu); // SCC and counter update
+        reject(local,24,use_lo ^ 0xbf82fffcu); // unbounded back edge
+        reject(local,26,select_word ^ use_lo); // after both joins
+        reject_at(guarded({load,offset,wait,full,scc0 | 8,clear,copy,cmpx,
+                           execz | 2,mul,use_lo,back,use_lo}),26); // after inner join
+        reject_at(guarded({load,offset,wait,0xbe840381,full,scc0 | 7,clear,copy,cmpx,
+                           execz | 2,mul,use_lo,back}),24); // overwritten load
+        reject_at(guarded({load,offset,wait,load_lo,offset,full,scc0 | 7,clear,copy,cmpx,
+                           execz | 2,mul,use_lo,back,wait}),25); // pending destination
     }
     for (Word op : {intersect, reverse}) {
         for (Word cmp : {full, empty}) {
