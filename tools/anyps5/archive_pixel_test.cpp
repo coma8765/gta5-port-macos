@@ -652,7 +652,91 @@ static void pixel_pc() {
     }
 }
 
+// A generated WQM loop with a separate pre-loop copy. At the first
+// split, v0 != 0 finishes successfully. Otherwise a float comparison
+// removes the lane or it advances. Only successful lanes write 7.
+static void carried_intersection() {
+    using Code = std::vector<uint32_t>;
+    const auto sop = [](unsigned op, unsigned dst, unsigned a, unsigned b) {
+        return 0x80000000u | (op<<23) | (dst<<16) | (b<<8) | a;
+    };
+    const Code base{
+        0x7e000280,0xbe88047e,0xbefe0a7e,0xbe8a047e,0xbe8c047e,0xbe860380,
+        0xbf880011,0xbf048306,sop(11,106,126,128),sop(23,4,106,126),0xbeea0404,
+        sop(15,12,12,4),sop(15,126,126,4),0xbf86000a,
+        0x7e000206,0x7da40080,0xbf880007,0x7c020080,
+        sop(21,126,126,106),sop(2,6,6,129),sop(21,12,12,106),0xbf880002,
+        0x7e020280,0xbf82ffee,0xbefe040c,0x7e000287,0xbefe040a,0xbefe0408,
+        0xf800180f,0,0xbf810000
+    };
+    auto code = base;
+    for (unsigned width : {32u,64u}) for (unsigned limit : {0u,1u,3u}) {
+        PixelRequest request;
+        request.formats = 9;
+        request.wave_size = width;
+        code[7] = 0xbf048006 | limit<<8;
+        const auto source = pixel_msl(RdnaInstructionDecoder{}.Decode(code),request).source;
+        check(source.contains("if (mask24 >= " + std::to_string(limit) + "u)"));
+        check(source.contains("if (0u != r56)") && source.contains("mask24Kept = true;"));
+        check(source.contains("if (p68)") && source.contains("++mask24;"));
+        check(source.contains("mask24Kept ? r100 : mask24v0"));
+    }
+    // A helper and its covered neighbor may take different exits. Keep
+    // the decision local to the position input and join before WQM ends.
+    code = base;
+    code[14] = 0x7e000302;
+    const auto varying = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).source;
+    check(varying.contains("r56 = as_type<uint>(position.x)") &&
+          varying.contains("mask24Kept ? r100 : mask24v0"));
+    code[2] = 0xbf800000; // missing WQM
+    reject(code,9);
+
+    // Unknown seed, changed pair, broken return, bypassed update, missing
+    // restores, unresolved vote and a scalar read skipped at the limit.
+    for (auto [index,word] : std::initializer_list<std::pair<unsigned,uint32_t>>{
+        {5,0xbe860301},{7,0xbf048305},{8,sop(11,106,4,128)},{9,sop(23,12,106,126)},
+        {10,0xbeea0406},{11,sop(15,12,10,4)},{12,sop(15,126,126,6)},
+        {13,0xbf860001},{14,0xbe8d0380},{16,0xbf880001},{17,0x7e000280},
+        {18,sop(21,126,126,4)},{19,sop(2,6,6,128)},{20,sop(21,12,10,106)},
+        {21,0xbf880001},{22,0x7e020206},{23,0xbf82ffef},{24,0xbefe040a},{26,0xbefe0408},
+        {25,0x7e000204},{25,0x7e000206},{25,0x7e00026a}}) {
+        code = base;
+        code[index] = word;
+        reject(code,9);
+    }
+    for (auto branch : {0xbf840001u,0xbf860001u}) {
+        code = base;
+        code.insert(code.begin()+28,{branch,0x7e000280});
+        reject(code,9); // no post-loop SCC or VCC vote
+    }
+    code = base;
+    code.insert(code.begin()+14,{0xf4280100,0xfa000010,0xbf8cc07f});
+    code[6] += 3;
+    code[13] += 3;
+    code[26] -= 3;
+    reject(code,9); // a real scalar read on the disputed edge
+
+    // Include both post-tested scalar loops and an entry drain. A back
+    // edge to the test instead of the step would spin even with EXEC=0.
+    code = base;
+    code.insert(code.begin()+14,{0xbf8cc07f,0xbe840380,0xbeea0380,0x7e00026a,
+        sop(2,106,106,129),0xbf04826a,0xbf85fffc,sop(2,4,4,129),0xbf048304,0xbf85fff8});
+    code[6] += 10;
+    code[13] += 10;
+    code[33] -= 10;
+    const auto nested = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).source;
+    check(nested.contains("loop64 = 0u") && nested.contains("loop68 = 0u"));
+    for (auto [index,word] : std::initializer_list<std::pair<unsigned,uint32_t>>{
+        {7,0xbf048006},{15,0xbe840381},{18,sop(2,106,106,128)},
+        {19,0xbf04046a},{20,0xbf85fffe},{22,0xbf04836a},{23,0xbf85fff9}}) {
+        auto bad = code;
+        bad[index] = word;
+        reject(bad,9);
+    }
+}
+
 int main() {
+    carried_intersection();
     pixel_pc();
     resource_reads();
     uniform_scalar_branches();
