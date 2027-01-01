@@ -173,7 +173,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         PixelMaskLoop::retained_pair(retained_loops,program,pc,last));
             }
             if (PixelMaskLoop::lower_counted(retained_loops,pc,pred,inputs,sm,body,require)) {
-                if (pc == retained_loops.back().latch) retained_loops.clear();
+                if (pc == retained_loops.back().latch) {
+                    PixelMaskLoop::retained_literals(program,retained_loops.back(),pred);
+                    retained_loops.clear();
+                }
                 pc += 4;
                 continue;
             }

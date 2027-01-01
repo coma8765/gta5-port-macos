@@ -828,6 +828,20 @@ static void carried_intersection() {
         0xbf04836b,0x060000f2,0xbf85fffb,
         sop(2,4,4,129),0xbf048204,0x060000f4,0xbf85fff6});
     pair[26] += 9;
+
+    // Write s5 in the outer loop and s7 in the inner loop. A second
+    // pair under the same guard reads both after redefining v0.
+    auto literals = pair;
+    literals.insert(literals.begin()+28,{0xbe8503ff,0x40000000}); // 2
+    literals[31] = 0xbe8703ff;
+    literals.insert(literals.begin()+32,0x40400000); // 3
+    literals[36] = 0xbf85fffa; // inner to 31
+    literals[40] = 0xbf85fff3; // outer to 28
+    literals.insert(literals.begin()+41,{
+        0xbe840380,0xbeeb0380,0x060000f2,0x42000005,0x3f800000,
+        sop(2,107,107,129),0xbf04826b,0xbf85fffa,
+        0x42000007,0x3f800000,sop(2,4,4,129),0xbf048204,0xbf85fff4});
+    literals[26] += 16;
     for (unsigned width : {32u,64u}) for (auto [rows,cols] :
          {std::pair{0u,1u}, {1u,0u}, {2u,3u}, {3u,2u}, {8u,8u}, {64u,1u}}) {
         auto fixture = pair;
@@ -866,11 +880,26 @@ static void carried_intersection() {
         next("join152_0_100 = p100 ? loop112v0 : mask24v0;");
         next("join152_0 = mask24Kept ? join152_0_100 : mask24v0;");
 
-        // Execute the decoded fixture as a wave independently of PixelLoop.
+        auto extended = literals;
+        extended[34] = fixture[31];
+        extended[38] = fixture[35];
+        const auto extra = RdnaInstructionDecoder{}.Decode(extended);
+        const auto emitted = pixel_msl(extra,request).source;
+        check(emitted.contains("loop168v0 = loop112v0;") &&
+              emitted.contains("loop172v0 = loop168v0;") &&
+              emitted.contains("r172 = as_type<uint>(as_type<float>(1065353216u) + as_type<float>(loop172v0));") &&
+              emitted.contains("r176 = as_type<uint>(as_type<float>(1073741824u) * as_type<float>(r172) + as_type<float>(1065353216u));") &&
+              emitted.contains("loop172v0 = r176;") &&
+              emitted.contains("r196 = as_type<uint>(as_type<float>(1077936128u) * as_type<float>(loop172v0) + as_type<float>(1065353216u));") &&
+              emitted.contains("loop168v0 = r196;") &&
+              emitted.contains("join216_0_100 = p100 ? loop168v0 : mask24v0;") &&
+              emitted.contains("join216_0 = mask24Kept ? join216_0_100 : mask24v0;"));
+
+        // Execute the decoded fixtures as waves independently of PixelLoop.
         // Lane 0 is covered, lanes 1..3 are its WQM helpers. Check every
         // lane against the closed form for the two emitted post-tests.
         using O = RdnaOpcode;
-        for (uint64_t matches : {0ull,2ull,5ull,~0ull}) {
+        for (const auto* wave : {&program,&extra}) for (uint64_t matches : {0ull,2ull,5ull,~0ull}) {
             std::array<float,64> values{};
             uint64_t active = 0;
             for (unsigned lane = 0; lane < width; ++lane) {
@@ -878,17 +907,18 @@ static void carried_intersection() {
                 // a different value. Both must preserve their old bits.
                 const unsigned bits = ((matches >> lane) & 1) ? 4u : (lane & 1 ? 7u : 0u);
                 values[lane] = std::bit_cast<float>(bits);
-                if (bits && bits == program.instructions.at(25).source0.value)
+                if (bits && bits == wave->instructions.at(25).source0.value)
                     active |= uint64_t{1} << lane;
             }
             const auto before = values;
             std::array<int,108> scalar{};
             bool scc = false;
             unsigned budget = 10000;
-            for (unsigned pc = active ? 108 : 152; pc != 152;) {
-                const auto* op = FindInstructionAtProgramCounter(program,pc);
+            const unsigned end = wave->instructions.at(26).branchTarget;
+            for (unsigned pc = active ? 108 : end; pc != end;) {
+                const auto* op = FindInstructionAtProgramCounter(*wave,pc);
                 check(op && budget--);
-                pc += 4;
+                pc += 4*op->wordCount;
                 switch (op->op) {
                 case O::SMovB32: scalar.at(PixelPredicates::physical(op->destination)) = op->source0.value; break;
                 case O::SAddI32:
@@ -899,6 +929,14 @@ static void carried_intersection() {
                     scc = scalar.at(PixelPredicates::physical(op->source0)) < int(op->source1.value);
                     break;
                 case O::SCbranchScc1: if (scc) pc = op->branchTarget; break;
+                case O::VMadakF32: {
+                    const float x = std::bit_cast<float>(scalar.at(op->source0.reg));
+                    const float z = std::bit_cast<float>(op->source2.value);
+                    check(op->source1.reg == 0 && op->destination.reg == 0);
+                    for (unsigned lane = 0; lane < width; ++lane)
+                        if ((active >> lane) & 1) values[lane] = x * values[lane] + z;
+                    break;
+                }
                 case O::VAddF32:
                     for (unsigned lane = 0; lane < width; ++lane)
                         if ((active >> lane) & 1) values[lane] += std::bit_cast<float>(op->source0.value);
@@ -906,9 +944,11 @@ static void carried_intersection() {
                 default: check(false);
                 }
             }
+            float expected = std::max(1u,rows) * (std::max(1u,cols)+2);
+            // Two trips of x -> 3*(2*(2*x+3)+3)+1.
+            if (wave == &extra) expected = 144*expected + 364;
             for (unsigned lane = 0; lane < width; ++lane)
-                check(values[lane] == (((matches >> lane) & 1) ?
-                      std::max(1u,rows) * (std::max(1u,cols)+2) : before[lane]));
+                check(values[lane] == (((matches >> lane) & 1) ? expected : before[lane]));
         }
     }
     for (auto [index,word] : std::initializer_list<std::pair<unsigned,uint32_t>>{
@@ -921,7 +961,20 @@ static void carried_intersection() {
         bad[index] = word;
         reject(bad,9);
     }
-    auto bad = pair;
+    auto bad = literals;
+    bad[31] = 0xbe8503ff; // conflicting inner definition
+    bad[49] = 0x42000005; // only read the multiply-defined word
+    reject(bad,9);
+    bad = literals;
+    bad[43] = sop(2,5,5,129); // stale seed cannot enter the new pair
+    reject(bad,9);
+    bad = literals;
+    bad[44] = 0x42000e05; // undefined v7 despite a valid scalar
+    reject(bad,9);
+    bad = literals;
+    bad.insert(bad.begin()+55,{0x42000005,0x3f800000}); // beyond EXEC restore
+    reject(bad,9);
+    bad = pair;
     bad[27] = 0xbe8403ff;
     bad.insert(bad.begin()+28,0x7fffffffu); // first signed increment would overflow
     ++bad[26];
