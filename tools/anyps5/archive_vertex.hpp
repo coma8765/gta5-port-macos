@@ -189,7 +189,8 @@ inline unsigned scheduled_descriptor_select(std::span<const ShaderRecompiler::Rd
 // Nonlegacy NGG Vertex ABI, no embedded fetch offsets. The pixel stage
 // must consume only components supplied in the varying masks.
 // The draw must provide the original topology and vertex indices.
-inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, VertexState state = {}) {
+inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaProgram& program,
+                                                  VertexState state, bool pair_tables) {
     using namespace ShaderRecompiler;
     using K = RdnaOperandKind;
     using F = RdnaInstructionFamily;
@@ -1384,7 +1385,21 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 pending = true;
                 break;
             }
-            scalar_load(sm,stage.reads,params_msl,i,physical(d));
+            try {
+                scalar_load(sm,stage.reads,params_msl,i,physical(d),pair_tables && guards.empty());
+            } catch (const ScalarMemory::SlotLimit&) {
+                // Retry only an unconditional, immediate x4 through a retired
+                // four-word descriptor loaded from a direct pointer.
+                if (pair_tables || !guards.empty() || i.op != SBufferLoadDwordx4 ||
+                    a.kind != K::ScalarRegister || (i.rawWords[1] & 0xfff00003u) != 0xfa000000u)
+                    throw;
+                const auto ref = sm.reference(a.reg,4);
+                if (ref.load < 0 || ref.word) throw;
+                const auto& parent = stage.reads.at(ref.load);
+                if (!parent.raw || parent.parent != -1 || parent.soffset || parent.program || parent.bytes != 16)
+                    throw;
+                return std::nullopt;
+            }
             if (target_read) guards.back().target_read.validate(stage.reads,check);
             const auto& r = stage.reads.back();
             if (required_prefix && guards.empty() && r.prefix() &&
@@ -1759,5 +1774,10 @@ inline uint vertex_extract64(uint lo, uint hi, uint field, bool upper) {
     stage.source = std::move(source);
     stage.varyings = varying_masks;
     return stage;
+}
+
+inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, VertexState state = {}) {
+    if (auto stage = lower_vertex_msl(program,state,false)) return std::move(*stage);
+    return lower_vertex_msl(program,state,true).value();
 }
 } // namespace archive_graphics

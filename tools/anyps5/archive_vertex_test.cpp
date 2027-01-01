@@ -357,6 +357,91 @@ void parameter_exports() {
     reject(code,25,0);        // repeated location
 }
 
+void vertex_descriptor_pressure() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    constexpr Word raw = 0xf4080004u | (40u << 6), wait = 0xbf8cc07f;
+    constexpr Word child = 0xf4280014u | (28u << 6);
+    auto make = [&](unsigned count, Word last) {
+        auto code = fixture(16,7);
+        Code body;
+        for (unsigned n = 0; n < count; ++n)
+            body.insert(body.end(),{raw,0xfa000000u | (32*n),wait});
+        body.insert(body.end(),{raw,0xfa000000u | last,wait,child,0xfa000260,wait,
+                                0x7e0a021e}); // v5 = s30
+        code.insert(code.begin()+14,body.begin(),body.end());
+        return code;
+    };
+    auto lower = [](const Code& words) {
+        return vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(words));
+    };
+    // Only the last descriptor is adjacent. Preserve the exact layout
+    // below the slot limit and retry the same immediate child at capacity.
+    constexpr Word last = 29*32+16;
+    const auto ordinary = lower(make(29,27*32+16));
+    if (ordinary.reads.back().parent_word || ordinary.reads[29].bytes != 16)
+        throw std::runtime_error("unnecessary descriptor pairing");
+    const auto code = make(30,last);
+    const auto stage = lower(code);
+    const auto& r = stage.reads.back();
+    if (stage.reads.size() != 32 || stage.reads[29].slot != stage.reads[30].slot ||
+        r.parent != 30 || r.parent_word != 4 || r.bytes != 16 || r.offset != 608 ||
+        !stage.source.contains("r0 = b30[2];") || stage.source.contains("[[buffer(31)]]"))
+        throw std::runtime_error("wrong descriptor or payload slot");
+    std::array<Word,2> users{0x1000,0};
+    std::array<Word,last/4+4> table{};
+    const std::array<Word,4> descriptor_words{0x2000,16u<<16,39,0x4dfac};
+    std::ranges::copy(descriptor_words,table.end()-4);
+    std::array<uint8_t,16> payload{};
+    const auto bytes = std::span{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)};
+    Snapshot memory[]{{0x1000,bytes},{0x2260,payload}};
+    auto bind_now = [&]{ return archive_graphics::bind(stage.reads,users,memory); };
+    const auto bound = bind_now();
+    if (bound.size() != 31 || bound.back().data.data() != payload.data() ||
+        descriptor<4>({30,4},stage.reads,bound,users) != descriptor_words)
+        throw std::runtime_error("lost upper descriptor words");
+    auto bad_range = [&](std::string_view why) {
+        try { (void)bind_now(); }
+        catch (const Error& e) { if (e.reason == why) return; throw; }
+        throw std::runtime_error("accepted invalid paired binding");
+    };
+    memory[1].data = std::span(payload).first(15);
+    bad_range("missing_range");
+    memory[1].data = payload;
+    memory[0].data = bytes.first(bytes.size()-1);
+    bad_range("missing_range");
+    const Snapshot split[]{{0x1000,bytes.first(last)}, {0x1000+last,bytes.last(16)}, memory[1]};
+    try {
+        archive_graphics::bind(stage.reads,users,split);
+        throw std::runtime_error("joined separate descriptor snapshots");
+    } catch (const Error& e) {
+        if (std::string_view(e.reason) != "missing_range") throw;
+    }
+    memory[0].data = bytes;
+    table[table.size()-2] = 38;
+    bad_range("buffer_bounds");
+    table[table.size()-2] = 39;
+    table[table.size()-4] = 0xffffff00u;
+    table[table.size()-3] |= 0xffffu;
+    bad_range("buffer_overflow");
+    constexpr unsigned issue = 14+31*3;
+    auto direct = code;
+    direct.insert(direct.begin()+issue,0x7e0a022a); // read s42 directly before the child
+    if (!translate(direct).contains("r0 = b29[6];"))
+        throw std::runtime_error("upper table word mapped to the lower descriptor");
+    auto conditional = code;
+    conditional.insert(conditional.begin()+issue,{0xbf068080,0xbf840002});
+    reject(conditional,issue+2,0); // a conditional child cannot authorize a retry
+    reject(code,issue-1,0x100); // pending upper descriptor
+    reject(code,issue+2,0x100); // pending payload
+    reject(code,issue+1,1); // misaligned
+    reject(make(30,last+16),issue,0); // gap cannot be covered
+    reject(code,issue-3,1); // different root pair
+    auto stale = code;
+    stale.insert(stale.begin()+issue,0xbea90380); // overwrite s41
+    reject(stale,issue+1,0);
+}
+
 void vcc_target_read() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -1530,6 +1615,7 @@ int main() try {
     counter_loop();
     vertex_typed_bytes();
     vertex_pc();
+    vertex_descriptor_pressure();
     vcc_target_read();
     conditional_scalar_read();
     scalar_sdwa_min();
