@@ -377,7 +377,7 @@ int main(int argc,char** argv) {
         try {
             pixel_draws::analyze(argv[3], [](const auto& draw, size_t index) {
                 Shader shader{};
-                shader.file = "pixel-" + std::to_string(index) + "-" + std::to_string(draw.event.offset);
+                shader.file = "pixel-" + std::to_string(index) + "-" + std::to_string(draw.word);
                 shader.pixel = true;
                 shader.words = draw.code(index);
                 shader.analyze_words(false,false,nullptr,&draw);
