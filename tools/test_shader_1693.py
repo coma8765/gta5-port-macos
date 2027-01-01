@@ -107,6 +107,31 @@ def check_vcc_forward(inspect):
     check(load + [zero | 2, other[1], jump | 1, wait], reject="Exp")
 
 
+def check_absolute_less(inspect):
+    compare = [0x7C02D4F9, 0x86260005]  # VCC = abs(v5) < old VCC_LO
+    select = [0xD5010005, 261 | 264 << 9 | 106 << 18]
+    values = (0, 0x80000000, 0x3F800000, 0xBF800000, 0x40000000,
+              0x7F800000, 0xFF800000, 0x7FC12345, 0xFFC12345)
+
+    def fp(bits):
+        return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+    code = ""
+    for rhs in values:
+        out = inspect([mov(107, 129), mov(106, 255), rhs] + compare + select)
+        if not code:
+            helper = re.search(r"inline uint rdna_order.*?inline bool rdna_compare.*?\n}", out, re.S)
+            code = "using uint = unsigned;\n" + helper[0].replace("inline ", "constexpr ")
+        expr = re.search(r"uint r0 = (.*?);", out)[1]
+        assert expr == f"(rdna_compare((id & 0x7fffffffu), {rhs}u, 1u)) ? inst : id"
+        code += f"\nconstexpr uint pick{rhs}(uint id, uint inst) {{ return {expr}; }}"
+        for lhs in values:
+            expected = 42 if abs(fp(lhs)) < fp(rhs) else lhs
+            code += f"\nstatic_assert(pick{rhs}({lhs}u, 42u) == {expected}u);"
+    subprocess.run(["c++", "-std=c++20", "-x", "c++", "-fsyntax-only", "-"],
+                   input=code, text=True, check=True)
+
+
 def check_neq(inspect):
     op, flags = 0x7C1A00F9, 0x86860000
     compare = [op | 8 << 9, flags | 128]  # inline zero != s8, implicit VCC
@@ -379,6 +404,7 @@ def main():
         check_reciprocal(inspect)
         check_vcc_forward(inspect)
         check_neq(inspect)
+        check_absolute_less(inspect)
         check_median(inspect)
         check_multiply(inspect)
         check_vector_sdwa(inspect)

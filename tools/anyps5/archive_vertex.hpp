@@ -230,9 +230,10 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         const bool fp_sdwa = log || (d.explicitSdwaDst && i.family == F::VOP2 &&
                                     (i.op == VMulF32 || i.op == VSubF32));
         const bool abs_gt = i.op == VCmpGtF32 && a.absolute;
+        const bool abs_lt = i.op == VCmpLtF32 && a.absolute;
         auto plain = [&](const Arg& x, bool src0 = false, bool dest = false) {
             const bool fp = mad || fp_sdwa || ((extrema || select) && !dest);
-            check((!x.absolute || (!dest && (fp || rcp_abs || (src0 && abs_gt)))) &&
+            check((!x.absolute || (!dest && (fp || rcp_abs || (src0 && (abs_gt || abs_lt))))) &&
                   (!x.negate || (!dest && (fp || move || neg_add || neg_mac || (src0 && neg_exp)))) &&
                   !x.negateHi && (!x.clamp || (dest && (fp || clamp_max))) &&
                   (!x.omod || (dest && fp_sdwa && x.omod <= 3)) &&
@@ -728,6 +729,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                     check((mod & 0xffffff00u) == 0x86860000u && d.kind == K::VccLo &&
                           (b.kind == K::ScalarRegister || (immediate(a,0) && b.kind == K::VccLo)));
                 }
+            } else if (abs_lt) {
+                // Implicit VCC = abs(VGPR) < VCC_LO. Snapshot the old DWORD
+                // in the condition below before predicate() replaces the pair.
+                check(i.opcodeId == 1 && i.sourceCount == 2 && i.wordCount == 2 &&
+                      i.rawWords[0] == 0x7c02d4f9u && (i.rawWords[1] & 0xffffff00u) == 0x86260000u &&
+                      a.kind == K::VectorRegister && b.kind == K::VccLo && d.kind == K::VccLo);
             } else if (abs_gt) {
                 // DWORD abs(src0) > 0. Only the vector form has a proven explicit pair.
                 check(i.opcodeId == 4 && i.sourceCount == 2 && i.wordCount == 2 &&
