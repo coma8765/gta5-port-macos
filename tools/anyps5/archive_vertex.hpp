@@ -1249,9 +1249,16 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             break;
         }
         case VCmpEqU32: case VCmpNeU32: case VCmpGtU32: case VCmpGeU32: case VCmpLtU32: case VCmpLeU32:
-        case VCmpNeqF32: case VCmpGeF32: case VCmpLeF32: case VCmpLtF32: case VCmpGtF32: {
+        case VCmpNltF32: case VCmpNeqF32: case VCmpGeF32: case VCmpLeF32: case VCmpLtF32: case VCmpGtF32: {
             check((phase == body || (phase == position && primitive_done)) && i.family == F::VOPC);
-            if (i.op == VCmpNeqF32) {
+            if (i.op == VCmpNltF32) {
+                // SDWA DWORD VGPR versus inline +0, implicit lane VCC.
+                // Condition 14 includes unordered as well as equal and greater.
+                check(phase == body && i.opcodeId == 14 && i.sourceCount == 2 && i.wordCount == 2 &&
+                      i.rawWords[0] == 0x7c1d00f9u && (i.rawWords[1] & 0xffffff00u) == 0x86060000u &&
+                      a.kind == K::VectorRegister && b.kind == K::IntegerInlineConstant &&
+                      b.value == 0 && d.kind == K::VccLo);
+            } else if (i.op == VCmpNeqF32) {
                 check(i.wordCount == 2 && (i.rawWords[0] & 511) == 249 && i.opcodeId == 13 &&
                       a.kind == K::IntegerInlineConstant);
                 // Both destinations accept the same DWORD sources. Read VCC_LO
