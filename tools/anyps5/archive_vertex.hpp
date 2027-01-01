@@ -10,6 +10,7 @@
 #include "archive_vertex_scc_pair.hpp"
 #include "archive_vertex_scc_word.hpp"
 #include "archive_vertex_exponent.hpp"
+#include "archive_vertex_vcc_exponent.hpp"
 #include "archive_vertex_vcc_indirect.hpp"
 #include "archive_vertex_vcc_arms.hpp"
 #include "archive_vertex_vcc_fields.hpp"
@@ -1001,6 +1002,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         // Once connectivity and POS0 have been emitted, independent
         // scalar operations can feed parameters without changing exports.
         const bool parameters = phase == position && primitive_done && guards.empty();
+        const bool low_exponent = parameters && vertex_vcc_exponent(i);
         const bool parameter_scalar = parameters && i.family == F::SOP2;
         // Only the first slot before the in-place select may hold a move.
         // An inline integer to a VGPR leaves SCC and both scalar arms intact.
@@ -1165,11 +1167,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             break;
         case SBfmB32: {
             check(i.family == F::SOP2 && i.wordCount == 1 && i.sourceCount == 2 &&
-                  (phase == body || (parameters && (d.kind == K::ScalarRegister || d.kind == K::VccHi))) &&
+                  (phase == body || low_exponent || (parameters && (d.kind == K::ScalarRegister || d.kind == K::VccHi))) &&
                   a.kind == K::IntegerInlineConstant && b.kind == K::IntegerInlineConstant);
             // BFM leaves SCC intact. Use the same literal for parameter data
             // and scalar address provenance, retiring no pending reads.
-            // Saving VCC_HI kills the predicate but leaves scalar VCC_LO intact.
+            // Writing either VCC word kills the predicate and preserves the other scalar word.
             auto mask = scalar_result(sm,i);
             check(mask.terms.size() == 1 && mask.terms.front().op == ScalarOffset::literal);
             const auto value = mask.terms.front().value;
@@ -2282,14 +2284,14 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         // secondary result or a component of a pending vector load.
         if (!spills.empty()) check(vgpr[scratch].empty() && !vm.pending[scratch] && phase == body);
         // A descriptor select can be scheduled after independent vector
-        // work. These instructions preserve SCC and both scalar operands.
+        // work. Keep its captured operands while SCC remains unchanged.
         // After POS0 the export-only wait leaves both memory queues
         // untouched. Validated indexed formatted reads write
         // only VGPRs, even when they snapshot VCC_HI before pair reuse.
-        // A constant high-word write also preserves the VCC_LO comparison.
+        // BFM preserves SCC and the captured comparison, even when it replaces VCC_LO.
         // Plain vector-to-vector RSQ cannot touch the scalar inputs or SCC.
         const bool parameter_gap = parameters &&
-            ((i.op == SBfmB32 && d.kind == K::VccHi) ||
+            (low_exponent || (i.op == SBfmB32 && d.kind == K::VccHi) ||
              (i.family == F::VOP1 && i.op == VRsqF32 && i.wordCount == 1 &&
               a.kind == K::VectorRegister && d.kind == K::VectorRegister) ||
              (i.op == SWaitcnt && i.rawWords[0] == 0xbf8cff0fu) ||
