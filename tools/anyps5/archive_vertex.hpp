@@ -522,7 +522,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         vm.guard(guards.size(),check);
         bool guarded_pair = false;
         bool local_save = false;
-        bool local_product = false;
+        bool local_product = false, local_increment = false;
         if (!guards.empty()) {
             for (const auto& g : guards)
                 check(!g.target || pc < g.target || (&g == &guards.back() && pc == g.target &&
@@ -583,14 +583,17 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 i.op == SMovB64 && d.kind == K::ScalarRegister && a.kind == K::ExecLo;
             local_product = arm.local_exec && i.op == SMulI32 && i.wordCount == 1 &&
                 d.kind == K::VccLo && a.kind == K::ScalarRegister && b.kind == K::VccHi;
-            if (arm.local_exec && pc != arm.target && !local_product)
+            local_increment = arm.local_exec && i.op == SAddI32 && i.wordCount == 1 &&
+                d.kind == K::VccHi && a.kind == K::VccHi &&
+                b.kind == K::IntegerInlineConstant && b.value == 1;
+            if (arm.local_exec && pc != arm.target && !local_product && !local_increment)
                 check((i.family == F::VOP1 || i.family == F::VOP2) && d.kind == K::VectorRegister);
             guarded_pair = !partition && guards.size() == 1 && !arm.alternate_end && arm.target && !arm.restore_pc &&
                 arm.restore < 106 && arm.mask.extent == Extent::unknown &&
                 i.op == SBufferLoadDwordx2 && d.kind == K::VccLo;
             if (arm.waiting_pair)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
-            check(local_save || local_product || (i.op == SBranch && arm.alternate_end) ||
+            check(local_save || local_product || local_increment || (i.op == SBranch && arm.alternate_end) ||
                   private_compare || guarded_pair || scalar_arm || local_vcc ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
@@ -772,6 +775,21 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         }
         case SAddI32: case SMulI32: {
             check(phase == body && i.family == F::SOP2);
+            if (local_increment) {
+                // Only the first step after the verified product. The CMPX
+                // condition and product already snapshot the old high word.
+                const auto* prev = FindInstructionAtProgramCounter(program,pc-4);
+                const auto high = sm.value(107);
+                check(prev && prev->op == SMulI32 && guards.back().clobbers_vcc &&
+                      high.terms.size() == 1 && high.terms[0].op == ScalarOffset::literal &&
+                      high.terms[0].value == 0);
+                // 0 + 1 cannot overflow. Only active vector consumers may
+                // see 1. A skipped wave retains its incoming SCC, so discard
+                // the flag at reconvergence along with both VCC words.
+                save(107,"1u");
+                guards.back().clobbers_scc = true;
+                break;
+            }
             if (local_product) {
                 // Require the retired load itself, not a copied expression
                 // or a new binding. VCC_HI is the unchanged CMPX operand.

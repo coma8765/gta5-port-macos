@@ -2181,7 +2181,7 @@ int main() try {
         reject(local,23,1u << 16); // clobber comparison operand
         reject(local,23,1u << 8); // wrong multiplier
         reject(local,23,4 ^ 8); // unbound user word
-        reject(local,24,use_lo ^ 0x816b816bu); // SCC and counter update
+        reject(local,24,use_lo ^ 0x816b816bu); // SCC cannot reach select_word
         reject(local,24,use_lo ^ 0xbf82fffcu); // unbounded back edge
         reject(local,26,select_word ^ use_lo); // after both joins
         reject_at(guarded({load,offset,wait,full,scc0 | 8,clear,copy,cmpx,
@@ -2190,6 +2190,36 @@ int main() try {
                            execz | 2,mul,use_lo,back}),24); // overwritten load
         reject_at(guarded({load,offset,wait,load_lo,offset,full,scc0 | 7,clear,copy,cmpx,
                            execz | 2,mul,use_lo,back,wait}),25); // pending destination
+
+        constexpr Word step = 0x816b816b, use_hi = 0x7e0a026b;
+        for (Word cmp : {full,empty}) {
+            for (Word use : {use_lo,use_hi}) {
+                auto body = guarded({load,offset,wait,cmp,scc0 | 8,clear,copy,cmpx,
+                                     execz | 3,mul,step,use,back});
+                const auto stage = decode(body);
+                if (stage.reads.size() != 1 || !stage.source.contains("? b4[0] * 0u : 0u;") ||
+                    !stage.source.contains(use == use_hi ? "r1 = 1u;" : "r1 = r0;") ||
+                    !stage.source.contains("r2 = (as_type<int>(0u) < as_type<int>(id)) ? r1 : id;") ||
+                    !stage.source.contains(cmp == full ? "(0u == 0u) ? r2 : id;" : "(0u == 1u) ? r2 : id;"))
+                    throw std::runtime_error("local increment changed the product or incoming EXEC");
+                reject(body,24,3); // increment by two
+                reject(body,24,1u << 8); // wrong source
+                reject(body,25,use ^ step); // second step
+                reject(body,25,use ^ 0xbf82fffbu); // back to CMPX
+                reject(body,25,use ^ wait);
+                reject(body,26,2);
+            }
+        }
+        for (Word initial : {1u,0x7fffffffu,0xffffffffu})
+            reject_at(guarded({load,offset,wait,0xbeeb03ff,initial,full,scc0 | 7,copy,cmpx,
+                               execz | 3,mul,step,use_hi,back}),25);
+        for (Word escape : {use_hi,use_lo,select_word}) {
+            reject_at(guarded({load,offset,wait,full,scc0 | 8,clear,copy,cmpx,
+                               execz | 3,mul,step,use_hi,back,escape}),27);
+        }
+        reject_at(guarded({load,offset,wait,full,scc0 | 9,clear,copy,cmpx,
+                           execz | 4,mul,step,load,offset,back}),25);
+        reject_at(guarded({full,scc0 | 6,clear,copy,cmpx,execz | 1,step,back}),20);
     }
     for (Word op : {intersect, reverse}) {
         for (Word cmp : {full, empty}) {
