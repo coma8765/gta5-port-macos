@@ -12,6 +12,8 @@ using K = RdnaOperandKind;
 using F = RdnaInstructionFamily;
 using O = RdnaOpcode;
 
+std::string indexed_plan(const ps5::gpu::SubmissionCapture& capture);
+
 // Keep a command-stream failure separate from independent shader decoding.
 // A successful reduction here does not establish a particular shader binding.
 inline void check_submission() {
@@ -19,8 +21,10 @@ inline void check_submission() {
     std::vector<uint8_t> bytes(max_submission_bytes+1);
     std::cin.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
     bytes.resize(std::cin.gcount());
+    std::string plan;
     try {
         const auto capture = decode_submission(bytes);
+        plan = indexed_plan(capture);
         const auto& commands = capture.commands;
         if (commands.words.empty()) throw std::runtime_error("empty submission");
         std::vector<Snapshot> snapshots;
@@ -39,6 +43,7 @@ inline void check_submission() {
     } catch (const Error& error) {
         std::cout << "blocked\t" << error.offset << '\t' << clean(error.reason) << '\n';
     }
+    if (!plan.empty()) std::cout << plan << '\n';
 }
 
 struct Registers {

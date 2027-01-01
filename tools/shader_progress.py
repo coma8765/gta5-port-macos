@@ -367,6 +367,21 @@ def compare(previous, state, pc, op, predicted):
     return 'predicted_later' if (str(pc), op) in predicted else 'later'
 
 
+def parse_indexed_plan(line, size):
+    fields = line.split('\t')
+    if fields == ['unplanned']:
+        return dict(status='rejected')
+    if len(fields) == 2 and fields[0] == 'unplanned' and fields[1].isdigit():
+        return dict(status='rejected', word=int(fields[1]))
+    if (len(fields) >= 4 and fields[0] == 'indexed' and
+            all(field.isdigit() for field in fields[1:])):
+        wait, count, *draws = map(int, fields[1:])
+        if (wait < size and 0 < count <= size and len(draws) <= 4096 and
+                draws == sorted(set(draws)) and wait not in draws and wait < draws[-1] < size):
+            return dict(status='planned', render_wait_word=wait, effects=count, draw_words=draws)
+    raise ValueError('invalid indexed plan response')
+
+
 def snapshot_inputs(args, folder):
     """Pin one exact capture and keep registrations, CPU roots and dispatches distinct."""
     import analyze_gpu_submission as gpu
@@ -386,7 +401,12 @@ def snapshot_inputs(args, folder):
     if not compute:
         result = subprocess.run([args.probe.resolve(), '--no-metal', '--steps-submission'],
                                 input=data, capture_output=True, timeout=args.timeout, check=True)
-        fields = result.stdout.decode('ascii').strip().split('\t')
+        lines = result.stdout.decode('ascii').splitlines()
+        if len(lines) not in (1, 2):
+            raise ValueError('invalid submission response')
+        if len(lines) == 2:
+            meta['indexed_display_plan'] = parse_indexed_plan(lines[1], meta['words'])
+        fields = lines[0].split('\t')
         if len(fields) == 2 and fields[0] == 'reduced' and fields[1].isdigit():
             meta['command_reduction'] = dict(status='reduced', draws=int(fields[1]))
         elif (len(fields) == 3 and fields[0] == 'blocked' and fields[1].isdigit()
