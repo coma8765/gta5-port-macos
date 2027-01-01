@@ -325,6 +325,9 @@ static void check_pixel_writeback() {
     reject([&] { PixelWriteback invalid(capture,0x70000,OutputKind::image); });
     capture.resources.clear();
     reject([&] { PixelWriteback invalid(capture,0x70004,OutputKind::image); });
+    capture.origin = Origin::live;
+    reject([&] { PixelWriteback invalid(capture,0x70000,OutputKind::image); });
+    capture.origin = Origin::generated;
     PixelWriteback buffer(capture,0x70000,OutputKind::buffer);
     PixelWriteback image(capture,0x70000,OutputKind::image);
     code = {0x7e0002f2,0x7e020280,0x7e040280,0x7e0602f2,0x7e080280,0x7e0a0280,
@@ -348,7 +351,7 @@ static void check_pixel_writeback() {
     auto texture = [&] { return store(image); };
     const auto rgba = texture();
     if (!rgba.contains("texture2d<float, access::write> destination [[texture(0)]]") ||
-        !rgba.contains("if (!simd_is_helper_thread()) destination.write(as_type<float4>(uint4(r0, r4, r8, r12)), uint2(0u));"))
+        !rgba.contains("if (!simd_is_helper_thread()) destination.write(as_type<float4>(uint4(r0, r4, r8, r12)), uint2(r16, r20));"))
         throw std::runtime_error("incorrect image store");
     reject([&] { (void)pixel_msl(RdnaInstructionDecoder{}.Decode(code),request); });
     auto bad_image = [&](Word& word, Word replacement) {
@@ -367,7 +370,53 @@ static void check_pixel_writeback() {
     bad_image(code[5],0x7e0a0281); // Y
     bad_image(code[6],0xf0200708); // partial mask
     bad_image(code[7],0x00010004); // wrong T#
-    code.insert(code.begin()+8,{0xf0200f08,4});
+    const auto view = request.users;
+    for (unsigned base = 0; base <= 24; base += 4) {
+        request.users.assign(32,0);
+        std::ranges::copy(view,request.users.begin()+base);
+        code[7] = ((base / 4) << 16) | 4;
+        if (texture() != rgba) throw std::runtime_error("image relocation changed store");
+        std::ranges::copy(view,request.users.begin()+(base < 8 ? 16 : 0));
+        bad_image(request.users[base],0x701); // valid view elsewhere
+        request.users.resize(base+7);
+        reject(texture);
+    }
+    request.users = view;
+    request.users.resize(32);
+    code[7] = 4;
+    bad_image(code[7],0x00070004); // T# crosses bank end
+    bad_image(code[7],0x00200004); // sampler
+    bad_image(code[7],0x40000004); // A16
+    bad_image(code[7],0x80000004); // D16
+    request.users.resize(33);
+    reject(texture);
+    request.users = view;
+    request.users.resize(12); // adjacent user buffer words are not the T#
+    bad_image(request.users[5],1);
+    bad_image(request.users[7],1);
+    bad_image(code[4],0xbe8c2480); // EXEC change
+    bad_image(code[7],0x0000fd04); // payload crosses VGPR bank
+    bad_image(code[7],0x000000ff); // missing Y
+    // Simulate the center of texel (0,0). Convert before reusing v2:3 for BA.
+    code = {0x7e0402f0,0x7e0602f0,0x7e081102,0x7e0a1103,
+            0x7e0002f2,0x7e020280,0x7e040280,0x7e0602f2,
+            0xf0200f08,4,0xf800180f,0x03020100,0xbf810000};
+    const auto converted = texture();
+    if (!converted.contains("uint4(r16, r20, r24, r28)), uint2(r8, r12)") ||
+        !converted.contains("as_type<uint>(int("))
+        throw std::runtime_error("incorrect converted image coordinates");
+    bad_image(code[0],0x7e0402f2); // X = 1
+    bad_image(code[1],0x7e0602f3); // Y = -1
+    bad_image(code[2],0x7e081107); // unknown source
+    bad_image(code[9],0x00000003); // Y is zero but X is now alpha
+    code.insert(code.begin()+8,0x7e0a02f2); // clobber Y
+    reject(texture);
+    code.erase(code.begin()+8);
+    code.insert(code.begin()+3,{0xf4280304,0xfa000000,0xbf8cc07f}); // extra read even with wait
+    reject(texture);
+    code.erase(code.begin()+3,code.begin()+6);
+    request.users.insert(request.users.begin()+8,view.begin(),view.end());
+    code.insert(code.begin()+10,{0xf0200f08,0x00020004});
     reject(texture);
 }
 
