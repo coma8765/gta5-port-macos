@@ -46,15 +46,15 @@ jobs:
 
   build:
     name: Build
-    # One registered runner and a single synchronous native worker share the Mac.
+    # Use hosted macOS unless the physical worker is explicitly enabled.
     runs-on: >-
-      ${{ (github.event_name == 'pull_request' &&
+      ${{ (vars.ENABLE_M1_CI == 'true' && github.event_name == 'pull_request' &&
       github.repository == 'coma8765/gta5-port-macos' &&
       github.actor == github.repository_owner &&
       github.event.pull_request.user.login == github.repository_owner &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.base_ref == 'master') && 'ps5-metal-m1' || 'macos-26' }}
-    timeout-minutes: ${{ github.event_name == 'pull_request' && github.actor == github.repository_owner && github.event.pull_request.user.login == github.repository_owner && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'master' && 5 || 60 }}
+    timeout-minutes: ${{ vars.ENABLE_M1_CI == 'true' && github.event_name == 'pull_request' && github.actor == github.repository_owner && github.event.pull_request.user.login == github.repository_owner && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'master' && 5 || 60 }}
     outputs:
       physical: ${{ steps.inputs.outputs.physical }}
       checks_digest: ${{ steps.stage.outputs.digest }}
@@ -284,6 +284,7 @@ jobs:
   metal:
     needs: build
     if: >-
+      needs.build.outputs.physical == 'true' &&
       github.event_name == 'pull_request' &&
       github.repository == 'coma8765/gta5-port-macos' &&
       github.actor == github.repository_owner &&
@@ -579,6 +580,7 @@ jobs:
     name: Report M1
     needs: [analysis, build, gui, physical-tests, metal, publish-checks, frames, baseline]
     if: >-
+      needs.build.outputs.physical == 'true' &&
       !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'master' &&
       github.repository == 'coma8765/gta5-port-macos' &&
       github.actor == github.repository_owner && github.event.pull_request.user.login == github.repository_owner &&
