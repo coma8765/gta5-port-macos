@@ -61,7 +61,7 @@ class Archive {
     Hash hash;
     std::vector<uint8_t> input;
     size_t cursor{};
-    uint64_t written{};
+    uint64_t written{}, save_limit = UINT64_MAX;
     // Host policy only. A file cannot opt itself into larger allocations.
     const bool extended{};
     std::function<void()> check;
@@ -207,6 +207,7 @@ public:
             std::memcpy(data, take(n), n);
         } else {
             require(n <= file_limit() - 32 - written);
+            if (written + n + 32 > save_limit) throw std::runtime_error("checkpoint_byte_limit");
             written += n;
             hash.add(data, n);
             if (fwrite(data, 1, n, out) != n) throw std::runtime_error("checkpoint_write");
@@ -248,7 +249,9 @@ public:
         poll();
         require(cursor == input.size());
     }
-    template<class Visit> void save(const char* path, Digest identity, Visit visit) {
+    template<class Visit> void save(const char* path, Digest identity, Visit visit,
+                                    uint64_t limit = UINT64_MAX, struct stat* published = nullptr) {
+        save_limit = limit;
         poll();
         std::string temp = std::string(path) + ".XXXXXX";
         int fd = mkstemp(temp.data());
@@ -263,6 +266,7 @@ public:
             if (fwrite(digest.data(), 1, 32, out) != 32 || fflush(out) || fsync(fd))
                 throw std::runtime_error("checkpoint_publish");
             poll();
+            if (published && fstat(fd, published)) throw std::runtime_error("checkpoint_publish");
             if (link(temp.c_str(), path)) throw std::runtime_error("checkpoint_publish");
         } catch (...) { unlink(temp.c_str()); throw; }
         unlink(temp.c_str());

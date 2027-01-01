@@ -278,13 +278,15 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         add_test(NAME runtime.native_checkpoint_graphics COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/native_checkpoint.py" "${CMAKE_BINARY_DIR}"
             "$<TARGET_FILE:scoped_validation_fixture>" "$<TARGET_FILE:gpu_replay>")
+        add_test(NAME runtime.native_checkpoint_rolling COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/runtime/native_checkpoint_rolling.py" "${CMAKE_BINARY_DIR}")
         add_test(NAME runtime.native_checkpoint_menu COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/native_checkpoint_iteration.py"
             "${PROJECT_SOURCE_DIR}" "${CMAKE_BINARY_DIR}" menu)
         add_test(NAME runtime.native_checkpoint_renderer COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/native_checkpoint_renderer.py" "${CMAKE_BINARY_DIR}")
         set_tests_properties(runtime.native_checkpoint_graphics runtime.native_checkpoint_menu
-            runtime.native_checkpoint_renderer
+            runtime.native_checkpoint_renderer runtime.native_checkpoint_rolling
             PROPERTIES RUN_SERIAL TRUE TIMEOUT 540)
     endif()
     if(TARGET native_owner_test)
@@ -302,6 +304,10 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/runtime/native_checkpoint.py" "$<TARGET_FILE:native_checkpoint_test>")
         set_tests_properties(runtime.native_checkpoint PROPERTIES TIMEOUT 30)
     endif()
+    add_executable(rolling_checkpoint_test tests/runtime/rolling_checkpoint.cpp)
+    target_include_directories(rolling_checkpoint_test PRIVATE experiments/live src)
+    target_compile_features(rolling_checkpoint_test PRIVATE cxx_std_20)
+    add_test(NAME runtime.rolling_checkpoint COMMAND rolling_checkpoint_test)
     add_executable(live_limits_test tests/runtime/live_limits.cpp)
     target_link_libraries(live_limits_test PRIVATE live_session)
     add_test(NAME runtime.live_limits COMMAND live_limits_test)

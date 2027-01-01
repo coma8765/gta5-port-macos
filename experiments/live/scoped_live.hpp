@@ -20,6 +20,17 @@ struct Checkpoints {
     std::function<void(std::stop_token)> prepare_render;
     SessionRender render;
     uint64_t calls{}, submissions{};
+    const char* rolling_dir{};
+    uint64_t interval{}, keep{}, keep_bytes{};
+
+    bool valid_rotation(bool windowed) const {
+        if (!rolling_dir && !interval && !keep && !keep_bytes) return true;
+        return rolling_dir && *rolling_dir && interval >= 4 && interval <= 1'000'000'000 &&
+               keep && keep <= 64 && keep_bytes >= 64 && keep_bytes <= (320ull << 30) &&
+               native_checkpoint && !windowed && !prepare_only && !save && !save_triggers() &&
+               !menu.enabled() && !next_submission && !step_events && !stop_after_checkpoint &&
+               !until_submission && !observe && !capture && !gpu_directory && !skip_draw_flips;
+    }
     bool renderer_compatible{}, native_checkpoint{}, initialized{}, until_submission{}, stop_after_checkpoint{};
     uint64_t observe{};
     const char* next_submission{};
@@ -60,11 +71,11 @@ struct Checkpoints {
         return seconds && seconds <= (menu.enabled() ? max_probe_seconds : max_seconds);
     }
 
-    bool enabled() const { return load || save || observe; }
+    bool enabled() const { return load || save || observe || rolling_dir; }
     bool observing(uint64_t completed) const {
         return stop_after_checkpoint || (observe && completed >= observe);
     }
-    bool headless_only() const { return next_submission || until_submission || skip_draw_flips || menu.enabled(); }
+    bool headless_only() const { return rolling_dir || next_submission || until_submission || skip_draw_flips || menu.enabled(); }
     int save_triggers() const {
         return initialized + !!calls + !!submissions;
     }
@@ -133,6 +144,7 @@ struct Checkpoints {
             else if (flag == "--menu-probe-flips") {
                 if (!menu.parse(arg)) return false;
             } else if (flag == "--checkpoint-save" && !save) save = argv[i];
+            else if (flag == "--checkpoint-dir" && !rolling_dir && !arg.starts_with("--")) rolling_dir = argv[i];
             else if (flag == "--checkpoint-load" && !load) load = argv[i];
             else if (flag == "--gpu-capture-dir" && !gpu_directory) gpu_directory = argv[i];
             else if (flag == "--capture-next-submission" && !next_submission && !arg.starts_with("--"))
@@ -158,6 +170,9 @@ struct Checkpoints {
                     divisor_set = true;
                     guest_clock_divisor = static_cast<unsigned>(value);
                 } else if (flag == "--checkpoint-after-calls" && !calls) calls = value;
+                else if (flag == "--checkpoint-every-calls" && !interval) interval = value;
+                else if (flag == "--checkpoint-keep" && !keep) keep = value;
+                else if (flag == "--checkpoint-keep-bytes" && !keep_bytes) keep_bytes = value;
                 else if (flag == "--step-events" && !step_events) step_events = value;
                 else if (flag == "--checkpoint-after-submission" && !submissions) submissions = value;
                 else if (flag == "--checkpoint-observe-from" && !observe) observe = value;
@@ -174,11 +189,11 @@ struct Checkpoints {
         if (until_submission && (enabled() || capture || gpu_directory)) return false;
         // The archive does not cover the large direct-memory budget.
         if (large_mappings && (extended_mappings || enabled())) return false;
-        // Native saves are one-shot, after a completed dispatcher iteration.
+        if (!valid_rotation(automatic_window)) return false;
         if (!valid_submission_step()) return false;
         if (renderer_compatible && (!native_checkpoint || automatic_window || stop_after_checkpoint))
             return false;
-        if (native_checkpoint != bool(load || save)) return false;
+        if (native_checkpoint != bool(load || save || rolling_dir)) return false;
         // A replay observation covers the whole prefix of one fresh execution.
         if (stop_after_checkpoint && (!save || load || observe)) return false;
         if (native_checkpoint && (explicit_native || extended_mappings || large_mappings ||
