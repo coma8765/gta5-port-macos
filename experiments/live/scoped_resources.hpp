@@ -22,6 +22,7 @@
 #include "gpu/indexed_bgra.hpp"
 #include <string_view>
 #include "gpu/tiled.hpp"
+#include "gpu/indexed_bc3.hpp"
 #include "gpu/vertex_range.hpp"
 #include "services/scoped_map.hpp"
 #include "services/scoped_shader.hpp"
@@ -618,6 +619,14 @@ class Snapshotter {
                         else missing(address,bytes);
                         continue;
                     }
+                }
+                if (indexed_inputs && indexed && bank==0xc && declared && declared->direct_images[i] &&
+                    independent_vm && &words==&state.sh && d[3]==0x90970fac && (d[1]&~0xc00000ffu)==(174u<<20)) {
+                    const auto image=image_words();
+                    if (!image) throw gpu::Error{"invalid_indexed_bc3_tail",draw};
+                    const auto plane=gpu::indexed_bc3_tail(*image,draw);
+                    fetch(plane.address,plane.bytes);
+                    continue;
                 }
                 // Capture only declared pixel inputs. Unknown controls
                 // continue through the ordinary descriptor checks below.

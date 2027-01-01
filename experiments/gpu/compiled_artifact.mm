@@ -3191,6 +3191,13 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
             desc.minFilter = desc.magFilter = MTLSamplerMinMagFilterNearest;
             desc.mipFilter = MTLSamplerMipFilterNearest;
             desc.lodMaxClamp = 4095.f/256.f;
+            if (ordered->bc3_chain) {
+                if (!device.hasUnifiedMemory || !device.supportsBCTextureCompression)
+                    fail("unsupported_indexed_bc3");
+                desc.sAddressMode = desc.tAddressMode = desc.rAddressMode = MTLSamplerAddressModeRepeat;
+                desc.minFilter = desc.magFilter = MTLSamplerMinMagFilterLinear;
+                desc.maxAnisotropy = 8;
+            }
             sampler = [device newSamplerStateWithDescriptor:desc];
             if (!sampler) fail("indexed_sample_upload");
             if (ordered->linear_mask) {
@@ -3200,6 +3207,21 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
             }
             for (size_t i=0; i<ordered->images.size(); ++i) {
                 const auto& [view,bytes,encoding] = ordered->images[i];
+                if (ordered->bc3_chain) {
+                    auto desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC3_RGBA_sRGB
+                                   width:view.width height:view.height mipmapped:YES];
+                    desc.storageMode=MTLStorageModeShared;
+                    desc.usage=MTLTextureUsageShaderRead;
+                    auto texture=[device newTextureWithDescriptor:desc];
+                    if (!texture || texture.mipmapLevelCount!=8) fail("indexed_bc3_allocation");
+                    indexed_bc3_levels(bytes,in.draw.packet_word_offset,
+                        [&](Word level,Word side,std::span<const uint8_t> pixels,Word pitch) {
+                            [texture replaceRegion:MTLRegionMake2D(0,0,side,side) mipmapLevel:level
+                                         withBytes:pixels.data() bytesPerRow:pitch];
+                        });
+                    textures.at(i)=texture;
+                    continue;
+                }
                 using Encoding = IndexedOrderedSamples::Image::Encoding;
                 const bool rg = view.format==TiledPixelFormat::rg16_float;
                 const auto format = rg ? MTLPixelFormatRG16Float :
