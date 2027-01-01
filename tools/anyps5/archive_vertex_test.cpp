@@ -2143,6 +2143,97 @@ int main() try {
     auto skipped = decode(arm);
     if (!skipped.reads.empty() || !skipped.source.contains("= 1u;"))
         throw std::runtime_error("skipped scalar arm changed state");
+    {
+        constexpr Word flip = 0x8afe7e18, split = 0x7c020a80, save_vcc = 0xbe98246a;
+        constexpr Word from4 = 0x7e0a0204, from5 = 0x7e0a0305, invalid = load ^ 6u;
+        // Empty sides need neither a descriptor nor a definition of v30.
+        for (bool first : {false,true}) {
+            auto selected = guarded({first ? full : empty,select_exec,save,execz | 4,
+                first ? load : invalid,offset,wait,first ? from4 : 0x7e0a031eu,
+                flip,execz | 4,first ? invalid : load,offset,wait,
+                first ? 0x7e0a031eu : from4,restore,from4});
+            const auto result = decode(selected);
+            if (result.reads.size() != 1 || !result.source.contains("= b4[0];"))
+                throw std::runtime_error("incorrect EXEC arm selection");
+            reject(selected,14,0x100);
+            reject(selected,first ? 20 : 26,0x100);
+            reject(selected,first ? 18 : 24,(4u ^ 24u) << 6);
+            reject(selected,first ? 27 : 21,0x7e0a031eu ^ 0xbf820001u); // escape on skipped edge
+        }
+        // Both paths define v10. The second reads incoming v5, even after
+        // the first replaces it. Only the final join may select v10.
+        auto lanes = guarded({split,save_vcc,execz | 2,0x7e0a0281,0x7e140305,
+                              flip,execz | 1,0x7e140305,restore,0x7e0a030a});
+        const auto joined = translate(lanes);
+        if (!joined.contains("r1 = r0;") || !joined.contains("r2 = id;") ||
+            !joined.contains("(!(rdna_compare(0u, id, 1u))) ? r2 : r1;"))
+            throw std::runtime_error("incorrect complementary VGPR join");
+        reject(lanes,15,2u << 16); // wrong save
+        reject(lanes,16,1); // wrong first target
+        reject(lanes,19,2); // wrong complement source
+        reject(lanes,19,1u << 8); // wrong EXEC operand
+        reject(lanes,20,1); // wrong second target
+        reject(lanes,21,0x7e140305 ^ 0xbf820001); // escaping branch
+        reject(lanes,22,2); // wrong restore
+        reject(lanes,21,0x7e140305 ^ from5); // v10 undefined on second side
+        reject(lanes,21,0x7e140305 ^ 0x7e14030a); // first side cannot supply v10
+        for (Word half : {24u,25u})
+            reject(lanes,17,0x7e0a0281 ^ (0xbe800381 | (half << 16)));
+        // An explicit compare pair belongs only to its executing arm.
+        constexpr Word ge = 0x7c0de4f9, ge20 = 0x86869404;
+        auto local_mask = guarded({load,offset,wait,split,save_vcc,execz | 4,
+            ge,ge20,choose,select20,flip,execz | 1,from5,restore});
+        if (!translate(local_mask).contains("(rdna_compare(b4[0], "))
+            throw std::runtime_error("missing arm predicate");
+        reject(local_mask,21,(20u ^ 24u) << 8); // compare overwrites save
+        local_mask.insert(local_mask.begin()+28,{choose,select20});
+        reject_at(local_mask,28);
+        // A pre-existing unconditional prefix covers both private reads.
+        // The wait in the other arm cannot retire a pending word here.
+        for (Word displacement : {0u,8u}) {
+            auto both = guarded({load,offset+8,wait,split,save_vcc,execz | 4,
+                load,offset+displacement,wait,from4,flip,execz | 4,
+                load,offset+8-displacement,wait,from4,restore});
+            const auto result = decode(both);
+            if (result.reads.size() != 1 ||
+                !result.source.contains(") ? b4[" + std::to_string(displacement/4) + "] : 0u;") ||
+                !result.source.contains(") ? b4[" + std::to_string(2-displacement/4) + "] : 0u;"))
+                throw std::runtime_error("missing private scalar definition");
+            for (unsigned start : {20u,26u}) {
+                reject(both,start,6); // invalid descriptor
+                reject(both,start+1,16); // outside mandatory prefix
+                reject(both,start+2,0x100); // partial drain
+                auto early = both;
+                std::swap(early[start+2],early[start+3]);
+                reject_at(early,start+2);
+                auto pending_arm = both;
+                pending_arm[start+2] |= 0x100;
+                pending_arm[start+3] = from5;
+                reject_at(pending_arm,start+4);
+            }
+            both.insert(both.begin()+31,from4);
+            reject_at(both,31); // conflicting scalar after join
+        }
+        // The enclosing scalar branch can bypass both arms. Even a
+        // four-word read must fit the prefix required before that branch.
+        constexpr Word four = 0xf4280106;
+        auto outer = guarded({load,offset+8,wait,split,full,scc0 | 13,
+            save_vcc,execz | 4,four,offset,wait,from4,flip,execz | 4,
+            four,offset,wait,from4,restore});
+        const auto nested_pair = decode(outer);
+        if (nested_pair.reads.size() != 1 ||
+            !nested_pair.source.contains("&& (rdna_compare(0u, id, 1u))) ? b4[3]") ||
+            !nested_pair.source.contains("&& (!(rdna_compare(0u, id, 1u)))) ? b4[3]"))
+            throw std::runtime_error("outer EXEC bypass lost");
+        reject(outer,15,8); // prefix too short
+        reject(outer,19,1); // restore outside outer guard
+        reject_at(guarded({load,offset+8,wait,split,save_vcc,execz | 5,
+            four,offset,load,offset,wait,flip,execz | 1,from5,restore}),22);
+        reject_at(guarded({load,offset,split,save_vcc,execz | 1,from5,flip,
+                            execz | 1,from5,restore,wait}),18);
+        reject_at(guarded({split,save_vcc,execz | 1,0xbe860381,flip,
+                            execz | 1,consume,restore}),20);
+    }
     // Only the two unconditional requests contribute to the binding.
     // The intervening VCC pair reads inside that prefix on active lanes.
     const auto borrowed = guarded({load,offset,wait,0x7c020a80,0xbe98246a,execz | 5,

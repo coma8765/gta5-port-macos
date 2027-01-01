@@ -3,6 +3,7 @@
 #include "archive_sdwa.hpp"
 #include "archive_exec_compare.hpp"
 #include "archive_exec_suffix.hpp"
+#include "archive_vertex_exec.hpp"
 #include "archive_alu.hpp"
 #include <algorithm>
 #include <array>
@@ -353,6 +354,16 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         check(!masks[n].condition.empty());
         return masks[n];
     };
+    std::optional<VertexExecPair> partition;
+    auto end_arm = [&] {
+        check(!pending && partition->loading.none());
+        // Scalar instructions run once per nonempty wave subset. If the
+        // first subset ran, the second may see its writes. Never guess.
+        for (unsigned n = 0; n < words.size(); ++n)
+            if (partition->modified[n]) save(n,{});
+        partition->modified.reset();
+        scc.clear();
+    };
     auto join = [&] {
         const auto& g = guards.back();
         check(!g.waiting_pair && (!g.target || g.target == pc));
@@ -469,6 +480,28 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const auto modifiers = mad ? 0x18000000u : select || neg_mac ? 0x98000000u : 0xf8000000u;
             check(!(i.rawWords[0] & reserved) && !(i.rawWords[1] & modifiers));
         }
+        if (partition && pc == partition->complement) {
+            auto& g = guards.back();
+            end_arm();
+            vm.alternate(guards.size(),check);
+            vgpr.swap(g.before);
+            const auto extent = g.mask.extent;
+            g.mask = extent == Extent::full ? empty_exec : extent == Extent::empty ? vertex_exec :
+                     LaneMask{"!(" + g.mask.condition + ")",g.mask.uniform};
+            g.target = partition->restore;
+            // Both the ANDN2 and its adjacent EXECZ were checked together.
+            skip_until = g.mask.extent == Extent::empty ? g.target : pc+8;
+            pc += 4;
+            continue;
+        }
+        if (partition && pc == partition->restore) {
+            auto& g = guards.back();
+            end_arm();
+            // A statically selected side can define fresh temporaries.
+            if (g.mask.extent == Extent::empty) vgpr.swap(g.before);
+            if (g.mask.extent != Extent::unknown) g.before = vgpr;
+            partition.reset();
+        }
         if (joined_restore && pc == joined_restore) {
             joined_restore = 0;
             pc += 4;
@@ -512,22 +545,34 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const bool load = i.op == SBufferLoadDword || i.op == SBufferLoadDwordx2 ||
                               i.op == SBufferLoadDwordx4 || i.op == SBufferLoadDwordx8 ||
                               i.op == SBufferLoadDwordx16;
+            const bool private_scalar = partition && (guards.size() > 1 ||
+                guards.back().mask.extent == Extent::unknown);
+            const bool private_compare = partition && i.family == F::VOPC;
+            if (private_compare || (private_scalar && (load || i.op == SMovB32))) {
+                const unsigned dst = physical(d);
+                const unsigned count = private_compare ? 2 : load ? i.dataDwordCount : 1;
+                check(dst+count <= words.size());
+                for (unsigned n = dst; n < dst+count; ++n) {
+                    partition->modified.set(n);
+                    if (load) partition->loading.set(n);
+                }
+            }
             const bool scalar_arm = (load || i.op == SMovB32 || i.op == SWaitcnt) &&
-                std::ranges::all_of(guards, [](const Guard& g) {
+                (private_scalar || std::ranges::all_of(guards, [](const Guard& g) {
                     return g.restore != no_restore && g.target && g.mask.extent == Extent::full;
-                });
+                }));
             if (scalar_arm && i.op != SWaitcnt) {
                 const auto dst = physical(d), count = load ? unsigned(i.dataDwordCount) : 1u;
                 for (const auto& g : guards)
                     check(dst + count <= g.restore || dst >= g.restore + 2);
             }
             auto& arm = guards.back();
-            guarded_pair = guards.size() == 1 && !arm.alternate_end && arm.target && !arm.restore_pc &&
+            guarded_pair = !partition && guards.size() == 1 && !arm.alternate_end && arm.target && !arm.restore_pc &&
                 arm.restore < 106 && arm.mask.extent == Extent::unknown &&
                 i.op == SBufferLoadDwordx2 && d.kind == K::VccLo;
             if (arm.waiting_pair)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
-            check((i.op == SBranch && arm.alternate_end) || guarded_pair || scalar_arm || local_vcc ||
+            check((i.op == SBranch && arm.alternate_end) || private_compare || guarded_pair || scalar_arm || local_vcc ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
@@ -979,6 +1024,17 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             check(!guards.empty() && !guards.back().target);
             forward(i.branchTarget);
             check(guards.back().restore != no_restore);
+            const auto* target = FindInstructionAtProgramCounter(program,i.branchTarget);
+            if (target->op == SAndn2B64) {
+                check(!partition && !pending && vm.issued == vm.retired && !required_prefix &&
+                      !joined_restore && (guards.size() == 1 || (guards.size() == 2 &&
+                      guards.front().restore == no_restore && guards.front().target)));
+                partition = VertexExecPair::prove(program,i,guards.back().restore,check);
+                if (guards.size() == 2) check(partition->restore < guards.front().target);
+                guards.back().target = i.branchTarget;
+                if (guards.back().mask.extent == Extent::empty) skip_until = i.branchTarget;
+                break;
+            }
             const auto end = exec_restore_pc(program,i.branchTarget,guards.back().restore,check);
             if (end != i.branchTarget) {
                 for (const auto& g : guards) check(!g.target || end < g.target);
@@ -1181,6 +1237,23 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 guards.back().waiting_pair = guards.back().clobbers_vcc = true;
                 break;
             }
+            if (partition && partition->loading.any()) {
+                // A bypass must add neither a binding nor a byte to its
+                // required span. Validate using SMEM's ordinary scoreboard.
+                check(a.kind == K::ScalarRegister && sm.direct(a.reg,4) &&
+                      (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
+                auto reads = stage.reads;
+                std::string args;
+                scalar_load(sm,reads,args,i,physical(d));
+                const auto& request = reads.back();
+                check(request.prefix() && std::ranges::any_of(stage.reads,[&](const Read& prior) {
+                    return prior.prefix() && prior.slot == request.slot && prior.sgpr == request.sgpr &&
+                           prior.offset+prior.bytes >= request.offset+request.bytes;
+                }));
+                for (unsigned j = 0; j < i.dataDwordCount; ++j) overwrite(physical(d)+j);
+                pending = true;
+                break;
+            }
             scalar_load(sm,stage.reads,params_msl,i,physical(d));
             const auto& r = stage.reads.back();
             if (required_prefix && guards.empty() && r.prefix() &&
@@ -1252,6 +1325,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 if (!(i.rawWords[0] & 0x3f00u)) {
                     pending = false;
                     sm.wait();
+                    if (partition && partition->loading.any()) {
+                        auto active = guards.back().mask.condition;
+                        if (guards.size() == 2)
+                            active = "(" + guards.front().mask.condition + ") && (" + active + ")";
+                        for (unsigned n = 0; n < words.size(); ++n)
+                            if (partition->loading[n])
+                                save(n,emit("(" + active + ") ? " + sm.read(n) + " : 0u"));
+                        partition->loading.reset();
+                    }
                 }
                 vm.wait((i.rawWords[0] & 15u) | ((i.rawWords[0] >> 10) & 48u));
                 break;
