@@ -18,7 +18,7 @@ ARCHIVES = ['lib' + name + '.a' for name in (
     'ps5_runtime', 'ps5_content', 'ps5_loader', 'ps5_cpu', 'ps5_audio', 'ps5_gpu', 'ps5_gpu_metal')]
 ARCHIVES += ['experiments/gpu/libgpu_' + name + '.a' for name in (
     'realtime_shaders', 'compiled_artifact', 'realtime_shader_key')]
-FRAMEWORKS = {'AppKit', 'QuartzCore', 'Foundation', 'Metal', 'AudioUnit', 'AudioToolbox'}
+FRAMEWORKS = {'AppKit', 'QuartzCore', 'Foundation', 'Metal', 'Security', 'AudioUnit', 'AudioToolbox'}
 
 
 def require(ok):
@@ -99,7 +99,7 @@ def release(build, dest):
     libraries = libraries[len(OBJECTS)+2:]
     while '-framework' in libraries:
         i = libraries.index('-framework')
-        require(libraries[i + 1] in FRAMEWORKS)
+        require(i + 1 < len(libraries) and libraries[i + 1] in FRAMEWORKS)
         del libraries[i:i+2]
     zlib = Path(cache['ZLIB_LIBRARY_RELEASE'])
     require(zlib.resolve() == (sdk / 'usr/lib/libz.tbd').resolve())

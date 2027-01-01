@@ -114,6 +114,19 @@ ZLIB_LIBRARY_RELEASE:FILEPATH={zlib}
             with self.subTest(flags=flags), self.assertRaises(ValueError):
                 audit.generic_inputs(self.build)
 
+    def test_security_framework(self):
+        path = self.build / audit.LINK
+        path.write_text(shlex.join(self.link + ['-framework', 'Security']))
+        _, _, link = audit.release(self.build, self.attempt)
+        self.assertEqual(link[-2:], ['-framework', 'Security'])
+
+        for args in (['-framework', 'Unknown'], ['-framework', 'Security.framework'],
+                     ['-framework'], ['-framework', '-framework', 'Security'],
+                     ['Security'], ['-Wl,-framework,Security']):
+            path.write_text(shlex.join(self.link + args))
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                audit.generic_inputs(self.build)
+
     def test_hidden_link_inputs(self):
         for arg in ('recovered.o', 'recovered.a', '-Wl,-force_load,recovered.a'):
             (self.build / audit.LINK).write_text(shlex.join(self.link + [arg]))
