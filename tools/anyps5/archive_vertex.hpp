@@ -713,7 +713,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         case SBfeU64: {
             check(i.family == F::SOP2 && (phase == body ||
                   (parameters && vcc_field_valid && i.wordCount == 1 &&
-                   d.kind == K::VccLo && a.kind == K::ScalarRegister && b.kind == K::VccLo)));
+                   (d.kind == K::VccLo || d.kind == K::ScalarRegister) &&
+                   a.kind == K::ScalarRegister && b.kind == K::VccLo)));
             const auto src = pair(a);
             const auto dst = physical(d);
             using E = ScalarOffset;
