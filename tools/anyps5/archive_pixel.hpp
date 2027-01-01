@@ -476,9 +476,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 if (pred.guarded()) {
                     const auto& region = pred.regions.back();
                     require(region.restore != pred.none && i.rawWords[0] == (0xbefe0400u | region.restore));
-                    // A comparison narrows the original coverage itself.
-                    // Its verified immediate wait has no intervening consumer.
-                    if (pc == image_restore) inputs.wait(0);
+                    // A full wait immediately after the restore drains both
+                    // paths before any consumer can observe a local read.
+                    if (region.full_wait_after_restore) inputs.wait(0);
                     pred.join(pc,inputs,body,require);
                     if (pc != image_restore) break;
                     image_restore = 0;
@@ -706,11 +706,11 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     inputs.issued == inputs.retired && exec_spill.high == exec_spill.none &&
                     entry_spill.high == entry_spill.none);
             unsigned pair = saved, target;
-            if (i.op == O::VCmpxNltF32) {
-                require(!pred.guarded() && pred.copies.empty());
+            if (pred.copies.empty()) {
+                require(i.op == O::VCmpxNltF32 && !pred.guarded());
                 target = image_restore = PixelCoverage::image_arm(program,i,saved,require);
             } else {
-                require(pred.local_copy());
+                require(pred.local_copy() && (i.op != O::VCmpxNltF32 || i.wordCount == 2));
                 pair = pred.copies.back().pair;
                 target = PixelCoverage::comparison_arm(program,i,pair,require);
                 // Transfer protection of both words to the new region.
@@ -721,6 +721,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             const auto bit = define("bool","rdna_compare(" + read(i.source0) + ", " +
                                           read(i.source1) + ", " + std::to_string(i.opcodeId & 15u) + "u)");
             pred.enter(bit,pc,target,pair,inputs,require);
+            const auto* wait = FindInstructionAtProgramCounter(program,target+4);
+            pred.regions.back().full_wait_after_restore = wait && wait->rawWords[0] == 0xbf8c3f70u;
             skip_until = pc+4*(i.wordCount+1); // includes the checked EXECZ
             break;
         }

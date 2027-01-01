@@ -35,6 +35,7 @@ struct PixelPredicates {
         bool outer_restore{};
         unsigned restore_pc{};
         std::bitset<108> first_wait{};
+        bool full_wait_after_restore{};
     };
     std::vector<Region> regions;
     // A nested copy is opaque. An unchanged stack of arms proves that
