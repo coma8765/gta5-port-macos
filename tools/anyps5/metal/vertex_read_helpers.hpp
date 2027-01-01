@@ -7,8 +7,15 @@
 namespace bridge {
 inline bool pure_vertex_ext(std::span<const uint32_t> a) {
     // The enclosing pass has checked every import is GLSL.std.450.
-    return a.size() >= 6 && (a[4] == GLSLstd450InverseSqrt || a[4] == GLSLstd450UMin ||
-                              a[4] == GLSLstd450FindUMsb);
+    if (a.size() < 6) return false;
+    switch (a[4]) {
+    case GLSLstd450InverseSqrt: case GLSLstd450UMin: case GLSLstd450FindUMsb:
+    case GLSLstd450Fma: case GLSLstd450FAbs: case GLSLstd450RoundEven:
+    case GLSLstd450Sin: case GLSLstd450Cos: case GLSLstd450Sqrt:
+    case GLSLstd450Fract: case GLSLstd450Log2: case GLSLstd450Exp2:
+        return true;
+    default: return false;
+    }
 }
 
 // A skipped call must terminate and leave only an SSA result. Accept leaf
@@ -63,6 +70,10 @@ inline bool vertex_read_helper(std::span<const std::span<const uint32_t>> body,
         case OpReturnValue: returned = true; break;
         case OpExtInst: if (!pure_vertex_ext(a)) return false; break;
         case OpLoad: if (a.size() != 4) return false; break;
+        case OpImageSampleExplicitLod:
+            if (a.size() != 7 || a[5] != ImageOperandsLodMask) return false;
+            break;
+        case OpSampledImage:
         case OpFunctionParameter: case OpSelectionMerge: case OpSelect: case OpPhi:
         case OpVectorExtractDynamic: case OpVectorInsertDynamic: case OpCompositeConstruct:
         case OpCompositeExtract: case OpAccessChain: case OpArrayLength: case OpBitFieldUExtract:
