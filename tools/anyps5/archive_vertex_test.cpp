@@ -1585,6 +1585,43 @@ int main() try {
         reject_at(first,20); // connectivity still owed
     }
 
+    // A retired DWORD supplies an unsigned index before POS0. Select the
+    // aliased low result into a descriptor so the host evaluates the field.
+    auto across_position = [&](Word index_op, Word bits, Word control) {
+        auto program = fixture(20,7);
+        program.insert(program.end()-3,{0xf4080304,offset,wait,index_op,bits});
+        program.insert(program.end()-1,{add_lo,control,0x94ea6a0c,seed,1,eq4,select15,xy,args,vmwait});
+        return program;
+    };
+    constexpr Word index14 = 0x93eaff0e;
+    for (auto [bits,control] : {std::pair{pair_bits,12u << 16},
+                                std::pair{(1u << 16) | 5u,(16u << 16) | 12u}}) {
+        const auto stage = decode(across_position(index14,bits,control));
+        if (!stage.source.contains("r9 = vertex_extract64(b0[0], b0[1], r8, false);") ||
+            !stage.source.contains("r10 = vertex_extract64(b0[0], b0[1], r8, true);"))
+            throw std::runtime_error("lost pre-export field or pair");
+        for (Word index : {0u,1u,2u,3u}) {
+            std::array<Word,4> table{0x89abcdef,0x76543210,(index << 5) | 3u,0};
+            std::array<Word,2> users{0x1000,0};
+            const ps5::gpu::Snapshot memory[]{{0x1000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}}};
+            const auto bound = archive_graphics::bind(stage.reads,users,memory);
+            const auto actual = archive_graphics::descriptor<4>(stage.buffers.at(0).descriptor,stage.reads,bound,users);
+            // The second layout crosses the DWORD boundary at bit 28.
+            constexpr Word slots[]{0xdef,0x9ab,0x210,0x654};
+            table[3] = bits == pair_bits ? slots[index] : (index & 1 ? 0x2108u : 0x9abcu);
+            if (actual != table) throw std::runtime_error("wrong pre-export extraction");
+        }
+    }
+    reject_at(across_position(0x946aff0e,pair_bits,12u << 16),30); // signed index
+    reject_at(across_position(index14,(3u << 16) | 5u,12u << 16),30);
+    reject_at(across_position(index14,pair_bits,17u << 16),30);
+    auto replaced = across_position(index14,pair_bits,12u << 16);
+    replaced.insert(replaced.begin()+28,lo);
+    reject_at(replaced,31); // stale index
+    auto pending_high = across_position(index14,pair_bits,12u << 16);
+    pending_high.insert(pending_high.begin()+30,{load_lo + (1u << 6),offset});
+    reject_at(pending_high,32); // destination high still pending
+
     // The two-bit index selects one of four origins. Both helper calls
     // must use the old field, including when the low result replaces it.
     constexpr Word index_lo = 0x93eaff6a, extract4 = 0x94ea6a04;
