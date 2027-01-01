@@ -426,6 +426,64 @@ int main() try {
     reject_at(guarded({add_shift,inputs_hi}),14);
     reject_at(guarded({0xbeeb0381,0x7d840a83,add_shift,inputs_hi}),16);
     reject_at(guarded({0xbe840381,load,offset,add_shift,inputs_hi ^ 107u ^ 4u}),17);
+    constexpr Word mac5 = 0xd51f0005, fmac5 = 0xd52b0005, vectors = 261u | (264u << 9);
+    for (Word neg : {1u << 29,1u << 30}) {
+        const std::string x = neg == (1u << 29) ? "-as_type<float>(id)" : "as_type<float>(id)";
+        const std::string y = neg == (1u << 30) ? "-as_type<float>(inst)" : "as_type<float>(inst)";
+        const auto mac = translate(guarded({mac5,vectors | neg}));
+        const auto fused = translate(guarded({fmac5,vectors | neg}));
+        if (!mac.contains("#pragma clang fp contract(off)") ||
+            !mac.contains("float p0 = " + x + " * " + y + ";") ||
+            !mac.contains("r0 = as_type<uint>(p0 + as_type<float>(id));") ||
+            !fused.contains("r0 = as_type<uint>(fma(" + x + ", " + y + ", as_type<float>(id)));") ||
+            !mac.contains("7u & r0") || !fused.contains("7u & r0"))
+            throw std::runtime_error("MAC rounding, negation or accumulator mismatch");
+    }
+    // -(1+2^-23)*(1-2^-23)+1 rounds to zero only with separate operations.
+    volatile float product32 = -0x1.000002p0f * 0x1.fffffcp-1f;
+    if (product32 + 1.0f != 0.0f || std::fma(-0x1.000002p0f,0x1.fffffcp-1f,1.0f) != 0x1p-46f)
+        throw std::runtime_error("binary32 cancellation mismatch");
+    for (Word acc : {0u,0x80000000u,0x7fc01234u}) {
+        const auto src = translate(guarded({0x7e0c02ff,acc,0xd51f0006,vectors | (1u << 29)}));
+        if (!src.contains("r0 = " + std::to_string(acc) + "u;") ||
+            !src.contains("r1 = as_type<uint>(p1 + as_type<float>(r0));"))
+            throw std::runtime_error("MAC lost original accumulator");
+    }
+    if (!translate(guarded({0xd51f0008,vectors | (1u << 30)})).contains("p0 + as_type<float>(inst)"))
+        throw std::runtime_error("MAC negated aliased accumulator");
+    const auto negated = guarded({mac5,vectors | (1u << 29)});
+    for (unsigned bit = 8; bit < 16; ++bit) reject(negated,14,1u << bit);
+    for (unsigned bit = 18; bit < 32; ++bit) reject(negated,15,1u << bit);
+    reject(negated,14,5u ^ 30u); // undefined accumulator
+    reject(negated,15,5u ^ 30u); // undefined first input
+    reject(negated,15,(8u ^ 30u) << 9);
+    reject(guarded({0xbe940381,mac5,20u | (264u << 9) | (1u << 29)}),16,0); // defined SGPR
+    reject(negated,15,261u ^ 128u); // inline input
+    reject(negated,15,(264u ^ 128u) << 9);
+    constexpr Word max5 = 0x200a0af9, max_flags = 0x06862680;
+    const auto clamped_max = guarded({max5,max_flags});
+    const auto max_src = translate(clamped_max);
+    if (!max_src.contains("r0 = as_type<uint>(saturate(fmax(as_type<float>(0u), as_type<float>(id))));") ||
+        !max_src.contains("7u & r0") ||
+        !translate(guarded({0x200a0a80})).contains("r0 = as_type<uint>(fmax(as_type<float>(0u), as_type<float>(id)));"))
+        throw std::runtime_error("incorrect maximum order, clamp or overlap");
+    if (!translate(guarded({max5,0x068626f0})).contains("saturate(fmax(as_type<float>(1056964608u), as_type<float>(id)))"))
+        throw std::runtime_error("lost inline half");
+    // Every high bit belongs to a selector, modifier, register bank or reserved field.
+    for (unsigned bit = 8; bit < 32; ++bit) reject(clamped_max,15,1u << bit);
+    reject(clamped_max,15,128u ^ 20u); // SGPR
+    reject(clamped_max,14,(5u ^ 30u) << 9); // missing VGPR
+    reject(clamped_max,14,0x3e000000); // minimum
+    for (Word bits : {0u,0x80000000u,0xbf800000u,0x3f000000u,0x40000000u,
+                      0xff800000u,0x7f800000u,0x7fc01234u}) {
+        const float y = std::bit_cast<float>(bits);
+        const float value = std::fmax(0.0f,y);
+        const float result = value <= 0 ? 0.0f : value > 1 ? 1.0f : value;
+        const Word expected = bits == 0x3f000000 ? bits :
+                              bits == 0x40000000 || bits == 0x7f800000 ? 0x3f800000 : 0;
+        if (std::bit_cast<Word>(result) != expected)
+            throw std::runtime_error("clamped maximum mismatch");
+    }
     constexpr Word floor5 = 0x7e0a4800; // v_floor_f32 v5, src
     struct FloorCase { Word bits, expected; };
     for (FloorCase t : {FloorCase{0,0}, {0x80000000,0x80000000},
@@ -493,6 +551,35 @@ int main() try {
     reject_at(guarded({0x7d840a83,add_hi}),15);
     for (Word write : {0x936a8182u,0x816b8182u})
         reject_at(guarded({0x7d840b05,write,0xbf870001,mov_id}),16);
+    constexpr Word max_hi = 0x846b6a14, min_lo = 0x83ea806a;
+    for (Word x : {0u,1u,0x7fffffffu,0x80000000u,~0u}) {
+        for (Word y : {0u,1u,0x7fffffffu,0x80000000u,~0u}) {
+            for (bool maximum : {false,true}) {
+                const auto lhs = std::to_string(x) + "u", rhs_word = std::to_string(y) + "u";
+                const auto cond = maximum ? "as_type<int>(" + lhs + ") > as_type<int>(" + rhs_word + ")" :
+                                            lhs + " < " + rhs_word;
+                // Replace the first input, then consume both halves before branching.
+                const Word op = maximum ? 0x846b6a6b : 0x83ea6b6a;
+                const Word branch = x == y ? 0xbf850001 : 0xbf840001;
+                const auto src = translate(guarded({0xbeeb03ff,maximum ? x : y,0xbeea03ff,maximum ? y : x,
+                    op,0x93066b6a,branch,mov_id}));
+                const auto bit = x == y ? "!(" + cond + ")" : cond;
+                if (!src.contains("r0 = (" + cond + ") ? " + lhs + " : " + rhs_word + ";") ||
+                    !src.contains("r1 = " + (maximum ? rhs_word + " * r0" : "r0 * " + rhs_word) + ";") ||
+                    !src.contains("(" + bit + ") ? r2 : id"))
+                    throw std::runtime_error("scalar extremum or SCC lifetime mismatch");
+            }
+        }
+    }
+    if (!translate(guarded({0xbe940381,0xbeea0382,max_hi,min_lo,select_word})).contains("(2u < 0u) ? 2u : 1u"))
+        throw std::runtime_error("inline minimum did not replace SCC");
+    reject(guarded({0xbeea0381,max_hi}),15,0);
+    for (Word op : {max_hi,min_lo}) {
+        reject_at(guarded({0xbe940381,op}),15);
+        reject_at(guarded({0xbe940381,0x7d840a83,op}),16);
+    }
+    for (Word op : {0x846b8182u,0x83ea8182u})
+        reject_at(guarded({0x7d840b05,op,0xbf870001,mov_id}),16);
     constexpr Word neq20 = 0x7c1a28f9, pair20 = 0x86869480, neq_vcc = 0x7c1ad4f9;
     constexpr Word choose = 0xd5010005, inputs = 261u | (264u << 9);
     for (Word bits : {0u,0x80000000u,0x7fc00000u,0xbf800000u,1u}) {
