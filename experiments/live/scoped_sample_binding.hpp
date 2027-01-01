@@ -35,7 +35,7 @@ inline SampleBinding read_sample_binding(std::span<const uint32_t,5> user,
     const auto stride = buffer[1] >> 16;
     const auto extent = uint64_t(buffer[2]) * (stride ? stride : 1);
     require(address && stride < 0x4000 && !(buffer[3] & ~0x3007ffffu) &&
-            offset + 16 <= extent);
+            extent <= limit-address && offset + 16 <= extent);
     SampleBinding result;
     load(address + offset,result.sampler);
     load(pointer(2) + displacement,result.image);

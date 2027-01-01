@@ -54,6 +54,11 @@ void test_sample_binding() {
     reject(user[4],0x10000002); // shifted offset would wrap
     reject(user[3],0x10000);
     reject(user[0],0x1002);
+    buffer[0]=0xffffffe0;
+    buffer[1]=0xffff;
+    user[4]=0;
+    reject(buffer[2],48); // selected element fits, declared extent crosses 48 bits
+    buffer={0x3000,0,48,0};
     short_read=true;
     reject(user[4],2);
 }

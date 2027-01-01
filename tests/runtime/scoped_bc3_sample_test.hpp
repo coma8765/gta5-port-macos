@@ -35,8 +35,13 @@ void test_bc3_sample_draw() {
     // compressed blocks. Only the final texture read survives the draw.
     std::array<W,20> vs{
         0xbefc03ff,0x1003,0xbf900009,0xbefe0481,0xf8000941,0,0xbefe0487,
-        0xe00c2000,0x80020105,0xe00c2000,0x80030805,0x7e0c0280,0x7e0e0280,
+        0xe00c2000,0x80020105,0xe00c2000,0x80030805,0x7e0c0301,0x7e0e0302,
         0xf80008cf,0x04030201,0xf800020f,0x0b0a0908,0xf8000213,0x00000706,0xbf810000};
+    // UV follows clip XY. Pixel (0,0) clamps U to zero. Pixel (2,0)
+    // interpolates U=0.25 across two blocks. Both sample V=0.75.
+    block(1280,0xf800);
+    block(1280+512,0x07e0);
+    block(1280+192,0x07e0);
     const auto ps=sample_pixel_program();
     const auto surface=gpu::rgba_tiles(0x800000,4,4);
     std::map<W,W> cx{{0x1b3,2},{0x1b4,2},{0x1c2,1},{0x204,0x80000},
@@ -86,6 +91,8 @@ void test_bc3_sample_draw() {
     run();
     const auto offset=gpu::guest_surface_offset(surface,0,0);
     check(writes==1 && pixels[offset]==128 && !pixels[offset+1] && pixels[offset+3]==128);
+    const auto green=gpu::guest_surface_offset(surface,2,0);
+    check(!pixels[green] && pixels[green+1]==128 && pixels[green+3]==128);
     auto reject=[&](W& field,W value) {
         const auto saved=field;
         field=value;
