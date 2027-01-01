@@ -115,6 +115,80 @@ def contexts(steps):
             last[r] = s
 
 
+def branch_writer(steps, parents, pc, register):
+    """Find a unique last recorded definition on all incoming local paths."""
+    seen, writers = {pc}, set()
+    pending = [pc]
+    while pending:
+        here = pending.pop()
+        if here == 0:
+            writers.add("entry")
+        for before in parents[here]:
+            if before in seen:
+                continue
+            seen.add(before)
+            step = steps[before]
+            if 'unknown' in step.writes:
+                return 'unknown'
+            if register in step.writes:
+                writers.add(f'{step.op}@{before}')
+            else:
+                pending.append(before)
+    if len(writers) > 1:
+        return 'ambiguous'
+    return next(iter(writers), 'unknown')
+
+
+def required_branches(steps, site):
+    """Conditional edges common to all decoded paths up to the first visit to site.
+
+    Propagate edge sets from entry and intersect at joins. Once discovered,
+    each incoming set can only shrink, including across a back edge. A path
+    requirement says nothing about the actual value of EXEC, VCC or SCC.
+    """
+    if 0 not in steps or site not in steps:
+        return 'incomplete', '', ''
+    parents = collections.defaultdict(set)
+    incoming = {0: frozenset()}
+    queue = collections.deque([0])
+    while queue:
+        pc = queue.popleft()
+        if pc == site:
+            continue
+        step = steps[pc]
+        conditional = step.op.startswith('SCbranch')
+        if (step.op in ('SSetpcB64', 'SSwappcB64', 'SRfeB64') or
+                (step.target is not None) != (conditional or step.op == 'SBranch')):
+            return 'incomplete', '', ''
+        for dest in edges(step):
+            if dest not in steps:
+                return 'incomplete', '', ''
+            parents[dest].add(pc)
+            required = incoming[pc]
+            if conditional and step.target != pc + step.size:
+                required = required | {(pc, dest)}
+                # Avoid quadratic storage on long chains of unique guards.
+                if len(required) > 128:
+                    return 'limit', '', ''
+            if dest in incoming:
+                required = incoming[dest] & required
+                if required == incoming[dest]:
+                    continue
+            incoming[dest] = required
+            queue.append(dest)
+    if site not in incoming:
+        return 'unreachable', '', ''
+    outcomes, definitions = [], []
+    for pc, dest in sorted(incoming[site]):
+        guard = steps[pc]
+        arm = 'taken' if dest == guard.target else 'fallthrough'
+        outcomes.append(f'{guard.op}@{pc}:{arm}->{dest}')
+        for reg in guard.reads:
+            writer = branch_writer(steps, parents, pc, reg)
+            definitions.append(f'{pc}:{reg}={writer}')
+    return 'local', ' '.join(outcomes), ' '.join(definitions)
+
+
 def dependencies(steps, roots):
     """May-depend analysis over decoded local edges. Union at joins, kill at writes.
 
@@ -261,7 +335,8 @@ def scan(steps, checks):
             defs = ' '.join(f'{r}={writers[r].op}@{writers[r].pc}' if r in writers
                             else f'{r}=entry' for r in step.reads)
             bounds = ' '.join(f'{g.op}@{g.pc}->{g.target}' for g in guards)
-            evidence_rows.append((pc, step.op, ' '.join(risks(step) + hints), bounds, defs, step.form))
+            evidence_rows.append((pc, step.op, ' '.join(risks(step) + hints), bounds, defs, step.form,
+                                  *required_branches(steps, pc)))
         if first_pc is None or pc > first_pc:
             signals[pc] = risks(step) + hints
     roots = {pc for pc, why in signals.items() if why}
@@ -504,7 +579,8 @@ def run(args, snapshot=None, request_report=None):
     with (root/'allocations.csv').open('x', newline='') as a, (root/'failures.csv').open('x', newline='') as f, \
             (root/'context.csv').open('x', newline='') as c, (root/'steps.csv').open('x', newline='') as s:
         context = csv.writer(c)
-        context.writerow(keys + ['pc_bytes', 'opcode', 'hints', 'enclosing_exec_branches', 'linear_last_writers', 'form'])
+        context.writerow(keys + ['pc_bytes', 'opcode', 'hints', 'enclosing_exec_branches', 'linear_last_writers',
+                                 'form', 'local_path_status', 'required_branch_edges', 'branch_input_writers'])
         alloc, failures, events = map(csv.writer, (a, f, s))
         alloc.writerow(keys + ['decode', 'ir32', 'ir64', 'direct_msl', 'pc_bytes', 'opcode', 'change', 'decoded', 'outside_local_graph'])
         failures.writerow(keys + ['phase', 'pc_bytes', 'opcode', 'category', 'diagnostic'])
