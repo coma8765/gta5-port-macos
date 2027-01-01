@@ -25,6 +25,15 @@ RAW = [0xf4080f12, 0xfa000050, LOAD_WAIT]
 PAIR = [0xf4241a9e, 0xfa000058, LOAD_WAIT]
 
 
+QUAD = [0xf428000c, 0xfa000020]  # s[0:3] from s[24:27] + 32
+
+
+def quad_arm(body, compare=0x7d820a80, saved=22, suffix=()):
+    # 0 < id (unsigned), SAVEEXEC, EXECZ to the common suffix.
+    return [compare, 0xbe80246a | saved << 16, 0xbf880000 | len(body),
+            *body, *suffix, 0xbefe0400 | saved]
+
+
 def standalone(body):
     # 0 < v5, save EXEC under VCC and take max(0, v5) in the active arm.
     return [0x7c020a80, SAVE, 0xbf880001 + len(body), 0x20000a80, *body, RESTORE]
@@ -68,11 +77,73 @@ class VertexNlt(unittest.TestCase):
         self.assertIn('\tdecode\tok\t', stage)
         if reject:
             self.assertRegex(stage, rf'\tdirect_msl\tfailed\t\d+\t{reject}\t')
-            return
+            return stage
         for step in ('ir32', 'ir64', 'direct_msl'):
             self.assertIn(f'\t{step}\tok\t', stage)
         self.assertIn('\tmetal\tskipped', stage)
         return stage
+
+    def test_direct_quad_join(self):
+        # A mandatory prefix ending at byte 48 covers the conditional
+        # [32,48). Exercise every word, including a VCC save and a common
+        # scalar suffix before the actual EXEC restore.
+        prior = [0xf4200c0c, 0xfa00002c, LOAD_WAIT]
+        for first in (0, 2):
+            body = [*QUAD, 0xbf8c0070, 0x7e0a0200 + first, 0x7e100201 + first]
+            stage = self.lower(prior + quad_arm(body, saved=106, suffix=[mov(4, 129)]))
+            self.assertEqual(stage.count('[[buffer('), 1)
+            self.assertEqual(re.findall(r'\? b16\[(\d+)\]', stage), ['8', '9', '10', '11'])
+            match = re.search(r'instance_id\]\].*?\) \{(.*?)return float4\(as_type<float>\((\w+)\), '
+                              r'as_type<float>\((\w+)\)', stage, re.S)
+            # Evaluate empty, mixed and full lane sets. A null binding on
+            # every inactive lane catches even a single hoisted dereference.
+            self.compile_join("""
+using uint = unsigned;
+constexpr bool lane(uint id, uint x, uint y) {
+    uint inst = 71, data[12]{0,0,0,0,0,0,0,0,11,13,17,19};
+    auto b16 = id ? data : nullptr;
+""" + match[1] + f"return {match[2]} == x && {match[3]} == y;" + """
+}
+constexpr bool wave(uint a, uint b, uint x, uint y) {
+    return lane(a, a ? x : 0, a ? y : 71) && lane(b, b ? x : 0, b ? y : 71);
+}
+""" + ''.join(f'static_assert(wave({a}, {b}, {11 if not first else 17}, {13 if not first else 19}));\n'
+              for a, b in ((0, 0), (0, 1), (1, 0), (1, 2))))
+        # Proven empty needs no binding. Proven full can issue normally.
+        body = [*QUAD, LOAD_WAIT, 0x7e0a0200]
+        self.assertNotIn('[[buffer(', self.lower(quad_arm(body, compare=0x7d880a80)))
+        self.assertIn('[[buffer(16)]]', self.lower(quad_arm(body, compare=0x7d860a80)))
+        self.lower(prior + quad_arm([*QUAD, MUL, LOAD_WAIT, 0x7e0a0203]))
+
+    def test_direct_quad_rejection(self):
+        prior = [0xf4280c0c, QUAD[1], LOAD_WAIT]
+        body = [*QUAD, LOAD_WAIT, 0x7e0a0200]
+        arm = quad_arm(body)
+        # Neither a later mandatory read nor a second conditional read
+        # establishes an already retired binding at this issue point.
+        for tail in ([], prior, arm):
+            failure = self.lower(arm + tail, 'SBufferLoadDwordx4')
+            self.assertIn('guarded scalar x4 requires a covering unconditional buffer prefix', failure)
+        for prefix in ([prior[0], prior[1]-4, LOAD_WAIT], [prior[0]+2, *prior[1:]],
+                       prior[:-1], *(prior + [mov(n, 128)] for n in range(24, 28))):
+            self.lower(prefix + arm, 'SBufferLoadDwordx4')
+        for bad, op in [
+            ([QUAD[0] | (20 << 6), *body[1:]], 'SBufferLoadDwordx4'),  # saved EXEC
+            ([QUAD[0] | (24 << 6), *body[1:]], 'SBufferLoadDwordx4'),  # descriptor
+            ([QUAD[0], QUAD[1]+2, *body[2:]], 'SBufferLoadDwordx4'),
+            ([*QUAD, LOAD_WAIT | 0x100], 'SWaitcnt'),
+            (QUAD, 'SMovB64'),
+            ([*QUAD, mov(1, 128), LOAD_WAIT], 'SMovB32'),
+            ([*body, mov(22, 128)], 'SMovB32'),
+            ([*QUAD, *body], 'SBufferLoadDwordx4'),
+        ]:
+            self.lower(prior + quad_arm(bad), op)
+        self.lower(prior + arm[:-1] + [RESTORE+2], 'SCbranchExecz')
+        for reg in range(4):
+            use = [0x7e0a0200 + reg]
+            prefix = prior + [mov(reg, 129)]
+            self.lower(prefix + quad_arm(QUAD + use + [LOAD_WAIT]), 'VMovB32')
+            self.lower(prefix + arm + use, 'VMovB32')
 
     def test_guarded_join(self):
         stage = self.lower(paired())

@@ -256,6 +256,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     // only if an unconditional read also binds the entire required prefix.
     struct Prefix { unsigned slot, end, load_pc; };
     std::optional<Prefix> required_prefix;
+    struct GuardedQuad {
+        unsigned dst, slot, first_word;
+        bool waiting = true;
+    };
     struct Guard {
         LaneMask mask;
         unsigned target, restore;
@@ -269,6 +273,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         VertexVccRead target_read{};
         std::optional<VertexVccArms> paired{};
         std::optional<VertexVccReload> reload{};
+        std::optional<GuardedQuad> quad{};
     };
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
@@ -394,6 +399,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         }
         // A scalar definition from a skipped arm cannot replace an
         // earlier flag or either half of the VCC pair after the join.
+        if (g.quad) {
+            check(!g.quad->waiting);
+            for (unsigned j = 0; j < 4; ++j) save(g.quad->dst+j,{});
+        }
         if (g.reload) {
             check(!g.reload->waiting);
             for (unsigned j = 0; j < 4; ++j) save(g.reload->dst+j,{});
@@ -552,7 +561,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             join();
         vm.guard(guards.size(),check);
         bool guarded_reload = false, guarded_pair = false, target_read = false, paired = false, paired_x = false;
-        bool local_save = false;
+        bool guarded_quad = false, local_save = false;
         bool local_product = false, local_increment = false;
         if (!guards.empty()) {
             for (const auto& g : guards)
@@ -672,6 +681,16 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             guarded_pair = !partition && guards.size() == 1 && !arm.alternate_end && arm.target && !arm.restore_pc &&
                 arm.restore < 106 && arm.mask.extent == Extent::unknown &&
                 i.op == SBufferLoadDwordx2 && d.kind == K::VccLo;
+            if (arm.quad) {
+                if (i.op == SWaitcnt)
+                    check(arm.quad->waiting && i.wordCount == 1 &&
+                          (i.rawWords[0] == 0xbf8cc07fu || i.rawWords[0] == 0xbf8c0070u));
+                else check(pc == arm.target || (d.kind == K::VectorRegister &&
+                    (i.op == VMovB32 || i.op == VMulF32 || i.op == VMacF32 || mad)));
+            }
+            guarded_quad = i.op == SBufferLoadDwordx4 && !scalar_arm && guards.size() == 1 &&
+                arm.restore != no_restore && arm.target && !arm.reload && !arm.local_exec &&
+                !partition && !required_prefix && !pending && vm.issued == vm.retired;
             if (arm.reload) {
                 // Until the exact restore, only vector consumers can observe
                 // the retired words. No further scalar definitions or exits.
@@ -697,7 +716,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             if (arm.waiting_pair)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
             const bool target_compare = guards.size() == 1 && arm.target_read.compare(i,sm);
-            check(guarded_reload || local_save || local_product || local_increment || (i.op == SBranch && arm.alternate_end) ||
+            check(guarded_quad || guarded_reload || local_save || local_product || local_increment || (i.op == SBranch && arm.alternate_end) ||
                   private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
@@ -1432,6 +1451,33 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         case SBufferLoadDword: case SBufferLoadDwordx2: case SBufferLoadDwordx4:
         case SBufferLoadDwordx8: case SBufferLoadDwordx16: {
             check(phase == body || (phase == position && primitive_done));
+            if (guarded_quad) {
+                auto& arm = guards.back();
+                // A lane predicate cannot tell us whether EXECZ skipped SMEM.
+                // Reuse only a mandatory, retired direct prefix. Neither arm
+                // changes the binding list or the number of bytes it requires.
+                const unsigned dst = d.reg, base = a.reg;
+                check(phase == body && arm.mask.extent == Extent::unknown &&
+                      a.kind == K::ScalarRegister && sm.direct(base,4) && !(base & 3) &&
+                      d.kind == K::ScalarRegister && !(dst & 3) && dst <= 100 &&
+                      (dst+4 <= arm.restore || arm.restore+2 <= dst) &&
+                      (dst+4 <= base || base+4 <= dst) &&
+                      i.wordCount == 2 && i.dataDwordCount == 4 &&
+                      i.rawWords[0] == (0xf4280000u | dst << 6 | base >> 1) &&
+                      (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
+                const unsigned offset = i.memoryOffset;
+                for (unsigned n : unconditional_reads) {
+                    const auto& r = stage.reads[n];
+                    if (r.prefix() && r.sgpr == base-8 && r.offset+r.bytes >= offset+16) {
+                        arm.quad = GuardedQuad{dst,r.slot,offset/4};
+                        break;
+                    }
+                }
+                if (!arm.quad) unsupported("guarded scalar x4 requires a covering unconditional buffer prefix");
+                // Invalidate even the old values before any vector consumer.
+                for (unsigned j = 0; j < 4; ++j) save(dst+j,{});
+                break;
+            }
             if (guarded_reload) {
                 auto& arm = guards.back();
                 if (arm.reload) {
@@ -1553,6 +1599,15 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             break;
         }
         case SWaitcnt:
+            if (!guards.empty() && guards.back().quad) {
+                auto& arm = guards.back();
+                auto& q = *arm.quad;
+                for (unsigned j = 0; j < 4; ++j)
+                    save(q.dst+j,emit("(" + arm.mask.condition + ") ? b" + std::to_string(q.slot) +
+                         "[" + std::to_string(q.first_word+j) + "] : 0u"));
+                q.waiting = false;
+                break;
+            }
             if (guarded_reload) {
                 auto& reload = *guards.back().reload;
                 const auto& r = stage.reads[reload.payload.value_or(reload.descriptor)];
