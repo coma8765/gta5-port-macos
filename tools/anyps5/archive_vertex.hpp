@@ -597,7 +597,22 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const auto condition = floating ?
                 "rdna_compare(" + read(a) + ", " + read(b) + ", " + std::to_string(i.opcodeId) + "u)" :
                 Compare::integer(i.op,read(a),read(b));
-            predicate(d, {condition,uniform});
+            // Prove a result for every possible vertex, independently of
+            // lane grouping. Keep normal operand validation above, even
+            // for identities. Exclude floats (NaNs) and extended forms.
+            LaneMask result{condition,uniform};
+            if (!floating && guards.empty() && i.wordCount == 1 && b.kind == K::VectorRegister) {
+                if (a.kind == K::VectorRegister && a.reg == b.reg)
+                    result = (i.op == VCmpEqU32 || i.op == VCmpLeU32 || i.op == VCmpGeU32)
+                        ? vertex_exec : empty_exec;
+                else if ((immediate(a,0) && i.op == VCmpLeU32) ||
+                         (immediate(a,~0u) && i.op == VCmpGeU32))
+                    result = vertex_exec;
+                else if ((immediate(a,0) && i.op == VCmpGtU32) ||
+                         (immediate(a,~0u) && i.op == VCmpLtU32))
+                    result = empty_exec;
+            }
+            predicate(d, result);
             break;
         }
         case VReadfirstlaneB32: {
