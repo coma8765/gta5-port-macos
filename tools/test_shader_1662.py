@@ -134,8 +134,11 @@ def fixtures():
     yield 'missing-restore', (*init, *nlt, save(6, VCC)), 'Exp'
     yield 'wrong-restore', (*init, *nlt, save(6, VCC), restore(8)), 'SMovB64'
     yield 'wrong-target', (*guarded[:-2], MOV1, MOV1, restore(VCC)), 'SCbranchExecz'
-    yield 'divergent', (*init, *nlt, 0xBF860001, MOV1), 'SCbranchVccz'
-    yield 'wave-scc', (*init, *nlt, save(6, VCC), restore(6), 0xBF840001, MOV1), 'SCbranchScc0'
+    # The literal in init is uniform. The negative case takes v1 from position instead.
+    yield 'literal-vote', (*init, *nlt, 0xBF860001, MOV1), ['join28_0 = p12 ? r24 : r0;']
+    yield 'divergent', (MOV0, 0x7E020302, *nlt, 0xBF860001, MOV1), 'SCbranchVccz'
+    yield 'literal-scc', (*init, *nlt, save(6, VCC), restore(6), 0xBF840001, MOV1), ['join36_0 = p12 ? r32 : r0;']
+    yield 'wave-scc', (MOV0, 0x7E020302, *nlt, save(6, VCC), restore(6), 0xBF840001, MOV1), 'SCbranchScc0'
     yield 'helper-bits', (MOV0, 0xBE88047E, 0xBEFE0A7E, *vcc, restore(8),
                           sop2(21, VCC, VCC, 126), 0xBF860001, MOV1), 'SCbranchVccz'
     yield 'memory-overwrite', (*init, *pair, 0xF42001C0, 0xFA000000, 0xBF8C0000, *select(6)), 'VCndmaskB32'

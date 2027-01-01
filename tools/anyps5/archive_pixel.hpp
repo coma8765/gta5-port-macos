@@ -39,7 +39,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     auto& literals = pred.literals;
     auto& masks = pred.masks;
     std::map<unsigned,std::string> spills;
-    std::unordered_set<std::string> broadcasts;
+    // Track the emitted definition, never the register number. A new
+    // writer or an uncertain join must prove uniformity again.
+    std::unordered_set<std::string> uniform_values;
+    auto uniform_source = [&](const RdnaOperand& op, const std::string& value) {
+        return op.kind != K::VectorRegister || uniform_values.contains(value);
+    };
     bool cube = false, unpack = false;
     bool wqm = false, quad = false, median = false;
     std::string args, body;
@@ -255,7 +260,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             return name;
         };
         auto emit_float = [&](std::string value) {
-            emit_bits(float_result(i.destination,std::move(value)));
+            return emit_bits(float_result(i.destination,std::move(value)));
         };
         switch (i.op) {
         case O::SNop:
@@ -383,6 +388,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         entry_spill.high == entry_spill.none);
                 const auto rejected = pred.mask(i.source1,require);
                 coverage.keep = define("bool","!(" + rejected.bit + ")");
+                uniform_values.clear();
                 saved = pred.none;
                 pred.write_pair(i.destination,{},sm,require);
                 if (wqm) saved = dst; // protect the filtered pair until restore
@@ -447,6 +453,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require(i.rawWords[0] == 0xbefe0a7e && saved != pred.none && !wqm);
             // Pre-WQM comparisons do not define bits for added helper lanes.
             masks = {};
+            uniform_values.clear();
             pred.scc = "true";
             wqm = true;
             break;
@@ -609,16 +616,26 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             case O::VLogF32: emit_float("log2(" + x + ")"); break;
             case O::VExpF32: emit_float("exp2(" + x + ")"); break;
             case O::VCvtF32I32: emit_float("float(as_type<int>(" + read(i.source0) + "))"); break;
-            case O::VCvtF32U32: emit_float("float(" + read(i.source0) + ")"); break;
+            case O::VCvtF32U32: {
+                const auto name = emit_float("float(" + read(i.source0) + ")");
+                if (!sdwa && !loop && !pred.narrowed() && i.source0.kind != K::VectorRegister)
+                    uniform_values.insert(name);
+                break;
+            }
             // Match the frontend's saturating conversions. Keep NaNs and
             // values outside the integer range out of the Metal cast.
             case O::VCvtU32F32:
                 emit_bits("!(" + x + " > 0.0f) ? 0u : " + x +
                           " >= 4294967296.0f ? 0xffffffffu : uint(" + x + ")");
                 break;
-            case O::VCvtI32F32:
-                emit_bits(float_to_i32(x));
+            case O::VCvtI32F32: {
+                const auto name = emit_bits(float_to_i32(x));
+                // A conversion of one scalar word in a wave-uniform arm
+                // has the same result in every currently active lane.
+                if (!sdwa && !loop && !pred.narrowed() && i.source0.kind != K::VectorRegister)
+                    uniform_values.insert(name);
                 break;
+            }
             default: require(false);
             }
             break;
@@ -651,9 +668,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require(i.wordCount == 2 && (mod & (compare_mods ? 0x4f4f0000u : 0x7f7f0000u)) == 0x06060000u &&
                         ((mod & 0x8000u) || !(mod & 0x7f00u)));
             } else require(src < 249 || src >= 255);
-            const auto a = fp_source_bits(i.source0,read(i.source0));
-            const auto b = fp_source_bits(i.source1,read(i.source1));
-            const bool uniform = !pred.narrowed() && i.source0.kind != K::VectorRegister && i.source1.kind != K::VectorRegister;
+            const auto left = read(i.source0), right = read(i.source1);
+            const auto a = fp_source_bits(i.source0,left), b = fp_source_bits(i.source1,right);
+            const bool uniform = !pred.narrowed() && uniform_source(i.source0,left) &&
+                                 uniform_source(i.source1,right);
             const bool floating = i.opcodeId < 16;
             pred.compare_float |= floating;
             const auto bit = define("bool", floating ?
@@ -682,7 +700,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         case O::VReadfirstlaneB32: {
             require(i.family == F::VOP1 && i.wordCount == 1 && i.source0.kind == K::VectorRegister);
             const auto x = read(i.source0);
-            if (pred.guarded() || !broadcasts.contains(x))
+            // A scalar branch can skip this whole arm. Within the arm,
+            // EXEC must still cover all lanes that defined the value.
+            if (pred.narrowed() || !uniform_values.contains(x))
                 throw std::runtime_error("pixel first active lane requires a uniform source at byte " +
                                          std::to_string(pc));
             save(x);
@@ -815,7 +835,11 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             } else if (i.op == O::VAddLshlU32) {
                 emit_bits("(" + x + " + " + y + ") << (" + read(i.source2) + " & 31u)");
             } else if (i.op == O::VLshlAddU32) {
-                emit_bits("(" + x + " << (" + y + " & 31u)) + " + read(i.source2));
+                const auto z = read(i.source2);
+                const auto name = emit_bits("(" + x + " << (" + y + " & 31u)) + " + z);
+                if (!loop && !pred.narrowed() && uniform_source(i.source0,x) &&
+                    uniform_source(i.source1,y) && uniform_source(i.source2,z))
+                    uniform_values.insert(name);
             } else {
                 emit_bits("(" + x + " & " + y + ") | (~" + x + " & " + read(i.source2) + ")");
             }
@@ -869,7 +893,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 break;
             }
             }
-            emit_float(value);
+            // Capture sources before an overlapping subtraction replaces them.
+            const bool uniform = i.op == O::VSubF32 && !sdwa && !permute && !loop &&
+                !pred.narrowed() && uniform_source(i.source0,read(i.source0)) &&
+                uniform_source(i.source1,read(i.source1));
+            const auto name = emit_float(value);
+            if (uniform) uniform_values.insert(name);
             break;
         }
         case O::VCvtPknormU16F32: case O::VCvtPknormI16F32:
@@ -918,7 +947,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             const auto src = i.rawWords[0] & 511u;
             const bool simple = src < 249 || src >= 255; // no SDWA/DPP extensions
             if (move_sdwa) {
-                emit_bits(sdwa_move(i,read,require));
+                const auto name = emit_bits(sdwa_move(i,read,require));
+                // Partial writes can retain bits of the old lane value.
+                if (!loop && !pred.narrowed() && i.destination.sdwaSel == 6 &&
+                    i.source0.kind != K::VectorRegister) uniform_values.insert(name);
                 break;
             }
             unsigned kind = 0;
@@ -937,12 +969,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 else if (i.source0.kind == K::VectorRegister) kind = inputs.packed.at(i.source0.reg);
                 else if (constant(i.source0) && i.source0.value == 0) kind = packed_zero;
             }
-            // Track SSA names only. Neither a different writer nor a join
-            // can inherit uniformity merely by reusing the same VGPR.
-            const bool broadcast = i.op == O::VMovB32 && simple && !pred.guarded() &&
-                (i.source0.kind != K::VectorRegister || broadcasts.contains(value));
             const auto name = emit_bits(value);
-            if (broadcast) broadcasts.insert(name);
+            if (i.op == O::VMovB32 && simple && !loop && !pred.narrowed() &&
+                uniform_source(i.source0,value)) uniform_values.insert(name);
             inputs.packed[dst] = kind;
             break;
         }
