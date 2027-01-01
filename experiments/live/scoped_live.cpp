@@ -1,4 +1,5 @@
 #include "checkpoint/archive.hpp"
+#include "rolling_checkpoint.hpp"
 #include "arm_launch.hpp"
 #include "scoped_live.hpp"
 #include "runtime/selected_executable.hpp"
@@ -726,7 +727,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         if (cancelled || interrupted || (host && host->closed)) throw std::runtime_error("cancelled");
         if (std::chrono::steady_clock::now() >= session.current_deadline()) throw std::runtime_error("deadline");
     };
-    auto transfer = [&](bool load) {
+    auto transfer = [&](bool load, const char* destination = nullptr, struct stat* published = nullptr) {
+        if (destination) {
+            check_session();
+            if (initializers.pending() || schedule.callback_active())
+                throw std::runtime_error("checkpoint_pending_callback");
+            if (completions.busy()) throw std::runtime_error("checkpoint_queue_busy");
+        }
         // The archive has no representation for live explicit NGS2 workspaces.
         if (!load && thread_pad.active()) throw std::runtime_error("checkpoint_active_thread_pad");
         if (!load && ngs2.lookup(services::Ngs2::system_handle))
@@ -748,7 +755,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         auto start = std::chrono::steady_clock::now();
         checkpoint::Archive archive(options.extended_mappings, check_session);
         if (load) archive.load(options.load, layout.identity, state);
-        else archive.save(options.save, layout.identity, state);
+        else archive.save(destination ? destination : options.save, layout.identity, state,
+                          destination ? options.keep_bytes : UINT64_MAX, published);
         std::cerr << (load ? "checkpoint_load_ms=" : "checkpoint_save_ms=")
                   << std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - start).count()
@@ -805,6 +813,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
     // The restored counter may be non-zero. Bound this continuation alone.
     auto events_left = options.step_events;
     bool save_pending = options.save != nullptr;
+    std::optional<RollingCheckpoint> rotation;
+    if (options.rolling_dir)
+        rotation.emplace(options.rolling_dir, options.interval, options.keep, progress.calls);
     if (options.gpu_directory) {
         // A save continues with the same writer. A restore never imports a journal.
         const bool gap = options.load &&
@@ -822,6 +833,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         if (pending_compute) resume_compute();
         if (parked) resume_graphics();
         if (menu.complete() || (options.skip_draw_flips && skipped == options.skip_draw_flips)) return;
+        if (rotation) rotation->boundary(progress.calls, options.keep_bytes, [&](const char* path, struct stat& file) {
+            transfer(false, path, &file);
+        });
         if (save_pending && options.submissions &&
             progress.retired_submissions > options.submissions)
             throw std::runtime_error("checkpoint_trigger_passed");
@@ -2287,6 +2301,8 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
             if (!dir || !*dir || (changes && std::string_view(changes) == "1"))
                 throw std::runtime_error("menu_probe_requires_readback");
         }
+        if (!options.valid_rotation(host != nullptr))
+            throw std::runtime_error("invalid_checkpoint_rotation");
         if (!options.valid_submission_step() || (options.next_submission && host))
             throw std::runtime_error("invalid_submission_step");
         if (!options.valid_seconds())

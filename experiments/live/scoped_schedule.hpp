@@ -29,6 +29,11 @@ public:
         c.bridge.inherit_slots(initial);
         c.error_slot = error_slot;
     }
+    bool callback_active() const {
+        for (const auto& [id, c] : contexts)
+            if (c.bridge.active() || c.exits.active()) return true;
+        return false;
+    }
     void observe(WorkerEvidence& evidence, bool restored) {
         for (const auto& [id, c] : contexts)
             if (!c.result) evidence.start(id, restored, !session.runnable_thread(id));

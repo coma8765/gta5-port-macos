@@ -106,6 +106,78 @@ or `checkpoint_pending_qsort`, choose a boundary after the operation
 finishes. A checkpoint can contain guest memory. Keep archives and raw
 diagnostics outside Git and follow the [reporting guidance](../SECURITY.md).
 
+### Rotate checkpoints during a headless run
+
+Choose a new directory under a private parent outside the source tree.
+For example, to retain at most three archives and 8 GiB in total, run
+
+```sh
+python3 -B tools/arm_prebuild.py --build-dir build --source "$SOURCE" --launch \
+  --auto --native-checkpoint --checkpoint-dir "$PRIVATE/run-1" \
+  --checkpoint-every-calls 100000 --checkpoint-keep 3 --checkpoint-keep-bytes 8589934592
+```
+
+Supply all four rotation options together. The interval is 4 through
+1,000,000,000 completed service calls, the count is 1 through 64 and the
+byte budget is 64 through 343,597,383,680 bytes. The individual archive
+limit still applies. A short interval can spend most of the session
+writing archives. Pauses count against the host deadline.
+
+The runtime creates the directory exclusively (0700) after native admission
+and any successful restore. Each file is named `CALLS.ps5state` (0600).
+To resume, add `--checkpoint-load "$PRIVATE/run-1/200000.ps5state"` for
+an actual saved file and change the destination to `"$PRIVATE/run-2"`.
+The first trigger is the next absolute multiple strictly above the loaded
+count. Omit all four rotation options for a normal load. Exact worker
+matching remains the default. Rotation cannot accompany one-shot triggers,
+observations, menu probes, capture, submission stepping or a window.
+
+At each trigger the dispatcher checks for pending work, including guest
+callbacks and GPU reservations. A busy boundary gets one retry halfway
+to the next trigger (rounded down). A write failure waits until the next
+interval. Two consecutive failures, an oversized archive, a pruning error
+or dynamic modules disable further saves. Cancellation and deadline errors
+still stop the session. Each `checkpoint_rotation` line reports the outcome,
+absolute calls, reason, retained count and bytes, next attempt (zero when
+disabled) and pause in microseconds.
+
+Allow temporary space for one more archive. The writer syncs a private
+temporary file and publishes without replacing an existing name. Only
+then does it prune the oldest files created by this run until both limits
+hold. Keep the directory untouched during execution. A hard kill can
+leave a temporary suffix or an extra complete file, as can a cleanup
+failure. No subsequent run scans or cleans old directories. Use only
+final names and the normal validated loader.
+
+#### Generated rotation comparison
+
+Build `rolling_checkpoint_test` alongside the [Release targets](../../README.md#build-and-test).
+Repeat the [generated worker test](../../tests/runtime/native_checkpoint_rolling.py)
+three times with `ctest --test-dir build -V --repeat until-fail:3 -R '^runtime[.]native_checkpoint_rolling$'`.
+Run `runtime.rolling_checkpoint` separately for injected failures and queue deferral.
+
+On the #2414 implementation based on `2f5b1737` (Apple silicon, static Release,
+Clang 21), three serial runs of `graphics-split` gave these medians from
+signed worker launch through the same unresolved import at call 17, after
+two retired submissions. Each run warmed qualification first and excluded
+worker generation. Host load varied, so the wall times cannot establish
+a speedup.
+
+| Mode | Wall ms | Calls skipped | Saves | Retained output bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary | 1,224 | 0 | 0 | 0 |
+| Every four calls, keep two | 1,308 | 0 | 4 | 545,263 |
+| Restore call 12, rotation off | 1,212 | 12 | 0 | 0 |
+| Restore call 12, keep one | 1,187 | 12 | 1 | 272,730 |
+
+All four attempts succeeded without deferral. Median pauses at calls
+4, 8, 12 and 16 were 11.47, 6.61, 6.49 and 11.63 ms. Loading took 10 ms.
+With a count of eight and 273,754 bytes available for retention, only
+call 16 remained. The separate `once-targets` guest deferred at call 5
+(`checkpoint_pending_once`) and saved at 7. These fixtures establish
+continuation and rotation behavior only. Game timings and menu progress
+remain unverified.
+
 ### Reuse a checkpoint across a display label rebuild
 
 The default identity still includes the running Mach-O UUID. Use the original

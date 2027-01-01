@@ -21,6 +21,7 @@ class QueueCompletion {
     std::vector<uint64_t> retired;
 
 public:
+    [[nodiscard]] bool busy() const { return !active.expired(); }
     [[nodiscard]] bool flip_pending() const {
         auto pending = active.lock();
         return pending && pending->slot.has_value();
@@ -33,7 +34,7 @@ public:
     // Only retired values are durable. A borrowed reservation or a write in
     // progress would make the boundary ambiguous.
     template<class A> void checkpoint(A& ar, uint64_t submissions) {
-        if (!active.expired()) throw std::runtime_error("checkpoint_queue_busy");
+        if (busy()) throw std::runtime_error("checkpoint_queue_busy");
         for (auto& count : retired) {
             ar(count);
             if (count > submissions) throw std::runtime_error("checkpoint_queue_retired");
