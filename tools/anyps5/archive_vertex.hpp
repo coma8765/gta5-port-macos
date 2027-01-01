@@ -1381,11 +1381,13 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                     check((mod & 0xffffff00u) == 0x86860000u && d.kind == K::VccLo);
                 }
             } else if (abs_lt) {
-                // Implicit VCC = abs(VGPR) < VCC_LO. Snapshot the old DWORD
-                // in the condition below before predicate() replaces the pair.
+                // Snapshot the scalar DWORD (possibly VCC_LO) with read(b)
+                // before predicate() replaces both implicit VCC words.
                 check(i.opcodeId == 1 && i.sourceCount == 2 && i.wordCount == 2 &&
-                      i.rawWords[0] == 0x7c02d4f9u && (i.rawWords[1] & 0xffffff00u) == 0x86260000u &&
-                      a.kind == K::VectorRegister && b.kind == K::VccLo && d.kind == K::VccLo);
+                      (i.rawWords[0] & 0xfffe01ffu) == 0x7c0200f9u &&
+                      (i.rawWords[1] & 0xffffff00u) == 0x86260000u &&
+                      a.kind == K::VectorRegister && d.kind == K::VccLo &&
+                      (b.kind == K::ScalarRegister || b.kind == K::VccLo));
             } else if (abs_gt) {
                 // Only the explicit pair form accepts a scalar threshold.
                 // read(b) snapshots the DWORD before predicate() replaces both words.
