@@ -40,7 +40,7 @@ struct PixelPredicates {
     std::vector<Region> regions;
     // A nested copy is opaque. An unchanged stack of arms proves that
     // EXEC still denotes exactly the saved lanes, including WQM helpers.
-    struct ExecCopy { unsigned pair; size_t depth; };
+    struct ExecCopy { unsigned pair; size_t depth; unsigned restore_pc{}; };
     std::vector<ExecCopy> copies;
     bool expanding{};
     bool local_copy() const { return !copies.empty() && copies.back().depth == regions.size(); }
@@ -91,6 +91,30 @@ struct PixelPredicates {
     }
 
     bool guarded() const { return !regions.empty(); }
+
+    // A loop can revisit an EXECZ even when entry EXEC was nonempty.
+    // Accept only a unique latch reached through the same empty exit
+    // and a lane-local move. No edge may bypass that test. This proves
+    // nonemptiness only, not lane identity or the loop-carried values.
+    static bool checked_latch(const ShaderRecompiler::RdnaProgram& program,
+                              unsigned header, unsigned latch, unsigned exit) {
+        using namespace ShaderRecompiler;
+        if (latch <= header+8 || latch+4 != exit) return false;
+        const auto* test = FindInstructionAtProgramCounter(program,latch-8);
+        const auto* move = FindInstructionAtProgramCounter(program,latch-4);
+        const auto* jump = FindInstructionAtProgramCounter(program,latch);
+        if (!test || test->op != RdnaOpcode::SCbranchExecz || test->branchTarget != exit ||
+            !move || move->op != RdnaOpcode::VMovB32 || move->family != RdnaInstructionFamily::VOP1 ||
+            move->destination.kind != K::VectorRegister || !jump || jump->op != RdnaOpcode::SBranch)
+            return false;
+        for (auto* i : {test,move,jump})
+            if (i->wordCount != 1 || !i->unsupportedReason.empty()) return false;
+        for (const auto& i : program.instructions)
+            if (i.branchTarget == latch || i.branchTarget == latch-4 ||
+                (i.branchTarget == header && i.programCounter > header && i.programCounter != latch))
+                return false;
+        return true;
+    }
     std::string active_lanes() const {
         std::string result;
         for (const auto& r : regions) {
