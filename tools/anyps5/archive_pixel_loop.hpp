@@ -1,4 +1,5 @@
 #pragma once
+#include "archive_pixel_float_loop.hpp"
 #include "archive_pixel_predicates.hpp"
 #include <charconv>
 #include <map>
@@ -36,6 +37,70 @@ struct PixelLoop {
         if (x.kind == K::VccLo || x.kind == K::VccHi ||
             (x.kind == K::ScalarRegister && x.reg < 106)) return PixelPredicates::physical(x);
         return none;
+    }
+
+    // Check one candidate interval, from the comparison through the latch.
+    // Caller supplies the reaching seed and must prove single entry. This
+    // does not authorize lowering or validate the resource views.
+    static unsigned float_bound(std::span<const Inst> code, const Inst& seed,
+                                const PixelFloatBound& proof, const ScalarMemory& sm,
+                                std::span<const Read> reads, const PixelRequest& request) {
+        auto check = [](bool ok) { if (!ok) throw ScalarMemory::DataflowError(); };
+        check(code.size() >= 8);
+        const auto& edge = code.back();
+        check(code[1].op == O::SCbranchVccz && code[1].branchTarget == edge.programCounter+4 &&
+              edge.op == O::SBranch && edge.branchTarget == code.front().programCounter);
+        uint64_t pc = code.front().programCounter;
+        for (const auto& i : code) {
+            check(i.programCounter == pc && i.wordCount && i.unsupportedReason.empty());
+            pc += 4*i.wordCount;
+        }
+        const Inst* step = nullptr;
+        unsigned index = 256, weight = 256;
+        bool image = false, drained = false;
+        for (const auto& i : code.subspan(2,code.size()-3)) {
+            if (i.op == O::SWaitcnt) {
+                check(image && !drained && i.rawWords[0] == 0xbf8c3f70u);
+                drained = true;
+                continue;
+            }
+            const unsigned dst = i.destination.reg;
+            check(i.destination.kind == K::VectorRegister && dst < 256);
+            // No intervening consumer, including between the two issues.
+            check(!image || drained);
+            if (weight != 256 && !image) {
+                check(i.op == O::ImageLoad && i.source0.kind == K::VectorRegister &&
+                      !i.imageNsaDwordCount && i.imageAddressComponents == 2 &&
+                      i.source0.reg < 255 && weight != i.source0.reg && weight != i.source0.reg+1 &&
+                      i.imageDimension == ShaderRecompiler::RdnaImageDimension::Dim2D &&
+                      i.dataDwordCount && i.dataDwordCount <= 4 && dst+i.dataDwordCount <= 256);
+                for (auto r : {weight,unsigned(seed.destination.reg)})
+                    check(r < dst || r >= dst+i.dataDwordCount);
+                image = true;
+                continue;
+            }
+            if (dst == seed.destination.reg) {
+                check(!step && !image);
+                step = &i; // maximum verifies the exact in-place add
+                continue;
+            }
+            if (drained) {
+                check(i.op == O::VMacF32);
+            } else if (i.op == O::BufferLoadFormatX) {
+                // Consume the converted index before defining the result.
+                check(index < 256 && i.source0.kind == K::VectorRegister &&
+                      i.source0.reg == index && i.idxen && !i.offen && i.dataDwordCount == 1);
+                weight = dst;
+            } else if (i.op == O::VCvtU32F32) {
+                check(index == 256);
+                index = dst;
+            } else {
+                check(dst != index && (i.op == O::VMinF32 || i.op == O::VMaxF32 ||
+                      i.op == O::VAddF32 || i.op == O::VCvtI32F32));
+            }
+        }
+        check(step && drained);
+        return proof.maximum(seed,code.front(),*step,sm,reads,request);
     }
 
     bool match(const ShaderRecompiler::RdnaProgram& program, unsigned start, unsigned end,
