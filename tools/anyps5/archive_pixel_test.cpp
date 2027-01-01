@@ -820,6 +820,84 @@ static void carried_intersection() {
         check(source.contains("join116_0_100 = p100 ? r112 : mask24v0;"));
         check(source.contains("join116_0 = mask24Kept ? join116_0_100 : mask24v0;"));
     }
+    // Reuse the restored whole-quad pair for a second split. The retained
+    // write replaces v0 only on the matching lanes. Both arms alias v0.
+    auto neq = retained;
+    neq[28] = 0x7e0002ff;
+    neq.insert(neq.begin()+29,0);
+    ++neq[26];
+    neq.insert(neq.begin()+31,{0x7c3a0080,0xbf880001,0x7e000285,
+                               0x8afe7e0a,0xbf880001,0x7e000289,0xbefe040a});
+    for (unsigned width : {32u,64u}) for (uint32_t bits :
+         {0u,0x80000000u,0x3f800000u,0xc0000000u,0x7f800000u,0xff800000u,0x7fc12345u,0xffc12345u}) {
+        neq[29] = bits;
+        const auto program = RdnaInstructionDecoder{}.Decode(neq);
+        auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(program,pc); };
+        check(at(124) && at(124)->op == RdnaOpcode::VCmpxNeqF32 && at(124)->source0.value == 0 &&
+              at(124)->source1.reg == 0 && at(128)->branchTarget == 136 && at(140)->branchTarget == 148);
+        PixelRequest request;
+        request.formats = 9;
+        request.wave_size = width;
+        const auto source = pixel_msl(program,request).source;
+        check(source.contains("join120_0_100 = p100 ? r112 : mask24v0;") &&
+              source.contains("join120_0 = mask24Kept ? join120_0_100 : mask24v0;") &&
+              source.contains("bool p124 = rdna_compare(0u, join120_0, 13u);") &&
+              source.contains("join148_0 = !p124 ? r144 : r132;"));
+
+        // Form both EXEC masks from the decoded condition bits. Compare
+        // with native IEEE inequality, retaining helper results until the
+        // original coverage mask is restored. Include helper-only matches.
+        const uint64_t wave = ~0ull >> (64-width);
+        for (uint64_t covered : {0ull,1ull,0x5555555555555555ull,~0ull}) {
+            covered &= wave;
+            uint64_t quad = 0, first = 0, expected = 0;
+            for (unsigned lane = 0; lane < width; ++lane) {
+                const auto bit = 1ull << lane;
+                if (!(covered & (15ull << (lane & ~3u)))) continue;
+                quad |= bit;
+                const auto value = lane % 4 == 0 ? 0u : at(112)->source0.value;
+                const auto magnitude = value & 0x7fffffffu;
+                const auto relation = magnitude > 0x7f800000u ? 8u : !magnitude ? 2u : value >> 31 ? 4u : 1u;
+                if (at(124)->opcodeId & relation) first |= bit;
+                if (lane % 4 && std::bit_cast<float>(bits) != 0.f) expected |= bit;
+            }
+            const auto second = quad & ~first;
+            check(first == expected && (first | second) == quad);
+            for (unsigned lane = 0; lane < width; ++lane) {
+                const auto bit = 1ull << lane;
+                const auto result = first & bit ? at(132)->source0.value :
+                                    second & bit ? at(144)->source0.value : 0u;
+                check(result == (!(quad & bit) ? 0u : expected & bit ? 5u : 9u));
+            }
+            check(((first | second) & covered) == covered);
+        }
+    }
+    for (auto [index,word] : std::initializer_list<std::pair<unsigned,uint32_t>>{
+             {31,0x7c3a0081}, {31,0x7c3a0100}, {31,0x7c3a0480}, // nonzero, vector lhs, missing VGPR
+             {32,0xbf880002}, {32,0xbf890001}, {34,0x8afe7e08}, // wrong edge or coverage pair
+             {35,0xbf880002}, {37,0xbefe0408}, {37,0xbf800000},
+             {33,0xbe8a0380}, {33,0xbe8b0380}, {36,0xbe8a0380}, {36,0xbe8b0380}}) {
+        code = neq;
+        code[index] = word;
+        reject(code,9);
+    }
+    code = neq;
+    code[38] = 0xbefe040a; // quad restore cannot replace the original coverage restore
+    reject(code,9);
+    code = neq;
+    code[32] += 2;
+    code.insert(code.begin()+33,{0xf4200b00,0xfa000010}); // scalar issue on an unresolved edge
+    reject(code,9);
+    code = neq;
+    code[28] = 0x7e1002ff;
+    code[31] = 0x7c3a1080; // v8 has no definition on the retained bypass
+    reject(code,9);
+    code = neq;
+    code.insert(code.begin()+31,0xbf800000); // no longer adjacent to the join
+    reject(code,9);
+    code = neq;
+    code.insert(code.begin()+6,{0xf4200b00,0xfa000010});
+    reject(code,9); // outstanding scalar read
     // Capture sqrt in a different VGPR before overwriting the latest
     // definition in place. Only the selected lanes may expose the result.
     auto rsq = retained;

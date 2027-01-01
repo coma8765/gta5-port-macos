@@ -132,7 +132,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     std::vector<PixelLoop> retained_loops;
     std::bitset<256> retained_writes;
     std::string retained_vcc;
-    unsigned retained_compare = 0, retained_reg = 0, retained_end = 0;
+    unsigned retained_compare = 0, retained_reg = 0, retained_end = 0, retained_pair = pred.none;
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         uniform_prefix = uniform_prefix && pred.preserves_uniformity(i);
@@ -756,6 +756,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     // A full wait immediately after the restore drains both
                     // paths before any consumer can observe a local read.
                     if (region.full_wait_after_restore) inputs.wait(0);
+                    if (pc == retained_end) retained_pair = region.restore;
                     pred.join(pc,inputs,body,require);
                     if (pc != image_restore) break;
                     image_restore = 0;
@@ -1104,6 +1105,18 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     exec_comparison(i,read,pred.compare_float,require) + ")");
                 pred.enter(bit,pc,retained_end,pred.none,inputs,require);
                 skip_until = pc+8;
+                break;
+            }
+            if (i.op == O::VCmpxNeqF32 && pred.copies.empty()) {
+                // The immediately preceding join restored the complete quad.
+                // Protect its snapshot across both arms, leaving the original
+                // coverage save untouched. Lower both EXECZs normally.
+                require(retained_end && pc == retained_end+4 && !pred.guarded() && !outer && !pending &&
+                        retained_pair != saved && retained_pair <= 100 && !image_restore);
+                PixelMaskLoop::check_complement(program,i,retained_pair,require);
+                require(!inputs.regs[i.source1.reg].empty());
+                const auto bit = define("bool",exec_comparison(i,read,pred.compare_float,require));
+                pred.enter(bit,pc,0,retained_pair,inputs,require);
                 break;
             }
             if (pred.copies.empty()) {

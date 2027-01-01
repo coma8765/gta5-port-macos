@@ -256,6 +256,30 @@ struct PixelMaskLoop {
         }
     }
 
+    // EXECZ must land on saved_quad & ~EXEC. The complementary path
+    // in turn skips only to an exact restore of that same snapshot.
+    static void check_complement(const Program& program, const Inst& i, unsigned pair, auto require) {
+        using ShaderRecompiler::FindInstructionAtProgramCounter;
+        require(i.family == F::VOPC && i.wordCount == 1 && i.opcodeId == 0x1d &&
+                i.destination.kind == K::ExecLo && i.source0.kind == K::IntegerInlineConstant &&
+                !i.source0.value && i.source1.kind == K::VectorRegister && i.source1.reg < 256 &&
+                i.rawWords[0] == (0x7c3a0080u | (unsigned(i.source1.reg) << 9)));
+        auto target = [&](unsigned pc) {
+            const auto* branch = FindInstructionAtProgramCounter(program,pc);
+            require(branch && branch->op == O::SCbranchExecz && branch->family == F::SOPP &&
+                    branch->wordCount == 1 && branch->unsupportedReason.empty() &&
+                    (branch->rawWords[0] >> 16) == 0xbf88 && branch->branchTarget > pc+4 &&
+                    branch->branchTarget == pc+4+4*int16_t(branch->rawWords[0]));
+            const auto* dest = FindInstructionAtProgramCounter(program,branch->branchTarget);
+            require(dest && dest->wordCount == 1 && dest->unsupportedReason.empty());
+            return dest;
+        };
+        const auto* other = target(i.programCounter+4);
+        require(other->op == O::SAndn2B64 && other->rawWords[0] == (0x8afe7e00u | pair));
+        const auto* restore = target(other->programCounter+4);
+        require(restore->op == O::SMovB64 && restore->rawWords[0] == (0xbefe0400u | pair));
+    }
+
     static bool retained_rsq(const Inst& i) {
         const auto r = i.source0.reg;
         return i.op == O::VRsqF32 && i.family == F::VOP1 && i.wordCount == 1 &&
