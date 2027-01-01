@@ -252,6 +252,23 @@ constexpr int state1 = 0;
         # Compare the independent accumulators into a replacement pair.
         # On zero trips the initial values decide the vote.
         vote = [*sdwa(4, 0, 1, 0x06060000, 6), 0xbeea0406, ZERO, 0xbf860001]
+        # A direct prefix is bound independently of the vote. Only the
+        # selected indices may be touched, even on either zero-trip edge.
+        grid_checks += """
+struct CheckedWords {
+    uint first, second;
+    constexpr uint operator[](uint index) const {
+        if (index != first && index != second) throw "skipped read";
+        return 100 + index;
+    }
+};
+"""
+        prefix = [0xf4200786, 0xfa000008, 0xbf8cc07f]
+        first = [0xbf860003, 0xf4200706, 0xfa000004, 0xbf820002, 0xf4200706, 0xfa000008]
+        second = [0xbf860003, 0xf4201a86, 0xfa00000c, 0xbf820002, 0xf4201a86, 0xfa000010]
+        extend = [0xf4200786, 0xfa000014, 0xbf8cc07f]
+        choose = [*grid, *prefix, *vote[:-1], *first, 0x87ea067e, *second]
+        drain = [0xbf8cc07f]
         for x0, y0, x1, y1 in ((2, 0, 3, 1), (2, 1, 2, 5), (1, 3, 4, 3), (3, 2, 1, 0),
                                (0, 0, 1, 1), (2, 1, 5, 6), (0xffffffff, 0, 1, 1)):
             loads, samples = 1, 2
@@ -265,6 +282,39 @@ constexpr int state1 = 0;
                 grid_checks += expect(grid + suffix, bits, data, loops=2)
             grid_checks += expect([*grid, *vote, 0x7e000281], int(loads > samples), data, loops=2)
             grid_checks += expect([*grid, 0x7e000218], max(x0, x1), data, loops=2)
+            index = 1 if loads > samples else 2
+            checked = data + f" CheckedWords b12{{{index}, {index+2}}};"
+            for move, value in ((0x7e00021c, index), (0x7e00026a, index+2)):
+                grid_checks += expect([*choose, *drain, *extend, move], 100+value, checked, loops=2)
+        # Isolate wait failures with a sufficient prefix, then remove
+        # only the later range extension while retaining the full wait.
+        single = [*grid, *prefix, *vote[:-1], *first]
+        self.probe([*single, *drain, 0x7e00021c, pixel.FULL, 0])
+        # Saving EXEC alone does not narrow it. Keep its pair protected.
+        self.probe([0xbea0047e, *single, *drain, restore(32), 0x7e00021c, pixel.FULL, 0])
+        alias = first.copy()
+        alias[1] = alias[4] = 0xf4200806
+        self.probe([0xbea0047e, *grid, *prefix, *vote[:-1], *alias, *drain,
+                    restore(32), 0x7e00021c, pixel.FULL, 0], reject="at byte")
+        for suffix in ([], [0xbf8cc17f], [0x879c067e, *drain]):
+            self.probe([*single, *suffix, 0x7e00021c, pixel.FULL, 0], reject="at byte")
+        self.probe([*choose, *drain, 0x7e00021c, pixel.FULL, 0], reject="at byte")
+        self.probe([*grid, *vote[:-1], *first, *drain, 0x7e00021c, pixel.FULL, 0],
+                   reject="unproven pixel scalar read path")
+        self.probe([*grid, *prefix, *scalar(12, 0), *vote[:-1], *first, *drain,
+                    0x7e00021c, pixel.FULL, 0], reject="unproven pixel scalar read path")
+        for pos, word in ((1, 0xf4200746), (2, 0xfa000005), (3, 0xbf820001),
+                          (4, 0xf4200704), (5, 0xfa000010)):
+            bad = first.copy()
+            bad[pos] = word
+            self.probe([*grid, *prefix, *vote[:-1], *bad, *drain, 0x7e00021c,
+                        pixel.FULL, 0], reject="at byte")
+        # Identical raw descriptor loads still lead to distinct exact
+        # child spans. Neither arm authorizes binding the skipped child.
+        raw = [0xf4080706, 0xfa000000, *drain, 0xf420078e]
+        self.probe([*grid, *vote[:-1], 0xbf860006, *raw, 0xfa000004, 0xbf820005,
+                    *raw, 0xfa000008, *drain, 0x7e00021e, pixel.FULL, 0],
+                   reject="unproven pixel scalar read path")
         subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
                        input=grid_checks, text=True, check=True)
         # A varying seed survives both empty paths and can change a vote
