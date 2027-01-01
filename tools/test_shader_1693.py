@@ -1,6 +1,7 @@
 """Generated vertex source checks. Run with --probe PATH_TO_SHADER_PROBE."""
 import argparse
 from itertools import permutations
+import math
 import re
 from pathlib import Path
 import struct
@@ -161,9 +162,67 @@ int main() {
     inspect([mul, flags], reject="missing vertex user register s8")
     inspect([0x100A0CF9, flags], users=(0,), reject="VMulF32")  # undefined v6
     # Partial writes, unused policy, clamp, scaling, subwords, extension,
-    # extra signs/ABS, reserved bits and changes of register bank.
-    for bit in (9, 11, 13, 14, 15, 17, 19, 20, 21, 22, 23, 25, 27, 28, 30, 31):
+    # extra signs/ABS, reserved bits and scalar second operand. Clearing
+    # bit 23 selects v8 instead of s8, covered by check_vector_sdwa.
+    for bit in (9, 11, 13, 14, 15, 17, 19, 20, 21, 22, 25, 27, 28, 30, 31):
         inspect([mul, flags ^ (1 << bit)], users=(0,), reject="VMulF32")
+
+
+def check_vector_sdwa(inspect):
+    # v8 (inst) and v5 (id). Overwrite either input and read the new value.
+    values = (0, 0x80000000, 0xC0000000, 0x3FC00000, 0x7F800000, 0xFF800000, 0xFFC12345)
+
+    def fp(bits):
+        return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+    code = """
+#include <bit>
+#include <cmath>
+using uint = unsigned;
+using std::abs;
+template<class T, class U> T as_type(U x) { return std::bit_cast<T>(x); }
+int main() {
+"""
+    for name, op, flags, formula, reference in (
+        ("VAddF32", 0x06000AF9, 0x16160608, "-as_type<float>(inst) + -as_type<float>(id)",
+         lambda a, b: fp(a ^ 0x80000000) + fp(b ^ 0x80000000)),
+        ("VMulF32", 0x10000AF9, 0x26060608, "as_type<float>(inst) * abs(as_type<float>(id))",
+         lambda a, b: fp(a) * fp(b & 0x7FFFFFFF)),
+    ):
+        word = op | 5 << 17
+        out = inspect([word, flags, 0x7E0C0305])
+        expr = re.search(r"uint r0 = (.*?);", out)[1]
+        assert expr == f"as_type<uint>({formula})" and "uint r1 = r0;" in out
+        alias = inspect([op | 8 << 17, flags, 0x7E0C0308])
+        assert f"uint r0 = {expr};" in alias and "uint r1 = r0;" in alias
+
+        # Execute the emitted expression against sign-bit operations followed
+        # by Python arithmetic. Compare zero signs exactly and NaNs by class.
+        for a in values:
+            for b in values:
+                expected = reference(a, b)
+                bits = struct.unpack("<I", struct.pack("<f", expected))[0]
+                check = "std::isnan(as_type<float>(r))" if math.isnan(expected) else f"r == {bits}u"
+                code += f"{{ uint inst = {a}u, id = {b}u, r = {expr}; if (!({check})) return 1; }}\n"
+
+        # Undefined v6 on either side, or a defined scalar s8 on the right.
+        inspect([word, (flags & ~255) | 6], reject=name)
+        inspect([(word & ~(255 << 9)) | 6 << 9, flags], reject=name)
+        inspect([(word & ~(255 << 9)) | 8 << 9, flags | 1 << 31], users=(1,), reject=name)
+        # Reject partial writes, unused policy, scaling, clamp, subwords,
+        # extension, reserved bits and unsupported source modifiers.
+        for bit in (9, 11, 13, 14, 15, 17, 19, 20, 21, 22, 25, 27, 28, 30, 31):
+            inspect([word, flags ^ (1 << bit)], reject=name)
+        if name == "VAddF32":
+            for bit in (23, 29):
+                inspect([word, flags ^ (1 << bit)], users=(1,), reject=name)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "vector_sdwa"
+        compiler = ["xcrun", "--sdk", "macosx", "c++"] if sys.platform == "darwin" else ["c++"]
+        subprocess.run([*compiler, "-std=c++20", "-x", "c++", "-", "-o", exe],
+                       input=code + "}", text=True, check=True)
+        subprocess.run([exe], check=True)
 
 
 def check_indexed_xy(inspect):
@@ -238,6 +297,7 @@ def main():
         check_neq(inspect)
         check_median(inspect)
         check_multiply(inspect)
+        check_vector_sdwa(inspect)
         getpc = 0xBE801F00
         addc = sop(0x82000000, 1, 128, 1)
         select = sop(0x85000000, 2, 129, 128)
