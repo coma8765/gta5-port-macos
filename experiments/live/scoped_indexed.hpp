@@ -60,6 +60,21 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
             throw std::runtime_error("mismatched_indexed_inventory");
     }
     const auto& plan = mixed ? mixed->plan : selection;
+    if (plan.child_primitive) {
+        // The compiler has only an immutable projection. The live executor
+        // also requires a unique registration with unchanged owned bytes.
+        const auto pair = *plan.child_primitive;
+        std::vector<uint8_t> header;
+        const auto program = shaders.verified_program(engine.memory(),pair,owned,nullptr,&header);
+        const auto entry = (uint64_t(pair[3]) << 40) | (uint64_t(pair[1]) << 8);
+        if (!program || program->record.type != 2 || program->record.code != entry ||
+            !std::ranges::equal(scoped_input(capture,program->record.header,header.size()),header))
+            throw std::runtime_error("unverified_indexed_child");
+        std::vector<uint8_t> code(program->sizes.code);
+        if (engine.memory().read(entry,code) != cpu::CopyResult::ok ||
+            !std::ranges::equal(scoped_input(capture,entry,code.size()),code))
+            throw std::runtime_error("changed_indexed_child");
+    }
     ScopedIndexedWork work;
     if (!plan.offscreen_draw) {
         auto verify = [&](auto pair) { return shaders.verified_program(engine.memory(),pair,owned); };

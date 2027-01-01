@@ -9,6 +9,7 @@
 #include "scoped_feedback_layout.hpp"
 #include "scoped_graphics_sync.hpp"
 #include "scoped_indirect.hpp"
+#include "scoped_indexed_child.hpp"
 #include "scoped_resources.hpp"
 #include "scoped_sync.hpp"
 #include "scoped_write_set.hpp"
@@ -31,6 +32,8 @@ struct ScopedIndexedPlan {
     std::vector<SyncStep> effects;
     ScopedSyncResult sync;
     std::vector<size_t> buffer_continuations; // Grids sharing a final partial flush and acquire.
+
+    std::optional<services::Shader::ProgramPair> child_primitive;
 
     // Without a display wait all independent draws count toward the prefix.
     // A larger resource inventory does not imply a display suffix.
@@ -601,8 +604,18 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 if (inventory)
                     require(inventory->operands().contains({predicate,8,IndexedOperand::Source::mapping}));
                 const auto it = std::ranges::find(memory, predicate, &gpu::Snapshot::address);
-                require(it != memory.end() && it->data.size() == 8 &&
-                        std::ranges::all_of(it->data, [](auto b) { return b == 0; }));
+                require(it != memory.end() && it->data.size() == 8);
+                if (std::ranges::any_of(it->data, [](auto b) { return b != 0; })) {
+                    require(!plan.child_primitive && !plan.handle && !plan.draws.empty() && !plan.offscreen_draw);
+                    const auto child = decode("unsupported_scoped_child_draw", [&] {
+                        return indexed_child(capture,jump,inventory);
+                    });
+                    require(child.instances <= indices_left / 3);
+                    indices_left -= 3ull * child.instances;
+                    index.instances = child.instances;
+                    plan.child_primitive = services::Shader::ProgramPair{
+                        0xc8,child.shader.at(0xc8),0xc9,child.shader.at(0xc9)};
+                }
             }
             at += 12;
             continue;
