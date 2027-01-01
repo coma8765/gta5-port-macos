@@ -339,12 +339,46 @@ void library_checks() {
     check(!mixed.compatible(), "callback beyond image");
     records[2].offset = 0;
     Dispatcher fallback(std::make_shared<Program>(mixed));
+    using Status = CallbackProof::Status;
+    const CallbackTarget sort{other, 4096, pc, Kind::qsort};
+    check(fallback.callback(memory, sort).status == Status::no_owner, "unadmitted proof");
     check(fallback.admit(memory) && !fallback.lookup(checked_base), "checked-only library");
+    check(fallback.callback(memory, sort).unsigned_key == 2, "missing admitted proof");
+    check(fallback.callback(memory, {other, 4096, pc+1, Kind::qsort}).status == Status::absent,
+          "changed argument retained proof");
+    check(fallback.callback(memory, {other, 4096, pc, Kind::atexit}).status == Status::wrong_abi,
+          "wrong callback ABI");
+    check(fallback.callback(memory, {other, 4095, pc, Kind::qsort}).status == Status::wrong_image &&
+          fallback.callback(memory, {other, 4096, checked_base, Kind::qsort}).status == Status::wrong_image,
+          "foreign image retained proof");
+    check(fallback.callback(memory, {checked_base, 2, checked_base, Kind::atexit}).status == Status::unsupported,
+          "unproved library callback");
+    // A fresh session at the same PC, with identical image bytes and no
+    // descriptors, cannot inherit the preceding session's decision.
+    Dispatcher fresh(std::make_shared<Program>(owner));
+    check(fresh.admit(memory) && fresh.callback(memory, sort).status == Status::absent &&
+          fallback.callback(memory, sort).unsigned_key == 2, "proof crossed sessions");
+    auto remap = [&](unsigned flags) {
+        std::array<uint8_t,4096> saved{};
+        std::memcpy(saved.data(), session.extra, saved.size());
+        memory.unmap_module_segment(other, saved.size(), [] {});
+        session.extra = memory.map(other, saved.size(), flags);
+        std::memcpy(session.extra, saved.data(), saved.size());
+    };
+    remap(1);
+    check(fallback.callback(memory, sort).status == Status::stale && fallback.current(memory) &&
+          fallback.callback(memory, sort).unsigned_key == 2, "execute-only readmission");
+    remap(6);
+    check(fallback.callback(memory, sort).status == Status::stale && !fallback.current(memory) &&
+          !fallback.callback(memory, sort).unsigned_key, "writable proof");
+    remap(5);
+    check(fallback.current(memory), "restore callback image");
     watch.observe(memory);
     checked[1] ^= 1;
     memory.bump_text_epoch();
     memory.protect(stack, 4096, 4);
-    check(!fallback.current(memory, watch), "changed checked-only library admitted");
+    check(!fallback.callback(memory, sort).unsigned_key && !fallback.current(memory, watch) &&
+          !fallback.callback(memory, sort).unsigned_key, "changed checked-only library admitted");
 
     auto candidate = owner;
     const Image whole = Dispatcher::linked_programs().back().descriptor.image;

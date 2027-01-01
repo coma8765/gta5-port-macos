@@ -227,6 +227,35 @@ def check(build, fixture, folder):
             assert boundary['retired_submissions'] == boundary['retired_releases'] == 0
         compare(worker, game)
 
+    # Same signed worker, live registers and service history on both paths.
+    # The effectful comparator records every ordered pair in guest memory.
+    for mode in ('sort-proof', 'sort-effects'):
+        game = folder / mode
+        subprocess.run([fixture, game, '3', mode], check=True)
+        worker, _ = prepare(game)
+        states = []
+        for enabled in ('0', '1'):
+            probe = dict(env, PS5_CALLBACK_TIMING='1', PS5_EXPERIMENT_CALLBACK_PROOFS=enabled)
+            p = subprocess.run([worker, game, '--execute-session', '--native-arm64', '--large-mappings',
+                                '--validate-runtime'], env=probe, capture_output=True, text=True, timeout=240)
+            assert p.returncode == 1 and json.loads(p.stdout)['reason'] == 'unresolved_call'
+            report, = [json.loads(line) for line in p.stderr.splitlines()
+                       if line.startswith('{"type":"runtime_validation"')]
+            states.append((json.loads(p.stdout), report))
+            line, = [s for s in p.stderr.splitlines() if s.startswith('CALLBACK_TOTAL phase=startup family=qsort ')]
+            q = {k: int(v) for k, v in (field.split('=') for field in line.split()[3:])}
+            assert q['requests'] == 3 and not q['cancelled'] and not q['unmatched']
+            if mode == 'sort-proof':
+                hits = 3 if enabled == '1' else 0
+                assert q['proof_metadata'] == hits and q['decodes'] == q['proof_runtime'] == 3 - hits
+                assert q['native'] == 3 and not q['invocations']
+            else:
+                assert q['unsupported' if enabled == '1' else 'metadata_off'] == 3
+                assert q['proof_guest'] == q['decodes'] == q['completed'] == 3
+                assert q['invocations'] == q['returns'] == 15
+                assert report['current']['args'][:2] == [0x8D19B, 5]
+        assert states[0] == states[1]
+
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, other = pool.map(prepare, [a, a])
     assert first[0] == other[0] and (first[1] or other[1])

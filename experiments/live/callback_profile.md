@@ -66,3 +66,25 @@ the same Release binary off/on/on/off. Generate workloads with
 `sort-native` and launch with `build/ps5_live DIR --execute-scoped`.
 Both stop intentionally at the generated missing import. Compare terminal
 state, then rank host CPU totals and engine wall totals separately.
+
+## Static qsort proof experiment
+
+Set `PS5_EXPERIMENT_CALLBACK_PROOFS=1` to allow an admitted static owner
+to supply the unsigned key width for one expanded sort. This is off by
+default and independent of timing. The runtime still reads the live text,
+checks its extent and scratch space and commits through the checked sort.
+A miss keeps the runtime proof and guest continuation. A linked entry alone
+never authorizes a direct call.
+
+With timing enabled, count each completed verification once in
+`proof_metadata` (no decode), `proof_runtime` (decoded key) or
+`proof_guest` (no usable key). Trivial sorts, the narrow four-byte service,
+standard policy and failed entry checks do not run this verification.
+Each non-hit has one reason. `invalid_state` means the live checks precluded
+a proof, including insufficient record width for a proven key. Otherwise
+`decodes` counts runtime attempts, partitioned into `metadata_off`,
+`no_owner`, `stale`, `wrong_image`, `absent`, `wrong_abi` and `unsupported`
+(a typed target without a key). A runtime attempt can still decline.
+`verify_wall_ns` is elapsed verification time inside the entry, including
+live guards and lookup. Compare it separately from `entry_cpu_ns`, which
+also covers snapshot, sorting and commit for synchronous entries.

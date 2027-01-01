@@ -2993,6 +2993,12 @@ public:
     bool resident_thread(unsigned thread) const {
         return resident && thread < threads.size() && resident == threads[thread].saved.get();
     }
+#ifdef PS5_ARM_NATIVE_HEADER
+    arm_native::CallbackProof callback(arm_native::CallbackTarget target) const {
+        if (!admitted || !require_admission) return {};
+        return executor->callback(target);
+    }
+#endif
     bool arm_session_active() const {
         return admitted;
     }
@@ -3863,6 +3869,16 @@ std::vector<uint64_t> checkpoint_native(Engine& engine, ps5::checkpoint::Archive
     (void)ar;
 #endif
     throw std::runtime_error("checkpoint_native_owner");
+}
+
+arm_native::CallbackProof native_callback(const Engine& engine, arm_native::CallbackTarget target) {
+#if defined(PS5_ARM_NATIVE_HEADER) && defined(PS5_FEXCORE)
+    if (auto* fex = dynamic_cast<const FexEngine*>(&engine)) return fex->callback(target);
+#else
+    (void)engine;
+    (void)target;
+#endif
+    return {};
 }
 
 void offer_comparison_resume(Engine& engine, unsigned thread, const Registers& r) {
