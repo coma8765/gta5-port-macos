@@ -310,7 +310,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto sleep = clock ? import(6, "1jfXLRVzisc", true) : 0;
     const bool reject = mode == "graphics-reject";
     const bool split = mode == "graphics-split";
-    const bool graphics = mode == "graphics" || reject || split;
+    const bool pixels = mode == "graphics-pixels";
+    const bool graphics = pixels || mode == "graphics" || reject || split;
     const bool multi = mode == "agc-multi", agc_session = graphics || multi;
     const auto allocate = agc_session ? import(5, "B+vc2AO2Zrc", true) : 0;
     const auto reserve = agc_session ? import(6, "7oxv3PPCumo", true) : 0;
@@ -318,7 +319,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto agc_init = agc_session ? bind(8, "23LRUSvYu1M#E#C") : 0;
     const auto shader = graphics ? bind(9, "f3dg2CSgRKY#E#C") : 0;
     const auto submit = graphics ? bind(10, "UglJIZjGssM#F#D") : 0;
-    const bool continuation = reject || split || (graphics && iterations == 2);
+    const bool continuation = pixels || reject || split || (graphics && iterations == 2);
     const auto finish = continuation ? import(11, "onNY9Byn-W8", true) : 0;
     const bool core = mode == "core";
     const bool once_targets = mode == "once-targets";
@@ -1435,6 +1436,19 @@ Elf app(uint32_t iterations, std::string_view mode) {
             emit({0x48,0x83,0xf8,10});
             require_equal();
         }
+        if (pixels) {
+            // Software-render a 2x2 RGBA gradient into fresh direct memory.
+            // Red comes from the joined worker, green from the second release.
+            emit({0x48,0x8b,0x3d}); displacement(packet);
+            emit({0x8b,0x97,0,8,0,0, 0xc1,0xe2,8, 0x09,0xd0}); // eax |= label << 8
+            emit({0x0d,0,0,0,0xff}); // opaque
+            for (unsigned i = 0; i < 4; ++i) {
+                emit({0x89,0x87}); elf.put(pc, 0x900u + 4*i); pc += 4;
+                emit({0x05,0,0,0x20,0}); // advance blue
+            }
+            // Expose both rows through the ordinary validation call record.
+            emit({0x48,0x8b,0xb7,8,9,0,0, 0x48,0x8b,0xbf,0,9,0,0});
+        }
         if (reject) {
             // Preserve the owned label and command range. Only the reserved word is invalid.
             emit({0x48,0x8b,0x3d}); displacement(packet);
@@ -1683,7 +1697,7 @@ int main(int argc, char** argv) try {
         mode != "sort-proof" && mode != "sort-native" && mode != "sort-effects" && mode != "search-proof" && mode != "search-effects" &&
         mode != "search-guards" && mode != "search" && mode != "search-tail" && mode != "kernel-clock" &&
         mode != "core" && mode != "once-targets" && mode != "platform" &&
-        mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "graphics-split" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+        mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-pixels" && mode != "graphics-reject" && mode != "graphics-split" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

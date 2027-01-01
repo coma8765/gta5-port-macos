@@ -84,6 +84,7 @@
 #include <unordered_map>
 
 namespace ps5::runtime::live_profile {
+void renderer_identity(checkpoint::Hash&, const uint8_t*);
 namespace {
 using ServiceTimer = BasicServiceTimer<[] { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }>;
 
@@ -101,7 +102,8 @@ void native_identity(checkpoint::Hash& hash, const Checkpoints& options) {
         if (command->cmd == LC_UUID) {
             const auto& id = reinterpret_cast<const uuid_command*>(command)->uuid;
             hash.string("PS5STATE/5/scoped-abi2/services54-exception-handlers/arm64-checked-fex-v2/x86_64");
-            hash.add(id, sizeof(id));
+            if (options.renderer_compatible) renderer_identity(hash, id);
+            else hash.add(id, sizeof(id));
             hash.scalar(options.automatic_direct);
             hash.scalar(options.automatic_allocations);
             hash.scalar(options.expanded_shader_registry());
@@ -2323,6 +2325,9 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         if (!image || !libc) throw std::runtime_error("missing_scoped_module");
         services::NativeObjects objects(*libc, object_base);
         const auto indexed_tools = indexed_live_tools(options.window_exporter, options.window_store);
+        if (options.renderer_compatible && (host || indexed_tools || options.stop_after_checkpoint ||
+                                            !options.native_checkpoint))
+            throw std::runtime_error("checkpoint_renderer_proof");
         checkpoint::Hash hash;
         auto module = [&](std::string_view name, const auto& data) {
             if (options.native_checkpoint && data) {

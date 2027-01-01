@@ -6,6 +6,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
 #include "window.hpp"
+#include "renderer_build.hpp"
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -120,6 +121,8 @@ struct Presenter final : Window, std::enable_shared_from_this<Presenter> {
         pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         auto command = [queue commandBuffer];
+        if (const auto* build = renderer_build())
+            command.label = build->label() == "Scanout" ? @"Scanout" : @"Present";
         auto render = [command renderCommandEncoderWithDescriptor:pass];
         if (!render) { ++failed; return false; }
         const uint32_t dims[]{frame.width, frame.height, uint32_t(drawable.texture.width), uint32_t(drawable.texture.height)};
