@@ -29,7 +29,7 @@ struct VectorMemory : ReadQueue {
     // Key facts by immutable emitted value. Reusing a VGPR, merging
     // different definitions or entering a loop with a carried value
     // produces a different name and cannot inherit a proof.
-    std::unordered_set<std::string> aligned_64, zero_offsets;
+    std::unordered_set<std::string> aligned_64, zero_offsets, vertex_bytes;
 
     struct Split {
         ReadQueue entry;
@@ -65,15 +65,26 @@ struct VectorMemory : ReadQueue {
         throw std::runtime_error(std::string(reason) + " at byte " + std::to_string(i.programCounter));
     }
 
-    // Snapshot uploads cannot establish ownership or order side effects.
-    // A VM read wait is insufficient even when the result is discarded.
-    static void reject_write(const ShaderRecompiler::RdnaInstruction& i) {
+    // An empty EXEC suppresses vector stores and the atomic return even
+    // without a branch. Admit only index-only buffer ops with zero offset
+    // and a full, unmodified 2D image store. No snapshot can authorize
+    // even one active writer, including a non-returning atomic.
+    static bool masked_write(const ShaderRecompiler::RdnaInstruction& i, bool empty_exec) {
         using enum ShaderRecompiler::RdnaOpcode;
+        const auto first = i.rawWords[0], second = i.rawWords[1];
+        const bool suppressed = empty_exec && i.wordCount == 2 && i.unsupportedReason.empty();
+        const bool indexed = suppressed && (second & 0xffe00000u) == 0x80000000u;
         switch (i.op) {
-        case BufferAtomicAdd: unsupported(i,"unproven writable buffer and atomic ordering");
-        case BufferStoreFormatX: unsupported(i,"unproven writable formatted buffer and store ordering");
-        case ImageStore: unsupported(i,"unproven writable image and store ordering");
-        default: break;
+        case BufferAtomicAdd:
+            if (indexed && (first == 0xe0c82000u || first == 0xe0c86000u)) return true;
+            unsupported(i,"unproven writable buffer and atomic ordering");
+        case BufferStoreFormatX:
+            if (indexed && first == 0xe0102000u) return true;
+            unsupported(i,"unproven writable formatted buffer and store ordering");
+        case ImageStore:
+            if (suppressed && first == 0xf0200f08u && !(second >> 21)) return true;
+            unsupported(i,"unproven writable image and store ordering");
+        default: return false;
         }
     }
 
@@ -197,13 +208,22 @@ struct VectorMemory : ReadQueue {
                      const std::string& active = {}) {
         using namespace ShaderRecompiler;
         const auto count = i.dataDwordCount, dst = i.destination.reg;
-        // Index only. Bind any proven scalar offset against the current snapshot.
+        // Bind any proven scalar offset against the current snapshot.
         require(i.wordCount == 2 && count && count <= 4 && dst+count <= pending.size());
         TypedFormat typed = TypedFormat::none;
         const bool wide = i.op == RdnaOpcode::TbufferLoadFormatXy ||
                           i.op == RdnaOpcode::TbufferLoadFormatXyz ||
                           i.op == RdnaOpcode::TbufferLoadFormatXyzw;
-        if (i.op == RdnaOpcode::TbufferLoadFormatX) {
+        const bool bytes = wide && i.offen && !i.idxen;
+        if (bytes) {
+            if (!vertex_bytes.contains(get(i.source0.reg)))
+                unsupported(i,"unproven typed buffer byte offset");
+            require(i.family == RdnaInstructionFamily::MTBUF &&
+                    i.op == RdnaOpcode::TbufferLoadFormatXy && count == 2 &&
+                    (i.rawWords[0] & 0xfffff003u) == 0xea011000u &&
+                    (i.rawWords[1] & 0xffe00000u) == 0x80000000u);
+            typed = TypedFormat::float_xy;
+        } else if (i.op == RdnaOpcode::TbufferLoadFormatX) {
             typed = TypedFormat::float_x;
             // RDNA 2 MTBUF format 22 (32_FLOAT). Preserve the float bits.
             // One aligned word with IDXEN, no SOFFSET, cache flags or TFE.
@@ -246,7 +266,8 @@ struct VectorMemory : ReadQueue {
                 unsupported(i,vcc ? "unproven formatted buffer VCC offset" : "unproven formatted buffer scalar offset");
             }
         }
-        const auto source = formatted ? sm.composed(i.source1.reg) : sm.reference(i.source1.reg,4);
+        const auto source = bytes ? sm.program_xy(i.source1.reg) :
+                            formatted ? sm.composed(i.source1.reg) : sm.reference(i.source1.reg,4);
         auto it = std::ranges::find_if(out.buffers,[&](const auto& b) {
             return b.descriptor == source && b.base_offset == offset && b.typed == typed;
         });
@@ -266,13 +287,18 @@ struct VectorMemory : ReadQueue {
         const auto shape = "shape" + id;
         const auto name = "word" + std::to_string(i.programCounter) + "_";
         issue(require);
-        const auto enabled = active.empty() ? "" : "(" + active + ") && ";
+        // For OFFEN, shape.y is bytes. The binder proves the subtraction
+        // safe for every load in this view, including the largest immediate.
+        const auto enabled = bytes ?
+            index + " <= " + shape + ".y - " + std::to_string(i.memoryOffset+8) + "u" :
+            (active.empty() ? "" : "(" + active + ") && ") + index + " < " + shape + ".y";
+        const auto first = bytes ? "(" + index + " >> 2u)" : index + " * " + shape + ".x";
         // Evaluate the index before writing a possibly overlapping VDATA.
         // The binder proves stride, in-record extent and 32-bit arithmetic.
         for (unsigned n = 0; n < count; ++n) {
             const auto word = name + std::to_string(n);
-            body += "    uint " + word + " = " + enabled + index + " < " + shape + ".y ? data" + id +
-                    "[" + index + " * " + shape + ".x + " + std::to_string(i.memoryOffset/4+n) +
+            body += "    uint " + word + " = " + enabled + " ? data" + id +
+                    "[" + first + " + " + std::to_string(i.memoryOffset/4+n) +
                     "u] : 0u;\n";
             put(dst+n,word);
             pending[dst+n] = issued;

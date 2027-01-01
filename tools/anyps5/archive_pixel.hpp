@@ -9,7 +9,7 @@
 #include "archive_exec_compare.hpp"
 #include "archive_exec_suffix.hpp"
 #include "archive_alu.hpp"
-#include "archive_smem.hpp"
+#include "archive_relative.hpp"
 #include "archive_program.hpp"
 #include "archive_pixel_exec_spill.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
@@ -116,6 +116,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                !op.opSel && !op.opSelHi && !op.negateHi &&
                (!op.omod || (fp_dest && (op.explicitSdwaDst || scale) && op.omod <= 3));
     };
+    RelativeSource relative;
     const auto back_edges = PixelLoop::edges(program);
     std::optional<PixelLoop> loop, outer, row;
     for (const auto& i : program.instructions) try {
@@ -158,7 +159,13 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                (pred.regions.back().restore == pred.none || pred.regions.back().outer_restore))
             pred.join(pc,inputs,body,require);
         coverage.check_live(i,pred,wqm,require);
-        inputs.reject_write(i);
+        // A straight-line saved EXEC differs from activity(), which
+        // tracks scalar branch bypasses. Keep queue and restore checks.
+        const bool empty_exec = !wqm && !loop && !outer && !pred.expanding &&
+            pred.regions.size() == 1 && pred.regions.front().restore != pred.none &&
+            !pred.regions.front().target && pred.regions.front().condition == "false" &&
+            inputs.issued == inputs.retired;
+        const bool masked_write = inputs.masked_write(i,empty_exec);
         // On an unconditional edge directly to a full VM wait, no
         // instruction can consume a local result before that drain. Apply
         // it to this arm only, before guard() restores the incoming queue.
@@ -178,7 +185,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require(pc < r.target || (&r == &pred.regions.back() && pc == r.target &&
                         (i.op == O::SMovB64 || i.op == O::SAndn2B64)));
             }
-            require(i.family != F::MUBUF && i.family != F::EXP &&
+            require((masked_write || i.family != F::MUBUF) && i.family != F::EXP &&
                     i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32);
             // No other control edge or scalar effect may change this mask.
             // SMEM still goes through the wave-activity check below.
@@ -191,6 +198,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         i.op == O::VInterpP1F32 || i.op == O::VInterpP2F32 ||
                         (i.op == O::SMovB64 && i.destination.kind == K::ExecLo &&
                          pc < pred.regions.back().target));
+        }
+        if (masked_write) {
+            pc += 4*i.wordCount;
+            continue;
         }
         if (row && pc == row->entry) {
             require(outer && !loop && inputs.issued == inputs.retired);
@@ -367,8 +378,14 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 save(read(i.source0));
                 break;
             }
-            require(!pred.guarded() && (i.rawWords[0] >> 8) == 0xbefc03 && result.m0 == 128 &&
-                    i.source0.kind == K::ScalarRegister && sm.interpolation_input(i.source0.reg));
+            require(!pred.guarded() && (i.rawWords[0] >> 8) == 0xbefc03 && result.m0 == 128);
+            if (i.source0.kind != K::ScalarRegister || !sm.interpolation_input(i.source0.reg)) {
+                require(!loop && !outer);
+                relative.set(i,sm,read,require);
+                break;
+            }
+            require(!relative.unused);
+            relative = {}; // interpolation replaces any earlier index
             sm.descriptor_boundary(i.source0.reg);
             result.m0 = i.source0.reg;
             break;
@@ -555,6 +572,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     break;
                 }
                 const auto survives = "!(" + rejected.bit + ")";
+                if (wqm && !loop && !outer) coverage.filter_wave(rejected);
+                else coverage.wave = PixelPredicates::Activity::unresolved;
                 if (coverage.second_quad_filter) {
                     require(!loop);
                     coverage.keep = define("bool",coverage.keep + " && " + survives);
@@ -565,6 +584,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 if (wqm) saved = dst; // protect the filtered pair until restore
                 pred.scc = "true"; // the surviving arm was entered on SCC1
                 skip_until = pc+12;
+                if (!pending && inputs.issued == inputs.retired)
+                    skip_until = coverage.live_start(program,skip_until);
                 break;
             }
             const auto a = pred.mask(i.source0,require), b = pred.mask(i.source1,require);
@@ -1033,6 +1054,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             emit_bits("(" + masks[predicate].bit + ") ? " + selected(i.source1) + " : " + selected(i.source0));
             break;
         }
+        case O::VMovrelsB32:
+            require(!loop && !outer);
+            emit_bits(relative.select(i,[&](unsigned n) { return inputs.get(n,require); },require));
+            break;
         case O::VReadfirstlaneB32: {
             require(i.family == F::VOP1 && i.wordCount == 1 && i.source0.kind == K::VectorRegister);
             const auto x = read(i.source0);
@@ -1375,6 +1400,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             exports.emit(i,request,inputs.packed,result,body,read);
             break;
         case O::SEndpgm:
+            require(!relative.unused);
             require(!coverage.empty || pc+4 == coverage.empty);
             exports.finish(request,pc);
             require(i.rawWords[0] == 0xbf810000u);

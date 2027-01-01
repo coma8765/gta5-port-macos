@@ -148,7 +148,7 @@ static void check_pixel_writes() {
             };
             return pixel_msl(RdnaInstructionDecoder{}.Decode(code));
         };
-        // Only a proven empty EXEC with a branch may skip the operation.
+        // An EXECZ bypass does not even issue the instruction.
         const auto skipped = translate(0xbe8c2480,128);
         if (!skipped.buffers.empty() || !skipped.samples.empty())
             throw std::runtime_error("bound a skipped write");
@@ -172,9 +172,62 @@ static void check_pixel_writes() {
     check(0xf0200f08,0x00180004,"unproven writable image and store ordering");
 }
 
+static void check_masked_writes() {
+    using namespace archive_graphics;
+    using ps5::gpu::Word;
+    // No EXECZ branch. v0 is both the exported payload and atomic
+    // destination. An empty mask must leave its reaching definition intact.
+    auto translate = [](Word mask, Word op, Word operands, Word restore = 0xbefe040c) {
+        const Word code[]{
+            0x7e000281,0x7e020282,0x7e040283,0x7e060284,
+            0x7e080280,0x7e0a0280,0x7d840480,
+            mask,op,operands,restore,0xf800180f,0x03020100,0xbf810000
+        };
+        return pixel_msl(RdnaInstructionDecoder{}.Decode(code));
+    };
+    auto reject = [&](Word mask, Word op, Word operands, Word restore = 0xbefe040c) {
+        try { (void)translate(mask,op,operands,restore); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted unproven straight-line write");
+    };
+    constexpr Word empty = 0xbe8c2480;
+    const auto reference = translate(empty,0xbf800000,0xbf800000);
+    auto check = [&](Word op, Word operands) {
+        const auto stage = translate(empty,op,operands);
+        if (stage.source != reference.source || !stage.buffers.empty() ||
+            !stage.samples.empty() || !stage.reads.empty() || stage.user_words)
+            throw std::runtime_error("masked write changed the pixel stage");
+        reject(0xbe8c247e,op,operands); // incoming EXEC
+        reject(0xbe8c246a,op,operands); // VCC
+        reject(empty,op,operands,0xbefe040e); // wrong restore pair
+    };
+    check(0xe0102000,0x80000004);
+    check(0xe0c82000,0x80000004);
+    check(0xe0c86000,0x80000000); // address aliases returned value
+    check(0xf0200f08,0x00020004);
+    reject(empty,0xe0102002,0x80000004); // nonzero byte offset
+    reject(empty,0xe0c86000,0x81000004); // nonzero scalar offset
+    reject(empty,0xf0200708,0x00020004); // partial channels
+
+    // A suppressed store cannot authorize a subsequent write to the
+    // same binding after EXEC is restored, even across a full VM wait.
+    const Word ordered[]{
+        0x7e000281,0x7e080280,empty,0xe0102000,0x80000004,
+        0xbefe040c,0xbf8c3f70,0xe0c86000,0x80000004,
+        0xf800180f,0,0xbf810000
+    };
+    try { (void)pixel_msl(RdnaInstructionDecoder{}.Decode(ordered)); }
+    catch (const std::runtime_error& e) {
+        if (std::string_view(e.what()) == "unproven writable buffer and atomic ordering at byte 28") return;
+        throw;
+    }
+    throw std::runtime_error("masked store authorized an active atomic");
+}
+
 int main() {
     check_typed_offsets();
     check_pixel_writes();
+    check_masked_writes();
     check_guarded_bindings();
     return archive_graphics::check_vector_bindings();
 }

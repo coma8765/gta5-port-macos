@@ -3,7 +3,7 @@ import argparse
 import re
 import subprocess
 
-from test_shader_1660 import LOAD_WAIT, mov, program
+from test_shader_1660 import LOAD_WAIT, mov, program, sop
 from test_shader_1662 import END, VCC, compare, restore, save
 from test_shader_1666 import vop3
 from test_shader_1689 import check
@@ -136,13 +136,55 @@ constexpr uint r0 = id, r4 = inst;
             (0xFF800000, -2, 0x7F800000), (0xFF800001, -2, 0x7FC00001)]:
         source += f'static_assert(rdna_ldexp_abs({bits}u, {shift}) == {expected}u);\n'
 
+    # Setup allocation and interpolation M0 values are not relative indices.
+    rel, m0 = 'VMovrelsB32', 124
+    alias = 0x7E0A8705  # v5 <- v[5 + M0]
+    vertex('relative-allocation', [alias], rel)
+    pixel('relative-interpolation', [mov(m0, 12), 0x7E008700], rel)
+    evaluate(vertex('relative-alias', [mov(m0, 128), alias]), 'r0', 0x80000003)
+    evaluate(vertex('relative-offset', [mov(m0, 255), 3, alias]), 'r0', 0x7FFFFFFC)
+    evaluate(pixel('relative-offset', [mov(m0, 129), 0x7E008700]), 'r12', 0x7FFFFFFC)
+    vertex('relative-overflow', [mov(m0, 255), 0xFFFFFFFF, alias], rel)
+    vertex('relative-end', [mov(m0, 255), 251, alias], rel)
+    vertex('relative-hole', [mov(m0, 129), alias], rel)
+    vertex('relative-unused', [mov(m0, 128)], 'SEndpgm')
+    pixel('relative-unused', [mov(m0, 128)], 'SEndpgm')
+    vertex('relative-overwritten', [mov(m0, 128), mov(m0, 129), alias], 'SMovB32')
+    vertex('relative-redefined', [mov(m0, 128), alias, mov(m0, 129), alias], rel)
+    vertex('relative-last', [0x7FFE0308, mov(m0, 255), 250, alias], contains=['uint r1 = r0;'])
+    vertex('relative-unbounded', [mov(m0, 8), alias], 'SMovB32')
+    vertex('relative-pending', [mov(m0, 128), 0xE0042000, 0x80021805, 0x7E0A8718,
+                                0xBF8C3F70], rel)
+    arm = [compare(0xC2, 128, 5), save(24, VCC)]
+    vertex('relative-join', [mov(m0, 131), *arm, alias, restore(24)],
+           contains=['uint r0 = inst;', '? r0 : id;'])
+    vertex('relative-partial', [mov(m0, 129), *arm, 0x7E0C0281, restore(24), alias], rel)
+    vertex('relative-guarded-index', [mov(m0, 128), *arm, mov(m0, 131), restore(24), alias],
+           'SMovB32')
+
+    # Runtime load masked to [0,1]. Reuse the SGPR and alias the first choice.
+    load = [0xF4280304, 0xFA000000, LOAD_WAIT]
+    bounded = [*load, sop(0x87000000, 12, 12, 129), mov(m0, 12), mov(12, 128)]
+    vertex('relative-bounded', [*bounded, 0x7E0C0308, alias],
+           contains=['uint r0 = b0[0] & 1u;', 'uint r2 = r0 == 0u ? id : r1;'])
+    vertex('relative-bounded-hole', [*bounded, alias], rel)
+    vertex('relative-shift-only', [*load, sop(0x8F000000, 12, 12, 129), mov(m0, 12), alias],
+           'SMovB32')
+    out = pixel('relative-bounded', [sop(0x87000000, 12, 1, 129), mov(m0, 12), 0x7E008700],
+                contains=['uint s8 = user_data[1] & 1u;', 'uint r16 = s8 == 0u ? r0 : r4;'])
+    for bit, expected in enumerate((0x80000003, 0x7FFFFFFC)):
+        evaluate(out.replace('s8', f'{bit}u'), 'r16', expected)
+
+    # A formatted read indexed by vertex ID can vary across active lanes.
+    # Shifting it by one proves evenness alone. Keep the first-lane rejection.
+    formatted = [0xE0002000, 0x80020C05, 0xBF8C3F70]
+    vertex('relative-varying', [*formatted, 0x341A1881, 0x7E18050D, mov(m0, 12), alias],
+           'VReadfirstlaneB32')
+
     out = pixel('floor', [0x7E001B00], contains=['rdna_floor_i32(r0, false)'])
     vertex('floor', [0x7E0A1B05], contains=['rdna_floor_i32(id, false)'])
     pixel('floor-scalar', [0x7E001A81], 'VCvtFlrI32F32')
     vertex('floor-missing', [0x7E0A1B1E], 'VCvtFlrI32F32')
-    # The setup M0 allocation does not prove an index, even with a valid base.
-    vertex('relative-alias', [0x7E0A8705], 'VMovrelsB32')
-
     helper = re.search(r'inline uint rdna_floor_i32.*?\n}', out, re.S)[0]
     source += helper.replace('inline ', 'constexpr ') + '\n'
     for bits, expected in [
