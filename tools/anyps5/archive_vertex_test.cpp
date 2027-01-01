@@ -2809,6 +2809,94 @@ int main() try {
     pending_high.insert(pending_high.begin()+30,{load_lo + (1u << 6),offset});
     reject_at(pending_high,32); // destination high still pending
 
+    // Extract a 48-bit field into VCC. Its low word is the alternate
+    // descriptor control and its high word is the byte offset. Replace
+    // both after issue, before PARAM1 consumes the overlapping load.
+    for (Word width : {3u,4u}) {
+        using namespace archive_graphics;
+        using namespace ps5::gpu;
+        const Word op = width == 3 ? 0xe0082004 : 0xe00c2004;
+        constexpr Word operands = 0x6b030809; // v[8:...], v9, s[12:15], VCC_HI
+        auto program = fixture(20,7);
+        program.insert(program.end()-3,{0xf40c0304,offset,wait,hi,0,0x93eaff13,one_bit});
+        program.insert(program.end()-1,{
+            add_lo,48u << 16,0x94ea6a10,0xbf068012,select15,
+            0xf8000203,0x0709,op,operands,0x880f8080,hi,0,vmwait,
+            width == 3 ? 0xf8000217u : 0xf800021fu,0x0b0a0908
+        });
+        constexpr unsigned read = 37;
+        const auto stage = decode(program);
+        const auto& req = stage.buffers.at(0);
+        if (stage.buffers.size() != 1 || req.formatted_words != width ||
+            req.formatted_offset != 4 || req.extent != 4+4*width)
+            throw std::runtime_error("wrong VCC high read range");
+        std::string exports = "float4(as_type<float>(r5), as_type<float>(r3), 0.0f, 0.0f), float4(";
+        for (unsigned j = 0; j < width; ++j) {
+            const auto lane = "word" + std::to_string(4*read) + "_" + std::to_string(j);
+            if (!stage.source.contains(lane + " = r5 < shape0.y ? data0[r5 * shape0.x + " +
+                                       std::to_string(j+1) + "u] : 0u;"))
+                throw std::runtime_error("lost pre-load address");
+            if (j) exports += ", ";
+            exports += "as_type<float>(" + lane + ")";
+        }
+        exports += width == 3 ? ", 0.0f)" : ")";
+        if (!stage.source.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+            !stage.source.contains(exports))
+            throw std::runtime_error("wrong VCC high export order");
+
+        std::array<Word,2> users{0x1000,0};
+        std::array<Word,8> table{0x2000,24u << 16,2};
+        std::array<uint8_t,48> data{};
+        auto view = [&](unsigned bytes) {
+            const Snapshot memory[]{{0x1000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}},
+                                    {0x2000,{data.data(),bytes}}};
+            auto bound = archive_graphics::bind(stage.reads,users,memory);
+            auto desc = descriptor<4>(req.descriptor,stage.reads,bound,users);
+            if (desc != std::array<Word,4>{0x2000,24u << 16,2,0x4dfac})
+                throw std::runtime_error("wrong selected VCC descriptor");
+            return indexed_view(req,desc,memory,stage.reads,bound,users);
+        };
+        for (Word choice : {0u,1u}) for (Word index : {0u,1u}) {
+            table[3] = choice ? 0x14204 : 0x4dfac;
+            table[6] = choice;
+            table[7] = index << 5;
+            auto field_value = [&](Word bias) {
+                const uint64_t bits = ((uint64_t(bias) << 32) | (choice ? 0x4dfac : 0x14204)) << (16*index);
+                table[4] = Word(bits);
+                table[5] = Word(bits >> 32);
+            };
+            field_value(4);
+            const auto result = view(48);
+            if (result.address != 0x2004 || result.stride != 24 || result.bytes.size() != 44)
+                throw std::runtime_error("stale VCC high field");
+            for (Word bias : {4u,2u,8u,0xfffcu}) {
+                field_value(bias);
+                try { (void)view(bias == 4 ? 47 : 48); }
+                catch (const Error&) { continue; }
+                throw std::runtime_error("accepted out-of-bounds VCC high read");
+            }
+        }
+        reject(program,read,0x1000); // OFFEN
+        reject(program,read+1,1u << 24); // low word
+        auto missing = program;
+        missing[read+1] ^= 2u << 16;
+        reject_at(missing,read); // undefined s4:7 descriptor
+        reject(program,read+5,1); // partial VM wait
+        for (Code gap : {Code{0x7d840a83},Code{0xf4000004u | (107u << 6),offset},
+                         Code{op,operands},Code{op,0x6b030a05}}) {
+            auto bad = program;
+            bad.insert(bad.begin()+read,gap.begin(),gap.end());
+            reject_at(bad,read+gap.size()); // predicate, pending high, index or destination
+        }
+        auto undefined = fixture(20,7);
+        undefined.insert(undefined.end()-1,{0xf4080304,offset,wait,lo,op,operands,vmwait});
+        reject_at(undefined,27); // missing high
+        auto first = position_first();
+        first.insert(first.begin()+9,{hi,4});
+        first.insert(first.begin()+20,{op,operands,vmwait});
+        reject_at(first,20); // connectivity still owed
+    }
+
     // The two-bit index selects one of four origins. Both helper calls
     // must use the old field, including when the low result replaces it.
     constexpr Word index_lo = 0x93eaff6a, extract4 = 0x94ea6a04;
