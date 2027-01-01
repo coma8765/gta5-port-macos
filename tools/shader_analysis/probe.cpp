@@ -20,6 +20,7 @@
 #include "archive_vertex.hpp"
 #include "archive_pixel.hpp"
 #include "pixel_ir.hpp"
+#include "geometry_front.hpp"
 using namespace ShaderRecompiler;
 #include "names.hpp"
 
@@ -218,7 +219,7 @@ struct Shader {
     }
 
     void analyze(const std::filesystem::path& input, bool metal, const char* inspect = nullptr,
-                 bool vertex = false) {
+                 bool vertex = false, bool original = false) {
         file = input.filename().string();
         pixel = file.starts_with("pixel-");
         const bool primitive = file.starts_with("primitive-") || file.starts_with("vertex-");
@@ -239,6 +240,18 @@ struct Shader {
             words.resize(bytes/4);
             if (!stream.read(reinterpret_cast<char*>(words.data()),bytes)) throw std::runtime_error("short input");
         }
+        if (original) {
+            if (!file.starts_with("gs_front-")) throw std::runtime_error("front stage required");
+            geometry::Image record(65536 + bytes + 1);
+            std::cin.read(reinterpret_cast<char*>(record.data()),record.size());
+            if (!std::cin.eof()) throw std::runtime_error("invalid front record");
+            record.resize(std::cin.gcount());
+            size_t extent;
+            program = geometry::original_front(record,words,extent);
+            std::cout << "front " << extent << ' ' << program.code.size_bytes()-4 << '\n';
+            report_program(false,true);
+            return;
+        }
         analyze_words(metal,half,inspect);
     }
 
@@ -248,6 +261,11 @@ struct Shader {
             DecodeRdnaProgram(words,program);
             if (program.instructions.empty()) throw std::runtime_error("empty shader");
         } catch (const std::exception& e) { line("decode","failed","",&e); return; }
+        report_program(metal,half,inspect,draw);
+    }
+
+    void report_program(bool metal, bool half, const char* inspect = nullptr,
+                        const pixel_draws::Draw* draw = nullptr) {
         using Key = std::tuple<std::string,std::string,std::string>;
         std::map<Key,size_t> counts;
         bool rejected = false;
@@ -401,12 +419,14 @@ int main(int argc,char** argv) {
     }
     if (argc < 3 || (std::string_view(argv[1]) != "--metal" &&
                      std::string_view(argv[1]) != "--no-metal")) return 2;
+    const bool original = std::string_view(argv[2]) == "--front-record";
+    if (original && (argc != 4 || std::string_view(argv[1]) != "--no-metal")) return 2;
     const bool vertex = std::string_view(argv[2]) == "--vertex-inspect";
     const bool inspect = argc == 5 && std::string_view(argv[1]) == "--no-metal" &&
                          (vertex || std::string_view(argv[2]) == "--pixel-inspect");
-    for (int i=inspect ? 4 : 2; i<argc; ++i) {
+    for (int i=inspect ? 4 : original ? 3 : 2; i<argc; ++i) {
         try {
-            Shader{}.analyze(argv[i],std::string_view(argv[1]) == "--metal",inspect ? argv[3] : nullptr,vertex);
+            Shader{}.analyze(argv[i],std::string_view(argv[1]) == "--metal",inspect ? argv[3] : nullptr,vertex,original);
             std::cout << "END\t" << std::filesystem::path(argv[i]).filename().string() << std::endl;
         } catch (const std::exception& e) { std::cerr << clean(e.what()) << '\n'; return 2; }
     }

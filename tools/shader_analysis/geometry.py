@@ -1,6 +1,7 @@
 """Match split registrations only against a fused program from the same PS5S."""
 from collections import Counter
 from pathlib import Path
+import hashlib
 import re
 import struct
 import subprocess
@@ -12,6 +13,43 @@ MISSING_FUSION = (
     "back user_data table counts if present, relocated ES 0xc8/0xc9 and GS 0x88/0x89 entries, "
     "S6 handoff and NOP padding)"
 )
+
+
+def check_fronts(args, shaders, read_small, max_shader, parse_probe):
+    fronts = {s.digest: s for s in shaders if s.stage == "gs_front"}
+    for expected, name in args.front_record:
+        path = Path(name)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("Expected a regular front record file")
+        record = read_small(path, 65536 + max_shader)
+        if hashlib.sha256(record).hexdigest() != expected:
+            raise ValueError("Original front record digest mismatch")
+        header_size = int.from_bytes(record[64:68], "little")
+        shader = fronts.get(hashlib.sha256(record[header_size:]).hexdigest())
+        if shader is None:
+            raise ValueError("No matching complete front allocation")
+        if shader.checks:
+            if shader.values["front"][0] != expected:
+                raise ValueError("Conflicting front records")
+            continue
+        try:
+            proc = subprocess.run([args.probe.resolve(), "--no-metal", "--front-record", shader.path],
+                                  input=record, capture_output=True, timeout=args.timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("Front verification timed out") from exc
+        if proc.returncode:
+            raise ValueError("Rejected front record: " + proc.stderr.decode(errors="replace")[:350])
+        proof, _, output = proc.stdout.decode().partition("\n")
+        match = re.fullmatch(r"front (\d+) (\d+)", proof)
+        if not match:
+            raise ValueError("Missing front verification result")
+        extent, pc = map(int, match.groups())
+        parse_probe(output, [shader])
+        if (not 0 < pc < extent < shader.size or pc % 4 or extent % 4 or
+                shader.checks["decode"] != "ok" or
+                any(v != "not_applicable" for k, v in shader.checks.items() if k != "decode")):
+            raise ValueError("Invalid front verification result")
+        shader.values["front"] = expected, extent, pc
 
 
 def user_count(r2):
