@@ -92,12 +92,17 @@ std::string indexed_plan(const ps5::gpu::SubmissionCapture& capture) {
     using namespace ps5;
     if (capture.origin != gpu::Origin::live || capture.queue_id != 1) return {};
     const auto& words = capture.commands.words;
+    bool indexed_draw = false;
     for (size_t at = 0; at < words.size();) {
         const auto header = words[at];
-        if (header == 0xc0021018u) {
+        // An independent indexed pass can reach a flip without a wait.
+        // Ask the same planner where it fails, without inventing a wait.
+        const bool wait = header == 0xc0021018u;
+        if (wait || (indexed_draw && header == 0xc004105cu && words.size() - at >= 6 &&
+                     words[at + 2] != UINT32_MAX)) {
             try {
                 const auto plan = runtime::live_profile::plan_scoped_indexed(capture);
-                if (plan.render_wait != at || plan.draws.empty()) return "unplanned";
+                if (!wait || plan.render_wait != at || plan.draws.empty()) return "unplanned";
                 auto result = "indexed\t" + std::to_string(at) + "\t" + std::to_string(plan.effects.size());
                 for (const auto draw : plan.draws) result += "\t" + std::to_string(draw);
                 const auto pairs = program_pairs(capture, plan);
@@ -113,6 +118,7 @@ std::string indexed_plan(const ps5::gpu::SubmissionCapture& capture) {
         }
         const size_t length = 2 + ((header >> 16) & 0x3fff);
         if ((header >> 30) != 3 || length > words.size() - at) return {};
+        indexed_draw |= header == 0xc0042700u || header == 0xc0033500u;
         at += length;
     }
     return {};

@@ -11,6 +11,7 @@ import tempfile
 import zlib
 
 import shader_progress as progress
+from test_analyze_gpu_submission import scratch
 from test_analyze_shaders import raw, shader_header, snapshot
 from test_shader_1660 import mov, program, sop
 from test_shader_1663 import request
@@ -1009,6 +1010,28 @@ def fixtures(probe, tmp):
         assert result['request_shader_count'] == 1
     result = analyze('ordinary', '--snapshot', submission([0xc0017600, 0, wait[0]] + draw, live=True))['snapshot']
     assert 'indexed_display_plan' not in result and result['command_reduction']['draws'] == 1
+    # Close an independent indexed draw with a complete barrier. The flip
+    # itself must be the first rejection when there is no rendering wait.
+    def independent_draw(packet):
+        independent = [0xc0002f00, 1, 0xc0017a00, 0x20000243, 0x400] + packet
+        for event_id in (0x407, 0x410, 0x2e, 0x2c):
+            independent += [0xc0004600, event_id]
+        return independent + scratch(0x3000 + 4 * (len(independent) + 1))
+
+    independent = independent_draw(indexed)
+    offset = independent_draw([0xc0012600, 0x9000, 0, 0xc0001300, 3, 0xc0033500, 3, 0, 3, 0])
+    for tag, stream in [('no-wait', independent), ('no-wait-offset', offset)]:
+        result = analyze(tag, '--snapshot', submission(stream + flip + irq, live=True))['snapshot']
+        assert result['indexed_display_plan'] == dict(status='rejected', word=len(stream)), result
+    for tag, words, live in [('offline', independent + flip + irq, False),
+                             ('independent', independent + irq, True),
+                             ('blank', independent + [flip[0], 1, 0xffffffff, 1, 0, 0] + irq, True),
+                             ('short-flip', independent + flip[:-1], True),
+                             ('payload', independent + [0xc0017600, 0, flip[0]] + irq, True),
+                             ('draw-payload', [0xc0017600, 0, indexed[0]] + flip + irq, True),
+                             ('plain-flip', draw + flip + irq, True)]:
+        result = analyze(tag, '--snapshot', submission(words, live=live))['snapshot']
+        assert 'indexed_display_plan' not in result, result
     # Both draws share pixel state. The second updates just the primitive
     # program, so neither the final bank nor a list of codes is sufficient.
     def registered(base, slot, first):
