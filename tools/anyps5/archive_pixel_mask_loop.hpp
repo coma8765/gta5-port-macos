@@ -92,6 +92,25 @@ struct PixelMaskLoop {
         return nested.size() == 2 && nested.back().entry == first && nested.back().latch == last;
     }
 
+    // Both retained post-tests run at least once on fallthrough. A unique
+    // literal move anywhere in the pair therefore writes the same bits on
+    // the final trip. Reuse only those bits, never a loop-local expression.
+    // branch() already marked the SGPR written for invalidation at the join.
+    static void retained_literals(const Program& program, const PixelLoop& outer, PixelPredicates& pred) {
+        std::bitset<108> seen;
+        for (const auto& i : program.instructions) {
+            if (i.programCounter < outer.entry || i.programCounter >= outer.latch) continue;
+            const unsigned r = PixelLoop::scalar(i.destination);
+            if (r >= 106 || !outer.scratch[r]) continue;
+            if (seen[r]) pred.literals[r].clear();
+            else if (i.op == O::SMovB32 && i.family == F::SOP1 && i.wordCount == 2 &&
+                     i.source0.kind == K::LiteralConstant && i.rawWords[1] == i.source0.value &&
+                     i.rawWords[0] == (0xbe8003ffu | (r << 16)))
+                pred.literals[r] = std::to_string(i.source0.value) + "u";
+            seen.set(r);
+        }
+    }
+
     static bool lower_counted(std::vector<PixelLoop>& nested, unsigned pc, PixelPredicates& pred,
                               PixelInputs& inputs, ScalarMemory& sm, std::string& body, auto require) {
         for (auto& range : nested) {
