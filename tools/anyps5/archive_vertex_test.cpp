@@ -2466,6 +2466,64 @@ int main() try {
         if (!flags.contains("(r2 != 0u) ? 2u : 1u"))
             throw std::runtime_error("scalar logic SCC mismatch");
     }
+    // SOP2 opcode 0x24. Construct the reference one bit at a time so
+    // truncation at bit 31 is independent of the translator's shifts.
+    auto bfm = [](Word dst, Word width, Word start) {
+        return 0x92000000u | (dst << 16) | ((128u + start) << 8) | (128u + width);
+    };
+    for (auto [width,start] : {std::pair{0u,7u}, {1u,31u}, {31u,0u}, {32u,1u},
+                               {33u,32u}, {8u,23u}, {12u,29u}, {31u,63u}}) {
+        Word expected = 0;
+        for (unsigned bit = start % 32; bit < 32 && bit < start % 32 + width % 32; ++bit)
+            expected |= 1u << bit;
+        const auto out = translate(after_position({
+            0xf8000203,0x0709,bfm(6,width,start),0x7e120206,0xf8000213,0x0709}));
+        if (!out.contains("uint r6 = " + std::to_string(expected) + "u;") ||
+            !out.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+            !out.contains("float4(as_type<float>(r5), as_type<float>(r3), 0.0f, 0.0f), "
+                          "float4(as_type<float>(r6), as_type<float>(r3)"))
+            throw std::runtime_error("incorrect BFM mask or changed prior export");
+    }
+    {
+        const Word mask = bfm(6,3,2);
+        const auto flags = translate(guarded({full,mask,0x85068182}));
+        if (!flags.contains("(0u == 0u) ? 2u : 1u"))
+            throw std::runtime_error("BFM changed SCC");
+        reject_at(guarded({mask,0x85068182}),15); // no SCC producer
+        auto first = position_first();
+        first.insert(first.begin()+18,mask);
+        reject_at(first,18); // connectivity still owed
+        reject_at(guarded({full,select_exec,save,execz|1,mask,restore}),18);
+        for (Word bad : {bfm(106,3,2),bfm(107,3,2),bfm(126,3,2),
+                         0x92068206u,0x92060683u,0x920682f0u})
+            reject_at(after_position({mask,bad}),24);
+        reject_at(after_position({0x920682ff,3}),23); // literal width
+        reject_at(after_position({0x9206ff83,2}),23); // literal offset
+        for (Word dst : {4u,5u})
+            reject_at(after_position({load,offset,bfm(dst,3,2),wait}),25);
+        reject_at(after_position({load,offset,mask,0x7e120204,wait}),26);
+        reject_at(after_position({load,offset,mask}),27);
+        auto reuse = translate(after_position({load,offset,mask,wait,bfm(4,1,3),
+                                               0x7e120204,0x7e0e0206,0xf8000203,0x0709}));
+        if (!reuse.contains("r6 = 8u;") || !reuse.contains("r7 = 28u;"))
+            throw std::runtime_error("BFM lost independent word or reused stale load");
+    }
+    {
+        // Replace one retired descriptor word, issue XY, then reuse the
+        // register. Binding must see the mask at issue, not either neighbor.
+        auto program = fixture(20,7);
+        program.insert(program.end()-1,{0xf4080304,offset,wait,bfm(15,3,2),
+                                        xy,args,bfm(15,1,3),vmwait});
+        const auto stage = decode(program);
+        std::array<Word,4> table{0x2345,20u << 16,2,0x4dfac};
+        const std::array<Word,2> users{0x1000,0};
+        const ps5::gpu::Snapshot memory[]{{0x1000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}}};
+        const auto bound = archive_graphics::bind(stage.reads,users,memory);
+        auto actual = archive_graphics::descriptor<4>(stage.buffers.at(0).descriptor,stage.reads,bound,users);
+        table[3] = 28;
+        if (actual != table) throw std::runtime_error("wrong BFM descriptor provenance");
+        reject_at(after_position({bfm(15,3,2),xy,args,vmwait}),24); // incomplete descriptor
+    }
     constexpr Word seed = 0x8804ff80, extract = 0x9384ff04, to_lo = 0x93eaff04;
     constexpr Word field = (7u << 16) | 7u, pair_bits = (2u << 16) | 5u, shift = 0x8f6b846a;
     // In-place s4 extraction, replacement of VCC low, then replacement of
