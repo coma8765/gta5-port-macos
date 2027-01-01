@@ -1432,6 +1432,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     i.source1.kind == K::VectorRegister && i.source1.reg == ((word >> 9) & 255u));
             if (i.source0.kind == K::LiteralConstant) {
                 require(i.wordCount == 2 && (word & 511u) == 255 && i.source0.value == i.rawWords[1]);
+            } else if (i.source0.kind == K::VectorRegister) {
+                require(i.wordCount == 1 && (word & 256u) && i.source0.reg == (word & 255u));
             } else {
                 // Only a materialized VCC word is data. A comparison owns both
                 // words and supplies just a per-lane condition.

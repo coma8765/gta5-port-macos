@@ -959,8 +959,6 @@ static void literal_xor() {
     conflict([](auto& i){ i.source0.kind = RdnaOperandKind::VccLo; });
     code[2] |= 31u << 9;
     reject(code,9); // undefined v31
-    uint32_t vectors[]{0x7e000281,0x3a000100,0xf800180f,0,0xbf810000};
-    reject(vectors,9); // two defined vector operands remain outside the literal form
 
     // A literal neither consumes nor overwrites the live comparison.
     uint32_t live[]{0x7e0002f2,0x7c0600f0,0x3a0000ff,1,0x02020080,
@@ -972,6 +970,67 @@ static void literal_xor() {
     reject(pending,9); // old v0 superseded by the outstanding image load
     pending[5] = 0xbf8c3f70;
     check(pixel_msl(RdnaInstructionDecoder{}.Decode(pending),9).source.contains("2147483648u ^ "));
+}
+
+static void vector_xor() {
+    uint32_t vectors[]{0x7e000281,0x3a000100,0xf800180f,0,0xbf810000};
+    const auto same = pixel_msl(RdnaInstructionDecoder{}.Decode(vectors),9).source;
+    check(same.contains("uint r4 = r0 ^ r0;") && same.contains("uint4(r4, r4, r4, r4)"));
+
+    // Export the result with a fresh destination or either input overwritten.
+    uint32_t code[]{0x7e0002ff,0,0x7e0202ff,0,0x3a000300,0xf800180f,0,0xbf810000};
+    struct Case { uint32_t x, y, expected; };
+    for (Case c : {Case{0,0,0}, Case{0xffffffff,0,0xffffffff},
+                   Case{0x80000000,0xffffffff,0x7fffffff}, Case{0x7fc12345,0x80000000,0xffc12345},
+                   Case{0x7fa12345,0x7fc12345,0x00600000}}) {
+        code[1] = c.x;
+        code[3] = c.y;
+        for (unsigned dst : {0u,1u,2u}) {
+            code[4] = 0x3a000300 | (dst << 17);
+            code[6] = dst * 0x01010101;
+            const auto source = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).source;
+            const auto start = source.find("uint r0 = ");
+            check(start != std::string::npos);
+            unsigned x, y;
+            int end = 0;
+            check(std::sscanf(source.c_str()+start,
+                "uint r0 = %uu; uint r8 = %uu; uint r16 = r0 ^ r8;%n",&x,&y,&end) == 2 && end > 0);
+            check(x == c.x && y == c.y && (x ^ y) == c.expected &&
+                  source.contains("uint4(r16, r16, r16, r16)"));
+        }
+    }
+
+    auto conflict = [&](auto mutate) {
+        auto program = RdnaInstructionDecoder{}.Decode(code);
+        mutate(program.instructions.at(2));
+        try { pixel_msl(program,9); }
+        catch (const std::runtime_error&) { return; }
+        check(false);
+    };
+    conflict([](auto& i){ i.wordCount = 2; });
+    conflict([](auto& i){ i.rawWords[0] ^= 256; });
+    conflict([](auto& i){ i.source0.reg = 1; });
+    conflict([](auto& i){ i.source1.reg = 0; });
+    conflict([](auto& i){ i.source0.absolute = true; });
+    conflict([](auto& i){ i.source1.negate = true; });
+    conflict([](auto& i){ i.destination.clamp = true; });
+    for (auto word : {0x3a04031fu,0x3a043f00u,0x3a040280u}) {
+        code[4] = word; // undefined v31 on either side, or inline zero
+        reject(code,9);
+    }
+
+    // An outstanding image load supersedes v0 even when the old value was defined.
+    uint32_t pending[]{0x7e080281,0x7e0a0281,0x7e000280,0xf0000108,4,0xbf8c3f71,
+                       0,0xf800180f,0,0xbf810000};
+    for (auto word : {0x3a000900u,0x3a000104u}) {
+        pending[6] = word;
+        pending[5] = 0xbf8c3f71;
+        reject(pending,9);
+        pending[5] = 0xbf8c3f70;
+        const auto source = pixel_msl(RdnaInstructionDecoder{}.Decode(pending),9).source;
+        check(source.contains(word == 0x3a000900u ? "uint r24 = as_type<uint>(texel12.x) ^ r0;"
+                                                  : "uint r24 = r0 ^ as_type<uint>(texel12.x);"));
+    }
 }
 
 static void pixel_predicates() {
@@ -2089,6 +2148,7 @@ static void draw_lane_width() {
 
 int main() {
     literal_xor();
+    vector_xor();
     pixel_abs_exec();
     draw_lane_width();
     pixel_exports();
