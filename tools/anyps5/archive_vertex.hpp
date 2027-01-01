@@ -10,7 +10,7 @@
 #include "archive_vertex_scc_pair.hpp"
 #include "archive_vertex_scc_word.hpp"
 #include "archive_vertex_exponent.hpp"
-#include "archive_vertex_vcc_read.hpp"
+#include "archive_vertex_vcc_indirect.hpp"
 #include "archive_vertex_vcc_arms.hpp"
 #include "archive_vertex_vcc_fields.hpp"
 #include "archive_vertex_counter_request.hpp"
@@ -1597,7 +1597,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 masks[106] = g.mask;
             }
             if (guards.size() == 1 && g.mask.gt_word >= 0 && !pending && !required_prefix)
-                g.target_read = {g.target,g.mask.gt_word};
+                g.target_read = vertex_vcc_alternate(program,g.target,g.mask.gt_word,stage.reads);
             g.mask = {"!(" + g.mask.condition + ")",true};
             g.alternate_start = g.target;
             g.target = g.alternate_end;

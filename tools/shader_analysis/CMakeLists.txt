@@ -108,7 +108,7 @@ if(BUILD_TESTING)
       set_property(TEST gpu.${case} APPEND PROPERTY ENVIRONMENT "SDKROOT=${CMAKE_OSX_SYSROOT}")
     endif()
   endforeach()
-  foreach(component bindings vertex pixel smem memory vertex_scc_word vertex_exec_literal_pair vertex_exec_pair
+  foreach(component bindings vertex pixel smem memory vertex_scc_word vertex_exec_literal_pair vertex_exec_pair vertex_vcc_indirect
                     buffer_writeback pixel_image_rebind pixel_exec_spill)
     set(test_target archive_${component}_test)
     add_executable(${test_target} "${direct}/${test_target}.cpp")
