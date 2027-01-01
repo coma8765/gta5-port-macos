@@ -359,6 +359,20 @@ void conditional_scalar_read() {
     arm.insert(arm.begin(),{0x7d840a83,0xbe94046a}); // s20:21 = (id == 3)
     reject_at(arm,10,draw); // even intact uniform VCC cannot prove wave activity here
     data[2] = 1;
+    // A skipped raw read with an unmapped pointer must leave only the
+    // original predicate binding, even across a subsequent local VCC clear.
+    auto skipped = body;
+    skipped.insert(skipped.end(),{0xbf068080,0xbf840002,0xbeeb0380,0x7e0a026b});
+    const VertexState unmapped{0,users,limited.memory};
+    const auto stage = lower(skipped,unmapped);
+    const auto bound = archive_graphics::bind(stage.reads,users,limited.memory);
+    if (stage.reads.size() != 1 || !stage.reads[0].prefix() || stage.reads[0].sgpr != 0 ||
+        stage.reads[0].offset != 8 || stage.reads[0].bytes != 4 || bound.size() != 1 ||
+        bound[0].slot != 0 || bound[0].data.data() != memory[0].data.data())
+        throw std::runtime_error("local VCC clear changed the predicate binding");
+    data[2] = 0;
+    reject_binding("stale_scalar_predicate",[&]{ archive_graphics::bind(stage.reads,users,limited.memory); });
+    data[2] = 1;
     arm = body;
     arm.insert(arm.begin()+6,{load,0xfa000008});
     reject_at(arm,12,draw); // skipped wait cannot retire earlier work
@@ -1985,6 +1999,29 @@ int main() try {
     // A whole-wave SCC branch leaves EXEC intact. The new VCC must
     // select only matching lanes, and the skipped arm keeps the old id.
     constexpr Word intersect = 0x87ea147e, reverse = 0x87ea7e14, scc0 = 0xbf840000;
+    {
+        constexpr Word clear_hi = 0xbeeb0380, from_hi = 0x7e0a026b;
+        for (Word cmp : {full,empty}) {
+            const auto result = decode(guarded({cmp,scc0 | 2,clear_hi,from_hi}));
+            if (!result.reads.empty() || !result.source.contains("uint r0 = 0u;") ||
+                !result.source.contains(cmp == full ? "(0u == 0u) ? r0 : id;" : "(0u == 1u) ? r0 : id;"))
+                throw std::runtime_error("guarded VCC high clear escaped its arm");
+            // The alternate sees the incoming predicate, never the cleared scalar.
+            const auto alternate = translate(guarded({cmp,0x85ea807e,0xbf860003,
+                clear_hi,from_hi,0xbf820002,choose,select_vcc}));
+            if (!alternate.contains(cmp == full ? "(true) ? inst : id;" : "(false) ? inst : id;") ||
+                !alternate.contains(cmp == full ? "(!(true)) ? r1 : r0;" : "(!(false)) ? r1 : r0;"))
+                throw std::runtime_error("guarded VCC clear changed the alternate");
+        }
+        for (Word half : {106u,107u})
+            reject_at(guarded({0xbeea0381,0xbeeb0381,full,scc0 | 1,clear_hi,0x7e0a0200 | half}),19);
+        reject_at(guarded({full,0x85ea807e,0xbf860002,clear_hi,0xbf820001,from_hi}),19);
+        reject_at(guarded({full,0x85ea807e,scc0 | 1,clear_hi,0xbf860001,mov_id}),18);
+        reject_at(guarded({load_hi,offset,full,scc0 | 1,clear_hi,wait}),18);
+        reject_at(guarded({full,scc0 | 2,scc0 | 1,clear_hi}),17);
+        reject_at(guarded({full,scc0 | 4,clear_hi,load ^ 6u,offset,wait}),17);
+        reject_at(guarded({full,scc0 | 1,0xbeeb0308}),16); // no speculative user word
+    }
     for (Word op : {intersect, reverse}) {
         for (Word cmp : {full, empty}) {
             const auto src = translate(guarded({lane3,copy_mask,cmp,scc0 | 3,op,choose,select_vcc}));
