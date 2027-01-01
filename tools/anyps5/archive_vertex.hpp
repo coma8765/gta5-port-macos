@@ -688,22 +688,29 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 if (i.exportTarget >= 13 && i.exportTarget <= 15)
                     unsupported("unverified vertex POS" + std::to_string(i.exportTarget - 12) +
                                 " consumer for mask " + std::to_string(i.exportEnableMask));
-                check(i.exportEnableMask == 15 && i.sourceCount == 4);
-                for (auto src : {a,b,c,i.source3}) check(!reg(src).empty());
+                check(i.sourceCount == 4);
+                auto component = [&](const Arg& src) {
+                    check(!reg(src).empty());
+                    return as_float(src);
+                };
                 if (phase == body) {
-                    check(i.exportTarget == 12 && i.exportIsLast);
-                    result = "float4(" + as_float(a) + ", " + as_float(b) + ", " +
-                             as_float(c) + ", " + as_float(i.source3) + ")";
+                    check(i.exportTarget == 12 && i.exportIsLast && i.exportEnableMask == 15);
+                    result = "float4(" + component(a) + ", " + component(b) + ", " +
+                             component(c) + ", " + component(i.source3) + ")";
                     phase = position;
                 } else {
                     check(phase == position && !i.exportIsLast && i.exportTarget >= 32);
                     const unsigned location = i.exportTarget - 32;
                     check(location < varying_masks.size() && !varying_masks[location]);
+                    check(i.exportEnableMask == 3 || i.exportEnableMask == 15);
                     varying_masks[location] = i.exportEnableMask;
                     auto n = std::to_string(location);
                     fields += "    float4 attr" + n + " [[user(locn" + n + ")]];\n";
-                    attributes += ", float4(" + as_float(a) + ", " + as_float(b) + ", " +
-                                  as_float(c) + ", " + as_float(i.source3) + ")";
+                    // ZW padding is never a supplied value. PixelInputs::finish
+                    // checks each linked read against the routed mask above.
+                    attributes += ", float4(" + component(a) + ", " + component(b) + ", ";
+                    attributes += i.exportEnableMask == 3 ? "0.0f, 0.0f)" :
+                                  component(c) + ", " + component(i.source3) + ")";
                 }
             }
             break;

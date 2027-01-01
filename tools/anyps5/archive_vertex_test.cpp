@@ -1,7 +1,9 @@
 #include "archive_vertex.hpp"
+#include "archive_pixel.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <iostream>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -54,6 +56,67 @@ void reject(Code code, unsigned offset, Word change) {
         return;
     }
     throw std::runtime_error("accepted malformed fixture at " + std::to_string(offset));
+}
+
+void parameter_exports() {
+    using namespace archive_graphics;
+    ShaderRecompiler::RdnaInstructionDecoder decoder;
+    auto code = fixture(9,7);
+    // PARAM1.xy = (v6,v7). Disabled ZW name undefined registers.
+    code.insert(code.end()-1, {0xf8000213u, 0xfffe0706u});
+    const auto xy = vertex_msl(decoder.Decode(code));
+    if (xy.varyings != std::array<unsigned,32>{0,3} ||
+        !xy.source.contains("attr1 [[user(locn1)]]") ||
+        !xy.source.contains("float4(as_type<float>(r2), as_type<float>(r3), 0.0f, 0.0f)"))
+        throw std::runtime_error("incorrect XY parameter");
+    auto full = code;
+    full[23] = 0xf800021fu;
+    full[24] = 0x09080706u;
+    const auto rgba = vertex_msl(decoder.Decode(full));
+    if (rgba.varyings != std::array<unsigned,32>{0,15} ||
+        !rgba.source.contains("float4(as_type<float>(r2), as_type<float>(r3), as_type<float>(r4), as_type<float>(r5))"))
+        throw std::runtime_error("incorrect full parameter");
+
+    // Route flat pixel input 0 to PARAM1 and fetch one component at a time.
+    auto consume = [&](const MetalStage& stage, Word route, Word channel, bool expected) {
+        PixelRequest request;
+        request.formats = 9;
+        request.linked = true;
+        request.attributes = 1;
+        request.routes[0] = route;
+        request.vertex_masks = stage.varyings;
+        Code pixel{0xbefc0300, 0xc8020002u | (channel << 8), 0xf800180f, 0, 0xbf810000};
+        try {
+            const auto ps = pixel_msl(decoder.Decode(pixel),request);
+            if (expected && ps.varyings[0] == (1u << channel) &&
+                ps.source.contains("attr0 [[user(locn1), flat]]")) return;
+        } catch (const std::runtime_error& e) {
+            if (!expected && std::string_view(e.what()).starts_with("unmatched_varying:")) return;
+            throw;
+        }
+        throw std::runtime_error("incorrect linked parameter coverage");
+    };
+    for (Word channel = 0; channel < 4; ++channel) {
+        consume(xy,1025,channel,channel < 2);
+        consume(rgba,1025,channel,true);
+    }
+    consume(xy,1024,0,false); // unwritten location
+    consume(xy,1,0,false);    // conflicting interpolation
+    consume(xy,~0u,0,false);  // missing route
+    reject(code,24,0x80);     // undefined X
+    reject(code,24,0x8000);   // undefined Y
+    reject(code,23,0x800);    // last PARAM
+    reject(code,21,0x800);    // POS0 missing last
+    reject(code,23,0x400);    // compressed
+    reject(code,23,0x1000);   // valid mask
+    reject(code,23,3);        // empty
+    reject(full,23,10);       // unsupported XZ even with defined sources
+    reject(code,23,0x210);    // color target
+    auto early = code;
+    std::swap_ranges(early.begin()+21,early.begin()+23,early.begin()+23);
+    reject(early,21,0);       // PARAM before POS0
+    code.insert(code.end()-1, {full[23],full[24]});
+    reject(code,25,0);        // repeated location
 }
 
 void formatted_offsets() {
@@ -149,6 +212,7 @@ void formatted_offsets() {
 }
 
 int main() try {
+    parameter_exports();
     formatted_offsets();
     auto code = fixture(9, 7);
     auto src = translate(code);
