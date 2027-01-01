@@ -78,6 +78,7 @@ struct Draw {
         }
         auto result = archive_graphics::draw_pixel_request(get,masks);
         result.resources(get,memory);
+        if (auto index = program(0x2c08,'p')) result.base = verified_entry(*index,false);
         return result;
     }
 };

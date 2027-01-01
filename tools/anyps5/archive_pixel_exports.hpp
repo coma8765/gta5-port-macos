@@ -26,9 +26,12 @@ struct PixelRequest {
     std::vector<uint32_t> users{};
     std::span<const ps5::gpu::Snapshot> memory{};
 
+    uint64_t base{}; // exact active PS entry for this allocation only
+
     // Only the initialized prefix of this draw's declared PS user bank
     // may supply descriptor roots. Never fill missing registers with zero.
     void resources(auto get, std::span<const ps5::gpu::Snapshot> snapshots) {
+        base = 0;
         users.clear();
         memory = snapshots;
         const auto state = get(0x2c0b);

@@ -403,7 +403,39 @@ static void user_data() {
     reject(interp,9);
 }
 
+static void pixel_pc() {
+    const uint32_t unrelated[]{0x80000000,0x7e000280,0xf800180f,0,0xbf810000};
+    reject(unrelated,9);
+    const uint32_t code[]{0xbe801f00,0x800000ff,256,0x82010180,
+        0xf4000300,0xfa000000,0xbf8cc07f,0x7e00020c,0xf800180f,0,0xbf810000};
+    reject(code,9);
+    const auto program = RdnaInstructionDecoder{}.Decode(code);
+    std::array<uint32_t,130> allocation{};
+    std::copy_n(code,std::size(code),allocation.begin()+64);
+    allocation.back() = 42;
+    for (uint64_t entry : {0x200001000ull,0xffffff00ull}) {
+        const ps5::gpu::Snapshot memory[]{{entry-256,
+            {reinterpret_cast<const uint8_t*>(allocation.data()),sizeof(allocation)}}};
+        PixelRequest request{.formats=9,.memory=memory,.base=entry};
+        const auto stage = pixel_msl(program,request);
+        const auto bound = archive_graphics::bind(stage.reads,{},memory);
+        check(bound.size() == 1 && bound.front().data[0] == 42);
+        auto invalid = [&] {
+            try { pixel_msl(program,request); }
+            catch (const std::runtime_error&) { return; }
+            check(false);
+        };
+        request.base -= 256;
+        invalid();
+        request.base = entry;
+        const ps5::gpu::Snapshot truncated{entry-256,memory[0].data.first(sizeof(allocation)-1)};
+        request.memory = {&truncated,1};
+        invalid();
+    }
+}
+
 int main() {
+    pixel_pc();
     resource_reads();
     uniform_scalar_branches();
     user_data();
