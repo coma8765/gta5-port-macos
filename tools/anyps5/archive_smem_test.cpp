@@ -130,7 +130,59 @@ static void guarded_reload() {
     check(lower(known).reads.size() == 2);
 }
 
+static void guarded_child_ranges() {
+    constexpr Word wait = 0xbf8cc07f;
+    const std::vector<Word> code{
+        0xf4080800,0xfa000000,wait, // s32:35 = descriptor at s0:1
+        0xf4280910,0xfa000010,wait, // s36:39 = child bytes [16,32)
+        0x7e000224,0x7c080080,      // v0 = s36, compare into VCC
+        0xbe98246a,0xbf880007,      // save EXEC, skip to restore if empty
+        0xf4080a00,0xfa000000,wait, // s40:43 = same descriptor
+        0xf4280b14,0xfa000000,wait, // s44:47 = child bytes [0,16)
+        0x7e00022c,0xbefe0418,0xf800180f,0,0xbf810000};
+    auto lower = [](const auto& c) {
+        return pixel_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(c));
+    };
+    // An indirect binding covers exactly its requested bytes. Neither
+    // adjacency nor partial overlap proves ownership of the whole child.
+    for (Word offset : {0u,4u,28u,32u}) {
+        auto unknown = code;
+        unknown[14] |= offset;
+        try { lower(unknown); check(false); }
+        catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()).contains("unproven pixel scalar read path at byte 52"));
+        }
+    }
+
+    const Word users[]{0x1000,0};
+    const std::array<Word,4> descriptor{0x2000,16u<<16,2,0x4dfac};
+    const std::array<Word,8> data{1,2,3,4,5,6,7,8};
+    const Snapshot partial[]{{0x1000,bytes(descriptor)},{0x2010,bytes(data).last(16)}};
+    auto empty = code;
+    empty[8] = 0xbe982480;
+    empty.insert(empty.begin()+18,0x7e000225); // earlier s37 survives the skip
+    const auto skipped = lower(empty);
+    check(skipped.reads.size() == 2 && skipped.source.contains("b1[1]"));
+    check(archive_graphics::bind(skipped.reads,users,partial).size() == 2);
+
+    auto active = code;
+    active[8] = 0xbe98247e;
+    const auto live = lower(active);
+    check(live.reads.size() == 4 && live.reads[3].parent == 2 &&
+          live.reads[3].slot != live.reads[1].slot);
+    try { archive_graphics::bind(live.reads,users,partial); check(false); }
+    catch (const Error& e) { check(std::string_view(e.reason) == "missing_range"); }
+    const Snapshot full[]{partial[0],{0x2000,bytes(data)}};
+    check(archive_graphics::bind(live.reads,users,full).size() == 3);
+    active[15] |= 0x100; // descriptor wait cannot retire its later child
+    try { lower(active); check(false); }
+    catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()).contains("scalar dataflow at byte 64"));
+    }
+}
+
 int main() {
+    guarded_child_ranges();
     guarded_reload();
     program_reads();
     // Read the index through VCC, scale it, then reuse the offset register.
