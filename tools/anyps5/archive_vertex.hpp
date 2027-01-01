@@ -5,6 +5,7 @@
 #include "archive_exec_suffix.hpp"
 #include "archive_vertex_exec_wide.hpp"
 #include "archive_vertex_scc_wide.hpp"
+#include "archive_vertex_count_arm.hpp"
 #include "archive_vertex_exec.hpp"
 #include "archive_vertex_exec_literal_pair.hpp"
 #include "archive_vertex_scc_pair.hpp"
@@ -308,6 +309,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     std::string scc;
     ScalarOffset comparison;
     unsigned descriptor_select_pc = 0;
+    VertexCountArm count_arm;
     std::optional<unsigned> count_compare_pc;
     std::optional<unsigned> word_select_start;
     ProgramAdd relocation;
@@ -1395,6 +1397,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             check(!word_select_start || comparison);
             scc = Compare::integer(i.op,read(a),read(b));
+            if (i.op == SCmpGtU32 && guards.empty() && state.linked_pairs())
+                count_arm.capture(i,sm,stage.reads,unconditional_reads,words);
             if (i.op == SCmpGtU32 && guards.empty() && !pending && vm.issued == vm.retired)
                 count_compare_pc = pc;
             if (!guards.empty() && guards.back().word && pc == guards.back().word->wait_pc+4) {
@@ -1646,6 +1650,14 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             check(!vcc || masks[106].uniform);
             auto bit = vcc ? masks[106].condition : scc;
             check(!bit.empty());
+            if (i.op == SCbranchScc0 && guards.empty() && state.linked_pairs() &&
+                !partition && !pending && !required_prefix && vm.issued == vm.retired) {
+                if (auto active = count_arm.select(program.instructions,i,sm,stage.reads,
+                                                   unconditional_reads,state)) {
+                    if (!*active) skip_until = i.branchTarget;
+                    break;
+                }
+            }
             // With full EXEC the verified comparison sets every active bit
             // or none. Lower just the executed path, including its waits.
             if (i.op == SCbranchVccnz && guards.empty() && vcc_zero) {

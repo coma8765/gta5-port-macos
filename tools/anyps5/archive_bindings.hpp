@@ -24,7 +24,10 @@ struct LoweringError final : std::runtime_error {
 
 // The translator proves the operand order, lack of modifiers and uniform
 // execution. The saved result is the comparison itself, before branch polarity.
-enum class ScalarCompare { zero_neq_src, src_gt_zero };
+enum class ScalarCompare { zero_neq_src, src_gt_zero, u32_gt_zero, direct_u32_gt_zero };
+inline bool unsigned_count(ScalarCompare op) {
+    return op == ScalarCompare::u32_gt_zero || op == ScalarCompare::direct_u32_gt_zero;
+}
 struct ScalarPredicate {
     ScalarCompare op;
     unsigned word;
@@ -70,12 +73,16 @@ inline bool scalar_zero_f32(uint32_t bits) { return (bits & 0x7fffffffu) == 0; }
 inline bool predicate_source(const Read& r, std::span<const Read> prior,
                              ScalarCompare op, unsigned word) {
     if (r.raw || r.soffset || r.parent_word || word >= r.bytes/4) return false;
+    if (op == ScalarCompare::direct_u32_gt_zero)
+        return r.parent == -1 && !r.program && r.bytes == 4 && !word && !(r.offset & 3);
     if (r.parent == -1)
         return op == ScalarCompare::src_gt_zero && r.bytes == 4;
     if (unsigned(r.parent) >= prior.size()) return false;
     const auto& parent = prior[r.parent];
     if (!parent.raw || parent.parent != -1 || parent.soffset || parent.bytes != 16 ||
         parent.sgpr != r.sgpr) return false;
+    if (op == ScalarCompare::u32_gt_zero)
+        return r.bytes == 4 && !word && !parent.program && !parent.parent_word;
     return (op == ScalarCompare::zero_neq_src && r.bytes == 16 && word == 3) ||
            (op == ScalarCompare::src_gt_zero && r.bytes == 4);
 }
@@ -308,8 +315,16 @@ public:
     bool specialize_zero_f32(unsigned reg, std::span<Read> reads,
                              std::span<const uint32_t> users,
                              std::span<const ps5::gpu::Snapshot> memory) const;
+    // Optional pattern recognition must not demand a pending word or
+    // mistake a copied expression for the original SMEM destination.
+    std::optional<unsigned> retired_count_load(unsigned reg) const noexcept {
+        if (reg > general) return {};
+        const auto& src = regs[reg];
+        if (src.pending || src.load < 0 || src.word) return {};
+        return unsigned(src.load);
+    }
     bool supports_compare_f32(ScalarCompare op, unsigned reg, std::span<const Read> reads) const {
-        if (reg >= general) return false;
+        if (unsigned_count(op) || reg >= general) return false;
         const auto& src = regs[reg];
         return !src.pending && src.load >= 0 && unsigned(src.load) < reads.size() &&
                predicate_source(reads[src.load],reads.first(src.load),op,src.word);
@@ -476,7 +491,9 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
         if (pred) {
             Word bits;
             std::memcpy(&bits,resolved.back().data()+pred->word*4,sizeof(bits));
-            if (compare_scalar_f32(pred->op,bits) != pred->expected)
+            const bool result = unsigned_count(pred->op)
+                ? bits != 0 : compare_scalar_f32(pred->op,bits);
+            if (result != pred->expected)
                 throw Error{"stale_scalar_predicate",slot};
         }
         if (expected) {
