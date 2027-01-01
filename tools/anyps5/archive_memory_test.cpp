@@ -224,26 +224,26 @@ static void check_masked_writes() {
     throw std::runtime_error("masked store authorized an active atomic");
 }
 
-static void check_pixel_counter() {
+static void check_pixel_writeback() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
     auto reject = [](auto operation) {
         try { operation(); }
         catch (const Error&) { return; }
         catch (const std::runtime_error&) { return; }
-        throw std::runtime_error("accepted invalid counter draw");
+        throw std::runtime_error("accepted invalid output draw");
     };
     SubmissionCapture capture{};
     capture.origin = Origin::generated;
     capture.fragment = {0x20000,{0,0}};
     capture.resources.push_back({0x50002,{0,0,0,0}});
     for (Address base : {0u,1u,0x20004u,0x50000u,0x50004u})
-        reject([&] { PixelCounter invalid(capture,base); });
-    reject([&] { PixelCounter invalid(capture,1ull << 48); });
+        reject([&] { PixelWriteback invalid(capture,base,OutputKind::counter); });
+    reject([&] { PixelWriteback invalid(capture,1ull << 48,OutputKind::counter); });
     capture.origin = Origin::live;
-    reject([&] { PixelCounter invalid(capture,0x70000); });
+    reject([&] { PixelWriteback invalid(capture,0x70000,OutputKind::counter); });
     capture.origin = Origin::generated;
-    PixelCounter counter(capture,0x70000);
+    PixelWriteback counter(capture,0x70000,OutputKind::counter);
     PixelRequest request;
     request.linked = true;
     request.formats = 9;
@@ -279,11 +279,59 @@ static void check_pixel_counter() {
         throw std::runtime_error("counter clobbered the addend");
     code.insert(code.begin()+5,{0xe0c82000,0x80000004});
     reject(translate);
+
+    capture.resources = {{0x700ff,{0}}}; // last byte of padded row
+    reject([&] { PixelWriteback invalid(capture,0x70000,OutputKind::image); });
+    capture.resources.clear();
+    reject([&] { PixelWriteback invalid(capture,0x70004,OutputKind::image); });
+    PixelWriteback buffer(capture,0x70000,OutputKind::buffer);
+    PixelWriteback image(capture,0x70000,OutputKind::image);
+    code = {0x7e0002f2,0x7e020280,0x7e040280,0x7e0602f2,0x7e080280,0x7e0a0280,
+            0xe0102000,0x80000004,0xf800180f,0x03020100,0xbf810000};
+    auto store = [&](const PixelWriteback& output) {
+        return pixel_msl(RdnaInstructionDecoder{}.Decode(code),request,&output).source;
+    };
+    const auto word = store(buffer);
+    if (!word.contains("device uint* destination [[buffer(0)]]") ||
+        !word.contains("if (!simd_is_helper_thread()) destination[0] = r0;"))
+        throw std::runtime_error("incorrect formatted store");
+    reject(translate); // a counter cannot authorize a formatted store
+    code[4] = 0x7e080281;
+    reject([&] { store(buffer); });
+    code[4] = 0x7e080280;
+    code[6] = 0xf0200f08;
+    code[7] = 4;
+    reject([&] { store(buffer); });
+    request.users = {0x700,56u << 20,1u << 31,0x90000fac,63,0,0,0};
+    auto texture = [&] { return store(image); };
+    const auto rgba = texture();
+    if (!rgba.contains("texture2d<float, access::write> destination [[texture(0)]]") ||
+        !rgba.contains("if (!simd_is_helper_thread()) destination.write(as_type<float4>(uint4(r0, r4, r8, r12)), uint2(0u));"))
+        throw std::runtime_error("incorrect image store");
+    reject([&] { (void)pixel_msl(RdnaInstructionDecoder{}.Decode(code),request); });
+    auto bad_image = [&](Word& word, Word replacement) {
+        const auto original = std::exchange(word,replacement);
+        reject(texture);
+        word = original;
+    };
+    bad_image(request.users[0],0x701);
+    bad_image(request.users[1],57u << 20); // format
+    bad_image(request.users[1],(56u << 20) | (1u << 30)); // width
+    bad_image(request.users[2],(1u << 31) | (1u << 14)); // height
+    bad_image(request.users[3],0x90000f2e); // channel order
+    bad_image(request.users[4],127); // pitch
+    bad_image(code[0],0x7e0002f0); // ambiguous rounding of 0.5
+    bad_image(code[4],0x7e080281); // X
+    bad_image(code[5],0x7e0a0281); // Y
+    bad_image(code[6],0xf0200708); // partial mask
+    bad_image(code[7],0x00010004); // wrong T#
+    code.insert(code.begin()+8,{0xf0200f08,4});
+    reject(texture);
 }
 
 int main() {
     check_typed_offsets();
-    check_pixel_counter();
+    check_pixel_writeback();
     check_pixel_writes();
     check_masked_writes();
     check_guarded_bindings();

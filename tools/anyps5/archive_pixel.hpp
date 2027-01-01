@@ -3,7 +3,7 @@
 #include "archive_pixel_guarded_read.hpp"
 #include "archive_pixel_scc.hpp"
 #include "archive_pixel_math.hpp"
-#include "archive_pixel_counter.hpp"
+#include "archive_pixel_writeback.hpp"
 #include "archive_pixel_loop.hpp"
 #include "archive_pixel_coverage.hpp"
 #include "archive_sdwa.hpp"
@@ -25,7 +25,7 @@ namespace archive_graphics {
 // Operate on bits until the MRT conversion. In particular a packed half
 // pair is not a float, and must survive moves through both register files.
 inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const PixelRequest& request = {},
-                            const PixelCounter* counter = nullptr) {
+                            const PixelWriteback* output = nullptr) {
     using namespace ShaderRecompiler;
     using K = RdnaOperandKind;
     using O = RdnaOpcode;
@@ -34,9 +34,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     std::vector<PixelScc> controls;
     std::string unsigned_bit;
     ScalarOffset unsigned_source;
-    if (counter) {
-        if (!request.linked) throw std::runtime_error("counter requires a linked draw");
-        counter->validate(program,request.users);
+    std::optional<unsigned> write_pc;
+    if (output) {
+        if (!request.linked) throw std::runtime_error("output requires a linked draw");
+        write_pc = output->validate(program,request.users);
     }
     PixelExports exports;
     PixelCoverage coverage;
@@ -165,17 +166,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                (pred.regions.back().restore == pred.none || pred.regions.back().outer_restore))
             pred.join(pc,inputs,body,require);
         coverage.check_live(i,pred,wqm,require);
-        if (counter && i.op == O::BufferAtomicAdd) {
-            // The generated counter profile has no branches or other
-            // memory operations. Each covered fragment participates once.
-            require(inputs.zero_offsets.contains(inputs.get(i.source0.reg,require)));
-            const auto data = i.destination.reg;
-            const auto addend = inputs.get(data,require);
-            if (i.glc) body += "    uint old_count = " + addend + ";\n";
-            body += "    if (!simd_is_helper_thread()) ";
-            if (i.glc) body += "old_count = ";
-            body += "atomic_fetch_add_explicit(counter, " + addend + ", memory_order_relaxed);\n";
-            if (i.glc) inputs.put(data,"old_count",require);
+        if (write_pc == pc) {
+            output->emit(i,inputs,body,require);
             pc += 8;
             continue;
         }
@@ -1503,10 +1495,10 @@ inline uint pack_norm(uint bits, bool snorm) {
         args += "constant uint* user_data [[buffer(" + std::to_string(result.user_slot) + ")]]";
     }
     inputs.buffers(result,args,body,require);
-    if (counter) {
-        require(result.reads.empty() && result.buffers.empty() && !result.user_words);
+    if (output) {
+        require(result.reads.empty() && result.buffers.empty() && result.samples.empty() && !result.user_words);
         if (!args.empty()) args += ", ";
-        args += "device atomic_uint* counter [[buffer(0)]]";
+        args += output->argument();
     }
     if (quad) {
         if (!args.empty()) args += ", ";
