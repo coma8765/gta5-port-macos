@@ -79,6 +79,10 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     std::string scc;
     ScalarOffset comparison;
     ProgramAdd relocation;
+    // A conditional VCC pair may borrow an existing direct buffer slot
+    // only if an unconditional read also binds the entire required prefix.
+    struct Prefix { unsigned slot, end, load_pc; };
+    std::optional<Prefix> required_prefix;
     struct Guard {
         LaneMask mask;
         unsigned target, restore;
@@ -86,6 +90,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         unsigned restore_pc{};
         bool clobbers_vcc{};
         unsigned alternate_end{};
+        bool waiting_pair{};
     };
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
@@ -186,7 +191,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     };
     auto join = [&] {
         const auto& g = guards.back();
-        check(!g.target || g.target == pc);
+        check(!g.waiting_pair && (!g.target || g.target == pc));
         for (unsigned n = 0; n < vgpr.size(); ++n) {
             auto& value = vgpr[n];
             const auto& old = g.before[n];
@@ -313,6 +318,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         while (!guards.empty() && guards.back().restore == no_restore && guards.back().target == pc)
             join();
         vm.guard(guards.size(),check);
+        bool guarded_pair = false;
         if (!guards.empty()) {
             for (const auto& g : guards)
                 check(!g.target || pc < g.target || (&g == &guards.back() && pc == g.target &&
@@ -339,7 +345,13 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 for (const auto& g : guards)
                     check(dst + count <= g.restore || dst >= g.restore + 2);
             }
-            check((i.op == SBranch && guards.back().alternate_end) || scalar_arm || local_vcc ||
+            auto& arm = guards.back();
+            guarded_pair = guards.size() == 1 && !arm.alternate_end && arm.target && !arm.restore_pc &&
+                arm.restore < 106 && arm.mask.extent == Extent::unknown &&
+                i.op == SBufferLoadDwordx2 && d.kind == K::VccLo;
+            if (arm.waiting_pair)
+                check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
+            check((i.op == SBranch && arm.alternate_end) || guarded_pair || scalar_arm || local_vcc ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
@@ -884,7 +896,28 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         case SBufferLoadDword: case SBufferLoadDwordx2: case SBufferLoadDwordx4:
         case SBufferLoadDwordx8: case SBufferLoadDwordx16: {
             check(phase == body || (phase == position && primitive_done));
+            if (guarded_pair) {
+                check(!pending && !required_prefix &&
+                      a.kind == K::ScalarRegister && sm.direct(a.reg,4) &&
+                      i.wordCount == 2 && i.rawWords[0] == (0xf4241a80u | (a.reg >> 1)) &&
+                      (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
+                const auto prior = std::ranges::find_if(stage.reads,[&](const Read& r) {
+                    return r.prefix() && r.sgpr == a.reg-8;
+                });
+                check(prior != stage.reads.end());
+                required_prefix = Prefix{prior->slot,unsigned(i.memoryOffset)+8,pc};
+                // No new request on the EXECZ bypass. Keep both halves
+                // undefined until the arm's own LGKM drain, then kill at join.
+                save(106,{});
+                save(107,{});
+                guards.back().waiting_pair = guards.back().clobbers_vcc = true;
+                break;
+            }
             scalar_load(sm,stage.reads,params_msl,i,physical(d));
+            const auto& r = stage.reads.back();
+            if (required_prefix && guards.empty() && r.prefix() &&
+                r.slot == required_prefix->slot && r.offset+r.bytes >= required_prefix->end)
+                required_prefix.reset();
             for (unsigned j = 0; j < i.dataDwordCount; ++j) overwrite(physical(d)+j);
             pending = true;
             break;
@@ -919,6 +952,16 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             break;
         }
         case SWaitcnt:
+            if (!guards.empty() && guards.back().waiting_pair) {
+                auto& arm = guards.back();
+                for (unsigned j = 0; j < 2; ++j) {
+                    const auto index = required_prefix->end/4 - 2 + j;
+                    save(106+j,emit("(" + arm.mask.condition + ") ? b" +
+                        std::to_string(required_prefix->slot) + "[" + std::to_string(index) + "] : 0u"));
+                }
+                arm.waiting_pair = false;
+                break;
+            }
             // A position-only export wait does not switch masks when
             // primitive connectivity was already emitted.
             if (phase == position && primitive_done && immediate(a,0xff0f)) break;
@@ -1145,6 +1188,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         throw std::runtime_error("unsupported vertex scalar dataflow at byte " + std::to_string(pc) +
                                  " (RDNA op " + std::to_string(opcode) + ")");
     }
+    if (required_prefix)
+        throw std::runtime_error("unproven vertex buffer prefix at byte " +
+                                 std::to_string(required_prefix->load_pc));
     check(phase == finished && !pending && vm.issued == vm.retired);
     vm.textures(stage,params_msl);
     vm.buffers(stage,params_msl,msl,check);

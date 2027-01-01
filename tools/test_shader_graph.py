@@ -22,6 +22,34 @@ def run(probe):
     vertex('late-param', xy + xyz + [vm | 1], exports=after,
            contains=['word56_0', 'word64_2', 'uint r0 = word64_0;'], absent=['word64_3'])
     vertex('early-param', xy + xyz + [vm | 1], 'VMovB32', exports=POSITION + [0x7E0A0309] + PARAM)
+    # An EXECZ-local pair can use bytes already covered by a mandatory
+    # direct buffer binding. Neither VCC word survives the restore.
+    prior = [0xF424000E, 0xFA000000, LOAD_WAIT]
+    cover = [0xF424000E, 0xFA000018, LOAD_WAIT]
+    pair = [0xF4241A8E, 0xFA000010]
+    uses = [0x7E0A026A, 0x7E10026B]
+
+    def pair_arm(body, mask=VCC):
+        return [compare(1, 128, 5), save(20, mask), 0xBF880000 | len(body), *body, restore(20)]
+
+    live = pair_arm(pair + [LOAD_WAIT] + uses)
+    vertex('pair-guard', prior + live + cover,
+           contains=[') ? b20[4] : 0u;', ') ? b20[5] : 0u;'])
+    vertex('pair-empty', pair_arm(pair + [LOAD_WAIT] + uses, 128), absent=['[[buffer('])
+    vertex('pair-full', pair_arm(pair + [LOAD_WAIT] + uses, 126), contains=['b20[4]', 'b20[5]'])
+    vertex('pair-no-slot', live + cover, 'SBufferLoadDwordx2')
+    vertex('pair-short', prior + live + prior, 'SBufferLoadDwordx2')
+    vertex('pair-other-slot', prior + live + [0xF424000C, *cover[1:]], 'SBufferLoadDwordx2')
+    vertex('pair-clobber', prior + [mov(31, 128)] + live + cover, 'SBufferLoadDwordx2')
+    vertex('pair-pending', prior[:-1] + live + cover, 'SBufferLoadDwordx2')
+    vertex('pair-early', prior + pair_arm(pair + uses + [LOAD_WAIT]) + cover, 'VMovB32')
+    vertex('pair-no-wait', prior + pair_arm(pair) + cover, 'SMovB64')
+    vertex('pair-partial', prior + pair_arm(pair + [LOAD_WAIT | 256]) + cover, 'SWaitcnt')
+    vertex('pair-vm', prior + xyz + live + cover + [vm])
+    vertex('pair-vm-early', prior + xyz + live + [0x7E0A0309, vm] + cover, 'VMovB32')
+    for use in uses:
+        vertex('pair-stale', prior + live + [use] + cover, 'VMovB32')
+
     # A live descriptor control selected from two valid definitions.
     load = [0xF4080304, 0xFA000000, LOAD_WAIT]
     choose = [0xBF06800C, sop(0x85000000, 15, 15, 255), 0x4DFAC]
@@ -243,6 +271,7 @@ def run(probe):
         quad_twice('quad-save', 'SMovB32', between=(mov(24 + half, 128),))
     quad_twice('quad-first-read', 'SLoadDwordx4', between=read)
     quad_twice('quad-second-read', 'SLoadDwordx4', after=read)
+    quad_twice('quad-vcc-read', 'SBufferLoadDword', after=(0xF4201A8E, 0xFA000010, LOAD_WAIT))
     quad_twice('quad-incomplete', 'ImageLoad', after=image)
     quad_twice('quad-derivatives', 'ImageSample', after=(*coords, 0xF0800108, sample[1], vm))
     # Exhaust one quad, including helper-only rejections and either empty exit.

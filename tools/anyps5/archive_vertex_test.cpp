@@ -1417,6 +1417,20 @@ int main() try {
     auto skipped = decode(arm);
     if (!skipped.reads.empty() || !skipped.source.contains("= 1u;"))
         throw std::runtime_error("skipped scalar arm changed state");
+    // Only the two unconditional requests contribute to the binding.
+    // The intervening VCC pair reads inside that prefix on active lanes.
+    const auto borrowed = guarded({load,offset,wait,0x7c020a80,0xbe98246a,execz | 5,
+                                   0xf4241a86,offset+16,wait,0x7e0a026a,0x7e10026b,restore,
+                                   load,offset+24,wait});
+    const auto local = decode(borrowed);
+    if (local.reads.size() != 2 || local.reads[0].offset || local.reads[1].offset != 24 ||
+        local.reads[0].slot != local.reads[1].slot ||
+        !local.source.contains("rdna_compare(0u, id, 1u)) ? b4[4] : 0u;") ||
+        !local.source.contains("rdna_compare(0u, id, 1u)) ? b4[5] : 0u;"))
+        throw std::runtime_error("conditional VCC read changed the mandatory prefix");
+    reject(borrowed,21,1u << 25); // register offset
+    reject(borrowed,21,1u << 20); // negative displacement
+    reject(borrowed,26,2u);       // different descriptor
     auto nested = guarded({full, select_exec, save, execz | 7,
                            0xbe9a247e, execz | 4, load, offset, wait, move,
                            0xbefe041a, restore, consume});
