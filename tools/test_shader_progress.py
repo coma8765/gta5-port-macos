@@ -332,7 +332,7 @@ def fixtures(probe, tmp):
 
     # The four unaddressed events require a complete in-command scratch
     # barrier. Recompute the aligned scratch address for each packet position.
-    def graphics_barrier(at, label=None):
+    def graphics_barrier(at, label=None, gcr=0x103c0):
         if label is None:
             label = (0x3000 + 4 * (at + 8) + 11) & ~7
         return ([0xc0004600, 0x407] + event + [0xc0004600, 46, 0xc0004600, 44] +
@@ -341,7 +341,7 @@ def fixtures(probe, tmp):
                  0xc0064900, 0x06000514, 0x20000000, label, 0, 1, 0, 0,
                  0xc0027904, 0x342, 0xc8010000, label,
                  0xc0053c00, 0x06000013, label, 0, 1, 0xffffffff, 25,
-                 0xc0017904, 0x342, 0xc8000000] + flush[2:-1] + [0x103c0])
+                 0xc0017904, 0x342, 0xc8000000] + flush[2:-1] + [gcr])
 
     barrier = graphics_barrier(0)
     check_marker('graphics-alone', barrier, dict(status='reduced', draws=0))
@@ -367,6 +367,28 @@ def fixtures(probe, tmp):
         bad[index] ^= 1
         check_marker('graphics-field-' + str(index), bad,
                      dict(status='blocked', reason='unsupported_sync', word=0))
+
+    # After a three-word draw the NOP starts at 0x302c. Its first
+    # payload dword is already aligned and owns the entire 32-byte label.
+    alternate = graphics_barrier(len(draw), 0x3030, 0x103e0)
+    check_marker('dma-alternate', draw + alternate + draw, dict(status='reduced', draws=2))
+    rejected = dict(status='blocked', reason='unsupported_sync', word=len(draw))
+    for gcr in (0x320, 0xc3a1, 0x1c3e1, 0x103e1):
+        check_marker(f'dma-control-{gcr}', draw + alternate[:-1] + [gcr], rejected)
+    for index in (1, 9, 19, 22, 26, 28, 30, 35, 38, 39, 41, 42, 48, 49, 50, 51, 52, 53):
+        bad = alternate.copy()
+        bad[index] ^= 1
+        check_marker(f'dma-field-{index}', draw + bad, rejected)
+    check_marker('dma-other-label', draw + graphics_barrier(len(draw), 0x3038, 0x103e0), rejected)
+    check_marker('dma-incomplete', draw + alternate[:-8], rejected)
+    check_marker('dma-interrupted', draw + alternate[:-8] + draw + alternate[-8:], rejected)
+    overlap = submission(draw + alternate, extra=[(0x3030, bytes(4))])
+    assert 'Overlap' in analyze('dma-snapshot', '--snapshot', overlap, fails=True)
+    conflict = release[:3] + [0x3030, 0] + release[5:]
+    check_marker('dma-prior-release', conflict + graphics_barrier(len(conflict), gcr=0x103e0),
+                 dict(status='blocked', reason='unsupported_sync', word=len(conflict)))
+    check_marker('dma-later-release', draw + alternate + conflict,
+                 dict(status='blocked', reason='sync_label', word=len(draw + alternate)))
 
     # Unlike graphics-delayed's unrelated register, this table supplies
     # fold_indexed_compute's program pair, resources and all three axes.
@@ -406,7 +428,8 @@ def fixtures(probe, tmp):
     delayed('overflow', packet=[plane[0], 0x55555556, 3, 1, 0x41])
     delayed('table-write', before=release[:3] + [0x8000, 0] + release[5:])
     alias = release[:3] + [0x3000, 0] + release[5:]
-    delayed('command-write', before=alias)
+    delayed('command-write', before=alias,
+            expected=dict(status='blocked', reason='unsupported_sync', word=len(alias + table + image)))
     delayed('later-write', tail=alias,
             expected=dict(status='blocked', reason='sync_label', word=len(run + barrier)))
 

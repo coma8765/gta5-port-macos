@@ -377,6 +377,11 @@ bool record_graphics_barrier(std::span<const Word> words, Address commands,
     const auto nop = at + events.size();
     const Address label = (commands + nop * 4 + 11) & ~Address{7};
     const Word lo = Word(label), hi = Word(label >> 32);
+    // Only the two graphics GCRs from decode_scoped_graphics_sync.
+    // Keep the original acquire intact for record_scratch.
+    const auto payload = words.subspan(nop, 47);
+    const Word gcr = payload.back();
+    if (gcr != 0x103c0 && gcr != 0x103e0) return false;
     const std::array<Word, 47> scratch{
         0xc0081000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0xc0055000, 0xc0000000, 0, 0, lo, hi, 4,
@@ -384,8 +389,8 @@ bool record_graphics_barrier(std::span<const Word> words, Address commands,
         0xc0027904, 0x342, 0xc8010000 | hi, lo,
         0xc0053c00, 0x06000013, lo, hi, 1, UINT32_MAX, 0x19,
         0xc0017904, 0x342, 0xc8000000,
-        0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x103c0};
-    if (!std::ranges::equal(words.subspan(nop, scratch.size()), scratch)) return false;
+        0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, gcr};
+    if (!std::ranges::equal(payload, scratch)) return false;
 
     for (const auto& event : packets.first(4))
         ordered.emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
@@ -536,7 +541,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     auto marker = [&](size_t i) {
         return i < body.size() && (input.words[body[i].offset] & 0xc000ffff) == 0xc000102c;
     };
-    // A marked scratch write requires command ownership throughout the
+    // A scratch write requires command ownership throughout the
     // submission. Index reads and standalone releases can also alias it.
     auto overlaps_commands = [&](Address address, size_t bytes) {
         return bytes && (address < commands ? commands - address < bytes
@@ -715,8 +720,9 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 continue;
             }
             if (!frame && policy == FramePolicy::generic && !sync.active() &&
-                header == 0xc0004600 && w[0] == 0x407 &&
+                header == 0xc0004600 && w[0] == 0x407 && owns_commands() &&
                 record_graphics_barrier(input.words, commands, body.subspan(i), *ordered)) {
+                scratch_owned = true;
                 // These eleven packets journal only sync effects. No SH write
                 // can intervene, and only the immediately following grid qualifies.
                 constexpr size_t barrier_packets = 11;
@@ -724,8 +730,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 if (i >= 2 && next < body.size() && input.words[body[next].offset] == 0xc0031500 &&
                     body[next].payload[1] > 1 && input.words[body[i-1].offset] == 0xc00e7600 &&
                     body[i-1].payload[0] == 0x240 &&
-                    fresh_compute_table(input.words, body[i-2], 14, *current, releases) && owns_commands()) {
-                    scratch_owned = true;
+                    fresh_compute_table(input.words, body[i-2], 14, *current, releases)) {
                     delayed_grid = next;
                 }
                 i = next - 1;
