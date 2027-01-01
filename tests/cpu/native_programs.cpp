@@ -427,8 +427,25 @@ void library_checks() {
           "bsearch proof mismatch");
     check(fallback.callback(memory, {other, 4096, pc+1, Kind::qsort}).status == Status::absent,
           "changed argument retained proof");
-    check(fallback.callback(memory, {other, 4096, pc, Kind::atexit}).status == Status::wrong_abi,
-          "wrong callback ABI");
+    // The same compiled entry can have multiple signatures. A matching
+    // lifecycle descriptor still grants no comparison, even next to a proof.
+    for (auto kind : {Kind::atexit, Kind::cxa_atexit, Kind::posix_thread_create, Kind::thread_create}) {
+        const CallbackTarget lifecycle{other, 4096, pc, kind};
+        auto refused = fallback.callback(memory, lifecycle);
+        check(refused.status == Status::wrong_abi && !refused.unsigned_key, "wrong callback ABI");
+        Callback aliases[]{records[1], {offset, 0, 0, kind, 0}};
+        if (kind < Kind::qsort) std::swap(aliases[0], aliases[1]);
+        auto program = mixed;
+        program.callbacks = aliases;
+        Dispatcher typed(std::make_shared<Program>(program));
+        check(typed.admit(memory) && typed.lookup(pc) && typed.callback(memory, sort).unsigned_key == 2,
+              "missing shared compiled target");
+        refused = typed.callback(memory, lifecycle);
+        check(refused.status == Status::unsupported && !refused.unsigned_key,
+              "compiled lifecycle entry inherited adjacent proof");
+        refused = typed.callback(memory, search);
+        check(refused.status == Status::wrong_abi && !refused.unsigned_key, "unregistered comparator ABI");
+    }
     check(fallback.callback(memory, {other, 4095, pc, Kind::qsort}).status == Status::wrong_image &&
           fallback.callback(memory, {other, 4096, checked_base, Kind::qsort}).status == Status::wrong_image,
           "foreign image retained proof");

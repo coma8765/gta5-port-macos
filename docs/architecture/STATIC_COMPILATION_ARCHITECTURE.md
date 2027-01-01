@@ -291,9 +291,9 @@ check][require] stops the launch with `arm_program_not_admitted`.
 
 ## Dispatch and checked execution
 
-The [live session](../../experiments/live/scoped_live.cpp#L2235-L2253) selects
+The [live session](../../experiments/live/scoped_live.cpp#L2366-L2374) selects
 `cpu::native_arm64()`. FEXCore and Unicorn are deprecated as standalone
-launch choices. The [native engine](../../src/cpu/unicorn.cpp#L3891-L3896)
+launch choices. The [native engine](../../src/cpu/unicorn.cpp#L4016-L4021)
 still uses the checked adapters internally.
 
 [`FexExecutor::run_native`][run] passes guest registers, flags, the program
@@ -321,6 +321,51 @@ checked memory grant, service continuations and first-touch compilation.
 The [direct-call fusion study](STATIC_CALL_FUSION.md) measures how often a
 small leaf returns to a block ending in a direct jump and which frame
 proofs prevent the generator from fusing that path.
+
+### Callback selection and lifecycle
+
+A compiled entry answers where the scheduler can run guest code.
+[Callback records](../../src/cpu/native_program.hpp) separately describe the
+import signature and any proven key width. The [shared selector](../../src/cpu/arm_native.cpp#L994-L1024)
+requires an admitted owner, current text generation, matching image range,
+live target and kind. An absent signature at a known address returns
+`wrong_abi`. A matching descriptor without a proof returns `unsupported`.
+Neither result grants a key width. [Registry tests](../../tests/cpu/native_programs.cpp)
+exercise both refusals beside a proven comparator at the same compiled entry.
+
+[Qsort](../../experiments/live/scoped_qsort.hpp) can reuse a semantic proof
+with `PS5_EXPERIMENT_CALLBACK_PROOFS=1` after live checks. Its existing
+decoder remains available. [Bsearch](../../experiments/live/scoped_bsearch.hpp)
+has an independent opt-in, `PS5_EXPERIMENT_BSEARCH=1`. Both switches default
+to off. Unresolved comparisons that require guest execution use the
+[checked frame](../../experiments/live/scoped_comparator.hpp) and ordinary
+dispatch. Invalid targets still follow the service's error path.
+
+The [compiled comparison study](../../experiments/live/callback_profile.md#side-effecting-compiled-comparisons)
+at `9f7cb397` found one outer probe per productive entry. The miss after
+return belonged to the continuation. In [20 generated comparisons](https://github.com/coma8765/gta5-port-macos/pull/2270),
+moving all 20 bodies from checked to compiled execution added 20 entries
+and 260 native instructions. This measured existing execution. There was
+no duplicate entry lookup to remove and no measured gain from bypassing
+a lifecycle hook. Direct entry remains disabled for every family below.
+
+| Family | Scheduled behavior |
+| --- | --- |
+| Registration and destruction | [ScopedCxx](../../src/services/scoped_cxx.hpp) records exit hooks. [ScopedFinalize](../../experiments/live/scoped_finalize.hpp) stages the newest matching C++ record and removes it before invoking guest code. A nested walk can see new registrations. Plain atexit records stay separate. |
+| Initialization | [Startup](../../experiments/live/scoped_initializers.hpp) and [plugin](../../experiments/live/scoped_plugins.cpp) continuations advance on checked returns. [ScopedOnce](../../experiments/live/scoped_once.hpp) tracks the owner and flag across nested calls. A nonzero low return word publishes success. The [live loop](../../experiments/live/scoped_live.cpp#L891-L900) wakes parked imports after resumption. |
+| Thread creation and exit | [Workers](../../experiments/live/scoped_workers.hpp) receive their own stacks and TLS. The [scheduler](../../experiments/live/scoped_schedule.hpp) retains join ownership while [thread destructors](../../experiments/live/scoped_thread_exit.hpp) run in reverse order on the exiting thread. |
+| Allocation | [Replacement callbacks](../../experiments/live/scoped_callback.hpp) check the calling frame on return. [JSON initialization and release](../../experiments/live/scoped_json_init.hpp) keep their own pending allocator state. |
+| Graphics growth | The [context operation](../../experiments/live/scoped_live.cpp#L920-L934) checks the executable range and enters a [growth frame](../../experiments/live/scoped_growth.hpp) when more buffer space requires guest work. |
+| Notification | [NP and NetCtl polls](../../experiments/live/scoped_np_callbacks.hpp) keep nested polls per thread, validate the target and advance after each guest return. |
+
+The [signed worker regression](../../tests/runtime/static_worker.py) compares
+three once requests with both experiments off and on. The first body fails,
+a changed body succeeds and the published flag completes the third request
+without a call. The [checkpoint guard](../../experiments/live/scoped_live.cpp#L722-L740)
+rejects a save inside the first body. The [scheduler fixture](../../tests/runtime/scoped_workers.cpp)
+checks two contenders across nested and outer wakes, cancellation, TLS
+and deferred join publication. The [finalizer fixture](../../tests/services/batch12.cpp)
+checks the guest write sequence across nested destruction.
 
 ## Verification
 
@@ -423,17 +468,17 @@ An Automatic session may never reach a profiling report. Setting
 [combined]: ../../tools/arm_prebuild.py#L390-L445
 [compile]: ../../tools/arm_prebuild.py#L583-L670
 [launch]: ../../experiments/live/main.cpp#L386-L431
-[admission]: ../../experiments/live/scoped_live.cpp#L698-L710
-[validation]: ../../src/cpu/arm_native.cpp#L922-L971
-[admit]: ../../src/cpu/arm_native.cpp#L973-L982
+[admission]: ../../experiments/live/scoped_live.cpp#L750-L757
+[validation]: ../../src/cpu/arm_native.cpp#L943-L992
+[admit]: ../../src/cpu/arm_native.cpp#L1026-L1035
 [require]: ../../experiments/live/arm_launch.hpp#L12-L20
 [run]: ../../src/cpu/fexcore.cpp#L3102-L3210
-[dispatch]: ../../src/cpu/arm_native.cpp#L994-L1087
+[dispatch]: ../../src/cpu/arm_native.cpp#L1047-L1134
 [step]: ../../src/cpu/fexcore.cpp#L3211-L3265
-[reference]: ../../src/cpu/unicorn.cpp#L2524-L2622
-[test]: ../../tests/runtime/static_worker.py#L157-L304
-[fixture]: ../../tests/runtime/scoped_validation_fixture.cpp#L1351-L1385
-[submission]: ../../experiments/live/scoped_live.cpp#L1120-L1135
+[reference]: ../../src/cpu/unicorn.cpp#L2594-L2658
+[test]: ../../tests/runtime/static_worker.py#L157-L390
+[fixture]: ../../tests/runtime/scoped_validation_fixture.cpp#L1391-L1422
+[submission]: ../../experiments/live/scoped_live.cpp#L1194-L1207
 [counters]: ../../src/cpu/fexcore.cpp#L2724-L2760
 [summary]: ../../src/cpu/fexcore.cpp#L787-L797
 [teardown]: ../../src/cpu/fexcore.cpp#L2266-L2269

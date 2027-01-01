@@ -110,7 +110,16 @@ void finalize_callbacks() {
     e.write(service, std::array<uint8_t, 2>{0xcc, 0xc3});
     // The newest callback tail calls __cxa_finalize on the same DSO.
     e.write(compare, std::array<uint8_t, 2>{0xeb, 0xde});
-    e.write(compare + 8, std::array<uint8_t, 2>{0xcc, 0xc3});
+    // Append each object's low nibble in guest memory before trapping.
+    e.write(compare + 8, std::to_array<uint8_t>({0x48,0xb8})); // movabs rax,data
+    e.write(compare + 10, std::bit_cast<std::array<uint8_t,8>>(data));
+    constexpr auto logged = compare + 23;
+    e.write(compare + 18, std::to_array<uint8_t>({0xc1,0x20,4, 0x09,0x38, 0xcc,0xc3}));
+    auto effects = [&] {
+        uint32_t value{};
+        check(services::scoped_io::get(e.memory(), data, value));
+        return value;
+    };
     loader::Plan plan;
     plan.modules.emplace_back().module.segments.push_back({0, code, 4096, 4096, 5});
     services::ScopedCxx cxx(plan, uint64_t{});
@@ -121,6 +130,7 @@ void finalize_callbacks() {
     };
     cxx.dispatch(services::atexit_nid, e.memory(), {.rdi=compare});
     add(compare+8, 10, 2);
+    add(compare+8, 9, 7);
     add(compare+8, 11, 7);
     add(compare, 7, 7);
     auto t = e.create({.rip=code, .rsp=top, .rax=42, .rdi=7});
@@ -134,12 +144,12 @@ void finalize_callbacks() {
     };
     auto outer = run(service);
     rejects("invalid_finalize_entry", [&] { start(outer, code+6); });
-    check(!h.active() && cxx.exit_count() == 4);
-    check(start(outer, code+5) && cxx.exit_count() == 3);
+    check(!h.active() && cxx.exit_count() == 5);
+    check(start(outer, code+5) && cxx.exit_count() == 4);
     auto inner = run(service);
     check(inner.rdi == 7 && h.accepts(t, inner, stub+15));
-    check(start(inner, stub+15) && cxx.exit_count() == 2);
-    check(run(compare+8).rdi == 11);
+    check(start(inner, stub+15) && cxx.exit_count() == 3);
+    check(run(logged).rdi == 11 && effects() == 0xb);
     add(compare+8, 12, 7);
     auto stop = ScopedFinalize::stop(stub);
     auto r = run(stop);
@@ -148,18 +158,21 @@ void finalize_callbacks() {
     rejects("invalid_finalize_return", [&] { h.resume(cxx, e, t, stale, data, top); });
     rejects("unsolicited_finalize_return", [&] { h.resume(cxx, e, t+1, r, data, top); });
     check(!h.resume(cxx, e, t, r, data, top));
-    check(run(compare+8).rdi == 12);
+    check(run(logged).rdi == 12 && effects() == 0xbc);
+    check(!h.resume(cxx, e, t, run(stop), data, top));
+    check(run(logged).rdi == 9 && effects() == 0xbc9);
     check(h.resume(cxx, e, t, run(stop), data, top) && h.active(t));
     check(h.resume(cxx, e, t, run(stop), data, top) && !h.active());
     auto done = run(code+5);
     check(done.rax == 42 && done.rsp == top && cxx.exit_count() == 2);
     t = e.create({.rip=code, .rsp=top, .rdi=0});
     check(start(run(service), code+5));
-    check(run(compare+8).rdi == 10);
+    check(run(logged).rdi == 10 && effects() == 0xbc9a);
     check(h.resume(cxx, e, t, run(stop), data, top));
     check(run(code+5).rsp == top && cxx.exit_count() == 1);
     t = e.create({.rip=code, .rsp=top, .rdi=0});
     check(!start(run(service), code+5) && !h.active() && !cxx.take_exit()->takes_argument);
+    check(!cxx.exit_count() && effects() == 0xbc9a);
 }
 
 // Alternate two paused searches on distinct stacks. No admitted owner here:

@@ -227,6 +227,44 @@ def check(build, fixture, folder):
             assert boundary['retired_submissions'] == boundary['retired_releases'] == 0
         compare(worker, game)
 
+    # Matching RX entry, changed target on failure, then an already-set flag.
+    # Neither comparator experiment grants a shortcut to a lifecycle callback.
+    game = folder / 'once-targets'
+    subprocess.run([fixture, game, '1', game.name], check=True)
+    worker, _ = prepare(game)
+    states = []
+    for enabled in ('0', '1'):
+        probe = dict(env, PS5_CALLBACK_TIMING='1', PS5_EXPERIMENT_CALLBACK_PROOFS=enabled,
+                     PS5_EXPERIMENT_BSEARCH=enabled)
+        p = subprocess.run([worker, game, '--execute-session', '--native-arm64', '--validate-runtime'],
+                           env=probe, capture_output=True, text=True, timeout=240)
+        assert p.returncode == 1 and json.loads(p.stdout)['reason'] == 'unresolved_call'
+        assert p.stderr.count('ARM_STATIC_OWNER admitted=1') == 1
+        report, = [json.loads(line) for line in p.stderr.splitlines()
+                   if line.startswith('{"type":"runtime_validation"')]
+        assert report['current']['args'][:2] == [1, 0x12]
+        calls = [e for e in report['history'] if e['nid'] == 'DiGVep5yB5w']
+        assert [e['event'] for e in calls] == [5, 8, 10]
+        assert [e['status'] for e in calls] == ['no_direct_return'] * 2 + ['returned']
+        registration = report['history'][3]
+        assert registration['service'] == 'atexit' and calls[0]['args'][1] == registration['args'][0]
+        assert calls[0]['args'][1] != calls[1]['args'][1]
+        assert calls[2]['result'] == 1 and report['history'][5]['args'][0] == 0
+        line, = [s for s in p.stderr.splitlines() if s.startswith('CALLBACK_TOTAL phase=startup family=once ')]
+        row = {k: int(v) for k, v in (field.split('=') for field in line.split()[3:])}
+        assert (row['requests'], row['native'], row['invocations'], row['returns']) == (3, 1, 2, 2)
+        assert not any(row[k] for k in ('unmatched', 'cancelled', 'pending'))
+        states.append((json.loads(p.stdout), report))
+    assert states[0] == states[1]
+
+    # A nested service completes before the owner returns. A checkpoint
+    # here would lose the pending flag and its host-side continuation.
+    archive = folder / 'pending-once'
+    p = subprocess.run([worker, game, '--auto', '--native-checkpoint', '--checkpoint-save', archive,
+                        '--checkpoint-after-calls', '5'], env=env, capture_output=True, text=True, timeout=240)
+    assert p.returncode == 1 and json.loads(p.stdout)['reason'] == 'checkpoint_pending_once'
+    assert not archive.exists()
+
     # Every successful probe checks RAX, final RSI and the residual stack
     # frame in guest code. The mutable leaf also checks the entire argument trace.
     for mode in ('search-proof', 'search-effects', 'search-guards'):
