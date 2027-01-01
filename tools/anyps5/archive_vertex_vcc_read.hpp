@@ -2,23 +2,31 @@
 #include "archive_smem.hpp"
 
 namespace archive_graphics {
-// Preserve the exact retired word behind an explicit (SGPR > 0.0) mask.
+// LaneMask carries a nonnegative read index or -1. Keep implicit VCC
+// distinct so it cannot authorize the explicit-pair descriptor reload.
+inline constexpr int vertex_direct_vcc = 1 << 30;
+
+// Preserve the exact retired word behind an ordered (SGPR > 0.0) mask.
 // A later pair copy may outlive both the source and its descriptor SGPRs.
 inline int vertex_gt_word(const ShaderRecompiler::RdnaInstruction& i, const ScalarMemory& sm,
                           unsigned word = 0) {
     using K = ShaderRecompiler::RdnaOperandKind;
     if (i.op != ShaderRecompiler::RdnaOpcode::VCmpGtF32 || i.wordCount != 2 ||
         i.sourceCount != 2 || i.source1.kind != K::IntegerInlineConstant || i.source1.value != 0 ||
-        i.rawWords[0] != 0x7c0900f9u || i.source0.kind != K::ScalarRegister ||
-        i.destination.kind != K::ScalarRegister ||
-        i.rawWords[1] != (0x86868000u | (i.destination.reg << 8) | i.source0.reg)) return -1;
+        i.rawWords[0] != 0x7c0900f9u || i.source0.kind != K::ScalarRegister) return -1;
+    const bool vcc = i.destination.kind == K::VccLo;
+    if (vcc) {
+        if (word || i.rawWords[1] != (0x86860000u | i.source0.reg)) return -1;
+    } else if (i.destination.kind != K::ScalarRegister ||
+               i.rawWords[1] != (0x86868000u | (i.destination.reg << 8) | i.source0.reg)) return -1;
     const auto x = sm.value(i.source0.reg);
     if (x.terms.size() != 1 || x.terms[0].op != ScalarOffset::loaded || x.terms[0].word != word) return -1;
-    return int(x.terms[0].value);
+    if (x.terms[0].value >= vertex_direct_vcc) return -1;
+    return int(x.terms[0].value) | (vcc ? vertex_direct_vcc : 0);
 }
 
-// The alternate begins with a descriptor reload, LGKM drain, payload
-// read and second drain. Both ranges are private to the alternate.
+// The alternate begins with either a direct payload or a descriptor
+// reload followed by an indirect payload. Each load has its own drain.
 struct VertexVccRead {
     unsigned start{};
     int test = -1;
@@ -39,24 +47,32 @@ struct VertexVccRead {
         using namespace ShaderRecompiler;
         using enum RdnaOpcode;
         const unsigned pc = i.programCounter;
-        if (test < 0 || pc < start || pc >= start+24) return false;
-        if (pc == start && i.op != SLoadDwordx4) {
+        const bool direct = test & vertex_direct_vcc;
+        const unsigned end = start + (direct ? 12 : 24);
+        if (test < 0 || pc < start || pc >= end) return false;
+        if (pc == start && i.op != (direct ? SBufferLoadDwordx4 : SLoadDwordx4)) {
             test = -1;
             return false;
         }
-        require(start+24 <= join);
+        require(end <= join);
         if (pc == start+8 || pc == start+20) {
             require(i.op == SWaitcnt && i.wordCount == 1 && i.rawWords[0] == 0xbf8cc07fu);
             return true;
         }
-        const bool raw = pc == start;
-        require((raw || pc == start+12) && i.op == (raw ? SLoadDwordx4 : SBufferLoadDwordx4) &&
+        const bool raw = !direct && pc == start;
+        require((pc == start || pc == start+12) && i.op == (raw ? SLoadDwordx4 : SBufferLoadDwordx4) &&
                 i.wordCount == 2 && i.dataDwordCount == 4 &&
                 i.source0.kind == RdnaOperandKind::ScalarRegister &&
                 i.destination.kind == RdnaOperandKind::ScalarRegister &&
                 (i.rawWords[0] & 0xffffe000u) == (raw ? 0xf4080000u : 0xf4280000u) &&
                 (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
-        if (raw) descriptor = i.destination.reg;
+        if (direct) {
+            const unsigned dst = i.destination.reg, base = i.source0.reg;
+            require(!(base & 3) && (dst+4 <= base || base+4 <= dst) &&
+                    i.rawWords[0] == (0xf4280000u | dst << 6 | base >> 1));
+            // The join discards both private ranges. Only one was written.
+            descriptor = data = dst;
+        } else if (raw) descriptor = i.destination.reg;
         else {
             data = i.destination.reg;
             require(i.source0.reg == descriptor && data != descriptor);
@@ -66,7 +82,16 @@ struct VertexVccRead {
 
     void validate(std::vector<Read>& reads, auto require) {
         auto& r = reads.back();
-        const auto& cmp = reads.at(test);
+        const auto& cmp = reads.at(test & ~vertex_direct_vcc);
+        if (test & vertex_direct_vcc) {
+            // scalar_load resolved the reaching descriptor. Both references
+            // must still name the same direct user prefix. Its already bound
+            // span covers every payload byte even on VCCZ fallthrough.
+            require(cmp.prefix() && cmp.bytes == 16 && r.prefix() && r.bytes == 16 &&
+                    r.sgpr == cmp.sgpr && r.slot == cmp.slot && r.offset <= cmp.offset);
+            payload = int(reads.size())-1;
+            return;
+        }
         if (r.raw) {
             require(!cmp.raw && !cmp.soffset && cmp.bytes == 16 && !cmp.parent_word &&
                     cmp.parent >= 0 && cmp.parent < test);
