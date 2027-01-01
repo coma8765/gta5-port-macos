@@ -88,3 +88,21 @@ a proof, including insufficient record width for a proven key. Otherwise
 `verify_wall_ns` is elapsed verification time inside the entry, including
 live guards and lookup. Compare it separately from `entry_cpu_ns`, which
 also covers snapshot, sorting and commit for synchronous entries.
+
+## Static bsearch experiment
+
+Set `PS5_EXPERIMENT_BSEARCH=1` to try synchronous searches before the
+first worker starts. This is off by default and independent of qsort.
+Only the admitted, spill-free ascending unsigned 32-bit leaf is eligible.
+The live checks cover R8, the trampoline, stack and both operand ranges.
+Other comparators and unsupported mappings use scheduled guest calls.
+
+Generate `search-proof` and `search-effects` with the same iteration count
+and prepare signed static workers as in the
+[benchmark guide](../../docs/benchmarking/README.md#time-the-prepared-worker).
+Each iteration issues five nonempty searches. With callback timing enabled,
+expect five native completions and zero invocations per eligible iteration
+or eleven guest invocations and returns on the checked path. Empty requests
+also count as native, so exclude them when counting proof hits. Compare
+complete scoped execution with callback timing disabled under the exclusive
+host lease, alternating the same prepared inputs.
