@@ -367,6 +367,50 @@ int main() try {
     grow_jump("e1DFTg+Sd8U", {.rdi=dcb, .rsi=7, .rdx=0x123456780003, .rcx=upper | 12},
               {0xc0023f00, 0x56780000, 0x1234, 0x3f90000c});
 
+    // Setting the index buffer needs one complete three-word packet. The
+    // guest allocator must leave room for the reserved tail as well.
+    {
+        constexpr auto nid = "l4fM9K-Lyks";
+        const auto plan = scoped_fixed_words(nid, {.rdi=dcb, .rsi=0x123456780003});
+        check(plan && plan->checked_append && plan->size == 3 && plan->groups[0] == 3);
+        check(!scoped_fixed_words("l4fM9K-Lyk", {}) && !scoped_fixed_words("l4fM9K-LyksX", {}));
+        ScopedContextOp op;
+        op.begin(dcb, *plan);
+        store(dcb, Descriptor{cursor, cursor + 16, cursor, 0, 0, user, 2});
+        fail_advance(op, false, "unsupported_agc_command_capacity");
+        store(dcb, Descriptor{cursor, cursor + 16, cursor, 0, target, user, UINT32_MAX});
+        fail_advance(op, false, "unsupported_agc_command_capacity");
+        store(dcb, Descriptor{cursor, cursor + 16, cursor, 0, target, user, 2});
+        const auto before = snapshot();
+        check(!op.advance(*engine, false) && op.requested == 5 && op.callback == target &&
+              op.user == user && before == snapshot());
+        auto short_resume = op;
+        fail_advance(short_resume, true, "insufficient_agc_growth");
+        auto bad_resume = op;
+        store(dcb, Descriptor{scratch, scratch + 20, scratch, 0, target, user, 2});
+        fail_advance(bad_resume, true, "invalid_agc_packet_range");
+        const auto next = cursor + 128;
+        store(dcb, Descriptor{next, next + 20, next, 0, target, user, 2});
+        store(next, sentinel);
+        check(op.advance(*engine, true) == next);
+        auto wanted = sentinel;
+        wanted[0] = 0xc0012600;
+        wanted[1] = 0x56780002;
+        wanted[2] = 0x1234;
+        std::array<uint8_t, sizeof(Packet)> bytes{};
+        engine->read(next, bytes);
+        engine->read(dcb + 16, head);
+        check(std::bit_cast<Packet>(bytes) == wanted && std::bit_cast<uint64_t>(head) == next + 12);
+        fail_advance(op, true, "invalid_agc_context_resume");
+
+        // Even a valid callback cannot grow the paused thread's scratch array.
+        constexpr auto local = scratch + 128, storage = local + sizeof(Descriptor);
+        store(local, Descriptor{storage, storage + 0x400, storage + 0x3f8, storage + 0x400, target});
+        op.begin(local, *plan, scratch, {scratch, scratch + map_size});
+        fail_advance(op, false, "invalid_agc_scratch_cursor");
+        check(!op.requested && !op.callback);
+    }
+
     // The scoped recorder and patchers can work on CPU staging memory.
     // Ordinary GPU patchers must reject precisely the same packet.
     for (size_t bank = 0; bank < 3; ++bank) {

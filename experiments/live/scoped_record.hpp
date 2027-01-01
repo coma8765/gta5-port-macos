@@ -3,6 +3,7 @@
 #include "profile.hpp"
 #include "scoped_append.hpp"
 #include "scoped_flow.hpp"
+#include "scoped_index.hpp"
 #include "scoped_packets.hpp"
 #include <optional>
 
@@ -119,6 +120,11 @@ inline ScopedContextWords scoped_indirect_words(const cpu::Registers& regs, uint
 }
 
 inline std::optional<ScopedContextWords> scoped_fixed_words(std::string_view nid, const cpu::Registers& regs) {
+    if (nid == scoped_index_buffer_nid) {
+        auto plan = scoped_single_group(scoped_detail::index_buffer_words(regs));
+        plan.checked_append = true;
+        return plan;
+    }
     if (nid == scoped_flow_nids[0] || nid == scoped_flow_nids[6]) {
         auto plan = scoped_single_group(scoped_jump_words(regs, nid == scoped_flow_nids[6]));
         plan.checked_append = true;

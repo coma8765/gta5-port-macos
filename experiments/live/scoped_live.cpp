@@ -1774,7 +1774,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 };
                 if (pc >= fallback_base && pc < fallback_end) {
                     const auto& offer = checked_fallback_offer(pc, b);
-                    if ((nid == scoped_flow_nids[0] || nid == scoped_flow_nids[6]) && !growing.contains(thread)) {
+                    // Commands inside a growth callback may only append in place.
+                    if ((nid == scoped_flow_nids[0] || nid == scoped_flow_nids[6] ||
+                         nid == scoped_index_buffer_nid) && !growing.contains(thread)) {
                         if (!record(scoped_fixed_words(nid, regs).value(), true)) continue;
                     } else if (nid == acb_flip_nid) value = video.record_flip(engine, regs, stack);
                     else if (offer.nid == context_state_nid) {

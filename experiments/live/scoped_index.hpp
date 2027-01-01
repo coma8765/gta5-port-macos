@@ -24,7 +24,13 @@ inline constexpr std::array<std::string_view, 11> scoped_index_nids{
     "kUlvghKs-mA", // DcbDrawIndirectMulti
 };
 
+inline constexpr auto scoped_index_buffer_nid = scoped_index_nids[4];
+
 namespace scoped_detail {
+inline auto index_buffer_words(const cpu::Registers& r) {
+    return std::array<uint32_t, 3>{0xc0012600, uint32_t(r.rsi) & ~1u, uint32_t(r.rsi >> 32)};
+}
+
 // AnyPS5 7251c7a8 libSceAgc/Command/src/Draw.cpp. Modifier bit 32
 // suppresses the initiator flag even when the low dword requests it.
 inline uint32_t draw_initiator(uint64_t modifier, bool indexed) {
@@ -56,7 +62,7 @@ inline uint64_t scoped_index(cpu::Engine& engine, std::string_view nid, const cp
     if (nid == ids[0]) return emit({0xc0011600, a, (b & 0xa038u) | 0x41u});
     if (nid == ids[1]) return emit({0xc0021600, a, hi(r.rsi), (b & 0xa038u) | 0x41u});
     if (nid == ids[3]) return emit({0xc0001300, a});
-    if (nid == ids[4]) return emit({0xc0012600, a & ~1u, hi(r.rsi)});
+    if (nid == scoped_index_buffer_nid) return scoped_append(engine, r, scoped_detail::index_buffer_words(r), stack);
     if (nid == ids[5]) return emit({0xc0033500, b ? b : 1u, a, b, draw_initiator(r.rcx, true)});
     if (nid == ids[7]) {
         if (!r.rdx) throw std::runtime_error("invalid_scoped_index_address");
