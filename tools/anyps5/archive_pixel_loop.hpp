@@ -203,6 +203,93 @@ struct PixelLoop {
         return copy == none || (copy & ~1u) != pred.saved;
     }
 
+    // Two unsigned half-open ranges. Only the inner body may issue
+    // image reads. The outer prefix must reset its counter on every row.
+    bool match_grid(const ShaderRecompiler::RdnaProgram& program, unsigned start, unsigned end,
+                    const PixelPredicates& pred, PixelLoop& inner) {
+        using namespace ShaderRecompiler;
+        if (pred.guarded() || !pred.copies.empty() || end < start+36) return false;
+        auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(program,pc); };
+        auto range = [&](PixelLoop& range, unsigned first, unsigned last) {
+            const auto *test = at(first), *skip = at(first+4), *back = at(last);
+            if (!test || test->op != O::SCmpLtU32 ||
+                !skip || skip->op != O::SCbranchScc0 || skip->branchTarget != last+4 ||
+                !back || back->op != O::SBranch || back->branchTarget != first ||
+                !at(last+4)) return false;
+            for (auto i : {test,skip,back})
+                if (i->wordCount != 1 || !i->unsupportedReason.empty()) return false;
+            range.counter = scalar(test->source0);
+            range.limit_reg = scalar(test->source1);
+            range.entry = first;
+            range.exit_test = first+4;
+            range.latch = last;
+            range.prefix = "loop" + std::to_string(first);
+            return range.counter != none && range.limit_reg != none;
+        };
+        auto increment = [](const Inst& i, unsigned reg) {
+            return i.op == O::SAddI32 && i.family == RdnaInstructionFamily::SOP2 &&
+                   scalar(i.destination) == reg && scalar(i.source0) == reg &&
+                   i.source1.kind == K::IntegerInlineConstant && i.source1.value == 1;
+        };
+        const auto* step = at(end-4);
+        if (!range(*this,start,end) || !step || !step->unsupportedReason.empty() ||
+            step->wordCount != 1 || !increment(*step,counter)) return false;
+
+        unsigned reset = none, initial = none;
+        bool advanced = false, loaded = false, sampled = false;
+        PixelLoop* scope = this;
+        for (unsigned pc = start+8; pc < end-8;) {
+            const auto* i = at(pc);
+            if (!i || !i->wordCount || !i->unsupportedReason.empty() ||
+                i->wordCount > (end-8-pc)/4) return false;
+            pc += 4*i->wordCount;
+            switch (i->op) {
+            case O::SMovB32:
+                if (scope != this || reset != none || scalar(i->destination) == none ||
+                    scalar(i->source0) == none) return false;
+                reset = scalar(i->destination);
+                initial = scalar(i->source0);
+                break;
+            case O::SCmpLtU32:
+                if (scope != this || !range(inner,i->programCounter,end-8) ||
+                    reset != inner.counter || reset == counter) return false;
+                // Both bounds and the row seed must survive either step.
+                for (auto r : {initial,limit_reg,inner.limit_reg})
+                    if (r == counter || r == reset) return false;
+                scratch.set(reset);
+                scope = &inner;
+                pc += 4;
+                break;
+            case O::SAddI32:
+                if (scope != &inner || advanced || !increment(*i,inner.counter)) return false;
+                advanced = true;
+                break;
+            case O::SWaitcnt:
+                if (scope != &inner || i->rawWords[0] != 0xbf8c3f70u) return false;
+                break;
+            case O::ImageLoad: case O::ImageSample: case O::ImageSampleLz:
+                if (scope != &inner || i->imageDimension != RdnaImageDimension::Dim2D) return false;
+                if (i->op == O::ImageLoad) loaded = true;
+                else {
+                    if (i->imageSampleFlags != RdnaImageSampleFlagLevelZero) return false;
+                    sampled = true;
+                }
+                [[fallthrough]];
+            case O::VCvtF32I32: case O::VCvtF32U32: case O::VMulF32: case O::VMovB32:
+            case O::VMaxF32: case O::VAddF32: case O::VMacF32: {
+                const unsigned count = i->family == RdnaInstructionFamily::MIMG ? i->dataDwordCount : 1;
+                if (i->destination.kind != K::VectorRegister || i->source0.dpp || i->source0.dpp8 ||
+                    !count || i->destination.reg+count > writes.size()) return false;
+                for (unsigned n = 0; n < count; ++n) scope->writes.set(i->destination.reg+n);
+                break;
+            }
+            default: return false;
+            }
+        }
+        writes |= inner.writes;
+        return advanced && loaded && sampled;
+    }
+
     // A counted outer loop with a uniform VCC choice of two complete
     // post-test loops. Save the old counter before the split. The arms
     // may reuse its register, but neither may touch the saved value.
@@ -291,7 +378,8 @@ struct PixelLoop {
 
     std::string carried(unsigned reg) const { return prefix + "v" + std::to_string(reg); }
     void begin(PixelPredicates& pred, PixelInputs& inputs, ScalarMemory& sm, std::string& body, auto require) {
-        body += "    uint " + prefix + " = " + pred.literals[counter] + ";\n";
+        const auto init = pred.literals[counter].empty() ? sm.read(counter) : pred.literals[counter];
+        body += "    uint " + prefix + " = " + init + ";\n";
         for (unsigned r = 0; r < scratch.size(); ++r) {
             if (r != counter && r != copy && !scratch[r]) continue;
             pred.overwrite(r,require);

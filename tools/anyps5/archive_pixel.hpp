@@ -109,7 +109,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                (!op.omod || (fp_dest && (op.explicitSdwaDst || scale) && op.omod <= 3));
     };
     const auto back_edges = PixelLoop::edges(program);
-    std::optional<PixelLoop> loop, outer;
+    std::optional<PixelLoop> loop, outer, row;
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         exec_spill.check(i,require);
@@ -176,6 +176,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         (i.op == O::SMovB64 && i.destination.kind == K::ExecLo &&
                          pc < pred.regions.back().target));
         }
+        if (row && pc == row->entry) {
+            require(outer && !loop && inputs.issued == inputs.retired);
+            loop = std::move(*row);
+            row.reset();
+            loop->begin(pred,inputs,sm,body,require);
+        }
         if (!loop && (!pred.guarded() || outer) && !joined_restore && inputs.issued == inputs.retired &&
             entry_spill.high == entry_spill.none && exec_spill.high == exec_spill.none) {
             const auto it = back_edges.find(pc);
@@ -185,18 +191,22 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     loop = std::move(candidate);
                     loop->begin(pred,inputs,sm,body,require);
                 } else if (!outer) {
-                    PixelLoop arms;
-                    if (arms.match_arms(program,pc,it->second,pred)) {
+                    PixelLoop grid, inner, arms;
+                    if (grid.match_grid(program,pc,it->second,pred,inner)) {
+                        outer = std::move(grid);
+                        row = std::move(inner);
+                        outer->begin(pred,inputs,sm,body,require);
+                    } else if (arms.match_arms(program,pc,it->second,pred)) {
                         outer = std::move(arms);
                         outer->begin(pred,inputs,sm,body,require);
                     }
                 }
             }
         }
-        if (outer && pc == outer->latch) {
+        if (outer && (pc == outer->latch || (outer->exit_test && pc == outer->exit_test))) {
             require(!loop && !pred.guarded());
             outer->branch(pc,pred,inputs,sm,body,require);
-            outer.reset();
+            if (pc == outer->latch) outer.reset();
             pc += 4;
             continue;
         }
