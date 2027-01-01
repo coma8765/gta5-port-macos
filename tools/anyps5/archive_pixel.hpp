@@ -3,6 +3,7 @@
 #include "archive_pixel_guarded_read.hpp"
 #include "archive_pixel_math.hpp"
 #include "archive_pixel_loop.hpp"
+#include "archive_pixel_coverage.hpp"
 #include "archive_sdwa.hpp"
 #include "archive_exec_suffix.hpp"
 #include "archive_alu.hpp"
@@ -26,6 +27,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     using F = RdnaInstructionFamily;
     PixelStage result;
     PixelExports exports;
+    PixelCoverage coverage;
     PixelInputs inputs(request);
     ScalarMemory sm(0);
     PixelPredicates pred;
@@ -98,6 +100,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     i.op != O::SAndn1SaveexecB64 &&
                     i.op != O::SMovB64 && (i.family != F::SOPP || i.op == O::SWaitcnt || i.op == O::SNop));
         if (entry_spill.restoring != entry_spill.none) require(i.op == O::VReadlaneB32);
+        if (ended && coverage.empty && pc >= coverage.empty) {
+            // The exact terminal empty export was checked at the filter.
+            require(i.programCounter == pc && pc <= coverage.empty+12);
+            pc += 4*i.wordCount;
+            continue;
+        }
         require(i.programCounter == pc && !ended && (!exports.done || i.op == O::SEndpgm));
         if (pc < skip_until) {
             pc += 4*i.wordCount;
@@ -113,8 +121,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             pred.join(pc,inputs,body,require);
         }
         while (pred.guarded() && pc == pred.regions.back().target &&
-               pred.regions.back().restore == pred.none)
+               (pred.regions.back().restore == pred.none || pred.regions.back().outer_restore))
             pred.join(pc,inputs,body,require);
+        coverage.check_live(i,pred,wqm,require);
         inputs.guard(pred.regions.size(),require);
         if (pred.guarded()) {
             for (const auto& r : pred.regions) {
@@ -355,6 +364,20 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 pred.scc.clear();
                 break;
             }
+            if (coverage.match(program,i,pred,wqm)) {
+                // The original EXEC copy describes coverage, even when WQM
+                // has added helpers. Snapshot VCC before any aliasing write.
+                require(!exports.seen && exec_spill.high == exec_spill.none &&
+                        entry_spill.high == entry_spill.none);
+                const auto rejected = pred.mask(i.source1,require);
+                coverage.keep = define("bool","!(" + rejected.bit + ")");
+                saved = pred.none;
+                pred.write_pair(i.destination,{},sm,require);
+                if (wqm) saved = dst; // protect the filtered pair until restore
+                pred.scc = "true"; // the surviving arm was entered on SCC1
+                skip_until = pc+12;
+                break;
+            }
             const auto a = pred.mask(i.source0,require), b = pred.mask(i.source1,require);
             // NAND and NOR may set inactive bits. Their wave-wide zero flags
             // cannot be inferred from agreement across the active lanes.
@@ -433,7 +456,15 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             const bool alternate = target && !region.alternate && target->op == O::SAndn2B64 &&
                 target->destination.kind == K::ExecLo && pred.pair(target->source0) &&
                 physical(target->source0) == region.restore && target->source1.kind == K::ExecLo;
-            if (!alternate) {
+            // An inner EXECZ can converge on the exact outer restore.
+            // Select inner VGPRs first. The bypassed save is never used
+            // as the source of that restore, even if its words are reused.
+            if (!alternate && target && pred.regions.size() > 1) {
+                const auto& outer = pred.regions[pred.regions.size()-2];
+                region.outer_restore = outer.restore != pred.none && outer.target == i.branchTarget &&
+                    target->rawWords[0] == (0xbefe0400u | outer.restore);
+            }
+            if (!alternate && !region.outer_restore) {
                 const auto end = exec_restore_pc(program,i.branchTarget,region.restore,require);
                 if (end != i.branchTarget) {
                     pred.forward(pc,end,require);
@@ -889,9 +920,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         }
         case O::Exp:
             require(saved == pred.none && !wqm && !pending && entry_spill.high == entry_spill.none);
+            if (coverage.empty && !exports.seen)
+                body += "    if (!" + coverage.keep + ") discard_fragment();\n";
             exports.emit(i,request,inputs.packed,result,body,read);
             break;
         case O::SEndpgm:
+            require(!coverage.empty || pc+4 == coverage.empty);
             exports.finish(request,pc);
             require(i.rawWords[0] == 0xbf810000u);
             ended = true;

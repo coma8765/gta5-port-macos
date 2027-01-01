@@ -32,6 +32,7 @@ struct PixelPredicates {
         std::array<unsigned,256> packed_before;
         std::bitset<108> written;
         bool alternate{};
+        bool outer_restore{};
         unsigned restore_pc{};
         std::bitset<108> first_wait{};
     };
@@ -99,7 +100,7 @@ struct PixelPredicates {
         masks[base] = {};
         literals[reg].clear();
         for (auto& r : regions) {
-            require(base != r.restore);
+            require(base != r.restore || r.outer_restore);
             r.written.set(reg);
         }
     }

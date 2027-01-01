@@ -658,7 +658,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             }
             else if (i.family == F::VOP1 && (i.op == VRcpF32 || i.op == VRcpIflagF32 ||
                      i.op == VTruncF32 || i.op == VCvtU32F32 || i.op == VCvtI32F32 || i.op == VSqrtF32 ||
-                     i.op == VRsqF32 || i.op == VCeilF32)) {
+                     i.op == VRsqF32 || i.op == VRndneF32 || i.op == VCeilF32)) {
                 const auto src = i.rawWords[0] & 511u;
                 check(src < 249 || src >= 255);
                 const auto x = as_float(a);
@@ -667,6 +667,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 if (i.op == VTruncF32) expr = "as_type<uint>(trunc(" + x + "))";
                 else if (i.op == VSqrtF32) expr = "as_type<uint>(sqrt(" + x + "))";
                 else if (i.op == VRsqF32) expr = "as_type<uint>(rsqrt(" + x + "))";
+                else if (i.op == VRndneF32) expr = "as_type<uint>(rint(" + x + "))";
                 else if (i.op == VCeilF32) expr = "as_type<uint>(ceil(" + x + "))";
                 else if (i.op == VCvtI32F32) expr = float_to_i32(x);
                 else if (i.op == VCvtU32F32)
