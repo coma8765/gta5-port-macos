@@ -1,5 +1,6 @@
 // Offline generated binding checks. Build with the archive_pixel_test flags.
 #include "archive_pixel.hpp"
+#include "archive_program.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <source_location>
 
@@ -14,7 +15,49 @@ static std::span<const uint8_t> bytes(const auto& data) {
     return {reinterpret_cast<const uint8_t*>(data.data()),sizeof(data)};
 }
 
+static void program_reads() {
+    const std::array<Word,5> code{0xbe801f00,0x800000ff,256,0x82010180,0xbf810000};
+    const auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code);
+    std::array<Word,133> allocation{};
+    std::copy(code.begin(),code.end(),allocation.begin()+64);
+    auto reject = [](auto run) {
+        try { run(); } catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted invalid program evidence");
+    };
+    for (uint64_t entry : {0x200001000ull,0xffffff00ull}) {
+        const Snapshot memory[]{{entry-256,bytes(allocation)}};
+        auto pc = program_pc(entry,program,0,memory,"test");
+        check(pc.address == entry+4);
+        ProgramAdd add{pc,0,4};
+        check(add.match(program.instructions.at(1)) && add.carry == (entry == 0xffffff00ull));
+        check(add.match(program.instructions.at(2)) && add.pointer.address == entry+260);
+        ScalarMemory sm(0);
+        sm.program_pair(0,add.pointer);
+        std::vector<Read> reads;
+        std::string args;
+        reject([&]{ sm.load(reads,args,false,0,4,4,4); }); // crosses end by a word
+        sm.load(reads,args,false,0,4,4,0);
+        sm.wait();
+        const auto bound = archive_graphics::bind(reads,{},memory);
+        check(bound.size() == 1 && bound.front().data.data() == memory[0].data.data()+516);
+        sm.invalidate(1);
+        reject([&]{ sm.load(reads,args,false,0,4,4,0); });
+        const Snapshot alias[]{memory[0],{entry+4,bytes(code).first(4)}};
+        reject([&]{ program_pc(entry,program,0,alias,"test"); });
+        reject([&]{ program_pc(entry-256,program,0,memory,"test"); });
+        reject([&]{ program_pc(entry,program,16,memory,"test"); });
+        reject([&]{ program_pc(entry,program,0,{},"test"); });
+        allocation[65] ^= 1;
+        reject([&]{ program_pc(entry,program,0,memory,"test"); });
+        allocation[65] ^= 1;
+    }
+    ProgramAdd overflow{{(1ull<<48)-252,0,0},0,4};
+    check(overflow.match(program.instructions.at(1)));
+    reject([&]{ overflow.match(program.instructions.at(2)); });
+}
+
 int main() {
+    program_reads();
     // Read the index through VCC, scale it, then reuse the offset register.
     // The second buffer load overwrites its own descriptor.
     constexpr Word wait = 0xbf8cc07f;
