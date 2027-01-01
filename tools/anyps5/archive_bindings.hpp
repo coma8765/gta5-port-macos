@@ -94,6 +94,7 @@ struct DescriptorRef {
     // A synthesized four-word descriptor keeps immutable expressions over
     // this draw's user bank and earlier loads. Never alias mutable SGPRs.
     std::vector<ScalarOffset> computed{};
+    std::optional<ProgramPointer> program{};
     bool operator==(const DescriptorRef&) const = default;
 };
 
@@ -248,6 +249,26 @@ public:
             if (sampler) check(regs[base+n].load == -2);
             out.computed.push_back(defined_value(base+n));
         }
+        return out;
+    }
+    DescriptorRef program_xy(unsigned base) const {
+        check(base <= general-4 && !(base & 3));
+        const auto pointer = regs[base].program;
+        check(pointer && regs[base+1].program == pointer && !(pointer->address & 3));
+        auto literal = [&](unsigned reg) {
+            const auto expr = value(reg);
+            check(expr.terms.size() == 1 && expr.terms.front().op == ScalarOffset::literal);
+            return expr.terms.front().value;
+        };
+        const auto bytes = literal(base+2), control = literal(base+3);
+        // RDNA 2 ISA §8.1.4: MTBUF supplies format and identity routing.
+        // Only this non-INVALID raw resource control is verified here.
+        check(bytes && !(bytes & 3) && pointer->contains(0,bytes) &&
+              bytes <= (uint64_t{1} << 48)-pointer->address && control == 0x10005004);
+        DescriptorRef out;
+        out.program = pointer;
+        for (auto word : {uint32_t(pointer->address),uint32_t(pointer->address >> 32),bytes,control})
+            out.computed.push_back({{{ScalarOffset::literal,word}}});
         return out;
     }
     void define(unsigned reg, ScalarOffset value) {
@@ -532,12 +553,31 @@ inline std::array<uint32_t,N> descriptor(DescriptorRef ref, std::span<const Read
 inline ps5::gpu::BufferView indexed_view(const IndexedBuffer& request,
         const std::array<uint32_t,4>& words, std::span<const ps5::gpu::Snapshot> memory,
         std::span<const Read> reads = {}, std::span<const Bound> buffers = {},
-        std::span<const uint32_t> users = {}) {
+        std::span<const uint32_t> users = {}, unsigned vertex_count = 0) {
     using namespace ps5::gpu;
     const Address base = words[0] | (Address(words[1] & 65535) << 32);
     const Word stride = words[1] >> 16, count = words[2];
     if (!base || base % 4 || stride >= 0x4000 || stride % 4)
         throw Error{"invalid_indexed_buffer", 0, base, 0, "resource"};
+    if (const auto& p = request.descriptor.program) {
+        // OOB_SELECT=1 checks only the index (zero here). Require a
+        // zero-based contiguous draw and prove id*8 + immediate + XY
+        // without wrapping either the byte offset or the guest address.
+        if (request.typed != TypedFormat::float_xy || request.formatted_words != 2 ||
+            request.base_offset || stride || words[3] != 0x10005004 ||
+            words != descriptor<4>(request.descriptor,reads,buffers,users))
+            throw Error{"unsupported_buffer_control",3,base,0,"resource"};
+        if (base != p->address || !p->contains(0,count) || count % 4 || !vertex_count ||
+            request.formatted_offset > 4095 || request.formatted_offset % 4 ||
+            request.extent != request.formatted_offset+8 ||
+            Address(vertex_count-1)*8 + request.extent > count ||
+            !std::ranges::any_of(memory,[&](const auto& m) {
+                return m.address == p->owner && m.data.size() == p->size;
+            }))
+            throw Error{"buffer_bounds",2,base,request.extent,"resource"};
+        resource_range(p->owner,p->size,memory);
+        return {base,0,count,resource_range(base,count,memory)};
+    }
     // Keep typed views separate even when the same SGPRs are used for
     // both MTBUF and MUBUF. Typed vectors require exact identity routing.
     const auto control = words[3];

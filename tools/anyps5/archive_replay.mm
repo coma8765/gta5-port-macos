@@ -92,15 +92,16 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
         prefix = pixel_user_prefix(ps, draw.require(0x2c0b), pixel_user, draw.offset);
     const auto vertex_buffers = archive_graphics::bind(vs.reads, vertex_user, memory);
     const auto pixel_buffers = archive_graphics::bind(ps.reads, pixel_user, memory);
-    auto indexed = [&](const MetalStage& stage, const auto& buffers, const auto& users) {
+    auto indexed = [&](const MetalStage& stage, const auto& buffers, const auto& users,
+                       unsigned vertex_count = 0) {
         std::vector<BufferView> views;
         for (const auto& request : stage.buffers) {
             auto words = descriptor<4>(request.descriptor, stage.reads, buffers, users);
-            views.push_back(indexed_view(request, words, memory, stage.reads, buffers, users));
+            views.push_back(indexed_view(request, words, memory, stage.reads, buffers, users, vertex_count));
         }
         return views;
     };
-    const auto vertex_indexed = indexed(vs, vertex_buffers, vertex_user);
+    const auto vertex_indexed = indexed(vs, vertex_buffers, vertex_user, draw.count);
     const auto pixel_indexed = indexed(ps, pixel_buffers, pixel_user);
     std::vector<SampleView> vertex_images;
     for (const auto& sample : vs.samples)

@@ -29,7 +29,7 @@ struct VectorMemory : ReadQueue {
     // Key facts by immutable emitted value. Reusing a VGPR, merging
     // different definitions or entering a loop with a carried value
     // produces a different name and cannot inherit a proof.
-    std::unordered_set<std::string> aligned_64, zero_offsets;
+    std::unordered_set<std::string> aligned_64, zero_offsets, vertex_bytes;
 
     struct Split {
         ReadQueue entry;
@@ -197,13 +197,22 @@ struct VectorMemory : ReadQueue {
                      const std::string& active = {}) {
         using namespace ShaderRecompiler;
         const auto count = i.dataDwordCount, dst = i.destination.reg;
-        // Index only. Bind any proven scalar offset against the current snapshot.
+        // Bind any proven scalar offset against the current snapshot.
         require(i.wordCount == 2 && count && count <= 4 && dst+count <= pending.size());
         TypedFormat typed = TypedFormat::none;
         const bool wide = i.op == RdnaOpcode::TbufferLoadFormatXy ||
                           i.op == RdnaOpcode::TbufferLoadFormatXyz ||
                           i.op == RdnaOpcode::TbufferLoadFormatXyzw;
-        if (i.op == RdnaOpcode::TbufferLoadFormatX) {
+        const bool bytes = wide && i.offen && !i.idxen;
+        if (bytes) {
+            if (!vertex_bytes.contains(get(i.source0.reg)))
+                unsupported(i,"unproven typed buffer byte offset");
+            require(i.family == RdnaInstructionFamily::MTBUF &&
+                    i.op == RdnaOpcode::TbufferLoadFormatXy && count == 2 &&
+                    (i.rawWords[0] & 0xfffff003u) == 0xea011000u &&
+                    (i.rawWords[1] & 0xffe00000u) == 0x80000000u);
+            typed = TypedFormat::float_xy;
+        } else if (i.op == RdnaOpcode::TbufferLoadFormatX) {
             typed = TypedFormat::float_x;
             // RDNA 2 MTBUF format 22 (32_FLOAT). Preserve the float bits.
             // One aligned word with IDXEN, no SOFFSET, cache flags or TFE.
@@ -246,7 +255,8 @@ struct VectorMemory : ReadQueue {
                 unsupported(i,vcc ? "unproven formatted buffer VCC offset" : "unproven formatted buffer scalar offset");
             }
         }
-        const auto source = formatted ? sm.composed(i.source1.reg) : sm.reference(i.source1.reg,4);
+        const auto source = bytes ? sm.program_xy(i.source1.reg) :
+                            formatted ? sm.composed(i.source1.reg) : sm.reference(i.source1.reg,4);
         auto it = std::ranges::find_if(out.buffers,[&](const auto& b) {
             return b.descriptor == source && b.base_offset == offset && b.typed == typed;
         });
@@ -266,13 +276,18 @@ struct VectorMemory : ReadQueue {
         const auto shape = "shape" + id;
         const auto name = "word" + std::to_string(i.programCounter) + "_";
         issue(require);
-        const auto enabled = active.empty() ? "" : "(" + active + ") && ";
+        // For OFFEN, shape.y is bytes. The binder proves the subtraction
+        // safe for every load in this view, including the largest immediate.
+        const auto enabled = bytes ?
+            index + " <= " + shape + ".y - " + std::to_string(i.memoryOffset+8) + "u" :
+            (active.empty() ? "" : "(" + active + ") && ") + index + " < " + shape + ".y";
+        const auto first = bytes ? "(" + index + " >> 2u)" : index + " * " + shape + ".x";
         // Evaluate the index before writing a possibly overlapping VDATA.
         // The binder proves stride, in-record extent and 32-bit arithmetic.
         for (unsigned n = 0; n < count; ++n) {
             const auto word = name + std::to_string(n);
-            body += "    uint " + word + " = " + enabled + index + " < " + shape + ".y ? data" + id +
-                    "[" + index + " * " + shape + ".x + " + std::to_string(i.memoryOffset/4+n) +
+            body += "    uint " + word + " = " + enabled + " ? data" + id +
+                    "[" + first + " + " + std::to_string(i.memoryOffset/4+n) +
                     "u] : 0u;\n";
             put(dst+n,word);
             pending[dst+n] = issued;

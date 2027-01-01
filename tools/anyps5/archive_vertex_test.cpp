@@ -743,7 +743,99 @@ static void vertex_pc() {
     }
 }
 
+static void vertex_typed_bytes() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    auto code = fixture(20,3);
+    code.resize(14);
+    // v2 = id << 3. Place the table at entry+256, crossing a low-word
+    // carry. The second XY overwrites its own address register.
+    code.insert(code.end(), {
+        0x34040a83,0xbe8303ff,0x10005004,0xb0020048,
+        0xbe801f00,0x800000ff,180,0x82010180,
+        0xea011000,0x80000002,0xea011030,0x80000202,0xbf8c3f70,
+        0xf80008cf,0x03020100,0xbf810000});
+    constexpr uint64_t entry = 0xffffff00;
+    Code allocation(64+18);
+    std::copy(code.begin(),code.end(),allocation.begin());
+    const Snapshot owner{entry,{reinterpret_cast<const uint8_t*>(allocation.data()),allocation.size()*4}};
+    const std::span memory(&owner,1);
+    auto lower = [&](const Code& input, VertexState state) {
+        return vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(input),state);
+    };
+    const auto stage = lower(code,{entry,{},memory});
+    auto check = [](bool ok) {
+        if (!ok) throw std::runtime_error("incorrect vertex byte addressing");
+    };
+    check(stage.buffers.size() == 1 && stage.source.contains("r0 = id << (3u & 31u)") &&
+          stage.source.contains("r0 <= shape0.y - 8u ? data0[(r0 >> 2u) + 0u]") &&
+          stage.source.contains("data0[(r0 >> 2u) + 1u]") &&
+          stage.source.contains("r0 <= shape0.y - 56u ? data0[(r0 >> 2u) + 12u]") &&
+          stage.source.contains("data0[(r0 >> 2u) + 13u]"));
+    const auto& request = stage.buffers.front();
+    auto words = descriptor<4>(request.descriptor,{},{},{});
+    auto resolve = [&](std::span<const Snapshot> snapshots, unsigned vertices = 3) {
+        return indexed_view(request,words,snapshots,{},{},{},vertices);
+    };
+    const auto view = resolve(memory);
+    check(view.address == entry+256 && view.bytes.data() == owner.data.data()+256 &&
+          view.bytes.size() == 72 && view.records == 72 && !view.stride);
+    auto invalid = [](auto action) {
+        try { action(); }
+        catch (const Error&) { return; }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted unverified vertex byte read");
+    };
+    invalid([&]{ resolve({}); });
+    invalid([&]{ resolve(memory,0); });
+    invalid([&]{ resolve(memory,4); });
+    invalid([&]{ resolve(memory,UINT32_MAX); });
+    const Snapshot other[]{ {entry+256,view.bytes} };
+    const Snapshot alias[]{owner,other[0]};
+    const Snapshot short_owner[]{ {entry,owner.data.first(owner.data.size()-1)} };
+    invalid([&]{ resolve(other); });
+    invalid([&]{ resolve(short_owner); });
+    const uint64_t top = (uint64_t{1} << 48)-256;
+    const Snapshot high[]{ {top,owner.data} };
+    invalid([&]{ lower(code,{top,{},high}); }); // PC addition exceeds 48 bits
+    invalid([&]{ resolve(alias); });
+    invalid([&]{ lower(code,{entry,{},short_owner}); });
+    invalid([&]{ lower(code,{entry,{},{},memory}); });
+    invalid([&]{ lower(code,{entry+256,{},memory}); });
+    for (auto [n,mask] : std::initializer_list<std::pair<unsigned,Word>>{
+            {0,4},{0,1},{1,1u<<16},{2,4},{3,1},{3,0x5000},{3,1u<<28}}) {
+        words[n] ^= mask;
+        invalid([&]{ resolve(memory); });
+        words[n] ^= mask;
+    }
+    auto change = [&](unsigned n, Word replacement) {
+        auto changed = code;
+        changed[n] = replacement;
+        std::copy(changed.begin(),changed.end(),allocation.begin());
+        invalid([&]{ lower(changed,{entry,{},memory}); });
+        std::copy(code.begin(),code.end(),allocation.begin());
+    };
+    change(14,0x34040a81); // shift by one
+    change(16,0x10000004); // unbound resource
+    change(16,0x10005005); // unverified control
+    auto smaller = code;
+    smaller[17] = 0xb0020044; // last X fits, last Y does not
+    std::copy(smaller.begin(),smaller.end(),allocation.begin());
+    const auto narrow = lower(smaller,{entry,{},memory});
+    const auto& r = narrow.buffers.at(0);
+    const auto desc = descriptor<4>(r.descriptor,{},{},{});
+    invalid([&]{ indexed_view(r,desc,memory,{},{},{},3); });
+    std::copy(code.begin(),code.end(),allocation.begin());
+    change(17,0xb002004c); // resource past owner
+    change(20,182); // misaligned PC displacement
+    change(21,0xbe810380); // replace high half
+    change(22,0xea091000); // different instruction format
+    change(24,0xea011032); // misaligned immediate
+    change(26,0xbf8c3f71); // Y still pending
+}
+
 int main() try {
+    vertex_typed_bytes();
     vertex_pc();
     conditional_scalar_read();
     scalar_sdwa_min();

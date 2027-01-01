@@ -1218,8 +1218,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             } else check(false);
             const bool uniform_move = i.op == VMovB32 && guards.empty() &&
                 (a.kind != K::VectorRegister || broadcasts.contains(reg(a)));
+            const bool vertex_bytes = guards.empty() && i.family == F::VOP2 &&
+                i.op == VLshlrevB32 && immediate(a,3) && read(b) == "id";
             auto& dst = reg(d);
             dst = emit(expr);
+            if (vertex_bytes) vm.vertex_bytes.insert(dst);
             if (uniform_move) broadcasts.insert(dst);
         }
         }
