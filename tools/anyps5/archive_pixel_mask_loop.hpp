@@ -273,6 +273,22 @@ struct PixelMaskLoop {
                i.rawWords[0] == (0x7c020080u | (r << 9));
     }
 
+    static bool retained_select(const Inst& i) {
+        const auto r = i.source1.reg, dst = i.destination.reg;
+        const auto fallback = i.rawWords[0] & 511u;
+        const bool zero = fallback == 128 && i.source0.kind == K::IntegerInlineConstant &&
+                          i.source0.value == 0;
+        const bool minus_one = fallback == 243 && i.source0.kind == K::FloatInlineConstant &&
+                               i.source0.value == 0xbf800000u;
+        return i.op == O::VCndmaskB32 && i.family == F::VOP2 && i.wordCount == 1 &&
+               i.opcodeId == 1 && i.sourceCount == 2 && (zero || minus_one) &&
+               i.source2.kind == K::Unknown && i.source3.kind == K::Unknown &&
+               i.destination2.kind == K::Unknown &&
+               i.source1.kind == K::VectorRegister && r < 256 &&
+               i.destination.kind == K::VectorRegister && dst < 256 &&
+               i.rawWords[0] == (0x02000000u | fallback | (dst << 17) | (r << 9));
+    }
+
     // EXECZ may skip this entire arm. Only lane-local arithmetic, a
     // redundant drain and scalar scratch invalidated at the join are safe.
     static bool retained_effect(const Inst& i) {
