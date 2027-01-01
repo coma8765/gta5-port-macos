@@ -208,7 +208,11 @@ template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x)
 struct float2 { float x,y; };
 struct float4 { float x,y,z,w; };
 struct level { float lod; };
+struct uint2 { uint x,y; };
 struct Texture {
+    constexpr uint get_width() const { return 16; }
+    constexpr uint get_height() const { return 16; }
+    constexpr float4 read(uint2 p, uint) const { return {float(3*p.x + p.y), 0, 0, 0}; }
     constexpr float4 sample(int, float2 uv, level l) const { return {uv.y, uv.x, l.lod, 0}; }
 };
 constexpr Texture image0{};
@@ -224,6 +228,59 @@ constexpr int state0 = 0;
             bad = sampled.copy()
             bad[index] = word
             self.probe([*bad, pixel.FULL, 0], reject=stop)
+        # The row prefix converts x and reloads y from a fixed seed.
+        # Accumulate the integer load and level-zero sample independently.
+        grid = [0xf408060a, 0xfa000000, 0xbf8cc07f, pixel.MOV, 0x7e0202f4,
+                0xbf0a1a18, 0xbf840012, 0x7e080c18, 0xbe9c0319,
+                0xbf0a1b1c, 0xbf84000c, 0x7e0a0c1c, 0x7e040218, 0x7e06021c,
+                0x811c811c, 0xf0000108, 0x00000602, 0xf09c0108, 0x00820704,
+                0xbf8c3f70, 0x06000d00, 0x06020f01, 0xbf82fff2, 0x81188118, 0xbf82ffec]
+        grid_checks = controls.split("static_assert", 1)[0] + """
+constexpr bool operator<(uint2 a, uint2 b) { return a.x < b.x && a.y < b.y; }
+constexpr bool all(bool b) { return b; }
+struct Sample {
+    constexpr float4 sample(int, float2 uv, level l) const {
+        return {uv.x + 4*uv.y + l.lod, 0, 0, 0};
+    }
+};
+constexpr Sample image1{};
+constexpr int state1 = 0;
+"""
+        for x0, y0, x1, y1 in ((2, 1, 2, 5), (1, 3, 4, 3), (3, 2, 1, 0),
+                               (0, 0, 1, 1), (2, 1, 5, 6), (0xffffffff, 0, 1, 1)):
+            loads, samples = 1, 2
+            for x in range(x0, x1):
+                for y in range(y0, y1):
+                    loads += 3*x + y
+                    samples += x + 4*y
+            data = f"uint b20[] = {{{x0}u, {y0}u, {x1}u, {y1}u}};"
+            for suffix, value in (([], loads), ([0x7e000301], samples)):
+                bits, = struct.unpack('<I', struct.pack('<f', value))
+                grid_checks += expect(grid + suffix, bits, data, loops=2)
+            grid_checks += expect([*grid, 0x7e000218], max(x0, x1), data, loops=2)
+        subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
+                       input=grid_checks, text=True, check=True)
+        # Cross-scope skips, stale seed, changed outer counter, missing
+        # waits, overwritten image/sampler, implicit LOD and non-unit step.
+        for index, word in ((6, 0xbf840010), (10, 0xbf84000e), (8, 0xbe9c0318),
+                            (14, 0x81188118), (19, 0xbf8c3f71), (2, 0xbf800000),
+                            (19, 0x7e100280), (17, 0xf0800108),
+                            (23, 0x81188218), (22, 0xbf82fff1)):
+            bad = grid.copy()
+            bad[index] = word
+            self.probe([*bad, pixel.FULL, 0], reject="at byte")
+        # Use a descriptor word as the row counter without disturbing
+        # the coordinates or the two back edges.
+        for reg in (0, 8, 16):
+            bad = grid.copy()
+            bad[8] = 0xbe800319 | reg << 16
+            bad[9] = 0xbf0a1b00 | reg
+            bad[11] = 0x7e0a0c00 | reg
+            bad[13] = 0x7e060200 | reg
+            bad[14] = 0x81008100 | reg << 16 | reg
+            self.probe([*bad, pixel.FULL, 0], reject="at byte")
+        # A zero-trip path cannot initialize a load result for export.
+        self.probe([*grid, 0x7e000306, pixel.FULL, 0], reject="VMovB32")
         # Both scalar arms run a finite post-test loop. Each iteration
         # samples the old coordinate, advances it, then samples again.
         # Overwrite the outer induction register after saving its value.
