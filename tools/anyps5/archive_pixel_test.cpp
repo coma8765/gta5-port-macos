@@ -909,6 +909,85 @@ static void carried_intersection() {
         try { archive_graphics::bind(stage.reads,users,conflict); check(false); }
         catch (const ps5::gpu::Error& e) { check(std::string_view(e.reason) == "overlapping_snapshot"); }
     }
+    // The x4's third word is shared by the active lanes only. Three
+    // moves initialize the bypass before VCCZ skips a replacement of v0.
+    auto vote = guarded;
+    vote[35] += 6;
+    vote.erase(vote.begin()+39);
+    vote.insert(vote.begin()+39,{0x7c0900f9,0x86860022,0x7e000280,0x7e020280,
+                                 0x7e040280,0xbf860001,0x7e000285});
+    const auto voted = RdnaInstructionDecoder{}.Decode(vote);
+    auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(voted,pc); };
+    check(at(140)->branchTarget == 184 && at(156)->source0.reg == 34 &&
+          at(176)->branchTarget == 184 && at(188)->branchTarget == 196);
+    for (unsigned width : {32u,64u}) {
+        PixelRequest request;
+        request.formats = 9;
+        request.wave_size = width;
+        const auto stage = pixel_msl(voted,request);
+        check(stage.reads.size() == 1 &&
+              stage.source.contains("p144_2 = p136 ? b0[6] : 0u;") &&
+              stage.source.contains("bool p156 = rdna_compare(p144_2, 0u, 4u);") &&
+              stage.source.contains("join184_0_176 = p156 ? r180 : r164;") &&
+              stage.source.contains("join196_0 = !p136 ? r192 : join184_0_176;"));
+        const uint64_t wave = ~0ull >> (64-width);
+        for (uint32_t bits : {0u,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0x7fc12345u}) {
+            const uint32_t users[]{0x2000,16u<<16,2,0x4dfac};
+            std::array<uint8_t,32> data{};
+            std::memcpy(data.data()+24,&bits,4);
+            const ps5::gpu::Snapshot memory{0x2000,data};
+            const auto bound = archive_graphics::bind(stage.reads,users,{&memory,1});
+            uint32_t word;
+            std::memcpy(&word,bound.at(0).data.data()+24,4);
+            // Form the guest ballot independently of the emitted guarded
+            // word. With lane zero covered, 0xe selects only its helpers.
+            for (uint64_t active : {0ull,14ull,0x5555555555555555ull,~0ull}) {
+                active &= wave;
+                const uint64_t vcc = std::bit_cast<float>(bits) > 0.f ? active : 0;
+                for (unsigned lane = 0; lane < width; ++lane) {
+                    const bool live = active & (1ull << lane);
+                    const unsigned expected = !live ? 9 : vcc ? 5 : 0;
+                    const auto local = live ? word : 0u;
+                    const bool positive = local > 0 && local <= 0x7f800000u;
+                    const auto inner = positive ? at(180)->source0.value : at(164)->source0.value;
+                    check((live ? inner : at(192)->source0.value) == expected);
+                }
+            }
+        }
+    }
+    for (auto [index,word] : std::initializer_list<std::pair<unsigned,uint32_t>>{
+             {37,0xfa000014}, {38,0xbf8cc17f}, {40,0x86860028}, // missing range, partial wait, unrelated source
+             {40,0x86960022}, {42,0xbeea0380}, {43,0x7c020080}, // modifier, clobber, replacement compare
+             {44,0xbf860002}, {44,0xbf870001}, {45,0xbea00380}}) { // crossing, wrong sense, scalar effect
+        code = vote;
+        code[index] = word;
+        reject(code,9);
+    }
+    // A literal may reuse VCC after the branch. Neither the previous
+    // mask nor the conditional literal is available at the inner join.
+    code = vote;
+    code[35] += 3;
+    code[44] += 2;
+    code.insert(code.begin()+45,{0xbeea03ff,0x40000000});
+    code.insert(code.begin()+48,0x7e020300);
+    const auto scratch = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).source;
+    check(scratch.contains("join192_0_176 = p156 ? r188 : r164;") &&
+          scratch.contains("r192 = join192_0_176;"));
+    code[48] = 0x7e02026a;
+    reject(code,9);
+    code[48] = 0xbf860001;
+    reject(code,9);
+    code = vote;
+    code[35]++;
+    code[44]++;
+    code[45] = 0xf4280c00;
+    code.insert(code.begin()+46,0xfa000010); // even a covered nested read needs an issue proof
+    reject(code,9);
+    code = vote;
+    code[45] = 0x7e100285;
+    code[35]++;
+    code.insert(code.begin()+46,0x7e000308); // v8 undefined on VCCZ bypass
+    reject(code,9);
     for (auto [index,word] : std::initializer_list<std::pair<unsigned,uint32_t>>{
              {1,0xfa000018}, {0,0xf4200a08}, // short prefix or different descriptor
              {0,0xf4200000}, // clobber descriptor after taking the address
