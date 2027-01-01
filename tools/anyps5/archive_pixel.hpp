@@ -2,6 +2,7 @@
 
 #include "archive_pixel_guarded_read.hpp"
 #include "archive_pixel_scc.hpp"
+#include "archive_pixel_saved_vote.hpp"
 #include "archive_pixel_math.hpp"
 #include "archive_pixel_writeback.hpp"
 #include "archive_pixel_mask_loop.hpp"
@@ -59,6 +60,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         ScalarMemory source;
     };
     std::optional<UniformCompare> comparison;
+    std::optional<PixelSavedVote> saved_vote;
     const auto lane_width = pixel_lane_width(request,program);
     PixelExecSpill exec_spill;
     // Direct EXEC operands are opaque. They can only be reassembled as
@@ -955,6 +957,22 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require(!vcc || masks[106].uniform);
             auto condition = vcc ? masks[106].bit : pred.scc;
             require(!condition.empty());
+            if (saved_vote && (pc == saved_vote->first || pc == saved_vote->second)) {
+                require(i.op == O::SCbranchVccz && !pred.guarded() && !pred.narrowed() &&
+                        !pending && choices.waiting.empty() && inputs.issued == inputs.retired &&
+                        masks[saved_vote->pair].bit == saved_vote->bit);
+                if (pc == saved_vote->first) {
+                    require(condition == saved_vote->bit);
+                    if (saved_vote->select(result.reads,request)) break;
+                    skip_until = i.branchTarget;
+                } else {
+                    // A true first vote covers every lane in unchanged EXEC.
+                    // Intersecting it with EXEC cannot take the inner skip.
+                    require(condition == pred.scc);
+                }
+                saved_vote.reset();
+                break;
+            }
             // Only the adjacent SCC0 can consume this bit test. A set bit
             // bypasses the entire arm. Fallthrough preserves entry EXEC
             // (including WQM helpers) and uses normal VMEM retirement.
@@ -1286,6 +1304,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 condition = "rdna_compare(" + a + ", " + b + ", " + std::to_string(i.opcodeId) + "u)";
             } else condition = Compare::integer(i.op,a,b);
             pred.write_pair(i.destination,{define("bool",condition),uniform},sm,require);
+            if (uniform && compare_mods && request.linked && request.verified_draw &&
+                !request.memory.empty() && !pred.guarded() && !loop && !outer && !coverage.empty &&
+                !pending && choices.waiting.empty() && !result.specialized() && literals[106].empty())
+                saved_vote = PixelSavedVote::match(program,i,sm,result.reads,masks[dst].bit);
             // retained() checked a covered x4 and an immediate LGKM drain.
             // Require its very next instruction to compare one of those
             // published words against inline zero, with no SDWA modifiers.
