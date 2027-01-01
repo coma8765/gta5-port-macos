@@ -1408,13 +1408,24 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         case O::VOrB32:
             emit_bits(vector_or(i,read,require));
             break;
-        case O::VXorB32:
-            // Only a materialized VCC word is data. A comparison owns both
-            // words and supplies just a per-lane condition.
-            require(i.family == F::VOP2 && i.wordCount == 1 && i.source0.kind == K::VccLo &&
-                    i.source1.kind == K::VectorRegister && masks[106].bit.empty());
+        case O::VXorB32: {
+            const auto word = i.rawWords[0];
+            require(i.family == F::VOP2 && i.opcodeId == 0x1d && (word >> 25) == 0x1d &&
+                    i.sourceCount == 2 && !i.is64Bit && i.source2.kind == K::Unknown &&
+                    i.source3.kind == K::Unknown && i.destination2.kind == K::Unknown &&
+                    i.destination.kind == K::VectorRegister && dst == ((word >> 17) & 255u) &&
+                    i.source1.kind == K::VectorRegister && i.source1.reg == ((word >> 9) & 255u));
+            if (i.source0.kind == K::LiteralConstant) {
+                require(i.wordCount == 2 && (word & 511u) == 255 && i.source0.value == i.rawWords[1]);
+            } else {
+                // Only a materialized VCC word is data. A comparison owns both
+                // words and supplies just a per-lane condition.
+                require(i.wordCount == 1 && (word & 511u) == 106 && i.source0.kind == K::VccLo &&
+                        masks[106].bit.empty());
+            }
             emit_bits(read(i.source0) + " ^ " + read(i.source1));
             break;
+        }
         case O::VMinU32: case O::VMaxU32: case O::VMaxI32: case O::VAndB32: case O::VAddNcU32: {
             const auto src = i.rawWords[0] & 511u;
             require(i.family == F::VOP2 && (src < 249 || src >= 255));
