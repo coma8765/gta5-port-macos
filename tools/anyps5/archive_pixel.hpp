@@ -377,6 +377,15 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 // DWORD, no integer clamp, scale, sign extension or source modifiers.
                 require(i.family == F::VOP2 && (i.rawWords[1] & 0x7f7fff00u) == 0x06060600u);
                 break;
+            case O::VFloorF32:
+                // DWORD VGPR to DWORD VGPR, DIV2 only, with default FP32 denormal handling.
+                require(i.family == F::VOP1 && (i.rawWords[0] & 0xfe01ffffu) == 0x7e0048f9u &&
+                        (i.rawWords[1] & 0xffffff00u) == 0x0006c600u &&
+                        i.source0.kind == K::VectorRegister && i.source0.reg == (i.rawWords[1] & 255u) &&
+                        !i.source0.negate && !i.source0.absolute && !i.destination.clamp &&
+                        i.destination.omod == 3 && i.destination.reg == ((i.rawWords[0] >> 17) & 255u) &&
+                        (!request.float_mode || !(*request.float_mode & 0x30u)));
+                break;
             case O::VSqrtF32:
                 // Unmodified DWORD VGPR to DWORD VGPR. emit_float clamps the root.
                 require(i.family == F::VOP1 && (i.rawWords[1] & 0xffffff00u) == 0x00062600u &&
@@ -1073,6 +1082,16 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         case O::VRndneF32: case O::VTruncF32: case O::VCeilF32: {
             const auto src = i.rawWords[0] & 511u;
             require(i.family == F::VOP1 && (sdwa || src < 249 || src >= 255));
+            if (sdwa && i.op == O::VFloorF32) {
+                // The frontend flushes subnormal inputs, quiets NaNs and
+                // maps either zero sign to +0 when scaling the result.
+                const auto raw = read(i.source0);
+                const auto magnitude = define("uint",raw + " & 0x7fffffffu");
+                emit_bits(magnitude + " < 0x00800000u ? 0u : " + magnitude + " > 0x7f800000u ? (" +
+                          raw + " | 0x00400000u) : " +
+                          float_result(i.destination,"floor(as_type<float>(" + raw + "))"));
+                break;
+            }
             const auto x = fp(i.source0);
             switch (i.op) {
             case O::VSinF32: case O::VCosF32:
