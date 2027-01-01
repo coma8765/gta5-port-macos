@@ -75,6 +75,22 @@ struct Compare {
         return a + relation + b;
     }
 
+    // RDNA 2 VOPC 136. Classify the original bits so signaling NaNs,
+    // signed zero and subnormal values survive floating-point optimizations.
+    static constexpr const char* class_msl = R"(
+inline bool rdna_class_f32(uint bits, uint mask) {
+    uint magnitude = bits & 0x7fffffffu;
+    bool negative = (bits >> 31u) != 0u;
+    uint index;
+    if (magnitude > 0x7f800000u) index = (bits >> 22u) & 1u;
+    else if (magnitude == 0x7f800000u) index = negative ? 2u : 9u;
+    else if (magnitude >= 0x00800000u) index = negative ? 3u : 8u;
+    else if (magnitude != 0u) index = negative ? 4u : 7u;
+    else index = negative ? 5u : 6u;
+    return (mask & (1u << index)) != 0u;
+}
+)";
+
     // VOPC F32 condition bits select less, equal, greater and unordered.
     // Compare representations to keep NaNs and signed zero independent of
     // Metal's floating-point optimization mode.

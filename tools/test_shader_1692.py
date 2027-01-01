@@ -4,7 +4,7 @@ import struct
 import subprocess
 import unittest
 
-from test_shader_1662 import restore, select, sop2
+from test_shader_1662 import VCC, compare, restore, sdwa, select, sop2
 from test_shader_1666 import ZERO, read, scalar, vector, vop3, write
 import test_shader_1667 as pixel
 
@@ -64,6 +64,40 @@ template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x)
             source += f"static_assert([] {{\n{body[1]}return {body[2]};}}() == {expected}u);\n"
         subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
                        input=source, text=True, check=True)
+
+    def test_class_f32(self):
+        prefix = [*vector(1, 0x7f800001), *scalar(4, 0x1f8)]
+        suffix = [*select(VCC), pixel.FULL, 0]
+        op = sdwa(0x88, 1, 4, 0x86060000)
+        stage = self.probe([*prefix, *op, *suffix])
+        self.assertIn('rdna_class_f32(r0, 504u)', stage)
+        self.assertIn('(p16) ? 1u : 0u', stage)
+        helper = re.search(r'inline bool rdna_class_f32\(.*?\n\}', stage, re.S)
+        self.assertIsNotNone(helper)
+        source = 'using uint = unsigned;\n' + helper[0].replace('inline ', 'constexpr ') + '\n'
+        # Exercise opposite signs of NaNs, both zeros and both boundaries
+        # between a subnormal, a normal and an infinity.
+        cases = ((0x7f800001, 0xffbfffff), (0x7fc00000, 0xffffffff),
+                 (0xff800000,), (0xff7fffff, 0x80800000), (0x807fffff, 0x80000001),
+                 (0x80000000,), (0,), (1, 0x007fffff), (0x00800000, 0x7f7fffff), (0x7f800000,))
+        for index, values in enumerate(cases):
+            for bits in values:
+                for mask in (0, 0x1f8, 0x3ff, 0xfffffc00, *(1 << i for i in range(10))):
+                    expected = 'true' if mask & (1 << index) else 'false'
+                    source += f'static_assert(rdna_class_f32({bits}u, {mask}u) == {expected});\n'
+        subprocess.run(['clang++', '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'],
+                       input=source, text=True, check=True)
+        alternate = sdwa(0x88, 1, 4, 0x86060000, 6)
+        text = self.probe([*prefix, *alternate, *select(6), pixel.FULL, 0])
+        self.assertIn('rdna_class_f32(r0, 504u)', text)
+        plain = self.probe([*vector(1, 1), *vector(2, 128), compare(0x88), *suffix])
+        self.assertIn('rdna_class_f32(r0, r8)', plain)
+        for flags in (0x96060000, 0x86050000, 0x85060000, 0x86061000):
+            self.probe([*prefix, *sdwa(0x88, 1, 4, flags), *suffix], reject='VCmpClassF32')
+        self.probe([*prefix, *sdwa(0x88, 1, 4, 0x86060000, 7), *suffix], reject='VCmpClassF32')
+        self.probe([*vector(1, 1), 0xf4080100, 0xfa000010, *op, *suffix], reject='VCmpClassF32')
+        self.probe([0x7e000280, *sdwa(0x88, 2, 4, 0x86060000), 0xbf860001, 0x7e000281,
+                    pixel.FULL, 0], reject='SCbranchVccz')
 
     def test_half_and_cube_bits(self):
         source = "using uint = unsigned;\n"
