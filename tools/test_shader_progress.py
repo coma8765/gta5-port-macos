@@ -186,17 +186,20 @@ def fixtures(probe, tmp):
         analyze(kind+'-corrupt', '--snapshot', path, fails=True)
     # A generic release is valid outside an ordered barrier. Keep the
     # embedded registered program unchanged as we vary the command stream.
-    def submission(words, change=None, empty=False, live=False, resources=None):
+    def submission(words, change=None, empty=False, live=False, resources=None, extra=()):
         data = snapshot(change)
         if live:
             struct.pack_into('<I', data, 8, 2)  # Simulate a queue capture for structural checks.
         struct.pack_into('<I', data, 40, len(words))
         data[44:48] = struct.pack(f'<{len(words)}I', *words)
         if empty or resources is not None:
-            resources = resources or []
-            struct.pack_into('<I', data, 28, len(resources))
+            struct.pack_into('<I', data, 28, 0)
             del data[44+len(words)*4+24:-4]
-            for address, body in resources:
+            extra = resources or ()
+        if extra:
+            count, = struct.unpack_from('<I', data, 28)
+            struct.pack_into('<I', data, 28, count + len(extra))
+            for address, body in extra:
                 data[-4:-4] = struct.pack('<QI', address, len(body)) + body
         struct.pack_into('<I', data, len(data)-4, zlib.crc32(data[:-4]))
         saved = tmp/'commands.ps5s'
@@ -223,6 +226,46 @@ def fixtures(probe, tmp):
         result = analyze(reason, '--snapshot', submission(words))
         assert result['snapshot']['command_reduction'] == dict(status='blocked', reason=reason, word=at)
         assert result['snapshot']['request_shader_count'] == 1
+
+    # A direct grid with fresh SH state can enclose its flush in a DCB
+    # marker. The dispatch and metadata must not count as draws.
+    table = [0xc0036300, 0x8000, 0, 0x80000000, 1]
+    bank = [0xc0087600, 0x240] + list(range(8))
+    grid = [0xc0031500, 4, 1, 1, 0x41]
+    launch = table + bank + grid
+    push = [0xc001102c, 0x64636261, 0]
+    flush = event + [0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x380]
+    pop = [0xc0017904, 0x342, 0xc2000000]
+    marked = push + flush + pop
+    pairs = [(0x8000, struct.pack('<II', 0x20, 1))]
+
+    def check_marker(name, words, expected, resources=pairs):
+        result = analyze('marker-' + name, '--snapshot', submission(words, extra=resources))
+        assert result['snapshot']['command_reduction'] == expected, name
+
+    check_marker('draw', launch + marked + draw, dict(status='reduced', draws=1))
+    check_marker('short', launch + [0xc000102c, 0x747374] + flush + pop,
+                 dict(status='reduced', draws=0))
+    check_marker('missing', launch + marked, dict(status='blocked', reason='missing_range', word=0), [])
+    check_marker('truncated', launch + push[:-1],
+                 dict(status='blocked', reason='truncated_packet', word=20))
+    for index in (0, 3, 4, 5, 12, 13, 14, 15):
+        changed = marked.copy()
+        changed[index] ^= 1
+        check_marker(str(index), launch + changed,
+                     dict(status='blocked', reason='unsupported_operation', word=20))
+    for name, prefix, body in [
+            ('no-table', bank + grid, marked),
+            ('wrong-bank', table + [bank[0], 0x241] + bank[2:] + grid, marked),
+            ('dimensions', launch[:-1] + [0x61], marked),
+            ('barrier', launch + event, marked),
+            ('length', launch, [0xc002102c] + push[1:] + [0] + flush + pop),
+            ('unterminated', launch, [0xc000102c, 0x64636261] + flush + pop),
+            ('padding', launch, push[:-1] + [0x100] + flush + pop),
+            ('order', launch, push + pop + flush),
+            ('unclosed', launch, push + flush)]:
+        check_marker(name, prefix + body,
+                     dict(status='blocked', reason='unsupported_operation', word=len(prefix)))
 
     # Use a live-origin fixture only to exercise the indexed planner. The
     # shader registration alone cannot establish the program at either draw.
