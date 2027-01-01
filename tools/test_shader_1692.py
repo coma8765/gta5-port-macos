@@ -458,6 +458,71 @@ struct Image {
                     [*write(1, 127)], [*write(0, 126)]):
             self.probe([*bad, ZERO, pixel.FULL, 0], regs, reject="unsupported pixel")
 
+    def test_orn_exec(self):
+        cmp = compare(0xc5, 128, 2)  # position.x != 0
+        orn = sop2(0x17, 4, VCC, 126)
+        begin = [0xbe88047e, 0xbefe0a7e]
+        end = [restore(8), pixel.FULL, 0]
+        # Overwrite VCC before consuming the snapshot. The helper lanes
+        # participate in WQM even when the entry coverage is a single bit.
+        code = [*begin, cmp, orn, 0xbeea0480, *select(4), *end]
+        for width in (32, 64):
+            regs = {**pixel.state(9), 0xa1b3: 0x302, 0xa1b4: 0x302,
+                    0xa1b6: 0x8000 if width == 32 else 0}
+            stage = self.probe(code, regs)
+            body = re.search(r'    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),',
+                             stage, re.S)
+            self.assertIsNotNone(body)
+            source = """#include <bit>
+#include <initializer_list>
+using uint = unsigned;
+using Mask = unsigned long long;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+constexpr uint run(float x) {
+    struct { float x; } position{x};
+""" + body[1] + 'return ' + body[2] + ';}\n'
+            source += f'constexpr uint width = {width};\n' + """
+static_assert([] {
+    constexpr Mask full = ~Mask(0) >> (64 - width);
+    for (Mask coverage : {Mask(0), Mask(1), Mask(1) << (width-1), full}) {
+        Mask exec = 0;
+        for (uint i = 0; i < width; i += 4)
+            if (coverage & (15ull << i)) exec |= 15ull << i;
+        for (Mask vcc : {Mask(0), 0x5aa55aa5a55aa55aull, full}) {
+            Mask expected = ((vcc & exec) | ~exec) & full;
+            for (uint i = 0; i < width; ++i)
+                if ((exec >> i) & 1)
+                    if (run(float((vcc >> i) & 1)) != ((expected >> i) & 1)) return false;
+        }
+    }
+    return true;
+}());
+"""
+            subprocess.run(['clang++', '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'],
+                           input=source, text=True, check=True)
+
+        suffix = [*select(4), pixel.FULL, 0]
+        self.check_quad(self.probe([cmp, orn, *suffix]))
+        self.probe([orn, *suffix], reject='SOrn2B64')
+        self.probe([cmp, save(6, VCC), cmp, restore(6), orn, *suffix], reject='SOrn2B64')
+        for word in (0xbeea0380, 0xbeeb0380):
+            self.probe([cmp, word, orn, *suffix], reject='SOrn2B64')
+        for word in (0xbe840380, 0xbe850380):
+            self.probe([cmp, orn, word, *suffix], reject='VCndmaskB32')
+        self.probe([cmp, *begin, orn, *select(4), *end], reject='SOrn2B64')
+        self.probe([cmp, save(6, VCC), orn, restore(6), *suffix], reject='SOrn2B64')
+        for bad in (sop2(0x17, 4, 126, VCC), sop2(0x17, 5, VCC, 126),
+                    sop2(0x16, 4, VCC, 126)):
+            self.probe([cmp, bad, *suffix], reject='SOrn2')
+        # Even a uniform zero VCC leaves inactive bits unknown to a lane.
+        uniform = [ZERO, *begin, 0xbeea0480, orn]
+        self.probe([*uniform, 0xbf840001, ZERO, *end], reject='SCbranchScc0')
+        self.probe([*uniform, 0xbeea0404, 0xbf860001, ZERO, *end], reject='SCbranchVccz')
+        self.probe([*uniform, 0xbf068180, 0xbf840001, ZERO, *end])
+        # A checked nonempty return does not authorize a second iteration.
+        loop = [0xbf880005, cmp, orn, 0xbf880002, ZERO, 0xbf82fffa]
+        self.probe([*begin, 0xbe8a047e, *loop, restore(10), *end], reject='at byte 24')
+
     def test_wqm_execz(self):
         begin = [ZERO, 0xbe88047e, 0xbefe0a7e, 0xbe8a047e]
         end = [restore(10), restore(8), pixel.FULL, 0]
