@@ -269,14 +269,31 @@ int main() {
         arm.insert(arm.begin()+28,body.begin(),body.end());
         return arm;
     };
+    // Read the first and last words of a retired s32:47 load. The
+    // reverse subtraction overwrites its vector input before the MAC.
+    const Code load{0xf4300800,0xfa000000,0xbf8cc07f};
+    const Code accumulate{
+        low,half,0xd7600004,0x10908,
+        0x060200f9,add_abs,             // v1 = half + abs(v0)
+        0x08080220,0x0a08082f,         // v4 = s32 - v1, then v4 -= s47
+        0x3e000901,low,two,            // v0 += v1 * v4, replace VCC_LO
+        0x060000f9,sub_abs};           // v0 = two - abs(v0)
+    auto with_load = [&](Code code) {
+        code.insert(code.begin(),load.begin(),load.end());
+        return code;
+    };
     regs[0xa1b3] = regs[0xa1b4] = 0x302; // position.x in v2
-    for (bool varying : {false,true}) for (unsigned limit : {7u,8u}) {
+    auto predicate = [&](bool varying, unsigned limit) {
         auto code = masked;
         code[17] = 0xbf048004 | (limit<<8);
         if (varying) {
             code[2] = 0x7d8a0480; // 0 != position.x under expanded EXEC
             code[19] = 0x85ea806a; // VCC = SCC ? VCC : 0
         }
+        return code;
+    };
+    for (bool varying : {false,true}) for (unsigned limit : {7u,8u}) {
+        auto code = predicate(varying,limit);
         // On every represented lane the expected bit is the scalar test
         // gated by the optional position test. Select directly into s4:5
         // without any spills, EXEC changes, OR-NOT or width evidence.
@@ -315,6 +332,26 @@ int main() {
         reference_code[4] = half;
         reference_code[5] = 0xbe8f03ff;
         reference_code[6] = two;
+        // Under independent SAVEEXEC, make the accumulator an explicit
+        // third MAD source. The extra word and NOP replace the second
+        // literal write, keeping every emitted definition at the same PC.
+        for (unsigned x : {0u,1u,4u}) for (unsigned y : {0u,1u,4u}) {
+            auto body = accumulate;
+            body[8] = 0x3e000100u | x | (y<<9);
+            Code straight{nop,nop,nop,nop,0x060200f9,0x2686060e,
+                          0x08080220,0x0a08082f,0xd5410000,
+                          (256u+x) | ((256u+y)<<9) | (256u<<18),nop,
+                          0x060000f9,0x3686060f};
+            auto independent = reference_code;
+            independent.insert(independent.begin()+28,straight.begin(),straight.end());
+            const auto result = translate(with_load(independent),0);
+            check(result.contains("as_type<float>(b0[0]) - as_type<float>(r140)"));
+            check(result.contains("as_type<float>(r148) - as_type<float>(b0[15])"));
+            check(result.contains(" + as_type<float>(r116)"));
+            check(result.contains("as_type<float>(1073741824u) + -abs(as_type<float>(r156))"));
+            check(result.contains("join176_0 = p104 ? r168 : r84;"));
+            check(translate(with_load(extend(branch,body)),64) == result);
+        }
         // Independent reads from s14 and s15 under SAVEEXEC. Vary the
         // number of uses without changing the control flow or the join.
         for (unsigned extra : {0u,1u,9u}) {
@@ -615,7 +652,7 @@ int main() {
     reject_read(36,0xbeea0304,36); // conditional scalar in place of the literal
     reject_read(36,0xbf860005,36); // no vote on either literal
     reject_read(36,0xbf8cc07f,36); // a conditional wait could execute even with empty EXEC
-    reject_read(36,0x3e000100,36); // MAC needs a separate accumulator proof
+    reject_read(36,0x3e00006a,36); // no scalar VCC factor
     reject_read(38,low,38); // earlier reads cannot authorize clobbering the new definition
     reject_read(42,0xbefe0402,14); // skip the filtered restore
     reject_read(47,0xbefe0406,47); // original before expanded
@@ -623,6 +660,77 @@ int main() {
     reject_read(53,0x7e000301,53); // v1 has no value on the bypass
     reject_read(53,0xbf860001,53); // the join restores neither VCC mask
     reject_read(53,select,53);     // no SCC survives either
+
+    const auto mac = with_load(extend(arm,accumulate));
+    check(translate(mac,0,{.stop=6}).empty());
+    check(translate(mac,32,{.stop=6}).empty());
+    check(translate(mac,64,{.stale=true,.stop=6}).empty());
+    check(translate(mac,64,{.missing=true,.stop=6}).empty());
+    auto chain = accumulate;
+    chain.insert(chain.begin()+9,64,0x3e000900); // v0 += v0 * v4
+    check(translate(with_load(extend(arm,chain)),64).contains(
+        "r412 = as_type<uint>(as_type<float>(r408) * as_type<float>(r152) + as_type<float>(r408))"));
+    auto reject_mac = [&](unsigned word, uint32_t op, unsigned stop,
+                          std::source_location at = std::source_location::current()) {
+        // The same proof is required with empty EXEC and a mixed lane mask.
+        for (unsigned limit : {7u,8u}) {
+            auto branch = guarded(intersect(transfer(predicate(true,limit))));
+            auto code = with_load(extend(branch,accumulate));
+            code.at(word) = op;
+            check(translate(code,64,{.stop=stop}).empty(),at);
+        }
+    };
+    // Missing definitions and the mixed spill VGPR are invalid in each
+    // of the three operand positions, even if the other two are valid.
+    for (unsigned r : {5u,8u}) {
+        reject_mac(39,0x3e000901u | (r<<17),39);
+        reject_mac(39,0x3e000900u | r,39);
+        reject_mac(39,0x3e000101u | (r<<9),39);
+    }
+    reject_mac(39,0x3e000820,39); // even a ready scalar is not a vector factor
+    reject_mac(39,0x56000901,39); // fused encoding
+    reject_mac(39,0xbf8cc07f,39); // no conditional wait
+    for (auto [first,second] : {std::pair{0x3e0008f9u,0x06060601u}, // SDWA
+                                {0x3e0008fau,0xff080001u},         // quad permutation
+                                {0xd51f8000u,0x00020901u}}) {      // VOP3 clamp
+        auto code = mac;
+        code[40] = first;
+        code[41] = second;
+        check(translate(code,64,{.stop=40}).empty());
+    }
+    changed = mac;
+    changed[40] = 0x3e0008f9;
+    changed[41] = 0x06060401; // partial destination may fail during decode
+    check(translate(changed,64).empty());
+    changed = mac;
+    changed[0] = 0xf4201a40; // s105 is the last general scalar word
+    changed[37] = 0x08080269;
+    changed[38] = 0x0a080869;
+    check(!translate(changed,64).empty());
+    reject_mac(2,0xbf8cc17f,37); // lgkmcnt(1) leaves the load pending
+    changed = mac;
+    changed[2] = nop;
+    changed[37] = 0x0808020c; // independent s12, s47 is still pending
+    check(translate(changed,64,{.stop=38}).empty());
+    // Issue a vector read into v5 after WQM expansion. Whether used as a
+    // factor or the accumulator, it must retire before entering the arm.
+    for (uint32_t op : {0x3e000905u,0x3e000b01u,0x3e0a0901u}) {
+        auto code = mac;
+        code[39] = op;
+        code.insert(code.begin()+5,{0x7e180281,0x7e1a0281,0xf0000108,0x0004050c,0xbf8c3f71});
+        check(translate(code,64,{.stop=33}).empty());
+        code[9] = 0xbf8c3f70;
+        check(!translate(code,64).empty());
+    }
+    for (unsigned r : {4u,5u,10u,11u,48u,106u,107u}) {
+        reject_mac(37,0x08080200u | r,37);
+        reject_mac(38,0x0a080800u | r,38);
+    }
+    reject_mac(28,mac[28]+1,28); // bypass local restore
+    reject_mac(46,0x14108,45);   // original before expanded
+    reject_mac(54,0xbefe0402,54); // stale expanded pair
+    reject_mac(55,0x7e000301,55); // arm-only factor on the bypass
+    reject_mac(55,0x7e00026a,55); // no surviving VCC literal
 
     // Empty EXEC can still fall through when ~W supplies inactive bits.
     // At the join neither the old pair nor the replacement low word is

@@ -168,15 +168,27 @@ struct PixelWqmSpill {
         // From here on, accept only full lane-local writes. The shared
         // ALU handlers validate modifiers and read operands before put().
         require(arm.written[106] && arm.written[source]);
-        const bool vectors = i.family == F::VOP2 && i.wordCount == 1 &&
-            i.source0.kind == K::VectorRegister && i.source1.kind == K::VectorRegister;
+        const bool binary = i.family == F::VOP2 && i.wordCount == 1 && i.sourceCount == 2 &&
+            i.source1.kind == K::VectorRegister;
+        const bool vectors = binary && i.source0.kind == K::VectorRegister;
         switch (i.op) {
-        case O::VSubF32: case O::VMulF32: require(vectors); return;
+        case O::VSubF32: case O::VSubrevF32:
+            // A scalar operand must reach the arm unchanged. The ordinary
+            // scalar read still checks its definition and wait state.
+            require((i.op == O::VSubF32 && vectors) ||
+                    (binary && i.source0.kind == K::ScalarRegister && i.source0.reg < 106 &&
+                     !arm.written[i.source0.reg]));
+            return;
+        case O::VMulF32: require(vectors); return;
+        case O::VMacF32:
+            // Only the unmodified, non-fused VOP2 form. The shared MAC
+            // reads both factors and the old destination before put(),
+            // including when a factor aliases the accumulator.
+            require(vectors && i.opcodeId == 0x1f);
+            return;
         case O::VMinF32: require(literal || vectors); return;
         case O::VMaxF32:
-            require(vectors || (i.family == F::VOP2 && i.wordCount == 1 &&
-                    i.source0.kind == K::IntegerInlineConstant && !i.source0.value &&
-                    i.source1.kind == K::VectorRegister));
+            require(vectors || (binary && i.source0.kind == K::IntegerInlineConstant && !i.source0.value));
             return;
         case O::VMadF32:
             require(i.family == F::VOP3 && i.wordCount == 2 && !(i.rawWords[0] & 0xff00u) &&
