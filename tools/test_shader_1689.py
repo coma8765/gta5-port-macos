@@ -14,9 +14,7 @@ def check(probe, name, words, stop=None, contains=(), absent=(), primitive=False
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / f'{stage}-{name}.bin'
         path.write_bytes(struct.pack(f'<{len(words)}I', *words))
-        args = [probe, '--no-metal']
-        if not primitive:
-            args.extend(['--pixel-inspect', '-'])
+        args = [probe, '--no-metal', '--vertex-inspect' if primitive else '--pixel-inspect', '-']
         output = subprocess.check_output([*args, path], text=True)
     rows = {r[2]: r for line in output.splitlines() if (r := line.split('\t'))[0] == 'R'}
     assert rows['decode'][3] == 'ok', (name, rows)

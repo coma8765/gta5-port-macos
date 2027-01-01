@@ -95,6 +95,19 @@ static void indexed_loads() {
     request.extent += 4;
     reject("buffer_bounds",memory);
     request.extent -= 4;
+    for (auto lanes : {2u,3u}) {
+        request.formatted_words = lanes;
+        request.extent = 4*lanes;
+        require(indexed_view(request,words,memory).records == 2);
+        words[3] = 0x14204;
+        reject("unsupported_buffer_control",memory);
+        words[3] = 0x4dfac;
+        request.formatted_offset = 4;
+        reject("buffer_bounds",memory); // requested lanes fit but full float4 crosses the stride
+        request.formatted_offset = 0;
+    }
+    request.extent = 16;
+    request.formatted_words = 4;
     words[3] = 0x14204; // a single UINT cannot supply formatted XYZW
     reject("unsupported_buffer_control",memory);
     request.formatted_words = 1;
@@ -139,7 +152,83 @@ static void image_loads() {
     } catch (const Error& e) { require(std::string_view(e.reason) == "unsupported_image"); }
 }
 
+static void synthesized_descriptors() {
+    using E = ScalarOffset;
+    auto literal = [](Word x) { return E{{{E::literal,x}}}; };
+    auto reject = [](auto op) {
+        try { op(); }
+        catch (const Error&) { return; }
+        catch (const ScalarMemory::DataflowError&) { return; }
+        throw std::runtime_error("invalid descriptor was accepted");
+    };
+    std::array<Word,12> words{0x2000,24u << 16,2,0x4dfac,0,0,0,0,0,0,0,0};
+    std::array<Word,12> data{};
+    data[1] = 11; data[7] = 22;
+    auto bytes = [](const auto& a) {
+        return std::span(reinterpret_cast<const uint8_t*>(a.data()),sizeof(a));
+    };
+    const Snapshot memory[]{{0x1000,bytes(words)},{0x2000,bytes(data)}};
+    ScalarMemory sm(8);
+    std::vector<Read> reads;
+    std::string args;
+    sm.load(reads,args,false,8,12,4,0);
+    reject([&]{ sm.composed(12); });
+    sm.wait();
+    const auto ctrl = sm.value(15);
+    const E choose{{{E::user,2}}};
+    const E offset{{{E::user,3}}};
+    sm.define(15,E::three(E::select,choose,ctrl,literal(0x14204)));
+    IndexedBuffer req{sm.composed(12),12,3};
+    req.base_offset = offset;
+    sm.invalidate(15);
+    reject([&]{ sm.composed(12); });
+    std::array<Word,4> users{0x1000,0,1,0};
+    auto run = [&] {
+        const auto bound = archive_graphics::bind(reads,users,memory);
+        const auto desc = descriptor<4>(req.descriptor,reads,bound,users);
+        return indexed_view(req,desc,memory,reads,bound,users);
+    };
+    require(run().address == 0x2000);
+    users[3] = 4;
+    const auto shifted = run();
+    require(shifted.address == 0x2004 && shifted.bytes[0] == 11 && shifted.bytes[shifted.stride] == 22);
+    users[2] = 0;
+    reject(run);
+    users[2] = 1;
+    for (auto bad : {1u,12u,0xfffffffcu}) { users[3] = bad; reject(run); }
+    users[3] = 8;
+    require(run().bytes.size() == 40);
+    words[3] = 0;
+    reject(run);
+    words[3] = 0x4dfac;
+    require(run().address == 0x2008);
+    const auto extract = E::three(E::extract_lo,literal(0x80000000u),literal(0x12345678u),literal((12u<<16)|28u));
+    require(extract.resolve({},{}) == 0x788u);
+    const auto high = E::three(E::extract_hi,literal(0x80000000u),literal(0x12345678u),literal(64u<<16));
+    require(high.resolve({},{}) == 0x12345678u);
+
+    // Partial, stale and invalid controls never borrow a prior binding.
+    ScalarMemory sampler(0);
+    for (unsigned n = 0; n < 3; ++n) sampler.define(40+n,literal(n ? 0 : 0x92));
+    reject([&]{ sampler.composed(40,true); });
+    sampler.define(43,literal(0));
+    const auto ref = sampler.composed(40,true);
+    require(descriptor<4>(ref,{},{},{}) == std::array<Word,4>{0x92,0,0,0});
+    std::array<Word,4> loaded{0x92,0,0,0};
+    const std::array<Read,1> source{Read{0,0,16,true}};
+    const std::array<Bound,1> binding{Bound{0,bytes(loaded)}};
+    const DescriptorRef indirect{0,0};
+    require(descriptor<4>(indirect,source,binding,{}) == descriptor<4>(ref,{},{},{}));
+    loaded[2] = 0x06000000;
+    require(descriptor<4>(indirect,source,binding,{}) != descriptor<4>(ref,{},{},{}));
+    reject([&]{ descriptor<4>(indirect,source,{},{}); });
+    sampler.define(40,literal(1));
+    require(descriptor<4>(ref,{},{},{})[0] == 0x92);
+    require(descriptor<4>(sampler.composed(40,true),{},{},{})[0] == 1);
+}
+
 int main() try {
+    synthesized_descriptors();
     image_loads();
     indexed_loads();
     check_pixel_bindings();

@@ -92,7 +92,7 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
         std::vector<BufferView> views;
         for (const auto& request : stage.buffers) {
             auto words = descriptor<4>(request.descriptor, stage.reads, buffers, users);
-            views.push_back(indexed_view(request, words, memory));
+            views.push_back(indexed_view(request, words, memory, stage.reads, buffers, users));
         }
         return views;
     };

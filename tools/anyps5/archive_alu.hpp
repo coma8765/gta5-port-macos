@@ -1,0 +1,76 @@
+#pragma once
+
+#include "RdnaDecoder/RdnaProgram.hpp"
+#include <stdexcept>
+#include <string>
+
+namespace archive_graphics {
+// VOP2 uses VCC implicitly. VOP3B encodes the destination mask pair in
+// bits 8..14. Accept only unmodified, unclamped forms with a mask input.
+inline bool plain_addc(const ShaderRecompiler::RdnaInstruction& i) {
+    using F = ShaderRecompiler::RdnaInstructionFamily;
+    using K = ShaderRecompiler::RdnaOperandKind;
+    const auto src = i.rawWords[0] & 511u;
+    if (i.family == F::VOP2)
+        return (src < 249 || src >= 255) && i.source2.kind == K::VccLo && i.destination2.kind == K::VccLo;
+    return i.family == F::VOP3 && i.opcodeId == 0x128 && !(i.rawWords[0] & 0x8000u) &&
+           !(i.rawWords[1] >> 27) && (i.source2.kind == K::ScalarRegister || i.source2.kind == K::VccLo);
+}
+
+// Capture both additions before publishing the new predicate. The destination
+// VGPR or carry pair can also be one of the inputs.
+inline std::string add_with_carry(std::string x, std::string y, std::string carry,
+                                  auto emit_partial, auto write_result) {
+    const auto sum = emit_partial(x + " + " + y);
+    const auto result = write_result(sum + " + ((" + carry + ") ? 1u : 0u)");
+    return "(" + sum + " < " + x + " || " + result + " < " + sum + ")";
+}
+
+// Keep NaNs and values outside the signed integer range out of the cast.
+inline std::string float_to_i32(const std::string& x) {
+    return "isnan(" + x + ") ? 0u : " + x + " <= -2147483648.0f ? 0x80000000u : " +
+           x + " >= 2147483648.0f ? 0x7fffffffu : as_type<uint>(int(" + x + "))";
+}
+
+// Shared by primitive and pixel stages. Keep uniformity and mask ownership
+// in the caller, where the state of the current EXEC region is available.
+struct Compare {
+    using O = ShaderRecompiler::RdnaOpcode;
+    static std::string integer(O op, std::string a, std::string b) {
+        const bool signed_order = op == O::SCmpLtI32 || op == O::SCmpLeI32 || op == O::SCmpGtI32 ||
+                                  op == O::SCmpGeI32 || op == O::VCmpLtI32 || op == O::VCmpLeI32 ||
+                                  op == O::VCmpGtI32 || op == O::VCmpGeI32;
+        if (signed_order) {
+            a = "as_type<int>(" + a + ")";
+            b = "as_type<int>(" + b + ")";
+        }
+        const char* relation;
+        switch (op) {
+        case O::SCmpEqI32: case O::SCmpEqU32: case O::VCmpEqI32: case O::VCmpEqU32: relation = " == "; break;
+        case O::SCmpLgI32: case O::SCmpLgU32: case O::VCmpNeI32: case O::VCmpNeU32: relation = " != "; break;
+        case O::SCmpLtI32: case O::SCmpLtU32: case O::VCmpLtI32: case O::VCmpLtU32: relation = " < "; break;
+        case O::SCmpLeI32: case O::SCmpLeU32: case O::VCmpLeI32: case O::VCmpLeU32: relation = " <= "; break;
+        case O::SCmpGtI32: case O::SCmpGtU32: case O::VCmpGtI32: case O::VCmpGtU32: relation = " > "; break;
+        case O::SCmpGeI32: case O::SCmpGeU32: case O::VCmpGeI32: case O::VCmpGeU32: relation = " >= "; break;
+        default: throw std::runtime_error("unsupported integer comparison");
+        }
+        return a + relation + b;
+    }
+
+    // VOPC F32 condition bits select less, equal, greater and unordered.
+    // Compare representations to keep NaNs and signed zero independent of
+    // Metal's floating-point optimization mode.
+    static constexpr const char* float_msl = R"(
+inline uint rdna_order(uint x) {
+    if ((x & 0x7fffffffu) == 0u) return 0x80000000u;
+    return (x & 0x80000000u) ? ~x : x ^ 0x80000000u;
+}
+inline bool rdna_compare(uint x, uint y, uint condition) {
+    bool unordered = (x & 0x7fffffffu) > 0x7f800000u || (y & 0x7fffffffu) > 0x7f800000u;
+    uint a = rdna_order(x), b = rdna_order(y);
+    uint result = unordered ? 8u : a < b ? 1u : a == b ? 2u : 4u;
+    return (condition & result) != 0u;
+}
+)";
+};
+}

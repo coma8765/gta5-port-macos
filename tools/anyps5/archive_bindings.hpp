@@ -37,6 +37,9 @@ struct Bound { unsigned slot; std::span<const uint8_t> data; };
 struct DescriptorRef {
     int load = -2; // -1 is stage user data; nonnegative indexes the read list
     unsigned word{};
+    // A synthesized four-word descriptor keeps immutable expressions over
+    // this draw's user bank and earlier loads. Never alias mutable SGPRs.
+    std::vector<ScalarOffset> computed{};
     bool operator==(const DescriptorRef&) const = default;
 };
 
@@ -53,6 +56,7 @@ struct IndexedBuffer {
     unsigned formatted_words; // zero for raw DWORD reads
     unsigned slot{}, shape_slot{};
     unsigned formatted_offset{};
+    ScalarOffset base_offset{};
 };
 
 struct MetalStage {
@@ -147,6 +151,34 @@ public:
             return {{{ScalarOffset::user,reg-first}}};
         if (r.load >= 0) return {{{ScalarOffset::loaded,unsigned(r.load),r.word}}};
         return r.value;
+    }
+    ScalarOffset defined_value(unsigned reg) {
+        check(reg < regs.size() && regs[reg].load != -1);
+        auto expr = value(reg);
+        check(bool(expr));
+        for (const auto& term : expr.terms)
+            if (term.op == ScalarOffset::user)
+                descriptor_end = std::max(descriptor_end,term.value+1);
+        check(descriptor_end <= descriptor_limit);
+        return expr;
+    }
+    DescriptorRef composed(unsigned base, bool sampler = false) {
+        check(base <= general-4);
+        if (direct(base,4)) return reference(base,4);
+        const auto& src = regs[base];
+        bool intact = src.load >= 0;
+        for (unsigned j = 0; j < 4; ++j)
+            intact &= regs[base+j].load == src.load && regs[base+j].word == src.word+j;
+        if (intact) return reference(base,4);
+        // Partial updates of an unverified user descriptor stay unresolved.
+        DescriptorRef out;
+        for (unsigned n = 0; n < 4; ++n) {
+            // Sampler construction must define all four words. A partial
+            // overwrite of a loaded descriptor cannot inherit stale fields.
+            if (sampler) check(regs[base+n].load == -2);
+            out.computed.push_back(defined_value(base+n));
+        }
+        return out;
     }
     void define(unsigned reg, ScalarOffset value) {
         check(reg < regs.size() && !regs[reg].pending);
@@ -284,6 +316,21 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
     return bindings;
 }
 
+// Offset expressions index logical SMEM requests. A reused Metal slot
+// may cover multiple reads, including a prefix before the requested bytes.
+inline uint32_t resolve_word(const ScalarOffset& expr, std::span<const Read> reads,
+                             std::span<const Bound> buffers, std::span<const uint32_t> user) {
+    std::vector<std::span<const uint8_t>> sources;
+    for (const auto& read : reads) {
+        const auto b = std::ranges::find(buffers,read.slot,&Bound::slot);
+        const auto start = read.prefix() ? read.offset : 0u;
+        if (b == buffers.end() || start > b->data.size() || read.bytes > b->data.size()-start)
+            throw ps5::gpu::Error{"invalid_scalar_offset_source",read.slot};
+        sources.push_back(b->data.subspan(start,read.bytes));
+    }
+    return expr.resolve(user,sources);
+}
+
 // Resolve a texture or sampler descriptor against the same stage's validated
 // bindings. This copies only the descriptor words, never the texture data.
 template <unsigned N>
@@ -295,7 +342,10 @@ inline std::array<uint32_t,N> descriptor(DescriptorRef ref, std::span<const Read
         if (!ok) throw ps5::gpu::Error{"invalid_graphics_descriptor", ref.word, 0, N*4, "resource"};
     };
     std::array<uint32_t,N> result{};
-    if (ref.load == -1) {
+    if (!ref.computed.empty()) {
+        check(N == 4 && ref.computed.size() == N && ref.load == -2 && ref.word == 0);
+        for (unsigned n = 0; n < N; ++n) result[n] = resolve_word(ref.computed[n],reads,bindings,user_data);
+    } else if (ref.load == -1) {
         check(ref.word <= 32-N && ref.word+N <= user_data.size());
         std::copy_n(user_data.begin()+ref.word, N, result.begin());
     } else {
@@ -314,7 +364,9 @@ inline std::array<uint32_t,N> descriptor(DescriptorRef ref, std::span<const Read
 // Metal. Only identity 32-bit lanes need no format conversion. An untyped
 // load can span several words but may not cross a record boundary.
 inline ps5::gpu::BufferView indexed_view(const IndexedBuffer& request,
-        const std::array<uint32_t,4>& words, std::span<const ps5::gpu::Snapshot> memory) {
+        const std::array<uint32_t,4>& words, std::span<const ps5::gpu::Snapshot> memory,
+        std::span<const Read> reads = {}, std::span<const Bound> buffers = {},
+        std::span<const uint32_t> users = {}) {
     using namespace ps5::gpu;
     const Address base = words[0] | (Address(words[1] & 65535) << 32);
     const Word stride = words[1] >> 16, count = words[2];
@@ -327,12 +379,15 @@ inline ps5::gpu::BufferView indexed_view(const IndexedBuffer& request,
     if ((!scalar && !rgba) || request.formatted_words > (scalar ? 1u : 4u))
         throw Error{"unsupported_buffer_control", 3, base, 0, "resource"};
     const Address bytes = Address(stride)*count;
-    // A formatted X read may select one lane from a full float4.
+    // A formatted read may select only the first lanes of a full float4.
     // Prove that the entire format fits, including its immediate offset.
-    if (!count || !request.extent || request.extent % 4 || request.extent > stride ||
-        (request.formatted_words && (request.formatted_offset > stride ||
-         (scalar ? 4u : 16u) > stride-request.formatted_offset)) || bytes > UINT32_MAX)
+    const auto offset = request.base_offset ? resolve_word(request.base_offset,reads,buffers,users) : 0u;
+    if (!count || !request.extent || request.extent % 4 || offset % 4 || offset > stride ||
+        request.extent > stride-offset ||
+        (request.formatted_words && (request.formatted_offset > stride-offset ||
+         (scalar ? 4u : 16u) > stride-offset-request.formatted_offset)) || bytes > UINT32_MAX)
         throw Error{"buffer_bounds", 2, base, request.extent, "resource"};
-    return {base, stride, count, resource_range(base, bytes, memory)};
+    const auto contents = resource_range(base,bytes,memory);
+    return {base+offset, stride, count, contents.subspan(offset)};
 }
 }
