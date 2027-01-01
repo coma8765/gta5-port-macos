@@ -159,6 +159,39 @@ void host_input() {
                         R"({"event":"release","button":"down","surface":3},)"
                         R"({"event":"press","button":"cross","surface":5},)"
                         R"({"event":"release","button":"cross","surface":7}])");
+
+    probe = {};
+    check(probe.parse_buttons(std::string("cross,down,up")) && probe.parse("2,5,8,11") && probe.valid_schedule());
+    start({});
+    probe.start(pad, 1);
+    poll(state, 0, 128);
+    check(probe.select(2, [] {}));
+    poll(state, 0x4000, 128);
+    poll(read, 0, 128);
+    check(probe.select(5, [] {}));
+    poll(read, 0x40, 255);
+    poll(state, 0, 128);
+    check(probe.select(8, [] {}));
+    rejects("pad_output_unwritable", [&] { pad.dispatch(read, memory, {.rdi = 1, .rdx = 1}); });
+    check(probe.deliveries == 4);
+    poll(read, 0x10, 0);
+    failed = pad.dispatch(state, memory, {.rdi = 1});
+    probe.observe_read(pad, 1, state, failed);
+    check(failed == 0x80920001 && probe.deliveries == 5);
+    auto incomplete = probe;
+    rejects("menu_probe_missing_input", [&] { incomplete.select(11, [] {}); });
+    check(!probe.select(9, [] {}));
+    poll(state, 0, 128);
+    check(!probe.complete() && probe.select(11, [] {}) && probe.complete() && probe.captures == 4);
+    poll(read, 0, 128);
+    poll(state, 0, 128);
+    check(evidence() == R"("menu_deliveries":6,"menu_events":[)"
+                        R"({"event":"press","button":"cross","surface":2},)"
+                        R"({"event":"release","button":"cross","surface":2},)"
+                        R"({"event":"press","button":"down","surface":5},)"
+                        R"({"event":"release","button":"down","surface":5},)"
+                        R"({"event":"press","button":"up","surface":8},)"
+                        R"({"event":"release","button":"up","surface":9}])");
 }
 
 void output_bounds(Memory& memory, size_t length, auto query) {

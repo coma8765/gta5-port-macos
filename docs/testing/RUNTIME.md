@@ -261,9 +261,26 @@ B arms Cross and its release. Failed reads consume neither. Allow enough
 flips for both samples before each following target. Missing a required
 surface or release fails the probe.
 
+To acknowledge a prompt and test reversible movement in one session, use
+an explicit list on either a fresh launch or a verified restore. For example,
+to capture before Cross, after Cross, after Down and after Up, replace the
+last line above with these arguments.
+
+```sh
+  --menu-probe-flips 10,40,60,80 --menu-probe-buttons cross,down,up
+```
+
+Choose one to eight comma-separated names from `up`, `right`, `down`, `left`,
+`circle` and `cross`. Repeated names generate separate taps. Supply one more
+strictly increasing positive flip number than buttons. Each successful
+capture arms the next tap except the final capture, which records the
+result after release. Choose gaps that allow the guest to read both samples
+and redraw. Check for six events and four images in this example. Verify
+that the menu appears, the selection moves and the selection returns.
+
 Compare an uninterrupted launch (omit the checkpoint flags) at the same
 targets. Check `menu_restored_flips`, `menu_fresh_surfaces` and
-`menu_captures` separately from the four `menu_events`. Compare the three
+`menu_captures` separately from the two `menu_events` per tap. Compare the
 new `flip-N.ppm` files and their JSON sidecars. Existing files cannot be
 overwritten. Even `menu_probe_complete` requires independent image review
 to establish a menu response.

@@ -112,6 +112,38 @@ void menu_probe() {
     parse({flag, "1,2,3", "--checkpoint-save", "file", "--checkpoint-after-init"}, false);
     parse({flag, "1,2,3", "--stop-after-first-submission"}, false);
 
+    constexpr auto buttons = "--menu-probe-buttons";
+    constexpr auto actions = "cross,down,up";
+    constexpr auto flips = "2,5,8,11";
+    parse({buttons, actions, flag, flips}, true);
+    parse({flag, flips, "--native-checkpoint", "--checkpoint-load", "state", buttons, actions}, true);
+    parse({buttons, "up", flag, "1,2"}, true);
+    parse({flag, "1,2,3", buttons, "down,up"}, true);
+    parse({buttons, actions}, false);
+    parse({flag, flips, buttons}, false);
+    parse({buttons, actions, flag, flips, buttons, actions}, false);
+    parse({flag, flips, buttons, actions, flag, flips}, false);
+    parse({buttons, actions, flag, flips, "--capture-submission", "file"}, false);
+    parse({flag, flips, buttons, actions, "--native-checkpoint", "--checkpoint-save", "file",
+           "--checkpoint-after-init"}, false);
+    for (auto bad : {"", "cross,down", "cross,,up", ",down,up", "cross,down,", "cross,down,up,",
+                     "Cross,down,up", "cross, down,up", "cross,down,unknown", "cross,down,up,left"})
+        parse({flag, flips, buttons, bad}, false);
+    for (auto bad : {"2,5,8", "2,5,8,11,14", "2,5,8,8", "2,5,8,7", "2,5,8,011", "2,5,8,11,",
+                     "2,5,8,18446744073709551616"})
+        parse({buttons, actions, flag, bad}, false);
+    parse({buttons, "up,right,down,left,circle,cross,up,up,up", flag, "1,2,3,4,5,6,7,8,9,10"}, false);
+    auto longest = parse({flag, "1,2,3,4,5,6,7,8,9", buttons, "up,right,down,left,circle,cross,up,up"}, true);
+    uint64_t target = 1;
+    for (auto mask : {0x10u, 0x20u, 0x40u, 0x80u, 0x2000u, 0x4000u, 0x10u, 0x10u}) {
+        check(longest.select(target++, [] {}) && longest.buttons() == mask, "wrong selected button");
+        longest.delivered();
+        check(!longest.buttons(), "missing selected release");
+        longest.delivered();
+    }
+    check(!longest.complete() && longest.select(target, [] {}) && longest.complete() &&
+          longest.deliveries == 16 && !longest.buttons(), "wrong final menu capture");
+
     const std::vector<std::string> load{"--native-checkpoint", "--checkpoint-load", "state"};
     auto both_orders = [&](std::vector<std::string> extra, bool valid) {
         auto flags = load;
