@@ -4851,6 +4851,48 @@ int main() try {
             escaped.insert(escaped.begin()+29,use+j);
             reject_at(escaped,29);
         }
+        // A pending x4 does not own s2. Feed the literal to v5 and
+        // compare with the old vertex id on lanes outside the arm.
+        constexpr Word use2 = 0x7e0a0202, bits = 0x80000001;
+        auto literal_arm = guarded({prior,at,wait,0xbe820385,lane3,copy_mask,invert,execz | 6,
+                                    reload,at,literal2,bits,use2,wait,restore});
+        const auto split = decode(literal_arm);
+        if (split.reads.size() != 1 || !split.source.contains("uint r0 = 2147483649u;") ||
+            !split.source.contains("(!(3u == id)) ? r0 : id;"))
+            throw std::runtime_error("lost private inverted literal");
+        auto uniform = literal_arm;
+        uniform[18] = empty;
+        uniform[19] = select_exec;
+        const auto all = translate(uniform);
+        if (!all.contains("uint r0 = 2147483649u;") || !all.contains("(true) ? r0 : id;"))
+            throw std::runtime_error("lost full inverted literal");
+        uniform[18] = full;
+        uniform.insert(uniform.begin()+29,use2);
+        const auto none = translate(uniform);
+        if (none.contains("2147483649u") || !none.contains("uint r0 = 5u;"))
+            throw std::runtime_error("skipped literal replaced prior scalar");
+        for (Word dst : {4u,5u,6u,7u,8u,9u,20u,21u,24u,25u,106u,107u}) {
+            auto alias = literal_arm;
+            alias[24] = 0xbe8003ff | (dst << 16);
+            reject_at(alias,24);
+        }
+        auto early_literal = literal_arm;
+        early_literal[26] = use;
+        reject_at(early_literal,26);
+        auto late_literal = literal_arm;
+        std::rotate(late_literal.begin()+24,late_literal.begin()+27,late_literal.begin()+28);
+        reject_at(late_literal,25);
+        auto escaped_literal = literal_arm;
+        escaped_literal.insert(escaped_literal.begin()+29,use2);
+        reject_at(escaped_literal,29);
+        auto inline_move = literal_arm;
+        inline_move[24] = 0xbe820380;
+        inline_move[25] = set5;
+        reject_at(inline_move,24);
+        auto second_literal = literal_arm;
+        second_literal[21] += 2;
+        second_literal.insert(second_literal.begin()+26,{literal2,0});
+        reject_at(second_literal,26);
         auto active = replay;
         active[18] = empty;
         active[19] = select_exec;
