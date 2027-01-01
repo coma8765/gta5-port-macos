@@ -216,6 +216,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         const bool select = i.family == F::VOP3 && i.op == VCndmaskB32;
         const bool move = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VMovB32;
         const bool log = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VLogF32;
+        const bool neg_exp = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VExpF32;
         const bool rcp_abs = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VRcpF32;
         const bool clamp_max = d.explicitSdwaDst && i.family == F::VOP2 && i.op == VMaxF32 &&
                                d.clamp && (a.kind == K::IntegerInlineConstant || a.kind == K::FloatInlineConstant) &&
@@ -228,7 +229,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         auto plain = [&](const Arg& x, bool src0 = false, bool dest = false) {
             const bool fp = mad || fp_sdwa || ((extrema || select) && !dest);
             check((!x.absolute || (!dest && (fp || rcp_abs || (src0 && abs_gt)))) &&
-                  (!x.negate || (!dest && (fp || move || neg_add || neg_mac))) &&
+                  (!x.negate || (!dest && (fp || move || neg_add || neg_mac || (src0 && neg_exp)))) &&
                   !x.negateHi && (!x.clamp || (dest && (fp || clamp_max))) &&
                   (!x.omod || (dest && fp_sdwa && x.omod <= 3)) &&
                   !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext &&
@@ -240,7 +241,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         if (d.explicitSdwaDst) {
             check((i.rawWords[0] & 511) == 249 && i.wordCount == 2);
             if (move) check((i.rawWords[1] & 0xff68ff00u) == 0x00000600u);
-            else if (rcp_abs) {
+            else if (neg_exp) {
+                // V_EXP_F32 SDWA, DWORD -VGPR to DWORD with no other modifiers.
+                check(i.sourceCount == 1 && a.kind == K::VectorRegister && a.negate &&
+                      (i.rawWords[0] & ~0x01fe0000u) == 0x7e004af9u &&
+                      (i.rawWords[1] & 0xffffff00u) == 0x00160600u);
+            } else if (rcp_abs) {
                 // DWORD abs(VGPR) to DWORD, without other modifiers or reserved bits.
                 check(a.kind == K::VectorRegister && a.absolute &&
                       (i.rawWords[1] & 0xffffff00u) == 0x00260600u);
@@ -846,7 +852,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             }
             else if (i.family == F::VOP1 && (i.op == VLogF32 || i.op == VFractF32 || i.op == VExpF32)) {
                 const auto src = i.rawWords[0] & 511u;
-                check(log || src < 249 || src >= 255);
+                check(log || neg_exp || src < 249 || src >= 255);
                 const auto x = as_float(a);
                 expr = float_result(d,i.op == VFractF32 ? fract_f32(x) :
                                     i.op == VExpF32 ? "exp2(" + x + ")" : "log2(" + x + ")");

@@ -526,6 +526,30 @@ int main() try {
         if (std::bit_cast<Word>(result) != expected)
             throw std::runtime_error("clamped maximum mismatch");
     }
+    constexpr Word exp5 = 0x7e0a4af9, neg5 = 0x00160605;
+    const auto exponential = guarded({exp5,neg5});
+    if (!translate(exponential).contains("r0 = as_type<uint>(exp2(-as_type<float>(id)));") ||
+        !translate(exponential).contains("7u & r0") ||
+        !translate(guarded({0x7e0a4b05})).contains("exp2(as_type<float>(id))"))
+        throw std::runtime_error("incorrect exponential sign or vector overlap");
+    struct ExpCase { Word bits, expected; };
+    for (ExpCase t : {ExpCase{0,0x3f800000}, {0x80000000,0x3f800000},
+                      {0x40000000,0x3e800000}, {0xc0000000,0x40800000},
+                      {0x7f800000,0}, {0xff800000,0x7f800000}, {0x7fc01234,0x7fc00000}}) {
+        const auto text = translate(guarded({0x7e0a02ff,t.bits,exp5,neg5}));
+        if (!text.contains("uint r0 = " + std::to_string(t.bits) + "u;") ||
+            !text.contains("uint r1 = as_type<uint>(exp2(-as_type<float>(r0)));") ||
+            !text.contains("7u & r1"))
+            throw std::runtime_error("incorrect exponential operand");
+        const float result = std::exp2(-std::bit_cast<float>(t.bits));
+        if (std::isnan(std::bit_cast<float>(t.expected)) ? !std::isnan(result) :
+            std::bit_cast<Word>(result) != t.expected)
+            throw std::runtime_error("incorrect binary32 exponential");
+    }
+    for (unsigned bit = 8; bit < 32; ++bit) reject(exponential,15,1u << bit);
+    reject_at(guarded({exp5,0x0016061e}),14); // undefined v30
+    reject_at(guarded({0xe0042000,0x80030505,exp5,neg5}),16); // pending v5
+
     constexpr Word floor5 = 0x7e0a4800; // v_floor_f32 v5, src
     struct FloorCase { Word bits, expected; };
     for (FloorCase t : {FloorCase{0,0}, {0x80000000,0x80000000},
