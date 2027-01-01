@@ -74,7 +74,9 @@ class Snapshot:
         self.forms = {}
         self.registers = {}
 
-    def __call__(self, raw, groups, branch):
+    def __call__(self, raw, pc, groups, branch):
+        if raw.address != pc:
+            raise ValueError('static instruction address mismatch')
         data = bytes(raw.bytes)[:raw.size]
         facts = self.encodings.get(data)
         if facts is None:
@@ -92,4 +94,4 @@ class Snapshot:
             # Share the form above but never reuse those operands by encoding.
             if not branch and len(self.encodings) < MAX_FORMS:
                 self.encodings[data] = facts
-        return Instruction(raw.address, *facts)
+        return Instruction(pc, *facts)

@@ -149,7 +149,7 @@ def discover(data, base, entry, limit=None, *, stats=None, seeds=(), providers=(
                 mark[pos+1:pos+size] = bytes([interior]) * (size-1)
                 decoded.append(pc)
                 if instructions is not None:
-                    instructions[pc] = retain(raw, groups, branch)
+                    instructions[pc] = retain(raw, pc, groups, branch)
                 pc += size
                 if raw.id in _TRAPS or not _STOP.isdisjoint(groups):
                     break

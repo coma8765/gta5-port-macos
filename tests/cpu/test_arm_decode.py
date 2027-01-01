@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+from arm_decode import Snapshot
 from arm_native import emit, inventory
 from arm_static import discover
 from fex_regions_aot import decoder
@@ -50,12 +51,34 @@ class DecodedImage(unittest.TestCase):
         self.assertIs(first.form, second.form)
         self.assertEqual((first.operands[0].imm, second.operands[0].imm), (BASE + 9, BASE + 19))
 
+    def test_verified_discovery_addresses(self):
+        base = 1 << 36
+        image = bytes.fromhex('90 75 00 c3 cc 90 0f 0b')
+        providers = (lambda *_: [(5, 'pointer')],)
+        instructions = {}
+        rows = discover(image, base, base, providers=providers, instructions=instructions)
+        self.assertEqual(rows, discover(image, base, base, providers=providers))
+        self.assertEqual([pc - base for pc in instructions], [0, 1, 3, 5, 6])
+        for pc, instruction in instructions.items():
+            self.assertIs(instruction.address, pc)
+        self.assertEqual(instructions[base + 1].operands[0].imm, base + 3)
+
+    def test_snapshot_checks_address_even_for_cached_encoding(self):
+        snapshot = Snapshot()
+        nop = next(decoder.disasm(b'\x90', 0))
+        self.assertEqual(snapshot(nop._raw, 0, nop.groups, False).address, 0)
+        with self.assertRaisesRegex(ValueError, 'address'):
+            snapshot(nop._raw, 1 << 36, nop.groups, False)
+
     def test_stale_or_truncated_shape(self):
         instructions = {}
         rows = discover(bytes.fromhex('48 89 d8 c3'), BASE, BASE, instructions=instructions)
         for raw in ('4889', '4889c8c3', '4889d8c390'):
             with self.assertRaisesRegex(ValueError, 'stale static'):
                 inventory([dict(rows[0], hex=raw)], 1, instructions=instructions)
+        instructions[BASE] = instructions[BASE]._replace(address=BASE + 1)
+        with self.assertRaisesRegex(ValueError, 'stale static'):
+            inventory(rows, 1, instructions=instructions)
 
 
 if __name__ == '__main__':
