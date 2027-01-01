@@ -48,10 +48,12 @@ void test_suspend_point(cpu::GuestMemory& memory) {
 }
 }
 
+#include "scoped_rewind_limits_test.hpp"
 #include "scoped_wave_image_test.hpp"
 #include "scoped_wave_dcc_test.hpp"
 
 int main() try {
+    test_scoped_rewind_limits();
     test_wave_image();
     scoped_wave_dcc_test();
     runtime::live_profile::test_scoped_copy_plan();
