@@ -1,6 +1,7 @@
 #pragma once
 
 #include "offline_commands.hpp"
+#include "automatic_pixel.hpp"
 #include "gpu/submission.hpp"
 #include "archive_pixel.hpp"
 #include "archive_vertex.hpp"
@@ -26,6 +27,7 @@ struct Draw {
     std::span<const Packet> packets;
     size_t word;
     std::array<Address,2> entries{};
+    Address width_only_entry{};
 
     Address verified_entry(size_t index, bool primitive) const {
         const auto entry = entries[primitive ? 0 : 1];
@@ -81,7 +83,11 @@ struct Draw {
         }
         auto result = archive_graphics::draw_pixel_request(get,masks);
         result.resources(get,memory);
-        if (auto index = program(0x2c08,'p')) result.base = verified_entry(*index,false);
+        if (auto index = program(0x2c08,'p')) {
+            result.base = verified_entry(*index,false);
+            if (!result.base && width_only_entry == capture.resources[*index].address)
+                result.width_only_entry = width_only_entry;
+        }
         return result;
     }
 };
@@ -99,6 +105,8 @@ inline void analyze(std::string_view stages, auto emit) {
     const auto events = input.reduce_pixel_draws();
     const auto entries = shader_steps::draw_entries(capture);
     const auto packets = inspect(input.body);
+    const auto widths = input.start ? std::map<size_t,Address>{} :
+        automatic::widths(capture,events,packets);
     size_t count = 0;
     for (const auto& item : events) {
         const auto* event = std::get_if<CommandEvent>(&item);
@@ -106,6 +114,7 @@ inline void analyze(std::string_view stages, auto emit) {
         if (++count > 128) throw std::runtime_error("pixel draw limit exceeded");
         Draw draw{capture,stages,*event,snapshots,packets,input.start + event->offset};
         if (auto it = entries.find(draw.word); it != entries.end()) draw.entries = it->second;
+        if (auto it = widths.find(draw.word); it != widths.end()) draw.width_only_entry = it->second;
         if (auto index = draw.program(0x2c08,'p')) emit(draw,*index);
         else std::cout << "UNMATCHED\t" << draw.word << '\n';
     }

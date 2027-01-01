@@ -106,7 +106,7 @@ if(BUILD_TESTING)
     endif()
   endforeach()
   foreach(component bindings vertex pixel smem memory vertex_scc_word vertex_exec_literal_pair vertex_exec_pair vertex_vcc_indirect
-                    buffer_writeback pixel_image_rebind pixel_exec_spill vertex_xy_select program_rebind relative
+                    buffer_writeback pixel_image_rebind pixel_exec_spill pixel_wqm_spill vertex_xy_select program_rebind relative
                     pixel_filtered_quad pixel_filtered_binding pixel_sample_vote vertex_join_pair
                     vertex_count_arm vertex_direct_count vertex_scc_word_shape vertex_count_xy
                     pixel_saved_vote pixel_exec_wide_payload pixel_nested_exec_pair pixel_exec_descriptor_pair
@@ -126,6 +126,13 @@ if(BUILD_TESTING)
   target_include_directories(archive_volume_grid_test PRIVATE "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include")
   target_compile_features(archive_volume_grid_test PRIVATE cxx_std_23)
   add_test(NAME gpu.archive_volume_grid COMMAND archive_volume_grid_test)
+  add_executable(archive_automatic_pixel_test automatic_pixel_test.cpp
+    "${EMULATOR_ROOT}/src/gpu/commands.cpp"
+    "${EMULATOR_ROOT}/src/gpu/submission.cpp")
+  target_include_directories(archive_automatic_pixel_test PRIVATE
+    "${direct}" "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include")
+  target_link_libraries(archive_automatic_pixel_test PRIVATE frontend ZLIB::ZLIB)
+  add_test(NAME gpu.archive_automatic_pixel COMMAND archive_automatic_pixel_test)
   # Exercise the registered primitive mode against the reduced draw packet.
   target_sources(archive_vertex_test PRIVATE
     "${EMULATOR_ROOT}/src/gpu/commands.cpp"

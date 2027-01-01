@@ -43,6 +43,8 @@ struct PixelRequest {
     uint64_t base{}; // exact active PS entry for this allocation only
     uint64_t wave_entry{}; // active PS when the width was decoded, never a verified base
 
+    uint64_t width_only_entry{}; // immutable automatic draw, no resource authority
+
     static uint64_t active_pixel(auto get) {
         const auto lo = get(0x2c08), hi = get(0x2c09);
         if (!lo || !hi || *hi > 255) return 0;
@@ -52,6 +54,7 @@ struct PixelRequest {
     // Only the initialized prefix of this draw's declared PS user bank
     // may supply descriptor roots. Never fill missing registers with zero.
     void resources(auto get, std::span<const ps5::gpu::Snapshot> snapshots) {
+        width_only_entry = 0;
         // Identical program bytes can use different compressed formats.
         // Before replacing any resources, check the verified export order
         // and its physical destinations, even for an empty user bank.
