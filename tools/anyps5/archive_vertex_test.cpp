@@ -273,6 +273,80 @@ void conditional_scalar_read() {
     reject_at(arm,10,draw); // skipped s41 definition
 }
 
+void scheduled_descriptor() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    Code code = fixture(20,3);
+    code.resize(14);
+    code.insert(code.end(), {
+        0xf4080004u | (12u << 6), 0xfa000000u, 0xbf8cc07fu, // s12:15
+        0xbf06820eu, // s14 == 2
+        // Only v10 changes, including an in-place MAC and shift-add.
+        0x7e140305u, 0x06140a80u, 0x08140a80u, 0x36140a81u,
+        0x20140a80u, 0x3e140b05u, 0x4a140a81u,
+        0xd541000au, 244u | (261u << 9) | (243u << 18),
+        0xd746000au, 266u | (131u << 9) | (193u << 18),
+        0x850fff0fu, 0x4dfacu, // s15 = SCC ? original s15 : float4
+        0xe00c2004u, 0x80030505u, // index v5 aliases X
+        0xbf8c3f70u, 0xf80008cfu, 0x08070605u, 0xbf810000u
+    });
+    auto stage = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+    const auto& request = stage.buffers.at(0);
+    if (request.formatted_words != 4 || request.extent != 20)
+        throw std::runtime_error("wrong scheduled descriptor extent");
+    for (unsigned lane = 0; lane < 4; ++lane) {
+        const auto word = "word124_" + std::to_string(lane);
+        if (!stage.source.contains(word + " = id < shape0.y ? data0[id * shape0.x + " +
+                                   std::to_string(lane+1) + "u] : 0u;"))
+            throw std::runtime_error("lost original index or component");
+    }
+    std::array<Word,4> users{0x1000,0,0,0};
+    std::array<Word,4> table{0x2000,20u << 16,2,0x14204};
+    uint8_t data[40]{};
+    const Snapshot memory[]{{0x1000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}},
+                            {0x2000,data}};
+    // The loaded control and the literal are distinguishable even when
+    // only one of them can legally supply four components.
+    for (Word count : {2u,1u}) for (Word control : {0x14204u,0x4dfacu}) {
+        table[2] = count;
+        table[3] = control;
+        auto bound = archive_graphics::bind(stage.reads,users,memory);
+        auto desc = descriptor<4>(request.descriptor,stage.reads,bound,users);
+        auto expected = table;
+        if (count != 2) expected[3] = 0x4dfac;
+        if (desc != expected) throw std::runtime_error("wrong selected descriptor");
+        const bool valid = expected[3] == 0x4dfac;
+        try {
+            auto view = indexed_view(request,desc,memory);
+            if (!valid || view.stride != 20 || view.bytes.size() != count*20)
+                throw std::runtime_error("wrong selected view");
+        } catch (const Error& e) {
+            if (valid || std::string_view(e.reason) != "unsupported_buffer_control") throw;
+        }
+    }
+    auto reject_descriptor = [](const Code& bad, unsigned pc) {
+        try { (void)translate(bad); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()).starts_with("unsupported vertex scalar dataflow at byte " +
+                                                       std::to_string(pc) + " ")) return;
+            throw;
+        }
+        throw std::runtime_error("accepted unproven scheduled descriptor");
+    };
+    for (Word overwrite : {0xbe8e0381u,0x8712830cu}) { // replace comparison input or SCC
+        auto changed = code;
+        changed[18] = overwrite;
+        reject_descriptor(changed,124);
+    }
+    reject(code,16,0x100); // descriptor pending
+    reject(code,32,0x87000000u); // unknown scalar offset s7
+    reject(code,33,1); // partial VM wait
+    auto mixed = code;
+    mixed.insert(mixed.begin()+18,{0xe00c2000u,0x80030c08u,0xbf8c3f70u});
+    // Retiring a separate VM read does not prove the select.
+    reject_descriptor(mixed,136);
+}
+
 void formatted_offsets() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -395,6 +469,7 @@ int main() try {
     parameter_exports();
     volume_sample();
     formatted_offsets();
+    scheduled_descriptor();
     auto code = fixture(9, 7);
     auto src = translate(code);
     auto delayed = code;
