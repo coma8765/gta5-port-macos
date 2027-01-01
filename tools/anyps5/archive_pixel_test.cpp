@@ -350,6 +350,123 @@ static void scalar_bit_test() {
     invalid(loaded,16);
 }
 
+static void indexed_bit_skip() {
+    using namespace ps5::gpu;
+    // Root -> pointer pair -> predicate word. A separate mandatory x4
+    // supplies the descriptor. The skipped edge keeps v0's entry value.
+    constexpr Word wait = 0xbf8cc07f;
+    const std::vector<Word> code{
+        0xf4040800,0xfa000008,0xf4080201,0xfa000010,wait,
+        0xf4000a10,0xfa000004,wait,0x7e080281,0x7e000282,
+        0xbf0c8528,0xbf840003,0xe0302008,0x80020004,0xbf8c3f70,
+        0xf800180f,0,0xbf810000};
+    Word pointer[]{0x2000,0}, value = 0;
+    Word desc[]{0x4000,16u<<16,2,0x4dfac};
+    Word data[]{1,2,3,4,5,6,77,8};
+    auto bytes = [](auto& v) {
+        return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&v),sizeof(v));
+    };
+    Snapshot memory[]{{0x1008,bytes(pointer)},{0x2004,bytes(value)},
+                      {0x3010,bytes(desc)},{0x4000,bytes(data)}};
+    PixelRequest request;
+    request.formats = 9;
+    request.users = {0x1000,0,0x3000,0};
+    request.memory = memory;
+    auto lower = [&](const auto& words) {
+        return pixel_msl(RdnaInstructionDecoder{}.Decode(words),request);
+    };
+    auto rejected = [](std::string_view reason, auto f) {
+        try { f(); } catch (const Error& e) { check(reason == e.reason); return; }
+        throw std::runtime_error("accepted invalid indexed guard evidence");
+    };
+    for (Word bits : {0u,31u,32u,33u,0xffffffdfu,0xffffffffu}) {
+        value = bits;
+        const bool skip = (bits >> 5) & 1;
+        request.memory = std::span(memory).first(skip ? 3 : 4);
+        const auto stage = lower(code);
+        check(stage.specialized() && stage.buffers.size() == !skip);
+        auto bind_stage = [&]{ return archive_graphics::bind(stage.reads,request.users,request.memory); };
+        const auto bound = bind_stage();
+        if (skip) {
+            check(!stage.source.contains("data0") && stage.source.contains("uint4(r36, r36, r36, r36)"));
+        } else {
+            const auto& b = stage.buffers.front();
+            check(b.descriptor == DescriptorRef{1,0} && b.extent == 12 &&
+                  stage.source.contains("r32 < shape0.y ? data0[r32 * shape0.x + 2u] : 0u") &&
+                  stage.source.contains("uint4(word48_0, word48_0, word48_0, word48_0)"));
+            auto view = [&] {
+                return indexed_view(b,descriptor<4>(b.descriptor,stage.reads,bound,request.users),request.memory);
+            };
+            const auto v = view();
+            check(v.records == 2 && v.stride == 16 && v.bytes[v.stride+8] == 77);
+            request.memory = std::span(memory).first(3);
+            rejected("missing_range",view);
+            request.memory = memory;
+            memory[3].data = bytes(data).first(31);
+            rejected("missing_range",view);
+            memory[3].data = bytes(data);
+            desc[1] = 8u<<16;
+            rejected("buffer_bounds",view);
+            desc[1] = 16u<<16;
+        }
+        value ^= 32;
+        rejected("stale_scalar_predicate",bind_stage);
+    }
+    value = 0;
+    request.memory = std::span(memory).first(1);
+    rejected("missing_range",[&]{ lower(code); });
+    request.memory = memory;
+    memory[1].data = bytes(value).first(3);
+    rejected("missing_range",[&]{ lower(code); });
+    memory[1].data = bytes(value);
+    const Snapshot overlap[]{memory[0],memory[1],memory[1]};
+    request.memory = overlap;
+    rejected("overlapping_snapshot",[&]{ lower(code); });
+    request.memory = memory;
+    auto quad = code;
+    quad.insert(quad.begin()+8,{0xbe98047e,0xbefe0a7e});
+    quad.insert(quad.end()-3,0xbefe0418);
+    check(lower(quad).buffers.size() == 1);
+    value = 32;
+    check(lower(quad).buffers.empty());
+    value = 0;
+    auto invalid = [&](const auto& program, unsigned pc) {
+        try { pixel_msl(program,request); }
+        catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()).contains("at byte " + std::to_string(pc) + " "));
+            return;
+        }
+        throw std::runtime_error("accepted invalid indexed bit skip");
+    };
+    auto decode = [](const auto& words){ return RdnaInstructionDecoder{}.Decode(words); };
+    request.memory = {};
+    invalid(decode(code),48);
+    request.memory = memory;
+    auto bad = decode(code);
+    bad.instructions.at(9).source0.reg = 0;
+    invalid(bad,48);
+    auto changed = code;
+    changed[13] ^= 1; // undefined index on the loaded edge
+    invalid(decode(changed),48);
+    value = 32;
+    check(lower(changed).buffers.empty()); // no index read on bypass
+    value = 0;
+    changed = code;
+    changed[11] += 1; // branch target disagrees with the decoded offset below
+    bad = decode(changed);
+    bad.instructions.at(8).branchTarget = 60;
+    invalid(bad,44);
+    changed = code;
+    changed[14] |= 1; // pending result at the shared export
+    invalid(decode(changed),60);
+    changed = code;
+    changed[7] |= 0x100; // pending guard
+    invalid(decode(changed),40);
+    changed = code;
+    changed.insert(changed.begin()+11,0xbf070380); // intervening SCC writer
+    invalid(decode(changed),52);
+}
+
 static void unsigned_scalar_skips() {
     using namespace ps5::gpu;
     using Code = std::vector<Word>;
@@ -2159,6 +2276,7 @@ int main() {
     filtered_scalar_read();
     uniform_scalar_branches();
     scalar_bit_test();
+    indexed_bit_skip();
     unsigned_scalar_skips();
     mixed_pixel_controls();
     user_data();

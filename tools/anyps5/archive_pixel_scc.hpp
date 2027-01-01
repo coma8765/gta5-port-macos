@@ -8,6 +8,45 @@ namespace archive_graphics {
 struct PixelScc {
     ScalarOffset::Term source;
     bool nonzero;
+    uint32_t mask{}; // zero selects the existing whole-word comparison
+
+    // Resolve only the pointer pair and its child, never the indexed
+    // descriptor or any other request on the selected edge.
+    static bool bit_set(ScalarOffset::Term src, uint32_t mask, std::span<const Read> reads,
+                        std::span<const uint32_t> users,
+                        std::span<const ps5::gpu::Snapshot> memory) {
+        using ps5::gpu::Error;
+        if (!mask || (mask & (mask-1)) || src.op != ScalarOffset::loaded ||
+            src.value >= reads.size() || src.word)
+            throw Error{"invalid_scalar_predicate",src.value};
+        auto child = reads[src.value];
+        if (!child.raw || child.bytes != 4 || child.soffset || child.program ||
+            child.parent_word || unsigned(child.parent) >= src.value)
+            throw Error{"invalid_scalar_predicate",src.value};
+        const auto& parent = reads[child.parent];
+        if (!parent.raw || parent.bytes != 8 || parent.parent != -1 || parent.soffset ||
+            parent.program || parent.slot == child.slot)
+            throw Error{"invalid_scalar_parent",src.value};
+        child.parent = 0;
+        const std::array chain{parent,child};
+        const auto bound = archive_graphics::bind(chain,users,memory);
+        return (resolve_word({{{ScalarOffset::loaded,1,0}}},chain,bound,users) & mask) != 0;
+    }
+
+    static bool indexed_word(const ShaderRecompiler::RdnaInstruction& i) {
+        using namespace ShaderRecompiler;
+        using K = RdnaOperandKind;
+        const auto a = i.rawWords[0], b = i.rawWords[1];
+        return i.family == RdnaInstructionFamily::MUBUF && i.op == RdnaOpcode::BufferLoadDword &&
+               i.unsupportedReason.empty() && i.wordCount == 2 && i.dataDwordCount == 1 &&
+               i.idxen && !i.offen && !i.lds && !i.glc && !i.dlc && !i.slc &&
+               (a & 0xfffff003u) == 0xe0302000u && i.memoryOffset == (a & 4095u) &&
+               (b & 0xffe00000u) == 0x80000000u && i.sourceCount == 3 &&
+               i.source0.kind == K::VectorRegister && i.source0.reg == (b & 255u) &&
+               i.destination.kind == K::VectorRegister && i.destination.reg == ((b >> 8) & 255u) &&
+               i.source1.kind == K::ScalarRegister && i.source1.reg == ((b >> 16) & 31u)*4 &&
+               i.source2.kind == K::IntegerInlineConstant && !i.source2.value;
+    }
 
     // Limit specialization to forward scalar skips with a read before
     // the next control transfer. Later independent loops are irrelevant.
@@ -76,7 +115,8 @@ struct PixelReadPlan : std::span<const Read> {
 inline std::vector<Bound> bind(const PixelReadPlan& plan, std::span<const uint32_t> users,
                                std::span<const ps5::gpu::Snapshot> memory) {
     for (const auto& c : plan.controls)
-        if (PixelScc::evaluate(c.source,plan,users,memory) != c.nonzero)
+        if ((c.mask ? PixelScc::bit_set(c.source,c.mask,plan,users,memory) :
+                      PixelScc::evaluate(c.source,plan,users,memory)) != c.nonzero)
             throw ps5::gpu::Error{"stale_scalar_predicate",c.source.value};
     return archive_graphics::bind(std::span<const Read>(plan),users,memory);
 }

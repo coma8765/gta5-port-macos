@@ -32,6 +32,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     using F = RdnaInstructionFamily;
     PixelStageBuilder result;
     std::vector<PixelScc> controls;
+    unsigned bit_branch = 0;
+    uint32_t bit_mask = 0;
+    ScalarOffset bit_source;
     std::string unsigned_bit;
     ScalarOffset unsigned_source;
     std::optional<unsigned> write_pc;
@@ -613,6 +616,11 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             // a whole-word zero nor a binding-time decision about a read.
             const auto mask = 1u << (i.source1.value & 31u);
             pred.scc = define("bool","(" + read(i.source0) + " & " + std::to_string(mask) + "u) == 0u");
+            if (!pred.guarded() && literals[i.source0.reg].empty() && !request.memory.empty()) {
+                bit_branch = pc+4;
+                bit_mask = mask;
+                bit_source = sm.value(i.source0.reg);
+            }
             break;
         }
         case O::SCmpLgU64: {
@@ -947,6 +955,24 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require(!vcc || masks[106].uniform);
             auto condition = vcc ? masks[106].bit : pred.scc;
             require(!condition.empty());
+            // Only the adjacent SCC0 can consume this bit test. A set bit
+            // bypasses the entire arm. Fallthrough preserves entry EXEC
+            // (including WQM helpers) and uses normal VMEM retirement.
+            if (pc == bit_branch && i.op == O::SCbranchScc0 && bit_source.terms.size() == 1 &&
+                !pred.guarded() && !loop && !outer && !coverage.empty && !pending &&
+                inputs.issued == inputs.retired && choices.waiting.empty() && !result.specialized() &&
+                i.branchTarget >= pc+12) {
+                const auto* load = FindInstructionAtProgramCounter(program,pc+4);
+                if (load && PixelScc::indexed_word(*load)) {
+                    require(i.wordCount == 1 && i.rawWords[0] >> 16 == 0xbf84 &&
+                            !(i.rawWords[0] & 0x8000u) && pc+4+4*(i.rawWords[0]&0xffffu) == i.branchTarget);
+                    const auto src = bit_source.terms.front();
+                    const bool skip = PixelScc::bit_set(src,bit_mask,result.reads,request.users,request.memory);
+                    controls.push_back({src,skip,bit_mask});
+                    if (skip) skip_until = i.branchTarget;
+                    break;
+                }
+            }
             // The emitted SSA name must still be the reaching SCC definition.
             // Follow exactly one edge, so skipped waits and writes have no effect.
             // Rebinding checks SCC decisions before floating VCC votes.
