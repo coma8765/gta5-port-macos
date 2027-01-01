@@ -60,6 +60,95 @@ static void float_loop_bounds() {
     auto rebound = [&](const PixelFloatPreflight& candidate) {
         return archive_graphics::bind(candidate,plan,request);
     };
+    // Generated adjacent intervals. The first formatted result aliases
+    // its index. Reuse that retired VGPR as the second seed. The bridge
+    // issues in reverse order and is unconditional even for two skips.
+    Word pair[]{
+        0x7e0e02f9,0x00960629,0x7c080e80,0xbf860009,
+        0x060e0ef2,0x7e0c0f04,0xe0002000,0x80010606,
+        0xf0000108,0x00020c00,drain,accumulate,0xbf82fff5,
+        0x7e0c02f2,0xf0000108,0x00020c00,0xe0002000,0x80010805,drain,0x3e141908,
+        0x7c0c0c29,0xbf860009,0x060c0cf2,0x7e0a0f04,
+        0xe0002000,0x80010805,0xf0000108,0x00020c00,drain,0x3e141908,0xbf82fff5,
+        0xbf810000};
+    RdnaProgram sequence;
+    DecodeRdnaProgram(pair,sequence);
+    const auto seq = std::span(sequence.instructions);
+    require(seq.size() == 25 && seq[2].branchTarget == seq[10].programCounter &&
+            seq[16].branchTarget == seq[24].programCounter);
+    auto adjacent = [&](const PixelFloatBound& proof, const ScalarMemory& state, bool second) {
+        return PixelLoop::float_bound(seq.subspan(second ? 15 : 1,9),
+                                      seq[second ? 10 : 0],proof,state,reads,request);
+    };
+    const auto first = adjacent(saved,sm,false);
+    const auto second = adjacent(saved,sm,true);
+    require(rebound(first) == 2 && rebound(second) == 2);
+    auto killed = sm;
+    killed.invalidate(41);
+    unsupported([&]{ adjacent(saved,killed,true); });
+    unsupported([&]{ PixelLoop::float_bound(seq.subspan(15,9),seq[0],saved,sm,reads,request); });
+
+    // Demand applies to an individual interval only. A stale skip must
+    // fail before even trying to resolve a missing image descriptor.
+    const auto image = sm.reference(seq[6].source1.reg,8);
+    auto demand = [&] {
+        const auto buffers = archive_graphics::bind(plan,request.users,request.memory);
+        const auto words = descriptor<8>(image,plan,buffers,request.users);
+        (void)resolve_image_load(words,request.memory);
+    };
+    auto guarded_image = [&](const PixelFloatPreflight& candidate) {
+        if (rebound(candidate)) demand();
+    };
+    data[5] = 0x3f000000u;
+    const auto half = capture();
+    const auto half_left = adjacent(half,sm,false);
+    const auto half_right = adjacent(half,sm,true);
+    require(rebound(half_left) == 1 && !rebound(half_right));
+    rejects("invalid_graphics_descriptor",[&]{ guarded_image(half_left); });
+    guarded_image(half_right);
+    request.users.resize(16); // present but invalid T#
+    guarded_image(half_right);
+    rejects("unsupported_image",[&]{ guarded_image(half_left); });
+    request.users.resize(4);
+    data[5] = 0;
+    rejects("stale_loop_scalar",[&]{ guarded_image(half_right); });
+    const auto zero = capture();
+    guarded_image(adjacent(zero,sm,false));
+    guarded_image(adjacent(zero,sm,true));
+    // The intervening image and weight remain outstanding in issue order
+    // until their own wait, independent of either loop's local drain.
+    auto check = [](bool ok) { if (!ok) throw ScalarMemory::DataflowError(); };
+    PixelInputs bridge(request);
+    MetalStage out;
+    std::string body;
+    auto get = [&](unsigned r){ return bridge.get(r,check); };
+    auto put = [&](unsigned r, std::string name){ bridge.put(r,name,check); };
+    put(0,"x");
+    put(1,"y");
+    put(5,"index");
+    bridge.image_load(seq[11],out,body,sm,get,put,check);
+    bridge.buffer_load(seq[12],out,body,sm,get,put,check);
+    require(out.samples.size() == 1 && out.samples.front().image == image &&
+            out.buffers.size() == 1);
+    rejects("invalid_graphics_descriptor",demand);
+    bridge.wait(1);
+    require(!get(12).empty());
+    unsupported([&]{ get(8); });
+    require(seq[13].rawWords[0] == drain);
+    bridge.wait(0);
+    require(!get(8).empty() && bridge.issued == bridge.retired);
+
+    // The -x seed with an inclusive test enters once at zero.
+    pair[2] = 0x7c0c0e29;
+    RdnaProgram inclusive;
+    DecodeRdnaProgram(pair,inclusive);
+    const auto center = PixelLoop::float_bound(std::span(inclusive.instructions).subspan(1,9),
+                                               inclusive.instructions.front(),zero,sm,reads,request);
+    require(rebound(center) == 1);
+    rejects("invalid_graphics_descriptor",[&]{ guarded_image(center); });
+    data[5] = 0x40000000u;
+    rejects("stale_loop_scalar",[&]{ guarded_image(center); });
+
     const auto active = interval(6,6,drain,accumulate);
     require(rebound(active) == 2 && rebound(interval(8,6,drain,accumulate)) == 2);
     unsupported([&]{ interval(6,6,drain,accumulate,0xbf860008); }); // exit into latch
@@ -242,6 +331,18 @@ static void float_loop_reads() {
         inputs.image_load(program.instructions[1],out,body,sm,get,put,check);
         unsupported([&]{ get(dst); });
         unsupported([&]{ get(12); });
+        // A bypass cannot inherit the wait from the nonempty arm.
+        auto bypass = inputs;
+        bypass.guard(1,check);
+        bypass.wait(0);
+        bypass.guard(0,check);
+        require(bypass.issued == bypass.retired+2);
+        unsupported([&]{ bypass.get(dst,check); });
+        unsupported([&]{ bypass.put(dst,"next seed",check); });
+        unsupported([&]{ bypass.get(12,check); });
+        bypass.wait(0);
+        bypass.put(dst,"next seed",check);
+        require(bypass.get(dst,check) == "next seed");
         inputs.wait(1);
         require(get(dst) == "word0_0");
         if (dst != 6) require(get(6) == "index");
