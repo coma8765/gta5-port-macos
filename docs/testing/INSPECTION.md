@@ -19,6 +19,13 @@ whose launch status is blocked.
 | `check` | At `last_stage=static_check`, read `reason` and the full `blockers` list. The [planner](../../src/runtime/preflight.cpp) always adds `backend_unqualified` because this check never starts a CPU session. |
 | `status=fail` | Inspect the last completed stage and the reported failure reason before trying execution. |
 
+For `ps5_inventory_probe --startup` and `--mappings`, check source access
+before investigating imports. `source_io` can mean the selected folder
+is unavailable. `read_failed` means a read failed or ended early.
+`source_changed` means the snapshot no longer matches the selection.
+Check that the original source is readable and stable, then repeat
+inspection. Unknown errors still report `startup_inventory_unavailable`.
+
 ## Follow a binding
 
 1. Find the importing module and its relocation in `bindings`. The `target`

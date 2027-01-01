@@ -16,6 +16,7 @@ namespace ps5::runtime::live_profile {
 // entry names, candidate paths and import identifiers after the reason.
 inline std::string_view startup_reason(std::string_view error) {
     static constexpr std::string_view known[]{
+        "source_io", "read_failed", "source_changed",
         "missing_metadata", "invalid_metadata", "missing_entry", "invalid_entry",
         "ambiguous_patch_source", "invalid_patch_source", "patch_title_mismatch",
         "module_read_limit", "short_module_read", "not_regular_file", "module_truncated", "self_header",
