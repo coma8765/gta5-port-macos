@@ -124,6 +124,18 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                (pred.regions.back().restore == pred.none || pred.regions.back().outer_restore))
             pred.join(pc,inputs,body,require);
         coverage.check_live(i,pred,wqm,require);
+        // On an unconditional edge directly to a full VM wait, no
+        // instruction can consume a local result before that drain. Apply
+        // it to this arm only, before guard() restores the incoming queue.
+        // The other arm still starts with its own original pending set.
+        if (!loop && i.op == O::SBranch && i.family == F::SOPP && i.wordCount == 1 &&
+            pred.guarded() && pred.regions.back().restore == pred.none &&
+            pred.regions.back().target == pc+4 && i.branchTarget > pc+4) {
+            const auto* next = FindInstructionAtProgramCounter(program,i.branchTarget);
+            if (next && next->op == O::SWaitcnt && next->wordCount == 1 &&
+                next->rawWords[0] == 0xbf8c3f70u && next->unsupportedReason.empty())
+                inputs.wait(0);
+        }
         inputs.guard(pred.regions.size(),require);
         if (pred.guarded()) {
             for (const auto& r : pred.regions) {
