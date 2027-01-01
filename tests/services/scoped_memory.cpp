@@ -63,6 +63,11 @@ int main() {
             return scoped_memory(memcpy_nid, arena, memory, {.rdi = dst, .rsi = source, .rdx = n});
         };
         memory.bytes[source - Memory::start + size - 1] = 42;
+        constexpr size_t record = 1152;
+        memory.bytes[source - Memory::start + record - 1] = 23;
+        require(copy(source, record) == source && memory.bytes[source - Memory::start + record - 1] == 23,
+                "self-copy of a live heap range");
+        rejects("invalid_scoped_memory_range", [&] { copy(source, size + 2); });
         require(copy(target, size) == target && memory.bytes[target - Memory::start + size - 1] == 42,
                 "bulk heap copy");
         rejects("memcpy_overlap", [&] { copy(source + 1, size); });
