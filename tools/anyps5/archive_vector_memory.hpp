@@ -62,57 +62,72 @@ struct VectorMemory : ReadQueue {
         static_cast<ReadQueue&>(*this) = split.entry;
     }
 
-    // Third fallthrough of a direct x4 VCCZ chain. This is an admission
+    // Third or final fallthrough of a direct x4 VCCZ chain. Admission
     // check only. The ordinary SWaitcnt handler retires the current edge,
     // alternate() restores its bypass and guard() intersects retirements.
     bool third_vote_wait(const ShaderRecompiler::RdnaProgram& program,
                          const ShaderRecompiler::RdnaInstruction& i,
                          const auto& guards, unsigned no_restore, const auto& vgpr) const {
         using enum ShaderRecompiler::RdnaOpcode;
+        const auto depth = guards.size();
         if (i.op != SWaitcnt || i.wordCount != 1 || i.rawWords[0] != 0xbf8c3f70u ||
-            guards.size() != 3 || skipped.size() != 3 || issued != retired+1) return false;
-        const auto& outer = guards[0];
-        const auto& second = guards[1];
-        const auto& third = guards[2];
+            (depth != 3 && depth != 4) || skipped.size() != depth || issued != retired+1)
+            return false;
+        const auto& outer = guards.front();
+        const auto& current = guards.back();
         const auto& read = outer.target_read;
         if (!outer.alternate_start || outer.alternate_start != read.start ||
-            !second.alternate_start || second.target != outer.target ||
-            third.alternate_end != outer.target || third.alternate_start ||
-            !second.clobbers_vcc || !second.clobbers_scc ||
-            i.programCounter != second.alternate_start+8 ||
-            !read.nested(program,read.start+40)) return false;
+            !read.nested(program,read.start+40) || current.alternate_start) return false;
 
-        // The previous VCCZ must have skipped the first nested drain.
-        // Only the checked EXEC & payload[2] pair may replace that vote,
-        // immediately followed by VCCZ and this wait. Never use a lane bit.
+        // The third branch jumps over a fallthrough to its alternate.
+        // The fourth skips directly to the common join. For this terminal
+        // VCCZ the branch handler checks uniform VCC but saves only the
+        // condition (LaneMask{bit}). Require its exact reaching vote below.
+        if (depth == 3) {
+            if (!current.mask.uniform || current.alternate_end != outer.target) return false;
+        } else if (current.alternate_end || current.target != outer.target) return false;
+
+        // nested() proves the retired payload comparisons and second VCCZ.
+        // Follow each taken edge to EXEC & payload[2], then payload[3].
+        // Each pair was checked as uniform by nested_vote. No instruction
+        // may intervene between that intersection, VCCZ and the VM drain.
         auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(program,pc); };
-        const auto* previous = at(read.start+36);
-        const auto* drain = at(read.start+40);
-        const auto* vote = at(second.alternate_start);
-        const auto* branch = at(second.alternate_start+4);
-        if (!previous || previous->branchTarget != second.alternate_start ||
-            !drain || drain->op != SWaitcnt || drain->rawWords[0] != 0xbf8c3f70u ||
-            !vote || vote->op != SAndB64 || vote->wordCount != 1 ||
-            vote->rawWords[0] != (0x87ea007eu | (read.data << 8)) ||
-            !branch || branch->op != SCbranchVccz || branch->wordCount != 1 ||
-            branch->branchTarget != third.target) return false;
+        const auto* branch = at(read.start+36);
+        for (unsigned n = 1; n+1 < depth; ++n) {
+            const auto& edge = guards[n];
+            const auto start = edge.alternate_start;
+            if (!start || !edge.clobbers_vcc || !edge.clobbers_scc ||
+                !branch || branch->branchTarget != start) return false;
+            const auto* drain = at(branch->programCounter+4);
+            const auto* vote = at(start);
+            const unsigned pair = read.data + 2*(n-1);
+            if (!drain || drain->op != SWaitcnt || drain->wordCount != 1 ||
+                drain->rawWords[0] != 0xbf8c3f70u ||
+                !vote || vote->op != SAndB64 || vote->wordCount != 1 ||
+                vote->rawWords[0] != (0x87ea007eu | (pair << 8))) return false;
+            branch = at(start+4);
+            if (!branch || branch->op != SCbranchVccz || branch->wordCount != 1) return false;
+        }
+        if (branch->branchTarget != current.target || branch->programCounter+4 != i.programCounter)
+            return false;
 
-        // Both preceding fallthroughs retired this read. Each taken
+        // All preceding fallthroughs retired this read. Each taken
         // edge must have restored its exact serial and destination set.
-        for (unsigned n = 0; n < 3; ++n) {
+        for (unsigned n = 0; n < depth; ++n) {
             const auto& g = guards[n];
             const auto& split = skipped[n];
-            if (!g.mask.uniform || g.mask.condition.empty() || g.restore != no_restore ||
+            if (g.mask.condition.empty() || g.restore != no_restore ||
                 split.entry.issued != issued || split.entry.retired != retired ||
-                split.entry.pending != pending || (n < 2 && split.first_retired != issued))
-                return false;
+                split.entry.pending != pending) return false;
+            if (n+1 < depth && (!g.mask.uniform || g.target != outer.target ||
+                                split.first_retired != issued)) return false;
         }
         unsigned words = 0, first = 0;
         for (unsigned n = 0; n < pending.size(); ++n) {
             if (!pending[n]) continue;
             if (!words) first = n;
             if (pending[n] != issued || n != first+words || vgpr[n].empty() ||
-                vgpr[n] != third.before[n]) return false;
+                vgpr[n] != current.before[n]) return false;
             ++words;
         }
         return words == 4;
