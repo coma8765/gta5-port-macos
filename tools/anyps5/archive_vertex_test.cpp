@@ -368,6 +368,70 @@ void conditional_scalar_read() {
     reject_at(arm,10,draw); // skipped s41 definition
 }
 
+void indexed_descriptor_select() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    Code code = fixture(20,3);
+    code.resize(14);
+    code.insert(code.end(), {
+        0xf40c0304u, 0xfa000000u, 0xbf8cc07fu, // s12:19 from s8:9
+        0x9392ff10u, (8u << 16) | 5u, // byte offset s18 from s16
+        0xbf068011u, // s17 == 0
+        0xe0082000u, 0x80030805u, // independent XYZ into v8:10
+        0x850fff0fu, 0x14204u, // s15 = SCC ? s15 : scalar control
+        0xe0002004u, 0x12030c05u, // X into v12, index v5, s18 + 4
+        0xbf8c3f70u, 0xf80008cfu, 0x0c0a0908u, 0xbf810000u
+    });
+    auto stage = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+    const auto& xyz = stage.buffers.at(0);
+    const auto& x = stage.buffers.at(1);
+    if (stage.buffers.size() != 2 || xyz.formatted_words != 3 || x.formatted_words != 1 ||
+        x.extent != 8 || !stage.source.contains("id < shape1.y ? data1[id * shape1.x + 1u] : 0u"))
+        throw std::runtime_error("incorrect indexed X view after XYZ");
+
+    std::array<Word,2> users{0x1000,0};
+    std::array<Word,8> table{0x2000,24u << 16,2,0x4dfac,4u << 5};
+    uint8_t data[48]{};
+    data[32] = 71;
+    const Snapshot memory[]{{0x1000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}},
+                            {0x2000,data}};
+    auto view = [&](const IndexedBuffer& req) {
+        auto bound = archive_graphics::bind(stage.reads,users,memory);
+        auto desc = descriptor<4>(req.descriptor,stage.reads,bound,users);
+        return indexed_view(req,desc,memory,stage.reads,bound,users);
+    };
+    auto invalid = [&](std::string_view reason) {
+        try { (void)view(x); }
+        catch (const Error& e) { if (e.reason == reason) return; throw; }
+        throw std::runtime_error("accepted invalid indexed X view");
+    };
+    const auto first = view(x);
+    if (first.address != 0x2004 || first.bytes[first.stride+4] != 71)
+        throw std::runtime_error("wrong selected X offset");
+    table[4] = 8u << 5;
+    invalid("buffer_bounds"); // X fits, full float4 does not
+    table[5] = 1;
+    if (view(x).address != 0x2008 || view(xyz).address != 0x2000)
+        throw std::runtime_error("descriptor select changed prior XYZ");
+    table[4] = 1u << 5;
+    invalid("buffer_bounds");
+    table[4] = 0;
+    table[5] = 0;
+    table[3] ^= 1;
+    invalid("unsupported_buffer_control");
+    table[3] ^= 1;
+    table[2] = 3;
+    invalid("missing_range");
+
+    reject(code,16,0x100); // scalar read pending
+    reject(code,21,13u << 8); // X index still pending after XYZ
+    reject(code,25,3u << 16); // absent descriptor at s0
+    reject(code,25,22u << 24); // undefined s4 offset
+    reject(code,26,1); // X still pending
+    code.insert(code.begin()+22,0xbf800000u);
+    reject(code,22,code[22] ^ 0x87138310u); // AND replaces SCC
+}
+
 void scheduled_descriptor() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -567,6 +631,7 @@ int main() try {
     volume_sample();
     formatted_offsets();
     scheduled_descriptor();
+    indexed_descriptor_select();
     {
         auto code = fixture(20,3);
         code.resize(14);

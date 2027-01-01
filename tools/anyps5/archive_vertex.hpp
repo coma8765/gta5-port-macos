@@ -1137,7 +1137,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                                      i.op == VAndB32 || i.op == VMaxF32 || i.op == VMacF32 ||
                                      i.op == VAddNcU32)) || select ||
             (i.family == F::VOP3 && (i.op == VMed3F32 || i.op == VMadF32 || i.op == VLshlAddU32)) ||
-            (i.family == F::MUBUF && i.op == BufferLoadFormatXyzw);
+            (i.family == F::MUBUF && (i.op == BufferLoadFormatXyz || i.op == BufferLoadFormatXyzw));
         if (i.op != SCmpEqU32 && i.op != SCmpLgU32 && !preserves_comparison)
             comparison = {};
         pc += i.wordCount * 4;
