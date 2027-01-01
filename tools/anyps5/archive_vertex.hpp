@@ -312,6 +312,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         bool waiting_pair{};
         bool clobbers_scc{};
         bool local_exec{};
+        bool inverted_save{};
         VertexVccRead target_read{};
         std::optional<LaneMask> nested_pair{};
         std::optional<VertexVccArms> paired{};
@@ -683,6 +684,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                     check(dst + count <= g.restore || dst >= g.restore + 2);
             }
             auto& arm = guards.back();
+            // An inverted save only admits a straight-line vector arm.
+            // Never request a resource on a path EXECZ could bypass.
+            if (arm.inverted_save && arm.target && pc != arm.target)
+                check((i.family == F::VOP1 || i.family == F::VOP2 || i.family == F::VOP3) &&
+                      d.kind == K::VectorRegister);
             paired = guards.size() == 1 && arm.paired && arm.paired->accepts(pc);
             if (guards.front().paired && i.family == F::MUBUF) {
                 check(guards.size() == 1 && !pending && arm.mask.uniform &&
@@ -1318,16 +1324,31 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             skip_until = pc+8; // checked EXECZ, SCC and VCC unchanged
             break;
         }
-        case SAndSaveexecB64: {
+        case SAndn1SaveexecB64: case SAndSaveexecB64: {
             check(phase == body && i.family == F::SOP1 && guards.size() < 32);
             const auto saved = pair(d);
             for (const auto& g : guards) check(saved != g.restore);
-            const auto active = a.kind == K::ExecLo ? vertex_exec :
+            auto active = a.kind == K::ExecLo ? vertex_exec :
                 a.kind == K::IntegerInlineConstant && !a.value ? empty_exec : mask(a);
+            const bool inverted = i.op == SAndn1SaveexecB64;
+            if (inverted) {
+                const auto* branch = FindInstructionAtProgramCounter(program,pc+4);
+                check(guards.empty() && d.kind == K::ScalarRegister && a.kind == K::ScalarRegister &&
+                      i.wordCount == 1 && i.sourceCount == 1 && i.dataDwordCount == 2 &&
+                      branch && branch->op == SCbranchExecz && branch->wordCount == 1);
+                // Snapshot the source before writing old EXEC, even for an
+                // in-place save. Negate only the source among incoming lanes.
+                active = active.extent == Extent::full ? empty_exec :
+                         active.extent == Extent::empty ? vertex_exec :
+                         LaneMask{"!(" + active.condition + ")",active.uniform};
+            }
             // A nested snapshot cannot be reused as a full-wave predicate.
             predicate(d, guards.empty() ? vertex_exec : LaneMask{});
             guards.push_back({active,0,saved,vgpr});
-            scc.clear();
+            guards.back().inverted_save = inverted;
+            // SCC is a nonempty-wave vote. Only a uniform predicate
+            // determines it for every invocation in this top-level arm.
+            scc = inverted && active.uniform ? active.condition : "";
             break;
         }
         case SCbranchExecz: {

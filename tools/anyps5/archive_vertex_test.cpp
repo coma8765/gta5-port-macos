@@ -4707,6 +4707,53 @@ int main() try {
             throw std::runtime_error("saved EXEC select lost SCC");
     }
     constexpr Word lane3 = 0x7d840a83, copy_mask = 0xbe94046a;
+    {
+        constexpr Word invert = 0xbe983714, gt20 = pair0 | (20u << 8);
+        constexpr Word set5 = 0x7e0a0281, branch = 0xbf840001;
+        // abs(v5) > s2 into s20:21. An in-place save must read the
+        // comparison first and leave the original EXEC in the pair.
+        for (Word dst : {20u,24u}) {
+            const auto source = translate(guarded({literal2,0x3f800000,gt2,gt20,
+                0xbe803714 | (dst << 16),execz | 1,set5,0xbefe0400 | dst,
+                choose,inputs | (dst << 18)}));
+            if (!source.contains("uint r0 = 1u;") ||
+                !source.contains("(!(rdna_compare((id & 0x7fffffffu), 1065353216u, 4u))) ? r0 : id;") ||
+                !source.contains("(true) ? inst : r1;"))
+                throw std::runtime_error("inverted comparison lost source or saved EXEC");
+        }
+        // Check both scalar outcomes after the restore. Only an empty
+        // resulting EXEC can bypass a read with no descriptor.
+        for (Word cmp : {full,empty}) {
+            const auto source = translate(guarded({cmp,select_exec,invert,execz | 1,set5,restore,
+                                                   branch,mov_id}));
+            if (!source.contains(cmp == full ? "(false) ? r0 : id;" : "(true) ? r2 : r1;"))
+                throw std::runtime_error("inverted save lost SCC");
+        }
+        const auto suffix = translate(guarded({lane3,copy_mask,invert,execz | 1,set5,
+                                               0xbe860385,restore,consume}));
+        if (!suffix.contains("= 5u;")) throw std::runtime_error("lost common scalar suffix");
+        const auto bypass = decode(guarded({full,select_exec,invert,execz | 2,load ^ 6u,offset,restore}));
+        if (!bypass.reads.empty()) throw std::runtime_error("EXECZ issued a skipped load");
+        reject_at(guarded({empty,select_exec,invert,execz | 2,load ^ 6u,offset,restore}),18);
+        reject_at(guarded({lane3,copy_mask,invert,execz | 2,load,offset,restore}),18);
+        reject_at(guarded({full,lane3,copy_mask,invert,execz | 1,set5,restore,branch,mov_id}),21);
+        reject_at(guarded({invert,execz | 1,set5,restore}),14);
+        for (Word half : {0u,1u}) {
+            const Word write = 0xbe800381 | (half << 16);
+            reject_at(guarded({lane3,copy_mask,write | (20u << 16),invert,execz | 1,set5,restore}),17);
+            reject_at(guarded({lane3,copy_mask,invert,execz | 1,write | (24u << 16),restore}),18);
+            const Word pending = 0xf4200006 | ((24u+half) << 6);
+            reject_at(guarded({lane3,copy_mask,pending,offset,invert,execz | 1,set5,restore}),18);
+            reject_at(guarded({lane3,copy_mask,invert,execz | 1,set5,write | (24u << 16),restore}),17);
+        }
+        for (Word invalid : {invert | 1u,invert | (1u << 16),0xbeea3714u})
+            reject_at(guarded({lane3,copy_mask,invalid,execz | 1,set5,restore}),16);
+        reject_at(guarded({lane3,copy_mask,invert,set5,restore}),16);
+        reject_at(guarded({lane3,copy_mask,invert,execz | 1,set5,restore ^ 2u}),17);
+        reject_at(guarded({full,select_exec,invert,execz | 1,load,offset,restore}),17);
+        reject_at(guarded({lane3,copy_mask,invert,execz | 0xffff,set5,restore}),17);
+        reject_at(guarded({lane3,copy_mask,invert,execz | 2,restore,set5,restore}),18);
+    }
     // A whole-wave SCC branch leaves EXEC intact. The new VCC must
     // select only matching lanes, and the skipped arm keeps the old id.
     constexpr Word intersect = 0x87ea147e, reverse = 0x87ea7e14, scc0 = 0xbf840000;
