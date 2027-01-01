@@ -55,9 +55,101 @@ void reject(Code code, unsigned offset, Word change) {
     }
     throw std::runtime_error("accepted malformed fixture at " + std::to_string(offset));
 }
+
+void formatted_offsets() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    for (Word half : {106u,107u}) for (Word lanes : {3u,4u}) {
+        Code code = fixture(20,3);
+        code.resize(14);
+        code.insert(code.end(), {
+            0xf40c0004u | (12u << 6), 0xfa000000u, 0xbf8cc07fu, // s12:19 from s8:9
+            0x9380ff10u | (half << 16), (8u << 16) | 5u, // offset from s16
+            0xbf068011u, // s17 == 0
+        });
+        if (lanes == 3) code.push_back(0xbf800000u);
+        else code.push_back(0x7e145505u); // reciprocal of v5
+        code.insert(code.end(), {
+            0x850fff0fu, 0x4dfacu, // s15 = SCC ? s15 : float4
+            0xe0002004u | ((lanes-1) << 18), (half << 24) | 0x030c05u,
+            0xbf8c3f70u, 0xf80008cfu, 0x0c0e0d0cu, 0xbf810000u
+        });
+        auto decode = [&] {
+            return vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+        };
+        auto stage = decode();
+        if (stage.buffers.size() != 1 || stage.buffers[0].formatted_words != lanes ||
+            !stage.source.contains("id < shape0.y ? data0[id * shape0.x + 1u] : 0u"))
+            throw std::runtime_error("incorrect formatted index");
+        const auto& request = stage.buffers.front();
+        std::array<Word,2> users{0x1000,0};
+        std::array<Word,8> table{0x2000,28u << 16,2,0x4dfac,0x2000 | (8u << 5),0};
+        std::array<Word,14> data{};
+        data[10] = 73; // second record + 8 scalar bytes + 4 immediate bytes
+        auto bytes = [](const auto& a) {
+            return std::span(reinterpret_cast<const uint8_t*>(a.data()),sizeof(a));
+        };
+        const Snapshot memory[]{{0x1000,bytes(table)},{0x2000,bytes(data)}};
+        auto view = [&] {
+            auto bound = archive_graphics::bind(stage.reads,users,memory);
+            auto desc = descriptor<4>(request.descriptor,stage.reads,bound,users);
+            return indexed_view(request,desc,memory,stage.reads,bound,users);
+        };
+        auto invalid = [&] {
+            try { (void)view(); }
+            catch (const Error&) { return; }
+            throw std::runtime_error("accepted invalid formatted view");
+        };
+        auto result = view();
+        if (result.address != 0x2008 || result.bytes[result.stride+4] != 73)
+            throw std::runtime_error("wrong VCC byte offset");
+        table[3] = 0;
+        invalid();
+        table[5] = 1;
+        table[4] = 0;
+        if (view().address != 0x2000) throw std::runtime_error("stale descriptor or offset");
+        for (auto offset : {1u,12u}) {
+            table[4] = offset << 5;
+            invalid();
+        }
+        table[4] = 0;
+        table[2] = ~0u;
+        invalid();
+        reject(code,16,0x100); // pending scalar data
+        reject(code,17,(half ^ 18u) << 16); // missing offset
+        reject(code,24,1); // outstanding vector load
+        reject(code,23,1u << 16); // incomplete descriptor
+        auto reject_vcc = [](const Code& bad) {
+            try { (void)translate(bad); }
+            catch (const std::runtime_error& e) {
+                if (std::string_view(e.what()).starts_with("unproven formatted buffer VCC offset")) return;
+                throw;
+            }
+            throw std::runtime_error("accepted unproven VCC offset");
+        };
+        auto clobbered = code;
+        clobbered.insert(clobbered.begin()+23,0x7d840000u | (5u << 9) | 131u);
+        reject_vcc(clobbered); // lane predicate replaced both words
+        auto joined = code;
+        joined.insert(joined.begin()+23,{0xbf840002u,0xbeea03ffu,4u});
+        reject_vcc(joined); // conditional VCC write
+        reject(code,20,code[20] ^ 0x87128310u); // intervening AND writes SCC
+
+        // The same comparison survives an SDWA multiply and a conditional
+        // move using an independent lane mask in s20:21.
+        code.insert(code.begin()+20,{0x8594807eu,0xbf068011u,
+            0x10140af9u,0x0686060cu,
+            0xd501000au,264u | (261u << 9) | (20u << 18)});
+        const auto scheduled = decode();
+        if (scheduled.buffers.size() != 1 || scheduled.buffers[0].descriptor != request.descriptor ||
+            scheduled.buffers[0].base_offset != request.base_offset)
+            throw std::runtime_error("vector scheduling changed descriptor or offset");
+    }
+}
 }
 
 int main() try {
+    formatted_offsets();
     auto code = fixture(9, 7);
     auto src = translate(code);
     auto delayed = code;
