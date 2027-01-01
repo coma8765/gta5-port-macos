@@ -335,32 +335,48 @@ bool ordered_context_restore(std::span<const Word> pairs, const RegisterFile& st
 constexpr std::array<Word, 10> partial_flush{
     0xc0004600, 0x407, 0xc0065800, 0, UINT32_MAX, 0xff, 0, 0, 0x19, 0x103c0};
 
-// A restored single dispatch uses the ordinary acquire. Only the pair
-// owns the stronger buffer acquire, with or without a CX restore.
+// A mixed run restores one complete context list, not color records.
+// Check the ordered register layout and the resulting snapshot, not values
+// specific to an attachment or program.
+bool mixed_context_restore(std::span<const Word> pairs, const RegisterFile& state) {
+    constexpr std::array<Word, 16> fields{
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x1a, 0x1b,
+        0x1c, 0x1d, 0x1e, 0x02, 0x05, 0x07, 0x0b, 0x0a};
+    if (pairs.size() != fields.size() * 2) return false;
+    for (size_t i = 0; i < fields.size(); ++i)
+        if (pairs[2*i] != fields[i] || state.get(cx + fields[i]) != pairs[2*i+1]) return false;
+    return true;
+}
+
+// Only paired buffer stores own the stronger acquire. Both ordinary
+// forms require a restore. This does not prove any dispatch writes.
 bool direct_run_flush(std::span<const Word> words, std::span<const Packet> packets,
                       size_t i, const RegisterFile& state, const std::set<Address>& releases,
-                      std::span<const OrderedEvent> ordered) {
+                      std::span<const OrderedEvent> ordered, size_t validated_cache) {
     const auto tail = words.subspan(packets[i].offset);
     if (i < 4 || tail.size() < partial_flush.size()) return false;
     const auto flush = tail.first(partial_flush.size());
-    const bool single = flush.back() == partial_flush.back();
-    if (!single && flush.back() != 0x103e0) return false;
+    const bool ordinary = flush.back() == partial_flush.back();
+    if (!ordinary && flush.back() != 0x103e0) return false;
     if (!std::equal(flush.begin(), flush.end()-1, partial_flush.begin())) return false;
 
-    const size_t count = single ? 1 : 2;
     // Register writes do not end a run of launches.
-    if (ordered.size() < count) return false;
-    if (ordered.size() > count) {
-        const auto* previous = std::get_if<CommandEvent>(&ordered[ordered.size()-count-1]);
-        if (previous && previous->kind == CommandKind::dispatch) return false;
-    }
+    auto dispatch_from_end = [&](size_t n) {
+        if (ordered.size() < n) return false;
+        const auto* event = std::get_if<CommandEvent>(&ordered[ordered.size()-n]);
+        return event && event->kind == CommandKind::dispatch;
+    };
+    const bool mixed = ordinary && dispatch_from_end(2);
+    const size_t count = ordinary && !mixed ? 1 : 2;
+    if (ordered.size() < count || dispatch_from_end(count+1)) return false;
     const auto* restore = words[packets[i-1].offset] == 0xc0039f00 ? &packets[i-1] : nullptr;
-    if (single && !restore) return false;
+    if (ordinary && !restore) return false;
     if (restore) {
         if (!restore->address ||
             restore->address > (Address{1} << 48) - restore->pairs.size() * sizeof(Word) ||
             released_table(*restore, releases)) return false;
-        if (!ordered_context_restore(restore->pairs, state, single)) return false;
+        if (mixed ? !mixed_context_restore(restore->pairs, state)
+                  : !ordered_context_restore(restore->pairs, state, ordinary)) return false;
     }
 
     auto overlaps = [](const Packet& a, const Packet& b) {
@@ -368,17 +384,23 @@ bool direct_run_flush(std::span<const Word> words, std::span<const Packet> packe
                b.address < a.address + a.pairs.size() * sizeof(Word);
     };
     const size_t end = restore ? i-1 : i;
-    if (end < count * 3) return false;
-    const Word users = single ? 12 : 8;
-    auto launches = ordered.last(count);
-    for (size_t j = end - count * 3; j < end; j += 3) {
-        const auto* launch = std::get_if<CommandEvent>(&launches.front());
-        launches = launches.subspan(1);
+    const size_t length = count * 3 + (mixed ? 2 : 0);
+    if (end < length) return false;
+    const size_t start = end - length;
+    // Only the already validated prelaunch pair may separate the
+    // first table from its bank. The second binding must be adjacent.
+    if (mixed && validated_cache != start+1) return false;
+    const auto launches = ordered.last(count);
+    for (size_t n = 0; n < count; ++n) {
+        const auto* launch = std::get_if<CommandEvent>(&launches[n]);
+        const size_t j = n == 0 ? start : end-3;
+        const size_t bank_index = j + (mixed && n == 0 ? 3 : 1);
         const auto& table = packets[j];
-        const auto& bank = packets[j+1];
-        const auto& grid = packets[j+2];
+        const auto& bank = packets[bank_index];
+        const auto& grid = packets[bank_index+1];
+        const Word users = ordinary && n == count-1 ? 12 : 8;
         if (words[grid.offset] != 0xc0031500 || grid.payload[1] != 1 || grid.payload[3] != 0x41 ||
-            words[bank.offset] != (single ? 0xc00c7600 : 0xc0087600) || bank.payload[0] != 0x240 ||
+            words[bank.offset] != (users == 12 ? 0xc00c7600 : 0xc0087600) || bank.payload[0] != 0x240 ||
             !launch || launch->kind != CommandKind::dispatch || launch->offset != grid.offset ||
             !launch->state || !fresh_compute_table(words, table, users, *launch->state, releases)) return false;
         for (size_t k = 0; k < table.pairs.size(); k += 2)
@@ -388,7 +410,7 @@ bool direct_run_flush(std::span<const Word> words, std::span<const Packet> packe
             if (launch->get(sh + 0x240 + k) != bank.payload[k+1]) return false;
         if (restore && overlaps(table, *restore)) return false;
     }
-    return single || !overlaps(packets[end-6], packets[end-3]);
+    return count == 1 || !overlaps(packets[start], packets[end-3]);
 }
 
 bool terminated_marker(const Packet& p) {
@@ -717,7 +739,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                                              : address - commands < input.words.size_bytes());
     };
     size_t indexed_marker = body.size(), delayed_grid = body.size();
-    size_t prelaunch_event = body.size();
+    size_t prelaunch_event = body.size(), validated_cache = body.size();
     std::set<Address> releases;
     bool scratch_owned = false, command_alias = false;
     auto check_alias = [&](Address address, size_t bytes, size_t offset) {
@@ -883,6 +905,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (!ordered) throw Error{"unsupported_operation", p.offset};
             if (i == prelaunch_event && !sync.active() && current &&
                 prelaunch_cache_pair(input.words, body, i, *current, releases)) {
+                validated_cache = i;
                 record_flush(body.subspan(i, 2));
                 ++i;
                 continue;
@@ -899,7 +922,8 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             }
             if (!frame && policy == FramePolicy::generic && !sync.active() &&
                 header == 0xc0004600 && w[0] == 0x407 && owns_commands()) {
-                if (current && direct_run_flush(input.words, body, i, *current, releases, *ordered)) {
+                if (current && direct_run_flush(input.words, body, i, *current, releases,
+                                                *ordered, validated_cache)) {
                     record_flush(body.subspan(i, 2));
                     ++i;
                     continue;
