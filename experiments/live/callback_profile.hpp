@@ -20,11 +20,16 @@ enum class Family : uint8_t {
 class CallbackProfile {
 public:
     static constexpr size_t capacity = 65;
+    struct SortChecks {
+        uint64_t metadata{}, runtime{}, guest{}, decodes{}, verify_ns{};
+        uint64_t disabled{}, no_owner{}, stale{}, wrong_image{}, absent{}, wrong_abi{}, unsupported{}, state{};
+    };
 private:
     static constexpr std::array names{"qsort", "bsearch", "once", "initialize", "finalize",
         "thread_entry", "thread_exit", "json", "growth", "notification", "allocator"};
     static_assert(names.size() == size_t(Family::count));
     struct Totals {
+        SortChecks sort;
         uint64_t requests{}, native{}, completed{}, cancelled{}, pending{}, carried{};
         uint64_t prepared{}, guest_requests{}, invocations{}, returns{}, unmatched{}, parks{}, retries{}, nested{};
         uint64_t unverified_key{}, standard_limit{}, fallback_provider{};
@@ -55,16 +60,22 @@ private:
     void emit(const Rows& phase, const char* name) const {
         for (size_t i = 0; i < names.size(); ++i) {
             const auto& r = phase[i];
+            const auto& q = r.sort;
             char handoffs[24] = "na";
             if (last_handoffs) std::snprintf(handoffs, sizeof(handoffs), "%llu", r.handoffs);
             std::fprintf(stderr, "CALLBACK_TOTAL phase=%s family=%s requests=%llu native=%llu completed=%llu"
                 " cancelled=%llu pending=%llu carried=%llu prepared=%llu guest_requests=%llu invocations=%llu returns=%llu"
                 " unmatched=%llu parks=%llu retries=%llu nested=%llu unverified_key=%llu standard_limit=%llu"
                 " fallback_provider=%llu entries=%llu resumes=%llu entry_cpu_ns=%llu resume_cpu_ns=%llu"
-                " slices=%llu engine_wall_ns=%llu handoffs=%s\n", name, names[i], r.requests, r.native, r.completed,
+                " slices=%llu engine_wall_ns=%llu handoffs=%s"
+                " proof_metadata=%llu proof_runtime=%llu proof_guest=%llu decodes=%llu verify_wall_ns=%llu"
+                " metadata_off=%llu no_owner=%llu stale=%llu wrong_image=%llu absent=%llu wrong_abi=%llu"
+                " unsupported=%llu invalid_state=%llu\n", name, names[i], r.requests, r.native, r.completed,
                 r.cancelled, r.pending, r.carried, r.prepared, r.guest_requests, r.invocations, r.returns, r.unmatched,
                 r.parks, r.retries, r.nested, r.unverified_key, r.standard_limit, r.fallback_provider,
-                r.entries, r.resumes, r.entry_ns, r.resume_ns, r.slices, r.engine_ns, handoffs);
+                r.entries, r.resumes, r.entry_ns, r.resume_ns, r.slices, r.engine_ns, handoffs,
+                q.metadata, q.runtime, q.guest, q.decodes, q.verify_ns, q.disabled, q.no_owner, q.stale,
+                q.wrong_image, q.absent, q.wrong_abi, q.unsupported, q.state);
         }
     }
 public:
@@ -75,6 +86,7 @@ public:
         if (!value || std::string_view(value) != "1") return {};
         return std::make_unique<CallbackProfile>(retired, load);
     }
+    SortChecks& sort_checks() { return rows()[size_t(Family::qsort)].sort; }
     void observe_handoffs(uint64_t initial) { last_handoffs = initial; }
     void dispatch(unsigned id, std::chrono::steady_clock::duration duration, uint64_t handoffs = 0) {
         // Advance on every interval, including other slots and ordinary main code.

@@ -1,4 +1,5 @@
 #include "scoped_sync.hpp"
+#include "scoped_wave_memory.hpp"
 #include "scoped_compute_queue_test.hpp"
 #include "scoped_compute_submission_test.hpp"
 #include "scoped_submit.hpp"
@@ -106,6 +107,232 @@ void gpu_alias_journal(cpu::Engine& engine) {
         check(source==value);
     }
     inputs.commit();
+
+    // A structured buffer spanning independent device views. Each view
+    // also has an alias outside the destination.
+    constexpr uint64_t slab=services::ScopedVm::base, peer=slab+16*guest_page;
+    using ChainVm=ScopedWriteSet::ChainVm;
+    services::ScopedVm combined, split;
+    auto reserve = [&](auto& vm, uint64_t at, uint64_t bytes) {
+        engine.write(slot,std::bit_cast<Bytes>(at));
+        check(!vm.reserve(engine.memory(),slot,bytes,0x10,guest_page));
+    };
+    reserve(combined,slab,3*guest_page);
+    auto stage = [&](ScopedWriteSet& batch, uint64_t at=services::ScopedVm::base, unsigned pages=3) {
+        ScopedWaveMemory memory(batch);
+        const std::array<uint32_t,4> dst{uint32_t(at),uint32_t(at>>32)|(16u<<16),
+                                          uint32_t(pages*guest_page/16),(75u<<12)|0xfac};
+        for (unsigned i=0;i<pages;++i) memory.store_buffer(dst,i*guest_page/16,{i+1,2,3,4});
+        memory.stage();
+    };
+    for (unsigned i : {2,0,1}) {
+        reserve(split,slab+i*guest_page,guest_page);
+        map(slab+i*guest_page,(16+i)*guest_page,0x30);
+        map(peer+i*guest_page,(16+i)*guest_page,0x30);
+        engine.write(peer+i*guest_page+16,value);
+    }
+    // A rejected range must not publish even an earlier, unrelated label.
+    auto refused = [&](std::string_view reason, auto action) {
+        try { action(); }
+        catch (const std::runtime_error& e) {
+            if (reason!=e.what()) throw;
+            check(read(labels)==Bytes{});
+            for (unsigned i=0;i<3;++i) {
+                check(read(peer+i*guest_page)==Bytes{} && read(peer+i*guest_page+8)==Bytes{});
+                check(read(peer+i*guest_page+16)==value);
+            }
+            return;
+        }
+        throw std::runtime_error("expected " + std::string(reason));
+    };
+    constexpr auto invalid="invalid_scoped_write_target";
+    auto bad_range = [&](const services::ScopedVm* vm, uint64_t at, unsigned pages, std::string_view reason) {
+        ScopedWriteSet bad(engine,mappings,capture,descriptor,ChainVm{vm});
+        bad.stage(labels,value);
+        refused(reason,[&] { stage(bad,at,pages); });
+    };
+    bad_range(nullptr,slab,3,invalid);
+    bad_range(&split,slab,3,invalid);
+    // Reuse the first two physical pages so the same peer checks apply.
+    constexpr auto hole=slab+4*guest_page;
+    reserve(combined,hole,4*guest_page);
+    map(hole,16*guest_page,0x30);
+    map(hole+2*guest_page,17*guest_page,0x30);
+    bad_range(&combined,hole,3,invalid);
+    map(hole+guest_page,19*guest_page,3);
+    bad_range(&combined,hole,3,invalid);
+    check(read(hole+guest_page)==Bytes{} && read(hole+guest_page+8)==Bytes{});
+    map(hole+3*guest_page,17*guest_page,0x30);
+    bad_range(&combined,hole+2*guest_page,2,"scoped_write_physical_alias");
+
+    // The buffer reservation does not authorize other split stores.
+    constexpr auto tile=slab+32*guest_page;
+    reserve(combined,tile,2*65536);
+    for (unsigned i=0;i<2;++i) {
+        engine.write(slot,std::bit_cast<Bytes>(tile+i*65536));
+        check(!mappings.map(engine,{.rdi=slot,.rsi=65536,.rdx=0x30,.rcx=0x10,
+                                    .r8=(8+i)*65536},all,all));
+    }
+    ScopedWriteSet fill(engine,mappings,capture,descriptor,ChainVm{&combined});
+    refused("unowned_scoped_fill",[&] { fill.stage_strided_fill(tile,8192,16,value); });
+    ScopedWriteSet image(engine,mappings,capture,descriptor,ChainVm{&combined});
+    refused(invalid,[&] { image.stage_dense_image(tile,std::vector<uint8_t>(2*65536)); });
+
+    // A split color plane and separate keys have one physical peer per
+    // view. Neither the staged label nor either plane can publish early.
+    constexpr auto keys=tile+2*65536, mirror=tile+4*65536;
+    services::ScopedVm pair;
+    reserve(pair,tile,2*65536+guest_page);
+    for (unsigned i=0;i<2;++i) {
+        engine.write(slot,std::bit_cast<Bytes>(mirror+i*65536));
+        check(!mappings.map(engine,{.rdi=slot,.rsi=65536,.rdx=0x30,.rcx=0x10,
+                                    .r8=(8+i)*65536},all,all));
+    }
+    map(keys,40*guest_page,0x30);
+    map(mirror+2*65536,40*guest_page,0x30);
+    const auto layout=gpu::rgba8_dcc_layout(tile,keys,256,128);
+    auto prepare_dcc = [&](auto& j) {
+        auto pixels=j.capture_chain_dcc(layout);
+        check(pixels.size()==2*65536 && std::ranges::all_of(pixels,[](auto v) {return !v;}));
+        std::ranges::copy(value,pixels.begin()+65536);
+        j.finish_chain_dcc(tile,pixels);
+    };
+    auto reject_dcc = [&](std::string_view reason,auto action) {
+        refused(reason,action);
+        check(read(mirror)==Bytes{} && read(mirror+65536)==Bytes{} && read(mirror+2*65536)==Bytes{});
+    };
+    for (auto pin : {tile+65536,keys}) {
+        const std::array<services::ScopedMap::Pin,2> slots{{{pin,65536},{tile+8*65536,65536}}};
+        ScopedWriteSet display(engine,mappings,capture,descriptor,ChainVm{&pair});
+        display.stage(labels,value);
+        reject_dcc("scoped_chain_scanout_alias",[&] { display.capture_chain_dcc(layout,slots); });
+        reject_dcc("closed_scoped_write_set",[&] { display.commit(); });
+    }
+    for (auto at : {keys,mirror+2*65536}) {
+        ScopedWriteSet conflict(engine,mappings,capture,descriptor,ChainVm{&pair});
+        conflict.capture_chain_dcc(layout);
+        reject_dcc(at==keys ? "scoped_draw_read_after_write" : "scoped_write_physical_alias",
+                   [&] { conflict.protect_draw_input(at,4); });
+    }
+    ScopedWriteSet missing(engine,mappings,capture,descriptor,ChainVm{&combined});
+    reject_dcc(invalid,[&] { prepare_dcc(missing); });
+    ScopedWriteSet partial(engine,mappings,capture,descriptor,ChainVm{&pair});
+    partial.stage(keys,value);
+    reject_dcc("partial_scoped_write_overlap",[&] { prepare_dcc(partial); });
+    ScopedWriteSet unfinished(engine,mappings,capture,descriptor,ChainVm{&pair});
+    unfinished.capture_chain_dcc(layout);
+    reject_dcc("incomplete_scoped_attachment",[&] { unfinished.commit(); });
+    auto expired=pair;
+    ScopedWriteSet revoked(engine,mappings,capture,descriptor,ChainVm{&expired});
+    prepare_dcc(revoked);
+    check(!expired.munmap(tile,2*65536+guest_page));
+    reject_dcc("stale_scoped_dcc_reservation",[&] { revoked.commit(); });
+    for (auto at : {mirror+65536,mirror+2*65536}) {
+        ScopedWriteSet changed(engine,mappings,capture,descriptor,ChainVm{&pair});
+        changed.stage(labels,value);
+        prepare_dcc(changed);
+        engine.write(at+16,value);
+        reject_dcc("stale_scoped_write_target",[&] { changed.commit(); });
+        check(read(at+16)==value && read(mirror+65536)==Bytes{} && read(mirror+2*65536)==Bytes{});
+        engine.write(at+16,Bytes{});
+    }
+    ScopedWriteSet publish(engine,mappings,capture,descriptor,ChainVm{&pair});
+    prepare_dcc(publish);
+    check(read(mirror+65536)==Bytes{} && read(mirror+2*65536)==Bytes{});
+    publish.commit();
+    check(read(mirror+65536)==value && read(mirror+2*65536)==std::bit_cast<Bytes>(UINT64_MAX));
+    check(read(mirror+2*65536+4096)==Bytes{});
+
+    // A typed dispatch clears all nine padded metadata blocks through
+    // three device views. The guest bytes deliberately encode another clear.
+    constexpr uint64_t color=slab+(4u<<20), meta=color+33*65536, alias=meta+4*guest_page;
+    const auto large=gpu::rgba8_dcc_layout(color,meta,1,4097);
+    check(large.color.bytes==33*65536 && large.keys.bytes==9*4096);
+    reserve(pair,color,large.color.bytes+3*guest_page);
+    engine.write(slot,std::bit_cast<Bytes>(color));
+    check(!mappings.map(engine,{.rdi=slot,.rsi=large.color.bytes,.rdx=0x30,.rcx=0x10,.r8=4u<<20},all,all));
+    for (unsigned i=0;i<3;++i) {
+        map(meta+i*guest_page,(512+i)*guest_page,0x30);
+        map(alias+i*guest_page,(512+i)*guest_page,0x30);
+    }
+    auto clear_metadata = [&](auto& j, uint32_t count, bool skip_last=false) {
+        ScopedWaveMemory wave(j);
+        const std::array<uint32_t,4> dst{uint32_t(meta),uint32_t(meta>>32)|(16u<<16),count,(75u<<12)|0xfac};
+        constexpr uint32_t a=0x40404040;
+        for (uint32_t i=0;i<count-skip_last;++i) wave.store_buffer(dst,i,{a,a,a,a});
+        wave.stage();
+    };
+    const auto records=uint32_t(large.keys.bytes/16);
+    ScopedWriteSet short_clear(engine,mappings,capture,descriptor,ChainVm{&pair});
+    clear_metadata(short_clear,records-1);
+    refused("scoped_write_input_alias",[&] { short_clear.capture_chain_dcc(large); });
+    // Even matching guest bytes cannot complete a missing lane.
+    const auto last=meta+large.keys.bytes-16;
+    engine.write(last,std::vector<uint8_t>(16,0x40));
+    ScopedWriteSet sparse(engine,mappings,capture,descriptor,ChainVm{&pair});
+    clear_metadata(sparse,records,true);
+    refused("scoped_write_input_alias",[&] { sparse.capture_chain_dcc(large); });
+    engine.write(last,std::vector<uint8_t>(16));
+    for (bool change : {true,false}) {
+        ScopedWriteSet j(engine,mappings,capture,descriptor,ChainVm{&pair});
+        clear_metadata(j,records);
+        auto pixels=j.capture_chain_dcc(large);
+        check(pixels[3]==255 && pixels.back()==255 && !pixels[0]);
+        j.finish_chain_dcc(color,pixels);
+        check(read(alias)==Bytes{} && read(color)==Bytes{});
+        if (change) {
+            engine.write(alias+large.keys.bytes-8,value);
+            refused("stale_scoped_write_target",[&] { j.commit(); });
+            check(read(alias)==Bytes{} && read(color)==Bytes{} && read(meta+large.keys.bytes-8)==value);
+            engine.write(alias+large.keys.bytes-8,Bytes{});
+        } else {
+            j.commit();
+            check(read(alias)==std::bit_cast<Bytes>(UINT64_MAX) && read(alias+large.keys.bytes)==Bytes{});
+            check(read(color)==Bytes{0,0,0,255,0,0,0,255});
+        }
+    }
+    ScopedWriteSet over(engine,mappings,capture,descriptor,ChainVm{&pair});
+    refused("invalid_scoped_attachment",[&] {
+        over.capture_chain_dcc(gpu::rgba8_dcc_layout(color,color+(64u<<20),4096,4096));
+    });
+
+    auto stale_parts = [&](std::string_view reason, auto change) {
+        auto vm=combined;
+        ScopedWriteSet pending(engine,mappings,capture,descriptor,ChainVm{&vm});
+        pending.stage(labels,value);
+        stage(pending);
+        change(vm);
+        refused(reason,[&] { pending.commit(); });
+    };
+    constexpr auto tail=peer+3*guest_page-8;
+    stale_parts("stale_scoped_write_target",[&](auto&) { engine.write(tail,value); });
+    check(read(tail)==value);
+    stale_parts("stale_scoped_wave_reservation",[&](auto& vm) { check(!vm.munmap(slab,3*guest_page)); });
+    stale_parts("stale_scoped_mapping",[&](auto&) { map(peer+4*guest_page,18*guest_page,0x30); });
+
+    ScopedWriteSet batch(engine,mappings,capture,descriptor,ChainVm{&combined});
+    stage(batch);
+    check(batch.size()==3);
+    for (unsigned i=0;i<3;++i) check(read(peer+i*guest_page)==Bytes{});
+    batch.commit();
+    check(read(tail)==value);
+    for (unsigned i=0;i<3;++i) {
+        check(read(peer+i*guest_page)==Bytes{uint8_t(i+1),0,0,0,2,0,0,0});
+        check(read(peer+i*guest_page+16)==value);
+    }
+    // A view boundary may fall one record before the end of the buffer.
+    constexpr auto edge=slab+guest_page-256;
+    const std::array<uint32_t,4> dst{uint32_t(edge),uint32_t(edge>>32)|(16u<<16),17,(75u<<12)|0xfac};
+    ScopedWriteSet clipped(engine,mappings,capture,descriptor,ChainVm{&combined});
+    ScopedWaveMemory memory(clipped);
+    memory.store_buffer(dst,0,{6,7,8,9});
+    memory.store_buffer(dst,16,{7,8,9,10});
+    memory.stage();
+    check(clipped.size()==2);
+    clipped.commit();
+    check(read(peer+guest_page-256)==Bytes{6,0,0,0,7,0,0,0});
+    check(read(peer+guest_page)==Bytes{7,0,0,0,8,0,0,0});
+    check(read(peer+guest_page+16)==value);
 }
 
 constexpr uint32_t lo(uint64_t value) { return uint32_t(value); }
@@ -161,6 +388,8 @@ constexpr auto blank_stream() {
 }
 }
 
+#include "scoped_bc3_test.hpp"
+#include "scoped_bc3_sample_test.hpp"
 #include "scoped_chain_test.hpp"
 #include "scoped_wave_dispatch_test.hpp"
 #include "scoped_wave_buffer_test.hpp"
@@ -168,6 +397,7 @@ constexpr auto blank_stream() {
 #include "scoped_triangle_test.hpp"
 #include "scoped_effect_vertex_test.hpp"
 #include "scoped_effect_pixel_test.hpp"
+#include "scoped_vertex_reads_test.hpp"
 
 int main() try {
     if (cpu::fexcore_primary_available()) gpu_alias_journal(*cpu::fexcore());
@@ -445,9 +675,13 @@ int main() try {
         check(rejected && calls == 6 && snapshot() == before);
     }
     test_chain_forwarding();
+    test_scoped_bc3();
+    test_scoped_sample_pixel();
+    test_bc3_sample_draw();
     test_scoped_triangle();
     test_scoped_effect_vertex();
     test_scoped_effect_pixel();
+    test_scoped_vertex_reads();
     test_scoped_effect_raster();
     test_scoped_chain(*engine,mappings,store,snapshot,recapture);
     test_wave_dispatch(*engine,mappings,store,snapshot);

@@ -2,7 +2,54 @@
 #include "scoped_chain_draw.hpp"
 
 namespace {
+void test_triangle_bounds() {
+    const auto surface = gpu::rgba_tiles(0x800000,385,259);
+    ScopedChainTriangle t{{{{-1,1,0,1},{1,1,0,1},{-1,-1,0,1}}}};
+    auto verify = [&](uint32_t top,uint32_t bottom,unsigned tiles) {
+        for (unsigned winding=0; winding<2; ++winding) {
+            const scoped_detail::TriangleCoverage coverage(t,surface);
+            const auto bounds = coverage.bounds();
+            check(bounds.top==top && bounds.bottom==bottom && bounds.bytes==65536ull*tiles);
+            // Scan the entire surface independently of the proposed limits.
+            std::array<bool,12> touched{};
+            for (uint32_t y=0; y<surface.height; ++y) {
+                const auto row = coverage.scan(y);
+                if (row.left >= row.right) continue;
+                check(top<=y && y<bottom && row.right<=surface.width);
+                for (auto x=row.left/128; x<=(row.right-1)/128; ++x)
+                    touched[(y/128)*4+x] = true;
+            }
+            check(std::count(touched.begin(),touched.end(),true)<=tiles);
+            std::swap(t.position[1],t.position[2]);
+        }
+    };
+    verify(0,259,12); // full box with partial edge tiles
+    t.scissor = {128,128,384,256};
+    verify(128,256,2);
+    t.scissor = {384,258,600,600};
+    verify(258,259,1); // conservative even when outside the diagonal
+    t.scissor = {0,0,UINT32_MAX,UINT32_MAX};
+    t.viewport = {256,0,1,259};
+    verify(0,259,3);
+    t.viewport = {0,128,385,1};
+    verify(128,129,4);
+    t.viewport = {127.5,127.5,1,1}; // exact centers on both sides of a tile corner
+    verify(127,129,4);
+    t.viewport = {127.51,127.51,.98,.98};
+    verify(0,0,1); // no pixel center between extrema
+    t.viewport = {-32,-32,160,160};
+    verify(0,128,1);
+    t.viewport = {-100,40,80,200};
+    verify(0,0,1);
+    t.viewport = {0,259,385,100};
+    verify(0,0,1);
+    t.viewport = {};
+    t.position[2] = t.position[1];
+    verify(0,0,1);
+}
+
 void test_scoped_triangle() {
+    test_triangle_bounds();
     // Synthetic programs: load one float4 per vertex, and use the first
     // vertex's position as a flat color with a reversed channel order.
     constexpr auto mov=[](unsigned dst,unsigned src) {return 0xbe800300u | dst<<16 | src;};
@@ -70,6 +117,47 @@ void test_scoped_triangle() {
         raster_scoped_triangle(triangle,surface,guest);
         check(guest==expected); // includes tile padding and uncovered texels
     };
+    // A translucent quad must blend once on its shared diagonal. Verify
+    // both the retained alpha and exact bytes outside the scissor.
+    auto blend = [&](bool reverse) {
+        ScopedChainTriangle a{{{{-1,1,0,1},{1,1,0,1},{-1,-1,0,1}}}};
+        ScopedChainTriangle b{{{{1,-1,0,1},{-1,-1,0,1},{1,1,0,1}}}};
+        a.scissor = b.scissor = {3,5,135,136};
+        std::vector<uint8_t> pixels(surface.size,0xa5);
+        for (uint32_t y=0; y<size; ++y)
+            for (uint32_t x=0; x<size; ++x) {
+                const uint8_t color[]{41,40,60,65};
+                std::memcpy(pixels.data()+gpu::guest_surface_offset(surface,x,y),color,4);
+            }
+        auto expected = pixels;
+        for (uint32_t y=5; y<136; ++y)
+            for (uint32_t x=3; x<135; ++x) {
+                const uint8_t color[]{148,20,30,160};
+                std::memcpy(expected.data()+gpu::guest_surface_offset(surface,x,y),color,4);
+            }
+        const std::array red{1.f,0.f,0.f,.5f};
+        for (auto t : {a,b}) {
+            if (reverse) std::swap(t.position[1],t.position[2]);
+            scoped_detail::raster_chain_source_over(t,{red,red,red},surface,pixels,{1,1,1});
+        }
+        check(pixels==expected);
+        a.viewport = {1,2,4,4};
+        a.scissor = {2,2,3,3};
+        std::array<std::array<float,4>,3> rgb{{{1,0,0,1},{0,1,0,1},{0,0,1,1}}};
+        if (reverse) {
+            std::swap(a.position[1],a.position[2]);
+            std::swap(rgb[1],rgb[2]);
+        }
+        scoped_detail::raster_chain_source_over(a,rgb,surface,pixels,{1,1,1});
+        const uint8_t gradient[]{128,96,32,255};
+        std::memcpy(expected.data()+gpu::guest_surface_offset(surface,2,2),gradient,4);
+        check(pixels==expected);
+        a.position[0]=a.position[1];
+        scoped_detail::raster_chain_source_over(a,rgb,surface,pixels,{1,1,1});
+        check(pixels==expected);
+    };
+    blend(false);
+    blend(true);
     // Nonuniform originals expose accidental padding, tile or row swaps.
     for (float extent : {-1.f, 1.f, 3.f}) {
         const auto wide = gpu::rgba_tiles(0x800000,385,259);

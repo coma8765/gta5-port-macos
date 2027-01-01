@@ -8,6 +8,15 @@
 #include <map>
 
 namespace ps5::runtime::live_profile::scoped_detail {
+// V_CVT_PKRTZ_F16_F32 before blending into a normalized attachment.
+inline float export_unorm_channel(float value) {
+    if (!(value >= 0 && value <= 1)) throw std::runtime_error("unsupported_scoped_effect_raster");
+    const uint16_t half = texel_half_rtz(std::bit_cast<uint32_t>(value));
+    const unsigned exp = (half >> 10) & 31;
+    if (!exp) return float(half & 1023) * 0x1p-24f;
+    return std::bit_cast<float>(uint32_t(((exp+112)<<23) | ((half&1023u)<<13)));
+}
+
 // AnyPS5 7251c7a8 Graphics/src/State.cpp: primitive 7 is a rectangle
 // list. Culling is disabled. Clip space z is in [0,w] with near/far
 // clipping enabled. The supported three corners have equal W, constant
@@ -55,20 +64,11 @@ inline void raster_effect_to(const std::array<ScopedEffectVertex,3>& vertices, c
         require(texture.size() == image.size);
         transparent_blend = blend && journal && journal->is_zero_capture(image.address, texture);
     }
-    // The program packs color with V_CVT_PKRTZ_F16_F32 before blending.
-    // Values outside the normalized range are not supported by this path.
-    auto export_channel = [&](float value) {
-        require(value >= 0 && value <= 1);
-        const uint16_t half = texel_half_rtz(std::bit_cast<uint32_t>(value));
-        const unsigned exp = (half >> 10) & 31;
-        if (!exp) return float(half & 1023) * 0x1p-24f;
-        return std::bit_cast<float>(uint32_t(((exp+112)<<23) | ((half&1023u)<<13)));
-    };
     std::array<float,4> factor{};
     std::array<uint8_t,4> solid{};
     for (unsigned i = 0; i < 4; ++i) {
         factor[i] = color[i] * pixel.factor[i];
-        solid[i] = texel_unorm8(std::bit_cast<uint32_t>(export_channel(factor[i])));
+        solid[i] = texel_unorm8(std::bit_cast<uint32_t>(export_unorm_channel(factor[i])));
     }
     // With validated finite factors and premultiplied ADD, transparent
     // black yields 0 + dst * 1 for every covered channel. Preserve any
@@ -135,7 +135,7 @@ inline void raster_effect_to(const std::array<ScopedEffectVertex,3>& vertices, c
             std::array<float,4> src{};
             for (unsigned i = 0; i < 4; ++i) {
                 const auto sampled = pixel.textured ? texture[offset+i] / 255.f : 1.f;
-                src[i] = export_channel(sampled * factor[i]);
+                src[i] = export_unorm_channel(sampled * factor[i]);
             }
             for (unsigned i = 0; i < 4; ++i) {
                 // ONE, ONE_MINUS_SRC_ALPHA with ADD on both color and alpha.

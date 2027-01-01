@@ -390,11 +390,14 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
     ScopedGrowth::install(engine, growth_stub);
     allow(growth_stop);
     ScopedBsearch searches;
+    const auto* search_option = std::getenv("PS5_EXPERIMENT_BSEARCH");
+    const bool specialize_search = search_option && std::string_view(search_option) == "1";
     constexpr auto search_stub = callbacks + 0x140;
     static_assert(search_stub > growth_stop + 1 && ScopedBsearch::stop(search_stub) + 1 < callbacks + page);
     ScopedBsearch::install(engine, search_stub);
     allow(ScopedBsearch::stop(search_stub));
-    ScopedQsort sorts(options.qsort_limit());
+    const auto* proofs = std::getenv("PS5_EXPERIMENT_CALLBACK_PROOFS");
+    ScopedQsort sorts(options.qsort_limit(), proofs && std::string_view(proofs) == "1");
     constexpr auto sort_stub = callbacks + 0x180;
     static_assert(sort_stub > ScopedBsearch::stop(search_stub) + 1 && ScopedQsort::stop(sort_stub) + 1 < callbacks + page);
     ScopedQsort::install(engine, sort_stub);
@@ -460,8 +463,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
             const auto& saved = pending.exit.state;
             const auto binding = startup.targets.find(pending.exit.trap_pc);
             check(binding != startup.targets.end() && binding->second->required.module == "libkernel.prx" &&
-                  binding->second->symbol.substr(0, 11) == services::scoped_umtx_nid &&
-                  saved.fs == receiver.fs && uint32_t(saved.rsi) == 2 && !saved.r8,
+                  saved.fs == receiver.fs, "unsupported_guest_signal_target");
+            const auto nid = binding->second->symbol.substr(0, 11);
+            check((nid == services::scoped_umtx_nid && uint32_t(saved.rsi) == 2 && !saved.r8) ||
+                  services::scoped_posix::operation(nid) == services::scoped_posix::mutex_lock,
                   "unsupported_guest_signal_target");
             signals.enter(engine, receiver.thread, saved, link, receiver.bottom, receiver.top, signal_stub, handler);
         });
@@ -588,11 +593,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
         try {
             const auto compute = prepare_chain_compute(engine, mappings, shaders, descriptor,
                 capture, chain, pending_registers, owned);
-            auto& journal = writes.emplace(engine, mappings, compute ? compute->capture : capture, descriptor);
+            auto& journal = writes.emplace(engine, mappings, compute ? compute->capture : capture,
+                                           descriptor, ScopedWriteSet::ChainVm{&vm});
+            const auto scanout = video.pins();
             flip = stage_scoped_chain(capture, chain, journal, clock_ticks,
                 [&](auto packets, ScopedWriteSet& batch, uint32_t, uint32_t) {
                     stage_scoped_chain_draw(engine, mappings, shaders, state, pending_registers,
-                                            packets, batch, owned);
+                                            packets, batch, owned, scanout);
                     state.draw_seen = true;
                 }, [&](uint32_t handle, uint32_t index) {
                     check(!state.render_target && !state.last_target, "invalid_scoped_render_wait");
@@ -1580,9 +1587,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                     const bool search = nid == services::bsearch_nid;
                     CallbackStep step(search ? probe : nullptr, thread, Family::bsearch);
                     if (search && regs.rdx) {
-                        searches.begin(engine, thread, regs, progress.caller, context.worker.bottom,
-                                       context.worker.top, search_stub, plan.modules);
-                        step.finish(false);
+                        const bool isolated = thread == main_thread && !progress.workers_started;
+                        if (step.completed(searches.begin(engine, thread, regs, progress.caller,
+                                context.worker.bottom, context.worker.top, search_stub, plan.modules,
+                                specialize_search && isolated))) {
+                            session.waits.wake();
+                            complete_service();
+                        }
                         continue;
                     }
                     if (nid == ids[18] && lifetime.handling(regs.fs)) value = lifetime.begin(regs);
@@ -2137,7 +2148,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                               "invalid_qsort_entry");
                         services::sort_u32(engine.memory(), regs.rdi, regs.rsi);
                     } else if (!sorts.begin(engine, thread, regs, progress.caller, context.worker.bottom,
-                                            context.worker.top, sort_stub, &image)) {
+                                            context.worker.top, sort_stub, &image,
+                                            probe ? &probe->sort_checks() : nullptr)) {
                         step.finish(false, options.qsort_limit() == services::ScopedSort::Limit::standard
                                            ? Route::standard_limit : Route::unverified_key);
                         continue;
@@ -2192,6 +2204,9 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                 session.waits.sleep_until_ready(event, progress.caller);
             } else if (reason == "scoped_lock_wait") {
                 session.waits.park(event, progress.caller);
+                if (b.required.module == "libkernel.prx" &&
+                    services::scoped_posix::operation(nid) == services::scoped_posix::mutex_lock)
+                    signals.parked(thread, regs.fs, [&](uint64_t target) { deliver_signal(context.worker, target); });
             } else throw;
             continue;
         }
@@ -2291,7 +2306,7 @@ int run_live_session(const char* source, const std::atomic_bool& interrupted, co
         const auto libc = read_planned_module(*tree, path, remaining);
         if (!image || !libc) throw std::runtime_error("missing_scoped_module");
         services::NativeObjects objects(*libc, object_base);
-        const auto indexed_tools = indexed_live_tools();
+        const auto indexed_tools = indexed_live_tools(options.window_exporter, options.window_store);
         checkpoint::Hash hash;
         auto module = [&](std::string_view name, const auto& data) {
             if (options.native_checkpoint && data) {

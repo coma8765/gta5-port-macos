@@ -108,6 +108,36 @@ identify a runtime binding. A compiled row checks library creation and
 function lookup. `--probe-graphics` instead takes a generated PS5S draw and
 returns an 8 × 8 RGBA32Float readback. Neither operation retires a game frame.
 
+For a generated single-triangle draw, `gpu_replay DRAW.ps5s --probe-graphics-counter ADDRESS`
+allocates a fresh zeroed four-byte counter. Supply a decimal, aligned address
+outside all captured ranges. SRSRC selects a four-word descriptor at s[4n:4n+3]
+within the initialized pixel user registers (at most 32 words). That group
+must match the address exactly with stride 4, one record and control
+`0x1014fac`. Both scalar and byte offsets must be zero. Only a single index-zero
+atomic add with constant moves, waits and color export is supported. GLC
+requires an immediate full VM wait. The completed output starts with the
+little-endian counter followed by the usual pixels. Atomic lane order is
+unspecified. The command never modifies the input file or guest memory.
+
+Two other generated modes use the same address and output convention.
+Both scissor the triangle to the single sample at (0, 7), so an uncovered
+sample leaves the fresh output zero. Only one unguarded store is allowed.
+The translator checks the destination and the index or coordinates.
+
+* `--probe-graphics-buffer ADDRESS` accepts `BUFFER_STORE_FORMAT_X` with the
+  counter descriptor above and an inline zero index. It returns a single
+  unsigned word.
+* `--probe-graphics-image ADDRESS` accepts full RGBA `IMAGE_STORE` to a
+  linear 1 × 1 RGBA8Unorm T# with identity channels, one mip and 64-texel
+  pitch. SRSRC selects eight initialized words starting at s[4n] within
+  the 32 pixel user registers. Reserve a disjoint 256-byte aligned row.
+  X and Y must each be zero, either moved directly or produced by plain
+  `V_CVT_I32_F32` from a known +0.5 texel center. Each source channel
+  must be exactly 0.0 or 1.0. After command completion the four RGBA
+  bytes from the separate output texture precede the color readback.
+  This control cannot authorize a sampled snapshot, a buffer load for
+  the payload, or coordinates inferred from an unknown draw.
+
 The separate [SPIR-V bridge](../../tools/anyps5/metal/execution.md) uses
 `PS5_ARCHIVE_SPIRV=ON`. With `spirv-as` available, `gpu.archive.ballot`
 exercises a generated vertex wave. `gpu.archive.readback` requires the

@@ -66,3 +66,90 @@ the same Release binary off/on/on/off. Generate workloads with
 `sort-native` and launch with `build/ps5_live DIR --execute-scoped`.
 Both stop intentionally at the generated missing import. Compare terminal
 state, then rank host CPU totals and engine wall totals separately.
+
+## Static qsort proof experiment
+
+Set `PS5_EXPERIMENT_CALLBACK_PROOFS=1` to allow an admitted static owner
+to supply the unsigned key width for one expanded sort. This is off by
+default and independent of timing. The runtime still reads the live text,
+checks its extent and scratch space and commits through the checked sort.
+A miss keeps the runtime proof and guest continuation. A linked entry alone
+never authorizes a direct call.
+
+With timing enabled, count each completed verification once in
+`proof_metadata` (no decode), `proof_runtime` (decoded key) or
+`proof_guest` (no usable key). Trivial sorts, the narrow four-byte service,
+standard policy and failed entry checks do not run this verification.
+Each non-hit has one reason. `invalid_state` means the live checks precluded
+a proof, including insufficient record width for a proven key. Otherwise
+`decodes` counts runtime attempts, partitioned into `metadata_off`,
+`no_owner`, `stale`, `wrong_image`, `absent`, `wrong_abi` and `unsupported`
+(a typed target without a key). A runtime attempt can still decline.
+`verify_wall_ns` is elapsed verification time inside the entry, including
+live guards and lookup. Compare it separately from `entry_cpu_ns`, which
+also covers snapshot, sorting and commit for synchronous entries.
+
+## Side-effecting compiled comparisons
+
+The [dispatch regression](https://github.com/coma8765/gta5-port-macos/issues/1617)
+uses one signed static worker. Generate three applications with the same RX
+image and different writable selectors. Each sort resets four keys and checks
+the sorted values, the count and all five ordered pairs written by the guest.
+Only the first of two equivalent comparator bodies has a discovery edge.
+`sort-hit` calls it every time, `sort-miss` calls the checked body and
+`sort-mixed` alternates at the same call site. Use an even iteration count.
+
+```sh
+# Release static build, with the environment from README.md
+for mode in sort-hit sort-mixed sort-miss; do
+    game="$DIR/$mode"
+    "$BUILD/scoped_validation_fixture" "$game" 12000 "$mode"
+    python3 -B tools/arm_prebuild.py --build-dir "$BUILD" --source "$game" > "$game.worker"
+done
+```
+
+With the host benchmark lease held, run each prepared worker with
+`PS5_EXPERIMENT_ARM_STATIC=1` and the arguments below. Expect exit 1 at
+the generated unresolved import. Keep validation output local.
+
+```sh
+"$(cat "$game.worker")" "$game" --execute-session --native-arm64 --large-mappings --validate-runtime
+```
+
+Set `PS5_FEX_TIMING`, `PS5_CALLBACK_TIMING` and
+`PS5_EXPERIMENT_SCOPED_CPU_TIMING` to 1 for a separate diagnostic pass.
+Check admission and `CALLBACK_TOTAL` for one guest request, five invocations,
+five returns and zero synchronous sorts per operation. Compare
+`ARM_CHECKED_SUMMARY` to the miss run. Each compiled comparison adds one
+productive entry and 13 native charges. Check equal total work by summing
+`native_instructions` and `fallback_instructions` in `FEX_STATS`.
+For elapsed time set the three switches to 0, reverse the distribution order
+on alternate passes and divide process wall time by completed sorts.
+
+On master `9f7cb397`, the generated owner test starts immediately after
+the checked CALL. [Dispatcher::run](../../src/cpu/arm_native.cpp) makes one
+outer probe and passes the resolved block straight to `execute_resolved`.
+The dynamic miss after RET is for the uncompiled continuation. A second
+selection at service entry would still need to validate the live target
+when scheduled. There was no duplicate comparator entry dispatch to remove.
+The [trampoline](https://github.com/coma8765/gta5-port-macos/issues/1583)
+and [general indirect lookup](https://github.com/coma8765/gta5-port-macos/issues/1575)
+remain separate work. Recheck these counts when either path changes.
+
+## Static bsearch experiment
+
+Set `PS5_EXPERIMENT_BSEARCH=1` to try synchronous searches before the
+first worker starts. This is off by default and independent of qsort.
+Only the admitted, spill-free ascending unsigned 32-bit leaf is eligible.
+The live checks cover R8, the trampoline, stack and both operand ranges.
+Other comparators and unsupported mappings use scheduled guest calls.
+
+Generate `search-proof` and `search-effects` with the same iteration count
+and prepare signed static workers as in the
+[benchmark guide](../../docs/benchmarking/README.md#time-the-prepared-worker).
+Each iteration issues five nonempty searches. With callback timing enabled,
+expect five native completions and zero invocations per eligible iteration
+or eleven guest invocations and returns on the checked path. Empty requests
+also count as native, so exclude them when counting proof hits. Compare
+complete scoped execution with callback timing disabled under the exclusive
+host lease, alternating the same prepared inputs.

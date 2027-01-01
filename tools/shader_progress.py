@@ -70,7 +70,7 @@ def risks(s):
 def contexts(steps):
     """Textual hints. The linear last writer is not a reaching-definition proof at a join."""
     last, pending = {}, {}
-    guards, issued, retired, kind = [], 0, 0, None
+    guards, issued, retired = [], 0, 0
     for pc, s in steps.items():
         guards = [g for g in guards if g.target > pc]
         hints = []
@@ -98,18 +98,12 @@ def contexts(steps):
             match = re.search(r'vmcnt=(\d+)', s.form)
             if match:
                 count = int(match[1])
-                if not count or kind != 'mixed':
-                    retired = max(retired, issued-count)
-                    pending = {r:n for r,n in pending.items() if n > retired}
+                retired = max(retired, issued-count)
+                pending = {r:n for r,n in pending.items() if n > retired}
         if any(r in pending for r in s.reads):
-            hints.append('mixed_vm_wait' if kind == 'mixed' else 'pending_vm_read')
+            hints.append('pending_vm_read')
         if s.family in ('MIMG', 'MUBUF', 'MTBUF') and s.writes:
-            current = ('buffer' if s.family != 'MIMG' else
-                       'image' if s.op.startswith('ImageLoad') else 'sample')
-            if issued == retired:
-                kind = current
-            elif kind != current:
-                kind = 'mixed'
+            # All VMEM loads retire the same issue-ordered prefix.
             issued += 1
             for r in s.writes:
                 if r.startswith('v'):
@@ -119,6 +113,80 @@ def contexts(steps):
             guards.append(s)
         for r in s.writes:
             last[r] = s
+
+
+def branch_writer(steps, parents, pc, register):
+    """Find a unique last recorded definition on all incoming local paths."""
+    seen, writers = {pc}, set()
+    pending = [pc]
+    while pending:
+        here = pending.pop()
+        if here == 0:
+            writers.add("entry")
+        for before in parents[here]:
+            if before in seen:
+                continue
+            seen.add(before)
+            step = steps[before]
+            if 'unknown' in step.writes:
+                return 'unknown'
+            if register in step.writes:
+                writers.add(f'{step.op}@{before}')
+            else:
+                pending.append(before)
+    if len(writers) > 1:
+        return 'ambiguous'
+    return next(iter(writers), 'unknown')
+
+
+def required_branches(steps, site):
+    """Conditional edges common to all decoded paths up to the first visit to site.
+
+    Propagate edge sets from entry and intersect at joins. Once discovered,
+    each incoming set can only shrink, including across a back edge. A path
+    requirement says nothing about the actual value of EXEC, VCC or SCC.
+    """
+    if 0 not in steps or site not in steps:
+        return 'incomplete', '', ''
+    parents = collections.defaultdict(set)
+    incoming = {0: frozenset()}
+    queue = collections.deque([0])
+    while queue:
+        pc = queue.popleft()
+        if pc == site:
+            continue
+        step = steps[pc]
+        conditional = step.op.startswith('SCbranch')
+        if (step.op in ('SSetpcB64', 'SSwappcB64', 'SRfeB64') or
+                (step.target is not None) != (conditional or step.op == 'SBranch')):
+            return 'incomplete', '', ''
+        for dest in edges(step):
+            if dest not in steps:
+                return 'incomplete', '', ''
+            parents[dest].add(pc)
+            required = incoming[pc]
+            if conditional and step.target != pc + step.size:
+                required = required | {(pc, dest)}
+                # Avoid quadratic storage on long chains of unique guards.
+                if len(required) > 128:
+                    return 'limit', '', ''
+            if dest in incoming:
+                required = incoming[dest] & required
+                if required == incoming[dest]:
+                    continue
+            incoming[dest] = required
+            queue.append(dest)
+    if site not in incoming:
+        return 'unreachable', '', ''
+    outcomes, definitions = [], []
+    for pc, dest in sorted(incoming[site]):
+        guard = steps[pc]
+        arm = 'taken' if dest == guard.target else 'fallthrough'
+        outcomes.append(f'{guard.op}@{pc}:{arm}->{dest}')
+        for reg in guard.reads:
+            writer = branch_writer(steps, parents, pc, reg)
+            definitions.append(f'{pc}:{reg}={writer}')
+    return 'local', ' '.join(outcomes), ' '.join(definitions)
 
 
 def dependencies(steps, roots):
@@ -267,7 +335,8 @@ def scan(steps, checks):
             defs = ' '.join(f'{r}={writers[r].op}@{writers[r].pc}' if r in writers
                             else f'{r}=entry' for r in step.reads)
             bounds = ' '.join(f'{g.op}@{g.pc}->{g.target}' for g in guards)
-            evidence_rows.append((pc, step.op, ' '.join(risks(step) + hints), bounds, defs, step.form))
+            evidence_rows.append((pc, step.op, ' '.join(risks(step) + hints), bounds, defs, step.form,
+                                  *required_branches(steps, pc)))
         if first_pc is None or pc > first_pc:
             signals[pc] = risks(step) + hints
     roots = {pc for pc, why in signals.items() if why}
@@ -373,6 +442,42 @@ def compare(previous, state, pc, op, predicted):
     return 'predicted_later' if (str(pc), op) in predicted else 'later'
 
 
+def parse_indexed_plan(line, size):
+    fields = line.split('\t')
+    if fields == ['unplanned']:
+        return dict(status='rejected')
+    if len(fields) == 2 and fields[0] == 'unplanned' and fields[1].isdigit():
+        return dict(status='rejected', word=int(fields[1]))
+    if (len(fields) >= 4 and fields[0] == 'indexed' and
+            all(field.isdigit() for field in fields[1:])):
+        wait, count, *draws = map(int, fields[1:])
+        if (wait < size and 0 < count <= size and len(draws) <= 4096 and
+                draws == sorted(set(draws)) and wait not in draws and wait < draws[-1] < size):
+            return dict(status='planned', render_wait_word=wait, effects=count, draw_words=draws)
+    raise ValueError('invalid indexed plan response')
+
+
+def indexed_program_pairs(line, draws, resources, records):
+    # The C++ resolver supplies resource indices only. Match both pieces
+    # against the independently registered header and code in this request.
+    fields = line.split('\t')
+    if (fields[0] != 'pairs' or len(fields) != 1 + len(draws)*4 or
+            not all(x.isdigit() and int(x) < len(resources) for x in fields[1:])):
+        raise ValueError('invalid indexed program response')
+    positions = iter(resources[int(x)][2] for x in fields[1:])
+    registered = {(r[3], r[-2], r[-1]): r[2] for r in records if r[6] == 'submission'}
+    pairs = []
+    for word in draws:
+        match = {'word': word}
+        for stage in ('primitive', 'pixel'):
+            key = stage, next(positions), next(positions)
+            if key not in registered:
+                return None
+            match[stage] = registered[key]
+        pairs.append(match)
+    return pairs
+
+
 def snapshot_inputs(args, folder):
     """Pin one exact capture and keep registrations, CPU roots and dispatches distinct."""
     import analyze_gpu_submission as gpu
@@ -387,15 +492,21 @@ def snapshot_inputs(args, folder):
     compute = path.suffix == '.ps5c'
     if compute:
         audit.compute_calls.unpack(data, gpu)
-    meta, _, _, _ = gpu.decode(data[40:] if compute else data)
+    meta, _, _, resources = gpu.decode(data[40:] if compute else data)
     meta.update(kind=path.suffix[1:], file_sha256=hashlib.sha256(data).hexdigest())
     if not compute:
         result = subprocess.run([args.probe.resolve(), '--no-metal', '--steps-submission'],
                                 input=data, capture_output=True, timeout=args.timeout, check=True)
-        fields = result.stdout.decode('ascii').strip().split('\t')
-        if len(fields) == 2 and fields[0] == 'reduced':
+        lines = result.stdout.decode('ascii').splitlines()
+        if len(lines) not in (1, 2, 3):
+            raise ValueError('invalid submission response')
+        if len(lines) >= 2:
+            meta['indexed_display_plan'] = parse_indexed_plan(lines[1], meta['words'])
+        fields = lines[0].split('\t')
+        if len(fields) == 2 and fields[0] == 'reduced' and fields[1].isdigit():
             meta['command_reduction'] = dict(status='reduced', draws=int(fields[1]))
-        elif len(fields) == 3 and fields[0] == 'blocked':
+        elif (len(fields) == 3 and fields[0] == 'blocked' and fields[1].isdigit()
+              and re.fullmatch(r'[a-z][a-z0-9_]{0,79}', fields[2])):
             meta['command_reduction'] = dict(status='blocked', word=int(fields[1]), reason=fields[2])
         else:
             raise ValueError('invalid command reduction response')
@@ -407,7 +518,20 @@ def snapshot_inputs(args, folder):
     proofs = {}
     shaders, sources, records = audit.discover(options, folder, proofs)
     if len(sources) != 1 or sources[0][3] != 'ok' or not shaders:
-        raise ValueError('missing or invalid shader registration in snapshot')
+        detail = f"resources={meta['resources']} registrations={len(records)}"
+        if not compute:
+            reduction = meta['command_reduction']
+            if reduction['status'] == 'blocked':
+                detail += f" blocked={reduction['reason']} word={reduction['word']}"
+            else:
+                detail += f" reduced_draws={reduction['draws']}"
+        raise ValueError(f'missing or invalid shader registration in snapshot ({detail})')
+    plan = meta.get('indexed_display_plan', {})
+    if plan.get('status') == 'planned':
+        plan['program_pairs'] = (indexed_program_pairs(lines[2], plan['draw_words'], resources, records)
+                                 if len(lines) == 3 else None)
+    elif not compute and len(lines) == 3:
+        raise ValueError('indexed programs require a display plan')
     audit.analyze(options, shaders)
     report_dir = folder / 'request'
     report_dir.mkdir()
@@ -455,7 +579,8 @@ def run(args, snapshot=None, request_report=None):
     with (root/'allocations.csv').open('x', newline='') as a, (root/'failures.csv').open('x', newline='') as f, \
             (root/'context.csv').open('x', newline='') as c, (root/'steps.csv').open('x', newline='') as s:
         context = csv.writer(c)
-        context.writerow(keys + ['pc_bytes', 'opcode', 'hints', 'enclosing_exec_branches', 'linear_last_writers', 'form'])
+        context.writerow(keys + ['pc_bytes', 'opcode', 'hints', 'enclosing_exec_branches', 'linear_last_writers',
+                                 'form', 'local_path_status', 'required_branch_edges', 'branch_input_writers'])
         alloc, failures, events = map(csv.writer, (a, f, s))
         alloc.writerow(keys + ['decode', 'ir32', 'ir64', 'direct_msl', 'pc_bytes', 'opcode', 'change', 'decoded', 'outside_local_graph'])
         failures.writerow(keys + ['phase', 'pc_bytes', 'opcode', 'category', 'diagnostic'])

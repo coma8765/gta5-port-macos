@@ -8,9 +8,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 import shader_progress as progress
-from test_analyze_shaders import snapshot
+from test_analyze_shaders import raw, shader_header, snapshot
 from test_shader_1660 import mov, program, sop
 from test_shader_1663 import request
 
@@ -52,11 +53,46 @@ def graph():
     hints = {s.pc:h for s,h,_,_ in progress.contexts(steps)}
     assert 'conditional_scalar_read' in hints[4] and 'buffer_descriptor_rewritten' in hints[12]
     assert 'sampler_descriptor_rewritten' in hints[16]
-    assert hints[24] == ['mixed_vm_wait'] and not hints[32]
+    assert not hints[24] and not hints[32]  # vmcnt(1) retires the older buffer load
+    for a, b in [('ImageLoad', 'ImageSample'), ('ImageSample', 'ImageLoad')]:
+        images = [mem(0, 'MIMG', a, writes=('v0',)), mem(8, 'MIMG', b, writes=('v1',)),
+                  mem(16, 'SOPP', 'SWaitcnt', form='vmcnt=1'),
+                  at(20, 'VMulF32', 'v0', 'v2'), at(24, 'VMulF32', 'v1', 'v2')]
+        waits = {s.pc:h for s,h,_,_ in progress.contexts({s.pc:s for s in images})}
+        assert not waits[20] and waits[24] == ['pending_vm_read']
     checks = {'direct_msl': [('failed', '4', 'SLoadDwordx4', 'unproven pixel scalar read path')]}
     stops, events, skipped, context = progress.scan(steps, checks)
     assert len(stops) == 1 and stops[0][3] == 'wave_activity' and skipped == 0
     assert context[0][3] == 'SCbranchExecz@0->24'
+    assert context[0][6:] == ('local', 'SCbranchExecz@0:fallthrough->4', '0:exec=entry')
+
+    def path(site, *nodes):
+        return progress.required_branches({s.pc:s for s in nodes}, site)
+
+    # The untaken path jumps over the read. A textual interval ending
+    # at byte 12 would lose the outer decision. Both conditions matter.
+    nested = [at(0, 'SCbranchVccz', 's106 s107', jump=12), at(4, 'SBranch', jump=24),
+              at(12, 'cmp', writes='scc'), at(16, 'SCbranchScc0', 'scc', jump=24),
+              at(20, 'read'), at(24, 'SEndpgm')]
+    assert path(20, *nested) == ('local', 'SCbranchVccz@0:taken->12 SCbranchScc0@16:fallthrough->20',
+                                 '0:s106=entry 0:s107=entry 16:scc=cmp@12')
+    assert path(24, *nested) == ('local', '', '')
+    # The optional write may replace the incoming condition. Neither
+    # edge of the first branch is mandatory after the join.
+    joined = [at(0, 'SCbranchScc0', 'scc', jump=8), at(4, 'cmp', writes='scc'),
+              at(8, 'SCbranchScc1', 'scc', jump=16), at(12, 'read'), at(16, 'SEndpgm')]
+    assert path(12, *joined) == ('local', 'SCbranchScc1@8:fallthrough->12', '8:scc=ambiguous')
+    assert path(12, *joined, at(4, 'write', writes='unknown'))[2] == '8:scc=unknown'
+    loop = [at(0, 'cmp', writes='scc'), at(4, 'SCbranchScc1', 'scc', jump=12),
+            at(8, 'SBranch', jump=0), at(12, 'read'), at(16, 'SSetpcB64')]
+    assert path(12, *loop) == ('local', 'SCbranchScc1@4:taken->12', '4:scc=cmp@0')
+    assert path(12, at(0, 'SBranch', jump=0), at(12, 'read')) == ('unreachable', '', '')
+    assert path(4, at(0, 'SCbranchVccnz', jump=4), at(4, 'read')) == ('local', '', '')
+    chain = [at(n, 'SCbranchExecz', jump=520) for n in range(0, 516, 4)]
+    assert path(516, *chain, at(516, 'read'), at(520, 'SEndpgm')) == ('limit', '', '')
+    for bad in (at(0, 'SSetpcB64'), at(0, 'SSwappcB64'), at(0, 'SRfeB64'),
+                at(0, 'SCbranchExecz', jump=8), at(0, 'SCbranchVccz'), at(0, 'SBranch')):
+        assert path(4, bad, at(4, 'read')) == ('incomplete', '', '')
     assert any(row[0] == 12 and row[3] == 'buffer_descriptor_rewritten' for row in events)
     for bad in ('', 'END\tx\n', 'END\ty', 'T\t4\t4\tEXP\tExp\t1\t\t\t\t\t'):
         try:
@@ -126,7 +162,7 @@ def fixtures(probe, tmp):
         assert result.returncode == (2 if fails else status), result.stderr
         if fails:
             assert ((out/'summary.json').read_bytes() if (out/'summary.json').is_file() else None) == previous
-            return
+            return result.stderr
         return json.loads((out/'summary.json').read_text())
 
     assert analyze('first', good, good, bad)['direct_msl'] == {'ok':1, 'failed':1}
@@ -148,6 +184,880 @@ def fixtures(probe, tmp):
         analyze(kind+'-mixed', '--snapshot', path, good, fails=True)
         path.write_bytes(payload[:-2] + b'xx')
         analyze(kind+'-corrupt', '--snapshot', path, fails=True)
+    # A generic release is valid outside an ordered barrier. Keep the
+    # embedded registered program unchanged as we vary the command stream.
+    def submission(words, change=None, empty=False, live=False, resources=None, extra=()):
+        data = snapshot(change)
+        if live:
+            struct.pack_into('<I', data, 8, 2)  # Simulate a queue capture for structural checks.
+        struct.pack_into('<I', data, 40, len(words))
+        data[44:48] = struct.pack(f'<{len(words)}I', *words)
+        if empty or resources is not None:
+            struct.pack_into('<I', data, 28, 0)
+            del data[44+len(words)*4+24:-4]
+            extra = resources or ()
+        if extra:
+            count, = struct.unpack_from('<I', data, 28)
+            struct.pack_into('<I', data, 28, count + len(extra))
+            for address, body in extra:
+                data[-4:-4] = struct.pack('<QI', address, len(body)) + body
+        struct.pack_into('<I', data, len(data)-4, zlib.crc32(data[:-4]))
+        saved = tmp/'commands.ps5s'
+        saved.write_bytes(data)
+        return saved
+
+    release = [0xc0064900, 0x0422062f, 0x41030000, 0x56789ab8, 0x1234,
+               0x55667788, 0x11223344, 0x01234567]
+    acquire = [0xc0065800, 0x40, 0x123, 0x23, 0x3456, 0x12345, 0x3456, 0x5e345]
+    draw = [0xc0012d00, 3, 2]
+    event = [0xc0004600, 0x410]
+    missing = [0xc0039f00, 0x8000, 0, 0x80000000, 1]
+    result = analyze('release', '--snapshot', submission(release + acquire + draw))
+    assert result['snapshot']['command_reduction'] == dict(status='reduced', draws=1)
+    assert result['snapshot']['request_shader_count'] == 1
+    for words, reason, at in [
+            (release[:-1], 'truncated_packet', 0),
+            ([release[0]-0x10000] + release[1:-1], 'invalid_release', 0),
+            ([release[0], 0] + release[2:], 'invalid_standalone_release', 0),
+            (event, 'incomplete_sync', 2),
+            (event + draw, 'sync_order', 2),
+            (event + release, 'unsupported_sync', 2),
+            (release + missing, 'missing_range', 8)]:
+        result = analyze(reason, '--snapshot', submission(words))
+        assert result['snapshot']['command_reduction'] == dict(status='blocked', reason=reason, word=at)
+        assert result['snapshot']['request_shader_count'] == 1
+
+    # A direct grid with fresh SH state can enclose its flush in a DCB
+    # marker. The dispatch and metadata must not count as draws.
+    table = [0xc0036300, 0x8000, 0, 0x80000000, 1]
+    bank = [0xc0087600, 0x240] + list(range(8))
+    grid = [0xc0031500, 4, 1, 1, 0x41]
+    launch = table + bank + grid
+    push = [0xc001102c, 0x64636261, 0]
+    flush = event + [0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x380]
+    pop = [0xc0017904, 0x342, 0xc2000000]
+    marked = push + flush + pop
+    pairs = [(0x8000, struct.pack('<II', 0x20, 1))]
+
+    def check_marker(name, words, expected, resources=pairs):
+        result = analyze('marker-' + name, '--snapshot', submission(words, extra=resources))
+        assert result['snapshot']['command_reduction'] == expected, name
+
+    # A fresh fourteen-user image bank permits a two-dimensional group
+    # dispatch. Synchronization and subsequent draws still reduce separately.
+    image = [0xc00e7600, 0x240] + list(range(14))
+    prefix = table + image
+    plane = [0xc0031500, 7, 3, 1, 0x41]
+    for name, packet in [('unit', grid), ('threads', grid[:-1] + [0x61]),
+                         ('plane', plane), ('limit', [plane[0], 0x55555555, 3, 1, 0x41])]:
+        check_marker('image-' + name, prefix + packet + acquire + draw,
+                     dict(status='reduced', draws=1))
+    for name, setup, packet in [
+            ('no-table', image, plane), ('no-bank', table, plane),
+            ('short', table + bank, plane), ('stale', prefix + grid, plane),
+            ('wrong-base', table + [image[0], 0x241] + image[2:], plane),
+            ('zero-x', prefix, [plane[0], 0, 3, 1, 0x41]),
+            ('zero-y', prefix, [plane[0], 7, 0, 1, 0x41]),
+            ('zero-z', prefix, [plane[0], 7, 3, 0, 0x41]),
+            ('depth', prefix, [plane[0], 7, 3, 2, 0x41]),
+            ('overflow', prefix, [plane[0], 0x55555556, 3, 1, 0x41]),
+            ('flags', prefix, plane[:-1] + [0x43]),
+            ('threads', prefix, plane[:-1] + [0x61]),
+            ('length', prefix, [0xc0021500, 7, 3, 0x41])]:
+        check_marker('invalid-image-' + name, setup + packet,
+                     dict(status='blocked', reason='unsupported_dispatch', word=len(setup)))
+    check_marker('image-missing', prefix + plane, dict(status='blocked', reason='missing_range', word=0), [])
+    check_marker('image-truncated', prefix + plane[:-1],
+                 dict(status='blocked', reason='truncated_packet', word=len(prefix)))
+    check_marker('image-sync', prefix + plane + event + draw,
+                 dict(status='blocked', reason='sync_order', word=len(prefix + plane + event)))
+    check_marker('image-marker', prefix + plane + marked,
+                 dict(status='blocked', reason='unsupported_operation', word=len(prefix + plane)))
+
+    check_marker('draw', launch + marked + draw, dict(status='reduced', draws=1))
+    check_marker('short', launch + [0xc000102c, 0x747374] + flush + pop,
+                 dict(status='reduced', draws=0))
+    check_marker('missing', launch + marked, dict(status='blocked', reason='missing_range', word=0), [])
+    check_marker('truncated', launch + push[:-1],
+                 dict(status='blocked', reason='truncated_packet', word=20))
+    for index in (0, 3, 4, 5, 12, 13, 14, 15):
+        changed = marked.copy()
+        changed[index] ^= 1
+        check_marker(str(index), launch + changed,
+                     dict(status='blocked', reason='unsupported_operation', word=20))
+    for name, prefix, body in [
+            ('no-table', bank + grid, marked),
+            ('wrong-bank', table + [bank[0], 0x241] + bank[2:] + grid, marked),
+            ('dimensions', launch[:-1] + [0x61], marked),
+            ('barrier', launch + event, marked),
+            ('length', launch, [0xc002102c] + push[1:] + [0] + flush + pop),
+            ('unterminated', launch, [0xc000102c, 0x64636261] + flush + pop),
+            ('padding', launch, push[:-1] + [0x100] + flush + pop),
+            ('order', launch, push + pop + flush),
+            ('unclosed', launch, push + flush)]:
+        check_marker(name, prefix + body,
+                     dict(status='blocked', reason='unsupported_operation', word=len(prefix)))
+
+    # Two complete twelve-word user banks share one SH table.
+    first = [0xc00c7600, 0x240] + list(range(12))
+    second = [0xc00c7600, 0x240] + list(range(12, 24))
+    pair = table + first + grid + second + grid
+    partial = [0xc0004600, 0x407]
+    both = push + partial + flush + pop
+    # Each image flush requires both events. A subsequent full replacement
+    # can inherit the same table only across consecutive checked markers.
+    run = table + image + plane
+    repeat = image[:2] + list(range(14, 28)) + plane
+    check_marker('image-full', run + both, dict(status='reduced', draws=0))
+    check_marker('image-repeat', run + both + both + repeat + both + draw,
+                 dict(status='reduced', draws=1))
+    check_marker('image-resource', run + both, dict(status='blocked', reason='missing_range', word=0), [])
+    for name, before, after in [
+            ('order', run, push + event + partial + flush[2:] + pop),
+            ('unterminated', run, push[:-1] + [0x61626364] + both[len(push):]),
+            ('stale', run + draw, both), ('partial', run + both, marked),
+            ('unclosed', run + both + repeat, both[:-len(pop)])]:
+        check_marker('image-marker-' + name, before + after,
+                     dict(status='blocked', reason='unsupported_operation', word=len(before)))
+    for index in (0, *range(len(push), len(both))):
+        changed = both.copy()
+        changed[index] ^= 1
+        check_marker('image-field-' + str(index), run + changed,
+                     dict(status='blocked', reason='unsupported_operation', word=len(run)))
+    for name, between, tail in [('gap', draw + image, both), ('short', bank, both),
+                                ('missing', image, draw), ('stale', [], both)]:
+        before = run + both + between
+        check_marker('image-reuse-' + name, before + plane + tail,
+                     dict(status='blocked', reason='unsupported_dispatch', word=len(before)))
+
+    # The four unaddressed events require a complete in-command scratch
+    # barrier. Recompute the aligned scratch address for each packet position.
+    def graphics_barrier(at, label=None, gcr=0x103c0):
+        if label is None:
+            label = (0x3000 + 4 * (at + 8) + 11) & ~7
+        return ([0xc0004600, 0x407] + event + [0xc0004600, 46, 0xc0004600, 44] +
+                [0xc0081000] + [0] * 9 +
+                [0xc0055000, 0xc0000000, 0, 0, label, 0, 4,
+                 0xc0064900, 0x06000514, 0x20000000, label, 0, 1, 0, 0,
+                 0xc0027904, 0x342, 0xc8010000, label,
+                 0xc0053c00, 0x06000013, label, 0, 1, 0xffffffff, 25,
+                 0xc0017904, 0x342, 0xc8000000] + flush[2:-1] + [gcr])
+
+    barrier = graphics_barrier(0)
+    check_marker('graphics-alone', barrier, dict(status='reduced', draws=0))
+    check_marker('graphics-draw', release + graphics_barrier(len(release)) + draw,
+                 dict(status='reduced', draws=1))
+    check_marker('graphics-repeat', barrier + graphics_barrier(len(barrier)) + draw,
+                 dict(status='reduced', draws=1))
+    check_marker('graphics-resource', barrier + missing,
+                 dict(status='blocked', reason='missing_range', word=len(barrier)), [])
+    check_marker('graphics-delayed', run[:-len(plane)] + graphics_barrier(len(run)-len(plane)) + plane,
+                 dict(status='blocked', reason='unsupported_dispatch', word=len(run)-len(plane)+len(barrier)))
+    check_marker('graphics-truncated', barrier[:-1],
+                 dict(status='blocked', reason='truncated_packet', word=len(barrier)-8))
+    for name, bad in [('short', barrier[:8]), ('no-acquire', barrier[:-8]),
+                      ('order', barrier[:2] + barrier[4:6] + event + barrier[6:]),
+                      ('interrupted', barrier[:8] + draw + barrier[8:]),
+                      ('alias', graphics_barrier(0, 0x3000)),
+                      ('external', graphics_barrier(0, 0x8000))]:
+        check_marker('graphics-' + name, bad, dict(status='blocked', reason='unsupported_sync', word=0))
+    for index in (1, 2, 5, 7, 9, 10, 18, 19, 20, 22, 24, 26, 27, 28, 30, 35, 38, 39, 41,
+                  42, 43, 45, 48, 49, 54):
+        bad = barrier.copy()
+        bad[index] ^= 1
+        check_marker('graphics-field-' + str(index), bad,
+                     dict(status='blocked', reason='unsupported_sync', word=0))
+
+    # After a three-word draw the NOP starts at 0x302c. Its first
+    # payload dword is already aligned and owns the entire 32-byte label.
+    alternate = graphics_barrier(len(draw), 0x3030, 0x103e0)
+    check_marker('dma-alternate', draw + alternate + draw, dict(status='reduced', draws=2))
+    rejected = dict(status='blocked', reason='unsupported_sync', word=len(draw))
+    for gcr in (0x320, 0xc3a1, 0x1c3e1, 0x103e1):
+        check_marker(f'dma-control-{gcr}', draw + alternate[:-1] + [gcr], rejected)
+    for index in (1, 9, 19, 22, 26, 28, 30, 35, 38, 39, 41, 42, 48, 49, 50, 51, 52, 53):
+        bad = alternate.copy()
+        bad[index] ^= 1
+        check_marker(f'dma-field-{index}', draw + bad, rejected)
+    check_marker('dma-other-label', draw + graphics_barrier(len(draw), 0x3038, 0x103e0), rejected)
+    check_marker('dma-incomplete', draw + alternate[:-8], rejected)
+    check_marker('dma-interrupted', draw + alternate[:-8] + draw + alternate[-8:], rejected)
+    overlap = submission(draw + alternate, extra=[(0x3030, bytes(4))])
+    assert 'Overlap' in analyze('dma-snapshot', '--snapshot', overlap, fails=True)
+    conflict = release[:3] + [0x3030, 0] + release[5:]
+    check_marker('dma-prior-release', conflict + graphics_barrier(len(conflict), gcr=0x103e0),
+                 dict(status='blocked', reason='unsupported_sync', word=len(conflict)))
+    check_marker('dma-later-release', draw + alternate + conflict,
+                 dict(status='blocked', reason='sync_label', word=len(draw + alternate)))
+
+    # Unlike graphics-delayed's unrelated register, this table supplies
+    # fold_indexed_compute's program pair, resources and all three axes.
+    compute = [(0x20c, 11), (0x20d, 0), (0x212, 1), (0x213, 0xb9c),
+               (0x207, 8), (0x208, 8), (0x209, 1)]
+
+    def delayed(name, regs=compute, users=image, before=(), gap=(), after=(), packet=plane,
+                tail=(), expected=None):
+        setup = list(before) + table[:-1] + [len(regs)] + users + list(gap)
+        prefix = setup + graphics_barrier(len(setup)) + list(after)
+        data = b''.join(struct.pack('<II', *pair) for pair in regs)
+        check_marker('delayed-' + name, prefix + packet + list(tail),
+                     expected or dict(status='blocked', reason='unsupported_dispatch', word=len(prefix)),
+                     [(0x8000, data)])
+
+    delayed('draw', tail=draw, expected=dict(status='reduced', draws=1))
+    delayed('repeat-checksum', regs=compute + [(0x228, 0), (0x22a, 2), (0x22a, 3)],
+            packet=[plane[0], 0x55555555, 3, 1, 0x41], expected=dict(status='reduced', draws=0))
+    for j, (reg, _) in enumerate(compute):
+        delayed('missing-' + str(j), regs=compute[:j] + compute[j+1:],
+                before=[0xc0017600, reg, 1])
+        delayed('duplicate-' + str(j), regs=compute + [(reg, 2)])
+    delayed('split', regs=compute[:1] + compute[2:] + compute[1:2])
+    delayed('null', regs=[(0x20c, 0)] + compute[1:])
+    delayed('count', regs=compute[:3] + [(0x213, 0xb98)] + compute[4:])
+    delayed('axis', regs=compute[:-1] + [(0x209, 0)])
+    delayed('origin', before=[0xc0017600, 0x204, 1])
+    delayed('unknown', regs=compute + [(0x220, 1)])
+    delayed('short', users=bank)
+    delayed('wide', users=[0xc0107600, 0x240] + list(range(16)))
+    delayed('base', users=[image[0], 0x241] + image[2:])
+    delayed('overwrite', gap=[0xc0017600, 0x240, 1])
+    delayed('replace', after=image)
+    delayed('interrupt', after=draw)
+    delayed('reused', after=plane)
+    delayed('threads', packet=plane[:-1] + [0x61])
+    delayed('overflow', packet=[plane[0], 0x55555556, 3, 1, 0x41])
+    delayed('table-write', before=release[:3] + [0x8000, 0] + release[5:])
+    alias = release[:3] + [0x3000, 0] + release[5:]
+    delayed('command-write', before=alias,
+            expected=dict(status='blocked', reason='unsupported_sync', word=len(alias + table + image)))
+    delayed('later-write', tail=alias,
+            expected=dict(status='blocked', reason='sync_label', word=len(run + barrier)))
+
+    check_marker('pair', pair + both, dict(status='reduced', draws=0))
+    check_marker('pair-draw', pair + both + draw, dict(status='reduced', draws=1))
+    check_marker('pair-missing', pair + both, dict(status='blocked', reason='missing_range', word=0), [])
+    check_marker('pair-truncated', pair + both[:-1],
+                 dict(status='blocked', reason='truncated_packet', word=58))
+    check_marker('bare-partial', partial, dict(status='blocked', reason='unsupported_sync', word=0))
+    for name, prefix, body in [
+            ('one', table + first + grid, both),
+            ('short-first', launch + second + grid, both),
+            ('short-second', table + first + grid + bank + grid, both),
+            ('wrong-bank', table + first + grid + [second[0], 0x241] + second[2:] + grid, both),
+            ('no-table', pair[len(table):], both),
+            ('rebind', table + first + grid + table + second + grid, both),
+            ('first-flags', table + first + grid[:-1] + [0x61] + second + grid, both),
+            ('second-flags', pair[:-1] + [0x61], both),
+            ('single', launch, both),
+            ('missing-partial', pair, marked),
+            ('reversed', pair, push + event + partial + flush[2:] + pop),
+            ('extra', pair, push + partial + partial + flush + pop),
+            ('padding', pair, push[:-1] + [0x100] + partial + flush + pop),
+            ('unclosed', pair, push + partial + flush)]:
+        check_marker('pair-' + name, prefix + body,
+                     dict(status='blocked', reason='unsupported_operation', word=len(prefix)))
+    for index in (0, *range(3, len(both))):
+        changed = both.copy()
+        changed[index] ^= 1
+        check_marker('pair-' + str(index), pair + changed,
+                     dict(status='blocked', reason='unsupported_operation', word=43))
+
+    # Use a live-origin fixture only to exercise the indexed planner. The
+    # shader registration alone cannot establish the program at either draw.
+    wait = [0xc0021018, 1, 0, 0]
+    flip = [0xc004105c, 1, 0, 1, 0, 0]
+    irq = [0xc0064900, 0x528, 0x42000000, 0x8000, 0, 0, 0, 0]
+    indexed = [0xc0042700, 3, 0x9000, 0, 3, 0]
+    # Construct the label from the first aligned payload dword. The last
+    # byte of the reserved region independently determines the page count.
+    setup = [0xc0017a00, 0x20000243, 0x400] + indexed
+
+    def write_barrier(at, target=None, gcr=0x300):
+        events = [0xc0004600, 0x407] + event + [0xc0004600, 46]
+        first = 0x3000 + 4 * (at + len(push + events) + 1)
+        label = target if target is not None else first + (-first % 8)
+        page = label // 256
+        pages = (label + 31) // 256 - page + 1
+        return (push + events + [0xc0081000] + [0] * 9 +
+                [0xc0033700, 0x100200, label, 0, 0,
+                 0xc0064900, 0x52d, 0x20010000, label, 0, 1, 0, 0,
+                 0xc0027904, 0x342, 0xc8010000, label,
+                 0xc0053c00, 0x13, label, 0, 1, 0xffffffff, 25,
+                 0xc0017904, 0x342, 0xc8000000,
+                 0xc0065800, 0x80000000, pages, 0, page, 0, 25, 0x9000] +
+                flush[2:-1] + [gcr] + pop)
+
+    # Empty CX has no backing memory. Only a subsequent indexed packet
+    # qualifies, and both probe modes must report original command words.
+    cx = [0xc0039f00, 0, 0, 0x80000000, 0]
+
+    def pixel_result(words):
+        return subprocess.run([probe, '--no-metal', '--pixel-draws', '-p'],
+                              input=submission(words).read_bytes(), capture_output=True)
+
+    bind = [0xc0027600, 8, 0x20, 0]
+    check_marker('cx', cx + bind + setup, dict(status='reduced', draws=1))
+    pixel = pixel_result(cx + bind + setup)
+    assert pixel.returncode == 0 and b'END\tpixel-1-12' in pixel.stdout.splitlines(), pixel
+    assert pixel_result(cx + setup).stdout == b'UNMATCHED\t8\n'
+    offset_draw = [0xc0012600, 0x9000, 0, 0xc0001300, 3, 0xc0033500, 3, 0, 3, 0]
+    check_marker('cx-offset', cx + setup[:3] + offset_draw, dict(status='reduced', draws=1))
+    check_marker('cx-scratch', cx + setup + write_barrier(14), dict(status='reduced', draws=1))
+    check_marker('cx-index-alias', cx + setup[:5] + [0x3000] + setup[6:] + write_barrier(14),
+                 dict(status='blocked', reason='sync_label', word=8))
+    prefix_release = [0xc0064900, 0x52d, 0x20010000, 0x3008, 0, 1, 0, 0]
+    check_marker('cx-release-alias', cx + prefix_release + setup + write_barrier(22),
+                 dict(status='blocked', reason='sync_label', word=5))
+    # A release neither binds a program nor changes a previous binding.
+    # Original draw words include the five-word CX and the eight-word release.
+    pixel = pixel_result(cx + setup + bind + release + indexed)
+    assert pixel.returncode == 0, pixel
+    assert [line for line in pixel.stdout.splitlines() if line.startswith((b'UNMATCHED', b'END'))] == [
+        b'UNMATCHED\t8', b'END\tpixel-1-26'], pixel
+    pixel = pixel_result(cx + release + setup)
+    assert pixel.returncode == 0 and pixel.stdout == b'UNMATCHED\t16\n', pixel
+    pixel = pixel_result(cx + bind + release + bind[:2] + [0x21, 0] + setup)
+    assert pixel.returncode == 0 and pixel.stdout == b'UNMATCHED\t24\n', pixel
+    assert pixel_result(cx + release + bind + setup + write_barrier(26)).returncode == 0
+    for words, reason in [
+            (cx + setup + release[:-1], b'truncated_packet'),
+            (cx + [release[0]-0x10000] + release[1:-1] + setup, b'invalid_release'),
+            (cx + [release[0], release[1] | 0x80000000] + release[2:] + setup,
+             b'invalid_standalone_release'),
+            (cx + setup + event, b'incomplete_sync'),
+            (cx + event + release + setup, b'unsupported_sync'),
+            (cx + prefix_release + setup + write_barrier(22), b'sync_label'),
+            (cx + release + missing + setup, b'missing_range'),
+            (cx + release + [0xc0031500, 1, 2, 1, 0x41] + setup, b'unsupported_dispatch'),
+            (cx + release + setup[:5] + [0x3000] + setup[6:] + write_barrier(22), b'sync_label')]:
+        pixel = pixel_result(words)
+        assert pixel.returncode == 2 and not pixel.stdout and pixel.stderr.strip() == reason, pixel
+    for address in (0x1000, 0x1ffc, 0x3008, 0x3030, 0x9000):
+        write = prefix_release[:3] + [address] + prefix_release[4:]
+        pixel = pixel_result(cx + write + bind + setup)
+        assert pixel.returncode == 2 and not pixel.stdout and pixel.stderr.strip() == b'sync_label', pixel
+    check_marker('cx-missing', cx + missing + setup,
+                 dict(status='blocked', reason='missing_range', word=5), [])
+    for tag, words, at in [
+            ('mode', cx[:3] + [0, 0] + setup, 0),
+            ('flags', [cx[0] | 1] + cx[1:] + setup, 0),
+            ('low', [cx[0], 4] + cx[2:] + setup, 0),
+            ('high', cx[:2] + [1] + cx[3:] + setup, 0),
+            ('sh', [0xc0036300] + cx[1:] + setup, 0),
+            ('uc', [0xc0036400] + cx[1:] + setup, 0),
+            ('repeat', cx + cx + setup, 5),
+            ('later', bind + cx + setup, 4),
+            ('auto', cx + draw, 0),
+            ('payload', cx + [0xc0067600, 0] + indexed + draw, 0)]:
+        check_marker('cx-' + tag, words, dict(status='blocked', reason='unsupported_table', word=at))
+        pixel = pixel_result(words)
+        assert pixel.returncode == 2 and pixel.stderr.strip() == b'unsupported_table', tag
+
+    scratch = write_barrier(len(setup))
+    check_marker('write', setup + scratch + draw, dict(status='reduced', draws=2))
+    crossing = draw * 13 + setup
+    wide = write_barrier(len(crossing), gcr=0x320)
+    assert wide[-17] == 2 and scratch[-17] == 1
+    check_marker('write-crossing', crossing + wide, dict(status='reduced', draws=14))
+    check_marker('write-missing', setup + scratch + missing,
+                 dict(status='blocked', reason='missing_range', word=len(setup + scratch)), [])
+    check_marker('write-truncated', setup + scratch[:-1],
+                 dict(status='blocked', reason='truncated_packet', word=len(setup + scratch) - 3))
+
+    def reject_write(name, before, body):
+        check_marker('write-' + name, before + body,
+                     dict(status='blocked', reason='unsupported_operation', word=len(before)))
+
+    for name, before in [('orphan', []), ('auto', draw), ('stale', setup + table),
+                         ('index-alias', setup[:5] + [0x3050] + setup[6:])]:
+        reject_write(name, before, write_barrier(len(before)))
+    alias_release = [0xc0064900, 0x52d, 0x20010000, 0x3070, 0, 1, 0, 0]
+    reject_write('release-alias', alias_release + setup, write_barrier(len(alias_release + setup)))
+    for name, bad in [('external', write_barrier(len(setup), 0x8000)),
+                      ('wrong-nop', write_barrier(len(setup), 0x3058)),
+                      ('order', push + event + scratch[3:5] + scratch[7:]),
+                      ('no-pop', scratch[:-3]), ('no-global', scratch[:-11] + pop),
+                      ('no-range', scratch[:-19] + scratch[-11:])]:
+        reject_write(name, setup, bad)
+    for index in (1, 2, 4, 6, 8, 10, 11, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31,
+                  33, 34, 35, 37, 38, 39, 40, 41, 42, 44, 45, 47, 48, 49, 50, 51, 52,
+                  53, 55, 56, 57, 58, 59, 60, 61, 63, 64):
+        bad = scratch.copy()
+        bad[index] ^= {1: 0x61, 2: 0x01000000}.get(index, 1)
+        reject_write(str(index), setup, bad)
+
+    # The indexed planner's nine-user launch owns an unmarked pair of
+    # events and a different acquire policy from the marked image runs.
+    nine = [0xc0097600, 0x240] + list(range(9))
+    controls = compute[:3] + [(0x213, 9 << 1)] + compute[4:]
+    paired = [0xc0004600, 0x407, 0xc0004600, 0x410,
+              0xc0065800, 0x02007fc0, 0xfffffffe, 0xff, 1, 0, 25, 0x8000]
+
+    def post_draw(name, regs=controls, before=setup, users=nine, packet=plane, tail=paired,
+                  expected=None):
+        prefix = before + table[:-1] + [len(regs)] + users
+        data = b''.join(struct.pack('<II', *pair) for pair in regs)
+        check_marker('nine-' + name, prefix + packet + tail,
+                     expected or dict(status='blocked', reason='unsupported_dispatch', word=len(prefix)),
+                     [(0x8000, data)])
+
+    post_draw('complete', tail=paired + draw, expected=dict(status='reduced', draws=2))
+    post_draw('scratch', before=setup + scratch, regs=controls + [(0x228, 0), (0x22a, 3), (0x22a, 4)],
+              expected=dict(status='reduced', draws=1))
+    post_draw('orphan', before=draw)
+    post_draw('alias', before=setup + alias_release[:3] + [0x8000] + alias_release[4:])
+    post_draw('command-alias', before=setup + alias_release)
+    post_draw('count', regs=compute)
+    post_draw('conflict', regs=controls + [(0x213, 12 << 1)])
+    post_draw('origin', before=setup + [0xc0017600, 0x205, 1])
+    post_draw('axis', regs=controls[:-1] + [(0x209, 0)])
+    post_draw('stale', before=setup + [0xc0017600, 0x209, 1], regs=controls[:-1])
+    post_draw('short', users=bank)
+    post_draw('twelve', users=[0xc00c7600, 0x240] + list(range(12)))
+    post_draw('base', users=[nine[0], 0x241] + nine[2:])
+    post_draw('gap', users=draw + nine)
+    post_draw('overwrite', users=nine + [0xc0017600, 0x240, 1])
+    post_draw('flags', packet=plane[:-1] + [0x61])
+    post_draw('overflow', packet=[plane[0], 0x80000000, 2, 1, 0x41])
+    for j in (1, 2, 3):
+        post_draw('zero-' + str(j), packet=plane[:j] + [0] + plane[j+1:])
+    post_draw('missing', tail=[])
+    post_draw('no-acquire', tail=paired[:4])
+    post_draw('reversed', tail=paired[2:4] + paired[:2] + paired[4:])
+    post_draw('interrupted', tail=paired[:4] + draw + paired[4:])
+    for j in (1, 3, 5, 6, 7, 8, 9, 10, 11):
+        post_draw('field-' + str(j), tail=paired[:j] + [paired[j] ^ 1] + paired[j+1:])
+
+    # A single unmarked twelve-user grid owns one partial flush and an
+    # ordinary global acquire. Neither a marked pair nor a buffer flush.
+    twelve = [0xc00c7600, 0x240] + list(range(12))
+    direct = compute[:3] + [(0x213, 12 << 1)] + compute[4:]
+    global_flush = partial + [0xc0065800, 0, 0xffffffff, 0xff, 0, 0, 25, 0x103c0]
+
+    def immediate(name, regs=direct, before=(), users=twelve, packet=plane,
+                  tail=global_flush, expected=None):
+        prefix = list(before) + table[:-1] + [len(regs)] + users
+        data = b''.join(struct.pack('<II', *pair) for pair in regs)
+        check_marker('twelve-' + name, prefix + packet + tail,
+                     expected or dict(status='blocked', reason='unsupported_dispatch', word=len(prefix)),
+                     [(0x8000, data)])
+
+    immediate('complete', expected=dict(status='reduced', draws=0))
+    immediate('ordered', before=setup, regs=direct + [(0x228, 0), (0x22a, 2), (0x22a, 3)],
+              packet=[plane[0], 0x55555555, 3, 1, 0x41], tail=global_flush + draw,
+              expected=dict(status='reduced', draws=2))
+    immediate('table-alias', before=release[:3] + [0x8000, 0] + release[5:])
+    immediate('command-alias', before=alias)
+    immediate('origin', before=[0xc0017600, 0x206, 1])
+    immediate('stale', before=[0xc0017600, 0x209, 1], regs=direct[:-1])
+    immediate('split', regs=direct[:1] + direct[2:] + direct[1:2])
+    immediate('count', regs=controls)
+    immediate('conflict', regs=direct + [(0x213, 14 << 1)])
+    immediate('axis', regs=direct[:-1] + [(0x209, 0)])
+    immediate('unknown', regs=direct + [(0x228, 1)])
+    immediate('short', users=[0xc00b7600] + twelve[1:-1])
+    immediate('wide', users=[0xc00d7600] + twelve[1:] + [12])
+    immediate('base', users=[twelve[0], 0x241] + twelve[2:])
+    immediate('interrupted', users=draw + twelve)
+    immediate('overwrite', users=twelve + [0xc0017600, 0x240, 1])
+    immediate('flags', packet=plane[:-1] + [0x61])
+    immediate('overflow', packet=[plane[0], 0x55555556, 3, 1, 0x41])
+    for j in (1, 2, 3):
+        immediate('zero-' + str(j), packet=plane[:j] + [0] + plane[j+1:])
+    immediate('depth', packet=plane[:3] + [2, 0x41])
+    immediate('missing', tail=[])
+    immediate('no-acquire', tail=partial)
+    immediate('reversed', tail=global_flush[2:] + partial)
+    immediate('gap', tail=partial + draw + global_flush[2:])
+    immediate('full', tail=paired)
+    immediate('buffer', tail=global_flush[:-1] + [0x103e0])
+    for j in (1, 3, 4, 5, 6, 7, 8, 9):
+        immediate('field-' + str(j), tail=global_flush[:j] + [global_flush[j] ^ 1] + global_flush[j+1:])
+
+    # A one-dimensional dispatch is legal on its own. Without the exact
+    # adjacent binding and acquire, its partial flush must still stop there.
+    immediate('linear', packet=grid, tail=global_flush + draw,
+              expected=dict(status='reduced', draws=1))
+    immediate('linear-alone', packet=grid, tail=[], expected=dict(status='reduced', draws=0))
+    load_direct = table[:-1] + [len(direct)]
+    binding = load_direct + twelve
+
+    def reject_linear(name, prefix=binding, packet=grid, tail=global_flush, regs=direct):
+        data = b''.join(struct.pack('<II', *pair) for pair in regs)
+        check_marker('linear-' + name, prefix + packet + tail,
+                     dict(status='blocked', reason='unsupported_sync', word=len(prefix) + len(packet)),
+                     [(0x8000, data)])
+
+    reject_linear('absent', twelve)
+    reject_linear('stale', [0xc0017600, 0x209, 1] + table[:-1] + [len(direct)-1] + twelve,
+                  regs=direct[:-1])
+    reject_linear('conflict', table[:-1] + [len(direct)+1] + twelve, regs=direct + [(0x213, 14 << 1)])
+    reject_linear('alias', release[:3] + [0x8000, 0] + release[5:] + binding)
+    reject_linear('command-alias', alias + binding)
+    reject_linear('short', load_direct + bank)
+    reject_linear('interrupted', load_direct + draw + twelve)
+    reject_linear('overwrite', binding + [0xc0017600, 0x240, 1])
+    reject_linear('threads', packet=grid[:-1] + [0x61])
+    reject_linear('no-acquire', tail=partial)
+    reject_linear('gap', tail=partial + draw + global_flush[2:])
+    reject_linear('buffer', tail=global_flush[:-1] + [0x103e0])
+    for j in (1, 3, 4, 5, 6, 7, 8, 9):
+        reject_linear('field-' + str(j), tail=global_flush[:j] + [global_flush[j] ^ 1] + global_flush[j+1:])
+    for j in (1, 2, 3, 4):
+        immediate('linear-invalid-' + str(j), packet=grid[:j] + [0] + grid[j+1:])
+    check_marker('linear-missing', binding + grid + global_flush,
+                 dict(status='blocked', reason='missing_range', word=0), [])
+
+    # A completed graphics barrier precedes a fresh table. The cache
+    # event and whole-range acquire must both precede the eight users.
+    stores = compute[:3] + [(0x213, 8 << 1)] + compute[4:]
+    cache = [0xc0004600, 44, 0xc0065800, 0x4000, 0xfffffffe, 0xff, 1, 0, 25, 0]
+
+    def prelaunch(name, regs=stores, before=(), gap=(), sync=cache, users=bank,
+                  packet=grid, tail=(), expected=None):
+        prefix = list(before) + graphics_barrier(len(before)) + table[:-1] + [len(regs)] + list(gap)
+        data = b''.join(struct.pack('<II', *pair) for pair in regs)
+        check_marker('prelaunch-' + name, prefix + sync + users + packet + list(tail),
+                     expected or dict(status='blocked', reason='sync_order', word=len(prefix)),
+                     [(0x8000, data)])
+
+    prelaunch('draw', tail=draw, expected=dict(status='reduced', draws=1))
+    prelaunch('unowned-flush', tail=global_flush,
+              expected=dict(status='blocked', reason='unsupported_sync',
+                            word=len(barrier)+5+len(cache + bank + grid)))
+    prelaunch('adjacent', before=release[:3] + [0x7ff8, 0] + release[5:],
+              expected=dict(status='reduced', draws=0))
+    prelaunch('alias', before=release[:3] + [0x8000, 0] + release[5:])
+    prelaunch('stale', before=[0xc0017600, 0x209, 1], regs=stores[:-1])
+    prelaunch('duplicate', regs=stores + stores[-1:])
+    prelaunch('count', regs=direct)
+    prelaunch('start', before=[0xc0017600, 0x204, 1])
+    prelaunch('gap', gap=acquire)
+    prelaunch('event', sync=[cache[0], 46] + cache[2:])
+    prelaunch('flags', sync=[cache[0] | 1] + cache[1:],
+              expected=dict(status='blocked', reason='unsupported_operation', word=len(barrier)+5))
+    prelaunch('missing', sync=cache[:2])
+    prelaunch('interrupted', sync=cache[:2] + draw + cache[2:])
+    prelaunch('reordered', sync=cache[2:] + cache[:2],
+              expected=dict(status='blocked', reason='sync_order', word=len(barrier)+5+8))
+    prelaunch('late', sync=bank + cache, users=[],
+              expected=dict(status='blocked', reason='sync_order', word=len(barrier)+5+len(bank)))
+    prelaunch('bank', users=[bank[0], 0x241] + bank[2:])
+    prelaunch('short', users=[0xc0077600] + bank[1:-1])
+    prelaunch('incomplete', packet=[])
+    prelaunch('zero', packet=[grid[0], 0] + grid[2:])
+    prelaunch('plane', packet=plane)
+    prelaunch('threads', packet=grid[:-1] + [0x61])
+    for j in range(2, len(cache)):
+        prelaunch('field-' + str(j), sync=cache[:j] + [cache[j] ^ 1] + cache[j+1:])
+
+    # Two one-dimensional buffer stores, one CX restore and one shared flush.
+    restore = [0xc0039f00, 0x8200, 0, 0x80000000, 2]
+    strong = global_flush[:-1] + [0x103e0]
+    first = table[:-1] + [len(stores)] + bank + grid
+    second = [table[0], 0x8100, *table[2:4], len(stores)] + bank + grid
+
+    def pair_resources(left, right, cx):
+        return [(addr, b''.join(struct.pack('<II', *pair) for pair in regs))
+                for addr, regs in [(0x8000, left), (0x8100, right), (0x8200, cx)]]
+
+    def buffer_pair(name, run=first + second, load=restore, tail=strong, before=(),
+                    left=stores, right=stores, cx=((4, 7), (4, 7)), expected=None):
+        prefix = list(before) + run + load
+        resources = pair_resources(left, right, cx)
+        check_marker('stores-' + name, prefix + tail,
+                     expected or dict(status='blocked', reason='unsupported_sync', word=len(prefix)),
+                     resources)
+
+    buffer_pair('complete', expected=dict(status='reduced', draws=0))
+    buffer_pair('draw', before=draw, tail=strong + draw, cx=((4, 7), (5, 8)),
+                expected=dict(status='reduced', draws=2))
+    buffer_pair('stale', right=stores[:-1] + [(0x22a, 0)])
+    buffer_pair('conflict', left=stores[:-1] + [(0x213, 18)])
+    buffer_pair('count', right=direct)
+    buffer_pair('origin', before=[0xc0017600, 0x205, 1])
+    buffer_pair('one', run=first)
+    buffer_pair('three', run=first + first + second)
+    buffer_pair('interrupted', run=first + draw + second)
+    buffer_pair('flags', run=first[:-1] + [0x61] + second)
+    buffer_pair('base', run=first + second[:6] + [0x241] + second[7:])
+    buffer_pair('missing-cx', load=[0xc0016900, 4, 7])
+    buffer_pair('double', load=restore * 2)
+    buffer_pair('uc', load=[0xc0036400] + restore[1:])
+    buffer_pair('cx-conflict', cx=((4, 1), (4, 2)))
+    buffer_pair('overlap', load=[restore[0], 0x8000, *restore[2:]])
+    buffer_pair('command', before=alias)
+    for address in (0x8000, 0x8100, 0x8200):
+        buffer_pair('release-' + str(address), before=release[:3] + [address, 0] + release[5:])
+    buffer_pair('gap', tail=partial + draw + strong[2:])
+    buffer_pair('short', tail=partial)
+    buffer_pair('ordinary', tail=global_flush)
+    for j in (1, 3, 4, 5, 6, 7, 8, 9):
+        buffer_pair('field-' + str(j), tail=strong[:j] + [strong[j] ^ 1] + strong[j+1:])
+
+    # The immediate form consumes exactly two fresh launches. Vary the
+    # program, user data and group count independently on the second grid.
+    different = second[:7] + list(range(8, 16)) + [grid[0], 9, *grid[2:]]
+    # Complete color-0 records may replace addresses in packet order.
+    # Exercise distinct frozen banks and programs on either side of the pair.
+    def target(base):
+        return [(0x318, base), (0x31b, 0), (0x31c, 0x10008024), (0x31d, 0),
+                (0x31e, 0x180028), (0x31f, 0), (0x321, base), (0x323, 0),
+                (0x324, 0), (0x325, base + 256), (0x390, 0), (0x398, 0),
+                (0x3a0, 0), (0x3a8, 0), (0x3b0, 63 << 14 | 63), (0x3b8, 0x4dc6c000)]
+
+    def replacement(name, records, **kwargs):
+        buffer_pair('replace-' + name, load=restore[:-1] + [len(records)], cx=records, **kwargs)
+
+    old, new = target(512), target(1024)
+    records = old + [(4, 9)] + old + new
+    replacement('ordered', records, run=first + different, right=[(0x20c, 12)] + stores[1:],
+                before=draw, tail=strong + draw, expected=dict(status='reduced', draws=2))
+    replacement('frame', records, before=flip)
+    replacement('reverse', new + old, expected=dict(status='reduced', draws=0))
+    replacement('partial-first', old[1:] + new)
+    replacement('partial-last', old + new[:-1])
+    replacement('interleaved', old + new[:1] + [(4, 7)] + new[1:])
+    replacement('swapped', old + new[:1] + new[2:0:-1] + new[3:])
+    replacement('stray', records + [(0x318, 512)])
+    replacement('layout', old + new[:-1] + [(0x3b8, 0)])
+    replacement('unrelated', [(4, 8)] + records)
+    replacement('extension', [((reg, 256) if reg == 0x390 else (reg, value))
+                              for reg, value in records])
+    replacement('release', records, before=release[:3] + [0x8208, 0] + release[5:])
+    replacement('stale', records, left=stores[:-1] + [(0x22a, 0)])
+    replacement('interference', records, run=first + draw + second)
+    replacement('acquire', records, tail=strong[:-1] + [0x103c0])
+
+    # One linear grid can restore complete color records with a new INFO
+    # before the ordinary acquire. The paired buffer path cannot.
+    changed = new[:2] + [(0x31c, 0x8828)] + new[3:]
+    restored = old + [(4, 9)] + changed
+    replacement('info', restored)
+
+    def restored_grid(name, cx=restored, before=(), regs=direct, users=twelve, packet=grid,
+                      gap=(), tail=global_flush, load=None, expected=None):
+        launch = list(before) + table[:-1] + [len(regs)] + users + packet
+        if load is None:
+            load = restore[:-1] + [len(cx)]
+        prefix = launch + load + list(gap)
+        check_marker('restored-' + name, prefix + tail,
+                     expected or dict(status='blocked', reason='unsupported_sync', word=len(prefix)),
+                     pair_resources(regs, stores, cx))
+
+    restored_grid('complete', expected=dict(status='reduced', draws=0))
+    restored_grid('draw', cx=new, before=draw, tail=global_flush + draw,
+                  expected=dict(status='reduced', draws=2))
+    restored_grid('extra', before=binding + grid)
+    restored_grid('stale', before=[0xc0017600, 0x209, 1], regs=direct[:-1])
+    restored_grid('duplicate', regs=direct + [(0x213, 8 << 1)])
+    restored_grid('short', users=bank)
+    restored_grid('threads', packet=grid[:-1] + [0x61])
+    restored_grid('zero', packet=[grid[0], 0, *grid[2:]],
+                  expected=dict(status='blocked', reason='unsupported_dispatch', word=len(binding)))
+    restored_grid('command', before=alias)
+    for address in (0x8000, 0x8200, 0x8200 + 8*(len(restored)-1)):
+        restored_grid('release-' + str(address), before=release[:3] + [address, 0] + release[5:])
+    restored_grid('missing', load=restore[:1] + [0x8400] + restore[2:],
+                  expected=dict(status='blocked', reason='missing_range', word=len(binding + grid)))
+    restored_grid('mode', load=restore[:3] + [0, 2],
+                  expected=dict(status='blocked', reason='unsupported_table', word=len(binding + grid)))
+    restored_grid('incomplete', cx=old + changed[:-1])
+    restored_grid('stray', cx=restored + [(0x31c, 0x8828)])
+    restored_grid('interleaved', cx=old[:2] + [(4, 9)] + old[2:] + changed)
+    restored_grid('conflict', cx=restored + [(4, 8)])
+    restored_grid('layout', cx=restored[:-1] + [(0x3b8, 0)])
+    restored_grid('interrupted', gap=[0xc0017600, 0x240, 1])
+    restored_grid('double', gap=restore)
+    restored_grid('strong', tail=strong)
+    restored_grid('short-acquire', tail=partial)
+    restored_grid('gap', tail=partial + draw + global_flush[2:])
+    for j in (1, 3, 4, 5, 6, 7, 8, 9):
+        restored_grid('field-' + str(j), tail=global_flush[:j] + [global_flush[j] ^ 1] + global_flush[j+1:])
+
+    # Supply every byte, even for the invalid ranges. A shared final SH
+    # pair is also a legal CX write, so only disjointness rules it out.
+    sh_data, _, cx_data = pair_resources(direct, stores, restored)
+    end = (1 << 48) - len(cx_data[1])
+    for name, address, count, resources, valid in [
+            ('boundary', end, len(restored), [sh_data, (end, cx_data[1])], True),
+            ('overflow', end+4, len(restored), [sh_data, (end+4, cx_data[1])], False),
+            ('overlap', 0x8000 + len(sh_data[1])-8, len(restored)+1,
+             [(0x8000, sh_data[1] + cx_data[1])], False)]:
+        load = [restore[0], address & 0xffffffff, address >> 32, restore[3], count]
+        prefix = binding + grid + load
+        check_marker('restored-' + name, prefix + global_flush,
+                     dict(status='reduced', draws=0) if valid else
+                     dict(status='blocked', reason='unsupported_sync', word=len(prefix)), resources)
+
+    # The first dispatch owns the prelaunch cache pair. Give the second
+    # different program, user values and dimensions to expose stale snapshots.
+    context = [(reg, i + 1) for i, reg in enumerate(
+        [16, 17, 18, 19, 20, 21, 26, 27, 28, 29, 30, 2, 5, 7, 11, 10])]
+    other = [(0x20c, 37)] + direct[1:]
+    users12 = twelve[:2] + list(range(20, 32))
+    linear = [grid[0], 9, 1, 1, 0x41]
+
+    def mixed_run(name, before=(), gap=(), right=other, users=users12, packet=linear,
+                  cx=context, load=restore, after=(), tail=global_flush, expected=None):
+        prefix = (list(before) + graphics_barrier(len(before)) + first[:5] + cache +
+                  bank + grid + list(gap) + second[:4] + [len(right)] + users + packet)
+        if load:
+            prefix += load[:-1] + [len(cx)]
+        prefix += list(after)
+        check_marker('mixed-' + name, prefix + tail,
+                     expected or dict(status='blocked', reason='unsupported_sync', word=len(prefix)),
+                     pair_resources(stores, right, cx))
+
+    mixed_run('complete', expected=dict(status='reduced', draws=0))
+    mixed_run('draw', before=draw, tail=global_flush + draw,
+              expected=dict(status='reduced', draws=2))
+    # Without a restore the existing immediate twelve-user rule still applies.
+    mixed_run('immediate', load=[], expected=dict(status='reduced', draws=0))
+    mixed_run('stale', right=other[:-1])
+    mixed_run('duplicate', right=other + other[-1:])
+    mixed_run('width', right=stores)
+    mixed_run('base', users=[users12[0], 0x241] + users12[2:])
+    mixed_run('short', users=bank)
+    mixed_run('threads', packet=linear[:-1] + [0x61])
+    for axis in (2, 3):
+        mixed_run('axis-' + str(axis), packet=linear[:axis] + [2] + linear[axis+1:],
+                  expected=dict(status='blocked', reason='unsupported_dispatch',
+                                word=len(barrier + first + cache + second[:5] + users12)))
+    for name, gap in [('draw', draw), ('acquire', acquire), ('write', [0xc0017600, 0x240, 1]),
+                      ('extra', second)]:
+        mixed_run('gap-' + name, gap=gap)
+    mixed_run('late', after=acquire)
+    mixed_run('partial', cx=context[:-1])
+    mixed_run('duplicate-field', cx=context[:-1] + context[:1])
+    mixed_run('reordered', cx=context[::-1])
+    mixed_run('extra-field', cx=context + [(4, 0)])
+    mixed_run('color', cx=restored)
+    mixed_run('strong', tail=strong)
+    mixed_run('interrupted', tail=partial + draw + global_flush[2:])
+    mixed_run('missing-acquire', tail=partial)
+    for addr in (0x8100, 0x8208):
+        mixed_run('release-' + str(addr), before=release[:3] + [addr, 0] + release[5:])
+
+    load_context = restore[:-1] + [len(context)]
+    uncached = first + second[:5] + users12 + linear + load_context
+    check_marker('mixed-no-cache', uncached + global_flush,
+                 dict(status='blocked', reason='unsupported_sync', word=len(uncached)),
+                 pair_resources(stores, other, context))
+
+    # Both SH lists are individually valid but share one checksum pair.
+    checksum = [(0x22a, 3)]
+    shared, _, context_data = pair_resources(stores + checksum + other, [], context)
+    alias = [table[0], shared[0] + 8 * len(stores), *table[2:4], len(other) + 1]
+    overlap = (barrier + table[:-1] + [len(stores) + 1] + cache + bank + grid +
+               alias + users12 + linear + load_context)
+    check_marker('mixed-overlap', overlap + global_flush,
+                 dict(status='blocked', reason='unsupported_sync', word=len(overlap)),
+                 [shared, context_data])
+
+    buffer_pair('adjacent', run=first + different, load=[], right=[(0x20c, 12)] + stores[1:],
+                expected=dict(status='reduced', draws=0))
+    buffer_pair('adjacent-draw', before=draw, load=[], tail=strong + draw,
+                expected=dict(status='reduced', draws=2))
+    write = [0xc0017600, 0x240, 1]
+    short = [0xc0077600, 0x240] + list(range(7))
+    for name, run in [
+            ('single', first), ('alias', first + first), ('extra', first + first + second),
+            ('extra-write', grid + write + first + second),
+            ('between', first + write + second), ('after', first + second + write),
+            ('short-left', first[:5] + short + grid + second),
+            ('short-right', first + second[:5] + short + grid),
+            ('order', bank + first[:5] + grid + second),
+            ('flags', first + second[:-1] + [0x61])]:
+        buffer_pair('adjacent-' + name, run=run, load=[])
+    buffer_pair('adjacent-stale', load=[], right=stores[:-1] + [(0x22a, 0)])
+    buffer_pair('adjacent-conflict', load=[], left=stores[:-1] + [(0x213, 18)])
+    buffer_pair('adjacent-release', load=[], before=release[:3] + [0x8100, 0] + release[5:])
+    buffer_pair('adjacent-gap', load=[], tail=partial + write + strong[2:])
+    buffer_pair('adjacent-short', load=[], tail=partial)
+    for j in (1, 3, 4, 5, 6, 7, 8, 9):
+        buffer_pair('adjacent-field-' + str(j), load=[],
+                    tail=strong[:j] + [strong[j] ^ 1] + strong[j+1:])
+
+    prefix = [0xc0002f00, 1] + wait + [0xc0017a00, 0x20000243, 0x400] + indexed + indexed
+    # The indexed planner journals the event and acquire before the wait.
+    # Generic reduction must reach that wait but cannot consume it.
+    pair = first + second + restore[:-1] + [len(records)]
+    extra = pair_resources(stores, stores, records)
+    for tag, flush_words in [('valid', strong), ('invalid', strong[:-1] + [0])]:
+        words = pair + flush_words + prefix + flip + irq
+        report = analyze('indexed-restore-' + tag, '--snapshot',
+                         submission(words, live=True, extra=extra))['snapshot']
+        plan = report['indexed_display_plan']
+        if tag == 'valid':
+            assert plan == dict(status='planned', render_wait_word=57, effects=3,
+                                draw_words=[64, 70], program_pairs=None), plan
+            assert report['command_reduction'] == dict(status='blocked', reason='unsupported_operation', word=57)
+        else:
+            assert plan['status'] == 'rejected'
+            assert report['command_reduction'] == dict(status='blocked', reason='unsupported_sync', word=45)
+
+    result = analyze('indexed', '--snapshot', submission(prefix + flip + irq, live=True))['snapshot']
+    assert result['command_reduction'] == dict(status='blocked', reason='unsupported_operation', word=2)
+    assert result['indexed_display_plan'] == dict(status='planned', render_wait_word=2,
+                                                   effects=1, draw_words=[9, 15], program_pairs=None), result
+    for tag, words in [('no-flip', prefix + irq), ('bad-pair', prefix + [flip[0], 2] + flip[2:] + irq),
+                       ('bad-end', prefix + flip + irq[:-1] + [1]),
+                       ('bad-irq', prefix + flip + irq[:-1]), ('no-terminal', prefix + flip)]:
+        result = analyze(tag, '--snapshot', submission(words, live=True))['snapshot']
+        assert result['indexed_display_plan']['status'] == 'rejected', result
+        assert result['request_shader_count'] == 1
+    result = analyze('ordinary', '--snapshot', submission([0xc0017600, 0, wait[0]] + draw, live=True))['snapshot']
+    assert 'indexed_display_plan' not in result and result['command_reduction']['draws'] == 1
+    # Both draws share pixel state. The second updates just the primitive
+    # program, so neither the final bank nor a list of codes is sufficient.
+    def registered(base, slot, first):
+        header = shader_header(stage=1 if slot == 8 else 2, reg=slot)
+        struct.pack_into('<Q', header, 16, base)
+        struct.pack_into('<Q', header, 32, base+0x800+96)
+        struct.pack_into('<I', header, 100, base >> 8)
+        return [(base+0x800, header), (base, raw(first, 0xbf810000, 0, 0))]
+
+    assets = (registered(0x4000, 8, 0x7e000280) + registered(0x5000, 0xc8, 0x7e000280)
+              + registered(0x6000, 0xc8, 0x7e000281))
+    first = [0xc0036300, 0x7000, 0, 0x80000000, 4]
+    second = [0xc0036300, 0x7100, 0, 0x80000000, 2]
+    registers = [(0x7000, raw(8, 0x40, 9, 0, 0xc8, 0x50, 0xc9, 0))]
+    stream = prefix[:9] + first + indexed + second + indexed + flip + irq
+
+    def pairs(tag, extra, start=(), inputs=assets):
+        path = submission([*start, *stream], live=True, resources=inputs + registers + extra)
+        report = analyze(tag, '--snapshot', path)['snapshot']
+        assert report['command_reduction']['status'] == 'blocked'
+        plan = report['indexed_display_plan']
+        assert plan['status'] == 'planned'
+        return plan['program_pairs']
+
+    update = [(0x7100, raw(0xc8, 0x60, 0xc9, 0))]
+    match = pairs('ordered-pair', update)
+    assert match == [dict(word=14, pixel='pixel-000001', primitive='primitive-000002'),
+                     dict(word=25, pixel='pixel-000001', primitive='primitive-000003')], match
+    assert pairs('cx-pairs', update, cx) == [dict(row, word=row['word'] + 5) for row in match]
+    assert pairs('cx-absent', [], cx) is None
+    assert pairs('cx-conflict', [(0x7100, raw(0xc8, 0x60, 0xc9, 0x10000))], cx) is None
+    assert pairs('stale-hi', [(0x7100, raw(0xc8, 0x60, 0xc9, 0x10000))]) is None
+    assert pairs('absent-table', []) is None
+    assert pairs('no-program', update, inputs=assets[:-2]) is None
+    # A stage mismatch in the separate registration inventory must not
+    # produce a partial pair even when all resource indices are in range.
+    assert progress.indexed_program_pairs('pairs\t0\t1\t2\t3', [14],
+           [(0, 1, k) for k in range(4)], [(None, None, 'p', 'pixel', 0, None, 'submission', 0, 1)]) is None
+    for addr in (0x7000, 0x5800, 0x6008):
+        alias = [0xc0064900, 0x528, 0x60000000, addr, 0, 0, 0, 0]
+        assert pairs(f'alias-{addr}', update, alias) is None
+
+    for tag, words, options, expected in [
+            ('empty', missing, {'empty': True}, 'resources=0 registrations=0 blocked=missing_range word=0'),
+            ('invalid', release + draw, {'change': 16}, 'resources=2 registrations=0 reduced_draws=1')]:
+        error = analyze(tag, '--snapshot', submission(words, **options), fails=True)
+        assert error.strip() == f'missing or invalid shader registration in snapshot ({expected})', error
+        assert not (tmp/tag).exists()
+
     path.write_bytes(request(sequence=2))
     analyze('mismatch', '--snapshot', path, '--against', tmp/'ps5c', fails=True)
 

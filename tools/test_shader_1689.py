@@ -9,16 +9,17 @@ from test_shader_1660 import program
 from test_shader_1662 import END, MOV0, MOV1, VCC, compare, mov, restore, save, scalar, sdwa, select, sop2
 
 
-def check(probe, name, words, stop=None, contains=(), absent=(), primitive=False):
+def check(probe, name, words, stop=None, contains=(), absent=(), primitive=False, decode_error=None):
     stage = 'primitive' if primitive else 'pixel'
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / f'{stage}-{name}.bin'
         path.write_bytes(struct.pack(f'<{len(words)}I', *words))
-        args = [probe, '--no-metal']
-        if not primitive:
-            args.extend(['--pixel-inspect', '-'])
+        args = [probe, '--no-metal', '--vertex-inspect' if primitive else '--pixel-inspect', '-']
         output = subprocess.check_output([*args, path], text=True)
     rows = {r[2]: r for line in output.splitlines() if (r := line.split('\t'))[0] == 'R'}
+    if decode_error:
+        assert rows['decode'][3] == 'failed' and decode_error in rows['decode'][-1], (name, rows)
+        return
     assert rows['decode'][3] == 'ok', (name, rows)
     direct = rows['direct_msl']
     if stop:
@@ -30,6 +31,7 @@ def check(probe, name, words, stop=None, contains=(), absent=(), primitive=False
         assert value in output, (name, value, direct)
     for value in absent:
         assert value not in output, (name, value)
+    return output
 
 
 def run(probe):

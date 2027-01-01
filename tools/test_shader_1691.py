@@ -5,7 +5,7 @@ import struct
 import subprocess
 import tempfile
 
-from test_shader_1661 import NGG, VM, UV, XY, END
+from test_shader_1661 import NGG, VM, LGKM, UV, XY, END
 from test_shader_1662 import compare, save, restore, VCC, mov
 
 OFFSET = [0xF0DC0A0A, 0x00400009, 0x0504]  # GA, packed v9 followed by v4,v5
@@ -22,6 +22,28 @@ def guarded(body):
 def cases():
     # A list checks generated expressions. A string specifies the exact
     # rejecting operation, optionally followed by a required diagnostic.
+    width, height, both = 0xF0380108, 0xF0380208, 0xF0380308
+    # VADDR aliases VDATA. A Y-only result must land in v0, XY in v0:1.
+    for label, opcode, axis in [('width', width, 'width'), ('height', height, 'height')]:
+        yield 'query-' + label, [ZERO, opcode, 0, VM, COPY], [
+            'texture2d<float> image0', f'uint r16 = image0.get_{axis}(0u);']
+    pair = [ZERO, both, 0]
+    yield 'query-xy', [*pair, VM, COPY, COPY | 1], [
+        'uint r16 = image0.get_width(0u);', 'uint r20 = image0.get_height(0u);']
+    yield 'query-early', [*pair, VM | 1, COPY | 1, VM], 'VMovB32'
+    yield 'query-overwrite', [*pair, ZERO, VM], 'VMovB32'
+    yield 'query-reuse', [*pair, VM, height, 0, VM], 'ImageGetResinfo:mip zero'
+    yield 'query-nonzero', [ZERO | 1, width, 0, VM], 'ImageGetResinfo:mip zero'
+    yield 'query-invalid', [*mov(0, 0xffffffff), width, 0, VM], 'ImageGetResinfo:mip zero'
+    yield 'query-undefined', [width, 4, VM], 'ImageGetResinfo'
+    yield 'query-volume', [ZERO, 0xF0380110, 0, VM], 'ImageGetResinfo'
+    yield 'query-depth', [ZERO, 0xF0380408, 0, VM], 'ImageGetResinfo'
+    yield 'query-stale', [ZERO, 0xBE820380, width, 0, VM], 'ImageGetResinfo'
+    load = [ZERO, 0xF40C1808, 0xFA000020]  # s96:103
+    yield 'query-unbound', [ZERO, width, 0x180000, VM], 'ImageGetResinfo'
+    yield 'query-pending', [*load, width, 0x180000, VM], 'ImageGetResinfo'
+    yield 'query-loaded', [*load, LGKM, width, 0x180000, VM], ['image0.get_width(0u)']
+
     setup = [*UV, *mov(9, 0x013f)]
     yield 'offset', [*setup, *OFFSET, VM], [
         'floor(float2(as_type<float>(r0), as_type<float>(r4)) * float2(texel16Size))',
@@ -43,7 +65,11 @@ def cases():
     yield 'wait-newest', [*UV, *IMAGE, 0xF0000108, 0x604, VM | 1, 0x7E100306, VM], 'VMovB32'
     mixed = [*XY, *FORMAT, 0xF0000108, 0x604]
     yield 'mixed', [*mixed, VM, COPY], ['r0 < shape0.y', 'data0[r0 * shape0.x + 4u] : 0u']
-    yield 'mixed-partial', [*mixed, VM | 1, COPY, VM], 'VMovB32'
+    yield 'mixed-partial', [*mixed, VM | 1, COPY, VM], ['data0[r0 * shape0.x + 4u]']
+    yield 'mixed-pending', [*mixed, VM | 1, 0x7E100306, VM], 'VMovB32'
+    reverse = [*XY, 0xF0000108, 0x604, *FORMAT, VM | 1]
+    yield 'reverse-mixed', [*reverse, 0x7E100306, VM], ['image0.read(']
+    yield 'reverse-pending', [*reverse, COPY, VM], 'VMovB32'
     yield 'load', [*XY, *IMAGE, VM, 0x7E000301], ['image0.read(xy8, 0u)', 'as_type<uint>(texel8.w)']
     yield 'msaa', [*XY, 0x7E0C0280, 0xF0000130, 4, VM], 'ImageLoad:multisample'
     yield 'array', [*UV, 0x7E0C0280, 0x7E0E0280, 0xF0900718, 0x00400004, VM], 'ImageSample:array'
@@ -54,10 +80,15 @@ def cases():
     init = [ZERO | n << 17 for n in range(4)]
     for name, before, body, expected in [
             ('mask', init, [*FORMAT, VM], []),
-            ('old-lane', init[:-1], [*FORMAT, VM], 'BufferLoadFormatXyzw'),
+            ('arm-local', init[:-1], [*FORMAT, VM], []),
+            ('old-lane', init[:-1], [*FORMAT, VM], 'VMovB32'),
             ('pending', init, [*FORMAT, COPY, VM], 'VMovB32')]:
         region = [0x7D840000 | 5 << 9 | 130, save(22, VCC), 0xBF880000 | len(body),
                   *body, restore(22)]
+        if name == 'old-lane':
+            # v3 lacks a reaching definition on the skipped path. Reading
+            # it after the join must fail even though the arm can use it.
+            region.append(COPY | 3)
         yield 'primitive-' + name, [*NGG, *XY, *before, *region], expected
 
 
@@ -83,7 +114,7 @@ def run(probe, folder):
             assert result[3:4] == ['ok'] and rows['metal'][3] == 'skipped', (name, rows)
             for part in expected:
                 assert part in output, (name, part, output)
-            if name == 'load':
+            if name == 'load' or name.startswith('query-'):
                 assert 'sampler ' not in output
             if name == 'implicit':
                 assert 'level(' not in output

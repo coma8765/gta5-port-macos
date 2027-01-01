@@ -57,6 +57,7 @@ private:
     struct Buffer {
         std::array<uint32_t,4> descriptor;
         uint64_t address;
+        std::vector<gpu::BufferRange> parts;
         std::vector<uint8_t> original, data;
         std::vector<bool> written;
     };
@@ -223,7 +224,7 @@ public:
             b.address = address;
             b.original.resize(records * 16);
             b.written.resize(records);
-            journal.read_wave_range(address,b.original,true);
+            b.parts = journal.read_wave_buffer(address,b.original);
             b.data = b.original;
         }
         if (!std::ranges::equal(descriptor,buffer->descriptor))
@@ -237,7 +238,18 @@ public:
     bool has_buffer() const { return buffer.has_value(); }
 
     void stage() {
-        if (buffer) journal.stage_wave_image(buffer->address,buffer->data,buffer->original);
+        if (buffer) {
+            const auto start = journal.pending.size();
+            for (auto [at,len] : buffer->parts) {
+                const auto offset = at-buffer->address;
+                journal.stage_wave_image(at,std::span(buffer->data).subspan(offset,len),
+                                         std::span(buffer->original).subspan(offset,len));
+            }
+            // Untouched records belong to the original snapshot. Only a
+            // complete dispatch may produce a later attachment's keys.
+            if (std::ranges::all_of(buffer->written,[](bool v) { return v; }))
+                journal.wave_stores.push_back({{buffer->address,buffer->data.size()},start});
+        }
         for (auto& b : images)
             if (b.store && !b.texels.empty()) prepare_dcc(b,b.written);
         for (auto& b : images)

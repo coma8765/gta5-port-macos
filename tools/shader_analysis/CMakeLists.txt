@@ -36,7 +36,7 @@ add_executable(shader_probe probe.cpp "${CMAKE_CURRENT_BINARY_DIR}/names.hpp")
 target_include_directories(shader_probe PRIVATE "${direct}" "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include" "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(shader_probe PRIVATE frontend ZLIB::ZLIB)
 # Read embedded programs through the project content and module readers.
-target_sources(shader_probe PRIVATE embedded.cpp
+target_sources(shader_probe PRIVATE embedded.cpp indexed_plan.cpp
   "${EMULATOR_ROOT}/src/gpu/commands.cpp"
   "${EMULATOR_ROOT}/src/gpu/submission.cpp"
   "${EMULATOR_ROOT}/src/loader/module.cpp"
@@ -55,17 +55,40 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+  set(golden_dir "${EMULATOR_ROOT}/tests/gpu/golden")
+  if(APPLE)
+    add_executable(golden_pixel_metal "${golden_dir}/render.mm")
+    set_target_properties(golden_pixel_metal PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+    target_compile_options(golden_pixel_metal PRIVATE -fobjc-arc)
+    target_link_libraries(golden_pixel_metal PRIVATE "-framework Metal" "-framework Foundation")
+  endif()
+  function(add_pixel_golden name)
+    set(check "${Python3_EXECUTABLE}" -B "${golden_dir}/check.py"
+      --probe "$<TARGET_FILE:shader_probe>" "${golden_dir}/${name}")
+    add_test(NAME gpu.golden.${name}.translation COMMAND ${check})
+    set_tests_properties(gpu.golden.${name}.translation PROPERTIES TIMEOUT 30)
+    if(APPLE)
+      add_test(NAME gpu.golden.${name}.metal COMMAND ${check} --metal "$<TARGET_FILE:golden_pixel_metal>")
+      set_tests_properties(gpu.golden.${name}.metal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    endif()
+  endfunction()
+  add_pixel_golden(aw_light_mask)
+
   target_compile_definitions(shader_probe PRIVATE CHECK_COMPUTE_FIXTURE=1)
+  add_test(NAME gpu.geometry_front COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/front_boundary/test_boundary.py" "$<TARGET_FILE:shader_probe>")
+  add_test(NAME gpu.indexed_images COMMAND "${Python3_EXECUTABLE}" -B
+    "${EMULATOR_ROOT}/tools/test_indexed_images.py" --probe "$<TARGET_FILE:shader_probe>")
   add_test(NAME gpu.compute_calls COMMAND "${CMAKE_COMMAND}" -E env
     "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
     "${EMULATOR_ROOT}/tools/test_shader_1663.py")
   add_test(NAME gpu.shader_1662 COMMAND "${Python3_EXECUTABLE}" -B
     "${EMULATOR_ROOT}/tools/test_shader_1662.py" --probe "$<TARGET_FILE:shader_probe>" --source)
-  foreach(issue 1660 1661 1666 1688 1689 1690 1691 1693)
+  foreach(issue 1660 1661 1666 1688 1689 1690 1691 1693 1788 vector_alu graph)
     add_test(NAME gpu.shader_${issue} COMMAND "${Python3_EXECUTABLE}" -B
       "${EMULATOR_ROOT}/tools/test_shader_${issue}.py" --probe "$<TARGET_FILE:shader_probe>")
   endforeach()
-  foreach(issue 1667 1668 1669 1692 1694 1695 1696 1697)
+  foreach(issue 1667 1668 1669 1692 1694 1695 1696 1697 2022)
     add_test(NAME gpu.shader_${issue} COMMAND "${CMAKE_COMMAND}" -E env
       "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
       "${EMULATOR_ROOT}/tools/test_shader_${issue}.py")
@@ -75,11 +98,38 @@ if(BUILD_TESTING)
   add_test(NAME gpu.shader_probe COMMAND "${CMAKE_COMMAND}" -E env
     "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
     "${EMULATOR_ROOT}/tools/test_analyze_shaders.py")
-  foreach(component bindings vertex pixel smem memory)
+  add_test(NAME gpu.archive_comparisons COMMAND "${CMAKE_COMMAND}" -E env
+    "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
+    "${direct}/test_archive_comparisons.py")
+  foreach(case vertex_nlt vertex_vcc_direct vertex_third_wait vertex_scc_pair vertex_exec_wide vertex_scc_wide vertex_scaled_mac vertex_vcc_exponent vertex_join_descriptor)
+    add_test(NAME gpu.${case} COMMAND "${CMAKE_COMMAND}" -E env
+      "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "PS5_TEST_CXX=${CMAKE_CXX_COMPILER}"
+      "${Python3_EXECUTABLE}" -B "${direct}/test_${case}.py")
+    # Match the probe's SDK when a generated C++ control invokes the compiler directly.
+    if(APPLE AND IS_ABSOLUTE "${CMAKE_OSX_SYSROOT}")
+      set_property(TEST gpu.${case} APPEND PROPERTY ENVIRONMENT "SDKROOT=${CMAKE_OSX_SYSROOT}")
+    endif()
+  endforeach()
+  foreach(component bindings vertex pixel smem memory vertex_scc_word vertex_exec_literal_pair vertex_exec_pair vertex_vcc_indirect
+                    buffer_writeback pixel_image_rebind pixel_exec_spill vertex_xy_select program_rebind relative
+                    pixel_filtered_quad pixel_filtered_binding pixel_sample_vote vertex_join_pair
+                    vertex_count_arm vertex_direct_count vertex_scc_word_shape vertex_count_xy
+                    pixel_saved_vote pixel_exec_wide_payload pixel_nested_exec_pair pixel_exec_descriptor_pair
+                    pixel_single_exec_pair pixel_exec_quad_reload
+                    pixel_cmpx_lt_restore pixel_guarded_move pixel_packed_abs)
     set(test_target archive_${component}_test)
     add_executable(${test_target} "${direct}/${test_target}.cpp")
     target_include_directories(${test_target} PRIVATE "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include")
     target_link_libraries(${test_target} PRIVATE frontend)
     add_test(NAME gpu.archive_${component} COMMAND ${test_target})
   endforeach()
+  add_executable(archive_volume_grid_test volume_grid_test.cpp "${EMULATOR_ROOT}/src/gpu/commands.cpp")
+  target_include_directories(archive_volume_grid_test PRIVATE "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include")
+  target_compile_features(archive_volume_grid_test PRIVATE cxx_std_23)
+  add_test(NAME gpu.archive_volume_grid COMMAND archive_volume_grid_test)
+  # Exercise the registered primitive mode against the reduced draw packet.
+  target_sources(archive_vertex_test PRIVATE
+    "${EMULATOR_ROOT}/src/gpu/commands.cpp"
+    "${EMULATOR_ROOT}/src/gpu/submission.cpp")
+  target_link_libraries(archive_vertex_test PRIVATE ZLIB::ZLIB)
 endif()

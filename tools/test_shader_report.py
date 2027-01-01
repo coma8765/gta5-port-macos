@@ -21,6 +21,23 @@ WINDOW = ("WINDOW fps=31.60 encode_wait_p95_us=210 frames=5 shown=2 completed=3 
 
 
 class ShaderReportTests(unittest.TestCase):
+    def test_indexed_translation_counts_are_separate_from_rendered_draws(self):
+        summary_row = summary(["INDEXED_TRANSLATIONS hits=0 misses=2",
+                               "INDEXED_TRANSLATIONS hits=1 misses=1", END])
+        self.assertEqual(summary_row["indexed_translations"], dict(jobs=2, hits=1, misses=3))
+        self.assertIsNone(summary_row["lookups"])
+        self.assertTrue(summary_row["before_first_draw"])
+        self.assertIsNone(summary([DRAW, END])["indexed_translations"])
+        for reason in ("invalid_scoped_image_input", "unverified_indexed_color_load", "other_private"):
+            stop = json.dumps(dict(executed=True, reason=reason, graphics_submission="graphics",
+                                   indexed_flips=1))
+            report = summary(["INDEXED_TRANSLATIONS hits=1 misses=1", stop, END])
+            self.assertEqual(report["session_stop"], "redacted" if reason == "other_private" else reason)
+            self.assertIsNone(report["lookups"])
+        for invalid in ("hits=1", "hits=1 hits=2 misses=1", "hits=1 misses=2 reason=private"):
+            with self.assertRaises(ValueError):
+                summary(["INDEXED_TRANSLATIONS " + invalid])
+
     def test_window_drop_causes_are_complete_or_absent(self):
         counts = ("dropped_closed=1 dropped_backpressure=2 dropped_occluded=3 "
                   "dropped_no_drawable=4")

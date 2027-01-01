@@ -12,9 +12,10 @@ struct DccSampleLayout {
     Word width, height;
 };
 
-// Shared storage geometry for validated single-level R64KBX T# and
-// CB_COLOR descriptors. Only the four-byte tile extent is shared with RGBA8.
-inline DccSampleLayout rgb10a2_dcc_layout(Address color, Address keys, Word width, Word height) {
+namespace dcc_detail {
+// AnyPS5 7251c7a8 DccMetadata.cpp:475-482. Single-level R64KBX
+// 32-bit surfaces round color and metadata to independent block grids.
+inline DccSampleLayout layout32(Address color, Address keys, Word width, Word height) {
     const auto tile = rgba_tiles(color,width,height);
     const size_t pages = size_t((tile.width + 511)/512) * ((tile.height + 511)/512);
     const auto n = std::max(tile.size / 256, pages * 4096);
@@ -22,6 +23,15 @@ inline DccSampleLayout rgb10a2_dcc_layout(Address color, Address keys, Word widt
     if (!keys || keys % 4096 || (keys < tile.address + tile.size && tile.address < keys + n))
         throw Error{"invalid_dcc_range",0,keys,n,"resource"};
     return {{tile.address,tile.size},{keys,n},tile.width,tile.height};
+}
+}
+
+inline DccSampleLayout rgb10a2_dcc_layout(Address color, Address keys, Word width, Word height) {
+    return dcc_detail::layout32(color,keys,width,height);
+}
+
+inline DccSampleLayout rgba8_dcc_layout(Address color, Address keys, Word width, Word height) {
+    return dcc_detail::layout32(color,keys,width,height);
 }
 
 // AnyPS5 7251c7a8 GuestTextureResource.cpp and DccMetadata.cpp.
@@ -37,11 +47,12 @@ inline DccSampleLayout dcc_sampled_layout(std::span<const Word,8> image) {
                              1 + (image[2] >> 14));
 }
 
+namespace dcc_detail {
 // Both planes are complete, including their independent padding. Validate
 // every key before modifying the private copy. Mixed metadata needs its
 // own address equation and must never be treated as raw color.
-inline void materialize_dcc_sample(const DccSampleLayout& layout, std::span<uint8_t> color,
-                                   std::span<const uint8_t> keys) {
+inline void materialize32(const DccSampleLayout& layout, std::span<uint8_t> color,
+                          std::span<const uint8_t> keys, Word rgb_mask) {
     if (color.empty() || color.size() != layout.color.bytes || color.size() % 256 ||
         keys.size() != layout.keys.bytes || color.size()/256 > keys.size())
         throw Error{"invalid_dcc_snapshot",0};
@@ -53,11 +64,26 @@ inline void materialize_dcc_sample(const DccSampleLayout& layout, std::span<uint
         throw Error{"unsupported_dcc_key",0,layout.keys.address,keys.size(),"resource"};
     // Constant clear encodes RGB and alpha independently. ClearSingle
     // instead stores the first packed texel of each physical 256-byte block.
-    const Word clear = (key & 0x80 ? 0x3fffffffu : 0u) | (key & 0x40 ? 0xc0000000u : 0u);
+    const Word clear = (key & 0x80 ? rgb_mask : 0u) | (key & 0x40 ? ~rgb_mask : 0u);
     for (size_t i = 0; i < color.size(); i += 256) {
         auto* dst = color.data() + i;
         if (key != 0x10) std::memcpy(dst,&clear,4);
         for (size_t n = 4; n < 256; n *= 2) std::memcpy(dst+n,dst,n);
     }
+}
+}
+
+inline void materialize_dcc_sample(const DccSampleLayout& layout, std::span<uint8_t> color,
+                                   std::span<const uint8_t> keys) {
+    dcc_detail::materialize32(layout,color,keys,0x3fffffffu);
+}
+
+// RGBA8_UNORM with identity selectors and alpha in the most significant byte.
+inline void materialize_rgba8_dcc(const DccSampleLayout& layout, std::span<uint8_t> color,
+                                  std::span<const uint8_t> keys) {
+    const auto expected = rgba8_dcc_layout(layout.color.address,layout.keys.address,layout.width,layout.height);
+    if (layout.color.bytes != expected.color.bytes || layout.keys.bytes != expected.keys.bytes)
+        throw Error{"invalid_dcc_snapshot",0};
+    dcc_detail::materialize32(layout,color,keys,0x00ffffffu);
 }
 }

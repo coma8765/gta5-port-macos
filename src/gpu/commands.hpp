@@ -47,7 +47,7 @@ struct Packet {
 enum class RegisterTables { all, c1_uc_only, defer_empty_sh };
 std::vector<Packet> inspect(Submission input, RegisterTables tables = RegisterTables::all);
 
-// Generated draw and 1D dispatch boundaries. The consumer decides which
+// Generated draw and dispatch boundaries. The consumer decides which
 // register values are required by its shader and resource layout.
 enum class CommandKind { draw, dispatch };
 
@@ -95,10 +95,13 @@ struct CommandEvent {
     std::shared_ptr<const RegisterFile> state;
     bool thread_dimensions{}; // DISPATCH_DIRECT counts threads instead of groups.
 
+    Word dispatch_y{1}, dispatch_z{1}; // Only unframed inspection admits non-unit Y or Z.
+
     CommandEvent() = default;
     CommandEvent(CommandKind k, std::size_t at, Word n, std::shared_ptr<const RegisterFile> file,
-                 bool threads = false)
-        : kind(k), offset(at), count(n), state(std::move(file)), thread_dimensions(threads) {}
+                 bool threads = false, Word y = 1, Word z = 1)
+        : kind(k), offset(at), count(n), state(std::move(file)), thread_dimensions(threads),
+          dispatch_y(y), dispatch_z(z) {}
 
     std::optional<Word> get(Word absolute) const;
     Word require(Word absolute) const;
@@ -190,6 +193,9 @@ public:
     // Automatic-only execution consumers retain their existing range checks.
     std::vector<OrderedEvent> reduce_ordered(Submission input, Address commands,
                                              DrawSupport support = DrawSupport::automatic);
+    // Inspect an unframed mixed submission with the same standalone packet
+    // checks as a generic frame. No flip, execution or completion is implied.
+    std::vector<OrderedEvent> reduce_generic_ordered(Submission input, Address commands);
     // Consume the checked flip prefix and reduce the body from unknown
     // registers. Generic frames may omit the reset packet. Actual retained
     // state remains a separate responsibility of the execution consumer.
