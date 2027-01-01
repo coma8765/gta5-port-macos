@@ -3,12 +3,15 @@
 #include "archive_pixel_guarded_read.hpp"
 #include "archive_pixel_nested_exec_pair.hpp"
 #include "archive_pixel_single_exec_pair.hpp"
+#include "archive_pixel_guarded_move.hpp"
+#include "archive_pixel_cmpx_lt_restore.hpp"
 #include "archive_pixel_scc.hpp"
 #include "archive_pixel_saved_vote.hpp"
 #include "archive_pixel_math.hpp"
 #include "archive_pixel_writeback.hpp"
 #include "archive_pixel_mask_loop.hpp"
 #include "archive_pixel_abs_exec.hpp"
+#include "archive_pixel_packed_abs.hpp"
 #include "archive_sdwa.hpp"
 #include "archive_exec_compare.hpp"
 #include "archive_exec_suffix.hpp"
@@ -55,6 +58,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     PixelReadChoice choices;
     PixelNestedExecPair nested;
     PixelSingleExecPair single_pair;
+    PixelCmpxLtRestore cmpx_lt;
     // Defer binding until VCCZ actually consumes this definition. SGPRs
     // can be recycled in between, so retain their compare-time provenance.
     struct UniformCompare {
@@ -192,6 +196,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         const bool filtered_mad = coverage.second_quad_filter && i.op == O::VMadF32 &&
                                   i.family == F::VOP3 && i.destination.kind == K::VectorRegister;
         if (!choices.waiting.empty() && !delayed && !filtered_mad && pc >= single_pair.drain &&
+            pc >= cmpx_lt.drain &&
             i.op != O::SWaitcnt && i.op != O::SCbranchVccz) {
             require((i.op == O::SAndB64 || i.op == O::VCmpLtF32) && pred.pair(i.destination));
             for (const auto& word : choices.waiting) require((word.dst & ~1u) != physical(i.destination));
@@ -427,12 +432,13 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             i.wordCount == 2 && (i.rawWords[0] & 511u) == 250 &&
             (i.rawWords[1] & 0xffff0000u) == 0xff080000u &&
             i.source0.kind == K::VectorRegister && i.source0.dpp;
+        const bool packed_abs = pixel_packed_abs(i);
         const bool select_mods = i.op == O::VCndmaskB32 && i.family == F::VOP3;
         require(i.unsupportedReason.empty() && !i.clampResult &&
                 plain(i.destination,false,mods || med3,move_sdwa,mac64 || scaled_mad) &&
                 (permute || plain(i.source0,mods || i.op == O::VLdexpF32 || select_mods || compare_mods ||
                                    PixelAbsExec::encoding(i),false,move_sdwa)) &&
-                plain(i.source1,mods || select_mods || compare_mods || med_abs || med_neg) &&
+                plain(i.source1,mods || select_mods || compare_mods || med_abs || med_neg || packed_abs) &&
                 plain(i.source2,mods) && plain(i.source3));
         if (mask_loop && mask_loop->lower(i,pred,inputs,sm,body,read,require)) {
             if (pc == mask_loop->work.latch) {
@@ -838,6 +844,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     // A full wait immediately after the restore drains both
                     // paths before any consumer can observe a local read.
                     if (region.full_wait_after_restore) inputs.wait(0);
+                    else if (single_pair.drain && back_edges.empty() && !pending && choices.waiting.empty())
+                        pixel_guarded_move(program,pc,pred,inputs);
                     if (pc == retained_end) retained_pair = region.restore;
                     pred.join(pc,inputs,body,require);
                     if (pc != image_restore) break;
@@ -1093,6 +1101,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             if (coverage.empty && coverage.wave == PixelPredicates::Activity::unresolved) {
                 require(!loop && !outer && !row && choices.waiting.empty());
                 choices.filtered(i,coverage.keep,request,pred,sm,result,body,require);
+            } else if (cmpx_lt.load && pc == cmpx_lt.load) {
+                require(!pending && choices.waiting.empty() && pred.regions.size() == 2);
+                choices.covered(i,pred.active_lanes(),nullptr,pred,sm,result,body,require);
             } else if (i.op == O::SBufferLoadDwordx4 && complement_pc &&
                        (pred.regions.size() == 1 || (pc < vote_join && pred.regions.size() == 2 &&
                         pred.regions.back().target == vote_join)) &&
@@ -1230,6 +1241,15 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         case O::VCmpxLeF32: case O::VCmpxNeqF32: case O::VCmpxNgtF32:
         case O::VCmpxLtF32: case O::VCmpxGtF32: case O::VCmpxNleF32:
         case O::VCmpxNltF32: {
+            if (i.op == O::VCmpxLtF32 && !wqm && pred.guarded()) {
+                require(!loop && !outer && !row && !mask_loop && back_edges.empty() &&
+                        !pending && choices.waiting.empty() && sm.pending_words().none() &&
+                        !coverage.empty && !exports.seen && inputs.issued == inputs.retired &&
+                        exec_spill.high == exec_spill.none && entry_spill.high == entry_spill.none);
+                cmpx_lt.enter(program,i,request,pred,inputs,read,define,require);
+                skip_until = pc+8;
+                break;
+            }
             if (PixelAbsExec::encoding(i)) {
                 require(!wqm && !loop && !outer && !pending && !coverage.empty && !exports.seen &&
                         inputs.issued == inputs.retired && exec_spill.high == exec_spill.none &&
@@ -1714,11 +1734,14 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             unsigned kind = 0;
             std::string value = bits(i.source0);
             if (i.op == O::VCvtPkrtzF16F32) {
-                // Only unmodified VOP2 and VOP3 encodings.
-                require((i.family == F::VOP2 && simple) ||
+                // The integer RTZ helper preserves half subnormals. Require
+                // that behavior for the new form on a linked draw.
+                if (packed_abs) require(request.float_mode ? (*request.float_mode & 0x80u) : !request.linked);
+                require(packed_abs || (i.family == F::VOP2 && simple) ||
                         (i.family == F::VOP3 && (i.rawWords[0] >> 8) == 0xd52f00u &&
                          !(i.rawWords[1] >> 18)));
-                value = "pack_rtz(" + value + ") | (pack_rtz(" + read(i.source1) + ") << 16)";
+                const auto high = fp_source_bits(i.source1,read(i.source1));
+                value = "pack_rtz(" + value + ") | (pack_rtz(" + high + ") << 16)";
                 pack = true;
                 kind = 4;
             } else {
