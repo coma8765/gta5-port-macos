@@ -103,6 +103,12 @@ class CheckedMemory final : public GuestMemory {
         // Borrowed from FexMemory only while this entire mapping has
         // no Unicorn view. Always null for guard pages and CPU data.
         uint8_t* device{};
+
+        // Restore a split as RW data, then replay read-only protections.
+        bool checkpoint_split_data(uint64_t end) const {
+            return !device && (start | end) % 16384 == 0 &&
+                   ((flags == 6 && gpu == gpu_none) || (flags == 4 && gpu == gpu_match_cpu));
+        }
     };
     // Conservative envelope to avoid extra lookups for ordinary accesses.
     uint64_t device_begin{UINT64_MAX}, device_end{};
@@ -1380,7 +1386,7 @@ protected:
     }
 private:
 #ifdef PS5_ARM_NATIVE_HEADER
-    void validate_native_layout() const;
+    std::vector<uint8_t> validate_native_layout() const;
 #endif
 public:
     GuestMemory& memory() override { return checked; }

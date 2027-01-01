@@ -7,7 +7,14 @@ void CheckedEngine::checkpoint_state(ps5::checkpoint::Archive& ar) {
 }
 
 #ifdef PS5_ARM_NATIVE_HEADER
-void CheckedEngine::validate_native_layout() const {
+[[noreturn]] static void refuse_allocation(const char* reason) {
+    std::fprintf(stderr, "checkpoint_native_allocation cause=%s\n", reason);
+    throw std::runtime_error("checkpoint_native_allocation");
+}
+
+std::vector<uint8_t> CheckedEngine::validate_native_layout() const {
+    std::vector<uint8_t> backing;
+    uint64_t previous{}, allocation_end{};
     uc_mem_region* raw{};
     uint32_t n{};
     check(uc_mem_regions(engine.get(), &raw, &n));
@@ -18,8 +25,19 @@ void CheckedEngine::validate_native_layout() const {
     for (const auto& [end, m] : checked.mappings) {
         // Partial tails are checked-only, backed by one padded UC page.
         const auto rights = m.gpu == CheckedMemory::gpu_only ? FexMemory::gpu_only : m.flags;
-        if (!is_tail(m.start, end) && !shared_memory->checkpoint_region(m.start, end, rights))
-            throw std::runtime_error("checkpoint_native_allocation");
+        FexMemory::CheckpointRegion region{m.start, end};
+        if (!is_tail(m.start, end))
+            region = shared_memory->checkpoint_region(m.start, end, rights);
+        if (region.refusal) refuse_allocation(region.refusal);
+        const bool continuation = m.start != region.start;
+        if (continuation != (previous < allocation_end) ||
+            (continuation && (previous != m.start || allocation_end != region.end)))
+            refuse_allocation("partial");
+        if ((continuation || end != region.end) && !m.checkpoint_split_data(end))
+            refuse_allocation("split_grants");
+        backing.push_back(continuation ? 2 : m.device != nullptr);
+        previous = end;
+        allocation_end = region.end;
         if (m.device) continue;
         const auto prot = (m.flags & 4) >> 2 | (m.flags & 2) | (m.flags & 1) << 2;
         if (index == n || regions[index].begin != m.start ||
@@ -27,23 +45,30 @@ void CheckedEngine::validate_native_layout() const {
             throw std::runtime_error("checkpoint_native_layout");
         ++index;
     }
+    if (previous != allocation_end) refuse_allocation("partial");
     if (index != n) throw std::runtime_error("checkpoint_native_layout");
+    return backing;
 }
 #endif
 
 void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_owner) {
     const bool load = ar.loading();
+    // Native backing byte: 0 independent, 1 device, 2 continues the
+    // previous allocation. Existing 0/1 archives keep their wire image.
+    std::vector<uint8_t> backing;
 #ifdef PS5_FEXCORE
-    // The archive stores independent byte ranges with no backing identity.
-    if (shared_memory && shared_memory->has_gpu_aliases())
+    // Neither format can represent aliased views.
+    if (!native_owner && shared_memory && shared_memory->has_gpu_aliases())
         throw std::runtime_error("unsupported_checkpoint_engine_state");
 #endif
 #ifdef PS5_ARM_NATIVE_HEADER
     if (native_owner) {
+        if (auto reason = shared_memory ? shared_memory->checkpoint_hazard() : nullptr)
+            refuse_allocation(reason);
         if (executing || retirement_depth || retire || gpu_failure || ticket || prior_ticket ||
-            retained || uma_reads || !fenced.empty() || !shared_memory || shared_memory->has_gpu_fences())
+            retained || uma_reads || !fenced.empty() || !shared_memory)
             throw std::runtime_error("checkpoint_native_busy");
-        if (!load) validate_native_layout();
+        if (!load) backing = validate_native_layout();
         spill_resident();
     }
 #endif
@@ -105,7 +130,12 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
         ar(m.start, end, m.flags, m.gpu);
         bool device = m.device != nullptr;
         if (native_owner) {
-            ar(device);
+            uint8_t tag = load ? 0 : backing[i];
+            ar(tag);
+            if (tag > 2 || (tag == 2 && (!i || previous != m.start || backing[i-1] == 1)))
+                throw std::runtime_error("checkpoint_native_backing");
+            if (load) backing.push_back(tag);
+            device = tag == 1;
             if ((device && m.gpu != CheckedMemory::gpu_only) ||
                 (m.gpu && ((m.start | end) % 16384)))
                 throw std::runtime_error("checkpoint_native_backing");
@@ -147,6 +177,22 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
             ar.poll();
             auto& [m, end, device] = ranges[i];
             const auto first = layout.upper_bound(m.start);
+            if (native_owner && i + 1 < ranges.size() && backing[i+1] == 2) {
+                size_t j = i + 1;
+                while (j < ranges.size() && backing[j] == 2) ++j;
+                const auto stop = ranges[j-1].end;
+                for (auto k = i; k < j; ++k) {
+                    const auto& part = ranges[k];
+                    if (!part.mapping.checkpoint_split_data(part.end))
+                        throw std::runtime_error("checkpoint_native_backing");
+                }
+                if (first == layout.end() || first->second.start >= stop)
+                    map(m.start, stop - m.start, 6);
+                else if (first->second.start != m.start || first->first != stop || first->second.flags != 6)
+                    throw std::runtime_error("checkpoint_layout_mismatch");
+                i = j;
+                continue;
+            }
             if (first != layout.end() && first->second.start < end) {
                 // Legacy checkpoints encode GPU rights only. Preserve any
                 // loader-provided device backing without changing native tags.
@@ -197,7 +243,8 @@ void CheckedEngine::transfer_state(ps5::checkpoint::Archive& ar, bool native_own
         }
 #ifdef PS5_ARM_NATIVE_HEADER
         if (native_owner) {
-            validate_native_layout();
+            if (validate_native_layout() != backing)
+                throw std::runtime_error("checkpoint_native_backing");
             checked.clear_grants();
             executor->invalidate_jump_pages();
             check(uc_ctl_flush_tlb(engine.get()));

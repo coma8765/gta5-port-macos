@@ -106,6 +106,24 @@ or `checkpoint_pending_qsort`, choose a boundary after the operation
 finishes. A checkpoint can contain guest memory. Keep archives and raw
 diagnostics outside Git and follow the [reporting guidance](../SECURITY.md).
 
+### Diagnose a native allocation refusal
+
+For `checkpoint_native_allocation`, stderr reports a fixed `cause` without
+guest addresses or contents. The generated `graphics-split` guest protects
+the second 16 KiB page of a writable data segment before submission 1.
+The native archive marks adjacent fragments of the same allocation and
+restores them together before replaying read-only protections. The loader
+must provide the original whole writable segment or leave the range free.
+
+- `missing` and `partial` indicate incomplete coverage or a checked range
+  crossing allocations. `extent` indicates backing left by a partial unmap.
+- `grants` means checked and native permissions disagree. `split_grants`
+  excludes splits other than aligned writable data with read-only subranges.
+  Unicorn boundaries and permissions must also match exactly.
+- `alias` excludes shared device views. `retained`, `gpu_fence` and
+  `read_watch` require the owner to release the memory user, retire GPU
+  work or end observation before another attempt. Saving does none of these.
+
 ## Trace a failed call or wait
 
 Match `current` to the [import identity and service contract](IMPORTS.md).
