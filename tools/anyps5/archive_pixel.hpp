@@ -5,7 +5,7 @@
 #include "archive_pixel_math.hpp"
 #include "archive_pixel_writeback.hpp"
 #include "archive_pixel_mask_loop.hpp"
-#include "archive_pixel_coverage.hpp"
+#include "archive_pixel_abs_exec.hpp"
 #include "archive_sdwa.hpp"
 #include "archive_exec_compare.hpp"
 #include "archive_exec_suffix.hpp"
@@ -41,6 +41,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     }
     PixelExports exports;
     PixelCoverage coverage;
+    PixelAbsExec abs_exec;
     PixelInputs inputs(request);
     ScalarMemory sm(0);
     ProgramAdd relocation;
@@ -335,7 +336,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         const bool select_mods = i.op == O::VCndmaskB32 && i.family == F::VOP3;
         require(i.unsupportedReason.empty() && !i.clampResult &&
                 plain(i.destination,false,mods || med3,move_sdwa,mac64 || half_mad) &&
-                (permute || plain(i.source0,mods || i.op == O::VLdexpF32 || select_mods || compare_mods,false,move_sdwa)) &&
+                (permute || plain(i.source0,mods || i.op == O::VLdexpF32 || select_mods || compare_mods ||
+                                   PixelAbsExec::encoding(i),false,move_sdwa)) &&
                 plain(i.source1,mods || select_mods || compare_mods || med_abs) &&
                 plain(i.source2,mods) && plain(i.source3));
         if (mask_loop && mask_loop->lower(i,pred,inputs,sm,body,read,require)) {
@@ -581,6 +583,17 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 }
                 pred.alternate(pc,0,inputs,require);
                 pred.scc.clear();
+                break;
+            }
+            if (abs_exec.filter && pc == abs_exec.filter) {
+                // Outside narrowed EXEC, the comparison contributes zero
+                // even if another lane took the arm. Never infer SCC here.
+                const auto rejected = pred.mask(i.source1,require);
+                coverage = abs_exec.exit;
+                coverage.keep = define("bool","!(" + pred.active_lanes() + " && " + rejected.bit + ")");
+                masks[saved] = {};
+                pred.scc.clear();
+                skip_until = pc+8;
                 break;
             }
             if (coverage.match(program,i,pred,wqm)) {
@@ -1012,6 +1025,19 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         case O::VCmpxLeF32: case O::VCmpxNeqF32: case O::VCmpxNgtF32:
         case O::VCmpxLtF32: case O::VCmpxGtF32: case O::VCmpxNleF32:
         case O::VCmpxNltF32: {
+            if (PixelAbsExec::encoding(i)) {
+                require(!wqm && !loop && !outer && !pending && !coverage.empty && !exports.seen &&
+                        inputs.issued == inputs.retired && exec_spill.high == exec_spill.none &&
+                        entry_spill.high == entry_spill.none);
+                const auto restore = abs_exec.validate(program,i,pred,require);
+                pred.compare_float = true;
+                const auto bit = define("bool","rdna_compare(" + fp_source_bits(i.source0,read(i.source0)) +
+                                        ", " + read(i.source1) + ", 4u)");
+                pred.enter(bit,pc,restore,saved,inputs,require);
+                pred.regions.back().outer_restore = true;
+                skip_until = pc+12;
+                break;
+            }
             require(!loop && wqm && saved != pred.none && !coverage.empty &&
                     inputs.issued == inputs.retired && exec_spill.high == exec_spill.none &&
                     entry_spill.high == entry_spill.none);
