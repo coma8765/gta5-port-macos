@@ -1346,12 +1346,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         case BufferLoadFormatXyz: case BufferLoadFormatXyzw: {
             const bool formatted = i.op == BufferLoadFormatXy || i.op == BufferLoadFormatXyz ||
                                    i.op == BufferLoadFormatXyzw;
-            // POS0 and earlier parameters snapshot their sources. Only an
-            // unguarded XY read may reuse those registers after connectivity.
-            if (phase == position)
-                check(primitive_done && guards.empty() && i.op == BufferLoadFormatXy &&
-                      i.dataDwordCount == 2 && (i.rawWords[1] >> 24) == 128);
-            else
+            // POS0 and earlier parameters snapshot their sources. After
+            // connectivity, buffer_load can reuse them and checks IDXEN,
+            // the reaching scalar offset and descriptor at issue.
+            if (phase == position) {
+                const bool xy = i.op == BufferLoadFormatXy && i.dataDwordCount == 2;
+                const bool xyzw = i.op == BufferLoadFormatXyzw && i.dataDwordCount == 4;
+                check(parameters && ((xy && (i.rawWords[1] >> 24) == 128) ||
+                      ((xy || xyzw) && i.source2.kind == K::ScalarRegister)));
+            } else
                 check(phase == body && (guards.empty() || (guards.size() == 1 && formatted)));
             const auto active = guards.empty() ? std::string{} : guards.front().mask.condition;
             auto get = [&](unsigned r) {

@@ -1287,7 +1287,9 @@ int main() try {
         try {
             (void)translate(words);
         } catch (const std::runtime_error& e) {
-            if (std::string(e.what()).contains("at byte " + std::to_string(4*index) + " ")) return;
+            const auto location = "at byte " + std::to_string(4*index);
+            const std::string_view message = e.what();
+            if (message.contains(location + " ") || message.ends_with(location)) return;
             throw;
         }
         throw std::runtime_error("accepted unsafe guarded scalar operation");
@@ -1584,6 +1586,86 @@ int main() try {
             if (count == 3) table[3] = pair ? 0x345 : 0x1234;
             if (actual != table) throw std::runtime_error("wrong scalar-first descriptor");
         }
+    }
+    // s15 selects the descriptor control, s18 supplies the byte offset.
+    // Replace both after issue. VADDR aliases Y and the old POS0/PARAM0 X.
+    for (Word width : {2u,4u}) {
+        using namespace archive_graphics;
+        using namespace ps5::gpu;
+        const Word op = width == 2 ? xy : 0xe00c2004;
+        const Word operands = 0x12030809;
+        auto program = fixture(20,7);
+        program.insert(program.end()-1,{
+            0xf40c0304,offset,wait,0x886a8010,0xbf068011,select15,
+            0xf8000203,0x0709,op,operands,0x880f8080,0x88128080,vmwait,
+            width == 2 ? 0xf8000213u : 0xf800021fu,0x0b0a0908
+        });
+        const auto stage = decode(program);
+        const auto& req = stage.buffers.at(0);
+        if (stage.buffers.size() != 1 || req.formatted_words != width ||
+            req.formatted_offset != 4 || req.extent != 4+4*width ||
+            !stage.source.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+            !stage.source.contains("float4(as_type<float>(r5), as_type<float>(r3), 0.0f, 0.0f), "
+                                   "float4(as_type<float>(word124_0), as_type<float>(word124_1)"))
+            throw std::runtime_error("lost post-position export or formatted range");
+        for (unsigned j = 0; j < width; ++j) {
+            const auto name = "word124_" + std::to_string(j);
+            if (!stage.source.contains(name + " = r5 < shape0.y ? data0[r5 * shape0.x + " +
+                                       std::to_string(j+1) + "u] : 0u;") ||
+                !stage.source.contains("as_type<float>(" + name + ")"))
+                throw std::runtime_error("wrong post-position lane");
+        }
+        std::array<Word,2> users{0x1000,0};
+        std::array<Word,8> table{0x2000,24u << 16,2,0,0,0,4};
+        std::array<uint8_t,48> data{};
+        for (unsigned j = 0; j < width; ++j) data[32+4*j] = 13+j;
+        auto view = [&](unsigned bytes) {
+            const Snapshot memory[]{{0x1000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}},
+                                    {0x2000,{data.data(),bytes}}};
+            auto bound = archive_graphics::bind(stage.reads,users,memory);
+            auto desc = descriptor<4>(req.descriptor,stage.reads,bound,users);
+            return indexed_view(req,desc,memory,stage.reads,bound,users);
+        };
+        auto invalid = [&](unsigned bytes = 48) {
+            try { (void)view(bytes); }
+            catch (const Error&) { return; }
+            throw std::runtime_error("accepted invalid post-position view");
+        };
+        for (Word choice : {0u,1u}) {
+            table[5] = choice;
+            table[3+choice] = 0x4dfac;
+            table[4-choice] = 0x14204;
+            auto result = view(48);
+            if (result.address != 0x2004 || result.stride != 24 || result.bytes.size() != 44)
+                throw std::runtime_error("wrong post-position scalar offset");
+            for (unsigned j = 0; j < width; ++j)
+                if (result.bytes[result.stride+4+4*j] != 13+j)
+                    throw std::runtime_error("wrong post-position record");
+            invalid(47);
+            for (Word bad : {2u,8u,0xfffffffcu}) {
+                table[6] = bad;
+                invalid();
+            }
+            table[6] = 4;
+            table[3+choice] = 0x14204;
+            invalid();
+        }
+        reject(program,25,1u << 8); // pending scalar table
+        reject(program,31,0x1000); // additional vector offset
+        reject(program,32,(18u ^ 7u) << 24); // undefined offset
+        reject(program,32,(18u ^ 106u) << 24); // VCC
+        reject(program,35,1); // VM still pending
+        for (Word dst : {12u,18u}) {
+            auto pending = program;
+            pending.insert(pending.begin()+31,{0xf4040004u | (dst << 6),offset});
+            reject_at(pending,33); // descriptor or offset replaced by an outstanding scalar read
+        }
+        auto arm = program;
+        arm.insert(arm.begin()+31,{0xbe98247e,execz | 3});
+        arm.insert(arm.begin()+35,{vmwait,restore});
+        reject_at(arm,31); // no new EXEC guard after POS0
+        program.insert(program.begin()+33,{op,operands ^ 12u}); // ready v5, pending VDATA
+        reject_at(program,33);
     }
     constexpr Word select5 = 0x85056a05, seed5 = 0x8805ff80;
     reject_at(after_position({eq4,select5}),23); // undefined scalar
