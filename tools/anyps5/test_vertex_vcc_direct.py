@@ -3,7 +3,7 @@ import re
 import unittest
 
 import test_vertex_nlt as vertex
-from test_vertex_nlt import LOAD_WAIT, mov
+from test_vertex_nlt import LOAD_WAIT, VM_WAIT, mov
 
 
 # The comparison sees the first retired word from s[24:27]+64.
@@ -11,6 +11,18 @@ PRIOR = [0xf4280c0c, 0xfa000040, LOAD_WAIT]
 GT = [0x7c0900f9, 0x86860030]
 QUAD = [0xf428010c, 0xfa000020, LOAD_WAIT]  # s[4:7], same descriptor +32
 USE = [0x7e0a0204, 0x7e100207]
+
+
+BASE = [0xf4000d0f, 0xfa000000, LOAD_WAIT]  # s[30:31]+0
+RAW = [0xf400010f, 0xfa000004, LOAD_WAIT]   # s[30:31]+4 into s4
+VOTES = [GT[0], 0x86860005, GT[0], 0x86868406, GT[0], 0x86868607]
+
+
+def nested(active, alternate=(0x7e0a0283,), outer=(), gap=()):
+    target = [*QUAD, *VOTES, *gap, 0xbf860001 + len(active), *active,
+              0xbf820000 + len(alternate), *alternate]
+    return [*PRIOR, *GT, 0xbf860003 + len(outer), *outer, 0x7e0a0281, 0x7e100282,
+            0xbf820000 + len(target), *target]
 
 
 def branch(target, skip=0, vote=0xbf860003):
@@ -47,8 +59,7 @@ constexpr bool run(uint bits, uint x, uint y) {
 
     def test_private_comparisons(self):
         # Test word 1 into VCC, then words 2/3 into the private pairs.
-        votes = [GT[0], 0x86860005, GT[0], 0x86868406, GT[0], 0x86868607]
-        arm = branch(QUAD + votes + [0xbf860001, 0x7e0a0283])
+        arm = branch(QUAD + VOTES + [0xbf860001, 0x7e0a0283])
         self.lower(PRIOR + GT + arm)
         for reg in (4, 5, 6, 7, 106, 107):
             self.lower(PRIOR + GT + arm + [0x7e0a0200 | reg], 'VMovB32')
@@ -56,7 +67,67 @@ constexpr bool run(uint bits, uint x, uint y) {
         self.lower([mov(0, 129)] + PRIOR + GT + arm + [0x7e0a0200])
         for reg in range(4, 8):
             self.lower(PRIOR + GT + branch(QUAD + USE) + [0x7e0a0200 | reg], 'VMovB32')
-        self.lower(PRIOR + GT + branch(QUAD + votes[:3] + [0x86868405]), 'VCmpGtF32')
+        self.lower(PRIOR + GT + branch(QUAD + VOTES[:3] + [0x86868405]), 'VCmpGtF32')
+
+    def check_nested_join(self, stage, fallback):
+        helper = re.search(r'inline uint rdna_order.*?inline bool rdna_compare.*?\n}', stage, re.S)
+        body = re.search(r'instance_id\]\].*?\) \{(.*?)return float4\(as_type<float>\((\w+)\), '
+                         r'as_type<float>\((\w+)\)', stage, re.S)
+        self.compile_join('using uint = unsigned;\n' + helper[0].replace('inline ', 'constexpr ') + """
+constexpr bool run(uint outer, uint inner, uint next, uint x, uint y) {
+    struct uint2 { uint x, y; };
+    uint2 shapes[]{{0, 42}};
+    uint b16[20]{}, b0[]{31}, data0[]{31}, id = 41, inst = 42;
+    b16[16] = outer;
+    b16[9] = inner;
+    b16[10] = next;
+""" + body[1] + f"return {body[2]} == x && {body[3]} == y;\n}}\n" + """
+static_assert(run(1, 1, 1, 1, 2));
+static_assert(run(0, 1, 1, 31, 42));
+static_assert(run(0x7fc00000u, 0x80000000u, 1, 3, 42));
+""" + f"static_assert(run(0, 0, 0, {fallback}, 42));")
+
+    def test_nested_word_join(self):
+        # The skipped raw load restores the word-2 vote in s[4:5].
+        alternate = [0x87ea047e, 0xbf860001, 0x7e0a0283]
+        arm = nested(RAW + [0x7e0a0204], alternate)
+        stage = self.lower(BASE + arm)
+        self.check_nested_join(stage, 41)
+        self.lower(BASE + arm + [0x7e0a0204], 'VMovB32')
+        self.lower(BASE + nested(RAW, [0x7e0a0204]), 'VMovB32')
+
+    def test_nested_word_rejections(self):
+        arm = nested(RAW)
+        for prefix in ([], [BASE[0]+1, *BASE[1:]], BASE + [mov(30, 128)], BASE + [mov(31, 128)]):
+            self.lower(prefix + arm, 'SLoadDword')
+        for change in ([RAW[0]+1, *RAW[1:]], [RAW[0], RAW[1]+4, LOAD_WAIT],
+                       [RAW[0]+64, *RAW[1:]]):
+            self.lower(BASE + nested(change), 'SLoadDword')
+        self.lower(BASE + nested(RAW[:2]), 'SBranch')
+        self.lower(BASE + nested(RAW[:2] + [LOAD_WAIT | 0x100]), 'SWaitcnt')
+        self.lower(BASE + nested(RAW[:2] + [0x7e0a0204, LOAD_WAIT]), 'VMovB32')
+        self.lower(BASE + nested(RAW + [mov(4, 128)]), 'SMovB32')
+        # An unrelated uniform VCC or a clobbered half cannot select +4.
+        wrong = arm.copy()
+        wrong[wrong.index(0x86860005)] -= 1
+        self.lower(BASE + wrong, 'SLoadDword')
+        self.lower(BASE + nested(RAW, gap=[mov(107, 128)]), 'SCbranchVccz')
+        self.lower(BASE + nested(RAW, gap=[mov(106, 128)]), 'SMovB32')
+
+    def test_nested_vm_wait(self):
+        # v9 is outstanding at the outer split. The outer fallthrough
+        # and inner fallthrough each drain it. The inner skip does not.
+        load = [0xe0002000, 0x80020905]
+        use = [0x7e0a0309]
+        arm = load + nested([VM_WAIT, *use], outer=[VM_WAIT])
+        self.check_nested_join(self.lower(arm + [VM_WAIT]), 3)
+        self.lower(arm + [VM_WAIT, *use])
+        self.lower(arm + use, 'VMovB32')
+        self.lower(load + nested([VM_WAIT, *use], use, [VM_WAIT]), 'VMovB32')
+        self.lower(load + nested([VM_WAIT, *use]), 'SWaitcnt')
+        self.lower(load + nested([VM_WAIT | 1, *use], outer=[VM_WAIT]), 'SWaitcnt')
+        self.lower(load + nested(use + [VM_WAIT], outer=[VM_WAIT]), 'VMovB32')
+        self.lower(nested([VM_WAIT]), 'SWaitcnt')
 
     def test_reaching_vote(self):
         arm = branch(QUAD + USE)

@@ -112,4 +112,9 @@ if(BUILD_TESTING)
     target_link_libraries(${test_target} PRIVATE frontend)
     add_test(NAME gpu.archive_${component} COMMAND ${test_target})
   endforeach()
+  # Exercise the registered primitive mode against the reduced draw packet.
+  target_sources(archive_vertex_test PRIVATE
+    "${EMULATOR_ROOT}/src/gpu/commands.cpp"
+    "${EMULATOR_ROOT}/src/gpu/submission.cpp")
+  target_link_libraries(archive_vertex_test PRIVATE ZLIB::ZLIB)
 endif()

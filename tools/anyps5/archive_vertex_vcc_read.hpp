@@ -80,6 +80,72 @@ struct VertexVccRead {
         return true;
     }
 
+    // The outer direct load and its wait were checked by accepts(). The
+    // first comparison consumes payload[1] before the two private masks
+    // replace the payload. Neither of those writes may touch VCC.
+    bool nested(const ShaderRecompiler::RdnaProgram& program, unsigned pc) const {
+        using namespace ShaderRecompiler;
+        if (payload < 0 || !(test & vertex_direct_vcc) || pc != start+40) return false;
+        auto gt = [&](unsigned delta, unsigned mod) {
+            const auto* i = FindInstructionAtProgramCounter(program,start+delta);
+            return i && i->op == RdnaOpcode::VCmpGtF32 && i->wordCount == 2 &&
+                   i->rawWords[0] == 0x7c0900f9u && i->rawWords[1] == mod;
+        };
+        const auto* branch = FindInstructionAtProgramCounter(program,pc-4);
+        return gt(12,0x86860000u | (data+1)) &&
+               gt(20,0x86868000u | (data << 8) | (data+2)) &&
+               gt(28,0x86868000u | ((data+2) << 8) | (data+3)) &&
+               branch && branch->op == RdnaOpcode::SCbranchVccz && branch->wordCount == 1;
+    }
+
+    // The outer fallthrough drained the last VM read. The alternate
+    // restarted from the entry queue. Its own wait must not retire the
+    // pending destination on the nested skip (VectorMemory::alternate).
+    static bool nested_vm_wait(const ShaderRecompiler::RdnaInstruction& i, const auto& vm) {
+        const auto& outer = vm.skipped.front();
+        return i.rawWords[0] == 0xbf8c3f70u && i.wordCount == 1 &&
+               vm.issued == vm.retired+1 && vm.issued == outer.entry.issued &&
+               vm.retired == outer.entry.retired && outer.first_retired == vm.issued;
+    }
+
+    bool nested_word(const ShaderRecompiler::RdnaInstruction& i, const ScalarMemory& sm) const {
+        using K = ShaderRecompiler::RdnaOperandKind;
+        const auto& a = i.source0;
+        return i.wordCount == 2 && i.dataDwordCount == 1 &&
+               a.kind == K::ScalarRegister && sm.direct(a.reg,2) &&
+               i.destination.kind == K::ScalarRegister && i.destination.reg == data &&
+               i.rawWords[0] == (0xf4000000u | data << 6 | a.reg >> 1) &&
+               i.rawWords[1] == 0xfa000004u;
+    }
+
+    // Ordered x > +0 iff the unsigned bits lie in [1, +inf]. Outside
+    // that interval at least one of these differences has bit 31 set.
+    static ScalarOffset vccz(unsigned load, unsigned word = 0) {
+        using E = ScalarOffset;
+        const E x{{{E::loaded,load,word}}};
+        const auto outside = E::combine(E::bit_or,E::combine(E::sub,x,{{{E::literal,1}}}),
+                                         E::combine(E::sub,{{{E::literal,0x7f800000u}}},x));
+        return E::combine(E::shr,outside,{{{E::literal,31}}});
+    }
+
+    void select_word(std::vector<Read>& reads, std::span<const unsigned> mandatory, auto require) const {
+        auto& r = reads.back();
+        require(r.raw && r.parent == -1 && !r.program && !r.soffset && r.bytes == 4 && r.offset == 4);
+        require(std::ranges::any_of(mandatory,[&](unsigned n) {
+            const auto& prior = reads[n];
+            return prior.raw && prior.parent == -1 && !prior.program && !prior.soffset &&
+                   prior.sgpr == r.sgpr && prior.offset == 0 && prior.bytes == 4;
+        }));
+        // Keep the exact subspan on a distinct slot. Only outer taken AND
+        // inner fallthrough can request +4. Both skips reuse the mandatory +0.
+        for (const auto& prior : std::span(reads).first(reads.size()-1)) require(prior.slot != r.slot);
+        using E = ScalarOffset;
+        const auto inner = E::three(E::select,vccz(payload,1),{{{E::literal,0}}},{{{E::literal,4}}});
+        r.offset = 0;
+        r.soffset = E::three(E::select,vccz(test & ~vertex_direct_vcc),inner,{{{E::literal,0}}});
+        require(bool(r.soffset));
+    }
+
     void validate(std::vector<Read>& reads, auto require) {
         auto& r = reads.back();
         const auto& cmp = reads.at(test & ~vertex_direct_vcc);
@@ -105,13 +171,8 @@ struct VertexVccRead {
         payload = int(reads.size())-1;
         // Bind the previous 16 bytes only for VCCZ. On fallthrough reuse
         // the comparison itself. No snapshot of the skipped bytes is needed.
-        // Ordered x > +0 iff the unsigned bits lie in [1, +inf]. Outside
-        // that interval at least one of these differences has bit 31 set.
         using E = ScalarOffset;
-        const E x{{{E::loaded,unsigned(test)}}};
-        const auto outside = E::combine(E::bit_or,E::combine(E::sub,x,{{{E::literal,1}}}),
-                                         E::combine(E::sub,{{{E::literal,0x7f800000u}}},x));
-        const auto taken = E::combine(E::shr,outside,{{{E::literal,31}}});
+        const auto taken = vccz(test);
         r.soffset = E::three(E::select,taken,{{{E::literal,0}}},{{{E::literal,16}}});
     }
 };

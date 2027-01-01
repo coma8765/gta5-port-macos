@@ -674,7 +674,45 @@ static void guarded_pair_bindings() {
     rejects("missing_pair_binding",missing); // full snapshot, gap between requests
 }
 
+// Both skips must work with the mandatory word alone. The selected
+// path needs all four bytes of the adjacent word.
+static void nested_vcc_word() {
+    std::vector<Read> reads{{22,0,4,true}, {16,64,16}, {16,32,16}, {22,4,4,true}};
+    reads.back().slot = 0;
+    VertexVccRead target{0,vertex_direct_vcc | 1,4,4,2};
+    target.select_word(reads,std::array{0u,1u},require);
+    uint32_t user[24]{}, data[20]{}, raw[]{17, 31};
+    user[16] = 0x1000;
+    user[17] = 16u << 16;
+    user[18] = 5;
+    user[19] = 0x4dfac;
+    user[22] = 0x2000;
+    auto run = [&](unsigned outer, unsigned inner, unsigned bytes, unsigned want) {
+        data[16] = outer;
+        data[9] = inner;
+        Snapshot mem[]{{0x1000,{reinterpret_cast<const uint8_t*>(data),sizeof(data)}},
+                       {0x2000,{reinterpret_cast<const uint8_t*>(raw),bytes}}};
+        try {
+            auto buffers = archive_graphics::bind(reads,user,mem);
+            require(want && !buffers.empty() && buffers.front().slot == 0 && buffers.front().data.size() == 4);
+            Word actual;
+            std::memcpy(&actual,buffers.front().data.data(),sizeof(actual));
+            require(actual == want);
+        } catch (const ps5::gpu::Error& e) {
+            require(!want && std::string_view(e.reason) == "missing_range" && e.address == 0x2004 && e.bytes == 4);
+        }
+    };
+    for (auto zero : {0u,0x80000000u,0x7fc00001u,0xff800001u,0xbf800000u})
+        for (auto pos : {1u,0x3f800000u,0x7f800000u}) {
+            run(pos,pos,4,17);
+            run(zero,zero,4,17);
+            run(zero,pos,7,0);
+            run(zero,pos,8,31);
+        }
+}
+
 int main() try {
+    nested_vcc_word();
     guarded_pair_bindings();
     linked_pair_translation();
     float_loop_bounds();
