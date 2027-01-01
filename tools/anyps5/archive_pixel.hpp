@@ -45,7 +45,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     auto uniform_source = [&](const RdnaOperand& op, const std::string& value) {
         return op.kind != K::VectorRegister || uniform_values.contains(value);
     };
-    bool cube = false, unpack = false;
+    bool cube = false, unpack = false, classify = false;
     bool wqm = false, quad = false, median = false;
     std::string args, body;
     bool pending = false, norm = false, ended = false, pack = false;
@@ -652,6 +652,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             skip_until = pc+12; // the checked EXECZ is part of the arm
             break;
         }
+        case O::VCmpClassF32:
         case O::VCmpLtF32: case O::VCmpEqF32: case O::VCmpLeF32: case O::VCmpGtF32:
         case O::VCmpLgF32: case O::VCmpGeF32: case O::VCmpOF32: case O::VCmpUF32:
         case O::VCmpNgeF32: case O::VCmpNlgF32: case O::VCmpNgtF32: case O::VCmpNleF32:
@@ -672,12 +673,16 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             const auto a = fp_source_bits(i.source0,left), b = fp_source_bits(i.source1,right);
             const bool uniform = !pred.narrowed() && uniform_source(i.source0,left) &&
                                  uniform_source(i.source1,right);
-            const bool floating = i.opcodeId < 16;
-            pred.compare_float |= floating;
-            const auto bit = define("bool", floating ?
-                "rdna_compare(" + a + ", " + b + ", " + std::to_string(i.opcodeId) + "u)" :
-                Compare::integer(i.op,a,b));
-            pred.write_pair(i.destination,{bit,uniform},sm,require);
+            std::string condition;
+            if (i.op == O::VCmpClassF32) {
+                require(i.opcodeId == 0x88);
+                classify = true;
+                condition = "rdna_class_f32(" + a + ", " + b + ")";
+            } else if (i.opcodeId < 16) {
+                pred.compare_float = true;
+                condition = "rdna_compare(" + a + ", " + b + ", " + std::to_string(i.opcodeId) + "u)";
+            } else condition = Compare::integer(i.op,a,b);
+            pred.write_pair(i.destination,{define("bool",condition),uniform},sm,require);
             break;
         }
         case O::VCndmaskB32: {
@@ -997,6 +1002,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     require(ended && !loop && !pred.guarded() && entry_spill.high == entry_spill.none);
     result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (pred.compare_float) result.source += Compare::float_msl;
+    if (classify) result.source += Compare::class_msl;
     if (unpack) result.source += half_input_msl;
     if (cube) result.source += cube_msl;
     // Order numeric bit patterns with -0 below +0. Like the pinned
