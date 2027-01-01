@@ -108,6 +108,28 @@ identify a runtime binding. A compiled row checks library creation and
 function lookup. `--probe-graphics` instead takes a generated PS5S draw and
 returns an 8 × 8 RGBA32Float readback. Neither operation retires a game frame.
 
+For a generated single-triangle draw, `gpu_replay DRAW.ps5s --probe-graphics-counter ADDRESS`
+allocates a fresh zeroed four-byte counter. Supply a decimal, aligned address
+outside all captured ranges. The direct s[0:3] descriptor must match it exactly
+with stride 4, one record and control `0x1014fac`. Only a single index-zero
+atomic add with constant moves, waits and color export is supported. GLC
+requires an immediate full VM wait. The completed output starts with the
+little-endian counter followed by the usual pixels. Atomic lane order is
+unspecified. The command never modifies the input file or guest memory.
+
+Two other generated modes use the same address and output convention.
+Both scissor the triangle to the single sample at (0, 7), so an uncovered
+sample leaves the fresh output zero. Only one unguarded store is allowed.
+The shader must establish zero coordinates with inline zero moves.
+
+* `--probe-graphics-buffer ADDRESS` accepts `BUFFER_STORE_FORMAT_X` with the
+  counter descriptor above and returns a single unsigned word.
+* `--probe-graphics-image ADDRESS` accepts full RGBA `IMAGE_STORE` to a
+  linear 1 × 1 RGBA8Unorm T# in s[0:7] with identity channels, one mip and
+  64-texel pitch. Reserve a disjoint 256-byte aligned row. Each source
+  channel must be exactly 0.0 or 1.0. Only the four RGBA bytes precede the
+  color readback.
+
 The separate [SPIR-V bridge](../../tools/anyps5/metal/execution.md) uses
 `PS5_ARCHIVE_SPIRV=ON`. With `spirv-as` available, `gpu.archive.ballot`
 exercises a generated vertex wave. `gpu.archive.readback` requires the
