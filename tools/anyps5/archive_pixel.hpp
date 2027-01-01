@@ -9,6 +9,10 @@
 #include "archive_pixel_nested_exec_pair.hpp"
 #include "archive_pixel_single_exec_pair.hpp"
 #include "archive_pixel_guarded_move.hpp"
+#include "archive_pixel_sibling_save.hpp"
+#include "archive_pixel_sibling_word.hpp"
+#include "archive_pixel_outer_vm_wait.hpp"
+#include "archive_pixel_post_sibling_word.hpp"
 #include "archive_pixel_cmpx_lt_restore.hpp"
 #include "archive_pixel_scc.hpp"
 #include "archive_pixel_saved_vote.hpp"
@@ -66,6 +70,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     PixelReadChoice choices;
     PixelNestedExecPair nested;
     PixelSingleExecPair single_pair;
+    PixelSiblingWord sibling_word;
+    PixelPostSiblingWord post_word;
     PixelCmpxLtRestore cmpx_lt;
     // Defer binding until VCCZ actually consumes this definition. SGPRs
     // can be recycled in between, so retain their compare-time provenance.
@@ -209,7 +215,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require(choices.waiting.size() == (pc == pair_compare.compare+136 ? 8 : 4));
         else if (!choices.waiting.empty() && !delayed && !filtered_mad &&
                  pc >= single_pair.drain && pc >= cmpx_lt.drain &&
-            i.op != O::SWaitcnt && i.op != O::SCbranchVccz) {
+                 pc >= sibling_word.drain && pc >= post_word.drain &&
+                 i.op != O::SWaitcnt && i.op != O::SCbranchVccz) {
             require((i.op == O::SAndB64 || i.op == O::VCmpLtF32) && pred.pair(i.destination));
             for (const auto& word : choices.waiting) require((word.dst & ~1u) != physical(i.destination));
         }
@@ -868,9 +875,13 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         for (unsigned n = 0; n < 4; ++n) sm.invalidate(region.local_reload+n);
                     // A full wait immediately after the restore drains both
                     // paths before any consumer can observe a local read.
-                    if (region.full_wait_after_restore) inputs.wait(0);
-                    else if (single_pair.drain && back_edges.empty() && !pending && choices.waiting.empty())
+                    if (region.full_wait_after_restore ||
+                        (!wqm && back_edges.empty() && !pending && choices.waiting.empty() &&
+                         pixel_outer_vm_wait(program,pc,pred,inputs))) inputs.wait(0);
+                    else if (single_pair.drain && back_edges.empty() && !pending && choices.waiting.empty()) {
                         pixel_guarded_move(program,pc,pred,inputs);
+                        pixel_sibling_save(program,pc,pred,inputs);
+                    }
                     if (pc == retained_end) retained_pair = region.restore;
                     pred.join(pc,inputs,body,require);
                     if (pc != image_restore) break;
@@ -952,6 +963,11 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 const auto& outer = pred.regions[pred.regions.size()-2];
                 region.outer_restore = outer.restore != pred.none && outer.target == i.branchTarget &&
                     target->rawWords[0] == (0xbefe0400u | outer.restore);
+            }
+            if (!alternate && !region.outer_restore && single_pair.drain && back_edges.empty() &&
+                !pending && choices.waiting.empty() && pixel_sibling_join(program,i,pred,inputs)) {
+                region.outer_restore = true;
+                post_word.remember(pred);
             }
             if (!alternate && !region.outer_restore) {
                 const auto end = exec_restore_pc(program,i.branchTarget,region.restore,require);
@@ -1145,7 +1161,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 comparison.reset();
             } else if (!loop && !outer && !row && !mask_loop && !pending && !coverage.empty &&
                        !vote_join && !retained_end && back_edges.empty() &&
-                       single_pair.issue(program,i,pred,sm,result,choices,body,require)) {
+                       (single_pair.issue(program,i,pred,sm,result,choices,body,require) ||
+                        (single_pair.drain && !wqm && inputs.issued == inputs.retired &&
+                         sibling_word.issue(program,i,pred,sm,result,choices,body,require)) ||
+                        post_word.issue(program,i,pred,sm,result,choices,inputs,body,require))) {
                 comparison.reset();
             } else if (pixel_scalar_read(program,i,pred,sm,result,args,require)) {
                 nested.commit(pc,result.reads.back(),pred,body,require);
