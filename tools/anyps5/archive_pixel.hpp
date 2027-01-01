@@ -134,6 +134,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     std::string retained_vcc;
     unsigned retained_compare = 0, retained_reg = 0, retained_end = 0, retained_pair = pred.none;
     unsigned complement_pc = 0;
+    const RdnaInstruction* retained_read = nullptr;
+    std::string arm_vote;
+    unsigned vote_join = 0;
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         uniform_prefix = uniform_prefix && pred.preserves_uniformity(i);
@@ -153,6 +156,18 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         if (pc < skip_until) {
             pc += 4*i.wordCount;
             continue;
+        }
+        // Only straight-line vector moves may separate the local comparison
+        // from its consumer. Never promote this proof to PixelMask::uniform.
+        if (i.op != O::VMovB32 && i.op != O::SCbranchVccz) arm_vote.clear();
+        if (pc < vote_join) {
+            // Literal scratch writes invalidate their pair and are forgotten
+            // at the join. SMEM must still pass the scalar issue check.
+            require(i.family == F::SMEM ||
+                    ((i.family == F::VOP1 || i.family == F::VOP2 || i.family == F::VOP3) &&
+                     i.destination.kind == K::VectorRegister) ||
+                    (i.op == O::SMovB32 && i.source0.kind == K::LiteralConstant &&
+                     i.destination.kind == K::VccLo));
         }
         // A filtered load can overlap lane-local MADs. Its destination is
         // invalid in ScalarMemory until the drain, so read() rejects a RAW.
@@ -873,6 +888,22 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require(i.family == F::SOPP && i.branchTarget > pc &&
                     FindInstructionAtProgramCounter(program,i.branchTarget));
             const bool vcc = i.op == O::SCbranchVccz || i.op == O::SCbranchVccnz;
+            if (i.op == O::SCbranchVccz && !arm_vote.empty()) {
+                // EXECZ bypasses the entire arm when empty. Otherwise every
+                // active lane (including helpers) sees the same loaded word,
+                // so its comparison selects the correct VGPR path. Outside
+                // the arm the outer join discards both paths' values.
+                require(pred.regions.size() == 1 && pred.regions.front().start == complement_pc &&
+                        i.branchTarget <= pred.regions.front().target && i.wordCount == 1 &&
+                        i.rawWords[0] >> 16 == 0xbf86 && !(i.rawWords[0] & 0x8000u) &&
+                        i.branchTarget == pc+4+4*(i.rawWords[0]&0xffffu) &&
+                        masks[106].bit == arm_vote && choices.waiting.empty() && !pending &&
+                        inputs.issued == inputs.retired);
+                vote_join = i.branchTarget;
+                pred.enter(arm_vote,pc,vote_join,pred.none,inputs,require);
+                arm_vote.clear();
+                break;
+            }
             require(!vcc || masks[106].uniform);
             auto condition = vcc ? masks[106].bit : pred.scc;
             require(!condition.empty());
@@ -966,6 +997,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                        pred.regions.size() == 1 && pred.regions.front().start == complement_pc &&
                        pred.activity() == PixelPredicates::Activity::unresolved) {
                 choices.retained(program,i,pred,sm,result,body,require);
+                retained_read = &i;
             } else if (pixel_scalar_read(program,i,pred,sm,result,args,require)) pending = true;
             break;
         case O::SWaitcnt:
@@ -1176,6 +1208,18 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 condition = "rdna_compare(" + a + ", " + b + ", " + std::to_string(i.opcodeId) + "u)";
             } else condition = Compare::integer(i.op,a,b);
             pred.write_pair(i.destination,{define("bool",condition),uniform},sm,require);
+            // retained() checked a covered x4 and an immediate LGKM drain.
+            // Require its very next instruction to compare one of those
+            // published words against inline zero, with no SDWA modifiers.
+            if (retained_read && pc == retained_read->programCounter+12 &&
+                i.op == O::VCmpGtF32 && i.destination.kind == K::VccLo &&
+                compare_mods && i.rawWords[0] == 0x7c0900f9u &&
+                i.rawWords[1] == (0x86860000u | i.source0.reg) &&
+                i.source0.kind == K::ScalarRegister && i.source0.reg >= retained_read->destination.reg &&
+                i.source0.reg-retained_read->destination.reg < 4 &&
+                i.source1.kind == K::IntegerInlineConstant && !i.source1.value &&
+                choices.waiting.empty() && !literals[i.source0.reg].empty())
+                arm_vote = masks[106].bit;
             if (pc < retained_end) retained_vcc = masks[106].bit;
             if (dst == 106) comparison.reset();
             if (uniform && i.destination.kind == K::VccLo && !request.memory.empty() &&
