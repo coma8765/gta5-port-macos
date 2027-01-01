@@ -426,6 +426,30 @@ int main() try {
     reject_at(guarded({add_shift,inputs_hi}),14);
     reject_at(guarded({0xbeeb0381,0x7d840a83,add_shift,inputs_hi}),16);
     reject_at(guarded({0xbe840381,load,offset,add_shift,inputs_hi ^ 107u ^ 4u}),17);
+    constexpr Word max5 = 0x200a0af9, max_flags = 0x06862680;
+    const auto clamped_max = guarded({max5,max_flags});
+    const auto max_src = translate(clamped_max);
+    if (!max_src.contains("r0 = as_type<uint>(saturate(fmax(as_type<float>(0u), as_type<float>(id))));") ||
+        !max_src.contains("7u & r0") ||
+        !translate(guarded({0x200a0a80})).contains("r0 = as_type<uint>(fmax(as_type<float>(0u), as_type<float>(id)));"))
+        throw std::runtime_error("incorrect maximum order, clamp or overlap");
+    if (!translate(guarded({max5,0x068626f0})).contains("saturate(fmax(as_type<float>(1056964608u), as_type<float>(id)))"))
+        throw std::runtime_error("lost inline half");
+    // Every high bit belongs to a selector, modifier, register bank or reserved field.
+    for (unsigned bit = 8; bit < 32; ++bit) reject(clamped_max,15,1u << bit);
+    reject(clamped_max,15,128u ^ 20u); // SGPR
+    reject(clamped_max,14,(5u ^ 30u) << 9); // missing VGPR
+    reject(clamped_max,14,0x3e000000); // minimum
+    for (Word bits : {0u,0x80000000u,0xbf800000u,0x3f000000u,0x40000000u,
+                      0xff800000u,0x7f800000u,0x7fc01234u}) {
+        const float y = std::bit_cast<float>(bits);
+        const float value = std::fmax(0.0f,y);
+        const float result = value <= 0 ? 0.0f : value > 1 ? 1.0f : value;
+        const Word expected = bits == 0x3f000000 ? bits :
+                              bits == 0x40000000 || bits == 0x7f800000 ? 0x3f800000 : 0;
+        if (std::bit_cast<Word>(result) != expected)
+            throw std::runtime_error("clamped maximum mismatch");
+    }
     constexpr Word floor5 = 0x7e0a4800; // v_floor_f32 v5, src
     struct FloorCase { Word bits, expected; };
     for (FloorCase t : {FloorCase{0,0}, {0x80000000,0x80000000},

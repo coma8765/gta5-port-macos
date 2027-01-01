@@ -209,6 +209,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         const bool move = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VMovB32;
         const bool log = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VLogF32;
         const bool rcp_abs = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VRcpF32;
+        const bool clamp_max = d.explicitSdwaDst && i.family == F::VOP2 && i.op == VMaxF32 &&
+                               d.clamp && (a.kind == K::IntegerInlineConstant || a.kind == K::FloatInlineConstant) &&
+                               b.kind == K::VectorRegister && (i.rawWords[1] & 0xffffff00u) == 0x06862600u;
         const bool neg_add = d.explicitSdwaDst && i.family == F::VOP2 && i.op == VAddF32 &&
                              a.negate && b.negate;
         const bool fp_sdwa = log || (d.explicitSdwaDst && i.family == F::VOP2 &&
@@ -218,7 +221,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const bool fp = mad || fp_sdwa || ((extrema || select) && !dest);
             check((!x.absolute || (!dest && (fp || rcp_abs || (src0 && abs_gt)))) &&
                   (!x.negate || (!dest && (fp || move || neg_add))) &&
-                  !x.negateHi && (!x.clamp || (dest && fp)) &&
+                  !x.negateHi && (!x.clamp || (dest && (fp || clamp_max))) &&
                   (!x.omod || (dest && fp_sdwa && x.omod <= 3)) &&
                   !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext &&
                   (x.sdwaSel == 6 || (src0 && move && x.sdwaSel < 6)));
@@ -247,7 +250,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             } else if (fp_sdwa) {
                 // Full DWORD sources and destination only, no ignored bits.
                 check(!d.sdwaDstUnused && !(i.rawWords[1] & (log ? 0xff400000u : 0x40400000u)));
-            } else check(i.family == F::VOP2 && (i.rawWords[1] & 0x7f7fff00u) == 0x06060600u);
+            } else check(clamp_max || (i.family == F::VOP2 && (i.rawWords[1] & 0x7f7fff00u) == 0x06060600u));
         }
         // Reject reserved modifier combinations ignored by the decoder too.
         if (i.family == F::VOP3) {
@@ -905,9 +908,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                        as_float(b) + "), " + as_float(c) + "))";
             } else if (i.family == F::VOP2 && (i.op == VMinF32 || i.op == VMaxF32)) {
                 const auto src = i.rawWords[0] & 511u;
-                check(src < 249 || src >= 255);
+                check(clamp_max || src < 249 || src >= 255);
                 const std::string fn = i.op == VMinF32 ? "fmin" : "fmax";
-                expr = "as_type<uint>(" + fn + "(" + as_float(a) + ", " + as_float(b) + "))";
+                expr = float_result(d,fn + "(" + as_float(a) + ", " + as_float(b) + ")");
             } else if (i.family == F::VOP2 && i.op == VSubrevF32) {
                 const auto src = i.rawWords[0] & 511u;
                 check(src < 249 || src >= 255);
