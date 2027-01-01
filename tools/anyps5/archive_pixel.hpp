@@ -339,9 +339,14 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             continue;
         }
         const bool mad = i.op == O::VMadF32 || i.op == O::VFmaF32;
-        const bool half_mad = i.op == O::VMadF32 && i.family == F::VOP3 &&
-                              i.destination.omod == 3 && !(i.rawWords[0] & 0xff00u) &&
-                              (i.rawWords[1] >> 27) == 3;
+        // OMOD follows the separate multiply and add. Accept plain half
+        // or double with NEG on SRC0 and SRC2 and three VGPR operands.
+        const bool scaled_mad = i.op == O::VMadF32 && i.family == F::VOP3 &&
+            !(i.rawWords[0] & 0xff00u) &&
+            ((i.destination.omod == 3 && (i.rawWords[1] >> 27) == 3) ||
+             (i.wordCount == 2 && i.destination.omod == 1 && (i.rawWords[1] >> 27) == (1u | (5u << 2)) &&
+              i.source0.kind == K::VectorRegister && i.source1.kind == K::VectorRegister &&
+              i.source2.kind == K::VectorRegister));
         const bool med3 = i.op == O::VMed3F32 && i.family == F::VOP3;
         const bool med_abs = med3 && i.wordCount == 2 && (i.rawWords[0] & 0xff00u) == 0x0200u &&
                              i.source0.kind == K::FloatInlineConstant &&
@@ -404,7 +409,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             i.source0.kind == K::VectorRegister && i.source0.dpp;
         const bool select_mods = i.op == O::VCndmaskB32 && i.family == F::VOP3;
         require(i.unsupportedReason.empty() && !i.clampResult &&
-                plain(i.destination,false,mods || med3,move_sdwa,mac64 || half_mad) &&
+                plain(i.destination,false,mods || med3,move_sdwa,mac64 || scaled_mad) &&
                 (permute || plain(i.source0,mods || i.op == O::VLdexpF32 || select_mods || compare_mods ||
                                    PixelAbsExec::encoding(i),false,move_sdwa)) &&
                 plain(i.source1,mods || select_mods || compare_mods || med_abs) &&
@@ -1499,10 +1504,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require(!(i.rawWords[0] & 0x7c00u) && !(i.rawWords[1] & 0x80000000u) &&
                         (unused == 0 || unused == 128));
             } else if (mad) {
-                // Only plain MAD may halve the completed sum. Keep FMA and
-                // combinations with ABS, NEG or CLAMP on the unscaled path.
                 require(i.family == F::VOP3 && !(i.rawWords[0] & 0x7800u) &&
-                        (half_mad || !(i.rawWords[1] & 0x18000000u)));
+                        (scaled_mad || !(i.rawWords[1] & 0x18000000u)));
             } else {
                 require(i.family == F::VOP2 && (sdwa || permute || src < 249 || src >= 255));
             }

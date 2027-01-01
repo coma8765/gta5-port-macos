@@ -1,6 +1,7 @@
 #include "archive_pixel.hpp"
 #include <bit>
 #include <cmath>
+#include <cfloat>
 #include <source_location>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
@@ -546,8 +547,60 @@ static void multiple_samples() {
     check(p.position && p.samples.size() == 2 && p.samples[0] == Sample{{-1,0},{0,0}} &&
           p.samples[1] == Sample{{-1,8},{0,0}} && p.source.contains("position.y") &&
           p.source.contains("image1.sample(state1") && p.source.contains("contract(off)"));
+    // A pending image sample supersedes even a previously initialized v9.
+    std::vector<uint32_t> overlap(std::begin(code),std::end(code));
+    overlap.insert(overlap.begin()+7,0x7e1202f2);
+    overlap.insert(overlap.begin()+11,{0xd541000a,264u | (262u << 9) | (265u << 18) | (21u << 27)});
+    reject(overlap,4);
+    overlap[10] = 0xbf8c3f70;
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(overlap),4).samples.size() == 2);
     code[10] = 0x7e140309; // v9 remains pending
     reject(code,4);
+}
+
+static void doubled_mad() {
+    constexpr uint32_t regs = 256u | (257u << 9) | (258u << 18);
+    constexpr uint32_t args = regs | (1u << 27) | (5u << 29);
+    uint32_t code[]{0x7e0002ff,0,0x7e0202ff,0,0x7e0402ff,0,
+                    0xd5410002,args,0xf800180f,0x02020202,0xbf810000};
+    // Exact binary32 results, including a product rounding to one before
+    // cancellation, and a cancellation that would overflow if scaled early.
+    struct Case { float a,b,c,result; };
+    for (Case t : {Case{.75f,-.5f,.125f,.5f}, Case{0,1,0,-0.f}, Case{-0.f,1,-0.f,0},
+                   Case{0x1.000002p0f,0x1.fffffep-1f,-1,0},
+                   Case{FLT_MAX,1,-FLT_MAX,0}, Case{FLT_MAX,1,0,-INFINITY},
+                   Case{-INFINITY,1,1,INFINITY}, Case{INFINITY,0,0,NAN}, Case{1,2,NAN,NAN}}) {
+        code[1] = std::bit_cast<uint32_t>(t.a);
+        code[3] = std::bit_cast<uint32_t>(t.b);
+        code[5] = std::bit_cast<uint32_t>(t.c);
+        const auto program = RdnaInstructionDecoder{}.Decode(code);
+        const auto* mad = FindInstructionAtProgramCounter(program,24);
+        check(mad && mad->destination.reg == 2 && mad->destination.omod == 1);
+        auto read = [&](const RdnaOperand& src) {
+            check(src.reg < 3 && !src.absolute);
+            float x = std::bit_cast<float>(code[2*src.reg+1]);
+            return src.negate ? -x : x;
+        };
+        volatile float product = read(mad->source0) * read(mad->source1);
+        const float actual = std::ldexp(product + read(mad->source2),mad->destination.omod);
+        check(std::isnan(t.result) ? std::isnan(actual) :
+              std::bit_cast<uint32_t>(actual) == std::bit_cast<uint32_t>(t.result));
+        check(pixel_msl(program,9).source.contains(
+            "r24 = as_type<uint>((-as_type<float>(r0) * as_type<float>(r8) + -as_type<float>(r16)) * 2.0f);"));
+    }
+    for (unsigned neg = 0; neg < 8; ++neg) if (neg != 5) {
+        code[7] = regs | (1u << 27) | (neg << 29);
+        reject(code,9);
+    }
+    for (auto bad : {args ^ (3u << 27), args ^ (2u << 27), args ^ (1u << 7)}) {
+        code[7] = bad; // quadruple, half with NEG, undefined v128
+        reject(code,9);
+    }
+    code[7] = args;
+    for (auto bad : {0xd5410102u,0xd5410802u,0xd5418002u,0xd54b0002u}) {
+        code[6] = bad; // ABS, OP_SEL, CLAMP, fused
+        reject(code,9);
+    }
 }
 
 static void arithmetic() {
@@ -1021,6 +1074,18 @@ static void carried_intersection() {
         code[index] = word;
         reject(code,9);
     }
+    // The vector MAD may overlap the nested read, but cannot retire it.
+    code = nested_read;
+    ++code[35];
+    ++code[44];
+    code[49] = 0xd5410002;
+    code.insert(code.begin()+50,256u | (257u << 9) | (258u << 18) | (21u << 27));
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).reads.size() == 1);
+    code[51] = 0xbf8cc17f;
+    reject(code,9);
+    code[51] = 0xbf8cc07f;
+    code[50] = (code[50] & ~511u) | 48u;
+    reject(code,9);
     code = nested_read;
     code.insert(code.begin()+57,0x7e000230); // after outer EXEC restoration
     reject(code,9);
@@ -1789,6 +1854,7 @@ int main() {
     pixel_predicates();
     quad_and_volume();
     scaled_arithmetic();
+    doubled_mad();
     float_forms();
     min3_negation();
     arithmetic();
