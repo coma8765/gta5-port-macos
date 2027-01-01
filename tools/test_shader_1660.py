@@ -115,7 +115,7 @@ def fixtures():
         "predicated-load": program(cmp_vcc + save + [0xBF880003] + load + [LOAD_WAIT] + restore),
         "unproven-restore": program(cmp_vcc + [0xBEFE046A]),
         "wrong-branch": program(cmp_vcc + save + [0xBF880002] + write + restore),
-        "partial-lanes": program(cmp_vcc + save + [0x7E020281] + restore),
+        "partial-lanes": program(cmp_vcc + save + [0x7E020281] + restore + [0x7E0A0301]),
         "unrestored": program(cmp_vcc + save + write),
         "unbound-pair": program([sop(0x8F800000, 0, 8, 129)]),
         "incomplete-pair": program([mov(24, 129), sop(0x8F800000, 0, 24, 129)]),

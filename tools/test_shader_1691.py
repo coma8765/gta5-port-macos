@@ -54,10 +54,15 @@ def cases():
     init = [ZERO | n << 17 for n in range(4)]
     for name, before, body, expected in [
             ('mask', init, [*FORMAT, VM], []),
-            ('old-lane', init[:-1], [*FORMAT, VM], 'BufferLoadFormatXyzw'),
+            ('arm-local', init[:-1], [*FORMAT, VM], []),
+            ('old-lane', init[:-1], [*FORMAT, VM], 'VMovB32'),
             ('pending', init, [*FORMAT, COPY, VM], 'VMovB32')]:
         region = [0x7D840000 | 5 << 9 | 130, save(22, VCC), 0xBF880000 | len(body),
                   *body, restore(22)]
+        if name == 'old-lane':
+            # v3 lacks a reaching definition on the skipped path. Reading
+            # it after the join must fail even though the arm can use it.
+            region.append(COPY | 3)
         yield 'primitive-' + name, [*NGG, *XY, *before, *region], expected
 
 

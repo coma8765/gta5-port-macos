@@ -3,7 +3,7 @@ import re
 import subprocess
 import unittest
 
-from test_shader_1662 import sop2
+from test_shader_1662 import restore, select, sop2
 from test_shader_1666 import ZERO, read, scalar, vector, vop3, write
 import test_shader_1667 as pixel
 
@@ -14,6 +14,18 @@ def mac(dst, scale):
 
 
 def arithmetic():
+    for x, y in ((0, 0), (0xffffffff, 1), (0x80000000, 0x7fffffff), (0, 0xffffffff)):
+        inputs = (*vector(0, x), *vector(1, y))
+        yield (*inputs, 0x28000300), max(x, y)
+        yield (*inputs, 0x26000300), min(x, y)
+        yield (*inputs, 0x24000300), max(x ^ 0x80000000, y ^ 0x80000000) ^ 0x80000000
+        yield (*inputs, *vop3(0x36d, 0, 256, 257, 129)), (x + y + 1) & 0xffffffff
+        yield (*inputs, *vop3(0x371, 0, 256, 257, 130)), (x & y) | 2
+        yield (*inputs, *vop3(0x36f, 0, 256, 257, 130)), ((x << (y & 31)) | 2) & 0xffffffff
+        yield (*scalar(6, x), *scalar(7, y), sop2(16, 8, 6, 7), 0x7e000208), x | y
+    for src, bit in [(128, 1), (126, 0)]:
+        yield (sop2(27, 24, src, 128), *select(24)), bit
+        yield (ZERO, 0xbe8c3700 | src, 0x7e000281, restore(12), 0x7e000300), bit
     for r in (4, 28):
         for count, expected in ((32, 0x80000001), (33, 0xc0000000), (63, 0xffffffff)):
             yield (*scalar(r, 0x80000001), sop2(0x22, r, r, 128+count), 0x7e000200 | r), expected
@@ -39,6 +51,8 @@ class PixelOperands(unittest.TestCase):
         # Constant-evaluate the actual emitted expressions, without a device.
         source = """#include <bit>
 using uint = unsigned;
+template<class T> constexpr T max(T a, T b) { return a > b ? a : b; }
+template<class T> constexpr T min(T a, T b) { return a < b ? a : b; }
 template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
 """
         for words, expected in arithmetic():
@@ -47,6 +61,41 @@ template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x)
                              stage, re.S)
             self.assertIsNotNone(body)
             source += f"static_assert([] {{\n{body[1]}return {body[2]};}}() == {expected}u);\n"
+        subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
+                       input=source, text=True, check=True)
+
+    def test_half_and_cube_bits(self):
+        source = "using uint = unsigned;\n"
+        prefix = [*vector(4, 0), *vector(5, 0), *vector(6, 0)]
+        code = [*prefix, 0x7e001704, *vop3(0x147, 0, 260, 261, 262), pixel.FULL, 0]
+        stage = self.probe(code)
+        self.assertIn("rdna_half_low(r0, false)", stage)
+        self.assertIn("rdna_cube(r0, r8, r16, 3u)", stage)
+        for mode, flush in [(0, "true"), (0x40, "false")]:
+            text = self.probe(code, {**pixel.state(9), 0x2c0a: mode << 12})
+            self.assertIn(f"rdna_half_low(r0, {flush})", text)
+        self.probe(code, {**pixel.state(9), 0x2c0a: 1 << 12}, reject="VCubemaF32")
+        helpers = re.findall(r"inline (?:bool|uint) rdna_(?:half|cube).*?\n\}", stage, re.S)
+        self.assertEqual(len(helpers), 4)
+        source += "\n".join(helpers).replace("inline ", "constexpr ") + "\n"
+        for bits, expected in ((0, 0), (0x8000, 0x80000000), (1, 0x33800000),
+                               (0x03ff, 0x387fc000), (0x0400, 0x38800000),
+                               (0xdead3c00, 0x3f800000), (0x7bff, 0x477fe000),
+                               (0xfc00, 0xff800000), (0x7c01, 0x7fc02000)):
+            source += f"static_assert(rdna_half_low({bits}u, false) == {expected}u);\n"
+        source += "static_assert(rdna_half_low(0x8001u, true) == 0x80000000u);\n"
+        # Axis ties use Z, Y, X. Check all four outputs on each face.
+        for xyz, values in [
+                ((3, 2, 1), (0, -1, -2, 6)), ((-3, 2, 1), (1, 1, -2, -6)),
+                ((2, 2, 1), (2, 2, 1, 4)), ((2, -2, 1), (3, 2, -1, -4)),
+                ((2, 2, 2), (4, 2, -2, 4)), ((2, 2, -2), (5, -2, -2, -4))]:
+            args = ", ".join(f"__builtin_bit_cast(uint, {n}.0f)" for n in xyz)
+            for op, expected in enumerate(values):
+                source += f"static_assert(rdna_cube({args}, {op}) == __builtin_bit_cast(uint, {expected}.0f));\n"
+        source += """static_assert(rdna_cube(0u, 0u, 0x80000001u, 3) == 0u);
+static_assert(rdna_cube(0x7f800001u, 1u, 2u, 3) == 0x7fc00001u);
+static_assert(rdna_cube(0xff7fffffu, 0u, 0u, 3) == 0xff800000u);
+"""
         subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
                        input=source, text=True, check=True)
 

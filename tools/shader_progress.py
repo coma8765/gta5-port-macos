@@ -104,8 +104,9 @@ def contexts(steps):
         if any(r in pending for r in s.reads):
             hints.append('mixed_vm_wait' if kind == 'mixed' else 'pending_vm_read')
         if s.family in ('MIMG', 'MUBUF', 'MTBUF') and s.writes:
-            current = ('buffer' if s.family != 'MIMG' else
-                       'image' if s.op.startswith('ImageLoad') else 'sample')
+            # Match the probe's partial-wait rule. MIMG sample and load
+            # share retirement order. A buffer/image mix needs a drain.
+            current = 'image' if s.family == 'MIMG' else 'buffer'
             if issued == retired:
                 kind = current
             elif kind != current:

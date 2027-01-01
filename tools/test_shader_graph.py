@@ -170,6 +170,43 @@ def run(probe):
         vertex('mad24-high', [0x7E0A02FF, factor, 0x7E1002FF, addend, *vop3(0xD5430005, 261, 261, 264)],
                contains=[f'{factor}u', f'{addend}u', '(r0 & 0xffffffu) * (r0 & 0xffffffu) + r1'])
 
+    vertex('exp2', [0x7E0A4B05], contains=['exp2(as_type<float>(id))'])
+    vertex('fract', [0x7E0A02FF, 0xBF000000, 0x7E0A4105],
+           contains=['!isfinite(', 'floor(', '0x3f7fffffu'])
+    vertex('fract-neg-zero', [0x7E0A02FF, 0x80000000, 0x7E0A4105], contains=['2147483648u', 'fmin('])
+    vertex('exp2-positive', [0x7E0A4AF2], contains=['exp2('])
+    vertex('exp2-pending', xy + [0x7E0A4B05], 'VExpF32')
+    vertex('exp2-undefined', [0x7E0A4B09], 'VExpF32')
+    vertex('fract-sdwa', [0x7E0A40F9, 0x00260605], 'VFractF32')
+    for op in (0xE0042000, 0xE0082000):
+        words = [op, 0x80030505]
+        start = [*primitive_arm[:2], 0xBF880003]
+        vertex('aliased-guard', start + words + [vm, restore(24)], contains=['&& id <', '? word', ': id'])
+        vertex('local-register', start + words + [vm, restore(24), 0x7E0A0306], 'VMovB32')
+        vertex('partial-wait', start + words + [vm | 1, restore(24)], 'Exp')
+        vertex('masked-early', start + words + [0x7E0A0306, restore(24)], 'VMovB32')
+    pixel('max-pending', [*coords, *sample, 0x28001108], 'VMaxU32')
+    pixel('max-sdwa', [0x7E000280, 0x280000F9, 0x06060500], 'VMaxU32')
+    pixel('scc-or', [0xBF068081, sop2(16, 8, 129, 253), 0x7E000208], contains=['1u | ('])
+    pixel('scc-undefined', [sop2(16, 8, 129, 253), 0x7E000208], 'SOrB32')
+    pixel('save-complement', [0x7E000280, varying, 0xBE8C376A, 0x7E000281, restore(12)],
+          contains=['!p4 ? '])
+    pixel('save-undefined', [0xBE8C376A, 0x7E000281, restore(12)], 'SAndn1SaveexecB64')
+
+    pixel('broadcast', [0x7E0C0281, 0x7E120506, 0x7E000209], contains=['uint r8 = r0;'])
+    pixel('broadcast-scalar', [0x7E0C0201, 0x7E120506, 0x7E000209], contains=['user_data[1]'])
+    pixel('varying', [0x7E120502], 'VReadfirstlaneB32')
+    pixel('empty', [0x7E0C0281, save(12, 128), 0x7E120506], 'VReadfirstlaneB32')
+    pixel('stale-broadcast', [0x7E0C0281, 0x7E0C0302, 0x7E120506], 'VReadfirstlaneB32')
+    pixel('pending-lane', [*coords, *sample, 0x7E120508], 'VReadfirstlaneB32')
+    pixel('half-undefined', [0x7E001729], 'VCvtF32F16')
+    pixel('half-sdwa', [0x7E0016F9, 0x00060602], 'VCvtF32F16')
+    pixel('cube-undefined', vop3(0xD5470000), 'VCubemaF32')
+    pixel('nor-undefined', [sop2(27, 24, VCC, 128)], 'SNorB64')
+    pixel('min-undefined', [0x26000880], 'VMinU32')
+    pixel('max-undefined', [0x24000880], 'VMaxI32')
+    pixel('and-or-pending', [*coords, *sample, *vop3(0xD7710000, 264, 128, 128)], 'VAndOrB32')
+    pixel('shift-or-undefined', vop3(0xD76F0000), 'VLshlOrB32')
     vertex('reverse', [0x0A0A1105], contains=['as_type<float>(inst) - as_type<float>(id)'])
     vertex('madak', [0x420A1105, 0x3F800000], contains=['float p0 =', 'p0 + as_type<float>(1065353216u)'])
     vertex('fmaak', [0x5A0A1105, 0x3F800000], contains=['fma('])

@@ -21,6 +21,7 @@ struct PixelRequest {
     std::array<unsigned,32> routes{}, vertex_masks{};
     unsigned attributes{}, input_enable{}, input_address{};
     bool linked{}, verified_draw{};
+    std::optional<unsigned> float_mode; // SPI_SHADER_PGM_RSRC1_PS
     unsigned wave_size{}; // zero until this draw supplies SPI_PS_IN_CONTROL
 };
 
@@ -28,6 +29,7 @@ inline PixelRequest pixel_request(auto get, const std::array<unsigned,32>& verte
                                   bool fixed_float_target = false) {
     PixelRequest r;
     r.formats = get(0xa1c5);
+    if (const auto rsrc = get(0x2c0a)) r.float_mode = (*rsrc >> 12) & 255u;
     r.shader_mask = get(0xa08f);
     r.target_mask = get(0xa08e);
     if (!r.formats || r.shader_mask.has_value() != r.target_mask.has_value())
