@@ -74,6 +74,27 @@ def positive():
         yield f"uint-{x}", (*vector(1, x), 0x7E000F01), expected
     yield "uint-abs", (*vector(1, 0xbfc00000), 0x7E000EF9, 0x00260601), 1
     yield "mixed-mul", (*scalar(4, 0x40000000), *vector(1, 0xbfc00000), 0x10000204), 0xc0400000
+    # Alias the first input. Halve the entire sum after separate rounding.
+    mad, sources = vop3(0x141, 0, 256, 257, 258)
+    for x, y, z, expected in [
+        (0xbfc00000, 0x40000000, 0x3f000000, 0xbfa00000),  # (-1.5*2+.5)/2
+        (0x3f000000, 0x3f000000, 0x3f000000, 0x3ec00000),
+        (0x3f800001, 0x3f7ffffe, 0xbf800000, 0),
+    ]:
+        inputs = (*vector(0, x), *vector(1, y), *vector(2, z))
+        yield f"mad-half-{x}", (*inputs, mad, sources | 3 << 27), expected
+    med, sources = vop3(0x157, 0, 257, 258, 256)
+    for name, x, y, z, expected in [
+        ("negative", -2, -1, 1, 0), ("zero", -1, 0, 1, 0),
+        ("fraction", 2, .25, -1, .25), ("one", 1, 2, 0, 1),
+        ("above", 3, 2, -1, 1), ("nan", float("nan"), .75, .25, .25),
+        ("two-nan", float("nan"), 2, float("nan"), 1),
+        ("all-nan", float("nan"), float("nan"), float("nan"), 0),
+    ]:
+        a, b, c, bits = struct.unpack("<4I", struct.pack("<4f", x, y, z, expected))
+        inputs = (*vector(1, a), *vector(2, b), *vector(0, c))
+        yield f"med-clamp-{name}", (*inputs, med | 0x8000, sources), bits
+    yield "med-plain", (*vector(0, 0x40000000), *vop3(0x157, 0, 256, 256, 256)), 0x40000000
     # (1+2^-23)*(1-2^-23)-1 distinguishes two roundings from a fused operation.
     args = (*vector(4, 0x3f800001), *scalar(5, 0x3f7ffffe), *scalar(6, 0xbf800000))
     yield "mixed-mad", (*args, *vop3(0x141, 0, 260, 5, 6)), 0
@@ -117,6 +138,15 @@ def negative():
     yield "stale-lane", (*write(1), *vector(8, 0)), read(1)
     yield "stale-mask", (ZERO, 0x7C0600F0, 0x816B8181), (0x02020080,)
     yield "scc", (0x81048181,), (0xBE8503FD,)
+    for name, op, flags, mods in [
+        ("mad-double", 0x141, 0, 1), ("mad-quad", 0x141, 0, 2),
+        ("mad-half-clamp", 0x141, 0x8000, 3), ("mad-half-neg", 0x141, 0, 7),
+        ("mad-half-abs", 0x141, 0x100, 3), ("fma-half", 0x14b, 0, 3),
+        ("med-scale", 0x157, 0x8000, 3), ("med-neg", 0x157, 0x8000, 4),
+        ("med-abs", 0x157, 0x8100, 0),
+    ]:
+        word, sources = vop3(op, 0, 256, 256, 256)
+        yield name, (ZERO,), (word | flags, sources | mods << 27)
     yield "mov-clamp", (ZERO,), (0x7E0002F9, 0x00062600)
     yield "mov-scale", (ZERO,), (0x7E0002F9, 0x00064600)
     yield "mov-reserved", (ZERO,), (0x7E0002F9, 0x00460600)
@@ -155,13 +185,18 @@ constexpr float ceil(float x) {
 }
 constexpr float floor(float x) { return int(x) - float(x < int(x)); }
 constexpr float fmin(float x, float y) { return x < y ? x : y; }
-constexpr float saturate(float x) { return x < 0 ? 0 : fmin(x, 1); }
+constexpr float saturate(float x) { return x > 0 ? fmin(x, 1) : 0; }
 constexpr float rsqrt(float x) {
     double root = 1;
     for (int n = 0; n < 12; ++n) root = (root + x / root) * 0.5;
     return float(1 / root);
 }
 """
+    # Check the emitted median helper itself, including its NaN handling.
+    helper = re.search(r"inline uint med3_key.*?inline uint med3_bits.*?\n}", stages["med-plain"], re.S)
+    if not helper:
+        raise AssertionError("missing median helper")
+    header += helper[0].replace("inline uint", "constexpr uint") + "\n"
     for name, _, bits in positive():
         stage = stages[name]
         body = re.search(r"    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((r\d+),", stage, re.S)
