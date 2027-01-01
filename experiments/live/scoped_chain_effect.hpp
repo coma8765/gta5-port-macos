@@ -6,7 +6,8 @@
 namespace ps5::runtime::live_profile {
 inline void stage_chain_effect(const std::map<uint32_t,uint32_t>& cx,
         const ChainDraw& draw, std::span<const uint8_t> vs, std::span<const uint8_t> ps,
-        auto&& input, gpu::TiledSurface surface, auto&& writable, const ScopedWriteSet* journal) {
+        auto&& input, gpu::TiledSurface surface, auto&& writable, const ScopedWriteSet* journal,
+        const auto& chain) {
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("unsupported_scoped_chain_effect");
     };
@@ -24,7 +25,7 @@ inline void stage_chain_effect(const std::map<uint32_t,uint32_t>& cx,
             (barycentrics == 2 || barycentrics == 0x20) &&
             c(0x1b4) == barycentrics && c(0x1c2) == 1);
     const auto pointer = draw.pixel[0] | (uint64_t(draw.pixel[1]) << 32);
-    const auto pixel = scoped_detail::decode_effect_pixel(ps,pointer,input);
+    auto pixel = scoped_detail::decode_effect_pixel(ps,pointer,input);
     // The effect decoder consumes four channels from input zero and
     // optionally two from input one. PARAM0 exports RGBA, PARAM1 exports XY.
     require(draw.input_count && draw.interpolants[0] == 0);
@@ -63,7 +64,26 @@ inline void stage_chain_effect(const std::map<uint32_t,uint32_t>& cx,
     // Share its checked view across the list, preserving draw order for blending.
     decltype(input(uint64_t{},size_t{})) texture{};
     uint64_t address{};
+    // Same single-level, pipe-aligned DCC fields as the checked 32-bpp
+    // T# layout. Normalize the local descriptor only after proving that
+    // both planes belong to the earlier expanded RGBA8 attachment.
+    std::span<const uint8_t> expanded;
+    if (pixel.textured && (pixel.image[6] || pixel.image[7])) {
+        auto plain = pixel.image;
+        require((plain[6] & 0xffffff) == 0x6b0000);
+        const auto keys = (uint64_t(plain[7]) << 16) | (uint64_t(plain[6] >> 24) << 8);
+        plain[6] = plain[7] = 0;
+        const auto source = gpu::tiled_image_geometry(plain);
+        expanded = chain.expanded_texture(surface,source,keys);
+        require(expanded.size() == source.size);
+        address = source.address;
+        pixel.image = plain;
+    }
     auto sample = [&](uint64_t at, size_t n) -> std::span<const uint8_t> {
+        if (!expanded.empty()) {
+            require(at == address && n == expanded.size());
+            return expanded;
+        }
         if (texture.empty()) {
             texture = input(at,n);
             address = at;

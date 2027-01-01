@@ -200,6 +200,20 @@ struct ScopedChainState {
         }
         return guest(at, n);
     }
+    // Only the current segment owns these expanded bytes. A plain read
+    // must never reinterpret compressed memory or an unrelated key plane.
+    std::span<const uint8_t> expanded_texture(gpu::TiledSurface target,
+                                               gpu::TiledSurface source, uint64_t keys) const {
+        const auto layout = gpu::rgba8_dcc_layout(source.address,keys,source.width,source.height);
+        for (auto [at,n] : {layout.color,layout.keys})
+            if (at < target.address+target.size && target.address < at+n)
+                throw std::runtime_error("scoped_chain_input_alias");
+        const auto it = images.find(source.address);
+        if (it == images.end() || it->second.surface != source || it->second.dcc_keys != keys ||
+            it->second.pixels.size() != source.size || it->second.deferred)
+            throw std::runtime_error("missing_scoped_chain_dcc_producer");
+        return it->second.pixels;
+    }
     void stage(ScopedWriteSet& journal) {
         for (auto& [address,image] : images) {
             image.materialize();
@@ -424,7 +438,7 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     };
     if (draw.rectangle) {
         stage_chain_effect(cx, draw, vs, ps, read, surface,
-            [&](bool clear) { return image.writable(clear); }, &journal);
+            [&](bool clear) { return image.writable(clear); }, &journal, state);
     } else {
         // validate_scoped_triangle proves all vertices are in the depth
         // interval, so enabling depth clamp cannot change coverage.
