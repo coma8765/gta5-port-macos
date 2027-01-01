@@ -280,6 +280,34 @@ def run(probe):
     guarded_kill('kill-twice', 'SAndn2B64', suffix=[sop2(21, 24, 24, VCC), 0xBF840004])
     guarded_kill('kill-scc', 'SCbranchScc0', suffix=[0xBF840000])
 
+    # The branch sees a uniform VCC, the update a different, varying VCC.
+    def bypass_kill(name, *args, vote=test, body=(varying,), delta=0, exit_delta=0,
+                    live=END, tail=disabled, **kwargs):
+        branch = 0xBF860000 | (len(body) + 2 + delta)
+        words = [zero, convert, vote, saved[0], branch, *body, saved[-1]]
+        check(probe, name, [*words, 0xBF840004 + exit_delta, restore(24), *live, *tail],
+              *args, **kwargs)
+
+    bypass_kill('vote-kill', contains=['bool p24 = !(p8 && p20);', 'if (!p24) discard_fragment();'])
+    bypass_kill('vote-alias', body=(), contains=['bool p20 = !(p8 && p8);'])
+    null = [0xF8001890, 0, 0xBF810000]
+    bypass_kill('vote-null', 'Exp', live=null, tail=[disabled[0], *null])
+    bypass_kill('vote-null-mismatch', 'SAndn2B64', tail=[disabled[0], *null])
+    bypass_kill('vote-lane', 'SCbranchVccz', vote=varying)
+    bypass_kill('vote-target', 'SAndn2B64', delta=1)
+    bypass_kill('vote-exit', 'SAndn2B64', exit_delta=1)
+    bypass_kill('vote-read', 'SLoadDwordx4', body=(*read, varying))
+    for half in (0, 1):
+        bypass_kill('vote-stale', 'SAndn2B64', body=(varying, mov(VCC + half, 128)))
+        bypass_kill('vote-save', 'SMovB32', body=(mov(24 + half, 128), varying))
+    for entry in range(16):
+        for vote_taken in (False, True):
+            for rejected in range(16):
+                expected = entry if not vote_taken else entry & ~rejected
+                kept = sum(bit for bit in (1, 2, 4, 8)
+                           if entry & bit and not (vote_taken and rejected & bit))
+                assert kept == expected
+
     # A shared target must restore the enclosing pair exactly. A bypassed
     # inner save can be overwritten, but the live outer save is protected.
     nested = [*arm, 0xBF880004, save(14, VCC), 0xBF880002, 0x7E000281]
