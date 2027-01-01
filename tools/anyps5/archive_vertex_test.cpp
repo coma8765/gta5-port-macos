@@ -5128,6 +5128,73 @@ int main() try {
                 if (!std::string_view(e.what()).contains("at byte 120 ")) throw;
             }
         }
+        // A retired descriptor is not a binding for its child. Supply
+        // eight mandatory words at byte 64 and borrow the last four.
+        constexpr Word child = 0xf42c0806, payload = 0xf4280402, use16 = 0x7e0a0210;
+        auto uncovered = four;
+        uncovered[23] += 3;
+        uncovered.insert(uncovered.begin()+32,{payload,offset | 80,wait});
+        uncovered[35] = use16;
+        reject_at(uncovered,32);
+        auto covered = uncovered;
+        covered.insert(covered.begin()+17,{child,offset | 64,wait});
+        for (Word wave : {32u,64u}) for (Word j = 0; j < 4; ++j) {
+            auto code = covered;
+            code[23] = (lane3 & ~255u) | (128 + wave - 1);
+            code[38] = use16+j;
+            const auto result = decode(code);
+            const auto condition = "(!(" + std::to_string(wave-1) + "u == id))";
+            if (result.reads.size() != 2 || result.reads[1].parent != 0 ||
+                result.reads[1].offset != 64 || result.reads[1].bytes != 32 ||
+                !result.source.contains(condition + " ? b1[" + std::to_string(4+j) + "] : 0u;") ||
+                !result.source.contains("uint r8 = r" + std::to_string(4+j) + ";") ||
+                !result.source.contains(condition + " ? r8 : id;"))
+                throw std::runtime_error("incorrect inverted scalar payload");
+            auto early = code;
+            std::swap(early[37],early[38]);
+            reject_at(early,37);
+            auto escape = code;
+            escape.insert(escape.begin()+40,use16+j);
+            reject_at(escape,40);
+            code[23] = empty;
+            code[24] = select_exec;
+            if (!translate(code).contains("(true) ? r8 : id;"))
+                throw std::runtime_error("lost active payload");
+        }
+        auto skipped = uncovered;
+        skipped[20] = full;
+        skipped[21] = select_exec;
+        if (decode(skipped).reads.size() != 1)
+            throw std::runtime_error("skipped payload acquired a binding");
+        for (Word dst : {0u,4u,8u,20u,24u}) {
+            auto alias = covered;
+            alias[35] = 0xf4280002 | dst << 6;
+            reject_at(alias,35);
+        }
+        reject(covered,39,2); // wrong restore
+        for (Word change : {1u,4u,32u,1u << 25}) {
+            auto bad = covered;
+            bad[36] ^= change;
+            reject_at(bad,35);
+        }
+        // Equal offsets through a different parent do not authorize reuse.
+        auto other_parent = covered;
+        other_parent.insert(other_parent.begin()+17,{prior,offset | 48,wait});
+        reject_at(other_parent,38);
+        auto common = covered;
+        common.insert(common.begin()+39,{prior,at});
+        common.insert(common.begin()+42,wait);
+        if (decode(common).reads.size() != 3)
+            throw std::runtime_error("lost common load before restore");
+        auto payload_no_wait = covered;
+        payload_no_wait[37] = payload_no_wait[38] = set5;
+        reject_at(payload_no_wait,39);
+        auto stale = covered;
+        stale[35] ^= 4;
+        reject_at(stale,35);
+        auto pending_descriptor = covered;
+        pending_descriptor[34] = set5;
+        reject_at(pending_descriptor,35);
         for (Word consumer : {use2,use3,use10,use11,use,use+1,use+2,use+3}) {
             auto escape = four;
             escape.insert(escape.begin()+34,consumer);

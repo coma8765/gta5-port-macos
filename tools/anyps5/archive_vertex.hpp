@@ -314,7 +314,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     struct Prefix { unsigned slot, end, load_pc; };
     std::optional<Prefix> required_prefix;
     struct GuardedQuad {
-        unsigned dst, slot, first_word, base;
+        unsigned dst, slot, first_word, base, descriptor_read;
+        std::optional<unsigned> payload_dst{};
         std::optional<unsigned> literal_dst{}, inline_dst{}, movk_dst{}, bfm_dst{};
         unsigned literal_end{};
         bool waiting = true;
@@ -493,7 +494,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             if (g.quad->inline_dst) save(*g.quad->inline_dst,{});
             if (g.quad->movk_dst) save(*g.quad->movk_dst,{});
             if (g.quad->bfm_dst) save(*g.quad->bfm_dst,{});
-            for (unsigned j = 0; j < 4; ++j) save(g.quad->dst+j,{});
+            for (unsigned j = 0; j < 4; ++j) {
+                save(g.quad->dst+j,{});
+                if (g.quad->payload_dst) save(*g.quad->payload_dst+j,{});
+            }
         }
         if (g.reload) {
             check(!g.reload->waiting);
@@ -742,6 +746,12 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             if (arm.inverted_save && arm.target && pc != arm.target) {
                 guarded_quad = i.op == SLoadDwordx4 && guards.size() == 1 && !arm.quad &&
                     !partition && !required_prefix && !pending && vm.issued == vm.retired;
+                if (arm.quad && i.op == SBufferLoadDwordx4) {
+                    const auto& q = *arm.quad;
+                    check(guards.size() == 1 && !pending && !partition && !required_prefix &&
+                          vm.issued == vm.retired && q.bfm_dst && !q.waiting && !q.payload_dst);
+                    guarded_quad = true;
+                }
                 if (arm.quad && (i.op == SMovB32 || i.op == SMovkI32 || i.op == SBfmB32)) {
                     auto& q = *arm.quad;
                     const unsigned dst = d.reg;
@@ -895,7 +905,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 if (i.op == SWaitcnt)
                     check(arm.quad->waiting && i.wordCount == 1 &&
                           (i.rawWords[0] == 0xbf8cc07fu || i.rawWords[0] == 0xbf8c0070u));
-                else check(quad_write || pc == arm.target || (d.kind == K::VectorRegister &&
+                else check(guarded_quad || quad_write || pc == arm.target || (d.kind == K::VectorRegister &&
                     (i.op == VMovB32 || i.op == VMulF32 || i.op == VMacF32 || mad)));
             }
             guarded_quad |= i.op == SBufferLoadDwordx4 && !scalar_arm && guards.size() == 1 &&
@@ -1824,6 +1834,39 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             if (guarded_quad) {
                 auto& arm = guards.back();
+                if (arm.quad) {
+                    auto& q = *arm.quad;
+                    const unsigned dst = d.reg, offset = i.memoryOffset;
+                    check(arm.inverted_save && phase == body && i.family == F::SMEM &&
+                          i.opcodeId == 10 && i.wordCount == 2 && i.dataDwordCount == 4 &&
+                          a.kind == K::ScalarRegister && a.reg == q.dst && b.kind == K::Null &&
+                          d.kind == K::ScalarRegister && !(dst % 4) && dst <= 100 &&
+                          i.rawWords[0] == (0xf4280000u | dst << 6 | q.dst >> 1) &&
+                          (i.rawWords[1] & 0xfff00003u) == 0xfa000000u &&
+                          offset == (i.rawWords[1] & 0xfffffu));
+                    for (unsigned reg : {q.dst,q.base,arm.restore,*q.literal_dst,*q.inline_dst,
+                                         *q.movk_dst,*q.bfm_dst})
+                        check(reg < dst || reg >= dst+4);
+                    for (unsigned j = 0; j < 4; j += 2)
+                        check(masks[dst+j].condition.empty());
+                    // Indirect bindings are exact subspans. The mandatory
+                    // descriptor alone supplies no bytes of its child.
+                    for (unsigned n : unconditional_reads) {
+                        const auto& r = stage.reads[n];
+                        if (r.raw || r.parent != int(q.descriptor_read) || r.parent_word || r.soffset ||
+                            r.program || r.offset > offset || r.bytes < 16 ||
+                            offset-r.offset > r.bytes-16) continue;
+                        q.payload_dst = dst;
+                        q.slot = r.slot;
+                        q.first_word = (offset-r.offset)/4;
+                        q.waiting = true;
+                        break;
+                    }
+                    if (!q.payload_dst)
+                        unsupported("inverted scalar x4 requires unconditional 16-byte payload coverage");
+                    for (unsigned j = 0; j < 4; ++j) save(dst+j,{});
+                    break;
+                }
                 // Raw slots start at the exact requested subspan. Buffer
                 // slots start at the beginning of the covered prefix.
                 const bool raw = i.op == SLoadDwordx4;
@@ -1838,13 +1881,14 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                       i.rawWords[0] == ((raw ? 0xf4080000u : 0xf4280000u) | dst << 6 | base >> 1) &&
                       (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
                 const unsigned offset = i.memoryOffset;
+                check(offset == (i.rawWords[1] & 0xfffffu) && i.family == F::SMEM &&
+                      i.opcodeId == (raw ? 2 : 10) && b.kind == K::Null);
                 for (unsigned n : unconditional_reads) {
                     const auto& r = stage.reads[n];
                     if (r.sgpr != base-8) continue;
-                    if (raw ? r.raw && r.parent == -1 && !r.program && !r.soffset &&
-                              r.offset == offset && r.bytes == 16
+                    if (raw ? VertexJoinDescriptor::exact(r,base-8,offset)
                             : r.prefix() && r.offset+r.bytes >= offset+16) {
-                        arm.quad = GuardedQuad{dst,r.slot,raw ? 0 : offset/4,base};
+                        arm.quad = GuardedQuad{dst,r.slot,raw ? 0 : offset/4,base,n};
                         break;
                     }
                 }
@@ -2031,7 +2075,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 auto& arm = guards.back();
                 auto& q = *arm.quad;
                 for (unsigned j = 0; j < 4; ++j)
-                    save(q.dst+j,emit("(" + arm.mask.condition + ") ? b" + std::to_string(q.slot) +
+                    save(q.payload_dst.value_or(q.dst)+j,emit("(" + arm.mask.condition +
+                         ") ? b" + std::to_string(q.slot) +
                          "[" + std::to_string(q.first_word+j) + "] : 0u"));
                 q.waiting = false;
                 break;
