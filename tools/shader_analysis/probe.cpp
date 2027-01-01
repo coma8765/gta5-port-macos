@@ -21,6 +21,9 @@
 #include "archive_pixel.hpp"
 #include "pixel_ir.hpp"
 #include "geometry_front.hpp"
+#ifdef CHECK_SHADER_GOLDEN
+#include "golden.hpp"
+#endif
 using namespace ShaderRecompiler;
 #include "names.hpp"
 
@@ -131,6 +134,7 @@ static archive_graphics::MetalStage inspect_vertex(const RdnaProgram& program, c
 
 struct Shader {
     bool steps = false;
+    bool fingerprints = false;
     std::string file;
     bool pixel, compute;
     std::vector<uint32_t> words;
@@ -212,6 +216,12 @@ struct Shader {
             }
             auto ir = InstructionTranslator{}.Translate(program, cfg, options);
             if (ir.Blocks().empty()) throw std::runtime_error("empty IR");
+#ifdef CHECK_SHADER_GOLDEN
+            if (fingerprints) {
+                line(phase,"ok",ps5::runtime::source_sha256(ProgramToString(ir)));
+                return;
+            }
+#endif
             line(phase,"ok",std::to_string(ir.Blocks().size()));
         } catch (const std::exception& e) {
             const auto* hit = pixel ? pixel_draws::interpolation_site(program, cfg, e.what()) : nullptr;
@@ -304,11 +314,17 @@ struct Shader {
         }
         if (compute) { line("direct_msl","not_applicable"); line("metal","not_applicable"); return; }
         archive_graphics::MetalStage stage;
+#ifdef CHECK_SHADER_GOLDEN
+        golden::Interface layout;
+#endif
         try {
             std::string mode = "0";
             if (pixel) {
                 const auto request = draw ? draw->request() : inspect ? inspect_pixel(inspect) : archive_graphics::PixelRequest{};
                 auto ps = archive_graphics::pixel_msl(program,request);
+#ifdef CHECK_SHADER_GOLDEN
+                layout = {ps.formats, ps.write_mask, ps.flat_inputs};
+#endif
                 if (draw && ps.specialized())
                     archive_graphics::bind(ps.reads,request.users,request.memory);
                 mode = (request.formats ? "requested " : "inferred ") + std::to_string(ps.formats);
@@ -331,6 +347,9 @@ struct Shader {
             } else if (inspect) {
                 stage = inspect_vertex(program,inspect);
             } else stage = archive_graphics::vertex_msl(program);
+#ifdef CHECK_SHADER_GOLDEN
+            if (fingerprints) mode = ps5::runtime::source_sha256(stage.source) + " " + layout.digest(stage);
+#endif
             line("direct_msl","ok",mode);
         } catch (const ps5::gpu::Error& e) {
             const std::runtime_error failure(e.reason);
@@ -339,6 +358,13 @@ struct Shader {
         } catch (const std::exception& e) { line("direct_msl","failed","",&e); return; }
         if (!metal) { line("metal","skipped"); return; }
         try {
+#if defined(CHECK_SHADER_GOLDEN) && defined(CHECK_METAL)
+            if (fingerprints) {
+                auto pixels = golden::draw(stage, layout, pixel);
+                line("metal",pixels.empty() ? "unavailable" : "ok",pixels);
+                return;
+            }
+#endif
             line("metal",compile_metal(stage.source,pixel) ? "ok" : "unavailable");
         } catch (const std::exception& e) { line("metal","failed","",&e); }
     }
@@ -448,9 +474,15 @@ int main(int argc,char** argv) {
     const bool vertex = std::string_view(argv[2]) == "--vertex-inspect";
     const bool inspect = argc == 5 && std::string_view(argv[1]) == "--no-metal" &&
                          (vertex || std::string_view(argv[2]) == "--pixel-inspect");
-    for (int i=inspect ? 4 : original ? 3 : 2; i<argc; ++i) {
+    bool fingerprints = false;
+#ifdef CHECK_SHADER_GOLDEN
+    fingerprints = argc >= 4 && std::string_view(argv[2]) == "--golden";
+#endif
+    for (int i=inspect ? 4 : (original || fingerprints) ? 3 : 2; i<argc; ++i) {
         try {
-            Shader{}.analyze(argv[i],std::string_view(argv[1]) == "--metal",inspect ? argv[3] : nullptr,vertex,original);
+            Shader shader{};
+            shader.fingerprints = fingerprints;
+            shader.analyze(argv[i],std::string_view(argv[1]) == "--metal",inspect ? argv[3] : nullptr,vertex,original);
             std::cout << "END\t" << std::filesystem::path(argv[i]).filename().string() << std::endl;
         } catch (const std::exception& e) { std::cerr << clean(e.what()) << '\n'; return 2; }
     }
