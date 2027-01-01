@@ -257,7 +257,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         decltype(vgpr) before;
         unsigned restore_pc{};
         bool clobbers_vcc{};
-        unsigned alternate_end{};
+        unsigned alternate_end{}, alternate_start{};
         bool waiting_pair{};
         bool clobbers_scc{};
         bool local_exec{};
@@ -561,7 +561,18 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                  (b.kind == K::ExecLo && a.kind == K::ScalarRegister));
             const bool local_vcc = guards.size() == 1 && guards.back().restore == no_restore &&
                 (clear_hi || (d.kind == K::VccLo && (literal || i.family == F::VOPC || intersection)));
-            if (local_vcc) {
+            // Only the VCCZ alternate chain can consume the two private
+            // payload pairs here. All arms retain EXEC and rejoin together.
+            const auto& read_arm = guards.front().target_read;
+            const bool nested_vote = intersection && (guards.size() == 2 || guards.size() == 3) &&
+                guards.back().alternate_start == pc && read_arm.payload >= 0 &&
+                d.kind == K::VccLo && a.kind == K::ExecLo &&
+                b.reg == read_arm.data + 2*(guards.size()-2) && mask(b).uniform &&
+                std::ranges::all_of(guards,[&](const Guard& g) {
+                    return g.alternate_start && g.restore == no_restore && g.mask.uniform &&
+                           g.target == guards.front().target;
+                });
+            if (local_vcc || nested_vote) {
                 guards.back().clobbers_vcc = true;
                 guards.back().clobbers_scc |= intersection;
             }
@@ -639,7 +650,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
             const bool target_compare = guards.size() == 1 && arm.target_read.compare(i,sm);
             check(local_save || local_product || local_increment || (i.op == SBranch && arm.alternate_end) ||
-                  private_compare || target_read || target_compare || guarded_pair || scalar_arm || local_vcc ||
+                  private_compare || target_read || target_compare || guarded_pair || scalar_arm || local_vcc || nested_vote ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
@@ -1178,6 +1189,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             if (guards.size() == 1 && g.mask.gt_word >= 0 && !pending && !required_prefix)
                 g.target_read = {g.target,g.mask.gt_word};
             g.mask = {"!(" + g.mask.condition + ")",true};
+            g.alternate_start = g.target;
             g.target = g.alternate_end;
             g.alternate_end = 0;
             break;
