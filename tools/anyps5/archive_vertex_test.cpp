@@ -3253,6 +3253,56 @@ int main() try {
         reject_at(program,33);
     }
     constexpr Word select5 = 0x85056a05, seed5 = 0x8805ff80;
+    {
+        // PARAM0 captures v9 before the inline move. Reuse the condition,
+        // VCC and selected control after issuing XY from the saved descriptor.
+        constexpr Word clear9 = 0x7e120280, eq17 = 0xbf068011;
+        auto program = fixture(20,7);
+        program.insert(program.end()-1,{
+            0xf40c0304,offset,wait,0x886a8010,0xf8000203,0x0709,
+            eq17,clear9,select15,xy,args,0x88118080,lo,0x880f8080,vmwait,
+            0xf8000213,0x0709
+        });
+        const auto stage = decode(program);
+        const auto& text = stage.source;
+        if (stage.buffers.size() != 1 || !text.contains("r6 = b0[4] | 0u;") ||
+            !text.contains("r7 = 0u;") || !text.contains("r8 = (b0[5] == 0u) ? b0[3] : r6;") ||
+            !text.contains("word128_0 = r7 < shape0.y") ||
+            !text.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+            !text.contains("float4(as_type<float>(r5), as_type<float>(r3), 0.0f, 0.0f), "
+                           "float4(as_type<float>(word128_1), as_type<float>(r3)"))
+            throw std::runtime_error("wrong inline move, scalar selection or saved export");
+        for (Word input : {0u,0x80000000u}) {
+            std::array<Word,8> table{0x2000,24u << 16,2,0x4dfac,0x14204,input};
+            std::array<Word,2> users{0x1000,0};
+            const ps5::gpu::Snapshot memory[]{{0x1000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}}};
+            auto bound = archive_graphics::bind(stage.reads,users,memory);
+            auto actual = archive_graphics::descriptor<4>(stage.buffers.front().descriptor,stage.reads,bound,users);
+            if (actual != std::array<Word,4>{0x2000,24u << 16,2,input ? 0x14204u : 0x4dfacu})
+                throw std::runtime_error("wrong descriptor snapshot across inline move");
+        }
+        reject(program,25,1u << 8); // scalar table still pending
+        reject(program,37,1); // XY still pending at PARAM1
+        reject_at(after_position({seed,1,seed5,2,lo,clear9,select5}),29); // missing comparison
+        // Scalar, VCC, vector and floating sources, another unary operation.
+        for (Word op : {0x7e120204u,0x7e12026au,0x7e120307u,0x7e1202f2u,0x7e125d07u})
+            reject_at(after_position({seed,1,seed5,2,lo,eq4,op,select5}),29);
+        reject_at(after_position({seed,1,seed5,2,lo,eq4,0x7e1202ff,0,select5}),29);
+        reject_at(after_position({seed,1,seed5,2,lo,eq4,0x7e1202f9,0x00160607,select5}),29);
+        for (Word op : {clear9,lo,eq4,exec4,save,0xbf800000u,select5 ^ 1u,
+                        select5 ^ 0x100u,select5 ^ 0x10000u})
+            reject_at(after_position({seed,1,seed5,2,lo,eq4,clear9,op,select5}),30);
+        reject_at(after_position({seed,1,seed5,2,eq4,clear9,select5}),29);
+        reject_at(after_position({seed,1,lo,eq4,clear9,select5}),28);
+        reject_at(after_position({seed,1,seed5,2,load_lo,offset,eq4,clear9,select5,wait}),31);
+        constexpr Word load5 = 0xf4200000 | (5u << 6) | 6u;
+        reject_at(after_position({seed,1,seed5,2,lo,load5,offset,eq4,clear9,select5,wait}),32);
+        (void)translate(after_position({seed,1,lo,load5,offset,wait,eq4,clear9,select5}));
+        reject_at(after_position({load,offset,lo,eq4,clear9,select5,wait}),26);
+        reject_at(after_position({lo,equal_lo,exec4,seed,1,eq4,clear9,select5}),30);
+        reject_at(after_position({xy,args,seed,1,seed5,2,lo,eq4,clear9,select5,vmwait}),31);
+        reject_at(guarded({seed,1,full,select_exec,save,execz | 2u,eq4,clear9,restore}),20);
+    }
     reject_at(after_position({eq4,select5}),23); // undefined scalar
     reject_at(after_position({seed,1,eq4 | 0x100,select5}),25); // nonzero inline
     reject_at(after_position({seed,1,eq4 | 0x10000,select5}),25); // inequality

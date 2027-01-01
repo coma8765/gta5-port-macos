@@ -250,7 +250,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     std::string scc;
     ScalarOffset comparison;
     unsigned descriptor_select_pc = 0;
-    bool expect_word_select = false;
+    std::optional<unsigned> word_select_start;
     ProgramAdd relocation;
     // A conditional VCC pair may borrow an existing direct buffer slot
     // only if an unconditional read also binds the entire required prefix.
@@ -708,9 +708,12 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         // scalar operations can feed parameters without changing exports.
         const bool parameters = phase == position && primitive_done && guards.empty();
         const bool parameter_scalar = parameters && i.family == F::SOP2;
-        // Scalar-first equality is proven only for the adjacent in-place
-        // word select. Do not let it authorize a mask or cross a guard.
-        if (expect_word_select) check(i.op == SCselectB32);
+        // Only the first slot before the in-place select may hold a move.
+        // An inline integer to a VGPR leaves SCC and both scalar arms intact.
+        if (word_select_start && i.op != SCselectB32)
+            check(pc == *word_select_start && parameters && i.family == F::VOP1 &&
+                  i.op == VMovB32 && i.wordCount == 1 && i.sourceCount == 1 &&
+                  a.kind == K::IntegerInlineConstant && d.kind == K::VectorRegister);
         // Track the two counts independently, including register reuse.
         // Primitive connectivity must be the unmodified input v0.
         switch (i.op) {
@@ -1042,9 +1045,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             break;
         }
         case SCmpEqU32: case SCmpLgU32: case SCmpGtU32:
-            expect_word_select = parameters && i.op == SCmpEqU32 && i.wordCount == 1 &&
-                a.kind == K::ScalarRegister && b.kind == K::IntegerInlineConstant && !b.value;
-            check(i.family == F::SOPC && (phase == body || expect_word_select ||
+            if (parameters && i.op == SCmpEqU32 && i.wordCount == 1 &&
+                a.kind == K::ScalarRegister && b.kind == K::IntegerInlineConstant && !b.value)
+                word_select_start = pc + 4;
+            check(i.family == F::SOPC && (phase == body || word_select_start ||
                   (parameters && i.op == SCmpEqU32 && a.kind == K::IntegerInlineConstant &&
                    b.kind == K::VccLo)));
             comparison = scalar_result(sm,i);
@@ -1055,18 +1059,18 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 if (!descriptor_select_pc && guards.empty() && phase == body)
                     descriptor_select_pc = scheduled_descriptor_select(ops,pending);
             }
-            check(!expect_word_select || comparison);
+            check(!word_select_start || comparison);
             scc = Compare::integer(i.op,read(a),read(b));
             break;
         case SCselectB32: {
             check(!scc.empty() && (phase == body ||
-                  (expect_word_select && parameter_scalar && i.wordCount == 1 &&
+                  (word_select_start && parameter_scalar && i.wordCount == 1 &&
                    d.kind == K::ScalarRegister && a.kind == K::ScalarRegister &&
                    d.reg == a.reg && b.kind == K::VccLo)));
             auto offset = scalar_result(sm,i,comparison);
-            check(!expect_word_select || offset);
+            check(!word_select_start || offset);
             save(physical(d), emit("(" + scc + ") ? " + read(a) + " : " + read(b)),std::move(offset));
-            expect_word_select = false;
+            word_select_start.reset();
             break;
         }
         case SCselectB64: {
