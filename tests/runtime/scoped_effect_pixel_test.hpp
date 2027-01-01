@@ -12,7 +12,7 @@ void test_chain_alpha_draw(std::span<const uint8_t> ps) {
         0xbefc03ff,0x1003,0xbf900009,0xbefe0481,0xf8000941,0,0xbefe0487,
         0xe00c2000,0x80020105,0xe00c2000,0x80030805,0xe00c2000,0x80040c05,
         0xf80008cf,0x04030201,0xf800020f,0x0b0a0908,0xf800021f,0x0f0e0d0c,0xbf810000};
-    const auto surface=gpu::rgba_tiles(0x800000,4,4);
+    auto surface=gpu::rgba_tiles(0x800000,4,4);
     std::map<W,W> cx{{0x1b3,2},{0x1b4,2},{0x1c2,1},{0x204,0x80000},
                      {0x205,0x1000248},{0x1e0,0x65010504}};
     ChainDraw draw{};
@@ -35,9 +35,10 @@ void test_chain_alpha_draw(std::span<const uint8_t> ps) {
     };
     std::vector<uint8_t> pixels(surface.size);
     unsigned writes=0;
+    uint64_t remaining=1ull<<32;
     auto run=[&] {
         stage_chain_alpha(cx,draw,std::bit_cast<std::array<uint8_t,sizeof(vs)>>(vs),
-            ps,input,surface,[&] { ++writes; return std::span(pixels); });
+            ps,input,surface,remaining,[&] { ++writes; return std::span(pixels); });
     };
     run();
     const auto offset=gpu::guest_surface_offset(surface,1,0);
@@ -57,6 +58,50 @@ void test_chain_alpha_draw(std::span<const uint8_t> ps) {
     reject(draw.pixel_count,2);
     reject(vs[17],0xf8000213); // no second alpha
     reject(ids.back(),4); // last index beyond all three views
+
+    // Previously 65 * 64 MiB exceeded the 4 GiB budget, even with a
+    // one-tile scissor. Verify exact exhaustion and no write on failure.
+    surface=gpu::rgba_tiles(0x800000,4096,4096);
+    pixels.assign(surface.size,0);
+    std::vector<W> list;
+    for (unsigned i=0;i<65;++i) list.insert(list.end(),ids.begin(),ids.end());
+    draw.ids=list;
+    draw.raster.vertex_count=list.size();
+    draw.raster.width=draw.raster.height=4096;
+    draw.scissor={0,0,4096,4096};
+    auto exhausted=[&](uint64_t budget) {
+        remaining=budget;
+        bool failed=false;
+        try { run(); }
+        catch (const std::runtime_error& e) {
+            failed=std::string_view(e.what())=="unsupported_scoped_chain_alpha";
+        }
+        check(failed && remaining==budget && writes==1);
+    };
+    exhausted(1ull<<32); // full-screen lists still pay the full amount
+    draw.scissor={0,0,4,4};
+    const uint64_t exact=surface.size+64ull*65536;
+    exhausted(exact-1);
+    draw.raster.width=draw.raster.height=4;
+    remaining=exact;
+    run();
+    check(!remaining && writes==2);
+    // All 65 layers use quarter alpha at this pixel. UNORM8 rounding
+    // after each pass converges to a near-opaque red.
+    const auto red=gpu::guest_surface_offset(surface,1,0);
+    check(pixels[red]>=253 && pixels[red+3]==pixels[red] && !pixels[red+1]);
+
+    // Two draws in one chain share the same running balance.
+    remaining=exact+surface.size-1;
+    run();
+    check(writes==3 && remaining==surface.size-1);
+    draw.raster.vertex_count=3;
+    draw.ids=ids;
+    bool refused=false;
+    try { run(); } catch (const std::runtime_error& e) {
+        refused=std::string_view(e.what())=="unsupported_scoped_chain_alpha";
+    }
+    check(refused && writes==3 && remaining==surface.size-1);
 }
 
 void test_chain_alpha_pixel() {

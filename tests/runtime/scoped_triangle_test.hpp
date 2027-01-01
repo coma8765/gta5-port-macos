@@ -2,7 +2,54 @@
 #include "scoped_chain_draw.hpp"
 
 namespace {
+void test_triangle_bounds() {
+    const auto surface = gpu::rgba_tiles(0x800000,385,259);
+    ScopedChainTriangle t{{{{-1,1,0,1},{1,1,0,1},{-1,-1,0,1}}}};
+    auto verify = [&](uint32_t top,uint32_t bottom,unsigned tiles) {
+        for (unsigned winding=0; winding<2; ++winding) {
+            const scoped_detail::TriangleCoverage coverage(t,surface);
+            const auto bounds = coverage.bounds();
+            check(bounds.top==top && bounds.bottom==bottom && bounds.bytes==65536ull*tiles);
+            // Scan the entire surface independently of the proposed limits.
+            std::array<bool,12> touched{};
+            for (uint32_t y=0; y<surface.height; ++y) {
+                const auto row = coverage.scan(y);
+                if (row.left >= row.right) continue;
+                check(top<=y && y<bottom && row.right<=surface.width);
+                for (auto x=row.left/128; x<=(row.right-1)/128; ++x)
+                    touched[(y/128)*4+x] = true;
+            }
+            check(std::count(touched.begin(),touched.end(),true)<=tiles);
+            std::swap(t.position[1],t.position[2]);
+        }
+    };
+    verify(0,259,12); // full box with partial edge tiles
+    t.scissor = {128,128,384,256};
+    verify(128,256,2);
+    t.scissor = {384,258,600,600};
+    verify(258,259,1); // conservative even when outside the diagonal
+    t.scissor = {0,0,UINT32_MAX,UINT32_MAX};
+    t.viewport = {256,0,1,259};
+    verify(0,259,3);
+    t.viewport = {0,128,385,1};
+    verify(128,129,4);
+    t.viewport = {127.5,127.5,1,1}; // exact centers on both sides of a tile corner
+    verify(127,129,4);
+    t.viewport = {127.51,127.51,.98,.98};
+    verify(0,0,1); // no pixel center between extrema
+    t.viewport = {-32,-32,160,160};
+    verify(0,128,1);
+    t.viewport = {-100,40,80,200};
+    verify(0,0,1);
+    t.viewport = {0,259,385,100};
+    verify(0,0,1);
+    t.viewport = {};
+    t.position[2] = t.position[1];
+    verify(0,0,1);
+}
+
 void test_scoped_triangle() {
+    test_triangle_bounds();
     // Synthetic programs: load one float4 per vertex, and use the first
     // vertex's position as a flat color with a reversed channel order.
     constexpr auto mov=[](unsigned dst,unsigned src) {return 0xbe800300u | dst<<16 | src;};

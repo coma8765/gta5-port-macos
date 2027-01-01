@@ -83,9 +83,11 @@ void test_bc3_sample_draw() {
         }
         return scratch;
     };
+    uint64_t remaining=surface.size;
     auto run=[&] {
+        remaining=surface.size;
         stage_chain_alpha(cx,draw,std::bit_cast<std::array<uint8_t,sizeof(vs)>>(vs),
-            std::bit_cast<std::array<uint8_t,sizeof(ps)>>(ps),read,surface,
+            std::bit_cast<std::array<uint8_t,sizeof(ps)>>(ps),read,surface,remaining,
             [&] { ++writes; return std::span(pixels); });
     };
     run();

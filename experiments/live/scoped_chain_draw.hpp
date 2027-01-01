@@ -366,9 +366,13 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
     auto draw = resolve_chain_draw(c, [&](W reg) { return get(sh,reg); },
         get(uc,0x242), range.first, range.count, width, height, require);
     draw.ids = range.ids;
-    const uint64_t work = uint64_t(surface.size) * (range.count/3);
-    require(work <= state.raster_bytes);
-    state.raster_bytes -= work;
+    // Flat primitives and rectangles retain their full-surface charge.
+    // Blended lists validate their snapped bounds before rasterization.
+    if (draw.rectangle || !draw.raster.blend_equations->enabled) {
+        const uint64_t work = uint64_t(surface.size) * (range.count/3);
+        require(work <= state.raster_bytes);
+        state.raster_bytes -= work;
+    }
     auto program = [&](W slot) {
         const W lo = get(sh, slot), hi = get(sh, slot+1);
         const auto record = shaders.verified_program(engine.memory(), {slot, lo, slot+1, hi}, owned);
@@ -403,7 +407,7 @@ inline void stage_scoped_chain_draw(cpu::Engine& engine, const services::ScopedM
             [&](bool clear) { return image.writable(clear); }, &journal, state);
     } else if (draw.raster.blend_equations->enabled) {
         require(range.indexed);
-        stage_chain_alpha(cx,draw,vs,ps,read,surface,[&] { return image.writable(false); });
+        stage_chain_alpha(cx,draw,vs,ps,read,surface,state.raster_bytes,[&] { return image.writable(false); });
     } else {
         // validate_scoped_triangle proves all vertices are in the depth
         // interval, so enabling depth clamp cannot change coverage.

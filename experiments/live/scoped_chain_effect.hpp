@@ -10,7 +10,7 @@ namespace ps5::runtime::live_profile {
 // and a straight-alpha MRT0 export. All loads use the protected reader.
 inline void stage_chain_alpha(const std::map<uint32_t,uint32_t>& cx,
         const ChainDraw& draw, std::span<const uint8_t> vs, std::span<const uint8_t> ps,
-        auto&& input, gpu::TiledSurface surface, auto&& writable) {
+        auto&& input, gpu::TiledSurface surface, uint64_t& remaining, auto&& writable) {
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("unsupported_scoped_chain_alpha");
     };
@@ -28,6 +28,11 @@ inline void stage_chain_alpha(const std::map<uint32_t,uint32_t>& cx,
             (draw.pixel_count == 0 || draw.pixel_count == 5) && draw.vertex_count <= draw.vertex.size() &&
             gpu::generic_draw_range(r.vertex_count,r.first_vertex) &&
             r.vertex_count % 3 == 0 && draw.ids.size() == r.vertex_count);
+    // The first primitive also pays for materializing a deferred image.
+    // Every additional primitive costs at least one tile, even offscreen.
+    constexpr uint64_t tile = 65536;
+    require(surface.size >= tile && surface.size <= remaining &&
+            r.vertex_count/3-1 <= (remaining-surface.size)/tile);
     const bool sampled = draw.pixel_count == 5;
     scoped_detail::Bc3Surface image{};
     if (sampled) {
@@ -36,13 +41,26 @@ inline void stage_chain_alpha(const std::map<uint32_t,uint32_t>& cx,
             std::span(draw.pixel).first<5>(),offset,input));
         require(image.address+image.size <= surface.address || surface.address+surface.size <= image.address);
     } else scoped_detail::validate_chain_alpha_pixel(ps);
-    // The caller charges one full surface per primitive. Resolve all
-    // indices before materializing a deferred destination.
+    // Resolve all indices before materializing a deferred destination.
     const auto user = std::span(draw.vertex).first(draw.vertex_count);
     std::vector<scoped_detail::ScopedEffectVertex> vertices(r.vertex_count);
     const auto parameter = sampled ? scoped_detail::EffectParameter::uv : scoped_detail::EffectParameter::rgba;
     for (uint32_t i=0; i<r.vertex_count; ++i)
         vertices[i] = scoped_detail::run_effect_lane(vs,user,i%3,input,draw.ids[i],parameter);
+    auto shape = [&](uint32_t i) {
+        return ScopedChainTriangle{{vertices[i].position,vertices[i+1].position,vertices[i+2].position},
+                                   0,draw.scissor,{r.x,r.y,r.width,r.height}};
+    };
+    uint64_t work = surface.size;
+    for (uint32_t i=0; i<r.vertex_count; i+=3) {
+        const auto triangle = shape(i);
+        validate_scoped_triangle(triangle);
+        if (i) {
+            const auto bytes = scoped_detail::TriangleCoverage(triangle,surface).bounds().bytes;
+            require(bytes <= remaining-work);
+            work += bytes;
+        }
+    }
     // Take the immutable texture view after all vertex loads. The read
     // provider can reuse scratch storage on every call.
     decltype(input(uint64_t{},size_t{})) texture{};
@@ -50,13 +68,13 @@ inline void stage_chain_alpha(const std::map<uint32_t,uint32_t>& cx,
         texture = input(image.address,image.size);
         require(texture.size() == image.size);
     }
+    remaining -= work;
     auto pixels = writable();
     for (uint32_t i=0; i<r.vertex_count; i+=3) {
         const auto& a = vertices[i];
         const auto& b = vertices[i+1];
         const auto& d = vertices[i+2];
-        const ScopedChainTriangle triangle{{a.position,b.position,d.position},0,
-                                           draw.scissor,{r.x,r.y,r.width,r.height}};
+        const auto triangle = shape(i);
         if (sampled) {
             scoped_detail::raster_chain_blended(triangle,surface,pixels,{a.color[3],b.color[3],d.color[3]},
                 [&](auto plane) {

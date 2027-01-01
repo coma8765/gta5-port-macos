@@ -38,6 +38,28 @@ struct TriangleCoverage {
 
     bool degenerate() const { return area == 0; }
 
+    struct Bounds { uint32_t top{}, bottom{}; uint64_t bytes{65536}; };
+
+    Bounds bounds() const {
+        if (degenerate()) return {};
+        // Every covered center lies between the snapped vertex extrema.
+        // Clip first, then solve lo <= 256*i+128 <= hi for [first,last).
+        // Both divisions have nonnegative, surface-bounded numerators.
+        auto clip = [](int64_t a, int64_t b, int64_t c, uint32_t first, uint32_t last)
+                -> std::array<uint32_t,2> {
+            const auto lo = std::max(std::min({a,b,c}), int64_t(first)*256+128);
+            const auto hi = std::min(std::max({a,b,c}), int64_t(last)*256-128);
+            if (lo > hi) return {};
+            return {uint32_t((lo+127)/256),uint32_t((hi+128)/256)};
+        };
+        const auto [left,right] = clip(v[0].x,v[1].x,v[2].x,scissor[0],scissor[2]);
+        const auto [top,bottom] = clip(v[0].y,v[1].y,v[2].y,scissor[1],scissor[3]);
+        if (left >= right || top >= bottom) return {};
+        const auto columns = (right-1)/128 - left/128 + 1;
+        const auto rows = (bottom-1)/128 - top/128 + 1;
+        return {top,bottom,uint64_t{65536} * columns * rows};
+    }
+
     // Solve each inclusive half-plane once per scanline. Subtract one
     // on excluded edges for exact top-left coverage of shared boundaries.
     Span scan(uint32_t y) const {
