@@ -400,27 +400,31 @@ struct VertexCounterRequest final : std::runtime_error {
         return validate_draw(state,Scope::join);
     }
 
+    // A scalar branch selects one complete arm. Both paths seed exactly
+    // the same accumulators and save EXEC in the same pair. Neither stride
+    // nor a per-wave sample establishes that their CMPX masks are empty.
+    unsigned bypass_join(const auto& state, const Draw* prior, const auto& guards) const {
+        if (!join || guards.size() != 2 || !guards.back().local_exec ||
+            guards.front().alternate_end || guards.front().target != guards.back().target+8 ||
+            guards.back().restore != join->alternate.saved_exec) return 0;
+        return empty_draw(state,prior) ? join->target : 0;
+    }
+
     // Only the two adjacent joins proven by the loop and the outer
     // stride branch are eligible. Rebind before changing either snapshot.
     // Never touch the real VM queue or consume a conditional view here.
     bool bypass(const auto& state, const Draw* prior, auto& guards) const {
         if (guards.size() != 2 || !guards.back().local_exec || guards.front().alternate_end ||
             guards.front().target != guards.back().target+4) return false;
-        if (prior && (prior->active_vertices || prior->iterations)) return false;
-        // Replay passes an exact program base and invocation range on each
-        // translation. Verify that snapshot here, without requiring a cached
-        // Draw or binding the loop views when a nonempty lane is encountered.
-        if (!prior && (!state.base || !state.vertex_count || state.memory.empty() || !state.fixture.empty()))
-            return false;
-        const auto current = validate_draw(state,prior ? Scope::recheck_empty : Scope::prove_empty);
-        if (prior && current != *prior)
-            throw ps5::gpu::Error{"stale_counter_draw",0};
+        if (join) return false;
+        const auto stride = empty_draw(state,prior);
+        if (!stride) return false;
 
         // Stride <= 1 skips even the initializer moves. Otherwise every
         // count is zero and those moves ran under the incoming EXEC.
         // Give the normal EXEC restore and scalar join the same proven
         // values, so neither join invents a conditional VGPR definition.
-        if (current.stride <= 1) guards.back().before = guards.front().before;
+        if (*stride <= 1) guards.back().before = guards.front().before;
         else guards.front().before = guards.back().before;
         return true;
     }
@@ -431,7 +435,7 @@ struct VertexCounterRequest final : std::runtime_error {
     }
 
     void recheck(const auto& state, const Draw& prior) const {
-        if ((prior.join ? validate_join(state) : validate(state)) != prior) throw ps5::gpu::Error{"stale_counter_draw",0};
+        (void)checked_draw(state,prior,prior.join.has_value());
     }
 
     // The local and joined oracles both return a delta relative to the
@@ -478,8 +482,7 @@ private:
             throw Error{"invalid_loop_float_mode",first};
         // Bind once and compare the entire draw before consuming the
         // immutable, lane-major transcript. Never trust caller offsets.
-        const auto draw = joined ? validate_join(state) : validate(state);
-        if (draw != prior) throw Error{"stale_counter_draw",first};
+        const auto draw = checked_draw(state,prior,joined,first);
         const bool narrow = draw.stride <= 1;
         const auto& loop = narrow ? join->alternate : *recurrence;
         const unsigned x_words = narrow ? 2 : 3;
@@ -578,10 +581,36 @@ private:
     }
 
     enum class Scope { all, join, prove_empty, recheck_empty };
+    std::optional<uint32_t> empty_draw(const auto& state, const Draw* prior) const {
+        if (prior && prior->join != join) throw ps5::gpu::Error{"stale_counter_draw",0};
+        if (prior && (prior->active_vertices || prior->iterations)) return {};
+        // Replay passes an exact program base and invocation range on each
+        // translation. Verify that snapshot here, without requiring a cached
+        // Draw or binding the loop views when a nonempty lane is encountered.
+        if (!prior && (!state.base || !state.vertex_count || state.memory.empty() || !state.fixture.empty()))
+            return {};
+        const auto current = validate_draw(state,prior ? Scope::recheck_empty : Scope::prove_empty);
+        if (prior && current != *prior)
+            throw ps5::gpu::Error{"stale_counter_draw",0};
+
+        return current.stride;
+    }
+
+    Draw checked_draw(const auto& state, const Draw& prior, bool joined, unsigned first = 0) const {
+        if (joined != prior.join.has_value() || (joined && !join))
+            throw ps5::gpu::Error{"stale_counter_draw",first};
+        // A late active lane invalidates an empty join before either
+        // conditional descriptor is even looked up.
+        const auto scope = joined ? (prior.iterations ? Scope::join : Scope::recheck_empty) : Scope::all;
+        auto draw = validate_draw(state,scope);
+        if (draw != prior) throw ps5::gpu::Error{"stale_counter_draw",first};
+        return draw;
+    }
+
     Draw validate_draw(const auto& state, Scope scope) const {
         Draw draw{};
         draw.recurrence = recurrence;
-        if (scope == Scope::join) draw.join = join;
+        if (scope != Scope::all) draw.join = join;
         static_cast<Inputs&>(draw) = resolve(state,0,0,&draw,scope);
         return draw;
     }
@@ -677,7 +706,9 @@ private:
                 out.xy = XY{views[n].descriptor.word,reads[pair+1].offset,0};
             } else if (state.vertex_count > pending[n-1].records) throw Error{"counter_index_bounds",id};
         }
-        const bool narrow = scope == Scope::join && out.stride <= 1;
+        // Empty-only scopes also carry the join. Stride zero or one
+        // skips only the first arm, so still inspect every packed count.
+        const bool narrow = draw && draw->join && out.stride <= 1;
         auto trips = [&] { return (narrow || out.stride > 1) ? out.packed & 255u : 0u; };
         if (draw) {
             // Limit owned evidence to 16 MiB before allocating. Each trip

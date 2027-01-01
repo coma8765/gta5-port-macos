@@ -295,6 +295,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     unsigned serial = 0, pc = 0;
     unsigned opcode = 0;
     unsigned joined_restore = 0, skip_until = 0;
+    std::string counter_lo;
+    ScalarOffset counter_offset;
     auto check = [&](bool ok, std::source_location at = std::source_location::current()) {
         if (!ok) throw LoweringError("unsupported vertex dataflow at byte " + std::to_string(pc) +
                                     " (RDNA op " + std::to_string(opcode) + ")", at);
@@ -655,6 +657,22 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 const bool empty = byte_counts.at(arm.before[loop.bound]) == 0;
                 auto request = empty ? std::nullopt :
                     VertexCounterRequest::match(ops.first(pos),loop,stage,sm,arm.before,pc);
+                const auto target = request ? request->bypass_join(state,state.counter_draw,guards) : 0;
+                if (target) {
+                    // Both verified paths execute the same zero moves
+                    // and save full incoming EXEC before CMPX. The
+                    // product and increment never execute. Keep SCC
+                    // and let vm.guard unwind the untouched VM splits.
+                    vgpr = arm.before;
+                    masks[arm.restore] = vertex_exec;
+                    masks[arm.restore].saved_exec = true;
+                    save(106,counter_lo,counter_offset);
+                    save(107,"0u",{{{ScalarOffset::literal,0}}});
+                    guards.clear();
+                    skip_until = target;
+                    pc += 4*i.wordCount;
+                    continue;
+                }
                 if (empty || (request && request->bypass(state,state.counter_draw,guards))) {
                     // A zero mask or rechecked draw proves no iteration
                     // runs. Discard the speculative index ALU. The
@@ -936,7 +954,14 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                       high.terms.size() == 1 && high.terms[0].op == ScalarOffset::literal);
                 const auto active = "(" + guards.front().mask.condition + ") && (" +
                                     guards.back().mask.condition + ")";
-                // No scalar offset or predicate can escape the inner join.
+                // Preserve only the pre-product scalar low word for a
+                // proved two-arm empty draw. A predicate alone supplies
+                // no numeric word and the high clear killed that predicate.
+                counter_lo = words[106];
+                counter_offset = sm.value(106);
+                if (counter_lo.empty() && counter_offset.terms.size() == 1 &&
+                    counter_offset.terms.front().op == ScalarOffset::loaded)
+                    counter_lo = sm.read(106);
                 save(106,emit("(" + active + ") ? " + sm.read(a.reg) + " * " + read(b) + " : 0u"));
                 guards.back().clobbers_vcc = true;
                 break;

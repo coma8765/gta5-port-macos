@@ -2200,6 +2200,80 @@ void counter_loop() {
         }
     };
     linked_controls(early);
+    auto blocked_split = [&](const Code& code, auto state) {
+        try { (void)lower_counter(code,state,nullptr); }
+        catch (const VertexCounterRequest&) { return; }
+        throw std::runtime_error("lowered unproved split");
+    };
+    {
+        auto live = both(exact);
+        // Give the incoming low word and both arms' scratch registers
+        // nonzero values. The saved EXEC pair must be usable at the join.
+        live.insert(live.begin()+3,{0xbeea0387,0x7e400289,0x7ea0028b,0x7e80028d});
+        live.insert(live.end(),{0x7e0a0320,0x7e0c0350,0x7e0e0340,0x7e12026a,
+                                0x7e14026b,0x85068182,0xbefe0416});
+        const auto split_plan = request(live);
+        // Beyond both possible wave sizes. No conditional ranges or
+        // usable conditional descriptors are supplied.
+        Word counts[130]{};
+        counts[129] = 0x123400;
+        auto roots = users;
+        roots[0] = roots[16] = 0;
+        roots[22] = 130;
+        const Snapshot spans[]{memory[0],{0x2000,bytes(counts)}};
+        VertexState state{.base=0x10000,.users=roots,.memory=spans,.vertex_count=130};
+        for (Word stride : {0u,1u,2u,UINT32_MAX}) {
+            scalar[0] = stride;
+            const auto prior = split_plan.validate_join(state);
+            const auto stage = lower_counter(live,state,&prior);
+            const auto fresh = lower_counter(live,state,nullptr);
+            if (stage.source != fresh.source || stage.buffers.size() != 1 || stage.reads.size() != 1 ||
+                !stage.source.contains(" > 1u) ? 2u : 1u") || !stage.source.contains(" = 7u;") ||
+                !stage.source.contains(" = r0;") || !stage.source.contains(" = r1;") ||
+                !stage.source.contains(" = r7;") || !stage.source.contains("r27 = 0u;"))
+                throw std::runtime_error("lost joined scalar or vector state");
+            const auto local = split_plan.validate(state);
+            fails("stale_counter_draw",[&]{ lower_counter(live,state,&local); });
+            fails("stale_counter_draw",[&]{ lower_counter(exact,state,&prior); });
+            auto changed = prior;
+            changed.join->target += 4;
+            fails("stale_counter_draw",[&]{ lower_counter(live,state,&changed); });
+            scalar[0] ^= 2;
+            fails("stale_counter_draw",[&]{ lower_counter(live,state,&prior); });
+            scalar[0] = stride;
+            counts[64] ^= 256;
+            fails("stale_counter_draw",[&]{ lower_counter(live,state,&prior); });
+            counts[64] ^= 256;
+            for (Word count : {1u,255u}) {
+                counts[129] |= count;
+                blocked_split(live,state);
+                fails("stale_counter_draw",[&]{ lower_counter(live,state,&prior); });
+                fails("stale_counter_draw",[&]{ split_plan.recheck(state,prior); });
+                counts[129] &= ~255u;
+            }
+            auto shorter = state;
+            --shorter.vertex_count;
+            fails("stale_counter_draw",[&]{ lower_counter(live,shorter,&prior); });
+            auto missing = state;
+            missing.memory = missing.memory.first(1);
+            fails("missing_range",[&]{ lower_counter(live,missing,&prior); });
+            auto wrong = live;
+            wrong[split+5] ^= 1; // alternate initializer
+            blocked_split(wrong,state);
+            wrong = live;
+            wrong[split+4] ^= 1; // common target
+            blocked_split(wrong,state);
+        }
+        // One word beyond the evidence cap, even with no iterations.
+        std::vector<uint8_t> oversized((1u<<24)+4);
+        const Snapshot large[]{memory[0],{0x2000,oversized}};
+        state.memory = large;
+        roots[22] = state.vertex_count = oversized.size()/4;
+        scalar[0] = 0;
+        fails("counter_evidence_limit",[&]{ lower_counter(live,state,nullptr); });
+        scalar[0] = 3;
+    }
+
     {
         // Only the last lane beyond two waves needs the conditional views.
         Word counts[1175]{};
@@ -2281,6 +2355,26 @@ void counter_loop() {
             throw std::runtime_error("incorrect stride predicate");
         scalar[0] = 3;
         fails("stale_counter_draw",[&]{ branch.recheck(one,taken); });
+        auto empty_link = linked;
+        empty_link.base = 0x10000;
+        empty_link.memory = empty_link.memory.first(4);
+        const auto split_code = both(selected);
+        for (Word stride : {0u,1u,3u}) {
+            scalar[0] = stride;
+            stream[3] = stream[5] = 0x400;
+            const auto prior = branch.validate_join(empty_link);
+            const auto fresh = lower_counter(split_code,empty_link,nullptr);
+            if (fresh.buffers.size() != 1 || fresh.reads.size() != 3 ||
+                fresh.source != lower_counter(split_code,empty_link,&prior).source)
+                throw std::runtime_error("wrong selected join");
+            key[1] ^= 1u << 31;
+            fails("stale_counter_draw",[&]{ lower_counter(split_code,empty_link,&prior); });
+            key[1] ^= 1u << 31;
+            stream[5]++;
+            blocked_split(split_code,empty_link);
+        }
+        stream[3] = 0x401;
+        stream[5] = 0x4ff;
         const auto proof = indirect.step(linked,2,254);
         if (!proof.selection || proof.selection->table_offset != 32 ||
             proof.indices != plan.step(draw,2,254).indices || proof.packed != 0x4ff ||
@@ -2450,6 +2544,34 @@ void counter_loop() {
             fails("missing_range",[&]{ check.step(state,1,0); });
             // The skipped loop contains VM waits. They cannot retire
             // either earlier XYZ load, even on a uniform stride bypass.
+            auto split_pending = [&](auto linked) {
+                auto use = both(multi);
+                use.push_back(0x7e0a030c);
+                auto wait = use;
+                wait.insert(wait.end()-1,0xbf8c3f70);
+                linked.base = 0x10000;
+                for (Word stride : {0u,1u,3u}) {
+                    scalar[1] = stride;
+                    stream[3] = stream[5] = 0x400;
+                    const auto prior = pair.validate_join(linked);
+                    const auto stage = lower_counter(wait,linked,&prior);
+                    if (stage.buffers.size() != 1+pending ||
+                        stage.source != lower_counter(wait,linked,nullptr).source)
+                        throw std::runtime_error("joined loop bound conditional views");
+                    xyz[8]++;
+                    fails("stale_counter_draw",[&]{ lower_counter(wait,linked,&prior); });
+                    xyz[8]--;
+                    stream[5]++;
+                    blocked_split(wait,linked);
+                    stream[5]--;
+                    try { (void)lower_counter(use,linked,&prior); }
+                    catch (const LoweringError&) { continue; }
+                    throw std::runtime_error("joined loop retired XYZ");
+                }
+                stream[3] = 0x401;
+                stream[5] = 0x4ff;
+            };
+            split_pending(state);
             auto check_pending = [&](auto linked) {
                 auto use = multi;
                 use.push_back(0x7e0a030c); // read v12 immediately after restore
@@ -2541,6 +2663,21 @@ void counter_loop() {
                 if (drained.pending.any() || drained.lanes[0].vgpr[21] != xy[29] ||
                     drained.lanes[0].vgpr[10] != 17 || drained.lanes[0].written[10])
                     throw std::runtime_error("wrong XY live-outs");
+                auto use_xy = both(indexed);
+                use_xy.insert(use_xy.end(),{0x7e0a0315,0x7e0c030a}); // retired Y and extracted high half
+                single_xy.base = 0x10000;
+                single_xy.memory = single_xy.memory.first(8);
+                for (Word stride : {0u,1u,3u}) {
+                    params[0] = stride;
+                    const auto prior = arms_xy.validate_join(single_xy);
+                    const auto fresh = lower_counter(use_xy,single_xy,nullptr);
+                    if (fresh.buffers.size() != 3 ||
+                        fresh.source != lower_counter(use_xy,single_xy,&prior).source)
+                        throw std::runtime_error("joined XY read changed bindings");
+                    xy[29]++;
+                    fails("stale_counter_draw",[&]{ lower_counter(use_xy,single_xy,&prior); });
+                    xy[29]--;
+                }
                 xy[29] &= 65535;
                 xy[62]++; // untouched Z
                 addressed.recheck(lane,xy_draw);
