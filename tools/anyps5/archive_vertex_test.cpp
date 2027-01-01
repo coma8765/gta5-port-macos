@@ -2538,18 +2538,25 @@ int main() try {
         reject_at(first,20); // connectivity still owed
     }
 
-    // A retired DWORD supplies an unsigned index before POS0. Select the
-    // aliased low result into a descriptor so the host evaluates the field.
-    auto across_position = [&](Word index_op, Word bits, Word control) {
+    // A retired DWORD supplies an unsigned index before POS0. Either replace
+    // s12:13 in place or select the low VCC result into the descriptor.
+    auto across_position = [&](Word index_op, Word bits, Word control, bool in_place = false) {
         auto program = fixture(20,7);
         program.insert(program.end()-3,{0xf4080304,offset,wait,index_op,bits});
-        program.insert(program.end()-1,{add_lo,control,0x94ea6a0c,seed,1,eq4,select15,xy,args,vmwait});
+        program.insert(program.end()-1,{add_lo,control});
+        if (in_place) program.insert(program.end()-1,0x948c6a0c);
+        else program.insert(program.end()-1,{0x94ea6a0c,seed,1,eq4,select15});
+        program.insert(program.end()-1,{xy,args,vmwait});
         return program;
     };
     constexpr Word index14 = 0x93eaff0e;
-    for (auto [bits,control] : {std::pair{pair_bits,12u << 16},
-                                std::pair{(1u << 16) | 5u,(16u << 16) | 12u}}) {
-        const auto stage = decode(across_position(index14,bits,control));
+    constexpr Word one_bit = (1u << 16) | 5u;
+    struct FieldCase { Word bits, control; bool in_place; };
+    for (auto [bits,control,in_place] : {FieldCase{pair_bits,12u << 16,false},
+                                        {one_bit,(16u << 16) | 12u,false},
+                                        {pair_bits,12u << 16,true},
+                                        {one_bit,48u << 16,true}}) {
+        const auto stage = decode(across_position(index14,bits,control,in_place));
         if (!stage.source.contains("r9 = vertex_extract64(b0[0], b0[1], r8, false);") ||
             !stage.source.contains("r10 = vertex_extract64(b0[0], b0[1], r8, true);"))
             throw std::runtime_error("lost pre-export field or pair");
@@ -2559,15 +2566,20 @@ int main() try {
             const ps5::gpu::Snapshot memory[]{{0x1000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}}};
             const auto bound = archive_graphics::bind(stage.reads,users,memory);
             const auto actual = archive_graphics::descriptor<4>(stage.buffers.at(0).descriptor,stage.reads,bound,users);
-            // The second layout crosses the DWORD boundary at bit 28.
+            // Check both words for a 48-bit field starting at bit 0 or 16.
             constexpr Word slots[]{0xdef,0x9ab,0x210,0x654};
-            table[3] = bits == pair_bits ? slots[index] : (index & 1 ? 0x2108u : 0x9abcu);
+            if (in_place) {
+                table[0] = bits == pair_bits ? slots[index] : (index & 1 ? 0x321089abu : 0x89abcdefu);
+                table[1] = bits == pair_bits ? 0u : (index & 1 ? 0x7654u : 0x3210u);
+            } else table[3] = bits == pair_bits ? slots[index] : (index & 1 ? 0x2108u : 0x9abcu);
             if (actual != table) throw std::runtime_error("wrong pre-export extraction");
         }
     }
     reject_at(across_position(0x946aff0e,pair_bits,12u << 16),30); // signed index
     reject_at(across_position(index14,(3u << 16) | 5u,12u << 16),30);
     reject_at(across_position(index14,pair_bits,17u << 16),30);
+    reject_at(across_position(index14,one_bit,49u << 16,true),30);
+    reject_at(across_position(index14,pair_bits,0,true),30);
     auto replaced = across_position(index14,pair_bits,12u << 16);
     replaced.insert(replaced.begin()+28,lo);
     reject_at(replaced,31); // stale index
@@ -2609,7 +2621,7 @@ int main() try {
         partial.erase(partial.begin()+missing,partial.begin()+missing+2);
         reject_at(after_position(partial),31);
     }
-    for (Word op : {extract4 | 1u,0x94846a04u,0x94ea6b04u}) {
+    for (Word op : {extract4 | 1u,0x94856a04u,0x94ea6b04u}) {
         auto wrong = pair_body;
         wrong.back() = op;
         reject_at(after_position(wrong),33);
@@ -2626,12 +2638,46 @@ int main() try {
     pending_pair.insert(pending_pair.end()-2,wait);
     pending_pair.pop_back();
     (void)translate(after_position(pending_pair));
-    for (Word op : {exec4,extract4}) {
+    constexpr Word into4 = 0x94846a04, into6 = 0x94866a04;
+    for (Word op : {exec4,extract4,into4}) {
         auto first = position_first();
         first.insert(first.begin()+18,op);
         reject_at(first,18);
         reject_at(guarded({full,select_exec,save,execz | 1,op,restore}),18);
     }
+    auto scalar_pair = pair_code(1,12u << 16);
+    scalar_pair.back() = into6;
+    (void)translate(after_position(scalar_pair));
+    for (Word op : {into6 | 1u,into6 ^ 0x100u,0x94e66a04u}) {
+        auto wrong = scalar_pair;
+        wrong.back() = op;
+        reject_at(after_position(wrong),33);
+    }
+    auto no_high = scalar_pair;
+    no_high.erase(no_high.begin()+2,no_high.begin()+4);
+    reject_at(after_position(no_high),31);
+    for (Word write : {lo,0x7d840a83u}) {
+        auto stale = scalar_pair;
+        stale.insert(stale.end()-1,write);
+        reject_at(after_position(stale),34);
+    }
+    auto masked = scalar_pair;
+    masked.insert(masked.begin()+4,{lo,equal_lo,exec4});
+    reject_at(after_position(masked),36); // predicate is not a scalar source
+    auto replaced_mask = masked;
+    replaced_mask.back() = 0x94846a06;
+    replaced_mask.insert(replaced_mask.begin(),{0x8806ff80,1,0x8807ff80,2});
+    replaced_mask.insert(replaced_mask.end(),{choose9,args4});
+    reject_at(after_position(replaced_mask),41); // scalar result kills the old predicate
+    for (Word dst : {4u,5u,6u,7u}) {
+        auto pending = scalar_pair;
+        pending.insert(pending.end()-1,{0xf4200006u | (dst << 6),offset});
+        pending.push_back(wait);
+        reject_at(after_position(pending),35);
+        std::swap(pending.back(),pending[pending.size()-2]);
+        (void)translate(after_position(pending));
+    }
+
     // Overwrite v5 after reading its old value. Evaluate the emitted operands
     // on the host against fixed results, including wrap and masked counts.
     constexpr Word add_shift = 0xd7470005, rhs = 261u << 9;
