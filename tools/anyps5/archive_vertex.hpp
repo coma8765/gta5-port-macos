@@ -217,7 +217,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             check((i.rawWords[0] & 511) == 249 && i.wordCount == 2);
             if (move) check((i.rawWords[1] & 0xff68ff00u) == 0x00000600u);
             else if (i.op == VMulF32) {
-                check((i.rawWords[1] & 0x6f6fbf00u) == 0x06060600u);
+                // Additional full-DWORD form: SGPR * abs(VGPR), no other modifiers.
+                const auto flags = i.rawWords[1] & 0xffffff00u;
+                check((flags & 0x6f6fbf00u) == 0x06060600u ||
+                      (flags == 0x26860600u && a.kind == K::ScalarRegister &&
+                       b.kind == K::VectorRegister && b.absolute));
             } else if (fp_sdwa) {
                 // Full DWORD sources and destination only, no ignored bits.
                 check(!d.sdwaDstUnused && !(i.rawWords[1] & (log ? 0xff400000u : 0x40400000u)));

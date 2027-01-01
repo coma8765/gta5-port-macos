@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 
 from test_shader_1660 import LOAD_WAIT, PARAM, POSITION, mov, program, sop
@@ -44,6 +45,47 @@ def check_median(inspect):
         inspect([op, args, 0], users=(0,), reject="VMed3F32")
 
 
+def check_multiply(inspect):
+    # s8 * abs(v5) -> v5. Check the emitted expression on the host.
+    mul, flags = 0x100A0AF9, 0x26860608
+    code = """
+#include <bit>
+#include <cmath>
+using uint = unsigned;
+using std::abs;
+template<class T, class U> T as_type(U x) { return std::bit_cast<T>(x); }
+int main() {
+"""
+    neg_zero, inf, nan = 0x80000000, 0x7F800000, 0x7FC00001
+    for scalar, vector, expected in [
+        (0xC0000000, 0xBFC00000, 0xC0400000), (0x40000000, 0x3FC00000, 0x40400000),
+        (0x40000000, neg_zero, 0), (neg_zero, 0xBF800000, neg_zero),
+        (0xC0000000, 0xFF800000, 0xFF800000), (inf, 0xBF800000, inf),
+        (nan, 0x3F800000, None), (0x40000000, nan, None), (0, inf, None),
+    ]:
+        out = inspect([mul, flags], users=(scalar,))
+        expr = re.search(r"uint r0 = (.*?);", out)[1]
+        assert expr == f"as_type<uint>(as_type<float>({scalar}u) * abs(as_type<float>(id)))"
+        check = "std::isnan(as_type<float>(r))" if expected is None else f"r == {expected}u"
+        code += f"{{ uint id = {vector}u, r = {expr}; if (!({check})) return 1; }}\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "multiply"
+        sdk = []
+        if sys.platform == "darwin":
+            path = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True)
+            sdk = ["-isysroot", path.strip()]
+        subprocess.run(["c++", *sdk, "-std=c++20", "-x", "c++", "-", "-o", exe],
+                       input=code + "}", text=True, check=True)
+        subprocess.run([exe], check=True)
+
+    inspect([mul, flags], reject="missing vertex user register s8")
+    inspect([0x100A0CF9, flags], users=(0,), reject="VMulF32")  # undefined v6
+    # Partial writes, unused policy, clamp, scaling, subwords, extension,
+    # extra signs/ABS, reserved bits and changes of register bank.
+    for bit in (9, 11, 13, 14, 15, 17, 19, 20, 21, 22, 23, 25, 27, 28, 30, 31):
+        inspect([mul, flags ^ (1 << bit)], users=(0,), reject="VMulF32")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", required=True, type=Path)
@@ -74,6 +116,7 @@ def main():
             return result
 
         check_median(inspect)
+        check_multiply(inspect)
         getpc = 0xBE801F00
         addc = sop(0x82000000, 1, 128, 1)
         select = sop(0x85000000, 2, 129, 128)
