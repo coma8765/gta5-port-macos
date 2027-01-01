@@ -348,10 +348,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
               i.source0.kind == K::VectorRegister && i.source1.kind == K::VectorRegister &&
               i.source2.kind == K::VectorRegister));
         const bool med3 = i.op == O::VMed3F32 && i.family == F::VOP3;
-        const bool med_abs = med3 && i.wordCount == 2 && (i.rawWords[0] & 0xff00u) == 0x0200u &&
-                             i.source0.kind == K::FloatInlineConstant &&
-                             i.source1.kind == K::VectorRegister && i.source1.absolute && !i.source1.negate &&
-                             i.source2.kind == K::IntegerInlineConstant;
+        const bool med_inline = med3 && i.wordCount == 2 && i.source0.kind == K::FloatInlineConstant &&
+                                i.source1.kind == K::VectorRegister && i.source2.kind == K::IntegerInlineConstant;
+        const bool med_abs = med_inline && (i.rawWords[0] & 0xff00u) == 0x0200u &&
+                             i.source1.absolute && !i.source1.negate;
+        const bool med_neg = med_inline && !(i.rawWords[0] & 0xff00u) &&
+                             !i.source1.absolute && i.source1.negate;
         const bool mac64 = i.op == O::VMacF32 && i.family == F::VOP3;
         const bool sdwa = i.destination.explicitSdwaDst;
         const bool move_sdwa = sdwa && i.op == O::VMovB32;
@@ -412,7 +414,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 plain(i.destination,false,mods || med3,move_sdwa,mac64 || scaled_mad) &&
                 (permute || plain(i.source0,mods || i.op == O::VLdexpF32 || select_mods || compare_mods ||
                                    PixelAbsExec::encoding(i),false,move_sdwa)) &&
-                plain(i.source1,mods || select_mods || compare_mods || med_abs) &&
+                plain(i.source1,mods || select_mods || compare_mods || med_abs || med_neg) &&
                 plain(i.source2,mods) && plain(i.source3));
         if (mask_loop && mask_loop->lower(i,pred,inputs,sm,body,read,require)) {
             if (pc == mask_loop->work.latch) {
@@ -1472,12 +1474,14 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             break;
         }
         case O::VMed3F32: {
-            require(med3 && (i.rawWords[0] & 0x7f00u) == (med_abs ? 0x0200u : 0u) && !(i.rawWords[1] >> 27) &&
+            require(med3 && (i.rawWords[0] & 0x7f00u) == (med_abs ? 0x0200u : 0u) &&
+                    (i.rawWords[1] >> 27) == (med_neg ? 2u << 2 : 0u) &&
                     i.destination.clamp == bool(i.rawWords[0] & 0x8000u));
             median = true;
             auto middle = read(i.source1);
-            // Clear the sign before ordering, preserving NaN payloads and mapping -0 to +0.
+            // Apply the source modifier before ordering, preserving NaN payloads.
             if (med_abs) middle = "(" + middle + " & 0x7fffffffu)";
+            if (med_neg) middle = "(" + middle + " ^ 0x80000000u)";
             const auto value = "med3_bits(" + read(i.source0) + ", " + middle + ", " + read(i.source2) + ")";
             if (i.destination.clamp) emit_float("as_type<float>(" + value + ")");
             else emit_bits(value);
