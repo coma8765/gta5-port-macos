@@ -786,7 +786,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             if (arm.waiting_pair)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
-            bool nested_wait = false;
+            bool nested_wait = false, nested_field = false;
             if (guards.size() == 2 && arm.alternate_end == guards.front().target &&
                 arm.mask.uniform && guards.front().mask.uniform && !pending &&
                 (i.op == SLoadDword || i.op == SWaitcnt) && read_arm.nested(program,pc)) {
@@ -800,13 +800,17 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 if (pending) {
                     check(i.op == SWaitcnt && i.wordCount == 1 && i.rawWords[0] == 0xbf8cc07fu);
                     nested_wait = true;
+                } else if (i.op == SBfeU32) {
+                    check(read_arm.nested_field(i,sm));
+                    nested_field = true;
+                    arm.clobbers_scc = true;
                 } else check(i.op == SBranch || (i.op == VMovB32 && d.kind == K::VectorRegister));
             }
             const bool target_compare = guards.size() == 1 && arm.target_read.compare(i,sm);
             const bool field_group = arm.fields && arm.fields->accepts(pc);
             check(field_group || guarded_quad || guarded_reload || local_save || local_product || local_increment ||
                   (i.op == SBranch && arm.alternate_end) ||
-                  nested_raw || nested_wait ||
+                  nested_raw || nested_wait || nested_field ||
                   private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
@@ -1359,6 +1363,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 // The skipped load must leave the payload[2] vote intact.
                 const unsigned base = guards.front().target_read.data;
                 save(base,{});
+                save(base+1,{}); // Discard the extracted field before restoring the pair.
                 masks[base] = *g.nested_pair;
                 g.nested_pair.reset();
             }

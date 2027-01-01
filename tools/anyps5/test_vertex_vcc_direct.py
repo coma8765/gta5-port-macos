@@ -15,6 +15,7 @@ USE = [0x7e0a0204, 0x7e100207]
 
 BASE = [0xf4000d0f, 0xfa000000, LOAD_WAIT]  # s[30:31]+0
 RAW = [0xf400010f, 0xfa000004, LOAD_WAIT]   # s[30:31]+4 into s4
+FIELD = [0x9385ff04, 0x000c000e]  # s5 = s4[25:14], unsigned
 VOTES = [GT[0], 0x86860005, GT[0], 0x86868406, GT[0], 0x86868607]
 
 
@@ -69,23 +70,25 @@ constexpr bool run(uint bits, uint x, uint y) {
             self.lower(PRIOR + GT + branch(QUAD + USE) + [0x7e0a0200 | reg], 'VMovB32')
         self.lower(PRIOR + GT + branch(QUAD + VOTES[:3] + [0x86868405]), 'VCmpGtF32')
 
-    def check_nested_join(self, stage, fallback):
+    def check_nested_join(self, stage, fallback, cases=((31, 31),)):
         helper = re.search(r'inline uint rdna_order.*?inline bool rdna_compare.*?\n}', stage, re.S)
         body = re.search(r'instance_id\]\].*?\) \{(.*?)return float4\(as_type<float>\((\w+)\), '
                          r'as_type<float>\((\w+)\)', stage, re.S)
-        self.compile_join('using uint = unsigned;\n' + helper[0].replace('inline ', 'constexpr ') + """
-constexpr bool run(uint outer, uint inner, uint next, uint x, uint y) {
+        code = 'using uint = unsigned;\n' + helper[0].replace('inline ', 'constexpr ') + """
+constexpr bool run(uint outer, uint inner, uint next, uint x, uint y, uint raw = 31) {
     struct uint2 { uint x, y; };
     uint2 shapes[]{{0, 42}};
-    uint b16[20]{}, b0[]{31}, data0[]{31}, id = 41, inst = 42;
+    uint b16[20]{}, b0[]{raw}, data0[]{31}, id = 41, inst = 42;
     b16[16] = outer;
     b16[9] = inner;
     b16[10] = next;
 """ + body[1] + f"return {body[2]} == x && {body[3]} == y;\n}}\n" + """
 static_assert(run(1, 1, 1, 1, 2));
-static_assert(run(0, 1, 1, 31, 42));
 static_assert(run(0x7fc00000u, 0x80000000u, 1, 3, 42));
-""" + f"static_assert(run(0, 0, 0, {fallback}, 42));")
+""" + f"static_assert(run(0, 0, 0, {fallback}, 42));"
+        for raw, expected in cases:
+            code += f"\nstatic_assert(run(0, 1, 1, {expected}, 42, {raw}u));"
+        self.compile_join(code)
 
     def test_nested_word_join(self):
         # The skipped raw load restores the word-2 vote in s[4:5].
@@ -95,6 +98,44 @@ static_assert(run(0x7fc00000u, 0x80000000u, 1, 3, 42));
         self.check_nested_join(stage, 41)
         self.lower(BASE + arm + [0x7e0a0204], 'VMovB32')
         self.lower(BASE + nested(RAW, [0x7e0a0204]), 'VMovB32')
+
+    def test_nested_field(self):
+        active = RAW + FIELD + [0x7e0a0205]
+        # On bypass, EXEC & s[4:5] still tests payload[2].
+        alternate = [0x87ea047e, 0xbf860001, 0x7e0a0283]
+        cases = ((0xfc003fff, 0), (1 << 14, 1), (1 << 25, 2048), (0xffffffff, 4095))
+        self.check_nested_join(self.lower(BASE + nested(active, alternate)), 41, cases)
+        for use in ([0x7e0a0204], [0x7e0a0205]):
+            self.lower(BASE + nested(active, use), 'VMovB32')
+            self.lower(BASE + nested(active) + use, 'VMovB32')
+        # Exercise the shared BFE lowering with an observable SCC consumer
+        # outside the guarded region, where scalar selects are permitted.
+        stage = self.lower(RAW + FIELD + [0x85068182, 0x7e0a0205, 0x7e100206])
+        self.assertRegex(stage, r'uint (r\d+) = \(b22\[0\] >> 14u\) & 4095u;\s+'
+                                r'uint r\d+ = \(\1 != 0u\) \? 2u : 1u;')
+        # A previously defined SCC survives the load alone. After BFE,
+        # neither the old SCC nor the arm-local nonzero test may escape.
+        prefix = [0xbf068080] + BASE
+        branch_scc = [0xbf840001, 0x7e0a0283]
+        self.lower(prefix + nested(RAW) + branch_scc)
+        self.lower(prefix + nested(active) + branch_scc, 'SCbranchScc0')
+        self.lower(prefix + nested(active, branch_scc), 'SCbranchVccz')
+
+    def test_nested_field_rejections(self):
+        op, field = FIELD
+        for literal in (field-1, field+1, field | 32, 14, 11 << 16 | 14,
+                        19 << 16 | 14, 33 << 16 | 14, field | 0x80000000):
+            self.lower(BASE + nested(RAW + [op, literal]), 'SBfeU32')
+        for other in (op+1, op-0x10000, op+0x10000, 0x93eaff04):
+            self.lower(BASE + nested(RAW + [other, field]), 'SBfeU32')
+        self.lower(BASE + nested(RAW + [op+0x800000, field]), 'SBfeI32')
+        self.lower(BASE + nested(RAW + [0x93858004]), 'SBfeU32')  # inline instead of literal
+        self.lower(BASE + nested(RAW + FIELD + [0x93eaff04, 0x1001a]), 'SBfeU32')
+        for prefix in ([], RAW[:2], RAW + [0x7e0a0204], RAW + FIELD):
+            self.lower(BASE + nested(prefix + FIELD), 'SBfeU32')
+        self.lower(BASE + nested(RAW + [mov(4, 129)] + FIELD), 'SMovB32')
+        self.lower(nested(RAW + FIELD), 'SLoadDword')
+        self.lower(BASE + nested(RAW, FIELD), 'SBfeU32')
 
     def test_nested_word_rejections(self):
         arm = nested(RAW)
