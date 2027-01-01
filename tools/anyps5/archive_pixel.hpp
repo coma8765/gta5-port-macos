@@ -1477,6 +1477,16 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 pred.enter(bit,pc,0,retained_pair,inputs,require);
                 break;
             }
+            if (i.op == O::VCmpxLtF32 && pred.copies.empty()) {
+                require(clean_quad_entry && !outer && !row && !mask_loop && back_edges.empty() &&
+                        !exports.seen && !pending && choices.waiting.empty() && sm.pending_words().none());
+                coverage.terminal_compare(program,i,pred,require);
+                coverage.keep = define("bool","!(" + exec_comparison(i,read,pred.compare_float,require) + ")");
+                masks[saved] = {};
+                pred.scc.clear();
+                skip_until = coverage.immediate_restore;
+                break;
+            }
             if (pred.copies.empty()) {
                 require(i.op == O::VCmpxNltF32 && !pred.guarded());
                 target = image_restore = PixelCoverage::image_arm(program,i,saved,require);

@@ -1,4 +1,5 @@
 #pragma once
+#include "archive_exec_compare.hpp"
 #include "archive_pixel_predicates.hpp"
 
 namespace archive_graphics {
@@ -88,6 +89,39 @@ struct PixelCoverage {
         return start;
     }
 
+    // Both terminal forms use an unmodified DWORD comparison against
+    // a fresh literal. Excluding zero and subnormal limits makes the
+    // result independent of FP32 input flush, even for a subnormal VGPR.
+    static bool literal_lt(const ShaderRecompiler::RdnaProgram& program, unsigned pc) {
+        using namespace ShaderRecompiler;
+        using O = RdnaOpcode;
+        using K = RdnaOperandKind;
+        using F = RdnaInstructionFamily;
+        if (pc < 8) return false;
+        const auto* cmp = FindInstructionAtProgramCounter(program,pc);
+        const auto* limit = FindInstructionAtProgramCounter(program,pc-8);
+        if (!cmp || cmp->op != O::VCmpxLtF32 || cmp->family != F::VOPC || cmp->opcodeId != 0x11 ||
+            cmp->wordCount != 2 || cmp->destination.kind != K::ExecLo || cmp->destination2.kind != K::Unknown ||
+            cmp->source0.kind != K::VectorRegister || cmp->source1.kind != K::ScalarRegister ||
+            cmp->rawWords[0] != (0x7c2200f9u | (cmp->source1.reg << 9)) ||
+            cmp->rawWords[1] != (0x86060000u | cmp->source0.reg) ||
+            !limit || limit->op != O::SMovB32 || limit->wordCount != 2 || limit->source0.kind != K::LiteralConstant ||
+            limit->destination.kind != K::ScalarRegister || limit->destination.reg != cmp->source1.reg ||
+            !(limit->source0.value & 0x7f800000u)) return false;
+
+        // Keep the prefix straight-line. CMPX already requires a drained
+        // vector queue. Require all earlier scalar issues to have retired too.
+        bool pending = false;
+        for (const auto& op : program.instructions) {
+            if (op.programCounter >= pc) break;
+            if (op.family == F::SOPP && op.op != O::SWaitcnt && op.op != O::SInstPrefetch &&
+                op.op != O::SNop) return false;
+            if (op.family == F::SMEM) pending = true;
+            if (op.op == O::SWaitcnt && !(op.rawWords[0] & 0x3f00u)) pending = false;
+        }
+        return !pending;
+    }
+
     // CMPX selects lanes of the expanded quad. An EXECZ bypass leaves
     // original coverage C intact. Otherwise SCC0 tests C & ~EXEC, which
     // can be empty even with surviving helpers. Only covered lanes can
@@ -101,30 +135,8 @@ struct PixelCoverage {
         auto at = [&](unsigned pos) { return FindInstructionAtProgramCounter(program,pos); };
         // comparison_arm checked EXECZ and its exact restore. The region
         // protects both words of that copy while pred.saved protects C.
-        if (arm.alternate || arm.restore_pc || arm.restore == saved || arm.start < 8 ||
-            arm.start+12 != pc || arm.target != pc+8) return false;
-        const auto* cmp = at(arm.start);
-        const auto* limit = at(arm.start-8);
-        // Require a DWORD compare against a fresh literal. Excluding zero
-        // and subnormal limits keeps the result independent of FP32 flush.
-        if (!cmp || cmp->op != O::VCmpxLtF32 || cmp->wordCount != 2 ||
-            cmp->destination2.kind != K::Unknown || cmp->source0.kind != K::VectorRegister ||
-            cmp->source1.kind != K::ScalarRegister || (cmp->rawWords[1] >> 8) != 0x860600u ||
-            !limit || limit->op != O::SMovB32 || limit->source0.kind != K::LiteralConstant ||
-            limit->destination.kind != K::ScalarRegister || limit->destination.reg != cmp->source1.reg ||
-            !(limit->source0.value & 0x7f800000u)) return false;
-
-        // Keep the prefix straight-line. CMPX already requires a drained
-        // vector queue. Require all earlier scalar issues to have retired too.
-        bool pending = false;
-        for (const auto& op : program.instructions) {
-            if (op.programCounter >= arm.start) break;
-            if (op.family == F::SOPP && op.op != O::SWaitcnt && op.op != O::SInstPrefetch &&
-                op.op != O::SNop) return false;
-            if (op.family == F::SMEM) pending = true;
-            if (op.op == O::SWaitcnt && !(op.rawWords[0] & 0x3f00u)) pending = false;
-        }
-        if (pending) return false;
+        if (arm.alternate || arm.restore_pc || arm.restore == saved ||
+            arm.start+12 != pc || arm.target != pc+8 || !literal_lt(program,arm.start)) return false;
 
         // Only two lane-local RTZ packs may run on the restored quad.
         // Each can overwrite its own input. The second must still read
@@ -146,6 +158,53 @@ struct PixelCoverage {
             live && live->op == O::Exp && (live->rawWords[0] & ~0x70u) == 0xf8001c0fu &&
             live->rawWords[1] == (xy->destination.reg | (zw->destination.reg << 8)) &&
             disabled && disabled->rawWords[0] == (live->rawWords[0] & ~15u);
+    }
+
+    static bool disabled_exit(const ShaderRecompiler::RdnaProgram& program, unsigned target) {
+        using O = ShaderRecompiler::RdnaOpcode;
+        auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(program,pc); };
+        const auto* done = at(target-4);
+        const auto* clear = at(target);
+        const auto* exp = at(target+4);
+        const auto* end = at(target+12);
+        return program.instructions.back().programCounter == target+12 &&
+            done && done->op == O::SEndpgm && clear && clear->rawWords[0] == 0xbefe0480u &&
+            exp && exp->op == O::Exp && exp->wordCount == 2 && exp->unsupportedReason.empty() &&
+            !exp->exportEnableMask && exp->exportValidMask && exp->exportIsLast && !exp->rawWords[1] &&
+            end && end->rawWords[0] == 0xbf810000u;
+    }
+
+    // VCC holds the protected pre-WQM coverage C. CMPX writes only EXEC,
+    // selecting R from the expanded quad. EXECZ restores C unchanged.
+    // Otherwise VCC becomes C & ~R, so SCC0 disables export exactly when
+    // no covered lane survives. Both paths export C & ~R, including when
+    // only helpers compare true. Neither branch requires a host wave vote.
+    void terminal_compare(const ShaderRecompiler::RdnaProgram& program,
+                          const ShaderRecompiler::RdnaInstruction& cmp,
+                          const PixelPredicates& pred, auto require) {
+        using namespace ShaderRecompiler;
+        using O = RdnaOpcode;
+        const auto pc = cmp.programCounter;
+        require(pred.saved == 106 && !pred.guarded() && !pred.expanding && !exact_writes &&
+                literal_lt(program,pc) && comparison_arm(program,cmp,pred.saved,require) == pc+20);
+        auto at = [&](unsigned pos) { return FindInstructionAtProgramCounter(program,pos); };
+        const auto* remove = at(pc+12);
+        const auto* branch = at(pc+16);
+        require(remove && remove->op == O::SAndn2B64 && remove->wordCount == 1 &&
+                remove->unsupportedReason.empty() && remove->rawWords[0] == 0x8aea7e6au &&
+                branch && branch->op == O::SCbranchScc0 && branch->wordCount == 1 &&
+                branch->unsupportedReason.empty() && branch->branchTarget == pc+36 &&
+                disabled_exit(program,pc+36));
+        // Require the same uncompressed color target. PixelExports still
+        // validates the live sources, format, attachment and write masks.
+        const auto* live = at(pc+24);
+        const auto* disabled = at(pc+40);
+        require(live && live->op == O::Exp && live->wordCount == 2 &&
+                (live->rawWords[0] & ~0x70u) == 0xf800180fu &&
+                disabled && disabled->rawWords[0] == (live->rawWords[0] & ~15u));
+        empty = branch->branchTarget;
+        pair = pred.saved;
+        immediate_restore = pc+20;
     }
 
     bool match(const ShaderRecompiler::RdnaProgram& program,
@@ -231,12 +290,8 @@ struct PixelCoverage {
             !branch->unsupportedReason.empty()) return false;
         const auto target = branch->branchTarget;
         if (empty && target != empty) return false;
-        if (target <= i.programCounter+12 || program.instructions.back().programCounter != target+12)
-            return false;
-        const auto* done = at(target-4);
-        const auto* clear = at(target);
+        if (target <= i.programCounter+12 || !disabled_exit(program,target)) return false;
         const auto* exp = at(target+4);
-        const auto* end = at(target+12);
         // A matching null export on both exits still needs the ordinary
         // live export validation. Never infer a color target from it.
         const auto* live = at(i.programCounter+12);
@@ -252,11 +307,7 @@ struct PixelCoverage {
             std::ranges::none_of(program.instructions, [&](const auto& op) {
                 return op.branchTarget > depth->programCounter && op.branchTarget < target;
             });
-        if (!done || done->op != O::SEndpgm || !clear || clear->rawWords[0] != 0xbefe0480u ||
-            !exp || exp->op != O::Exp || exp->wordCount != 2 || !exp->unsupportedReason.empty() ||
-            (!null_exit && !depth_exit && ((exp->rawWords[0] & ~0x470u) != 0xf8001800u || exp->exportTarget >= 8)) ||
-            exp->exportEnableMask || !exp->exportValidMask ||
-            !exp->exportIsLast || exp->rawWords[1] || !end || end->rawWords[0] != 0xbf810000u)
+        if (!null_exit && !depth_exit && ((exp->rawWords[0] & ~0x470u) != 0xf8001800u || exp->exportTarget >= 8))
             return false;
         immediate_restore = immediate ? i.programCounter+8 : 0;
         exact_start = !empty && !wqm && !pred.guarded() ? i.programCounter+12 : 0;
