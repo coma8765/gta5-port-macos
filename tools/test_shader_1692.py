@@ -15,6 +15,10 @@ def mac(dst, scale):
 
 
 def arithmetic():
+    # WQM keeps at least the invoking lane. A local EXECZ must leave
+    # the fallthrough write visible after both exact restores.
+    yield (ZERO, 0xbe88047e, 0xbefe0a7e, 0xbe8a047e, 0xbf880001,
+           0x7e000281, restore(10), restore(8)), 1
     for x, y in ((0, 0), (0xffffffff, 1), (0x80000000, 0x7fffffff), (0, 0xffffffff)):
         inputs = (*vector(0, x), *vector(1, y))
         yield (*inputs, 0x28000300), max(x, y)
@@ -453,14 +457,51 @@ struct Image {
                     [*write(1, 127)], [*write(0, 126)]):
             self.probe([*bad, ZERO, pixel.FULL, 0], regs, reject="unsupported pixel")
 
-    def test_nested_exec_copies(self):
-        # The write after both local restores still sees the narrowed EXEC.
-        # Compare the emitted select against empty, mixed and full quads.
-        begin = [ZERO, 0xbe88047e, 0xbefe0a7e]
-        arm = [0xbeea047e, 0xbe8a047e, restore(10), restore(VCC), 0x7e000281]
-        code = [*begin, compare(0xc5, 128, 2), save(6, VCC), 0xbf880005,
-                *arm, restore(6), restore(8), pixel.FULL, 0]
-        stage = self.probe(code)
+    def test_wqm_execz(self):
+        begin = [ZERO, 0xbe88047e, 0xbefe0a7e, 0xbe8a047e]
+        end = [restore(10), restore(8), pixel.FULL, 0]
+        load = [0xf4280100, 0xfa000010]
+        wait = 0xbf8cc07f
+        # The branch cannot skip a read or its wait on a live WQM path.
+        body = [*load, wait, 0x7e000204]
+        live = self.probe([*begin, 0xbf880004, *body, *end])
+        self.assertIn('b0[4]', live)
+        self.probe([*begin, 0xbf880003, *load, 0x7e000204, *end], reject='dataflow')
+        # An explicitly empty inner guard skips both operations. A skipped
+        # wait cannot discharge a read issued before the guard.
+        empty = [save(6, 128), 0xbf880003, *load, wait, restore(6)]
+        skipped = self.probe([*begin, 0xbf880006, *empty, *end])
+        self.assertNotIn('b0[', skipped)
+        self.assertIn('uint4(r0, r0, r0, r0)', skipped)
+        self.probe([*begin, *load, 0xbf880005, save(6, 128), 0xbf880001, wait,
+                    restore(6), 0x7e000204, *end], reject='dataflow')
+        # Nonempty WQM says nothing about membership after a varying compare.
+        self.probe([*begin, 0xbf880007, compare(0xc5, 128, 2), save(6, VCC),
+                    0xbf880003, *load, wait, restore(6), *end], reject='unproven pixel scalar read')
+        for arm, reason in (
+            ([0xbf88ffff, ZERO], 'SCbranchExecz'),
+            ([0xbf880001, *vector(0, 7)], 'SCbranchExecz'),
+            ([0xbf880002, ZERO], 'SCbranchExecz'),
+            ([0xbf880001, 0xbe8a0380], 'SMovB32'),
+            ([0xbf880001, 0xbe8b0380], 'SMovB32'),
+            ([0xbf880002, restore(10), 0xbe8a047e], 'SMovB64'),
+            ([0xbf880001, ZERO, restore(12)], 'SCbranchExecz'),
+        ):
+            with self.subTest(arm=arm):
+                self.probe([*begin, *arm, *end], reject=reason)
+        self.probe([*begin[:-1], 0xbf880001, ZERO, *end], reject='SCbranchExecz')
+
+        # A second EXECZ proves a nonempty return, never a complete loop.
+        # Check the first stop to distinguish that proof from a blanket skip.
+        loop = [0xbf880004, ZERO, 0xbf880002, ZERO, 0xbf82fffb]
+        self.probe([*begin, *loop, *end], reject='at byte 24')
+        for index, word in [(1, 0xbf820001), (1, 0xbf820002), (2, 0xbf800000),
+                            (2, 0xbf880001), (3, restore(10))]:
+            bad = loop.copy()
+            bad[index] = word
+            self.probe([*begin, *bad, *end], reject='at byte 16')
+
+    def check_quad(self, stage):
         body = re.search(r'    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),',
                          stage, re.S)
         self.assertIsNotNone(body)
@@ -480,6 +521,16 @@ static_assert(quad(1,2,3,4) == 15);
 """
         subprocess.run(['clang++', '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'],
                        input=source, text=True, check=True)
+
+    def test_nested_exec_copies(self):
+        # The write after both local restores still sees the narrowed EXEC.
+        # Compare the emitted select against empty, mixed and full quads.
+        begin = [ZERO, 0xbe88047e, 0xbefe0a7e]
+        arm = [0xbeea047e, 0xbe8a047e, restore(10), restore(VCC), 0x7e000281]
+        inner = [compare(0xc5, 128, 2), save(6, VCC), 0xbf880005, *arm, restore(6)]
+        for words in (inner, [0xbe8c047e, 0xbf880009, *inner, restore(12)]):
+            stage = self.probe([*begin, *words, restore(8), pixel.FULL, 0])
+            self.check_quad(stage)
 
         # An outer copy can span a complete inner region. A known empty
         # EXEC skips the local save and its matching restore together.

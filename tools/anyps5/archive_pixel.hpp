@@ -476,6 +476,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 saved = dst;
             } else if (i.destination.kind == K::ExecLo) {
                 if (pred.local_copy()) {
+                    const auto restore = pred.copies.back().restore_pc;
+                    require(!restore || pc == restore);
                     require(i.rawWords[0] == (0xbefe0400u | pred.copies.back().pair));
                     if (pred.expanding) pred.restore_helpers(pc,inputs,body,require);
                     pred.copies.pop_back();
@@ -534,9 +536,24 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             break;
         }
         case O::SCbranchExecz: {
+            if (!pred.guarded()) {
+                // A represented fragment makes entry EXEC nonempty. WQM
+                // only adds lanes, and every completed guard restored EXEC.
+                // Do not infer this from a filtered mask or an individual
+                // lane predicate. Fall through with all loads and waits intact.
+                require(wqm && !coverage.empty && !loop && pred.local_copy() &&
+                        i.family == F::SOPP && i.wordCount == 1 && i.branchTarget > pc+4);
+                auto& copy = pred.copies.back();
+                const auto* target = FindInstructionAtProgramCounter(program,i.branchTarget);
+                require(!copy.restore_pc && target && target->wordCount == 1 &&
+                        target->unsupportedReason.empty() && target->rawWords[0] == (0xbefe0400u | copy.pair));
+                if (auto edge = back_edges.find(pc); edge != back_edges.end())
+                    require(pred.checked_latch(program,pc,edge->second,i.branchTarget));
+                copy.restore_pc = i.branchTarget;
+                break;
+            }
             // No wave reduction is needed when skipping directly to restore.
             // An empty EXEC then has exactly the same VGPR effects as no writes.
-            require(pred.guarded());
             auto& region = pred.regions.back();
             require(i.family == F::SOPP && region.restore != pred.none &&
                     pc == region.start+4 && i.branchTarget > pc);
@@ -729,7 +746,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require(i.op == O::VCmpxNltF32 && !pred.guarded());
                 target = image_restore = PixelCoverage::image_arm(program,i,saved,require);
             } else {
-                require(pred.local_copy() && (i.op != O::VCmpxNltF32 || i.wordCount == 2));
+                require(pred.local_copy() && !pred.copies.back().restore_pc &&
+                        (i.op != O::VCmpxNltF32 || i.wordCount == 2));
                 pair = pred.copies.back().pair;
                 target = PixelCoverage::comparison_arm(program,i,pair,require);
                 // Transfer protection of both words to the new region.
