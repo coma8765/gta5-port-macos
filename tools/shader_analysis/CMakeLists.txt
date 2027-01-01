@@ -114,6 +114,8 @@ if(BUILD_TESTING)
                     vertex_scc_direct_quad vertex_entry_vote_pair
                     vertex_scc_pointer_quad vertex_exec_two_joins vertex_exec_descriptor_980
                     pixel_saved_vote pixel_exec_wide_payload pixel_nested_exec_pair pixel_exec_descriptor_pair
+                    pixel_exec_descriptor_84 pixel_exec_second_descriptor
+                    pixel_exec_late_descriptor pixel_nested_late_descriptor
                     pixel_single_exec_pair pixel_exec_quad_reload
                     pixel_cmpx_lt_restore pixel_guarded_move pixel_packed_abs
                     pixel_dual_scc_pair pixel_pair_compare pixel_pair_multiply pixel_pair_word
