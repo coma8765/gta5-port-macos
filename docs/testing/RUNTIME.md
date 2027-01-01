@@ -106,6 +106,62 @@ or `checkpoint_pending_qsort`, choose a boundary after the operation
 finishes. A checkpoint can contain guest memory. Keep archives and raw
 diagnostics outside Git and follow the [reporting guidance](../SECURITY.md).
 
+### Reuse a checkpoint across a display label rebuild
+
+The default identity still includes the running Mach-O UUID. Use the original
+worker for existing archives. The only supported rebuild in version 1 changes
+the Metal presentation command buffer label between `Scanout` and `Present`.
+This is a diagnostic label in [the presenter](../../experiments/live/window.mm).
+It never selects a shader, changes a draw or enters serialized state.
+
+Use an isolated static build without an external `optimized/index.json`
+beside the build directory. Set `SOURCE` to the generated guest directory
+and `STATE` to a new file in a private directory. Keep the environment,
+build and source fixed. Both operations must opt in.
+
+```sh
+python3 -B tools/arm_prebuild.py --build-dir build --source "${SOURCE:?}" \
+  --display-label Scanout --launch --auto --native-checkpoint \
+  --checkpoint-renderer-compatible --checkpoint-save "${STATE:?}" \
+  --checkpoint-after-submission 1
+python3 -B tools/arm_prebuild.py --build-dir build --source "${SOURCE:?}" \
+  --display-label Present --launch --auto --native-checkpoint \
+  --checkpoint-renderer-compatible --checkpoint-load "${STATE:?}"
+```
+
+[Worker preparation](../../tools/arm_prebuild.py) adds content hashes for
+the compiler, linker driver, objects and archives to the existing recipe,
+generator, extractor and guest input fingerprint. The signed `PS5R0001`
+record contains that common key, the label and a digest of the ordered
+generated objects. Each label has its own cache key and signed worker.
+Normal qualification and ARM admission still apply.
+
+[The verifier](../../experiments/live/renderer_identity.cpp) checks the
+private cache key and exact manifest digest, strict signature, hardened
+runtime and JIT entitlement. It hashes the linked file up to the verified
+trailing signature, excluding only the UUID and seven label bytes. This
+retains the build and program digests, code, data and layout. It also
+binds the sorted `PS5_` environment. The usual module snapshots, provider
+bindings, execution and service ABI, heap and mapping choices, graphics
+contracts, clock and timeout still enter the archive identity. The
+[archive reader](../../src/checkpoint/archive.hpp) compares it before
+calling the state visitor.
+
+Version 1 supports headless Automatic only. It excludes replay saves,
+external shader indexes and indexed compiler overrides. A changed build
+path, instrumentation setting or regenerated object can cause rejection.
+On `checkpoint_renderer_proof` or `checkpoint_incompatible`, start fresh
+without the checkpoint flags. Never edit an archive or reuse a proof
+from another worker.
+
+Run `ctest --test-dir build -V -R '^runtime[.]native_checkpoint_renderer$'`
+for the [generated comparison](../../tests/runtime/native_checkpoint_renderer.py).
+After the first submission the guest clears a label, submits again, joins
+a worker and software-renders four RGBA pixels in direct memory. Compare
+both rows, the remaining service history and terminal guest state with
+the destination worker's uninterrupted run. This test does not present
+a window or validate a game's Metal output.
+
 ### Run a headless menu probe after restore
 
 Read `flips=N` from the save record. Choose three **absolute** VideoOut

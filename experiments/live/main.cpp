@@ -18,6 +18,7 @@
 #include <mach-o/dyld.h>
 #endif
 #include "../gpu/diagnostics.hpp"
+#include "../gpu/realtime_shader_cache.hpp"
 #include "../gpu/save.hpp"
 
 #include <algorithm>
@@ -448,7 +449,7 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                 throw std::invalid_argument("checkpoint_requires_native");
             if (!parsed || (window && options.headless_only())) {
                 std::cerr << "usage: ps5_live IMAGE " << mode << " [--shader-library DIR [--shader-requests NEW_DIR [--shader-exporter DIR [--shader-store DIR]]]] [--stop-after-first-submission | --capture-command-root NEW_FILE | --skip-draw-flips N | --menu-probe-flips A,B,C] [--scoped-seconds 1..1800 (1..5400 with --menu-probe-flips)] [--guest-clock-divisor 1..32 (no checkpoints above 1)] [--native-arm64] [--validate-runtime] [--extended-mappings | --large-mappings (8 GiB, no checkpoints)] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
-                             "[--checkpoint-observe-from COUNT] [--native-checkpoint (--auto only, window requires load-only) "
+                             "[--checkpoint-observe-from COUNT] [--checkpoint-renderer-compatible] [--native-checkpoint (--auto only, window requires load-only) "
                              "[--checkpoint-load FILE [--capture-next-submission NEW_FILE --step-events N]] [--checkpoint-save NEW_FILE (--checkpoint-after-init | "
                              "--checkpoint-after-calls COUNT | --checkpoint-after-submission COUNT) [--stop-after-checkpoint]]]\n"
                              "Menu probes require three positive absolute flips A < B < C. With checkpoints use headless "
@@ -474,6 +475,9 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                 profile::RealtimeOptions shaders;
                 shaders.shader_library = options.shader_library ? std::filesystem::path(options.shader_library)
                     : std::filesystem::path(LIVE_BUILD).parent_path() / "optimized";
+                // An external shader pack is outside the signed worker.
+                if (options.renderer_compatible && !ps5::gpu::realtime_shader_index_missing(shaders.shader_library))
+                    throw std::invalid_argument("checkpoint_renderer_proof");
                 shaders.shader_game = argv[1];
                 if (auto tools = profile::automatic_window_tools(
                         automatic, window != nullptr, options.enabled(), options.shader_library != nullptr,

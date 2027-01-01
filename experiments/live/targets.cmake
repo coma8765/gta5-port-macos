@@ -242,7 +242,8 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
     set_source_files_properties(experiments/gpu/scoped_indexed.mm experiments/live/window_frame.mm PROPERTIES
         COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(live_session PRIVATE live_indexed_metal feedback_metal "-framework Foundation" "-framework Metal")
-    target_link_libraries(live_session PUBLIC ps5_runtime PRIVATE ps5_content)
+    target_sources(live_session PRIVATE experiments/live/renderer_identity.cpp)
+    target_link_libraries(live_session PUBLIC ps5_runtime PRIVATE ps5_content "-framework Security")
     target_include_directories(live_session PUBLIC experiments/live)
     add_executable(scoped_plugins_test tests/runtime/scoped_plugins.cpp)
     target_link_libraries(scoped_plugins_test PRIVATE live_session)
@@ -280,7 +281,10 @@ if(APPLE AND TARGET ps5_cpu AND BUILD_TESTING)
         add_test(NAME runtime.native_checkpoint_menu COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/runtime/native_checkpoint_iteration.py"
             "${PROJECT_SOURCE_DIR}" "${CMAKE_BINARY_DIR}" menu)
+        add_test(NAME runtime.native_checkpoint_renderer COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/runtime/native_checkpoint_renderer.py" "${CMAKE_BINARY_DIR}")
         set_tests_properties(runtime.native_checkpoint_graphics runtime.native_checkpoint_menu
+            runtime.native_checkpoint_renderer
             PROPERTIES RUN_SERIAL TRUE TIMEOUT 540)
     endif()
     if(TARGET native_owner_test)

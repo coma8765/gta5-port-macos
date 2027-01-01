@@ -20,7 +20,7 @@ struct Checkpoints {
     std::function<void(std::stop_token)> prepare_render;
     SessionRender render;
     uint64_t calls{}, submissions{};
-    bool native_checkpoint{}, initialized{}, until_submission{}, stop_after_checkpoint{};
+    bool renderer_compatible{}, native_checkpoint{}, initialized{}, until_submission{}, stop_after_checkpoint{};
     uint64_t observe{};
     const char* next_submission{};
     uint64_t step_events{};
@@ -114,6 +114,10 @@ struct Checkpoints {
                 extended_mappings = true;
                 continue;
             }
+            if (flag == "--checkpoint-renderer-compatible" && !renderer_compatible) {
+                renderer_compatible = true;
+                continue;
+            }
             if (flag == "--native-checkpoint" && !native_checkpoint) { native_checkpoint = true; continue; }
             if (flag == "--stop-after-checkpoint" && !stop_after_checkpoint) {
                 stop_after_checkpoint = true;
@@ -172,6 +176,8 @@ struct Checkpoints {
         if (large_mappings && (extended_mappings || enabled())) return false;
         // Native saves are one-shot, after a completed dispatcher iteration.
         if (!valid_submission_step()) return false;
+        if (renderer_compatible && (!native_checkpoint || automatic_window || stop_after_checkpoint))
+            return false;
         if (native_checkpoint != bool(load || save)) return false;
         // A replay observation covers the whole prefix of one fresh execution.
         if (stop_after_checkpoint && (!save || load || observe)) return false;

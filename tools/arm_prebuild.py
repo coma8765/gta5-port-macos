@@ -96,7 +96,7 @@ def recipe(build):
     return compile_args, link, macro
 
 
-def fingerprint(build, recipe_args):
+def fingerprint(build, recipe_args, *, renderer=False):
     compile_args, link, _ = recipe_args
     h = hashlib.sha256(json.dumps(recipe_args).encode())
     # ps5_native_text includes the exact IntegerComparator proof. The
@@ -109,6 +109,8 @@ def fingerprint(build, recipe_args):
     for path in paths:
         h.update(path.name.encode() + bytes.fromhex(digest(path)))
     for arg in [compile_args[0], link[0], *(a for a in link if a.endswith(('.o', '.a')))]:
+        if renderer:
+            h.update(bytes.fromhex(digest(build / arg)))
         info = (build / arg).stat()
         h.update(str((arg, info.st_size, info.st_mtime_ns, info.st_ino)).encode())
     h.update(sys.version.encode())
@@ -580,7 +582,7 @@ def compile_headers(headers, compile_unit, result):
     return times
 
 
-def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames, libraries, audit=None):
+def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames, libraries, audit=None, renderer=None):
     import arm_spans
     compile_args, link, macro = args
     header, worker = stage / 'program.hpp', stage / 'ps5_live'
@@ -652,6 +654,14 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
     link[link.index('-o') + 1] = str(worker)
     index = link.index('-o')
     link[index:index] = [*map(str, objects), *resume_link_flags(objects)]
+    if renderer:
+        # A fixed-size, read-only linker section. Include the ordered generated
+        # objects in addition to the cache inputs, before signing the image.
+        proof = stage / 'renderer'
+        program = hashlib.sha256(b''.join(bytes.fromhex(digest(obj)) for obj in objects))
+        proof.write_bytes(renderer + program.digest())
+        link.extend(['-Xlinker', '-sectcreate', '-Xlinker', '__TEXT', '-Xlinker',
+                     '__ps5_renderer', '-Xlinker', str(proof)])
     if audit:
         audit.link(link, build)
     else:
@@ -671,7 +681,7 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
 
 
 # https://github.com/coma8765/gta5-port-macos/blob/master/docs/architecture/STATIC_COMPILATION_ARCHITECTURE.md#worker-cache
-def prepare(build, source, result, *, audit=None):
+def prepare(build, source, result, *, audit=None, display_label=None):
     args = recipe(build)
     directory = build / '.arm-static'
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -693,13 +703,17 @@ def prepare(build, source, result, *, audit=None):
             audit.extracted(stage, args)
         result['extract_ms'] = elapsed(start)
         start = time.monotonic_ns()
-        identity = fingerprint(build, args)
+        identity = fingerprint(build, args, renderer=bool(display_label))
         if audit and identity != os.environ.pop('PS5_COLD_IDENTITY'):
             raise Failure('static_build_changed')
         inputs = [identity, base, entry, digest(rx), digest(callbacks), digest(tables), digest(metadata)]
         if libraries:
             inputs.append([image.identity() for image in libraries])
         key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+        renderer = None
+        if display_label:
+            renderer = b'PS5R0001' + bytes.fromhex(key) + display_label.encode('ascii')
+            key = hashlib.sha256(renderer).hexdigest()
         result['identity_ms'] = elapsed(start)
         slot = directory / key
         with open(directory / (key + '.lock'), 'a', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
@@ -711,8 +725,8 @@ def prepare(build, source, result, *, audit=None):
                 raise Failure('unexpected_cache_state')
             if not result['cache_hit']:
                 worker = compile_worker(build, args, rx, base, entry, stage, result,
-                                        seeds=seeds, frames=frames, libraries=libraries, audit=audit)
-                if fingerprint(build, recipe(build)) != identity:
+                                        seeds=seeds, frames=frames, libraries=libraries, audit=audit, renderer=renderer)
+                if fingerprint(build, recipe(build), renderer=bool(display_label)) != identity:
                     raise Failure('static_build_changed')
                 publish = stage / 'publish'
                 publish.mkdir(mode=0o700)
@@ -737,8 +751,12 @@ def main():
     mode.add_argument('--standby', action='store_true', help='preload once and await a picker request')
     cli.add_argument('--launch', nargs=argparse.REMAINDER,
                      help='exec the selected worker with these live arguments (default --auto)')
+    cli.add_argument('--display-label', choices=('Scanout', 'Present'),
+                     help='build a checkpoint-comparable worker with this Metal command buffer label')
     cli.add_argument('--audit', choices=('cold', 'warm'), help='private path-only benchmark receipt')
     opts = cli.parse_args()
+    if opts.display_label and (opts.audit or opts.standby):
+        cli.error('--display-label requires ordinary source preparation')
     if opts.audit and (opts.standby or opts.launch is not None):
         cli.error('--audit requires path-only preparation')
     detail = {}
@@ -808,7 +826,7 @@ def main():
             from cold_audit import Audit
             audit = Audit(build, opts.audit)
             result['_clock'] = audit.clock
-        worker = prepare(build, source, result, audit=audit)
+        worker = prepare(build, source, result, audit=audit, display_label=opts.display_label)
         if audit:
             del result['_clock']
             audit.finish(worker)
