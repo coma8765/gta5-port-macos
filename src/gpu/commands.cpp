@@ -279,6 +279,47 @@ SyncEvent decode_generic_standalone(const Packet& p, Word header) {
     throw Error{"unsupported_sync", p.offset};
 }
 
+// The contiguous, zero-initialized subset of indexed_barrier and
+// decode_scoped_graphics_sync. No restores, external labels or range grants.
+// Validate the entire envelope before recording even the first event.
+bool record_graphics_barrier(std::span<const Word> words, Address commands,
+                             std::span<const Packet> packets, std::vector<OrderedEvent>& ordered) {
+    constexpr std::array<Word, 8> events{
+        0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x2e, 0xc0004600, 0x2c};
+    const auto at = packets.front().offset;
+    const auto tail = words.subspan(at);
+    if (!commands || tail.size() < events.size() + 47 ||
+        !std::ranges::equal(tail.first(events.size()), events)) return false;
+
+    const auto nop = at + events.size();
+    const Address label = (commands + nop * 4 + 11) & ~Address{7};
+    const Word lo = Word(label), hi = Word(label >> 32);
+    const std::array<Word, 47> scratch{
+        0xc0081000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xc0055000, 0xc0000000, 0, 0, lo, hi, 4,
+        0xc0064900, 0x06000514, 0x20000000, lo, hi, 1, 0, 0,
+        0xc0027904, 0x342, 0xc8010000 | hi, lo,
+        0xc0053c00, 0x06000013, lo, hi, 1, UINT32_MAX, 0x19,
+        0xc0017904, 0x342, 0xc8000000,
+        0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x103c0};
+    if (!std::ranges::equal(words.subspan(nop, scratch.size()), scratch)) return false;
+
+    for (const auto& event : packets.first(4))
+        ordered.emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
+    ordered.emplace_back(SyncEvent{SyncOp::nop, nop, label, 32});
+    // Journal the immediate DMA as its single dword write. Keep the DMA
+    // payload and original offsets. This never enters the WRITE_DATA executor.
+    SyncEvent clear{SyncOp::write_data, packets[5].offset, label, 4};
+    std::ranges::copy(packets[5].payload, clear.standalone_words.begin());
+    ordered.emplace_back(clear);
+    ordered.emplace_back(SyncEvent{SyncOp::release_mem, packets[6].offset, label, 4, 1, 0, scratch[18]});
+    ordered.emplace_back(SyncEvent{SyncOp::wait_begin, packets[7].offset, label, 4});
+    ordered.emplace_back(SyncEvent{SyncOp::wait_reg_mem, packets[8].offset, label, 4, 1, UINT32_MAX});
+    ordered.emplace_back(SyncEvent{SyncOp::wait_end, packets[9].offset});
+    ordered.emplace_back(decode_generic_standalone(packets[10], scratch[39]));
+    return true;
+}
+
 SyncEvent decode_sync(const Packet& p, Word header, Address commands) {
     const auto w = p.payload;
     const auto at = p.offset;
@@ -534,6 +575,12 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (policy == FramePolicy::generic && !sync.active() &&
                 (header == 0xc0065800u || header == 0xc0064900u)) {
                 ordered->emplace_back(decode_generic_standalone(p, header));
+                continue;
+            }
+            if (!frame && policy == FramePolicy::generic && !sync.active() &&
+                header == 0xc0004600 && w[0] == 0x407 &&
+                record_graphics_barrier(input.words, commands, body.subspan(i), *ordered)) {
+                i += 10; // Four events and seven scratch packets including this event.
                 continue;
             }
             const auto event = decode_sync(p, header, commands);

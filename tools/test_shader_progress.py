@@ -330,6 +330,44 @@ def fixtures(probe, tmp):
         check_marker('image-reuse-' + name, before + plane + tail,
                      dict(status='blocked', reason='unsupported_dispatch', word=len(before)))
 
+    # The four unaddressed events require a complete in-command scratch
+    # barrier. Recompute the aligned scratch address for each packet position.
+    def graphics_barrier(at, label=None):
+        if label is None:
+            label = (0x3000 + 4 * (at + 8) + 11) & ~7
+        return ([0xc0004600, 0x407] + event + [0xc0004600, 46, 0xc0004600, 44] +
+                [0xc0081000] + [0] * 9 +
+                [0xc0055000, 0xc0000000, 0, 0, label, 0, 4,
+                 0xc0064900, 0x06000514, 0x20000000, label, 0, 1, 0, 0,
+                 0xc0027904, 0x342, 0xc8010000, label,
+                 0xc0053c00, 0x06000013, label, 0, 1, 0xffffffff, 25,
+                 0xc0017904, 0x342, 0xc8000000] + flush[2:-1] + [0x103c0])
+
+    barrier = graphics_barrier(0)
+    check_marker('graphics-alone', barrier, dict(status='reduced', draws=0))
+    check_marker('graphics-draw', release + graphics_barrier(len(release)) + draw,
+                 dict(status='reduced', draws=1))
+    check_marker('graphics-repeat', barrier + graphics_barrier(len(barrier)) + draw,
+                 dict(status='reduced', draws=1))
+    check_marker('graphics-resource', barrier + missing,
+                 dict(status='blocked', reason='missing_range', word=len(barrier)), [])
+    check_marker('graphics-delayed', run[:-len(plane)] + graphics_barrier(len(run)-len(plane)) + plane,
+                 dict(status='blocked', reason='unsupported_dispatch', word=len(run)-len(plane)+len(barrier)))
+    check_marker('graphics-truncated', barrier[:-1],
+                 dict(status='blocked', reason='truncated_packet', word=len(barrier)-8))
+    for name, bad in [('short', barrier[:8]), ('no-acquire', barrier[:-8]),
+                      ('order', barrier[:2] + barrier[4:6] + event + barrier[6:]),
+                      ('interrupted', barrier[:8] + draw + barrier[8:]),
+                      ('alias', graphics_barrier(0, 0x3000)),
+                      ('external', graphics_barrier(0, 0x8000))]:
+        check_marker('graphics-' + name, bad, dict(status='blocked', reason='unsupported_sync', word=0))
+    for index in (1, 2, 5, 7, 9, 10, 18, 19, 20, 22, 24, 26, 27, 28, 30, 35, 38, 39, 41,
+                  42, 43, 45, 48, 49, 54):
+        bad = barrier.copy()
+        bad[index] ^= 1
+        check_marker('graphics-field-' + str(index), bad,
+                     dict(status='blocked', reason='unsupported_sync', word=0))
+
     check_marker('pair', pair + both, dict(status='reduced', draws=0))
     check_marker('pair-draw', pair + both + draw, dict(status='reduced', draws=1))
     check_marker('pair-missing', pair + both, dict(status='blocked', reason='missing_range', word=0), [])
