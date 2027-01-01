@@ -2978,6 +2978,65 @@ int main() try {
                 throw std::runtime_error("accepted out-of-bounds VCC high read");
             }
         }
+        // Compare the new low word either side of the indexed read.
+        // The mask replaces both words before VM retirement. PARAM1
+        // snapshots the load before V_CNDMASK writes Y for PARAM2.
+        constexpr Word exec_vcc = 0x85ea807e, args_vcc = 261u | (264u << 9) | (106u << 18);
+        for (bool gap : {false,true}) for (Word input : {0u,0x80000000u}) {
+            auto scheduled = program;
+            scheduled.erase(scheduled.begin()+read+3,scheduled.begin()+read+5); // remove high reset
+            scheduled.insert(scheduled.begin()+read+(gap ? 0 : 2),{init_lo,input,equal_lo});
+            constexpr unsigned pick = read+5;
+            scheduled.insert(scheduled.begin()+pick,exec_vcc);
+            scheduled.insert(scheduled.end()-1,{choose9,args_vcc,0xf8000223,0x0709});
+            const auto result = decode(scheduled);
+            const auto& text = result.source;
+            const auto& saved = result.buffers.at(0);
+            const auto x = "word" + std::to_string(4*(read+(gap ? 3 : 0))) + "_0";
+            if (result.buffers.size() != 1 || saved.descriptor != req.descriptor ||
+                saved.base_offset != req.base_offset || saved.extent != req.extent ||
+                !text.contains("r15 = (0u == r13) ? " + x + " : id;") ||
+                !text.contains("float4(as_type<float>(" + x + "),") ||
+                !text.contains("float4(as_type<float>(r15), as_type<float>(r3)"))
+                throw std::runtime_error("lost VCC selection, read or export");
+
+            // Evaluate the emitted OR and equality against a distinct
+            // loaded X and vertex ID for both comparison outcomes.
+            unsigned lhs, rhs;
+            const auto at = text.find("uint r13 = ");
+            if (at == std::string::npos ||
+                std::sscanf(text.c_str()+at,"uint r13 = %uu | %uu;", &lhs,&rhs) != 2 ||
+                ((lhs | rhs) == 0 ? 13u : 1u) != (input ? 1u : 13u))
+                throw std::runtime_error("wrong VCC mask outcome");
+
+            reject(scheduled,pick,1); // EXEC high
+            reject(scheduled,pick,0x807e ^ 0x7e80); // inverted selection
+            reject(scheduled,pick,1u << 8); // nonzero
+            reject(scheduled,pick,1u << 16); // VCC high
+            reject(scheduled,pick+2,1); // incomplete VM wait
+            auto stale = scheduled;
+            stale.insert(stale.begin()+pick,0x88068080); // SCC only
+            reject_at(stale,pick+1);
+            auto early = scheduled;
+            early[pick+2] = 0xbf8cff0f; // export wait
+            reject_at(early,pick+3);
+            auto reuse = scheduled;
+            reuse.insert(reuse.begin()+pick+1,{op,0x6b030c05}); // idle v12+, ready v5
+            reject_at(reuse,pick+1); // mask cannot supply another byte offset
+            if (!gap) {
+                auto pending = scheduled;
+                pending.insert(pending.begin()+pick-1,{0xf4000004u | (107u << 6),offset});
+                reject_at(pending,pick+2); // high replacement pending at selection
+            }
+            for (Word half : {106u,107u}) {
+                auto scalar = scheduled;
+                scalar.insert(scalar.begin()+pick+1,0x7e180200u | half); // idle v12
+                reject_at(scalar,pick+1);
+                auto partial = scheduled;
+                partial.insert(partial.begin()+pick+1,0x88008080u | (half << 16));
+                reject_at(partial,pick+6);
+            }
+        }
         reject(program,read,0x1000); // OFFEN
         reject(program,read+1,1u << 24); // low word
         auto missing = program;
