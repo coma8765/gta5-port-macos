@@ -837,7 +837,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         // work. These instructions preserve SCC and both scalar operands.
         const bool preserves_comparison = i.op == SNop ||
             (i.family == F::VOP1 && (i.op == VCvtF32U32 || i.op == VCvtF32I32 || i.op == VRcpF32)) ||
-            (i.family == F::VOP2 && i.op == VMulF32) || select;
+            (i.family == F::VOP2 && i.op == VMulF32) || select ||
+            (i.family == F::VOP3 && i.op == VMed3F32) ||
+            (i.family == F::MUBUF && i.op == BufferLoadFormatXyzw);
         if (i.op != SCmpEqU32 && i.op != SCmpLgU32 && !preserves_comparison)
             comparison = {};
         pc += i.wordCount * 4;
