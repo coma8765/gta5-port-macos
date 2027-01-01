@@ -30,7 +30,7 @@ inline void check_submission() {
         const auto first = commands.words.front();
         const auto events = first == 0xc0001200 || first == 0xc004105c
             ? reducer.reduce_frame(input, commands.address, FramePolicy::generic).events
-            : reducer.reduce_ordered(input, commands.address, DrawSupport::mixed);
+            : reducer.reduce_generic_ordered(input, commands.address);
         size_t draws = 0;
         for (const auto& item : events)
             if (const auto* event = std::get_if<CommandEvent>(&item); event && event->is_reduced_draw())

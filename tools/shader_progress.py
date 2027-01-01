@@ -387,9 +387,10 @@ def snapshot_inputs(args, folder):
         result = subprocess.run([args.probe.resolve(), '--no-metal', '--steps-submission'],
                                 input=data, capture_output=True, timeout=args.timeout, check=True)
         fields = result.stdout.decode('ascii').strip().split('\t')
-        if len(fields) == 2 and fields[0] == 'reduced':
+        if len(fields) == 2 and fields[0] == 'reduced' and fields[1].isdigit():
             meta['command_reduction'] = dict(status='reduced', draws=int(fields[1]))
-        elif len(fields) == 3 and fields[0] == 'blocked':
+        elif (len(fields) == 3 and fields[0] == 'blocked' and fields[1].isdigit()
+              and re.fullmatch(r'[a-z][a-z0-9_]{0,79}', fields[2])):
             meta['command_reduction'] = dict(status='blocked', word=int(fields[1]), reason=fields[2])
         else:
             raise ValueError('invalid command reduction response')
@@ -401,7 +402,14 @@ def snapshot_inputs(args, folder):
     proofs = {}
     shaders, sources, records = audit.discover(options, folder, proofs)
     if len(sources) != 1 or sources[0][3] != 'ok' or not shaders:
-        raise ValueError('missing or invalid shader registration in snapshot')
+        detail = f"resources={meta['resources']} registrations={len(records)}"
+        if not compute:
+            reduction = meta['command_reduction']
+            if reduction['status'] == 'blocked':
+                detail += f" blocked={reduction['reason']} word={reduction['word']}"
+            else:
+                detail += f" reduced_draws={reduction['draws']}"
+        raise ValueError(f'missing or invalid shader registration in snapshot ({detail})')
     audit.analyze(options, shaders)
     report_dir = folder / 'request'
     report_dir.mkdir()

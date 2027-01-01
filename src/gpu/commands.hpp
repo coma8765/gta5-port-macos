@@ -190,6 +190,9 @@ public:
     // Automatic-only execution consumers retain their existing range checks.
     std::vector<OrderedEvent> reduce_ordered(Submission input, Address commands,
                                              DrawSupport support = DrawSupport::automatic);
+    // Inspect an unframed mixed submission with the same standalone packet
+    // checks as a generic frame. No flip, execution or completion is implied.
+    std::vector<OrderedEvent> reduce_generic_ordered(Submission input, Address commands);
     // Consume the checked flip prefix and reduce the body from unknown
     // registers. Generic frames may omit the reset packet. Actual retained
     // state remains a separate responsibility of the execution consumer.
