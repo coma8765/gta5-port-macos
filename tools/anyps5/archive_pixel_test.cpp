@@ -801,6 +801,56 @@ static void carried_intersection() {
     code[2] = 0xbf800000; // missing WQM
     reject(code,9);
 
+    // A varying split leaves nonzero lanes in the retained set. Of those,
+    // only value 4 writes 7. A helper may be the sole match, or EXEC may
+    // be empty. Only returning lanes overwrite the source at the latch.
+    code = base;
+    code[14] = 0x7e000302;
+    code[22] = 0x7e000280;
+    code.insert(code.begin()+25,{0x7da40084,0xbf880002,0xbf8cc07f});
+    const auto retained = code;
+    for (unsigned width : {32u,64u}) {
+        PixelRequest request;
+        request.formats = 9;
+        request.wave_size = width;
+        const auto source = pixel_msl(RdnaInstructionDecoder{}.Decode(code),request).source;
+        check(source.contains("bool p100 = mask24Kept && (4u == mask24v0);"));
+        check(source.contains("join116_0_100 = p100 ? r112 : mask24v0;"));
+        check(source.contains("join116_0 = mask24Kept ? join116_0_100 : mask24v0;"));
+    }
+    for (auto [index,word] : std::initializer_list<std::pair<unsigned,uint32_t>>{
+        {24,0xbefe040a},{25,0x7da40284},{25,0x7da40006},{25,0x7c020080},
+        {26,0xbf880001},{26,0xbf860002},{26,0xbf840002},{26,0xbf800000},
+        {27,0xbe8b0380},{27,0xbefe040a},{27,0xbefe0a7e},{27,0xbf860001},
+        {27,0x7da40084},{29,0xbefe040c},{29,0xbefe0408},{30,0xbefe040a}}) {
+        code = retained;
+        code[index] = word;
+        reject(code,9);
+    }
+    code = retained;
+    code.insert(code.begin()+27,{0xf4280100,0xfa000010});
+    code[26] += 2;
+    reject(code,9); // scalar memory cannot depend on one lane's decision
+
+    code = retained;
+    code[14] = 0x7e040302; // split now reads a pre-WQM definition
+    reject(code,9);
+    code = retained;
+    code.insert(code.begin()+6,{0xf4200b00,0xfa000010});
+    reject(code,9); // a skipped wait cannot retire an incoming scalar load
+    code = retained;
+    code[27] = 0xbe840387;
+    code[28] = 0x7e000204;
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).source.contains("uint r112 = 7u;"));
+    code.insert(code.begin()+30,0x7e000204);
+    reject(code,9); // the skipped scalar write cannot escape the restore
+    for (auto branch : {0xbf840001u,0xbf860001u}) {
+        code = retained;
+        code[27] = 0xbf048380;
+        code.insert(code.begin()+30,{branch,0x7e000280});
+        reject(code,9);
+    }
+
     // Unknown seed, changed pair, broken return, bypassed update, missing
     // restores, unresolved vote and a scalar read skipped at the limit.
     for (auto [index,word] : std::initializer_list<std::pair<unsigned,uint32_t>>{
