@@ -11,7 +11,7 @@ import tempfile
 import zlib
 
 import shader_progress as progress
-from test_analyze_shaders import snapshot
+from test_analyze_shaders import raw, shader_header, snapshot
 from test_shader_1660 import mov, program, sop
 from test_shader_1663 import request
 
@@ -157,15 +157,18 @@ def fixtures(probe, tmp):
         analyze(kind+'-corrupt', '--snapshot', path, fails=True)
     # A generic release is valid outside an ordered barrier. Keep the
     # embedded registered program unchanged as we vary the command stream.
-    def submission(words, change=None, empty=False, live=False):
+    def submission(words, change=None, empty=False, live=False, resources=None):
         data = snapshot(change)
         if live:
             struct.pack_into('<I', data, 8, 2)  # Simulate a queue capture for structural checks.
         struct.pack_into('<I', data, 40, len(words))
         data[44:48] = struct.pack(f'<{len(words)}I', *words)
-        if empty:
-            struct.pack_into('<I', data, 28, 0)
+        if empty or resources is not None:
+            resources = resources or []
+            struct.pack_into('<I', data, 28, len(resources))
             del data[44+len(words)*4+24:-4]
+            for address, body in resources:
+                data[-4:-4] = struct.pack('<QI', address, len(body)) + body
         struct.pack_into('<I', data, len(data)-4, zlib.crc32(data[:-4]))
         saved = tmp/'commands.ps5s'
         saved.write_bytes(data)
@@ -202,7 +205,7 @@ def fixtures(probe, tmp):
     result = analyze('indexed', '--snapshot', submission(prefix + flip + irq, live=True))['snapshot']
     assert result['command_reduction'] == dict(status='blocked', reason='unsupported_operation', word=2)
     assert result['indexed_display_plan'] == dict(status='planned', render_wait_word=2,
-                                                   effects=1, draw_words=[9, 15]), result
+                                                   effects=1, draw_words=[9, 15], program_pairs=None), result
     for tag, words in [('no-flip', prefix + irq), ('bad-pair', prefix + [flip[0], 2] + flip[2:] + irq),
                        ('bad-end', prefix + flip + irq[:-1] + [1]),
                        ('bad-irq', prefix + flip + irq[:-1]), ('no-terminal', prefix + flip)]:
@@ -211,6 +214,45 @@ def fixtures(probe, tmp):
         assert result['request_shader_count'] == 1
     result = analyze('ordinary', '--snapshot', submission([0xc0017600, 0, wait[0]] + draw, live=True))['snapshot']
     assert 'indexed_display_plan' not in result and result['command_reduction']['draws'] == 1
+    # Both draws share pixel state. The second updates just the primitive
+    # program, so neither the final bank nor a list of codes is sufficient.
+    def registered(base, slot, first):
+        header = shader_header(stage=1 if slot == 8 else 2, reg=slot)
+        struct.pack_into('<Q', header, 16, base)
+        struct.pack_into('<Q', header, 32, base+0x800+96)
+        struct.pack_into('<I', header, 100, base >> 8)
+        return [(base+0x800, header), (base, raw(first, 0xbf810000, 0, 0))]
+
+    assets = (registered(0x4000, 8, 0x7e000280) + registered(0x5000, 0xc8, 0x7e000280)
+              + registered(0x6000, 0xc8, 0x7e000281))
+    first = [0xc0036300, 0x7000, 0, 0x80000000, 4]
+    second = [0xc0036300, 0x7100, 0, 0x80000000, 2]
+    registers = [(0x7000, raw(8, 0x40, 9, 0, 0xc8, 0x50, 0xc9, 0))]
+    stream = prefix[:9] + first + indexed + second + indexed + flip + irq
+
+    def pairs(tag, extra, start=(), inputs=assets):
+        path = submission([*start, *stream], live=True, resources=inputs + registers + extra)
+        report = analyze(tag, '--snapshot', path)['snapshot']
+        assert report['command_reduction']['status'] == 'blocked'
+        plan = report['indexed_display_plan']
+        assert plan['status'] == 'planned'
+        return plan['program_pairs']
+
+    update = [(0x7100, raw(0xc8, 0x60, 0xc9, 0))]
+    match = pairs('ordered-pair', update)
+    assert match == [dict(word=14, pixel='pixel-000001', primitive='primitive-000002'),
+                     dict(word=25, pixel='pixel-000001', primitive='primitive-000003')], match
+    assert pairs('stale-hi', [(0x7100, raw(0xc8, 0x60, 0xc9, 0x10000))]) is None
+    assert pairs('absent-table', []) is None
+    assert pairs('no-program', update, inputs=assets[:-2]) is None
+    # A stage mismatch in the separate registration inventory must not
+    # produce a partial pair even when all resource indices are in range.
+    assert progress.indexed_program_pairs('pairs\t0\t1\t2\t3', [14],
+           [(0, 1, k) for k in range(4)], [(None, None, 'p', 'pixel', 0, None, 'submission', 0, 1)]) is None
+    for addr in (0x7000, 0x5800, 0x6008):
+        alias = [0xc0064900, 0x528, 0x60000000, addr, 0, 0, 0, 0]
+        assert pairs(f'alias-{addr}', update, alias) is None
+
     for tag, words, options, expected in [
             ('empty', missing, {'empty': True}, 'resources=0 registrations=0 blocked=missing_range word=0'),
             ('invalid', release + draw, {'change': 16}, 'resources=2 registrations=0 reduced_draws=1')]:

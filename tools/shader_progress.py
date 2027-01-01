@@ -382,6 +382,27 @@ def parse_indexed_plan(line, size):
     raise ValueError('invalid indexed plan response')
 
 
+def indexed_program_pairs(line, draws, resources, records):
+    # The C++ resolver supplies resource indices only. Match both pieces
+    # against the independently registered header and code in this request.
+    fields = line.split('\t')
+    if (fields[0] != 'pairs' or len(fields) != 1 + len(draws)*4 or
+            not all(x.isdigit() and int(x) < len(resources) for x in fields[1:])):
+        raise ValueError('invalid indexed program response')
+    positions = iter(resources[int(x)][2] for x in fields[1:])
+    registered = {(r[3], r[-2], r[-1]): r[2] for r in records if r[6] == 'submission'}
+    pairs = []
+    for word in draws:
+        match = {'word': word}
+        for stage in ('primitive', 'pixel'):
+            key = stage, next(positions), next(positions)
+            if key not in registered:
+                return None
+            match[stage] = registered[key]
+        pairs.append(match)
+    return pairs
+
+
 def snapshot_inputs(args, folder):
     """Pin one exact capture and keep registrations, CPU roots and dispatches distinct."""
     import analyze_gpu_submission as gpu
@@ -396,15 +417,15 @@ def snapshot_inputs(args, folder):
     compute = path.suffix == '.ps5c'
     if compute:
         audit.compute_calls.unpack(data, gpu)
-    meta, _, _, _ = gpu.decode(data[40:] if compute else data)
+    meta, _, _, resources = gpu.decode(data[40:] if compute else data)
     meta.update(kind=path.suffix[1:], file_sha256=hashlib.sha256(data).hexdigest())
     if not compute:
         result = subprocess.run([args.probe.resolve(), '--no-metal', '--steps-submission'],
                                 input=data, capture_output=True, timeout=args.timeout, check=True)
         lines = result.stdout.decode('ascii').splitlines()
-        if len(lines) not in (1, 2):
+        if len(lines) not in (1, 2, 3):
             raise ValueError('invalid submission response')
-        if len(lines) == 2:
+        if len(lines) >= 2:
             meta['indexed_display_plan'] = parse_indexed_plan(lines[1], meta['words'])
         fields = lines[0].split('\t')
         if len(fields) == 2 and fields[0] == 'reduced' and fields[1].isdigit():
@@ -430,6 +451,12 @@ def snapshot_inputs(args, folder):
             else:
                 detail += f" reduced_draws={reduction['draws']}"
         raise ValueError(f'missing or invalid shader registration in snapshot ({detail})')
+    plan = meta.get('indexed_display_plan', {})
+    if plan.get('status') == 'planned':
+        plan['program_pairs'] = (indexed_program_pairs(lines[2], plan['draw_words'], resources, records)
+                                 if len(lines) == 3 else None)
+    elif not compute and len(lines) == 3:
+        raise ValueError('indexed programs require a display plan')
     audit.analyze(options, shaders)
     report_dir = folder / 'request'
     report_dir.mkdir()
