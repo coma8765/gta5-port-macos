@@ -1,0 +1,79 @@
+#pragma once
+#include "archive_smem.hpp"
+
+namespace archive_graphics {
+// Preserve the exact retired word behind an explicit (SGPR > 0.0) mask.
+// A later pair copy may outlive both the source and its descriptor SGPRs.
+inline int vertex_gt_word(const ShaderRecompiler::RdnaInstruction& i, const ScalarMemory& sm) {
+    using K = ShaderRecompiler::RdnaOperandKind;
+    if (i.op != ShaderRecompiler::RdnaOpcode::VCmpGtF32 || i.wordCount != 2 ||
+        i.rawWords[0] != 0x7c0900f9u || i.source0.kind != K::ScalarRegister ||
+        i.destination.kind != K::ScalarRegister ||
+        i.rawWords[1] != (0x86868000u | (i.destination.reg << 8) | i.source0.reg)) return -1;
+    const auto x = sm.value(i.source0.reg);
+    if (x.terms.size() != 1 || x.terms[0].op != ScalarOffset::loaded || x.terms[0].word) return -1;
+    return int(x.terms[0].value);
+}
+
+// The alternate begins with a descriptor reload, LGKM drain, payload
+// read and second drain. Both ranges are private to the alternate.
+struct VertexVccRead {
+    unsigned start{};
+    int test = -1;
+    unsigned descriptor{}, data{};
+
+    bool accepts(const ShaderRecompiler::RdnaInstruction& i, unsigned join, auto require) {
+        using namespace ShaderRecompiler;
+        using enum RdnaOpcode;
+        const unsigned pc = i.programCounter;
+        if (test < 0 || pc < start || pc >= start+24) return false;
+        if (pc == start && i.op != SLoadDwordx4) {
+            test = -1;
+            return false;
+        }
+        require(start+24 <= join);
+        if (pc == start+8 || pc == start+20) {
+            require(i.op == SWaitcnt && i.wordCount == 1 && i.rawWords[0] == 0xbf8cc07fu);
+            return true;
+        }
+        const bool raw = pc == start;
+        require((raw || pc == start+12) && i.op == (raw ? SLoadDwordx4 : SBufferLoadDwordx4) &&
+                i.wordCount == 2 && i.dataDwordCount == 4 &&
+                i.source0.kind == RdnaOperandKind::ScalarRegister &&
+                i.destination.kind == RdnaOperandKind::ScalarRegister &&
+                (i.rawWords[0] & 0xffffe000u) == (raw ? 0xf4080000u : 0xf4280000u) &&
+                (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
+        if (raw) descriptor = i.destination.reg;
+        else {
+            data = i.destination.reg;
+            require(i.source0.reg == descriptor && data != descriptor);
+        }
+        return true;
+    }
+
+    void validate(std::vector<Read>& reads, auto require) const {
+        auto& r = reads.back();
+        const auto& cmp = reads.at(test);
+        if (r.raw) {
+            require(!cmp.raw && !cmp.soffset && cmp.bytes == 16 && !cmp.parent_word &&
+                    cmp.parent >= 0 && cmp.parent < test);
+            const auto& prior = reads[cmp.parent];
+            require(prior.raw && prior.parent == -1 && !prior.program && !prior.soffset &&
+                    prior.bytes == 16 && prior.slot == r.slot && prior.sgpr == r.sgpr &&
+                    prior.offset == r.offset && r.parent == -1 && !r.program);
+            return;
+        }
+        require(r.parent == int(reads.size())-2 && !r.parent_word && r.offset+16 == cmp.offset);
+        // Bind the previous 16 bytes only for VCCZ. On fallthrough reuse
+        // the comparison itself. No snapshot of the skipped bytes is needed.
+        // Ordered x > +0 iff the unsigned bits lie in [1, +inf]. Outside
+        // that interval at least one of these differences has bit 31 set.
+        using E = ScalarOffset;
+        const E x{{{E::loaded,unsigned(test)}}};
+        const auto outside = E::combine(E::bit_or,E::combine(E::sub,x,{{{E::literal,1}}}),
+                                         E::combine(E::sub,{{{E::literal,0x7f800000u}}},x));
+        const auto taken = E::combine(E::shr,outside,{{{E::literal,31}}});
+        r.soffset = E::three(E::select,taken,{{{E::literal,0}}},{{{E::literal,16}}});
+    }
+};
+}

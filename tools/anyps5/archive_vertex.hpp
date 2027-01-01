@@ -4,6 +4,7 @@
 #include "archive_exec_compare.hpp"
 #include "archive_exec_suffix.hpp"
 #include "archive_vertex_exec.hpp"
+#include "archive_vertex_vcc_read.hpp"
 #include "archive_alu.hpp"
 #include <algorithm>
 #include <array>
@@ -233,6 +234,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         Extent extent = Extent::unknown;
         bool saved_exec = false;
         ScalarOffset exec_if{}; // captured comparison for SCC ? EXEC : 0
+        int gt_word = -1;
     };
     const LaneMask vertex_exec{"true", true, Extent::full};
     const LaneMask empty_exec{"false", true, Extent::empty};
@@ -257,6 +259,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         bool waiting_pair{};
         bool clobbers_scc{};
         bool local_exec{};
+        VertexVccRead target_read{};
     };
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
@@ -385,6 +388,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         if (g.clobbers_vcc) {
             save(106, {});
             save(107, {});
+        }
+        if (g.target_read.test >= 0) {
+            check(!pending);
+            for (unsigned base : {g.target_read.descriptor,g.target_read.data})
+                for (unsigned n = base; n < base+4; ++n) save(n,{});
         }
         if (g.clobbers_scc) scc.clear();
         guards.pop_back();
@@ -526,7 +534,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         while (!guards.empty() && guards.back().restore == no_restore && guards.back().target == pc)
             join();
         vm.guard(guards.size(),check);
-        bool guarded_pair = false;
+        bool guarded_pair = false, target_read = false;
         bool local_save = false;
         bool local_product = false, local_increment = false;
         if (!guards.empty()) {
@@ -583,6 +591,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                     check(dst + count <= g.restore || dst >= g.restore + 2);
             }
             auto& arm = guards.back();
+            target_read = guards.size() == 1 && arm.target_read.accepts(i,arm.target,check);
             // A scalar branch leaves the incoming EXEC intact. Inside its
             // CMPX region keep the product private to active vector consumers.
             local_save = guards.size() == 1 && arm.restore == no_restore &&
@@ -600,7 +609,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             if (arm.waiting_pair)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
             check(local_save || local_product || local_increment || (i.op == SBranch && arm.alternate_end) ||
-                  private_compare || guarded_pair || scalar_arm || local_vcc ||
+                  private_compare || target_read || guarded_pair || scalar_arm || local_vcc ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
@@ -1136,6 +1145,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 save(107, {});
                 masks[106] = g.mask;
             }
+            if (guards.size() == 1 && g.mask.gt_word >= 0 && !pending && !required_prefix)
+                g.target_read = {g.target,g.mask.gt_word};
             g.mask = {"!(" + g.mask.condition + ")",true};
             g.target = g.alternate_end;
             g.alternate_end = 0;
@@ -1231,6 +1242,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                          (immediate(a,~0u) && i.op == VCmpLtU32))
                     result = empty_exec;
             }
+            if (guards.empty() && uniform) result.gt_word = vertex_gt_word(i,sm);
             predicate(d, result);
             // Snapshot the comparison now. Its SGPR may be reused before
             // the branch. Only a direct, retired buffer DWORD qualifies.
@@ -1331,6 +1343,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 break;
             }
             scalar_load(sm,stage.reads,params_msl,i,physical(d));
+            if (target_read) guards.back().target_read.validate(stage.reads,check);
             const auto& r = stage.reads.back();
             if (required_prefix && guards.empty() && r.prefix() &&
                 r.slot == required_prefix->slot && r.offset+r.bytes >= required_prefix->end)

@@ -307,6 +307,68 @@ void parameter_exports() {
     reject(code,25,0);        // repeated location
 }
 
+void vcc_target_read() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    constexpr Word wait = 0xbf8cc07f, raw = 0xf4080004, buffer = 0xf4280000;
+    auto code = fixture(16,7);
+    code.insert(code.begin()+14,{
+        raw | (40u << 6),0xfa000010,wait,              // s40:43 = descriptor via s8:9
+        buffer | (44u << 6) | 20u,0xfa000020,wait,     // comparison record
+        0x7c0900f9,0x8686b02c,0xbeea0430,             // s48:49 = s44 > 0, copy to VCC
+        0xbf860002,0x7e0a02f2,0xbf820007,             // fallthrough sets v5 and skips both reads
+        raw | (48u << 6),0xfa000010,wait,
+        buffer | (52u << 6) | 24u,0xfa000010,wait,     // adjacent payload on VCCZ only
+        0x7e0a0235});                                  // v5 = s53
+    const auto stage = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+    if (stage.reads.size() != 4 || stage.reads[0].slot != stage.reads[2].slot ||
+        !stage.source.contains("!(rdna_compare(b1[0], 0u, 4u))") ||
+        !stage.source.contains("r1 = b2[1];") || !stage.source.contains("? r1 : r0"))
+        throw std::runtime_error("incorrect VCCZ target join");
+    std::array<Word,2> users{0x1000,0};
+    std::array<Word,4> descriptor{0x2000,16u<<16,3,0x4dfac}, test{}, payload{};
+    auto bytes = [](const auto& a) {
+        return std::span{reinterpret_cast<const uint8_t*>(a.data()),sizeof(a)};
+    };
+    Snapshot memory[]{{0x1010,bytes(descriptor)},{0x2020,bytes(test)},{0x2010,bytes(payload)}};
+    auto missing = [&](std::span<const Snapshot> ranges) {
+        try { archive_graphics::bind(stage.reads,users,ranges); }
+        catch (const Error& e) { if (e.reason == "missing_range") return; throw; }
+        throw std::runtime_error("accepted missing VCCZ range");
+    };
+    for (Word bits : {1u,0u,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0x7fc00000u,~0u}) {
+        test[0] = bits;
+        const bool skip = std::bit_cast<float>(bits) > 0.0f;
+        const auto limited = std::span(memory).first(2);
+        if (!skip) missing(limited);
+        const auto bound = archive_graphics::bind(stage.reads,users,skip ? limited : std::span(memory));
+        if (bound.size() != 3 || bound.back().data.size() != 16 ||
+            bound.back().data.data() != (skip ? bytes(test) : bytes(payload)).data())
+            throw std::runtime_error("wrong VCCZ bytes after rebind");
+    }
+    memory[2].data = bytes(payload).first(15);
+    missing(memory);
+    test[0] = 1;
+    memory[0].data = bytes(descriptor).first(15);
+    missing(memory);
+
+    for (unsigned n : {16u,19u,28u,31u}) reject(code,n,0x100); // incomplete LGKM wait
+    reject(code,21,1); // comparison is not word zero
+    reject(code,27,16); // different descriptor
+    reject(code,29,2); // stale descriptor source
+    reject(code,30,4); // unrelated payload
+    reject(code,25,1); // payload escapes to common path
+    for (auto [index,word] : {std::pair{22u,0xbeb10380u}, // stale predicate high
+                              std::pair{23u,0xbeea0380u}, // stale VCC low
+                              std::pair{23u,0xbe890380u}, // changed pointer high
+                              std::pair{33u,0x7e0a0230u}, // descriptor past join
+                              std::pair{33u,0x7e0a0235u}}) {
+        auto stale = code;
+        stale.insert(stale.begin()+index,word);
+        reject(stale,index,0);
+    }
+}
+
 void conditional_scalar_read() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -1188,6 +1250,7 @@ static void vertex_typed_bytes() {
 int main() try {
     vertex_typed_bytes();
     vertex_pc();
+    vcc_target_read();
     conditional_scalar_read();
     scalar_sdwa_min();
     scalar_sdwa_ashr();
