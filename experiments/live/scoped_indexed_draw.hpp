@@ -216,8 +216,10 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
         require(n <= words.size() - i);
         const auto p = words.subspan(i, n);
         const bool restoring = restores.contains(i,words.subspan(i));
-        if (restoring || (flipped ? scoped_queue_user_write(p) : scoped_graphics_user_write(p))) {
-            require(restoring ? !child && !flipped : flipped || !child);
+        // After a flip only bounded queue writes may restore state, even
+        // inside a barrier following a predicated child. Exclude null lists.
+        if (flipped ? scoped_queue_user_write(p) : restoring || scoped_graphics_user_write(p)) {
+            require(flipped || !child);
             // A verified null SH list has no register values or memory reads.
             if (op != 0xc0036300)
                 for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
@@ -248,7 +250,8 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
             require(!handle && passes);
             [[fallthrough]];
         case 0xc0087600: case 0xc00c7600: case 0xc00e7600: case 0xc0107600:
-            require(!flipped && !child && (!waited || op == 0xc0107600) && p[1] == 0x240);
+            require(!flipped && !child && p[1] == 0x240);
+            require(!waited || op == 0xc0107600 || (op == 0xc00e7600 && !draws.empty()));
             for (W j = 2; j < n; ++j) sh[p[1] + j - 2] = p[j];
             // Direct launches must also match the planner's dispatch list.
             if ((op == 0xc0087600 || op == 0xc00c7600 ||

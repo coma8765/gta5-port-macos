@@ -277,6 +277,62 @@ void reject(auto mutate, std::string_view expected = "unsupported_scoped_indexed
     throw std::runtime_error("invalid draw accepted at line " + std::to_string(line));
 }
 
+void display_restore(bool after_flip) {
+    // A segment can restore the three user banks before a guarded child
+    // or between the flip's events and its physical scratch operation.
+    Fixture f;
+    f.capture.origin = gpu::Origin::live;
+    auto& words = f.capture.commands.words;
+    f.emit({0xc0004600,0x407, 0xc0004600,0x410, 0xc0004600,0x2e, 0xc0004600,0x2c});
+    const auto restore = after_flip ? words.size() : f.flip-12;
+    Words banks;
+    auto write = [&](Word base, Word count, Word value) {
+        banks.insert(banks.end(),{0xc0007600u | (count<<16),base});
+        banks.insert(banks.end(),count,value);
+    };
+    write(0x240,14,9);
+    write(0xc,20,8);
+    write(0x8c,8,7);
+    words.insert(words.begin()+restore,banks.begin(),banks.end());
+    const Word scratch = f.capture.commands.address + 4*(f.capture.commands.words.size()+1);
+    f.emit({0xc0081000,0,0,0,0,0,0,0,0,0,
+            0xc0055000,0x40000000,0,0,scratch,0,4,
+            0xc0064900,0x514,0x20000000,scratch,0,1,0,0,
+            0xc0027904,0x342,0xc8010000,scratch,
+            0xc0053c00,0x13,scratch,0,1,UINT32_MAX,0x19,
+            0xc0017904,0x342,0xc8000000,
+            0xc0065800,0x7fc0,0xfffffffe,0xff,1,0,0x19,0x103e0,
+            0xc0064900,0x528,0x42000000,0x28000,0,42,0,0});
+    const auto before = f.capture;
+    const auto plan = plan_scoped_indexed(f.capture);
+    check(plan.draws.size()==2 && plan.sync.interrupt && plan.sync.acquires==1);
+    indexed_detail::Bank bank;
+    const auto draws = scoped_indexed_draws(f.capture,handle,slot,target,width,height,&bank);
+    check(draws.size()==2 && draws.back().offset==f.second && before==f.capture);
+    check(bank.at(0x8c)==7 && bank.at(0xc)==8 && bank.at(0x24d)==9);
+
+    auto invalid = [&](auto change) {
+        auto bad = f;
+        change(bad.capture.commands.words);
+        reject([&](Fixture& copy) { copy = bad; });
+        try { (void)plan_scoped_indexed(bad.capture); }
+        catch (const gpu::Error& e) {
+            check(std::string_view(e.reason) == "unsupported_scoped_indexed_submission");
+            return;
+        }
+        check(false);
+    };
+    invalid([&](Words& w) { w[restore + 1] = 0x243; }); // crosses the compute bank
+    invalid([&](Words& w) { w.insert(w.begin() + restore + 16, {0xc0031500,1,1,1,0x41}); });
+    if (after_flip) {
+        invalid([&](Words& w) { w.insert(w.begin() + restore, {0xc0036300,0,0,0x80000000,0}); });
+    } else {
+        // Neither the render wait alone nor a pending child permits this restore.
+        invalid([&](Words& w) { w.insert(w.begin() + f.first, banks.begin(), banks.begin() + 16); });
+        invalid([&](Words& w) { w.insert(w.begin() + f.flip + banks.size(), banks.begin(), banks.begin() + 16); });
+    }
+}
+
 void indexed_intervals() {
     auto pack = [](Fixture& f, Word type, size_t width) {
         auto& w = f.capture.commands.words;
@@ -1251,6 +1307,8 @@ int main(int argc, char** argv) try {
     mixed_bindings(false,false,true);
     split_matrix(true);
     split_matrix(false);
+    display_restore(false);
+    display_restore(true);
     indexed_intervals();
     feedback_interval();
     // Metadata-selected fetches follow each validated table index, unlike

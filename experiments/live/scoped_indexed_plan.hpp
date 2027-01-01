@@ -387,7 +387,10 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         case 0xc00e7600: {
             // Only a fresh SH table and a complete barrier can bind a
             // delayed grid. A bank restore alone grants no launch authority.
-            require((!plan.handle || p[0] == 0xc0107600) && p[1] == 0x240);
+            // A display continuation can restore the 14-slot bank after
+            // its first display draw. The child and dispatch guards still apply.
+            require((!plan.handle || p[0] == 0xc0107600 ||
+                     plan.draws.size() > plan.pre_wait_count) && p[1] == 0x240);
             if (after_sh) {
                 const auto binding = words.subspan(at-5);
                 if (const auto first = leading_grid(binding)) {
