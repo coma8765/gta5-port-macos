@@ -243,10 +243,16 @@ struct Sample {
         return {uv.x + 4*uv.y + l.lod, 0, 0, 0};
     }
 };
+constexpr bool rdna_compare(uint a, uint b, uint op) {
+    return op == 4 && as_type<float>(a) > as_type<float>(b);
+}
 constexpr Sample image1{};
 constexpr int state1 = 0;
 """
-        for x0, y0, x1, y1 in ((2, 1, 2, 5), (1, 3, 4, 3), (3, 2, 1, 0),
+        # Compare the independent accumulators into a replacement pair.
+        # On zero trips the initial values decide the vote.
+        vote = [*sdwa(4, 0, 1, 0x06060000, 6), 0xbeea0406, ZERO, 0xbf860001]
+        for x0, y0, x1, y1 in ((2, 0, 3, 1), (2, 1, 2, 5), (1, 3, 4, 3), (3, 2, 1, 0),
                                (0, 0, 1, 1), (2, 1, 5, 6), (0xffffffff, 0, 1, 1)):
             loads, samples = 1, 2
             for x in range(x0, x1):
@@ -257,9 +263,19 @@ constexpr int state1 = 0;
             for suffix, value in (([], loads), ([0x7e000301], samples)):
                 bits, = struct.unpack('<I', struct.pack('<f', value))
                 grid_checks += expect(grid + suffix, bits, data, loops=2)
+            grid_checks += expect([*grid, *vote, 0x7e000281], int(loads > samples), data, loops=2)
             grid_checks += expect([*grid, 0x7e000218], max(x0, x1), data, loops=2)
         subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
                        input=grid_checks, text=True, check=True)
+        # A varying seed survives both empty paths and can change a vote
+        # even if every image coordinate remains uniform.
+        varying = grid.copy()
+        varying[3] = 0x7e000302  # position.x
+        self.probe([*varying, *vote, 0x7e000281, pixel.FULL, 0], reject="SCbranchVccz")
+        self.probe([*grid, *vote[:-1], 0xbeeb0380, vote[-1], ZERO, pixel.FULL, 0],
+                   reject="SCbranchVccz")
+        self.probe([*grid, *vote[:-1], 0xbf860002, 0xf4000300, 0xfa000000, pixel.FULL, 0],
+                   reject="unproven pixel scalar read path")
         # Cross-scope skips, stale seed, changed outer counter, missing
         # waits, overwritten image/sampler, implicit LOD and non-unit step.
         for index, word in ((6, 0xbf840010), (10, 0xbf84000e), (8, 0xbe9c0318),

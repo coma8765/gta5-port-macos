@@ -57,6 +57,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     auto uniform_source = [&](const RdnaOperand& op, const std::string& value) {
         return op.kind != K::VectorRegister || uniform_values.contains(value);
     };
+    bool uniform_prefix = true;
     bool cube = false, unpack = false, classify = false, turns = false;
     bool clean_quad_entry = false;
     bool wqm = false, quad = false, median = false;
@@ -112,6 +113,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     std::optional<PixelLoop> loop, outer, row;
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
+        uniform_prefix = uniform_prefix && pred.preserves_uniformity(i);
         exec_spill.check(i,require);
         if (entry_spill.high != entry_spill.none && entry_spill.low == entry_spill.none)
             require(!wqm && !pred.guarded() && i.op != O::SWqmB64 && i.op != O::SAndSaveexecB64 &&
@@ -910,8 +912,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             } else require(src < 249 || src >= 255);
             const auto left = read(i.source0), right = read(i.source1);
             const auto a = fp_source_bits(i.source0,left), b = fp_source_bits(i.source1,right);
-            const bool uniform = !pred.narrowed() && uniform_source(i.source0,left) &&
-                                 uniform_source(i.source1,right);
+            const bool uniform = !pred.narrowed() &&
+                ((uniform_source(i.source0,left) && uniform_source(i.source1,right)) ||
+                 (uniform_prefix && !result.position && !loop && !outer && !pred.guarded()));
             std::string condition;
             if (i.op == O::VCmpClassF32) {
                 require(i.opcodeId == 0x88);
@@ -951,6 +954,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require((i.rawWords[0] & 511u) != 249 || sdwa);
             }
             require(predicate < masks.size() && !masks[predicate].bit.empty());
+            uniform_prefix = uniform_prefix && masks[predicate].uniform;
             auto selected = [&](const RdnaOperand& op) {
                 return fp_source_bits(op,read(op));
             };
