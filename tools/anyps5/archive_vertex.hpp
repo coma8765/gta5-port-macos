@@ -1047,6 +1047,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 expr = read(a) + " & " + read(b);
             else if (i.family == F::VOP2 && i.op == VLshrrevB32)
                 expr = read(b) + " >> (" + read(a) + " & 31u)";
+            else if (i.family == F::VOP2 && i.op == VAshrrevI32) {
+                // Full DWORD SDWA only. REV puts the count before the signed value.
+                check(d.explicitSdwaDst && a.kind == K::VectorRegister && b.kind == K::ScalarRegister);
+                expr = "as_type<uint>(as_type<int>(" + read(b) + ") >> (" + read(a) + " & 31u))";
+            }
             else if (i.family == F::VOP2 && i.op == VLshlrevB32)
                 expr = read(b) + " << (" + read(a) + " & 31u)";
             else if (i.family == F::VOP2 && i.op == VAddNcU32)

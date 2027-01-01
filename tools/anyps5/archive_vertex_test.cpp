@@ -112,6 +112,52 @@ void volume_sample() {
     }
 }
 
+void scalar_sdwa_ashr() {
+    // s9 is independent of v9, even when v9 also holds the count.
+    constexpr Word shift = 0x300000f9u | (9u << 17) | (9u << 9);
+    constexpr Word flags = 0x86060600u;
+    auto generate = [](Word value, Word count, Word src) {
+        auto code = fixture(16,7);
+        code.insert(code.end()-3, {0xbe8903ffu,value,0x7e0002ffu | (src << 17),count,
+                                   shift,flags | src});
+        return code;
+    };
+    for (Word src : {9u,10u}) {
+        for (auto [value,count] : {std::pair{0x80000000u,0u},std::pair{0xfffffffdu,1u},
+                                  std::pair{0x7fffffffu,31u},std::pair{0xffffffffu,32u},
+                                  std::pair{0x80000000u,33u},std::pair{0x80000000u,0xffffffffu}}) {
+            const auto msl = translate(generate(value,count,src));
+            const auto expected = "uint r6 = " + std::to_string(count) + "u;\n"
+                "    uint r7 = as_type<uint>(as_type<int>(" + std::to_string(value) + "u) >> (r6 & 31u));";
+            if (!msl.contains(expected) || !msl.contains("float4(as_type<float>(r7),"))
+                throw std::runtime_error("incorrect primitive arithmetic right shift");
+        }
+    }
+    auto code = generate(1,2,9);
+    const auto mod = unsigned(code.size()-4);
+    for (unsigned bit = 8; bit < 32; ++bit) reject(code,mod,1u << bit);
+    reject(code,mod,9u ^ 40u); // undefined count
+    for (Word bad : {40u,106u,128u}) // undefined scalar, VCC, inline
+        reject(code,mod-1,(9u ^ bad) << 9);
+    auto plain = code;
+    plain[mod-1] = (shift & ~511u) | 265u; // plain VOP2 with two vectors
+    plain.erase(plain.begin()+mod);
+    reject(plain,mod-1,0);
+    auto vop3 = code;
+    vop3[mod-1] = 0xd5180009u;
+    vop3[mod] = 265u | (9u << 9);
+    reject(vop3,mod-1,0);
+
+    // Read s42 from a four-word scalar buffer load only after its wait.
+    auto load = fixture(16,7);
+    load.insert(load.end()-3,{0xf4280006u | (40u << 6),0xfa000000u,0xbf8cc07fu,
+                              0x301200f9u | (42u << 9),flags | 5u});
+    if (!translate(load).contains("as_type<uint>(as_type<int>(b4[2]) >> (id & 31u))"))
+        throw std::runtime_error("incorrect scalar buffer shift value");
+    std::rotate(load.end()-6,load.end()-5,load.end()-3);
+    reject(load,unsigned(load.size()-6),0);
+}
+
 void scalar_sdwa_min() {
     // Write v9 over a previous result while reading the independent s9.
     constexpr Word min = 0x1e0000f9u | (9u << 17);
@@ -516,6 +562,7 @@ int main() try {
     vertex_pc();
     conditional_scalar_read();
     scalar_sdwa_min();
+    scalar_sdwa_ashr();
     parameter_exports();
     volume_sample();
     formatted_offsets();
