@@ -364,6 +364,150 @@ struct VertexVccRead {
         bool issued{}, ready{};
         unsigned step{}, base{};
 
+        // A contiguous continuation after the last X MAC. The two x16
+        // placements use three schedules. Only s32 with v6 first places
+        // normalized X in v12 and reverses the scale multiplies.
+        unsigned bytes{};
+        bool swapped{};
+
+        bool normalize(const ShaderRecompiler::RdnaInstruction& i, unsigned start) {
+            using namespace ShaderRecompiler;
+            using enum RdnaOpcode;
+            using F = RdnaInstructionFamily;
+            using K = RdnaOperandKind;
+            if (step != 9 || i.programCounter != start+224+bytes) return false;
+            if (!bytes) swapped = i.source0.reg == 7;
+            if (swapped && base != 32) return false;
+            const bool reverse = base == 32 && !swapped;
+            const unsigned x = reverse ? 12 : 11;
+            auto vg = [](const auto& arg, unsigned n) {
+                return arg.kind == K::VectorRegister && arg.reg == n;
+            };
+            auto binary = [&](RdnaOpcode op, unsigned d, unsigned a, unsigned b) {
+                const unsigned code = op == VSubF32 ? 0x08000000u :
+                                      op == VMulF32 ? 0x10000000u : 0x3e000000u;
+                return i.op == op && i.family == F::VOP2 && i.wordCount == 1 && i.sourceCount == 2 &&
+                       i.rawWords[0] == (code | d<<17 | b<<9 | 256 | a) &&
+                       vg(i.destination,d) && vg(i.source0,a) && vg(i.source1,b);
+            };
+            auto scale = [&](unsigned d, unsigned factor, unsigned value) {
+                return reverse ? binary(VMulF32,d,value,factor) : binary(VMulF32,d,factor,value);
+            };
+            auto negate = [&](unsigned d, unsigned a) {
+                return i.op == VMovB32 && i.family == F::VOP1 && i.wordCount == 2 && i.sourceCount == 1 &&
+                       i.rawWords[0] == (0x7e0002f9u | d<<17) && i.rawWords[1] == (0x00160600u | a) &&
+                       vg(i.destination,d) && vg(i.source0,a) && i.source0.negate;
+            };
+            auto subtract_product = [&](unsigned d, unsigned a, unsigned b) {
+                // VOP3 MAC with NEG1, implicit old VDST and no fused rounding.
+                return i.op == VMacF32 && i.family == F::VOP3 && i.wordCount == 2 &&
+                       i.rawWords[0] == (0xd51f0000u | d) && i.rawWords[1] == (0x40020100u | b<<9 | a) &&
+                       vg(i.destination,d) && vg(i.source0,a) && vg(i.source1,b) && i.source1.negate;
+            };
+            auto floor_length = [&](unsigned d) {
+                return i.op == VMaxF32 && i.family == F::VOP2 && i.wordCount == 2 && i.sourceCount == 2 &&
+                       i.rawWords[0] == (0x200000ffu | d<<17 | d<<9) && i.rawWords[1] == 0x322bcc77u &&
+                       i.source0.kind == K::LiteralConstant && i.source0.value == i.rawWords[1] &&
+                       vg(i.destination,d) && vg(i.source1,d);
+            };
+            auto reciprocal = [&](unsigned d) {
+                return i.op == VRsqF32 && i.family == F::VOP1 && i.wordCount == 1 && i.sourceCount == 1 &&
+                       i.rawWords[0] == (0x7e005d00u | d<<17 | d) && vg(i.destination,d) && vg(i.source0,d);
+            };
+            // read()/reg() check every live-in and destination against the
+            // pending queue. Each in-place write follows its last old use.
+            switch (bytes) {
+            case 0: return binary(VSubF32,1,swapped ? 7 : 6,2);
+            case 4: return binary(VSubF32,2,swapped ? 6 : 7,10);
+            case 8: return binary(VSubF32,0,9,12);
+            case 12: return binary(VMulF32,10,1,1);
+            case 16: return binary(VMacF32,10,2,2);
+            case 20: return binary(VMacF32,10,0,0);
+            case 24: return floor_length(10);
+            case 32: return reciprocal(10);
+            case 36: return scale(0,10,0);
+            case 40: return scale(2,10,2);
+            case 44: return scale(x,10,1);
+            case 48: return binary(VMulF32,1,3,0);
+            case 52: return binary(VMulF32,14,4,2);
+            case 56: return binary(VMulF32,17,16,x);
+            case 60: return negate(23-x,x);
+            case 68: return negate(13,2);
+            case 76: return subtract_product(1,2,16);
+            case 84: return subtract_product(14,x,3);
+            case 92: return subtract_product(17,0,4);
+            case 100: return negate(15,0);
+            case 108: return binary(VMulF32,0,1,1);
+            case 112: return binary(VMacF32,0,17,17);
+            case 116: return binary(VMacF32,0,14,14);
+            case 120: return floor_length(0);
+            case 128: return reciprocal(0);
+            case 132: return scale(10,0,1);
+            case 136: return scale(x,0,17);
+            case 140: return scale(14,0,14);
+            default: return false;
+            }
+        }
+
+        // Before the conditional table replaces s[0:3], retain only the
+        // first three retired words of the mandatory prefix on the same
+        // resource as the outer compare. Do not revive a scalar descriptor.
+        std::string incoming;
+        unsigned consumed{};
+        bool voted{};
+        void remember(const ScalarMemory& sm, std::span<const Read> reads,
+                      std::span<const unsigned> mandatory, unsigned vote) {
+            using E = ScalarOffset;
+            const auto first = sm.value(0);
+            if (first.terms.size() != 1 || first.terms.front().op != E::loaded) return;
+            const unsigned n = first.terms.front().value;
+            if (std::ranges::find(mandatory,n) == mandatory.end()) return;
+            const auto& r = reads[n];
+            if (!r.prefix() || r.bytes != 32 || r.offset || r.slot != reads[vote].slot ||
+                r.sgpr != reads[vote].sgpr) return;
+            for (unsigned j = 0; j < 3; ++j)
+                if (sm.value(j) != E{{{E::loaded,n,j}}}) return;
+            incoming = "b" + std::to_string(r.slot);
+        }
+
+        // Only the payload[2] fallthrough after the complete transform
+        // bypass. The preceding EXEC intersection and VCCZ are checked
+        // by nested_vote and vcc_forward_join. No intervening writes.
+        std::string bypass(const ShaderRecompiler::RdnaInstruction& i, unsigned start,
+                           const auto& guards, unsigned no_restore) {
+            using namespace ShaderRecompiler;
+            using enum RdnaOpcode;
+            using K = RdnaOperandKind;
+            // s0..2 are read as data only. The moves preserve the
+            // incoming axis while the three accumulators form a cross product.
+            const unsigned x = base == 32 && !swapped ? 12 : 11;
+            struct Use { unsigned offset, dst, scalar, vector; RdnaOpcode op; };
+            const Use uses[] = {
+                {0,0,1,16,VMulF32}, {4,1,2,4,VMulF32}, {8,2,0,3,VMulF32},
+                {12,10,0,0,VMovB32}, {16,x,1,0,VMovB32},
+                {20,0,2,3,VMacF32}, {28,1,0,16,VMacF32}, {36,2,1,4,VMacF32},
+                {44,14,2,0,VMovB32}
+            };
+            if (!voted || bytes != 144 || incoming.empty() || consumed >= std::size(uses) ||
+                guards[1].alternate_start != start+372 || guards[2].alternate_end != guards[0].target ||
+                guards[2].target != start+480 || guards[2].restore != no_restore ||
+                !guards[2].mask.uniform) return {};
+            const auto [offset,d,a,b,op] = uses[consumed];
+            if (i.programCounter != start+380+offset || i.op != op) return {};
+            const bool mul = op == VMulF32, mac = op == VMacF32;
+            if (i.source0.kind != K::ScalarRegister || i.source0.reg != a ||
+                i.destination.kind != K::VectorRegister || i.destination.reg != d ||
+                i.wordCount != (mac ? 2 : 1) ||
+                ((mul || mac) && (i.source1.kind != K::VectorRegister || i.source1.reg != b))) return {};
+            if (mac) {
+                if (i.rawWords[0] != (0xd51f0000u | d) ||
+                    i.rawWords[1] != (0x20020000u | b<<9 | a)) return {};
+            } else if (i.rawWords[0] != ((mul ? 0x10000000u : 0x7e000200u) | d<<17 | b<<9 | a))
+                return {};
+            ++consumed;
+            return incoming + "[" + std::to_string(a) + "]";
+        }
+
         bool advance(const ShaderRecompiler::RdnaInstruction& i, unsigned start,
                      const ScalarMemory& sm, std::span<const Read> reads,
                      std::span<const unsigned> mandatory) {

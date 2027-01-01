@@ -6,8 +6,10 @@
 #include "archive_vertex_exec_wide.hpp"
 #include "archive_vertex_scc_wide.hpp"
 #include "archive_vertex_exec.hpp"
+#include "archive_vertex_exec_literal_pair.hpp"
 #include "archive_vertex_scc_pair.hpp"
 #include "archive_vertex_scc_word.hpp"
+#include "archive_vertex_exponent.hpp"
 #include "archive_vertex_vcc_read.hpp"
 #include "archive_vertex_vcc_arms.hpp"
 #include "archive_vertex_vcc_fields.hpp"
@@ -299,6 +301,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     std::string scc;
     ScalarOffset comparison;
     unsigned descriptor_select_pc = 0;
+    std::optional<unsigned> count_compare_pc;
     std::optional<unsigned> word_select_start;
     ProgramAdd relocation;
     // A conditional VCC pair may borrow an existing direct buffer slot
@@ -319,7 +322,9 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         bool clobbers_vcc{};
         unsigned alternate_end{}, alternate_start{};
         bool waiting_pair{};
+        std::optional<VertexExecLiteralPair> literal_pair{};
         std::optional<VertexSccPair> scc_pair{};
+        std::optional<VertexExponent> exponent{};
         bool clobbers_scc{};
         bool local_exec{};
         bool inverted_save{};
@@ -412,8 +417,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         check(!reg(a).empty());
         return reg(a);
     };
-    auto as_float = [&](Arg a) {
-        auto x = "as_type<float>(" + read(a) + ")";
+    auto as_float = [&](Arg a, const std::string& source = {}) {
+        auto x = "as_type<float>(" + (source.empty() ? read(a) : source) + ")";
         if (a.absolute) x = "abs(" + x + ")";
         return a.negate ? "-" + x : x;
     };
@@ -487,6 +492,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             check(!g.reload->waiting);
             for (unsigned j = 0; j < 4; ++j) save(g.reload->dst+j,{});
         }
+        if (g.literal_pair)
+            for (unsigned r : g.literal_pair->literals) save(r,{});
         if (g.clobbers_vcc) {
             save(106, {});
             save(107, {});
@@ -504,7 +511,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             for (unsigned base : {g.target_read.descriptor,g.target_read.data})
                 for (unsigned n = base; n < base+4; ++n) save(n,{});
         }
-        if (g.scc_pair)
+        // The short arm only writes s0. The long arm replaces both
+        // descriptor pairs with predicates. Neither definition survives.
+        if (g.exponent) {
+            for (unsigned n = 0; n < (g.scc_pair ? 4u : 1u); ++n) save(n,{});
+        } else if (g.scc_pair)
             for (unsigned n = 0; n < 2*g.scc_pair->comparisons; ++n) save(n,{});
         if (g.clobbers_scc) scc.clear();
         guards.pop_back();
@@ -683,6 +694,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                     return g.alternate_start && g.restore == no_restore && g.mask.uniform &&
                            g.target == guards.front().target;
                 });
+            if (nested_vote && guards.size() == 2 && i.rawWords[0] == 0x87ea047eu)
+                guards.back().transform.voted = true;
             if (local_vcc || nested_vote) {
                 guards.back().clobbers_vcc = true;
                 guards.back().clobbers_scc |= intersection;
@@ -875,16 +888,30 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                        !pending && vm.issued == vm.retired && !partition && !required_prefix) {
                 guarded_reload = true;
             }
-            const bool pair_compare = arm.scc_pair && arm.scc_pair->compare(
+            const bool exponent_mask = i.op == SBfmB32 && guards.size() == 1 &&
+                arm.restore == no_restore && !arm.alternate_start && !arm.alternate_end &&
+                !partition && !pending && !required_prefix && !arm.scc_pair && !arm.exponent;
+            if (exponent_mask) {
+                check(pc >= 20 && count_compare_pc == pc-20 && arm.mask.condition == scc);
+                arm.exponent = VertexExponent::begin(program,i,arm.target,sm,vm,stage.reads,
+                                                     unconditional_reads,check);
+            } else if (arm.exponent) {
+                check(arm.exponent->accepts(i,sm,arm.waiting_pair));
+            }
+            const bool exponent_body = arm.exponent && pc < arm.exponent->start+180;
+            const bool pair_compare = !exponent_body && arm.scc_pair && arm.scc_pair->compare(
                 i,arm.waiting_pair,sm,stage.buffers,mandatory_xy,check);
             if (!arm.scc_pair && !partition && guards.size() == 1 && arm.restore == no_restore &&
                 !arm.alternate_start && !arm.alternate_end && !arm.paired && !arm.fields &&
                 !pending && !required_prefix && vm.issued == vm.retired &&
                 i.op == SBufferLoadDwordx2 && d.kind == K::VccLo) {
-                arm.scc_pair = VertexSccPair::prove(program,i,arm.target,sm,stage.reads,unconditional_reads,check);
+                if (exponent_body)
+                    arm.scc_pair = VertexSccPair{arm.exponent->pair_slot(i,sm,stage.reads,unconditional_reads,check)};
+                else arm.scc_pair = VertexSccPair::prove(program,i,arm.target,sm,stage.reads,unconditional_reads,check);
                 guarded_pair = true;
             }
-            if (arm.waiting_pair && !pair_compare)
+            const bool pair_literal = arm.waiting_pair && arm.literal_pair && i.op == SMovB32;
+            if (arm.waiting_pair && !pair_compare && !pair_literal)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
             bool nested_field = false;
             bool nested_wait = !pending && !partition && !required_prefix &&
@@ -895,6 +922,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 if (i.op == SWaitcnt) nested_wait = read_arm.nested_vm_wait(i,vm);
                 else {
                     check(vm.issued == vm.retired && read_arm.nested_word(i,sm));
+                    arm.transform.remember(sm,stage.reads,unconditional_reads,read_arm.test & ~vertex_direct_vcc);
                     arm.nested_pair = mask(d);
                     nested_raw = true;
                 }
@@ -912,6 +940,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 } else if (i.op == SLoadDwordx4) {
                     check(read_arm.begin_table(i,sm,arm.field_step));
                     nested_table = true;
+                } else if (arm.transform.normalize(i,read_arm.start)) {
+                    check(guards.size() == 2 && arm.alternate_end == guards.front().target &&
+                          arm.mask.uniform && guards.front().mask.uniform && vm.issued == vm.retired);
+                    arm.transform.bytes += 4*i.wordCount;
                 } else if (arm.transform.issued && (i.op == VMadF32 || i.op == VMacF32)) {
                     check(guards.size() == 2 && arm.alternate_end == guards.front().target &&
                           arm.mask.uniform && guards.front().mask.uniform && vm.issued == vm.retired &&
@@ -940,10 +972,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 arm.word = VertexSccWord::prove(program,i,arm.target,sm,stage.reads,unconditional_reads);
             const bool private_word = arm.word &&
                 (i.op == SBufferLoadDword || pc == arm.word->wait_pc+4);
-            check(private_word || field_group || guarded_quad || quad_move || guarded_reload || local_save || local_product || local_increment ||
+            check(private_word || exponent_mask || (exponent_body && i.op == VCmpGtF32) ||
+                  field_group || guarded_quad || quad_move || guarded_reload || local_save || local_product || local_increment ||
                   (i.op == SBranch && arm.alternate_end) ||
                   nested_raw || nested_wait || nested_field || nested_table ||
-                  pair_compare || private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
+                  pair_literal || pair_compare || private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
@@ -1314,6 +1347,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             check(!word_select_start || comparison);
             scc = Compare::integer(i.op,read(a),read(b));
+            if (i.op == SCmpGtU32 && guards.empty() && !pending && vm.issued == vm.retired)
+                count_compare_pc = pc;
             if (!guards.empty() && guards.back().word && pc == guards.back().word->wait_pc+4) {
                 save(106,{});
                 guards.back().clobbers_scc = true;
@@ -1806,9 +1841,20 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 const auto prior = std::ranges::find_if(stage.reads,[&](const Read& r) {
                     return r.prefix() && r.sgpr == a.reg-8;
                 });
-                check(prior != stage.reads.end() && (!guards.back().scc_pair ||
-                      prior->slot == guards.back().scc_pair->slot));
-                required_prefix = Prefix{prior->slot,unsigned(i.memoryOffset)+8,pc};
+                unsigned slot;
+                if (stage.reads.empty() && !guards.back().scc_pair) {
+                    auto& arm = guards.back();
+                    check(vm.issued == vm.retired && !arm.literal_pair);
+                    arm.literal_pair = VertexExecLiteralPair::prove(program,i,arm.restore,arm.target,check);
+                    // The first direct prefix takes its user slot. Keep the
+                    // normal obligation until the unconditional issue verifies it.
+                    slot = a.reg-8;
+                } else {
+                    check(prior != stage.reads.end() && (!guards.back().scc_pair ||
+                          prior->slot == guards.back().scc_pair->slot));
+                    slot = prior->slot;
+                }
+                required_prefix = Prefix{slot,unsigned(i.memoryOffset)+8,pc};
                 // No new request on the EXECZ bypass. Keep both halves
                 // undefined until the arm's own LGKM drain, then kill at join.
                 save(106,{});
@@ -2049,8 +2095,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             check(phase == body || (phase == position && primitive_done));
             std::string expr;
             ScalarOffset selects_id;
+            std::string bypass_source;
+            if (guards.size() == 3 && a.kind == K::ScalarRegister && !pending && vm.issued == vm.retired)
+                bypass_source = guards[1].transform.bypass(i,guards.front().target_read.start,guards,no_restore);
             if (i.family == F::VOP1 && i.op == VMovB32)
-                expr = move ? sdwa_move(i,read,check) : read(a);
+                expr = !bypass_source.empty() ? bypass_source : move ? sdwa_move(i,read,check) : read(a);
             else if (i.op == VCvtFlrI32F32) {
                 floor_convert = true;
                 expr = floor_i32(i,false,read,check);
@@ -2185,10 +2234,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 expr = "as_type<uint>(" + as_float(b) + " - " + as_float(a) + ")";
             } else if (i.family == F::VOP2 && (i.op == VSubF32 || i.op == VAddF32 || i.op == VMulF32)) {
                 const char* op = i.op == VSubF32 ? " - " : i.op == VAddF32 ? " + " : " * ";
-                expr = float_result(d,as_float(a) + op + as_float(b));
+                expr = float_result(d,as_float(a,bypass_source) + op + as_float(b));
             } else if (mad || neg_mac || (i.family == F::VOP2 && (i.op == VMacF32 || i.op == VMadmkF32 || i.op == VMadakF32))) {
                 // The decoder shares MAC/MK/AK opcodes between separate and fused products.
-                const auto x = as_float(a), y = as_float(b), z = as_float(i.op == VMacF32 ? d : c);
+                const auto x = as_float(a,bypass_source), y = as_float(b), z = as_float(i.op == VMacF32 ? d : c);
                 if (i.op == VFmaF32 || (!mad && (i.opcodeId & 255u) >= 0x2b))
                     expr = float_result(d,"fma(" + x + ", " + y + ", " + z + ")");
                 else {

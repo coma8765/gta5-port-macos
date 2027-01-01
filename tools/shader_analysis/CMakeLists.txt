@@ -103,8 +103,12 @@ if(BUILD_TESTING)
     add_test(NAME gpu.${case} COMMAND "${CMAKE_COMMAND}" -E env
       "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "PS5_TEST_CXX=${CMAKE_CXX_COMPILER}"
       "${Python3_EXECUTABLE}" -B "${direct}/test_${case}.py")
+    # Match the probe's SDK when a generated C++ control invokes the compiler directly.
+    if(APPLE AND IS_ABSOLUTE "${CMAKE_OSX_SYSROOT}")
+      set_property(TEST gpu.${case} APPEND PROPERTY ENVIRONMENT "SDKROOT=${CMAKE_OSX_SYSROOT}")
+    endif()
   endforeach()
-  foreach(component bindings vertex pixel smem memory vertex_scc_word)
+  foreach(component bindings vertex pixel smem memory vertex_scc_word vertex_exec_literal_pair vertex_exec_pair)
     set(test_target archive_${component}_test)
     add_executable(${test_target} "${direct}/${test_target}.cpp")
     target_include_directories(${test_target} PRIVATE "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include")
