@@ -117,22 +117,27 @@ void check_vertex_launch(const RecompileRequest& req) {
         }
         const unsigned words = lanes / 32;
         require(half[0] && bool(half[1]) == (words == 2));
-        for (unsigned k = 0; k < words; ++k) for (Value use : half[k]->Uses()) {
-            if (use->Opcode() == BitwiseAnd32) {
-                // Only the vertex mask covers every participating vertex.
-                Value bits = use->Argument(1);
-                require(!primitive && use->Argument(0) == half[k] && bits->Opcode() == CompositeExtractU32x4 &&
-                        bits->Argument(0)->Opcode() == Ballot && literal(bits->Argument(1), k));
-                continue;
-            }
-            if (primitive) require(half[k]->UseCount() == 1);
-            // Wave32 reads the low word directly. Wave64 selects by lane.
+        auto ballot_word = [&](Value v, unsigned k) {
+            return v->Opcode() == CompositeExtractU32x4 && v->Argument(0)->Opcode() == Ballot &&
+                   literal(v->Argument(1), k);
+        };
+        auto inverse_word = [&](Value v, unsigned k) {
+            if (v->Opcode() != BitwiseAnd32 || v->Argument(0) != half[k]) return false;
+            Value rhs = v->Argument(1);
+            return rhs->Opcode() == BitwiseNot32 && ballot_word(rhs->Argument(0), k);
+        };
+        // Match TranslationContext::threadBit. A complemented ballot can
+        // set bits for inactive lanes. Only the participating lane's own
+        // bit is equivalent when the vertex count is synthesized.
+        auto lane_bit = [&](Value use, Value word, unsigned k, bool inverse) {
             Value shifted = use;
             if (words == 2) {
-                require(use->Opcode() == SelectU32 && use->Argument(1) == half[0] && use->Argument(2) == half[1]);
+                require(use->Opcode() == SelectU32 && use->Argument(1+k) == word);
+                Value other = use->Argument(2-k);
+                require(inverse ? inverse_word(other, 1-k) : other == half[1-k]);
                 shifted = only(use, ShiftRightLogical32, 0);
             } else {
-                require(use->Opcode() == ShiftRightLogical32 && use->Argument(0) == half[0]);
+                require(use->Opcode() == ShiftRightLogical32 && use->Argument(0) == word);
             }
             Value index = shifted->Argument(1);
             Value bit = only(shifted, BitwiseAnd32, 0);
@@ -143,6 +148,27 @@ void check_vertex_launch(const RecompileRequest& req) {
                 require(cmp->Opcode() == ULessThan32 && cmp->Argument(0) == index->Argument(0) &&
                         literal(cmp->Argument(1), 32));
             }
+            return bit;
+        };
+        for (unsigned k = 0; k < words; ++k) for (Value use : half[k]->Uses()) {
+            if (use->Opcode() == BitwiseAnd32) {
+                // Only the vertex mask covers every participating vertex.
+                require(!primitive && use->Argument(0) == half[k]);
+                if (ballot_word(use->Argument(1), k)) continue;
+                require(inverse_word(use, k));
+                for (Value next : use->Uses()) {
+                    // A fresh positive ballot clears all inactive lanes.
+                    if (next->Opcode() == BitwiseAnd32) {
+                        require(next->Argument(0) == use && ballot_word(next->Argument(1), k));
+                    } else {
+                        Value pred = only(lane_bit(next, use, k, true), INotEqual32, 0);
+                        require(literal(pred->Argument(1), 0));
+                    }
+                }
+                continue;
+            }
+            if (primitive) require(half[k]->UseCount() == 1);
+            Value bit = lane_bit(use, half[k], k, false);
             if (primitive) {
                 // The high byte can only guard a primitive export. The
                 // pinned EmitSetAttribute stores that target in mesh stages
