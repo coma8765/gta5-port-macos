@@ -294,7 +294,18 @@ struct Shader {
                     archive_graphics::bind(ps.reads,request.users,request.memory);
                 mode = (request.formats ? "requested " : "inferred ") + std::to_string(ps.formats);
                 if (draw) mode += " write_mask " + std::to_string(ps.write_mask);
-                if (inspect) std::cout << "write_mask " << ps.write_mask << '\n' << ps.source;
+                if (inspect) {
+                    // Metal slots alone cannot distinguish a change in the guest descriptors.
+                    const auto root = [](const archive_graphics::DescriptorRef& ref) {
+                        return ref.load == -1 && ref.computed.empty() ? std::to_string(ref.word) : "-";
+                    };
+                    for (size_t slot = 0; slot < ps.samples.size(); ++slot) {
+                        const auto& sample = ps.samples[slot];
+                        std::cout << "sample " << slot << ' ' << root(sample.image) << ' '
+                                  << (sample.load ? "-" : root(sample.sampler)) << '\n';
+                    }
+                    std::cout << "write_mask " << ps.write_mask << '\n' << ps.source;
+                }
                 stage = std::move(ps);
                 const auto volumes = std::ranges::count_if(stage.samples, [](auto& s){ return s.volume; });
                 std::cout << "B\t" << file << '\t' << stage.user_words << '\t' << volumes << '\n';

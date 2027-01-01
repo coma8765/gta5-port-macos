@@ -55,6 +55,25 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+  set(golden_dir "${EMULATOR_ROOT}/tests/gpu/golden")
+  if(APPLE)
+    add_executable(golden_pixel_metal "${golden_dir}/render.mm")
+    set_target_properties(golden_pixel_metal PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+    target_compile_options(golden_pixel_metal PRIVATE -fobjc-arc)
+    target_link_libraries(golden_pixel_metal PRIVATE "-framework Metal" "-framework Foundation")
+  endif()
+  function(add_pixel_golden name)
+    set(check "${Python3_EXECUTABLE}" -B "${golden_dir}/check.py"
+      --probe "$<TARGET_FILE:shader_probe>" "${golden_dir}/${name}")
+    add_test(NAME gpu.golden.${name}.translation COMMAND ${check})
+    set_tests_properties(gpu.golden.${name}.translation PROPERTIES TIMEOUT 30)
+    if(APPLE)
+      add_test(NAME gpu.golden.${name}.metal COMMAND ${check} --metal "$<TARGET_FILE:golden_pixel_metal>")
+      set_tests_properties(gpu.golden.${name}.metal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    endif()
+  endfunction()
+  add_pixel_golden(aw_light_mask)
+
   target_compile_definitions(shader_probe PRIVATE CHECK_COMPUTE_FIXTURE=1)
   add_test(NAME gpu.compute_calls COMMAND "${CMAKE_COMMAND}" -E env
     "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
