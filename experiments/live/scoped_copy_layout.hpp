@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/standard_tile.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -17,13 +18,6 @@ struct ScopedCopyLayout {
     size_t offset(uint32_t x, uint32_t y, uint32_t slice = 0) const {
         if (x >= width || y >= height || slice >= layers)
             throw std::runtime_error("scoped_copy_coordinates");
-        // Graphics/shaders/TextureDetile.comp standardOffset and
-        // standard64Extra. Spread up to five bits into even bit positions.
-        auto spread = [](uint32_t bits) {
-            bits = (bits | (bits << 4)) & 0x10fu;
-            bits = (bits | (bits << 2)) & 0x133u;
-            return (bits | (bits << 1)) & 0x155u;
-        };
         const bool rgba = format == 75;
         const uint32_t block_width = rgba ? 64 : 256;
         const uint32_t block_height = rgba ? 64 : 128;
@@ -31,11 +25,7 @@ struct ScopedCopyLayout {
         const auto block = (y / block_height) * pitch + x / block_width;
         x %= block_width;
         y %= block_height;
-        // RGBA32: y0 y1 x0 x1 then alternate y2 x2 ... y5 x5.
-        // R16: x0 x1 x2 y0 y1 y2 then alternate x3 y3 ... x7.
-        const auto within = rgba
-            ? ((y & 3) << 4) | ((x & 3) << 6) | (spread(y >> 2) << 8) | (spread(x >> 2) << 9)
-            : ((x & 7) << 1) | ((y & 7) << 4) | (spread(x >> 3) << 7) | (spread(y >> 3) << 8);
+        const auto within = rgba ? gpu::standard_tile_offset<16>(x,y) : gpu::standard_tile_offset<2>(x,y);
         return slice * slice_pitch + size_t(block) * 65536 + within;
     }
 };

@@ -10,6 +10,11 @@ struct IndexedArrayUse {
 };
 
 
+inline bool indexed_standard_array(Word metadata, Word control) {
+    const auto format=metadata&~0xc00000ffu;
+    return control==0xd0900fac && (format==(50u<<20) || format==(181u<<20));
+}
+
 // AnyPS5 TextureTiling.cpp GetBlockLayout, thin Standard tiles. The full
 // padded footprint of a single mip is independent of sampler filtering.
 // This is a read-only geometry proof. It grants no shader binding.
@@ -17,16 +22,20 @@ struct IndexedStandardInput {
     BufferRange plane;
     Word width, height, layers;
     size_t slice_bytes;
+    Word tile_width;
+    bool bc7;
 };
 
 inline IndexedStandardInput indexed_standard_input(std::span<const Word,8> t, size_t draw) {
     const auto base=(Address(t[0])<<8) | (Address(t[1]&255)<<40);
     const auto format=t[1]&~0xc00000ffu;
     const bool r8=t[3]==0x90500204 && format==(1u<<20) && !t[4];
-    const bool packed=t[3]==0xd0900fac && format==(50u<<20) && t[4]<2048;
-    const Word block=r8 ? 64 : 128;
+    const bool bc7=format==(181u<<20);
+    const bool array=indexed_standard_array(t[1],t[3]) && t[4]<2048;
+    // A 64 KiB tile stores 64x64 BC7 blocks of 4x4 texels each.
+    const Word block=r8 ? 64 : bc7 ? 256 : 128;
     const size_t bytes=r8 ? 4096 : 65536;
-    if ((!r8 && !packed) || !base || base%bytes || (t[2]&~0x0fffcfffu) ||
+    if ((!r8 && !array) || !base || base%bytes || (t[2]&~0x0fffcfffu) ||
         t[5]!=0x700000 || t[6] || t[7])
         throw Error{"invalid_indexed_standard_input",draw,base,0,"resource"};
     const Word width=1+(t[1]>>30)+4*(t[2]&4095), height=1+(t[2]>>14);
@@ -34,7 +43,7 @@ inline IndexedStandardInput indexed_standard_input(std::span<const Word,8> t, si
     const auto extent=slice*(t[4]+1);
     if (extent>(Address{1}<<48)-base)
         throw Error{"invalid_indexed_standard_input",draw,base,extent,"resource"};
-    return {{base,extent},width,height,t[4]+1,slice};
+    return {{base,extent},width,height,t[4]+1,slice,block,bc7};
 }
 
 // TextureDetile.comp standardOffset, 8-bit Standard4KB. Walk only active

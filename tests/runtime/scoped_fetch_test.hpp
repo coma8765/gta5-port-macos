@@ -127,6 +127,22 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
         fails("indexed_sample_array_budget",513*4*65536);
         w[38]=2048;
         fails("invalid_indexed_standard_input",0);
+        // Each 64x64 tile of BC7 blocks covers 256x256 pixels. Partial
+        // blocks and padding belong to the layer containing them.
+        w[35]=181u<<20;
+        w[36]=(256u<<14)|64; // 257x257
+        w[38]=1;
+        check(has(observe(array),image,8*65536));
+        w[38]=512;
+        fails("indexed_sample_array_budget",513*4*65536);
+        w[38]=0;
+        w[36]=(255u<<14)|63; // 253x256
+        check(has(observe(array),image,65536));
+        w[41]=1;
+        fails("invalid_indexed_standard_input",0);
+        w[41]=0;
+        w[35]=182u<<20; // BC7 sRGB needs a different Metal view.
+        observe(array,image,4);
         w[35]=1u<<20;
         w[36]=(64u<<14)|16; // 65x65, three partially covered blocks.
         w[37]=0x90500204;

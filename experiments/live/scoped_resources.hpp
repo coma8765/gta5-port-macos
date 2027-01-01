@@ -622,7 +622,7 @@ class Snapshotter {
                 // Capture only declared pixel inputs. Unknown controls
                 // continue through the ordinary descriptor checks below.
                 if (indexed_inputs && indexed && bank==0xc && declared && declared->direct_images[i] &&
-                    ((d[3]==0xd0900fac && (d[1]&~0xc00000ffu)==(50u<<20)) ||
+                    (gpu::indexed_standard_array(d[1],d[3]) ||
                      (d[3]==0x90500204 && (d[1]&~0xc00000ffu)==(1u<<20)))) {
                     const auto image=image_words();
                     if (!image) throw gpu::Error{"invalid_indexed_standard_input",draw};

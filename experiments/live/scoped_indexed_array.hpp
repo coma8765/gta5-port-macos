@@ -3,6 +3,7 @@
 #include "checkpoint/archive.hpp"
 #include "gpu/indexed_standard_input.hpp"
 #include "gpu/indexed_bgra.hpp"
+#include "gpu/standard_tile.hpp"
 #include <map>
 #include <stop_token>
 
@@ -82,9 +83,19 @@ public:
         const auto digest=walk(layout,read,[&](size_t offset,auto bytes) {
             const gpu::Word layer=offset/layout.slice_bytes;
             const gpu::Word block=(offset%layout.slice_bytes)/tile;
-            const gpu::Word pitch=(layout.width+127)/128;
-            const gpu::Word x=(block%pitch)*128, y=(block/pitch)*128;
-            const auto width=std::min(128u,layout.width-x), height=std::min(128u,layout.height-y);
+            const auto side=layout.tile_width;
+            const auto pitch=(layout.width+side-1)/side;
+            const auto x=(block%pitch)*side, y=(block/pitch)*side;
+            const auto width=std::min(side,layout.width-x), height=std::min(side,layout.height-y);
+            if (layout.bc7) {
+                const auto cols=(width+3)/4, rows=(height+3)/4;
+                std::vector<uint8_t> blocks(16*cols*rows);
+                for (gpu::Word row=0; row<rows; ++row) for (gpu::Word col=0; col<cols; ++col)
+                    std::memcpy(blocks.data()+16*(row*cols+col),
+                                bytes.data()+gpu::standard_tile_offset<16>(col,row),16);
+                upload(layer,x,y,width,height,std::span<const uint8_t>(blocks));
+                return;
+            }
             // Identical Standard64KB byte addressing for all 32-bit texels.
             // No channel conversion. Metal interprets these as RGB10A2Unorm.
             const auto pixels=gpu::unpack_indexed_bgra({{0,tile},width,height,false},bytes);

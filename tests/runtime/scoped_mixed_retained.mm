@@ -157,6 +157,57 @@ void check_mixed_retained(const MixedIndexedRun& run,
     }
 }
 
+static void check_bc7_array(id<MTLDevice> device) {
+    using W=uint32_t;
+    constexpr W base=0x28000000, width=267, height=259;
+    IndexedArrayUse use{17,8,{base>>8,(181u<<20)|(((width-1)&3)<<30),((height-1)<<14)|((width-1)/4),
+                              0xd0900fac,1,0x700000,0,0}};
+    auto read=[](uint64_t address,std::span<uint8_t> dst) {
+        check(address>=base && address<base+8*65536 && !(address%65536) && dst.size()==65536);
+        for (W i=0;i<65536;i+=4) {
+            const W word=address-base+i;
+            std::memcpy(dst.data()+i,&word,4);
+        }
+        return true;
+    };
+    IndexedArrayInputs inputs;
+    inputs.pin(use,{},[](auto a,auto n){check(a==base && n==8*65536);},read);
+    if (!device.supportsBCTextureCompression) {
+        reject("unsupported_indexed_array_texture",[&]{indexed_array_texture(device,use,[](auto){});});
+        return;
+    }
+    auto texture=indexed_array_texture(device,use,[&](auto upload){inputs.stream(use,read,upload);});
+    check(texture.pixelFormat==MTLPixelFormatBC7_RGBAUnorm && texture.textureType==MTLTextureType2DArray &&
+          texture.width==width && texture.height==height && texture.arrayLength==2);
+    // Independent byte contributions of each Standard64KB block coordinate.
+    constexpr W xb[]={64,128,512,2048,8192,32768}, yb[]={16,32,256,1024,4096,16384};
+    constexpr W columns=(width+3)/4, rows=(height+3)/4;
+    std::vector<W> blocks(columns*rows*4);
+    for (W layer=0;layer<2;++layer) {
+        [texture getBytes:blocks.data() bytesPerRow:columns*16 bytesPerImage:columns*rows*16
+                 fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0 slice:layer];
+        for (W y=0;y<rows;++y) for (W x=0;x<columns;++x) {
+            W offset=(layer*4+2*(y/64)+x/64)*65536;
+            for (W i=0;i<6;++i) {
+                if (x&(1u<<i)) offset+=xb[i];
+                if (y&(1u<<i)) offset+=yb[i];
+            }
+            for (W i=0;i<4;++i) check(blocks[4*(y*columns+x)+i]==offset+4*i);
+        }
+    }
+    inputs.verify(read);
+    reject("stale_indexed_array",[&]{
+        inputs.verify([&](uint64_t address,std::span<uint8_t> bytes) {
+            const bool ok=read(address,bytes);
+            if (address==base+7*65536) bytes.back()^=1; // even unused edge padding is pinned
+            return ok;
+        });
+    });
+    reject("invalid_indexed_array_tile",[&]{
+        indexed_array_texture(device,use,[](auto upload){upload(0,0,0,256,256,{});});
+    });
+}
+
 void check_array_texture() {
     @autoreleasepool {
         using W=uint32_t;
@@ -167,6 +218,7 @@ void check_array_texture() {
                                   0xd0900fac,layers-1,0x700000,0,0}};
         auto device=MTLCreateSystemDefaultDevice();
         check(device.hasUnifiedMemory);
+        check_bc7_array(device);
         IndexedArrayInputs inputs;
         auto read=[](uint64_t a,std::span<uint8_t> dst) {
             check(a>=base && !(a%65536) && dst.size()==65536);

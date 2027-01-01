@@ -64,6 +64,14 @@ struct Fixture {
         void stream_array(Word slot,const std::array<Word,8>& image,auto&& upload) const {
             if (slot!=8 || image[0]!=0x400) throw std::runtime_error("wrong streamed image slot");
             for (Word i=0; i<2; ++i) {
+                if (((image[1]>>20)&511)==181) {
+                    // BC7 mode 6, identical endpoints. Layers are black and white.
+                    std::array<uint8_t,16> block{};
+                    if (i) block.fill(0xff);
+                    block[0]=i ? 0xc0 : 0x40;
+                    upload(i,0,0,4,4,std::span<const uint8_t>(block));
+                    continue;
+                }
                 const Word width=1+(image[1]>>30);
                 const Word packed[]{i ? 1023u : 0u,0u};
                 upload(i,0,0,width,1,{reinterpret_cast<const uint8_t*>(packed),4*width});
@@ -726,6 +734,18 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
         for (size_t i=0;i<pixels.size();i+=4)
             if (pixels[i]!=255 || std::abs(int(pixels[i+1])-55)>1 || pixels[i+2]!=255 || pixels[i+3]!=255)
                 throw std::runtime_error("wrong indexed array layer or sRGB channels");
+        if (queue.device.supportsBCTextureCompression) {
+            auto set_array=[&](Word format,Word dimensions) {
+                auto& ps=f.draw.fragment;
+                auto& t=ps.bindings.back().guest_descriptor;
+                f.bindings.sh[12+9]=t[1]=format;
+                f.bindings.sh[12+10]=t[2]=dimensions;
+                std::memcpy(ps.push_constants.data()+32,t.data(),32);
+            };
+            set_array((181u<<20)|(3u<<30),3u<<14);
+            if (execute()!=pixels) throw std::runtime_error("wrong indexed BC7 sample");
+            set_array(50u<<20,0);
+        }
         array[@"metal_index"]=@4;
         reject("indexed_pair_slot_collision",execute);
         array[@"metal_index"]=@7;
