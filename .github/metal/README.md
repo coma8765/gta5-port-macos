@@ -1,4 +1,12 @@
-# Physical M1 Pro runner
+# Physical M1 Pro runner (inactive)
+
+[macOS checks](../workflows/macos.yml) uses GitHub-hosted runners for every
+event. Builds, tests and benchmarks run on `macos-26`. The `ENABLE_M1_CI`
+variable and the `metal-check`, `metal-photo` and `metal-video` labels no
+longer schedule work. CI does not collect physical GPU frame samples.
+
+<details>
+<summary>Archived workflow and runner setup</summary>
 
 The macOS workflow builds same-repository owner PRs against master on the
 physical M1 Pro. The Mac independently verifies the open PR and active run,
@@ -146,3 +154,5 @@ gh api -X POST repos/coma8765/gta5-port-macos/actions/runners/registration-token
 
 Create the three labels above. Inspect `~/ps5-metal-ci/agent.log` and
 `errors.log` for failures. Start the Podman machine after reboot.
+
+</details>
