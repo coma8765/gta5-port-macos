@@ -329,8 +329,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         }
         // Once connectivity and POS0 have been emitted, independent
         // scalar operations can feed parameters without changing exports.
-        const bool parameter_scalar = phase == position && primitive_done &&
-                                      guards.empty() && i.family == F::SOP2;
+        const bool parameters = phase == position && primitive_done && guards.empty();
+        const bool parameter_scalar = parameters && i.family == F::SOP2;
         // Track the two counts independently, including register reuse.
         // Primitive connectivity must be the unmodified input v0.
         switch (i.op) {
@@ -344,7 +344,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             check(phase == setup && a.value <= 31);
             break;
         case SLshl1AddU32: case SLshl2AddU32: case SLshl3AddU32: case SLshl4AddU32: {
-            check(phase == body && i.family == F::SOP2);
+            const bool in_place = i.op == SLshl4AddU32 && d.kind == K::VccLo &&
+                                  a.kind == K::VccLo && b.kind == K::LiteralConstant;
+            check(i.family == F::SOP2 && (phase == body || (parameters && in_place)));
             const unsigned shift = i.op == SLshl1AddU32 ? 1 : i.op == SLshl2AddU32 ? 2 :
                                    i.op == SLshl3AddU32 ? 3 : 4;
             const auto x = read(a), y = read(b);
@@ -582,7 +584,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             save(physical(d), read(a), scalar_result(sm,i));
             break;
         case SCmpEqU32: case SCmpLgU32: case SCmpGtU32:
-            check(phase == body && i.family == F::SOPC);
+            check(i.family == F::SOPC && (phase == body ||
+                  (parameters && i.op == SCmpEqU32 && a.kind == K::IntegerInlineConstant &&
+                   b.kind == K::VccLo)));
             comparison = scalar_result(sm,i);
             scc = Compare::integer(i.op,read(a),read(b));
             break;
