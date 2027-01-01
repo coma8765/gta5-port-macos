@@ -99,7 +99,7 @@ if(BUILD_TESTING)
   add_test(NAME gpu.archive_comparisons COMMAND "${CMAKE_COMMAND}" -E env
     "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
     "${direct}/test_archive_comparisons.py")
-  foreach(case vertex_nlt vertex_vcc_direct vertex_third_wait vertex_scc_pair vertex_exec_wide vertex_scc_wide vertex_scaled_mac vertex_vcc_exponent)
+  foreach(case vertex_nlt vertex_vcc_direct vertex_third_wait vertex_scc_pair vertex_exec_wide vertex_scc_wide vertex_scaled_mac vertex_vcc_exponent vertex_join_descriptor)
     add_test(NAME gpu.${case} COMMAND "${CMAKE_COMMAND}" -E env
       "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "PS5_TEST_CXX=${CMAKE_CXX_COMPILER}"
       "${Python3_EXECUTABLE}" -B "${direct}/test_${case}.py")

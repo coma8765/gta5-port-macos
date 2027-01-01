@@ -13,6 +13,7 @@
 #include "archive_vertex_vcc_exponent.hpp"
 #include "archive_vertex_vcc_indirect.hpp"
 #include "archive_vertex_vcc_arms.hpp"
+#include "archive_vertex_join_descriptor.hpp"
 #include "archive_vertex_vcc_fields.hpp"
 #include "archive_vertex_counter_request.hpp"
 #include "archive_alu.hpp"
@@ -285,6 +286,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     bool pending = false;
     ScalarMemory sm(8);
     const RdnaInstruction* wide_compare = nullptr;
+    VertexJoinDescriptor joined_descriptor;
     VertexExecWide::Views mandatory_views;
     std::bitset<32> mandatory_xy;
     std::vector<unsigned> unconditional_reads, unconditional_xyz;
@@ -1840,13 +1842,15 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             if (guarded_reload) {
                 auto& arm = guards.back();
                 if (arm.reload) {
+                    if (arm.reload->descriptor == VertexJoinDescriptor::deferred)
+                        unsupported("guarded VCC payload requires unconditional x2 coverage");
                     arm.reload->load_pair(i,stage.reads,unconditional_reads,state,guards,check);
                     arm.clobbers_vcc = true;
                     save(106,{});
                     save(107,{});
                 } else {
-                    arm.reload = VertexVccReload::begin(program,i,guards.front().paired,arm.restore,
-                                                       sm,stage.reads,unconditional_reads,check);
+                    arm.reload = joined_descriptor.begin(program,i,guards,sm,stage.reads,
+                                                         unconditional_reads,check);
                     for (unsigned j = 0; j < 4; ++j) save(arm.reload->dst+j,{});
                 }
                 break;
@@ -1921,7 +1925,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                     throw;
                 return std::nullopt;
             }
-            if (guards.empty()) unconditional_reads.push_back(stage.reads.size()-1);
+            if (guards.empty()) {
+                joined_descriptor.observe(pc,sm,stage.reads,check);
+                unconditional_reads.push_back(stage.reads.size()-1);
+            }
             if (paired) guards.back().paired->record(stage.reads.back(),physical(d),i.dataDwordCount);
             if (nested_raw) guards.front().target_read.select_word(stage.reads,unconditional_reads,check);
             if (nested_table) guards.front().target_read.validate_table(stage.reads,unconditional_reads,check);
@@ -2015,14 +2022,14 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             if (guarded_reload) {
                 auto& reload = *guards.back().reload;
-                const auto& r = stage.reads[reload.payload.value_or(reload.descriptor)];
+                const auto buffer = VertexJoinDescriptor::buffer(reload,stage.reads,check);
                 auto active = "(" + guards.back().mask.condition + ")";
                 if (guards.size() == 2) active = "(" + guards.front().mask.condition + ") && " + active;
                 // A wider backing read still retires only the two VCC words.
                 const unsigned count = reload.payload ? 2 : 4;
                 for (unsigned j = 0; j < count; ++j)
-                    save((reload.payload ? 106 : reload.dst)+j,emit(active + " ? b" +
-                         std::to_string(r.slot) + "[" + std::to_string(reload.payload_word+j) + "] : 0u"));
+                    save((reload.payload ? 106 : reload.dst)+j,emit(active + " ? " + buffer +
+                         "[" + std::to_string(reload.payload_word+j) + "] : 0u"));
                 if (!reload.payload) reload.pair_pc = pc+4;
                 reload.waiting = false;
                 break;
@@ -2048,6 +2055,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 if (!(i.rawWords[0] & 0x3f00u)) {
                     pending = false;
                     sm.wait();
+                    if (guards.empty()) joined_descriptor.wait(pc,sm,stage.reads,msl,check);
                     if (partition && partition->loading.any()) {
                         auto active = guards.back().mask.condition;
                         if (guards.size() == 2)
@@ -2315,6 +2323,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     if (required_prefix)
         throw std::runtime_error("unproven vertex buffer prefix at byte " +
                                  std::to_string(required_prefix->load_pc));
+    check(!joined_descriptor.issue || joined_descriptor.retired);
     check(phase == finished && !pending && vm.issued == vm.retired);
     vm.textures(stage,params_msl);
     vm.buffers(stage,params_msl,msl,check);
