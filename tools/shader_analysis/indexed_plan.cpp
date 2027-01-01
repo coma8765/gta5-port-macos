@@ -12,8 +12,10 @@ using namespace ps5::runtime::live_profile;
 
 // Only inspect a straight display stream. Compute, independent passes
 // and conditional execution need their own memory and control proofs.
-std::string program_pairs(const gpu::SubmissionCapture& capture, const ScopedIndexedPlan& plan) try {
-    if (plan.pre_wait_count || plan.offscreen_draw || !plan.dispatches.empty() ||
+using Entries = std::map<size_t,std::array<gpu::Address,2>>;
+std::string program_pairs(const gpu::SubmissionCapture& capture, const ScopedIndexedPlan& plan,
+                          Entries* entries = nullptr) try {
+    if (plan.draws.empty() || plan.pre_wait_count || plan.offscreen_draw || !plan.dispatches.empty() ||
         plan.draws.size() > 128) return {};
     const auto& commands = capture.commands;
     std::vector<gpu::Snapshot> memory;
@@ -54,6 +56,7 @@ std::string program_pairs(const gpu::SubmissionCapture& capture, const ScopedInd
         for (const bool primitive : {true, false}) {
             const auto program = indexed_detail::program(capture, sh, primitive, p.offset);
             if (program.entry != program.code.address) return {};
+            if (entries) (*entries)[p.offset][primitive ? 0 : 1] = program.entry;
             result += "\t" + index(program.header) + "\t" + index(program.code);
         }
         if (++next == plan.draws.size()) return result;
@@ -64,6 +67,19 @@ std::string program_pairs(const gpu::SubmissionCapture& capture, const ScopedInd
 } catch (const std::runtime_error&) {
     return {};
 }
+}
+
+// Only publish entries after the entire ordered pass has been checked,
+// including the full header register pair and writes aliasing code or SH.
+Entries draw_entries(const ps5::gpu::SubmissionCapture& capture) try {
+    Entries entries;
+    const auto plan = ps5::runtime::live_profile::plan_scoped_indexed(capture);
+    if (program_pairs(capture,plan,&entries).empty()) return {};
+    return entries;
+} catch (const ps5::gpu::Error&) {
+    return {};
+} catch (const std::runtime_error&) {
+    return {};
 }
 
 std::string indexed_plan(const ps5::gpu::SubmissionCapture& capture) {

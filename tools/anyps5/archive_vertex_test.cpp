@@ -306,7 +306,32 @@ void formatted_offsets() {
 }
 }
 
+static void vertex_pc() {
+    using namespace archive_graphics;
+    auto code = fixture(9,7);
+    // A literal V# follows the program. Read it through the relocated pair,
+    // then fetch one DWORD using that descriptor after LGKMCNT(0).
+    code.insert(code.begin()+14,{0xbe801f00,0x800000ff,256,0x82010180,
+        0xf4080400,0xfa000000,0xbf8cc07f,0xf4200508,0xfa000000,0xbf8cc07f});
+    const auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code);
+    for (uint64_t entry : {0x200001000ull,0xffffff00ull}) {
+        Code allocation(83);
+        std::copy(code.begin(),code.end(),allocation.begin());
+        const Word descriptor[]{0x4000,16<<16,1,0x4dfac};
+        std::copy_n(descriptor,4,allocation.begin()+79);
+        const uint8_t data[16]{42};
+        const ps5::gpu::Snapshot memory[]{
+            {entry,{reinterpret_cast<const uint8_t*>(allocation.data()),allocation.size()*4}},
+            {0x4000,data}};
+        const auto stage = vertex_msl(program,{entry,{},memory});
+        const auto bound = archive_graphics::bind(stage.reads,{},memory);
+        if (bound.size()!=2 || bound[1].data[0]!=42)
+            throw std::runtime_error("wrong relocated vertex descriptor");
+    }
+}
+
 int main() try {
+    vertex_pc();
     conditional_scalar_read();
     parameter_exports();
     formatted_offsets();

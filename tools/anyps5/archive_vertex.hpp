@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include "archive_smem.hpp"
+#include "archive_program.hpp"
 #include <vector>
 #include <unordered_set>
 #include "RdnaDecoder/RdnaProgram.hpp"
@@ -23,6 +24,7 @@ struct VertexState {
     std::span<const uint32_t> users{};
     // Only a draw can authorize specialization. Rebind its reads on every use.
     std::span<const ps5::gpu::Snapshot> memory{};
+    std::span<const ps5::gpu::Snapshot> fixture{}; // arithmetic-only --vertex-inspect
 };
 
 // Nonlegacy NGG Vertex ABI, no embedded fetch offsets. The pixel stage
@@ -67,6 +69,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     std::array<std::string, 108> words{};
     std::string scc;
     ScalarOffset comparison;
+    ProgramAdd relocation;
     struct Guard {
         LaneMask mask;
         unsigned target, restore;
@@ -445,14 +448,16 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             break;
         case SGetpcB64: {
             check(phase == body && i.family == F::SOP1 && i.wordCount == 1 && !i.sourceCount);
-            if (!state.base) unsupported("missing vertex program base");
-            constexpr uint64_t limit = uint64_t{1} << 48;
-            if ((state.base & 255) || state.base >= limit || program.code.size_bytes() > limit - state.base)
-                unsupported("invalid vertex program extent");
-            const auto next = state.base + pc + 4;
             const auto dst = pair(d);
-            save(dst, std::to_string(uint32_t(next)) + "u");
-            save(dst+1, std::to_string(next >> 32) + "u");
+            check(dst < 106 && (i.rawWords[0] & 0xff80ffffu) == 0xbe801f00u);
+            const auto next = program_pc(state.base,program,pc,
+                                         state.fixture.empty() ? state.memory : state.fixture,"vertex");
+            save(dst, std::to_string(uint32_t(next.address)) + "u");
+            save(dst+1, std::to_string(next.address >> 32) + "u");
+            if (state.fixture.empty()) {
+                sm.program_pair(dst,next);
+                relocation = {next,dst,pc+4};
+            }
             break;
         }
         case SAddU32: case SAddcU32: {
@@ -467,6 +472,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 carry += " || (" + value + " < " + sum + ")";
             }
             save(physical(d), value);
+            if (relocation.match(i) && i.op == SAddcU32)
+                sm.program_pair(relocation.reg,relocation.pointer);
             scc = carry;
             break;
         }
