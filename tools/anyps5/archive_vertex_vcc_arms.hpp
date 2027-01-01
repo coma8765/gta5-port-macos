@@ -107,6 +107,43 @@ struct VertexVccArms {
             {{{E::literal,at(first+40)->memoryOffset}}},{{{E::literal,at(second+40)->memoryOffset}}})};
     }
 
+    // Both alternatives must reach an X fetch from the same second table
+    // entry before changing EXEC or overwriting any scalar word. The
+    // converted index and the destination may alias on either edge.
+    bool indexed_x(const ShaderRecompiler::RdnaProgram& program,
+                   const ShaderRecompiler::RdnaInstruction& load) const {
+        using namespace ShaderRecompiler;
+        using enum RdnaOpcode;
+        using F = RdnaInstructionFamily;
+        auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(program,pc); };
+        auto fetch = [&](unsigned start, unsigned end) -> const RdnaInstruction* {
+            const RdnaInstruction* prev = nullptr;
+            for (unsigned pc = start+52; pc < end;) {
+                const auto* i = at(pc);
+                if (!i || !i->wordCount || !i->unsupportedReason.empty()) return nullptr;
+                if (i->op == BufferLoadFormatX) {
+                    const auto* wait = at(pc+8);
+                    if (!prev || prev->op != VCvtU32F32 || prev->wordCount != 1 ||
+                        (prev->rawWords[0] & 0xfe01ff00u) != 0x7e000f00u ||
+                        prev->destination.reg != i->source0.reg || pc+12 > end ||
+                        i->wordCount != 2 || i->rawWords[0] != 0xe0002000u ||
+                        (i->rawWords[1] & 0xffe00000u) != 0x80000000u ||
+                        i->source1.reg != at(start+12)->destination.reg ||
+                        !wait || wait->rawWords[0] != 0xbf8c3f70u) return nullptr;
+                    return i;
+                }
+                if ((i->family != F::VOP1 && i->family != F::VOP2 && i->family != F::VOP3) ||
+                    i->destination.kind != RdnaOperandKind::VectorRegister) return nullptr;
+                prev = i;
+                pc += 4*i->wordCount;
+            }
+            return nullptr;
+        };
+        const auto* left = fetch(first,second-4);
+        const auto* right = fetch(second,join);
+        return left && right && (&load == left || &load == right);
+    }
+
     bool accepts(unsigned pc) const {
         for (unsigned start : {first,second})
             if (pc >= start+4 && pc < start+52) return true;

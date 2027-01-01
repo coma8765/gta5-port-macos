@@ -543,7 +543,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         while (!guards.empty() && guards.back().restore == no_restore && guards.back().target == pc)
             join();
         vm.guard(guards.size(),check);
-        bool guarded_pair = false, target_read = false, paired = false;
+        bool guarded_pair = false, target_read = false, paired = false, paired_x = false;
         bool local_save = false;
         bool local_product = false, local_increment = false;
         if (!guards.empty()) {
@@ -612,8 +612,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             auto& arm = guards.back();
             paired = guards.size() == 1 && arm.paired && arm.paired->accepts(pc);
-            // The matched scalar prefix does not prove any indexed binding.
-            if (guards.front().paired) check(i.family != F::MUBUF);
+            if (guards.front().paired && i.family == F::MUBUF) {
+                check(guards.size() == 1 && !pending && arm.mask.uniform &&
+                      arm.paired->indexed_x(program,i));
+                paired_x = true;
+            }
             if (paired && d.kind == K::VccLo) arm.clobbers_vcc = true;
             target_read = guards.size() == 1 && arm.target_read.accepts(i,arm.target,check);
             // A scalar branch leaves the incoming EXEC intact. Inside its
@@ -1455,7 +1458,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 check(parameters && ((xy && (i.rawWords[1] >> 24) == 128) ||
                       ((xy || xyz || xyzw) && i.source2.kind == K::ScalarRegister)));
             } else
-                check(phase == body && (guards.empty() || (guards.size() == 1 && formatted)));
+                check(phase == body && (guards.empty() || (guards.size() == 1 && (formatted || paired_x))));
             const auto active = guards.empty() ? std::string{} : guards.front().mask.condition;
             auto get = [&](unsigned r) {
                 check(r < vgpr.size() && !vm.pending[r] && !vgpr[r].empty());
@@ -1473,7 +1476,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 // operand that buffer_load uses for its bounds check.
                 const auto address = state.vertex_count && i.op == BufferLoadFormatX && guards.empty()
                     ? get(a.reg) : std::string{};
-                vm.buffer_load(i,stage,msl,sm,get,put,check,active);
+                vm.buffer_load(i,stage,msl,sm,get,put,check,active,paired_x);
                 if (address == "id" || selected_ids.contains(address)) {
                     const auto ops = std::span(program.instructions).subspan(&i - program.instructions.data());
                     lane_index = formatted_lane_index(ops,state,sm,stage,

@@ -227,7 +227,7 @@ struct VectorMemory : ReadQueue {
 
     void buffer_load(const ShaderRecompiler::RdnaInstruction& i, MetalStage& out,
                      std::string& body, ScalarMemory& sm, auto get, auto put, auto require,
-                     const std::string& active = {}) {
+                     const std::string& active = {}, bool paired_x = false) {
         using namespace ShaderRecompiler;
         const auto count = i.dataDwordCount, dst = i.destination.reg;
         // Bind any proven scalar offset against the current snapshot.
@@ -288,8 +288,24 @@ struct VectorMemory : ReadQueue {
                 unsupported(i,vcc ? "unproven formatted buffer VCC offset" : "unproven formatted buffer scalar offset");
             }
         }
-        const auto source = bytes ? sm.program_xy(i.source1.reg) :
-                            formatted ? sm.composed(i.source1.reg) : sm.reference(i.source1.reg,4);
+        auto source = bytes ? sm.program_xy(i.source1.reg) :
+                      formatted && !paired_x ? sm.composed(i.source1.reg) : sm.reference(i.source1.reg,4);
+        if (paired_x) {
+            // Each arm has a distinct retired definition. Share one indexed
+            // view only for identical raw x4 reads of the same user table.
+            require(i.op == RdnaOpcode::BufferLoadFormatX && count == 1 && !active.empty());
+            require(source.load >= 0 && !source.word);
+            const auto& r = out.reads.at(source.load);
+            require(r.raw && r.parent == -1 && r.bytes == 16 && !r.soffset && !r.program);
+            for (int n = 0; n < source.load; ++n) {
+                const auto& other = out.reads[n];
+                if (other.slot == r.slot && other.sgpr == r.sgpr && other.offset == r.offset &&
+                    other.raw && other.parent == -1 && other.bytes == r.bytes && !other.soffset && !other.program) {
+                    source.load = n;
+                    break;
+                }
+            }
+        }
         auto it = std::ranges::find_if(out.buffers,[&](const auto& b) {
             return b.descriptor == source && b.base_offset == offset && b.typed == typed;
         });
