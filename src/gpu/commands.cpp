@@ -193,22 +193,26 @@ bool direct_sh_table(std::span<const Word> words, const Packet& table) {
 
 // Return only the enclosed sync packets for the marked direct runs in
 // scoped_indexed_plan.hpp. Reduction already checked the table resource,
-// command aliases and 1D dispatches, and froze each grid's register state.
+// command aliases and dispatches, and froze each grid's register state.
 std::span<const Packet> marked_grid_flush(std::span<const Word> words,
-                                         std::span<const Packet> packets, size_t i) {
-    if (i < 3) return {};
-    const bool paired = words[packets[i-2].offset] == 0xc00c7600;
-    const size_t prefix = paired ? 5 : 3;
-    if (i < prefix) return {};
-    const auto& table = packets[i-prefix];
-    if (!direct_sh_table(words, table)) return {};
-    // The second launch inherits the SH table but replaces all twelve users.
-    for (size_t j = i-prefix+1; j < i; j += 2) {
-        const auto& bank = packets[j];
-        const auto& grid = packets[j+1];
-        if (words[bank.offset] != (paired ? 0xc00c7600 : 0xc0087600) || bank.payload[0] != 0x240 ||
-            words[grid.offset] != 0xc0031500 || grid.payload[3] != 0x41)
-            return {};
+                                         std::span<const Packet> packets, size_t i, bool image) {
+    bool partial = image;
+    if (!image) {
+        if (i < 3) return {};
+        const bool paired = words[packets[i-2].offset] == 0xc00c7600;
+        const size_t prefix = paired ? 5 : 3;
+        if (i < prefix) return {};
+        const auto& table = packets[i-prefix];
+        if (!direct_sh_table(words, table)) return {};
+        // The second launch inherits the SH table but replaces all twelve users.
+        for (size_t j = i-prefix+1; j < i; j += 2) {
+            const auto& bank = packets[j];
+            const auto& grid = packets[j+1];
+            if (words[bank.offset] != (paired ? 0xc00c7600 : 0xc0087600) || bank.payload[0] != 0x240 ||
+                words[grid.offset] != 0xc0031500 || grid.payload[3] != 0x41)
+                return {};
+        }
+        partial = paired;
     }
 
     // scoped_copy::append_marker zero-pads the terminated text to a word.
@@ -225,11 +229,11 @@ std::span<const Packet> marked_grid_flush(std::span<const Word> words,
         0xc0004600, 0x410,
         0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x380,
         0xc0017904, 0x342, 0xc2000000};
-    const auto expected = std::span{flush}.subspan(paired ? 0 : 2);
+    const auto expected = std::span{flush}.subspan(partial ? 0 : 2);
     const auto tail = words.subspan(packets[i].offset + 1 + packets[i].payload.size());
     if (!terminated || tail.size() < expected.size() ||
         !std::ranges::equal(tail.first(expected.size()), expected)) return {};
-    return packets.subspan(i+1, paired ? 3 : 2);
+    return packets.subspan(i+1, partial ? 3 : 2);
 }
 
 // Decode only the forms emitted by runtime/agc_{event,scratch,patch,acquire}.hpp.
@@ -412,19 +416,29 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         }
         return *pending;
     };
+    // Only adjacent marked image runs can retain their SH table. Packet
+    // indices expire on any intervening operation, including a register write.
+    size_t image_marker = body.size(), replacement_bank = body.size();
+    auto marker = [&](size_t i) {
+        return i < body.size() && (input.words[body[i].offset] & 0xc000ffff) == 0xc000102c;
+    };
     for (size_t i = 0; i < body.size(); ++i) {
         const auto& p = body[i];
         const auto header = input.words[p.offset];
-        if (!frame && policy == FramePolicy::generic && !sync.active() &&
-            (header & 0xc000ffff) == 0xc000102c) {
-            const auto flush = marked_grid_flush(input.words, body, i);
+        if (!frame && policy == FramePolicy::generic && !sync.active() && marker(i)) {
+            const auto flush = marked_grid_flush(input.words, body, i, i == image_marker);
             if (flush.empty()) throw Error{"unsupported_operation", p.offset};
-            // Keep 0x407 local to the validated pair, outside generic sync decoding.
+            // Keep 0x407 local to validated runs, outside generic sync decoding.
             for (const auto& event : flush.first(flush.size()-1))
                 ordered->emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
             const auto& acquire = flush.back();
             ordered->emplace_back(decode_generic_standalone(acquire, input.words[acquire.offset]));
+            const bool image = i == image_marker;
             i += flush.size() + 1;
+            if (image) {
+                if (marker(i+1)) image_marker = i+1;
+                else replacement_bank = i+1;
+            }
             continue;
         }
         const auto packet = input.words.subspan(p.offset, 1 + p.payload.size());
@@ -502,14 +516,17 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (w.size() != 4 || !w[0] || !w[1] || w[2] != 1 ||
                 (w[3] != 0x41 && w[3] != 0x61))
                 throw Error{"unsupported_dispatch", p.offset};
-            // Match the fresh fourteen-user image launch in independent_direct_run.
-            // Keep the group extent representable in a Word without flattening it.
-            if (w[1] != 1 && (frame || policy != FramePolicy::generic || w[3] != 0x41 ||
-                              w[0] > UINT32_MAX / w[1] || i < 2 ||
-                              !direct_sh_table(input.words, body[i-2]) ||
-                              input.words[body[i-1].offset] != 0xc00e7600 ||
-                              body[i-1].payload[0] != 0x240))
+            // independent_direct_run permits an immediate fourteen-user
+            // replacement only when that grid has its own marked flush.
+            if (!frame && policy == FramePolicy::generic && w[3] == 0x41 && i >= 2 &&
+                input.words[body[i-1].offset] == 0xc00e7600 && body[i-1].payload[0] == 0x240 &&
+                (direct_sh_table(input.words, body[i-2]) ||
+                 (i-1 == replacement_bank && marker(i+1))) &&
+                w[0] <= UINT32_MAX / w[1]) {
+                image_marker = i+1;
+            } else if (w[1] != 1) {
                 throw Error{"unsupported_dispatch", p.offset};
+            }
             emit({CommandKind::dispatch, p.offset, w[0], current, w[3] == 0x61, w[1], w[2]});
             break;
         default:
