@@ -153,9 +153,12 @@ the first call.
 
 If a flip follows the second call, it must match the earlier wait and the
 registered display slot. The probe checks both scratch barriers and the
-closing releases through the end of the submission. A mixed submission
-that passes as a target can still fail as an earlier queue record because
-the prefix reader accepts only synchronization and blank flips.
+closing releases through the end of the submission. The probe can also
+use one such retired submission immediately before the requested graphics
+submission. It keeps the register state, checks for conflicting writes and
+verifies the next register setup. A subsequent rendering wait still needs
+its own proof. Earlier records must contain only synchronization and blank
+flips.
 
 The number after `reduced` counts parent draws. A result of zero can include
 a checked child draw. A later stop or a complete reduction is evidence of
