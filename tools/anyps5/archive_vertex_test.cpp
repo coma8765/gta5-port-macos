@@ -177,6 +177,11 @@ void conditional_scalar_read() {
         throw std::runtime_error("accepted unverified scalar path");
     };
     data[2] = 0;
+    // A retired buffer source feeding s20:21 cannot specialize a VCC branch.
+    auto explicit_pair = body;
+    explicit_pair[4] |= 0x9400u;
+    explicit_pair.insert(explicit_pair.begin(),0x7d840a83); // divergent VCC
+    reject_at(explicit_pair,7,draw);
     reject_at(body,7,{});
     reject_at(body,7,{0,users}); // user words alone cannot authorize a read
     const Snapshot overlap[]{memory[0],memory[0]};
@@ -425,6 +430,25 @@ int main() try {
     reject_at(guarded({0x7d840a83,add_hi}),15);
     for (Word write : {0x936a8182u,0x816b8182u})
         reject_at(guarded({0x7d840b05,write,0xbf870001,mov_id}),16);
+    constexpr Word neq20 = 0x7c1a28f9, pair20 = 0x86869480, neq_vcc = 0x7c1ad4f9;
+    constexpr Word choose = 0xd5010005, inputs = 261u | (264u << 9);
+    for (Word bits : {0u,0x80000000u,0x7fc00000u,0xbf800000u,1u}) {
+        const auto expected = "(rdna_compare(0u, " + std::to_string(bits) + "u, 13u)) ? inst : id;";
+        for (Word dst : {20u,106u}) {
+            const auto src = translate(guarded({0xbe8003ff | (dst << 16),bits,
+                dst == 20 ? neq20 : neq_vcc,dst == 20 ? pair20 : 0x86860080u,
+                choose,inputs | (dst << 18)}));
+            if (!src.contains(expected)) throw std::runtime_error("lost pre-write comparison word");
+        }
+    }
+    for (Word half : {20u,21u})
+        reject_at(guarded({0xbe940381,neq20,pair20,0xbe800380 | (half << 16),
+                           choose,inputs | (20u << 18)}),18);
+    reject_at(guarded({0xbe940381,neq20,pair20,neq20,pair20}),17);
+    reject_at(guarded({0x7d840a83,neq_vcc,0x86860080}),15);
+    reject_at(guarded({0xbe940381,0x7d840a83,neq20,pair20,0xbf870001,mov_id}),18);
+    for (Word bit : {8u,17u,21u,23u,25u,28u,31u})
+        reject(guarded({0xbe940381,neq20,pair20}),16,1u << bit);
     auto arm = guarded({0xbe860381, full, select_exec, save, execz | 4,
                         load, offset, wait, move, restore, consume});
     auto taken = decode(arm);

@@ -632,11 +632,19 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         case VCmpNeqF32: case VCmpGeF32: case VCmpLeF32: case VCmpLtF32: case VCmpGtF32: {
             check((phase == body || (phase == position && primitive_done)) && i.family == F::VOPC);
             if (i.op == VCmpNeqF32) {
-                // Only full-width SDWA inline/SGPR with implicit VCC is proven uniform here.
-                check(i.wordCount == 2 && (i.rawWords[0] & 511) == 249 &&
-                      (i.rawWords[1] & 0xffffff00u) == 0x86860000u &&
-                      a.kind == K::IntegerInlineConstant && b.kind == K::ScalarRegister &&
-                      d.kind == K::VccLo && i.opcodeId == 13);
+                check(i.wordCount == 2 && (i.rawWords[0] & 511) == 249 && i.opcodeId == 13 &&
+                      a.kind == K::IntegerInlineConstant);
+                const auto mod = i.rawWords[1];
+                if (mod & 0x8000u) {
+                    // Explicit nonzero SGPR pair. Validate both words in predicate().
+                    check((mod & 0xffff00ffu) == 0x86860080u && d.kind == K::ScalarRegister &&
+                          d.reg != 0 && b.kind == K::ScalarRegister);
+                } else {
+                    // VCC_LO may itself hold the input DWORD. Read it before
+                    // publishing the predicate, which invalidates both halves.
+                    check((mod & 0xffffff00u) == 0x86860000u && d.kind == K::VccLo &&
+                          (b.kind == K::ScalarRegister || (immediate(a,0) && b.kind == K::VccLo)));
+                }
             } else if ((i.rawWords[0] & 511) == 249) {
                 const auto mod = i.rawWords[1];
                 check((mod & 0x7f7f0000u) == 0x06060000u &&
@@ -666,7 +674,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             predicate(d, result);
             // Snapshot the comparison now. Its SGPR may be reused before
             // the branch. Only a direct, retired buffer DWORD qualifies.
-            if (i.op == VCmpNeqF32 && immediate(a,0) && guards.empty() &&
+            if (i.op == VCmpNeqF32 && d.kind == K::VccLo && b.kind == K::ScalarRegister &&
+                immediate(a,0) && guards.empty() &&
                 !state.memory.empty() && words[b.reg].empty() && !sm.direct(b.reg,1)) {
                 const auto src = sm.value(b.reg);
                 if (src.terms.size() == 1 && src.terms.front().op == ScalarOffset::loaded &&
