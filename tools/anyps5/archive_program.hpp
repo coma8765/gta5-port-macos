@@ -1,6 +1,7 @@
 #pragma once
 #include "archive_bindings.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
+#include <algorithm>
 
 namespace archive_graphics {
 // The caller obtains entry from the active stage registers. Compare the
@@ -27,6 +28,15 @@ inline ProgramPointer program_pc(uint64_t entry, const ShaderRecompiler::RdnaPro
         }
         if (size > data.size()-(entry-base) ||
             std::memcmp(data.data()+(entry-base),program.code.data(),size)) break;
+        // The code span can alias a snapshot updated in place. Check each
+        // instruction's saved words, including literals, before trusting it.
+        for (const auto& i : program.instructions) {
+            const auto offset = i.programCounter / 4;
+            if (i.programCounter % 4 || !i.wordCount || i.wordCount > i.rawWords.size() ||
+                offset > program.code.size() || i.wordCount > program.code.size() - offset ||
+                !std::equal(i.rawWords.begin(),i.rawWords.begin()+i.wordCount,program.code.begin()+offset))
+                throw fail("unverified program allocation for");
+        }
         return {entry+pc+4,base,data.size()};
     }
     throw fail("unverified program allocation for");
