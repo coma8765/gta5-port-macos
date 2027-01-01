@@ -755,14 +755,21 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             case O::VCeilF32: emit_float("ceil(" + x + ")"); break;
             case O::VFractF32: emit_float(fract_f32(x)); break;
             // Match the vertex value path. Neither stage exposes exception flags.
-            case O::VRcpF32: case O::VRcpIflagF32: emit_float("1.0f / " + x); break;
+            case O::VRcpF32: case O::VRcpIflagF32: {
+                const auto name = emit_float("1.0f / " + x);
+                if (i.op == O::VRcpF32 && !sdwa && !loop && !pred.narrowed() &&
+                    i.source0.kind != K::VectorRegister)
+                    uniform_values.insert(name);
+                break;
+            }
             case O::VSqrtF32: emit_float("sqrt(" + x + ")"); break;
             case O::VRsqF32: emit_float("rsqrt(" + x + ")"); break;
             case O::VLogF32: emit_float("log2(" + x + ")"); break;
             case O::VExpF32: emit_float("exp2(" + x + ")"); break;
-            case O::VCvtF32I32: emit_float("float(as_type<int>(" + read(i.source0) + "))"); break;
-            case O::VCvtF32U32: {
-                const auto name = emit_float("float(" + read(i.source0) + ")");
+            case O::VCvtF32I32: case O::VCvtF32U32: {
+                auto value = read(i.source0);
+                if (i.op == O::VCvtF32I32) value = "as_type<int>(" + value + ")";
+                const auto name = emit_float("float(" + value + ")");
                 if (!sdwa && !loop && !pred.narrowed() && i.source0.kind != K::VectorRegister)
                     uniform_values.insert(name);
                 break;

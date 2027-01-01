@@ -523,6 +523,48 @@ static_assert([] {
         loop = [0xbf880005, cmp, orn, 0xbf880002, ZERO, 0xbf82fffa]
         self.probe([*begin, 0xbe8a047e, *loop, restore(10), *end], reject='at byte 24')
 
+    def test_whole_wave_vcc(self):
+        begin = [ZERO, 0xbe88047e, 0xbefe0a7e, *scalar(4, 0x40000000)]
+        end = [0x7e000281, restore(8), pixel.FULL, 0]
+        # float(s5) < 1.0 / as_float(s4) on every active lane. Save the
+        # result, overwrite VCC and replace it from the saved pair.
+        calc = [0x7e065404, 0x7e080a05, compare(1, 260, 3)]
+        replace = [0xbe86046a, 0xbeea0480, 0xbeea0406]
+        source = """#include <bit>
+using uint = unsigned;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+constexpr bool rdna_compare(uint a, uint b, uint op) {
+    return op == 1 && as_type<float>(a) < as_type<float>(b);
+}
+"""
+        for width in (32, 64):
+            regs = {**pixel.state(9), 0xa1b3: 0x302, 0xa1b4: 0x302,
+                    0xa1b6: 0x8000 if width == 32 else 0}
+            for value in (0xffffffff, 1):
+                prefix = [*begin, *scalar(5, value), *calc]
+                for branch in (0xbf860001, 0xbf870001):
+                    stage = self.probe([*prefix, *replace, branch, *end], regs)
+                    body = re.search(r'    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),',
+                                     stage, re.S)
+                    self.assertIsNotNone(body)
+                    expected = int((value == 0xffffffff) == (branch == 0xbf860001))
+                    source += f"static_assert([] {{\n{body[1]}return {body[2]};}}() == {expected}u);\n"
+
+            # position.x can vary across active lanes. A copied comparison
+            # cannot supply a vote. Nor can an incomplete replacement pair.
+            prefix = [*begin, *scalar(5, 1), *calc]
+            varying = compare(0xc5, 128, 2)
+            for tail in ([varying, *replace], [0xbeeb0380], [0x7e060302, calc[-1]],
+                         [0x7e065502, *calc[1:]], [0x7e080b02, calc[-1]]):
+                self.probe([*prefix, *tail, 0xbf860001, *end], regs, reject='SCbranchVccz')
+            # At the loop limit in #1979, the gate is ~EXEC. All active
+            # bits are zero even when an inactive bit keeps VCC nonempty.
+            gate = [scalar_compare(4, 131, 131), sop2(11, VCC, 126, 128),
+                    sop2(23, 6, VCC, 126), 0xbeea0406]
+            self.probe([*begin, *gate, 0xbf860001, *end], regs, reject='SCbranchVccz')
+        subprocess.run(['clang++', '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'],
+                       input=source, text=True, check=True)
+
     def test_wqm_execz(self):
         begin = [ZERO, 0xbe88047e, 0xbefe0a7e, 0xbe8a047e]
         end = [restore(10), restore(8), pixel.FULL, 0]
