@@ -590,6 +590,35 @@ int main() try {
     for (unsigned bit = 18; bit < 32; ++bit) reject(scalar_case,16,1u << bit);
     reject(negated,15,261u ^ 128u); // inline input
     reject(negated,15,(264u ^ 128u) << 9);
+    // VMUL writes back to its vector input. Only the selected source loses its sign.
+    constexpr Word mul5 = 0x100a0af9, abs_scalar = 0x06a60614, clamp_scalar = 0x26862614;
+    constexpr Word abs_vector_lo = 0x2686066a, clamp_lo = 0x2686266a;
+    constexpr Word load_lo = 0xf4200000 | (106u << 6) | 6u;
+    if (!translate(guarded({load_lo,offset,wait,mul5,abs_vector_lo})).contains(
+            "as_type<float>(b4[0]) * abs(as_type<float>(id))"))
+        throw std::runtime_error("retired VCC word missing");
+    reject_at(guarded({0xbeea0381,load_lo,offset,mul5,abs_vector_lo}),17);
+    reject_at(guarded({load_lo,offset,wait | 0x100,mul5,clamp_lo}),17);
+    reject_at(guarded({0x7d840a83,0xbeeb0381,mul5,abs_vector_lo}),16); // high cannot restore low
+    reject_at(guarded({0xbeeb0381,mul5,abs_vector_lo}),15); // high alone
+    reject_at(guarded({0xbeea0381,0x7d840a83,mul5,clamp_lo}),16); // mask replaces word
+    reject_at(guarded({0xbeeb0381,mul5,clamp_lo ^ 1}),15); // unsupported high input
+    if (!translate(guarded({load,offset,wait,mul5,abs_scalar ^ 20u ^ 4u})).contains(
+            "abs(as_type<float>(b4[0])) * as_type<float>(id)"))
+        throw std::runtime_error("retired scalar absolute source missing");
+    reject_at(guarded({load,offset,mul5,abs_scalar ^ 20u ^ 4u}),16);
+    reject_at(guarded({full,select_exec,mul5,clamp_scalar}),16);
+    for (Word flags : {abs_scalar,clamp_scalar,abs_vector_lo,clamp_lo}) {
+        const auto valid = guarded({0xbe940381,0xbeea0381,mul5,flags});
+        (void)translate(valid);
+        for (unsigned bit = 8; bit < 32; ++bit) {
+            // Both clamp states for abs(src1) and the plain multiply are supported.
+            if ((bit == 13 && flags != abs_scalar) ||
+                (bit == 21 && flags == abs_scalar) || (bit == 29 && flags == abs_vector_lo)) continue;
+            reject(valid,17,1u << bit);
+        }
+        reject(valid,16,(5u ^ 30u) << 9);
+    }
     constexpr Word max5 = 0x200a0af9, max_flags = 0x06862680;
     const auto clamped_max = guarded({max5,max_flags});
     const auto max_src = translate(clamped_max);
@@ -816,7 +845,7 @@ int main() try {
     reject(nested, 20, (4u ^ 24u) << 6); // clobber outer save
     // A taken load stays pending across the restore. A skipped wait
     // cannot release a request issued before the branch.
-    constexpr Word one = 0xf4200000 | (106u << 6) | 6u, use_vcc = 0x7e0a026a;
+    constexpr Word one = load_lo, use_vcc = 0x7e0a026a;
     auto deferred = guarded({0xbe98247e, execz | 2, one, offset, restore, wait, use_vcc});
     if (!translate(deferred).contains("= b4[0];"))
         throw std::runtime_error("guarded VCC load lost across restore");
