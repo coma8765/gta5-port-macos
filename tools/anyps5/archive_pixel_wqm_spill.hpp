@@ -1,5 +1,6 @@
 #pragma once
 
+#include "archive_pixel_exec_spill.hpp"
 #include "archive_pixel_predicates.hpp"
 
 namespace archive_graphics {
@@ -10,14 +11,21 @@ struct PixelWqmSpill {
     using K = ShaderRecompiler::RdnaOperandKind;
     using Instruction = ShaderRecompiler::RdnaInstruction;
     static constexpr unsigned none = ~0u;
-    unsigned high = none, low = none, pair = none;
+    struct Lanes {
+        unsigned high = none, low = none;
+        bool contains(unsigned key) const { return key == high || key == low; }
+    };
+    Lanes expanded, original;
+    unsigned pair = none;
     bool complete = false;
 
-    bool live() const { return high != none; }
-    bool contains(unsigned key) const { return key == high || key == low; }
+    const Lanes& next() const { return expanded.high != none ? expanded : original; }
+    bool live() const { return next().high != none; }
+    bool contains(unsigned key) const { return expanded.contains(key) || original.contains(key); }
 
     void store(const Instruction& i, unsigned key, auto require) {
-        require(i.wordCount == 2 && i.rawWords[0] == (0xd7610000u | key/64) &&
+        auto& [high,low] = expanded;
+        require(original.high == none && i.wordCount == 2 && i.rawWords[0] == (0xd7610000u | key/64) &&
                 i.rawWords[1] == (0x10000u | ((key%64) << 9) | (live() ? 126u : 127u)));
         if (!live()) {
             require(i.source0.kind == K::ExecHi);
@@ -28,16 +36,43 @@ struct PixelWqmSpill {
         }
     }
 
-    void reload(const Instruction& i, unsigned key, PixelPredicates& pred, auto require) {
+    static void check_read(const Instruction& i, unsigned key, auto require) {
         const auto dst = i.destination.reg;
         require(i.destination.kind == K::ScalarRegister && dst < 102);
         require(i.wordCount == 2 && i.rawWords[0] == (0xd7600000u | dst) &&
                 i.rawWords[1] == (0x10100u | ((key%64) << 9) | key/64));
+    }
+
+    // Only a known scalar lane can replace the low SGPR. Both masks must
+    // already occupy disjoint lanes of this same intact VGPR. Route the
+    // original keys here too, so they cannot use the independent spill
+    // handler before expanded EXEC has been restored.
+    void displace(const Instruction& i, unsigned key, const PixelExecSpill& outer,
+                  PixelPredicates& pred, auto require) {
+        check_read(i,key,require);
+        require(i.destination.reg == pred.saved && expanded.low != none && pair == none &&
+                outer.low != none && outer.restoring == none &&
+                outer.high/64 == key/64 && expanded.high/64 == key/64);
+        original = {outer.high,outer.low};
+        pred.saved = pred.none;
+    }
+
+    void reload(const Instruction& i, unsigned key, PixelPredicates& pred, auto require) {
+        check_read(i,key,require);
+        const auto dst = i.destination.reg;
+        const auto& [high,low] = next();
+        if (original.high != none) require(pred.copies.empty() && pred.saved == pred.none);
         if (pair == none) {
             require(key == low && !(dst & 1u));
             pair = dst;
         } else {
             require(!complete && key == high && dst == pair+1);
+            if (expanded.high == none) {
+                // Protect both original words through the normal outer restore.
+                pred.saved = pair;
+                *this = {};
+                return;
+            }
             // Both words passed the ordinary scalar overwrite checks.
             // Protect them until the exact local EXEC restore.
             pred.copies.push_back({pair,0});
@@ -50,6 +85,7 @@ struct PixelWqmSpill {
     // with known effects while the snapshot is live.
     void check(const Instruction& i, const PixelPredicates& pred, auto require) {
         if (!live()) return;
+        const auto& [high,low] = next();
         if (low == none) {
             require(i.op == O::VWritelaneB32 && i.source0.kind == K::ExecLo);
             return;
@@ -67,7 +103,9 @@ struct PixelWqmSpill {
             require(i.destination.kind == K::ExecLo && pred.local_copy());
             if (complete) {
                 require(pred.copies.back().pair == pair);
-                *this = {};
+                expanded = {};
+                pair = none;
+                complete = false;
             }
             return;
         case O::SCbranchExecz:

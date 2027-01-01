@@ -1554,6 +1554,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 exec_spill.reload(key,dst,saved,require);
             } else {
                 require(spills.contains(key));
+                if (dst == saved && saved != pred.none) {
+                    require(request.verified_draw && lane_width == 64 && wqm);
+                    wqm_spill.displace(i,key,exec_spill,pred,require);
+                }
                 save(spills.at(key));
             }
             break;

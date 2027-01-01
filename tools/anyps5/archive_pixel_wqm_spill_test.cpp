@@ -117,4 +117,76 @@ int main() {
     both[7] = 0x1027f;
     both[17] = 0x10508; // outer high cannot complete expanded pair
     check(translate(both,64).empty());
+
+    // Spill the original s4:5 around a local copy in s10:11. A separate
+    // scalar lane can now replace s4. Restore the local copy, reload WQM
+    // into s4:5, then recover the original mask in s6:7.
+    const Code reuse{
+        0xbe84047e,0xbefe0a7e,
+        0xd7610008,0x10405,0xbe8a047e,0xd7610008,0x10604,
+        0xd7610008,0x1027f,0xd7610008,0x1007e,
+        0xd7610008,0x10887,0xbf880003,
+        0xd7600004,0x10908,0x7e000204,0xbefe040a,
+        0xd7600004,0x10108,0xd7600005,0x10308,0xbf800000,0xbefe0404,
+        0xd7600006,0x10708,0xd7600007,0x10508,0xbf800000,0xbefe0406,
+        0xf800180f,0,0xbf810000};
+    // An independent straight-line export of the same literal at the
+    // same PC needs neither width evidence nor any mask operations.
+    Code literal(16,0xbf800000);
+    literal.insert(literal.end(),{0x7e000287,0xf800180f,0,0xbf810000});
+    const auto expected = translate(literal,0);
+    check(!expected.empty());
+    check(translate(reuse,64) == expected);
+    check(translate(reuse,32).empty());
+    check(translate(reuse,0).empty());
+    check(translate(reuse,64,true).empty());
+    auto reject_reuse = [&](size_t index, uint32_t word,
+                            std::source_location at = std::source_location::current()) {
+        auto code = reuse;
+        code.at(index) = word;
+        check(translate(code,64).empty(),at);
+    };
+    reject_reuse(3,0x10407);  // unrelated high word
+    reject_reuse(6,0x10605);  // missing original low
+    reject_reuse(6,0x10404);  // original high lane clobbered
+    reject_reuse(10,0x1007f); // missing expanded low
+    reject_reuse(12,0x10687); // scalar overwrites original low
+    reject_reuse(12,0x10287); // scalar overwrites expanded high
+    reject_reuse(13,0xbf880004); // EXECZ skips local restore
+    reject_reuse(13,0xbe8c2480); // masked control
+    reject_reuse(14,0xd7600005); // high SGPR first
+    reject_reuse(15,0x10b08); // undefined scalar lane
+    reject_reuse(15,0x10708); // original low as scalar
+    reject_reuse(16,0x7e000205); // stale high SGPR as scalar
+    reject_reuse(16,0x7e100204); // whole VGPR clobber
+    reject_reuse(19,0x10708); // original before expanded
+    reject_reuse(21,0x10508); // mixed pair
+    reject_reuse(22,0xbe840380);
+    reject_reuse(22,0xbe850380);
+    reject_reuse(23,0xbf800000); // missing expanded restore
+    reject_reuse(25,0x10508); // original high first
+    reject_reuse(26,0xd7600009); // noncontiguous destination
+    reject_reuse(27,0x10308); // stale expanded high
+    reject_reuse(28,0xbe860380);
+    reject_reuse(28,0xbe870380);
+    reject_reuse(29,0xbefe0404); // expanded pair reused as original
+    reject_reuse(29,0xbf800000); // missing original restore
+
+    // Removing a complete spill or either half cannot free s4. Preserve
+    // the PC of the local branch and its restore in every variant.
+    for (auto [start,count] : {std::pair{2,5},{7,4},{5,2},{9,2},{20,2},{26,2}}) {
+        auto code = reuse;
+        std::fill_n(code.begin()+start,count,0xbf800000);
+        check(translate(code,64).empty());
+    }
+    // A pending write to either word must drain before the pair reload.
+    for (unsigned reg : {4u,5u,6u,7u}) {
+        auto code = reuse;
+        const auto first = reg < 6 ? 18 : 24;
+        code.insert(code.begin()+first,{0xf4200000u | (reg<<6),0xfa000000});
+        code.insert(code.begin()+first+6,0xbf8cc07f);
+        check(translate(code,64).empty());
+        std::rotate(code.begin()+first+2,code.begin()+first+6,code.begin()+first+7);
+        check(!translate(code,64).empty());
+    }
 }
