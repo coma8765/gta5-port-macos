@@ -66,6 +66,86 @@ static void resource_reads() {
         check(slot != stage.user_slot && slot != stage.reads[0].slot);
 }
 
+static void reject_scalar_path(std::span<const uint32_t> code, const PixelRequest& request,
+                               unsigned index) {
+    try { pixel_msl(RdnaInstructionDecoder{}.Decode(code),request); }
+    catch (const std::runtime_error& e) {
+        if (!std::string_view(e.what()).contains("at byte " + std::to_string(index*4))) throw;
+        return;
+    }
+    throw std::runtime_error("accepted unproven pixel scalar path");
+}
+
+// A waited scalar comparison can be decided before either child is bound.
+// Each arm uses a different user pointer and an exact four-byte child span.
+static void conditional_children() {
+    using namespace ps5::gpu;
+    constexpr Word wait = 0xbf8cc07f;
+    const Word code[]{
+        0xf4200a00,0xfa000004,wait,     // s40 = buffer(s0)[1]
+        0x7c0900f9,0x86860028,          // VCC = s40 > 0
+        0xbf860006,
+        0xf4080804,0xfa000000,wait,     // s32:35 from s8:9
+        0xf4200a10,0xfa000004,0xbf820005,
+        0xf4080805,0xfa000000,wait,     // s32:35 from s10:11
+        0xf4200a10,0xfa000008,
+        wait,0x7e000228,0xf800180f,0,0xbf810000
+    };
+    const auto program = RdnaInstructionDecoder{}.Decode(code);
+    for (bool positive : {false,true}) {
+        const Word root = positive ? 8 : 10, offset = positive ? 4 : 8;
+        Word vote[]{0,positive ? 0x3f800000u : 0u};
+        Word table[]{0x3000,16u<<16,1,0x4dfac};
+        const uint8_t first[4]{1}, second[4]{2};
+        Snapshot memory[]{
+            {0x1000,{reinterpret_cast<const uint8_t*>(vote),sizeof(vote)}},
+            {0x2000,{reinterpret_cast<const uint8_t*>(table),sizeof(table)}},
+            {0x3000+offset,first},{0x4000+offset,second}};
+        PixelRequest request;
+        request.formats = 9;
+        request.users = {0x1000,16u<<16,1,0x4dfac};
+        request.users.resize(12); // skipped pointer remains null
+        request.users[root] = 0x2000;
+        request.memory = std::span(memory).subspan(1);
+        try { pixel_msl(program,request); check(false); }
+        catch (const Error& e) { check(std::string_view(e.reason) == "missing_range"); }
+        request.memory = memory;
+        const unsigned arm = positive ? 6 : 12;
+        for (unsigned index : {arm+2,17u}) {
+            std::vector<Word> partial(std::begin(code),std::end(code));
+            partial[index] |= 0x100; // lgkmcnt(1) leaves the next source pending
+            reject_scalar_path(partial,request,index+1);
+        }
+        std::vector<Word> alias(std::begin(code),std::end(code));
+        alias.insert(alias.begin(),0xbea0047e); // save EXEC in the descriptor destination
+        reject_scalar_path(alias,request,arm+1);
+        const auto stage = pixel_msl(program,request);
+        const auto& reads = stage.reads;
+        check(reads.size() == 3 && reads[1].raw && reads[1].sgpr == root &&
+              reads[2].parent == 1 && reads[2].offset == offset && reads[2].bytes == 4);
+        auto resolve = [&] { return archive_graphics::bind(reads,request.users,request.memory); };
+        auto rejected = [&](std::string_view reason) {
+            try { resolve(); }
+            catch (const Error& e) { check(reason == e.reason); return; }
+            check(false);
+        };
+        auto selected = [&](const uint8_t* data) {
+            auto bound = resolve();
+            auto child = std::ranges::find(bound,reads[2].slot,&Bound::slot);
+            check(child != bound.end() && child->data.size() == 4 && child->data.data() == data);
+        };
+        selected(first);
+        table[0] = 0x4000;
+        selected(second);
+        request.memory = std::span(memory).first(3);
+        rejected("missing_range");
+        request.users[root] = 0;
+        rejected("invalid_scalar_pointer");
+        vote[1] ^= 0x3f800000u;
+        rejected("stale_scalar_predicate"); // before either pointer is resolved
+    }
+}
+
 static void uniform_scalar_branches() {
     using namespace ps5::gpu;
     using Code = std::vector<Word>;
@@ -86,14 +166,6 @@ static void uniform_scalar_branches() {
         {0x3010,payload}};
     auto lower = [](const Code& code, const PixelRequest& request) {
         return pixel_msl(RdnaInstructionDecoder{}.Decode(code),request);
-    };
-    auto invalid = [&](const Code& code, const PixelRequest& request, unsigned index) {
-        try { lower(code,request); }
-        catch (const std::runtime_error& e) {
-            if (!std::string_view(e.what()).contains("at byte " + std::to_string(index*4))) throw;
-            return;
-        }
-        throw std::runtime_error("accepted unproven pixel scalar path");
     };
     PixelRequest request;
     request.formats = 9;
@@ -140,28 +212,28 @@ static void uniform_scalar_branches() {
     data[1] = 1;
     auto arm = direct;
     arm[2] |= 0x100;
-    invalid(arm,request,3); // pending predicate
+    reject_scalar_path(arm,request,3); // pending predicate
     arm = direct;
     arm[9] |= 0x100;
-    invalid(arm,request,10); // pending surviving load
+    reject_scalar_path(arm,request,10); // pending surviving load
     for (Word reg : {106u,107u}) {
         arm = direct;
         arm[5] = 0xbe800381 | (reg << 16);
-        invalid(arm,request,6);
+        reject_scalar_path(arm,request,6);
     }
     arm = direct;
     arm[3] = 0x7c0850f9; // 0 > s40
     arm[4] = 0x86860080;
-    invalid(arm,request,7);
+    reject_scalar_path(arm,request,7);
     arm = direct;
     arm[4] |= 0x200000; // negated source
-    invalid(arm,request,7);
+    reject_scalar_path(arm,request,7);
     arm = direct;
     arm.insert(arm.begin()+6,{0x7c0900f9,0x86860028}); // VCC replaced using the new s40
-    invalid(arm,request,9);
+    reject_scalar_path(arm,request,9);
     arm = direct;
     arm.insert(arm.begin()+6,0xbe982480); // EXEC &= 0, scalar execution continues
-    invalid(arm,request,8);
+    reject_scalar_path(arm,request,8);
     arm = direct;
     arm.insert(arm.begin()+6,0xbf860004); // nested, same reaching comparison
     check(lower(arm,request).reads.size() == 2);
@@ -169,9 +241,9 @@ static void uniform_scalar_branches() {
     check(lower(arm,request).reads.size() == 1);
     arm = direct;
     arm.insert(arm.begin()+6,{load,0xfa000004});
-    invalid(arm,request,12); // skipped wait cannot retire earlier s40
+    reject_scalar_path(arm,request,12); // skipped wait cannot retire earlier s40
     request.memory = {};
-    invalid(direct,request,7);
+    reject_scalar_path(direct,request,7);
 }
 
 static void sampling() {
@@ -438,6 +510,7 @@ int main() {
     pixel_pc();
     resource_reads();
     uniform_scalar_branches();
+    conditional_children();
     user_data();
     scalar_and_vector_bits();
     conversions();

@@ -239,8 +239,9 @@ constexpr int state0 = 0;
 constexpr bool operator<(uint2 a, uint2 b) { return a.x < b.x && a.y < b.y; }
 constexpr bool all(bool b) { return b; }
 struct Sample {
+    float bias = 0;
     constexpr float4 sample(int, float2 uv, level l) const {
-        return {uv.x + 4*uv.y + l.lod, 0, 0, 0};
+        return {uv.x + 4*uv.y + l.lod + bias, 0, 0, 0};
     }
 };
 constexpr bool rdna_compare(uint a, uint b, uint op) {
@@ -311,10 +312,17 @@ struct CheckedWords {
                         pixel.FULL, 0], reject="at byte")
         # Identical raw descriptor loads still lead to distinct exact
         # child spans. Neither arm authorizes binding the skipped child.
+        # Hold all scalar inputs fixed. At (2,0) the load sum is 7 and
+        # the sample sum is 4 or 8. Empty rows retain the seeds 1 and 2.
+        for end, bias, expected in ((3, 0, 1), (3, 4, 0), (2, 0, 0), (2, 4, 0)):
+            data = f"uint b20[] = {{2,0,{end},1}}; Sample image1{{{bias}}};"
+            grid_checks += expect([*grid, *vote, 0x7e000281], expected, data, loops=2)
         raw = [0xf4080706, 0xfa000000, *drain, 0xf420078e]
-        self.probe([*grid, *vote[:-1], 0xbf860006, *raw, 0xfa000004, 0xbf820005,
-                    *raw, 0xfa000008, *drain, 0x7e00021e, pixel.FULL, 0],
-                   reject="unproven pixel scalar read path")
+        for prior in ([], prefix):
+            before = [*grid, *prior, *vote[:-1], 0xbf860006]
+            self.probe([*before, *raw, 0xfa000004, 0xbf820005,
+                        *raw, 0xfa000008, *drain, 0x7e00021e, pixel.FULL, 0],
+                       reject=f"unproven pixel scalar read path at byte {4*len(before)}")
         subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
                        input=grid_checks, text=True, check=True)
         # A varying seed survives both empty paths and can change a vote
