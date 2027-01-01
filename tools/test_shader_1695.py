@@ -80,6 +80,48 @@ class DispatchEvidence(unittest.TestCase):
             subprocess.run([self.probe, "--no-metal", "--check-compute-fixture",
                             self.root / f"compute-{index}.ps5c"], check=True)
 
+    def test_copied_pair_shapes(self):
+        # Both inventories use split copies (in either order) and a
+        # single s_mov_b64. Keep the callee result outside all user pairs.
+        callee = raw(0xbe8a03aa, RET)
+        cases = [
+            (64, 0, call(0)[:2]),
+            (120, 2, call(2)[1::-1]),
+            (1800, 4, call(4)[:2]),
+            (312, 4, [0xbe8e0404]),
+            (112, 6, call(6)[:2]),
+            (180, 8, call(8)[1::-1]),
+            (464, 8, call(8)[:2]),
+        ]
+        inputs = []
+        expected = []
+        for pc, user, copies in cases:
+            # Separate the definitions from the call with unrelated work.
+            caller = raw(*copies, *([NOP] * (pc // 4 - len(copies))),
+                         0xbe8e210e, 0xbe8c030a, END)
+            scoped = dispatch(caller, callee, users=(0,) * user + (0x4000, 0))
+            inputs.extend((caller, scoped))
+            for phase in ("ir32", "ir64"):
+                site = (digest(caller), phase, str(pc), "14", "14")
+                expected.append((*site, "", "no_dispatch", "", "", "not_checked", "failed"))
+                expected.append((*site, digest(scoped[40:]), "request", str(user),
+                                 digest(callee), "linked", "ok"))
+        fields = ("sha256", "phase", "pc_bytes", "source_sgpr", "link_sgpr",
+                  "dispatch_sha256", "evidence", "user_sgpr", "callee_sha256",
+                  "callee_status", "ir_status")
+        rows = self.report(*inputs)
+        self.assertCountEqual([tuple(row[k] for k in fields) for row in rows], expected)
+
+    def test_absent_user_pair(self):
+        # A valid target at s[0:1] cannot supply the absent s[4:5].
+        caller = raw(0xbe8e0404, 0xbe8e210e, END)
+        rows = self.report(dispatch(caller, users=(0x4000, 0)))
+        self.assertEqual(sorted(r["phase"] for r in rows), ["ir32", "ir64"])
+        for row in rows:
+            self.assertEqual(row["evidence"], "unproven_user_pair")
+            self.assertEqual((row["user_sgpr"], row["callee_sha256"]), ("", ""))
+            self.assertEqual(row["ir_status"], "failed")
+
     def test_rejected_proofs(self):
         clobbered = raw(*call(4)[:2], 0xbe8e0380, call(4)[2], END)
         cases = [(dispatch(caller=clobbered), "unproven_user_pair"),
@@ -131,12 +173,20 @@ class DispatchEvidence(unittest.TestCase):
         self.assertEqual(len(errors), 2)
         self.assertTrue(all("unsupported EXP target" in r["detail"] for r in errors))
 
-    def test_stale_pair(self):
-        path = self.root / "compute-stale.ps5c"
-        path.write_bytes(dispatch()[:40] + dispatch(callee=raw(0xbe8603ab, RET))[40:])
-        result = subprocess.run([self.probe, "--no-metal", path], capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("stale_compute_request", result.stderr)
+    def test_wrong_caller_and_stale_target(self):
+        original = dispatch()
+        body = original[40:-4]
+        # Reseal a queue naming the callee instead of the registered caller.
+        wrong = body.replace(raw(0x20c, 0x20, 0), raw(0x20c, 0x40, 0), 1)
+        changed = dispatch(callee=raw(0xbe8603ab, RET))
+        for data, reason in ((seal(wrong), "wrong_compute_program"),
+                             (original[:40] + changed[40:], "stale_compute_request")):
+            with self.subTest(reason=reason):
+                path = self.root / "compute-invalid.ps5c"
+                path.write_bytes(data)
+                result = subprocess.run([self.probe, "--no-metal", path], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
 
 
 if __name__ == "__main__":
