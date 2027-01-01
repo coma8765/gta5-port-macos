@@ -208,11 +208,16 @@ bool fresh_compute_table(std::span<const Word> words, const Packet& table, Word 
 
     constexpr std::array<Word, 7> required{0x207, 0x208, 0x209, 0x20c, 0x20d, 0x212, 0x213};
     std::bitset<required.size()> seen;
+    bool resource3 = false;
     const auto& pairs = table.pairs;
     for (size_t i = 0; i < pairs.size(); i += 2) {
         const auto reg = pairs[i], value = pairs[i+1];
         // Checksum writes can repeat. Only the zero RSRC3 form is known.
-        if (reg == 0x22a || (reg == 0x228 && !value)) continue;
+        if (reg == 0x22a) continue;
+        if (reg == 0x228 && !value) {
+            resource3 = true;
+            continue;
+        }
         const auto it = std::ranges::find(required, reg);
         if (it == required.end() || seen.test(it - required.begin())) return false;
         seen.set(it - required.begin());
@@ -221,7 +226,53 @@ bool fresh_compute_table(std::span<const Word> words, const Packet& table, Word 
                             !(value || pairs[i+3]))) return false;
         if (reg == 0x213 && ((value >> 1) & 31) != users) return false;
     }
-    return seen.all();
+    return seen.all() && (users != 16 || resource3);
+}
+
+constexpr size_t graphics_barrier_packets = 11;
+
+// No-restore leading_grid subset. Check the group counts against the
+// volume descriptor as in plan_scoped_r16_upload. This proves packet
+// geometry only, without reading constants or authorizing a memory access.
+bool leading_volume_grid(std::span<const Word> words, std::span<const Packet> body, size_t i,
+                         const RegisterFile& state, const std::set<Address>& releases) {
+    const auto barrier = i + 3;
+    const auto delayed = barrier + graphics_barrier_packets;
+    if (i < 2 || delayed >= body.size()) return false;
+    const auto& bank = body[i-1];
+    const auto& next = body[i+2];
+    const auto grid = body[i].payload;
+    const auto follow = body[delayed].payload;
+    // The ordinary barrier decoder below must consume all eleven packets
+    // and prove scratch ownership before the second dispatch can be emitted.
+    if (words[bank.offset] != 0xc0107600 || bank.payload[0] != 0x240 ||
+        grid[3] != 0x41 ||
+        words[next.offset] != 0xc00e7600 || next.payload[0] != 0x240 ||
+        words[body[barrier].offset] != 0xc0004600 || body[barrier].payload[0] != 0x407 ||
+        words[body[barrier+1].offset] != 0xc0004600 ||
+        words[body[delayed].offset] != 0xc0031500 || !follow[0] ||
+        follow[1] != 1 || follow[2] != 1 || follow[3] != 0x41 ||
+        !fresh_compute_table(words, body[i-2], 16, state, releases) ||
+        !fresh_compute_table(words, body[i+1], 14, state, releases)) return false;
+
+    const auto& first = body[i-2];
+    const auto& second = body[i+1];
+    if (first.address < second.address + second.pairs.size()*sizeof(Word) &&
+        second.address < first.address + first.pairs.size()*sizeof(Word)) return false;
+
+    const auto u = bank.payload.subspan(1);
+    if (state.get(sh+0x212) != 0x402c00c1 || state.get(sh+0x213) != 0xba0 ||
+        state.get(sh+0x207) != 8 || state.get(sh+0x208) != 8 || state.get(sh+0x209) != 1 ||
+        (u[1] & ~0xc00000ffu) != (11u << 20) || (u[2] & ~0x0fffcfffu) ||
+        u[3] != 0xa0900004 || u[4] > 0x1fff || u[5] != 0x700000 || u[6] || u[7]) return false;
+    const Word x = 1 + (u[1] >> 30) + 4 * (u[2] & 4095);
+    const Word y = 1 + (u[2] >> 14), z = 1 + u[4];
+    // Bound each axis before multiplying, including the padded tile count.
+    return x <= 2048 && y <= 2048 && z <= 2048 &&
+           grid[0] == (x+7)/8 && grid[1] == (y+7)/8 && grid[2] == z &&
+           Address(grid[0]) * grid[1] * z <= 65536 &&
+           Address((x+31)/32) * ((y+31)/32) * ((z+31)/32) <= 128 &&
+           (u[9] >> 16) == 2 && u[10] == Address(x)*y*z && u[11] == 0xb004;
 }
 
 // The indexed planner consumes one CX table after both grids. The reducer
@@ -754,6 +805,11 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             break;
         }
         case 0x15:
+            if (!frame && policy == FramePolicy::generic && w.size() == 4 && w[2] > 1 &&
+                current && leading_volume_grid(input.words, body, i, *current, releases) && owns_commands()) {
+                emit({CommandKind::dispatch, p.offset, w[0], current, false, w[1], w[2]});
+                continue;
+            }
             // agc_compute_dispatch may also set USE_THREAD_DIMENSIONS.
             if (w.size() != 4 || !w[0] || !w[1] || w[2] != 1 ||
                 (w[3] != 0x41 && w[3] != 0x61))
@@ -820,8 +876,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 scratch_owned = true;
                 // These eleven packets journal only sync effects. No SH write
                 // can intervene, and only the immediately following grid qualifies.
-                constexpr size_t barrier_packets = 11;
-                const auto next = i + barrier_packets;
+                const auto next = i + graphics_barrier_packets;
                 if (i >= 2 && next < body.size() && input.words[body[next].offset] == 0xc0031500 &&
                     body[next].payload[1] > 1 && input.words[body[i-1].offset] == 0xc00e7600 &&
                     body[i-1].payload[0] == 0x240 &&

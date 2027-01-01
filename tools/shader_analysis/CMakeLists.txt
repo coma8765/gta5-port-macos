@@ -111,6 +111,10 @@ if(BUILD_TESTING)
     target_link_libraries(${test_target} PRIVATE frontend)
     add_test(NAME gpu.archive_${component} COMMAND ${test_target})
   endforeach()
+  add_executable(archive_volume_grid_test volume_grid_test.cpp "${EMULATOR_ROOT}/src/gpu/commands.cpp")
+  target_include_directories(archive_volume_grid_test PRIVATE "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include")
+  target_compile_features(archive_volume_grid_test PRIVATE cxx_std_23)
+  add_test(NAME gpu.archive_volume_grid COMMAND archive_volume_grid_test)
   # Exercise the registered primitive mode against the reduced draw packet.
   target_sources(archive_vertex_test PRIVATE
     "${EMULATOR_ROOT}/src/gpu/commands.cpp"

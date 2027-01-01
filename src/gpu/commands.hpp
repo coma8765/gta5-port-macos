@@ -95,7 +95,7 @@ struct CommandEvent {
     std::shared_ptr<const RegisterFile> state;
     bool thread_dimensions{}; // DISPATCH_DIRECT counts threads instead of groups.
 
-    Word dispatch_y{1}, dispatch_z{1}; // Only unframed inspection admits non-unit Y.
+    Word dispatch_y{1}, dispatch_z{1}; // Only unframed inspection admits non-unit Y or Z.
 
     CommandEvent() = default;
     CommandEvent(CommandKind k, std::size_t at, Word n, std::shared_ptr<const RegisterFile> file,
