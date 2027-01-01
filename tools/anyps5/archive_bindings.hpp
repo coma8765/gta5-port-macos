@@ -6,6 +6,7 @@
 #include <bitset>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <source_location>
 #include <span>
 #include <stdexcept>
@@ -31,8 +32,16 @@ struct Read {
     unsigned parent_word = 0;
     unsigned slot = sgpr;
     ScalarOffset soffset{};
+    // If a uniform branch was specialized, recheck its outcome on every
+    // bind, including when the skipped arm contributed no requests.
+    std::optional<bool> expected_zero_f32{};
     bool prefix() const { return !raw && parent < 0 && !soffset; }
+    bool zero_f32_source() const { return prefix() && bytes == 4; }
 };
+
+// Fallthrough of V_CMP_NEQ_F32 0, src followed by S_CBRANCH_VCCNZ.
+// Match rdna_compare condition 13 even for subnormals and unordered inputs.
+inline bool scalar_zero_f32(uint32_t bits) { return (bits & 0x7fffffffu) == 0; }
 struct Bound { unsigned slot; std::span<const uint8_t> data; };
 
 struct DescriptorRef {
@@ -218,6 +227,12 @@ public:
         return regs[reg].expression;
     }
 
+    // Call at the verified uniform compare, before emitting either arm.
+    // A skipped arm must create neither an SGPR definition nor a buffer argument.
+    bool specialize_zero_f32(unsigned reg, std::span<Read> reads,
+                             std::span<const uint32_t> users,
+                             std::span<const ps5::gpu::Snapshot> memory) const;
+
     void load(std::vector<Read>& reads, std::string& args, bool buffer, unsigned base,
               unsigned dst, unsigned count, unsigned offset, unsigned soffset = 125) {
         ScalarOffset dynamic;
@@ -285,7 +300,7 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
     std::array<Range,31> slots{};
     std::vector<std::span<const uint8_t>> resolved;
     for (const auto& r : reads) {
-        const auto& [slot, displacement, bytes, raw, parent, word, output, dynamic] = r;
+        const auto& [slot, displacement, bytes, raw, parent, word, output, dynamic, expected] = r;
         unsigned offset = displacement;
         if (dynamic) {
             const int64_t sum = int64_t(dynamic.resolve(user_data,resolved)) + int32_t(displacement);
@@ -333,6 +348,13 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
             throw Error{"scalar_slot_conflict", output, start, length, "resource"};
         range = {start, std::max(range.bytes,length)};
         resolved.push_back(resource_range(base+offset,bytes,memory));
+        if (expected) {
+            if (!r.zero_f32_source()) throw Error{"invalid_scalar_predicate",slot};
+            Word bits;
+            std::memcpy(&bits,resolved.back().data(),sizeof(bits));
+            if (scalar_zero_f32(bits) != *expected)
+                throw Error{"stale_scalar_predicate",slot};
+        }
     }
     std::vector<Bound> bindings;
     for (unsigned i = 0; i < slots.size(); ++i)
@@ -354,6 +376,21 @@ inline uint32_t resolve_word(const ScalarOffset& expr, std::span<const Read> rea
         sources.push_back(b->data.subspan(start,read.bytes));
     }
     return expr.resolve(user,sources);
+}
+
+inline bool ScalarMemory::specialize_zero_f32(unsigned reg, std::span<Read> reads,
+        std::span<const uint32_t> users, std::span<const ps5::gpu::Snapshot> memory) const {
+    check(reg < general && !regs[reg].pending);
+    const auto& src = regs[reg];
+    check(src.load >= 0 && unsigned(src.load) < reads.size() && src.word == 0);
+    auto& request = reads[src.load];
+    check(request.zero_f32_source());
+    // Resolve the logical request, even when a larger prefix shares its slot.
+    const auto prior = reads.first(src.load+1);
+    const auto buffers = archive_graphics::bind(prior,users,memory);
+    const bool zero = scalar_zero_f32(resolve_word(value(reg),prior,buffers,users));
+    request.expected_zero_f32 = zero;
+    return zero;
 }
 
 // Resolve a texture or sampler descriptor against the same stage's validated
