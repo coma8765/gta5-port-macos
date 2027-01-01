@@ -241,6 +241,28 @@ inline ScopedEffectVertex run_effect_lane(std::span<const uint8_t> program,
                 require_vertex(c < 512 && a != 255 && b != 255 && c != 255);
                 if ((word >> 16) == 0xd501) put(x, (wide(c) & (1u << lane)) ? src(b) : src(a));
                 else put(x, mad(src(a), src(b), src(c)));
+            } else if ((word >> 25) == 0x21) { // V_MADAK_F32, SGPR * VGPR + literal
+                require_vertex((word & 511) < 102);
+                const W addend = next();
+                put(dest, mad(sg(word & 511), vg((word >> 9) & 255), addend));
+            } else if ((word & 0xfe01ff00) == 0x7e001100) { // V_CVT_I32_F32, VGPR
+                const float value = as_float(vg(x));
+                // Only admit the interval where truncation needs no saturation.
+                require_vertex(value >= -0x1p31f && value < 0x1p31f);
+                put(dest, W(int32_t(value)));
+            } else if ((word >> 25) == 0x1a) { // V_LSHLREV_B32, inline shift
+                const W shift = (word & 511) - 128;
+                require_vertex(shift < 32);
+                put(dest, vg((word >> 9) & 255) << shift);
+            } else if (word == 0xdc388000) { // GLOBAL_LOAD_DWORDX4, no modifiers
+                // AnyPS5 7251c7a8 readAddressOperands: SGPR pair plus
+                // zero-extended VGPR byte offset. Reject full vector addresses.
+                const W args = next(), base = (args >> 16) & 127, out = args >> 24;
+                require_vertex(!(args & 0x0080ff00) && base < 102 && out <= v.size()-4);
+                const Q pointer = wide(base);
+                require_vertex(pointer < (Q{1} << 48));
+                const auto values = load(pointer + vg(args & 255),16);
+                for (unsigned i=0; i<4; ++i) put(out+i,values[i]);
             } else if ((word >> 25) == 0x1f) {
                 put(dest, mad(src(word & 511), vg((word >> 9) & 255), vg(dest)));
             } else require_vertex(false);
