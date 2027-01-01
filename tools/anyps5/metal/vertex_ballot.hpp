@@ -163,6 +163,20 @@ inline void lower_vertex_ballots(std::vector<uint32_t>& words) {
                 remember(a[1][2], a[2][2], a[0][4]);
                 i += 3;
             }
+        } else if (match(i, OpNot, 4) && masks.contains(a[0][3])) {
+            // Complementing both words inverts this invocation's bit.
+            // Keep the pair tracked so neither integer can escape.
+            require(boolean && a[0][1] == u && match(i+1, OpNot, 4) && a[1][1] == u);
+            const Id pred = consume(a[0][3], a[1][3]);
+            out.insert(out.end(), {(4u << 16) | OpLogicalNot, boolean, a[0][2], pred});
+            remember(a[0][2], a[1][2], a[0][2]);
+            i += 2;
+        } else if (match(i, OpSelect, 6) && masks.contains(a[0][4])) {
+            // Selecting a mask or zero gates its own bit by this lane's condition.
+            require(match(i+1, OpSelect, 6) && a[0][3] == a[1][3] &&
+                    literal(a[0][5], 0) && literal(a[1][5], 0));
+            intersect(a[0], a[1], a[0][3], consume(a[0][4], a[1][4]));
+            i += 2;
         } else if (match(i, OpBitwiseAnd, 5) && masks.contains(a[0][3])) {
             require(match(i+1, OpBitwiseAnd, 5));
             const Id left = consume(a[0][3], a[1][3]);
