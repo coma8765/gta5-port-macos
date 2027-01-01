@@ -442,6 +442,98 @@ void vertex_descriptor_pressure() {
     reject(stale,issue+1,0);
 }
 
+void vcc_field_reads() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    constexpr Word wait = 0xbf8cc07f;
+    // Compare a direct word in VCC_LO. Both arms write v5, using different
+    // scalar destinations. Only the chosen arm has snapshots.
+    Code body{
+        0xf4201a84,0xfa000000,wait,0x7c1ad4f9,0x86860080,0xbf860008,
+        0xf42c0604,0xfa000080,0xf4201a84,0xfa0000ac,wait,
+        0x7e0a021f,0x7e08026a,0xbf820007,
+        0xf4300a04,0xfa000020,0xf4280504,0xfa000060,wait,
+        0x7e0a0237,0x7e080217};
+    auto code = fixture(16,7);
+    constexpr unsigned start = 14;
+    code.insert(code.begin()+start,body.begin(),body.end());
+    const auto stage = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+    if (stage.reads.size() != 6 || !stage.source.contains("r0 = b1[7];") ||
+        !stage.source.contains("r1 = b2[0];") || !stage.source.contains("r2 = b3[7];") ||
+        !stage.source.contains("r3 = b4[3];") ||
+        !stage.source.contains("(!(rdna_compare(0u, b0[0], 13u))) ? r2 : r0;"))
+        throw std::runtime_error("incorrect uniform field selection");
+
+    std::array<Word,4> users{0x2000,16u<<16,11,0x4dfac};
+    Word bits{};
+    std::array<uint8_t,64> wide{};
+    std::array<uint8_t,16> small{};
+    Snapshot memory[]{{0x2000,{reinterpret_cast<const uint8_t*>(&bits),4}},
+                      {0,wide},{0,small}};
+    auto bind_now = [&] { return archive_graphics::bind(stage.reads,users,memory); };
+    auto missing = [&] {
+        try { (void)bind_now(); }
+        catch (const Error&) { return; }
+        throw std::runtime_error("missing active scalar range accepted");
+    };
+    for (Word value : {0u,0x80000000u,1u,0xbf800000u,0x7fc00000u}) {
+        bits = value;
+        const bool fall = std::bit_cast<float>(bits) != 0.0f;
+        users[2] = fall ? 11 : 7; // skipped x8 and DWORD outside the descriptor
+        memory[1] = {fall ? 0x2080u : 0x2020u,std::span{wide}.first(fall ? 32 : 64)};
+        memory[2] = {fall ? 0x20acu : 0x2060u,std::span{small}.first(fall ? 4 : 16)};
+        const auto bound = bind_now();
+        if (bound.size() != 5 || bound[1].data.data() != wide.data() ||
+            bound[2].data.data() != (fall ? small.data() : wide.data()) ||
+            bound[3].data.data() != wide.data()+(fall ? 0 : 32) ||
+            bound[4].data.data() != (fall ? wide.data() : small.data()))
+            throw std::runtime_error("skipped field address used");
+        // Compare actual bindings with a wave vote over full and partial EXEC.
+        for (unsigned width : {32u,64u}) {
+            const uint64_t full = UINT64_MAX >> (64-width);
+            for (uint64_t exec : {full,full & uint64_t{0x5555555555555555},uint64_t{1} << (width-1)}) {
+                uint64_t vcc = 0;
+                for (unsigned lane = 0; lane < width; ++lane)
+                    if ((exec >> lane & 1) && std::bit_cast<float>(value) != 0.0f)
+                        vcc |= uint64_t{1} << lane;
+                if (bound[3].data.data() != wide.data()+(vcc ? 0 : 32))
+                    throw std::runtime_error("wrong VCCZ vote");
+            }
+        }
+        for (auto& snapshot : memory) {
+            const auto data = snapshot.data;
+            snapshot.data = data.first(data.size()-1);
+            missing();
+            snapshot.data = data;
+        }
+        --users[2];
+        missing();
+    }
+    reject(code,start+2,0x100); // pending comparison
+    reject(code,start+5,1); // wrong alternate
+    reject(code,start+13,1); // jump into alternate
+    reject(code,start+6,16u<<6); // descriptor overlap
+    reject(code,start+16,(20u^40u)<<6); // overlap x16
+    reject(code,start+8,2); // different descriptor
+    reject(code,start+7,1); // misaligned
+    for (auto index : {10u,18u}) reject(code,start+index,0x100);
+    auto inject = [&](unsigned index, Word op) {
+        auto changed = code;
+        changed.insert(changed.begin()+start+index,op);
+        reject(changed,0,0);
+    };
+    inject(5,0xbeeb0380); // stale VCC_HI
+    inject(5,0xbeea0380); // stale VCC_LO
+    inject(5,0xbe880380); // descriptor changed after comparison
+    auto pending = code;
+    pending.insert(pending.begin()+start+5,{0xf4200604,0xfa000004});
+    reject(pending,0,0); // pending s24 before the split
+    inject(5,0x7d840a80); // varying VCC = (id == 0), mixed at both widths
+    inject(5,0x7d8a0b05); // empty VCC = (id != id), no reaching scalar test
+    for (Word src : {31u,55u,23u,106u}) inject(body.size(),0x7e0a0200u | src);
+    reject(code,start+20,23u^31u); // alternate reads the skipped x8
+}
+
 void vcc_paired_reads() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -2729,6 +2821,7 @@ int main() try {
     vertex_typed_bytes();
     vertex_pc();
     vertex_descriptor_pressure();
+    vcc_field_reads();
     vcc_paired_reads();
     vcc_target_read();
     conditional_scalar_read();
