@@ -11,6 +11,7 @@ struct VertexCounterLoop {
     unsigned bound, header, restore;
     std::array<unsigned,2> descriptors{};
     std::array<unsigned,6> indices{};
+    unsigned weight_base{}, element_base{};
 
     static VertexCounterLoop prove(std::span<const ShaderRecompiler::RdnaInstruction> ops,
                                    unsigned saved, unsigned restore, const ScalarMemory& sm, ReadQueue queue,
@@ -34,18 +35,18 @@ struct VertexCounterLoop {
         std::bitset<256> invariant, defined;
         invariant.set(loop.bound);
 
-        const auto index = [&](const auto& add, K word) {
+        const auto index = [&](const auto& add, K word, unsigned& base) {
             const auto& a = add.source0;
             const auto& b = add.source1;
             check((a.kind == word && b.kind == K::VectorRegister) ||
                   (b.kind == word && a.kind == K::VectorRegister));
-            const auto base = a.kind == word ? b.reg : a.reg;
+            base = a.kind == word ? b.reg : a.reg;
             check(!incoming.at(base).empty());
             invariant.set(base);
             return add.destination.reg;
         };
-        const auto weight = index(ops[4],K::VccHi);
-        const auto element = index(ops[7],K::VccLo);
+        const auto weight = index(ops[4],K::VccHi,loop.weight_base);
+        const auto element = index(ops[7],K::VccLo,loop.element_base);
         check(ops[8].source0.kind == K::IntegerInlineConstant && ops[8].source0.value == 1 &&
               ops[8].source1.kind == K::VectorRegister && ops[8].source1.reg == element);
         for (unsigned r : {weight,element,unsigned(ops[8].destination.reg)}) {

@@ -357,6 +357,91 @@ void parameter_exports() {
     reject(code,25,0);        // repeated location
 }
 
+void vertex_descriptor_pressure() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    constexpr Word raw = 0xf4080004u | (40u << 6), wait = 0xbf8cc07f;
+    constexpr Word child = 0xf4280014u | (28u << 6);
+    auto make = [&](unsigned count, Word last) {
+        auto code = fixture(16,7);
+        Code body;
+        for (unsigned n = 0; n < count; ++n)
+            body.insert(body.end(),{raw,0xfa000000u | (32*n),wait});
+        body.insert(body.end(),{raw,0xfa000000u | last,wait,child,0xfa000260,wait,
+                                0x7e0a021e}); // v5 = s30
+        code.insert(code.begin()+14,body.begin(),body.end());
+        return code;
+    };
+    auto lower = [](const Code& words) {
+        return vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(words));
+    };
+    // Only the last descriptor is adjacent. Preserve the exact layout
+    // below the slot limit and retry the same immediate child at capacity.
+    constexpr Word last = 29*32+16;
+    const auto ordinary = lower(make(29,27*32+16));
+    if (ordinary.reads.back().parent_word || ordinary.reads[29].bytes != 16)
+        throw std::runtime_error("unnecessary descriptor pairing");
+    const auto code = make(30,last);
+    const auto stage = lower(code);
+    const auto& r = stage.reads.back();
+    if (stage.reads.size() != 32 || stage.reads[29].slot != stage.reads[30].slot ||
+        r.parent != 30 || r.parent_word != 4 || r.bytes != 16 || r.offset != 608 ||
+        !stage.source.contains("r0 = b30[2];") || stage.source.contains("[[buffer(31)]]"))
+        throw std::runtime_error("wrong descriptor or payload slot");
+    std::array<Word,2> users{0x1000,0};
+    std::array<Word,last/4+4> table{};
+    const std::array<Word,4> descriptor_words{0x2000,16u<<16,39,0x4dfac};
+    std::ranges::copy(descriptor_words,table.end()-4);
+    std::array<uint8_t,16> payload{};
+    const auto bytes = std::span{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)};
+    Snapshot memory[]{{0x1000,bytes},{0x2260,payload}};
+    auto bind_now = [&]{ return archive_graphics::bind(stage.reads,users,memory); };
+    const auto bound = bind_now();
+    if (bound.size() != 31 || bound.back().data.data() != payload.data() ||
+        descriptor<4>({30,4},stage.reads,bound,users) != descriptor_words)
+        throw std::runtime_error("lost upper descriptor words");
+    auto bad_range = [&](std::string_view why) {
+        try { (void)bind_now(); }
+        catch (const Error& e) { if (e.reason == why) return; throw; }
+        throw std::runtime_error("accepted invalid paired binding");
+    };
+    memory[1].data = std::span(payload).first(15);
+    bad_range("missing_range");
+    memory[1].data = payload;
+    memory[0].data = bytes.first(bytes.size()-1);
+    bad_range("missing_range");
+    const Snapshot split[]{{0x1000,bytes.first(last)}, {0x1000+last,bytes.last(16)}, memory[1]};
+    try {
+        archive_graphics::bind(stage.reads,users,split);
+        throw std::runtime_error("joined separate descriptor snapshots");
+    } catch (const Error& e) {
+        if (std::string_view(e.reason) != "missing_range") throw;
+    }
+    memory[0].data = bytes;
+    table[table.size()-2] = 38;
+    bad_range("buffer_bounds");
+    table[table.size()-2] = 39;
+    table[table.size()-4] = 0xffffff00u;
+    table[table.size()-3] |= 0xffffu;
+    bad_range("buffer_overflow");
+    constexpr unsigned issue = 14+31*3;
+    auto direct = code;
+    direct.insert(direct.begin()+issue,0x7e0a022a); // read s42 directly before the child
+    if (!translate(direct).contains("r0 = b29[6];"))
+        throw std::runtime_error("upper table word mapped to the lower descriptor");
+    auto conditional = code;
+    conditional.insert(conditional.begin()+issue,{0xbf068080,0xbf840002});
+    reject(conditional,issue+2,0); // a conditional child cannot authorize a retry
+    reject(code,issue-1,0x100); // pending upper descriptor
+    reject(code,issue+2,0x100); // pending payload
+    reject(code,issue+1,1); // misaligned
+    reject(make(30,last+16),issue,0); // gap cannot be covered
+    reject(code,issue-3,1); // different root pair
+    auto stale = code;
+    stale.insert(stale.begin()+issue,0xbea90380); // overwrite s41
+    reject(stale,issue+1,0);
+}
+
 void vcc_target_read() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -1467,6 +1552,217 @@ void counter_loop() {
         throw std::runtime_error("bound a conditional loop view");
     };
     verify(body,true);
+    // The exact draw variant obtains the packed count/base from v5 (id).
+    // s4 controls both the outer branch and the two index calculations.
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    Code exact{body[0],body[1],body[2],0xbf088104,0xe0002000,0x80070a05,0xbf8c3f70,
+               0x366414ff,255,0x2c661488,0xd569000a,0x26404,0x4a681533};
+    const auto delta = exact.size()-6;
+    exact.insert(exact.end(),body.begin()+6,body.end());
+    exact[seed+delta+4] = 0x4a42686b;
+    exact[seed+delta+7] = 0x4a40666a;
+    auto request = [](const Code& ops) {
+        auto program = fixture(16,7);
+        program.insert(program.begin()+14,ops.begin(),ops.end());
+        try { (void)translate(program); }
+        catch (const VertexCounterRequest& result) { return result; }
+        throw std::runtime_error("unexpected executable counter stage");
+    };
+    const auto plan = request(exact);
+    auto reject_request = [&](Code altered) {
+        try { (void)request(altered); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()).starts_with("guarded counter loop requires conditional buffer binding"))
+                return;
+            throw;
+        }
+        throw std::runtime_error("accepted a different counter producer");
+    };
+    for (auto [pos,mask] : {std::pair{3,0x100u}, // branch threshold
+                            {5,5u ^ 8u},         // instance instead of vertex
+                            {9,1u},              // shifted base
+                            {11,1u}}) {          // other word of scalar pair
+        auto changed = exact;
+        changed[pos] ^= mask;
+        reject_request(changed);
+    }
+    auto overwritten = exact;
+    overwritten.insert(overwritten.begin()+seed+delta,0x7e680280); // replace v52
+    overwritten[13]++;
+    reject_request(overwritten);
+    std::array<Word,24> users{};
+    auto view = [&](unsigned slot, Word addr, Word size, Word count) {
+        users[slot] = addr;
+        users[slot+1] = size << 16;
+        users[slot+2] = count;
+        users[slot+3] = size == 4 ? 0x14204 : 0x4dfac;
+    };
+    view(4,0x1000,16,1);
+    view(20,0x2000,4,3);
+    view(0,0x4000,4,1024);
+    view(16,0x8000,16,1536);
+    Word scalar[4]{3}, packed[]{0,0x401,0x4ff}, table[1024]{}, records[1536*4]{};
+    for (unsigned k = 0; k < 255; ++k) {
+        table[4+3*k] = k;
+        table[5+3*k] = 1;
+        table[769+k] = 700+k;
+    }
+    for (unsigned n = 0; n < 1536*4; ++n) records[n] = n+900;
+    auto bytes = [](const auto& data) {
+        return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(data),sizeof(data));
+    };
+    const Snapshot memory[]{{0x1000,bytes(scalar)},{0x2000,bytes(packed)},
+                             {0x4000,bytes(table)},{0x8000,bytes(records)}};
+    VertexState draw{.users=users,.memory=memory,.vertex_count=3};
+    for (unsigned id = 0; id < 3; ++id) {
+        const unsigned count = id == 0 ? 0 : id == 1 ? 1 : 255;
+        for (unsigned k = 0; k <= count; ++k) {
+            const auto step = plan.step(draw,id,k);
+            if (step.active != (k < count)) throw std::runtime_error("incorrect active lane");
+            if (!step.active) continue;
+            const unsigned base = 3*(256+k);
+            if (step.indices != std::array<unsigned,6>{4+3*k,4+3*count+k,5+3*k,base,base+1,base+2} ||
+                step.data[1][0] != table[4+3*count+k] || step.data[5][3] != records[4*base+11])
+                throw std::runtime_error("incorrect counter fetch");
+            plan.recheck(draw,step);
+        }
+    }
+    const auto first_step = plan.step(draw,2,0);
+    auto fails = [](std::string_view why, auto run) {
+        try { run(); }
+        catch (const Error& e) { if (why == e.reason) return; throw; }
+        throw std::runtime_error("accepted invalid counter binding");
+    };
+    // A metadata DWORD selects vertex versus instance, the table entry,
+    // and a nonzero packed offset. Use different roots and temporaries
+    // from the direct ID case. Neither raw read occupies the stride slot.
+    for (bool vote : {false,true}) {
+        Code selected{
+            0xf40001d0,0xfa000004,          // s7 from s32:33 + 4
+            0xbea803ff,0x204,0xbea903ff,0,
+            0xf4200106,0xfa000000,0xbf8cc07f,    // s4 from s12:15
+            0x9386ff07,0xc000e,0x93eaff07,0x1001a,0x876b9f07,
+            0xbf066a80,0x8580807e,0x8f6a846b,0xd501000a,0x20b08,
+            0xf4080011,0xd4000000};        // s0:3 from s34:35 + VCC_LO
+        if (vote) selected.insert(selected.end(),{0xbf088104,0x859c807e});
+        const auto drain = selected.size();
+        selected.insert(selected.end(),{0xbf8cc07f,0x876bff03,0xfff80000,
+            0x93a4ff07,0x70007,0x8f6a8c24,0x88256a6b,0x93eaff07,0x20005,
+            0x98eaff6a,0xc0000,0x94ea6a28,0x886a6a25,0xbf068024,0x85036a03,
+            vote ? 0xbeea041cu : 0xbf088104u,0xe0002000,0x06000a0a});
+        const auto vm_wait = selected.size();
+        selected.insert(selected.end(),exact.begin()+6,exact.end());
+        if (vote) selected[vm_wait+7] ^= 0x20000; // uniform VCCZ instead of SCC0
+        const auto indirect = request(selected);
+        std::array<Word,28> bank{};
+        std::copy(users.begin(),users.end(),bank.begin());
+        bank[24] = 0x1800;
+        bank[26] = 0x1900;
+        Word key[]{0,(4u << 14) | 2};
+        Word descriptor_words[]{0x2000,8u << 16,3,0x14204};
+        Word stream[]{91,0,92,0x401,93,0x4ff};
+        const Snapshot regions[]{memory[0],{0x1800,bytes(key)},{0x1920,bytes(descriptor_words)},
+                                 {0x2000,bytes(stream)},memory[2],memory[3]};
+        VertexState linked{.users=bank,.memory=regions,.vertex_count=3};
+        const auto proof = indirect.step(linked,2,254);
+        if (!proof.selection || proof.selection->table_offset != 32 ||
+            proof.indices != plan.step(draw,2,254).indices || proof.packed != 0x4ff ||
+            !proof.active || indirect.step(linked,1,1).active)
+            throw std::runtime_error("wrong computed counter input");
+        auto limited_draw = linked;
+        limited_draw.memory = limited_draw.memory.first(4);
+        if (indirect.step(limited_draw,0,0).active)
+            throw std::runtime_error("empty computed lane requested loop views");
+        scalar[0] = 1;
+        if (indirect.step(limited_draw,1,0).active)
+            throw std::runtime_error("computed branch ignored the stride");
+        scalar[0] = 3;
+        fails("missing_range",[&]{ indirect.step(limited_draw,1,0); });
+        limited_draw.memory = limited_draw.memory.first(2);
+        fails("missing_range",[&]{ indirect.step(limited_draw,1,0); });
+        key[1] += 4u << 14; // offset reaches the next record
+        fails("buffer_bounds",[&]{ indirect.step(linked,1,0); });
+        key[1] -= 4u << 14;
+        bank[24] = 0x2000; // first packed word is also a valid key of zero
+        bank[26] = 0x1920;
+        fails("counter_view_alias",[&]{ indirect.step(linked,1,0); });
+        bank[24] = 0x1800;
+        bank[26] = 0x1900;
+        key[1] |= 1u << 26;
+        fails("unproven_counter_instance",[&]{ indirect.step(linked,1,0); });
+        key[1] ^= 1u << 26;
+        key[1] |= 1u << 31;
+        fails("stale_counter_step",[&]{ indirect.recheck(linked,proof); });
+        key[1] ^= 1u << 31;
+        key[1] ^= 1;
+        fails("missing_range",[&]{ indirect.recheck(linked,proof); });
+        key[1] ^= 1;
+        bank[27] = 0x10000;
+        fails("buffer_overflow",[&]{ indirect.step(linked,1,0); });
+        bank[27] = 0;
+        linked.vertex_count = 2;
+        fails("invalid_counter_draw",[&]{ indirect.recheck(linked,proof); });
+        linked.vertex_count = 3;
+        indirect.recheck(linked,proof);
+        for (auto pos : {size_t(8),drain,vm_wait}) {
+            auto bad = selected;
+            bad[pos] |= pos == vm_wait ? 1u : 0x100u;
+            auto program = fixture(16,7);
+            program.insert(program.begin()+14,bad.begin(),bad.end());
+            try { (void)translate(program); }
+            catch (const VertexCounterRequest&) { throw; }
+            catch (const std::runtime_error&) { continue; }
+            throw std::runtime_error("accepted pending packed input");
+        }
+        auto stale = selected;
+        stale[vote ? drain-2 : vm_wait-3] ^= 0x100; // changed branch threshold
+        reject_request(stale);
+        stale = selected;
+        stale[12] ^= 1; // different selector bit
+        reject_request(stale);
+        stale = selected;
+        stale[18] ^= 13; // use the vertex on both edges
+        reject_request(stale);
+    }
+    auto limited = draw;
+    limited.memory = limited.memory.first(2);
+    if (plan.step(limited,0,0).active || plan.step(limited,1,1).active)
+        throw std::runtime_error("inactive lane required a loop view");
+    fails("missing_range",[&]{ plan.step(limited,1,0); });
+    limited.memory = std::span(memory).first(3);
+    fails("missing_range",[&]{ plan.step(limited,1,0); });
+    fails("invalid_counter_draw",[&]{ plan.step(draw,3,0); });
+    scalar[0] = 1;
+    if (plan.step(limited,2,0).active) throw std::runtime_error("skipped branch requested a view");
+    fails("stale_counter_step",[&]{ plan.recheck(draw,first_step); });
+    scalar[0] = 3;
+    users[2] = 1023;
+    fails("counter_index_bounds",[&]{ plan.step(draw,2,254); });
+    users[2] = 1024;
+    users[18] = 770;
+    fails("counter_index_bounds",[&]{ plan.step(draw,1,0); });
+    users[18] = 1536;
+    users[0] = 0x8000;
+    fails("counter_view_alias",[&]{ plan.step(draw,1,0); });
+    users[0] = 0x4000;
+    users[2]--;
+    fails("stale_counter_step",[&]{ plan.recheck(draw,first_step); });
+    users[2]++;
+    table[5] = 1u << 24; // shifting this DWORD would wrap back to record zero
+    fails("counter_index_bounds",[&]{ plan.step(draw,2,0); });
+    table[5] = 1;
+    table[4] = 1;
+    fails("stale_counter_step",[&]{ plan.recheck(draw,first_step); });
+    table[4] = 0;
+    records[768*4]++;
+    fails("stale_counter_step",[&]{ plan.recheck(draw,first_step); });
+    records[768*4]--;
+    packed[2]--;
+    fails("stale_counter_step",[&]{ plan.recheck(draw,first_step); });
+    packed[2]++;
+    plan.recheck(draw,first_step);
+
     auto single = body;
     single[4] = 1; // mixed zero/one lanes still require conditional views
     verify(single,true);
@@ -1530,6 +1826,7 @@ int main() try {
     counter_loop();
     vertex_typed_bytes();
     vertex_pc();
+    vertex_descriptor_pressure();
     vcc_target_read();
     conditional_scalar_read();
     scalar_sdwa_min();

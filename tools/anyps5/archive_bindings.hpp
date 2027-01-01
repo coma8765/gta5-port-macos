@@ -182,6 +182,7 @@ public:
     struct DataflowError : std::runtime_error {
         DataflowError() : std::runtime_error("unsupported scalar memory dataflow") {}
     };
+    struct SlotLimit : DataflowError {};
     explicit ScalarMemory(unsigned user_base) : first(user_base) { check(first == 0 || first == 8); }
     // The system SGPR following a full 32-word user bank is still a
     // valid interpolation input. It must never become direct user data.
@@ -318,7 +319,8 @@ public:
                                 std::span<const ps5::gpu::Snapshot> memory) const;
 
     void load(std::vector<Read>& reads, std::string& args, bool buffer, unsigned base,
-              unsigned dst, unsigned count, unsigned offset, unsigned soffset = 125) {
+              unsigned dst, unsigned count, unsigned offset, unsigned soffset = 125,
+              bool pair_tables = false) {
         ScalarOffset dynamic;
         if (soffset != 125) { // GFX10 null
             dynamic = value(soffset);
@@ -365,9 +367,27 @@ public:
                 reuse = true;
             }
         }
+        // On a vertex retry, share two adjacent immediate raw x4 reads
+        // through the same untouched user pointer. The second request
+        // must bind the entire 32-byte span in one snapshot. Its SGPRs
+        // still become ready only at their own wait.
+        unsigned first_word = 0;
+        if (pair_tables && !reuse && root && !buffer && count == 4 && !program &&
+            !request.soffset && offset >= 16 && !(offset & 15u)) {
+            for (const auto& prior : reads) {
+                if (!prior.raw || prior.parent != -1 || prior.program || prior.soffset ||
+                    prior.sgpr != request.sgpr || prior.bytes != 16 || prior.offset != offset-16) continue;
+                request.slot = prior.slot;
+                request.offset = prior.offset;
+                request.bytes = 32;
+                first_word = 4;
+                reuse = true;
+                break;
+            }
+        }
         if (!reuse && used[request.slot]) {
             request.slot = unsigned(std::ranges::find(used, false) - used.begin());
-            check(request.slot < used.size());
+            if (request.slot == used.size()) throw SlotLimit{};
         }
         const auto name = "b" + std::to_string(request.slot);
         if (!reuse) {
@@ -375,8 +395,8 @@ public:
             args += "const device uint* " + name + " [[buffer(" + std::to_string(request.slot) + ")]]";
         }
         for (unsigned j = 0; j < count; ++j)
-            regs[dst+j] = {int(reads.size()), j, true,
-                           name + "[" + std::to_string((prefix ? offset/4 : 0)+j) + "]"};
+            regs[dst+j] = {int(reads.size()), first_word+j, true,
+                           name + "[" + std::to_string((prefix ? offset/4 : first_word)+j) + "]"};
         reads.push_back(request);
     }
 };
