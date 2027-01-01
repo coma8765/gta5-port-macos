@@ -1,6 +1,7 @@
 #pragma once
 
 #include "archive_pixel_guarded_read.hpp"
+#include "archive_pixel_nested_exec_pair.hpp"
 #include "archive_pixel_scc.hpp"
 #include "archive_pixel_saved_vote.hpp"
 #include "archive_pixel_math.hpp"
@@ -51,6 +52,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     ProgramAdd relocation;
     PixelPredicates pred;
     PixelReadChoice choices;
+    PixelNestedExecPair nested;
     // Defer binding until VCCZ actually consumes this definition. SGPRs
     // can be recycled in between, so retain their compare-time provenance.
     struct UniformCompare {
@@ -1084,7 +1086,13 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                        pred.activity() == PixelPredicates::Activity::unresolved) {
                 choices.retained(program,i,pred,sm,result,body,require);
                 if (pred.regions.size() == 1) retained_read = &i;
-            } else if (pixel_scalar_read(program,i,pred,sm,result,args,require)) pending = true;
+            } else if (!pending && !loop && !outer && !row && !mask_loop && choices.waiting.empty() &&
+                       nested.issue(program,i,pred,sm,choices,body,require)) {
+                comparison.reset();
+            } else if (pixel_scalar_read(program,i,pred,sm,result,args,require)) {
+                nested.commit(pc,result.reads.back(),pred,body,require);
+                pending = true;
+            }
             break;
         case O::SWaitcnt:
             if (!choices.waiting.empty() && !(i.rawWords[0] & 0x3f00u)) {
@@ -1730,6 +1738,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                                  " (RDNA op " + std::to_string(opcode) + ")");
     }
     require(choices.waiting.empty());
+    require(!nested.owner);
     choices.validate(result,require);
     require(ended && !mask_loop && !loop && !outer && !pred.guarded() && entry_spill.high == entry_spill.none);
     result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
