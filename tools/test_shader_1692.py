@@ -234,6 +234,57 @@ constexpr int state0 = 0;
         self.probe([*bounded[:5], 0xbf8c3f70, *bounded[6:], pixel.FULL, 0],
                    reject="SCmpLtU32")
 
+    def test_unbounded_float_loops(self):
+        # A scalar buffer load proves uniformity, but gives no range for r.
+        # Check the actual generated update at a finite fixed point before
+        # asking the translator to reject a back edge with that input domain.
+        load = [0xf4200506, 0xfa000000, 0xbf8cc07f]
+        negative = [0x7e1202f9, 0x00960614]  # c = -r
+        step = 0x061212f2  # c += 1.0f
+        text = self.probe([*load, *negative, step, 0x7e000309, pixel.FULL, 0])
+        body = re.search(r"    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),",
+                         text, re.S)
+        self.assertIsNotNone(body)
+        source = """#include <bit>
+using uint = unsigned;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+constexpr float advance(float radius) {
+    uint b12[] = {as_type<uint>(radius)};
+""" + body[1] + "return as_type<float>(" + body[2] + ");\n}\n"
+        source += """
+static_assert(advance(2.0f) == -1.0f);
+static_assert(advance(0x1p25f) == -0x1p25f);
+static_assert(advance(-0x1p24f) == 0x1p24f);
+constexpr float inf = as_type<float>(0x7f800000u);
+constexpr float nan_input = as_type<float>(0x7fc00000u);
+static_assert(advance(inf) == -inf);
+static_assert(!(0.0f > -nan_input) && !(nan_input >= -nan_input));
+"""
+        subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
+                       input=source, text=True, check=True)
+
+        # The same memory operations work without a back edge. Test both
+        # an overlapping index/result and a separate result register.
+        setup = [ZERO, 0x7e080280, 0x7e0a0280]
+        for dst in (6, 8):
+            reads = [0x7e0c0281, 0xe0002000, 0x80020006 | dst << 8,
+                     0xf0000108, 0x00000704, 0xbf8c3f70, 0x3e000f00 | dst]
+            self.probe([*setup, *reads, pixel.FULL, 0])
+            self.probe([*setup, *reads[:-2], reads[-1], pixel.FULL, 0], reject="VMacF32")
+            # Both predicates remain true at c = -2^25, r = 2^25.
+            # Starting at one also stalls at +2^24 for an inclusive bound.
+            for init, test in ((negative, compare(4, 128, 9)),  # 0 > c
+                               (negative, compare(6, 20, 9)),   # r >= c
+                               ([0x7e1202f2], compare(6, 20, 9))):
+                for update in (step, 0x06121280):  # +1 or unchanged
+                    arm = [update, *reads]
+                    exit_branch = 0xbf860000 | (len(arm) + 1)
+                    back = 0xbf820000 | (-(len(arm) + 3) & 0xffff)
+                    result = self.probe([*setup, *load, *init, test, exit_branch, *arm, back,
+                                         pixel.FULL, 0], reject="BufferLoadFormatX")
+                    for phase in ("ir32", "ir64"):
+                        self.assertIn(f"\t{phase}\tok\t", result)
+
     def test_cmpx_image_restore(self):
         before = [0xbe98047e, 0xbefe0a7e, *vector(0, 0x40000000)]
         arm = [0x7c3de4f9, 0x86060002, 0xbf880004, 0x7e080280, 0x7e0a0280,
