@@ -554,8 +554,42 @@ static void multiple_samples() {
     reject(overlap,4);
     overlap[10] = 0xbf8c3f70;
     check(pixel_msl(RdnaInstructionDecoder{}.Decode(overlap),4).samples.size() == 2);
+    overlap[11] = 0xd557000a;
+    overlap[12] = 242u | (265u << 9) | (128u << 18) | (2u << 29);
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(overlap),4).samples.size() == 2);
+    overlap[10] = 0xbf8c3f71; // v9 is still pending
+    reject(overlap,4);
     code[10] = 0x7e140309; // v9 remains pending
     reject(code,4);
+}
+
+static void median_negation() {
+    constexpr uint32_t args = 242u | (256u << 9) | (128u << 18);
+    constexpr uint32_t neg = 2u << 29;
+    uint32_t code[]{0x7e0002ff,0,0xd5570000,args | neg,0xf800180f,0,0xbf810000};
+    // Median of +1, -v0 and +0 with the destination reusing v0.
+    for (float input : {-.5f,.5f,-1.f,0.f,-0.f,-INFINITY,INFINITY,NAN}) {
+        code[1] = std::bit_cast<uint32_t>(input);
+        const auto source = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).source;
+        check(source.contains("uint r0 = " + std::to_string(code[1]) + "u;") &&
+              source.contains("uint r8 = med3_bits(1065353216u, (r0 ^ 0x80000000u), 0u);") &&
+              source.contains("uint4(r8, r8, r8, r8)"));
+    }
+    for (unsigned flags = 1; flags < 256; flags <<= 1) {
+        code[2] = 0xd5570000 | (flags << 8); // ABS, OP_SEL, reserved or CLAMP
+        reject(code,9);
+    }
+    code[2] = 0xd5570000;
+    for (unsigned mods = 1; mods < 32; ++mods) if (mods != 8) {
+        code[3] = args | (mods << 27);
+        reject(code,9);
+    }
+    for (auto operands : {128u | (256u << 9) | (242u << 18),
+                          242u | (128u << 9) | (256u << 18),
+                          242u | (287u << 9) | (128u << 18)}) {
+        code[3] = operands | neg; // reordered sources or undefined v31
+        reject(code,9);
+    }
 }
 
 static void doubled_mad() {
@@ -1085,6 +1119,11 @@ static void carried_intersection() {
     reject(code,9);
     code[51] = 0xbf8cc07f;
     code[50] = (code[50] & ~511u) | 48u;
+    reject(code,9);
+    code[49] = 0xd5570002;
+    code[50] = 242u | (258u << 9) | (128u << 18) | (2u << 29);
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).reads.size() == 1);
+    code[51] = 0xbf8cc17f; // median cannot retire the nested scalar load
     reject(code,9);
     code = nested_read;
     code.insert(code.begin()+57,0x7e000230); // after outer EXEC restoration
@@ -1855,6 +1894,7 @@ int main() {
     quad_and_volume();
     scaled_arithmetic();
     doubled_mad();
+    median_negation();
     float_forms();
     min3_negation();
     arithmetic();
