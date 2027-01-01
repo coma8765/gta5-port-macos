@@ -536,7 +536,67 @@ int main() try {
         if (!flags.contains("(r2 != 0u) ? 2u : 1u"))
             throw std::runtime_error("scalar logic SCC mismatch");
     }
-    reject_at(after_position({0x8f048281}),23); // shift
+    constexpr Word seed = 0x8804ff80, extract = 0x9384ff04, to_lo = 0x93eaff04;
+    constexpr Word field = (7u << 16) | 7u, pair_bits = (2u << 16) | 5u, shift = 0x8f6b846a;
+    // In-place s4 extraction, replacement of VCC low, then replacement of
+    // high. PARAM0 must retain both original words after PARAM1 is built.
+    auto routed = translate(after_position({
+        lo,hi,4,0x7e12026a,0x7e0e026b,0xf8000203,0x0709,
+        seed,0x3f60,extract,field,to_lo,pair_bits,shift,
+        0x7e12026a,0x7e0e026b,0xf8000213,0x0709}));
+    auto start = routed.find("uint r10 = ");
+    unsigned input, off, mask, off2, mask2, count;
+    end = 0;
+    if (start == std::string::npos ||
+        std::sscanf(routed.c_str()+start,"uint r10 = 0u | %uu; uint r11 = (r10 >> %uu) & %uu; "
+                    "uint r12 = (r11 >> %uu) & %uu; uint r13 = r12 << (%uu & 31u);%n",
+                    &input,&off,&mask,&off2,&mask2,&count,&end) != 6 || !end ||
+        off != 7 || mask != 127 || off2 != 5 || mask2 != 3 || count != 4 ||
+        ((input >> off) & mask) != 126 || ((((input >> off) & mask) >> off2) & mask2) << count != 48 ||
+        !routed.contains("r8 = r6;") || !routed.contains("r9 = r7;") ||
+        !routed.contains("r14 = r12;") || !routed.contains("r15 = r13;") ||
+        !routed.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+        !routed.contains("float4(as_type<float>(r8), as_type<float>(r9), 0.0f, 0.0f), "
+                         "float4(as_type<float>(r14), as_type<float>(r15)"))
+        throw std::runtime_error("post-position scalar extraction or shift mismatch");
+    // A scalar-to-low shift followed by an in-place shift uses the
+    // previous low word and a masked count. High must survive both.
+    auto alias_shift = translate(after_position({hi,4,seed,3,0x8f6a8104,0x8f6aa16a,
+                                                0x7e12026a,0x7e0e026b,0xf8000203,0x0709}));
+    if (!alias_shift.contains("r7 = 0u | 3u;") ||
+        !alias_shift.contains("r8 = r7 << (1u & 31u);") ||
+        !alias_shift.contains("r9 = r8 << (33u & 31u);") ||
+        !alias_shift.contains("r10 = r9;") || !alias_shift.contains("r11 = r6;"))
+        throw std::runtime_error("aliased VCC shift mismatch");
+    auto high_shift = translate(after_position({lo,hi,4,0x8f6b826b,0x7e12026a,0x7e0e026b,
+                                               0xf8000203,0x0709}));
+    if (!high_shift.contains("r8 = r7 << (2u & 31u);") ||
+        !high_shift.contains("r9 = r6;") || !high_shift.contains("r10 = r8;"))
+        throw std::runtime_error("aliased high shift changed low word");
+    reject_at(after_position({load,offset,0x8f6a8104,wait}),25);
+    for (Code op : {Code{extract,field},Code{shift}}) {
+        auto first = position_first();
+        first.insert(first.begin()+9,{seed,0x3f60,lo});
+        first.insert(first.begin()+21,op.begin(),op.end());
+        reject_at(first,21);
+        // CSELECT consumes the same SCC expression in the body.
+        Code flags{seed,0x3f60,lo};
+        flags.insert(flags.end(),op.begin(),op.end());
+        flags.push_back(0x85068182);
+        if (!translate(guarded(flags)).contains("(r2 != 0u) ? 2u : 1u"))
+            throw std::runtime_error("extract/shift SCC mismatch");
+        Code arm{seed,0x3f60,lo,full,select_exec,save,execz | Word(op.size())};
+        arm.insert(arm.end(),op.begin(),op.end());
+        arm.push_back(restore);
+        reject_at(guarded(arm),21);
+    }
+    for (Word bad : {0u,33u << 16,field | 32u,field | 0x80000000u,(32u << 16) | 1u})
+        reject_at(after_position({seed,1,extract,bad}),25);
+    reject_at(after_position({load,offset,to_lo,field,wait}),25); // pending source
+    reject_at(after_position({load,offset,0x9384ff81,field,wait}),25); // pending destination
+    reject_at(after_position({shift}),23); // undefined VCC low
+    reject_at(after_position({lo,0x8f6b046a}),24); // register count
+    reject_at(after_position({0x8f048281}),23); // unrelated shift
     reject_at(after_position({lo,combine}),24); // missing high word
     reject_at(after_position({hi,4,combine}),25); // missing low word
     reject_at(after_position({0x7d840a83,lo,combine}),25); // lane mask has no scalar high word
