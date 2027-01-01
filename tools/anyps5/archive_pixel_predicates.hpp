@@ -37,6 +37,11 @@ struct PixelPredicates {
         std::bitset<108> first_wait{};
     };
     std::vector<Region> regions;
+    // A nested copy is opaque. An unchanged stack of arms proves that
+    // EXEC still denotes exactly the saved lanes, including WQM helpers.
+    struct ExecCopy { unsigned pair; size_t depth; };
+    std::vector<ExecCopy> copies;
+    bool local_copy() const { return !copies.empty() && copies.back().depth == regions.size(); }
     bool guarded() const { return !regions.empty(); }
     std::string active_lanes() const {
         std::string result;
@@ -97,6 +102,7 @@ struct PixelPredicates {
     void overwrite(unsigned reg, auto require) {
         const unsigned base = reg & ~1u;
         require(reg < literals.size() && base != saved);
+        for (const auto& copy : copies) require(base != copy.pair);
         masks[base] = {};
         literals[reg].clear();
         for (auto& r : regions) {
@@ -135,7 +141,7 @@ struct PixelPredicates {
 
     void alternate(unsigned pc, unsigned target, PixelInputs& inputs, auto require) {
         auto& r = regions.back();
-        require(!r.alternate);
+        require(!r.alternate && !local_copy());
         // End the first arm and begin the second from the pre-branch queue.
         inputs.alternate(regions.size(),require);
         r.alternate = true;
@@ -152,7 +158,7 @@ struct PixelPredicates {
 
     void join(unsigned pc, PixelInputs& inputs, std::string& body, auto require) {
         auto& region = regions.back();
-        require(!region.target || pc == region.target);
+        require(!local_copy() && (!region.target || pc == region.target));
         if (region.condition == "false" && region.target) {
             // The branch skipped every instruction in this arm. Restore
             // even definitions which existed only in the first arm.
