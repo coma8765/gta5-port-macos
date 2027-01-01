@@ -112,6 +112,55 @@ void volume_sample() {
     }
 }
 
+void scalar_sdwa_min() {
+    // Write v9 over a previous result while reading the independent s9.
+    constexpr Word min = 0x1e0000f9u | (9u << 17);
+    auto fixture_min = [](Word x, Word y, Word lhs, Word rhs) {
+        auto code = fixture(16,7);
+        code.insert(code.end()-3, {0xbe8903ffu,x,0xbe8a03ffu,y,
+                                   min | (rhs << 9),0x86860600u | lhs});
+        return code;
+    };
+    for (auto [x,y] : {std::pair{0xc0000000u,0x3f800000u}, // -2, 1
+                       std::pair{0x7fc00001u,0x40800000u}, // qNaN, 4
+                       std::pair{0x80000000u,0u}}) {       // -0, +0
+        for (auto [lhs,rhs] : {std::pair{9u,10u},std::pair{10u,9u}}) {
+            const auto src = translate(fixture_min(x,y,lhs,rhs));
+            const auto expected = "uint r6 = as_type<uint>(fmin(as_type<float>(" +
+                std::to_string(lhs == 9 ? x : y) + "u), as_type<float>(" +
+                std::to_string(rhs == 9 ? x : y) + "u)));";
+            if (!src.contains(expected) || !src.contains("float4(as_type<float>(r6),"))
+                throw std::runtime_error("incorrect scalar SDWA minimum");
+        }
+    }
+    const auto code = fixture_min(1,2,9,9); // both operands alias
+    if (!translate(code).contains("fmin(as_type<float>(1u), as_type<float>(1u))"))
+        throw std::runtime_error("lost aliased minimum source");
+    const auto mod = unsigned(code.size()-4);
+    auto plain = code;
+    plain[mod-1] = 0x1e120000u | (9u << 9) | 9u; // v9 = min(s9, v9)
+    plain.erase(plain.begin()+mod);
+    if (!translate(plain).contains("fmin(as_type<float>(1u), as_type<float>(r5))"))
+        throw std::runtime_error("changed plain minimum");
+
+    // Flip each selector, modifier, reserved bit and SGPR flag separately.
+    for (unsigned bit = 8; bit < 32; ++bit) reject(code,mod,1u << bit);
+    for (Word bad : {40u,106u,128u,255u}) { // undefined, VCC, inline, literal
+        reject(code,mod,9u ^ bad);
+        reject(code,mod-1,(9u ^ bad) << 9);
+    }
+
+    // A scalar buffer result must be ready in either operand position.
+    for (auto [lhs,rhs] : {std::pair{9u,40u},std::pair{40u,9u}}) {
+        auto load = fixture_min(1,2,lhs,rhs);
+        load.insert(load.begin()+mod-1,{0xf4200006u | (40u << 6),0xfa000000u,0xbf8cc07fu});
+        (void)translate(load);
+        // Move the wait after the minimum so no load is pending at export.
+        std::rotate(load.begin()+mod+1,load.begin()+mod+2,load.begin()+mod+4);
+        reject(load,mod+1,0);
+    }
+}
+
 void parameter_exports() {
     using namespace archive_graphics;
     ShaderRecompiler::RdnaInstructionDecoder decoder;
@@ -466,10 +515,28 @@ static void vertex_pc() {
 int main() try {
     vertex_pc();
     conditional_scalar_read();
+    scalar_sdwa_min();
     parameter_exports();
     volume_sample();
     formatted_offsets();
     scheduled_descriptor();
+    {
+        auto code = fixture(20,3);
+        code.resize(14);
+        code.insert(code.end(), {0xea692000,0x80030c05,0xbf8c3f70,
+                                 0xf80008cf,0x0d0c0d0c,0xbf810000});
+        if (!translate(code).contains("id < shape0.y ? data0[id * shape0.x + 1u] : 0u"))
+            throw std::runtime_error("incorrect typed XY index");
+        for (Word op : {0xea011000u,0xea011030u}) {
+            code[14] = op;
+            try { (void)translate(code); }
+            catch (const std::runtime_error& e) {
+                if (std::string_view(e.what()) == "unproven typed buffer byte offset at byte 56") continue;
+                throw;
+            }
+            throw std::runtime_error("accepted offset-only typed XY");
+        }
+    }
     auto code = fixture(9, 7);
     auto src = translate(code);
     auto delayed = code;

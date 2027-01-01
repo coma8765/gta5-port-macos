@@ -31,6 +31,7 @@ def check(probe, name, words, stop=None, contains=(), absent=(), primitive=False
         assert value in output, (name, value, direct)
     for value in absent:
         assert value not in output, (name, value)
+    return output
 
 
 def run(probe):

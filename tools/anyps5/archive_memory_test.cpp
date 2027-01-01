@@ -40,7 +40,141 @@ static void check_guarded_bindings() {
     reject(user,short_table);
 }
 
+static void check_typed_offsets() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    using Code = std::vector<Word>;
+    auto check = [](bool ok) {
+        if (!ok) throw std::runtime_error("typed buffer offset mismatch");
+    };
+    auto translate = [](const Code& code) { return pixel_msl(RdnaInstructionDecoder{}.Decode(code)); };
+    auto invalid = [&](const Code& code) {
+        try { (void)translate(code); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted unproven typed offset");
+    };
+    // A loaded descriptor, a scaled address split into index and low
+    // nibble, and a plain copy into VADDR+1. VDATA overlaps both inputs.
+    for (bool pair : {false,true}) {
+        Code code{
+            0xf408040e,0xfa000010,0xbf8cc07f, // s16:19 from s28:29
+            0x7e080280,pair ? 0x160c08c0u : 0x340c0886u, // v6 = u24(v4)*64 or v4<<6
+            0x360e0c8f,0x30080c84,0x4a080881,0x7e0a0307, // v7=v6&15, v4=(v6>>4)+1, v5=v7
+            pair ? 0xea013008u : 0xea6a3000u,0x80040404,0xbf8c3f70,
+            0xf800180f,pair ? 0x05040504u : 0x06060504u,0xbf810000
+        };
+        const auto stage = translate(code);
+        const auto& request = stage.buffers.at(0);
+        check(request.descriptor == DescriptorRef{0,0} && stage.buffers.size() == 1 &&
+              stage.source.contains(pair ? "(r12 & 0xffffffu) * 64u" : "r12 << (6u & 31u)") &&
+              stage.source.contains(pair ? "data0[r28 * shape0.x + 3u]" : "data0[r28 * shape0.x + 2u]"));
+        std::array<Word,30> users{};
+        users[28] = 0x1000;
+        std::array<Word,4> table{0x2000,16u<<16,2,pair ? 0x40facu : 0x4dfacu};
+        const std::array<uint8_t,32> data{};
+        const Snapshot memory[]{{0x1010,{reinterpret_cast<const uint8_t*>(table.data()),16}},
+                                {0x2000,data}};
+        auto resolve = [&](std::span<const Snapshot> snapshots) {
+            const auto bound = archive_graphics::bind(stage.reads,users,snapshots);
+            const auto words = descriptor<4>(request.descriptor,stage.reads,bound,users);
+            return indexed_view(request,words,snapshots);
+        };
+        check(resolve(memory).bytes.size() == 32);
+        auto reject = [&](std::string_view why, std::span<const Snapshot> snapshots) {
+            try { (void)resolve(snapshots); }
+            catch (const Error& e) { check(e.reason == why); return; }
+            throw std::runtime_error("accepted incompatible MTBUF view");
+        };
+        const Snapshot alias[]{memory[0],memory[1],{0x201c,std::span(data).last(4)}};
+        reject("overlapping_snapshot",alias);
+        const Snapshot short_view[]{memory[0],{0x2000,std::span(data).first(31)}};
+        reject("missing_range",short_view);
+        table[1] = 12u<<16;
+        reject("buffer_bounds",memory);
+        for (Word stride : {14u,0x4010u,0x8010u}) {
+            table[1] = stride<<16;
+            reject("invalid_indexed_buffer",memory);
+        }
+        table[1] = 16u<<16;
+        for (Word control : {pair ? 0x4dfacu : 0x40facu,0x40fadu,0x4dfaeu,0x14204u}) {
+            table[3] = control;
+            reject("unsupported_buffer_control",memory);
+        }
+        auto direct = code;
+        direct[5] = 0x360a0c8f; // mask directly into v5
+        direct.erase(direct.begin()+8);
+        check(translate(direct).buffers.size() == 1);
+        for (auto [pos,value] : std::initializer_list<std::pair<unsigned,Word>>{
+                 {2,0xbf800000}, // descriptor pending
+                 {4,pair ? 0x160c08bfu : 0x340c0883u}, // different scale
+                 {5,0x360e0cc0}, // mask can retain bit 6
+                 {8,0x7e0a0281}, // overwrite the zero
+                 {10,0x81040404}, // scalar offset
+                 {11,0xbf8c3f71}}) { // result pending
+            auto bad = code;
+            bad[pos] = value;
+            invalid(bad);
+        }
+        auto guarded = code;
+        guarded.insert(guarded.begin()+12,0xbefe040c);
+        guarded.insert(guarded.begin()+9,{0x7d840480,0xbe8c246a,0xbf880003});
+        check(translate(guarded).source.contains("(p36) && r28 < shape0.y"));
+        auto joined = code;
+        joined.insert(joined.begin()+9,{0x7d840480,0xbe8c246a,0xbf880001,0x7e0a0281,0xbefe040c});
+        invalid(joined); // v5 can be nonzero after the join
+        auto stale = code;
+        stale.insert(stale.begin()+9,{0xe0302000,0x80030504}); // pending replacement of v5
+        invalid(stale);
+    }
+    // Same V# but different typed formats must never share validation.
+    const auto mixed = translate({0x7e080281,0x7e0a0280,0xea013008,0x80030004,
+                                  0xea692000,0x80030204,0xbf8c3f70,0xf800180f,0x03020100,0xbf810000});
+    check(mixed.buffers.size() == 2 && mixed.buffers[0].typed == TypedFormat::float_xy &&
+          mixed.buffers[1].typed == TypedFormat::float_xyzw);
+}
+
+static void check_pixel_writes() {
+    using namespace archive_graphics;
+    using ps5::gpu::Word;
+    // The index and coordinates are identical across lanes. Neither a
+    // returned atomic value nor an ignored result permits a read-only view.
+    auto check = [](Word op, Word operands, std::string reason) {
+        auto translate = [&](Word mask, Word index) {
+            const Word code[]{
+                0x7e000280,0x7e020281,0x7e040282,0x7e060283, // payload
+                0x7e080200u | index,0x7e0a0280, // index or xy
+                0x7d840480,mask,0xbf880002, // compare, save EXEC, branch if empty
+                op,operands,0xbefe040c,0xbf8c3f70,0xf800180f,0x03020100,0xbf810000
+            };
+            return pixel_msl(RdnaInstructionDecoder{}.Decode(code));
+        };
+        // Only a proven empty EXEC with a branch may skip the operation.
+        const auto skipped = translate(0xbe8c2480,128);
+        if (!skipped.buffers.empty() || !skipped.samples.empty())
+            throw std::runtime_error("bound a skipped write");
+        // EXEC and VCC masks, with zero or UINT_MAX as the index or X.
+        for (Word mask : {0xbe8c247eu,0xbe8c246au}) for (Word index : {128u,193u}) {
+            try { (void)translate(mask,index); }
+            catch (const std::runtime_error& e) {
+                if (e.what() == reason + " at byte 36") continue;
+                throw;
+            }
+            throw std::runtime_error("accepted unproven pixel write");
+        }
+    };
+    for (Word operands : {0x80030004u,0x80190004u}) { // user descriptor or undefined s100
+        check(0xe0c82000,operands,"unproven writable buffer and atomic ordering");
+        check(0xe0c86000,operands,"unproven writable buffer and atomic ordering");
+        check(0xe0102000,operands,"unproven writable formatted buffer and store ordering");
+        check(0xe0102002,operands,"unproven writable formatted buffer and store ordering");
+    }
+    check(0xf0200f08,0x00020004,"unproven writable image and store ordering");
+    check(0xf0200f08,0x00180004,"unproven writable image and store ordering");
+}
+
 int main() {
+    check_typed_offsets();
+    check_pixel_writes();
     check_guarded_bindings();
     return archive_graphics::check_vector_bindings();
 }

@@ -1,6 +1,7 @@
 #pragma once
 #include "archive_vector_memory.hpp"
 #include "archive_sdwa.hpp"
+#include "archive_exec_compare.hpp"
 #include "archive_exec_suffix.hpp"
 #include "archive_alu.hpp"
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include "archive_smem.hpp"
 #include "archive_program.hpp"
 #include <vector>
+#include <unordered_map>
 #include <unordered_set>
 #include "RdnaDecoder/RdnaProgram.hpp"
 
@@ -43,11 +45,17 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     enum Phase { setup, allocated, prim_mask, exported, waited, body, position, finished };
     Phase phase = setup;
     bool uses_extract64 = false, compare_float = false, turns = false, median = false;
+    bool cube = false, floor_convert = false;
     bool primitive_done = false;
     std::array<std::string, 256> vgpr;
     // SSA names, never register numbers. A write automatically supersedes
     // the proof even if a VGPR is reused for a varying value.
     std::unordered_set<std::string> broadcasts;
+    // One scratch VGPR, with a single consumer per saved lane. Leave the
+    // ordinary VGPR undefined until a later whole-register definition.
+    struct Spill { std::string word; ScalarOffset offset; };
+    std::unordered_map<unsigned,Spill> spills;
+    unsigned scratch = 0;
     vgpr[5] = "id";
     vgpr[8] = "inst";
     std::string params_msl = "uint id [[vertex_id]], uint inst [[instance_id]]";
@@ -603,6 +611,17 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             // SOPK immediates are already sign-extended by the decoder.
             save(physical(d), read(a), scalar_result(sm,i));
             break;
+        case SMinI32: {
+            check(phase == body && i.family == F::SOP2 && i.wordCount == 1 &&
+                  d.kind == K::VccLo && a.kind == K::ScalarRegister &&
+                  (b.kind == K::VccLo || b.kind == K::VccHi));
+            // Capture both scalar words before replacing VCC_LO. A lane
+            // predicate supplies neither word. Ties select src1 and clear SCC.
+            const auto x = read(a), y = read(b);
+            scc = Compare::integer(SCmpLtI32,x,y);
+            save(physical(d),emit("(" + scc + ") ? " + x + " : " + y));
+            break;
+        }
         case SCmpEqU32: case SCmpLgU32: case SCmpGtU32:
             check(i.family == F::SOPC && (phase == body ||
                   (parameters && i.op == SCmpEqU32 && a.kind == K::IntegerInlineConstant &&
@@ -664,6 +683,22 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 predicate(d, a.kind == K::ExecLo ? vertex_exec : mask(a));
             }
             break;
+        case VCmpxLtI32: case VCmpxEqU32: {
+            // Require a fresh full-entry EXEC copy. An arbitrary predicate
+            // or a nested snapshot cannot establish this restore.
+            check(phase == body && guards.empty() && pc >= 4 &&
+                  (i.op != VCmpxEqU32 || a.kind == K::ScalarRegister));
+            const auto* copy = FindInstructionAtProgramCounter(program,pc-4);
+            check(copy && copy->op == SMovB64 && copy->source0.kind == K::ExecLo &&
+                  copy->destination.kind == K::ScalarRegister &&
+                  mask(copy->destination).extent == Extent::full);
+            const auto saved = pair(copy->destination);
+            const auto target = comparison_arm(program,i,saved,check);
+            const auto bit = exec_comparison(i,read,compare_float,check);
+            guards.push_back({{bit},target,saved,vgpr});
+            skip_until = pc+8; // checked EXECZ, SCC and VCC unchanged
+            break;
+        }
         case SAndSaveexecB64: {
             check(phase == body && i.family == F::SOP1 && guards.size() < 32);
             const auto saved = pair(d);
@@ -810,6 +845,32 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             }
             break;
         }
+        case VWritelaneB32: case VReadlaneB32: {
+            // Match ReadLaneEliminator::searchChain. These immediate selectors
+            // are identical modulo 32 and 64. Forward the stored scalar itself,
+            // without reading a physical lane or inferring wave activity.
+            check(phase == body && primitive_done && guards.empty() && i.family == F::VOP3 &&
+                  i.wordCount == 2 && !(i.rawWords[0] & 0xff00u) && !(i.rawWords[1] >> 18) &&
+                  b.kind == K::IntegerInlineConstant && b.value < 32);
+            const bool write = i.op == VWritelaneB32;
+            const auto& slot = write ? d : a;
+            const auto& scalar_arg = write ? a : d;
+            check(scalar_arg.kind == K::ScalarRegister && scalar_arg.reg < 106 &&
+                  (i.rawWords[0] & 255u) == d.reg && reg(slot).empty());
+            if (write) {
+                check((spills.empty() || scratch == slot.reg) && !spills.contains(b.value));
+                scratch = slot.reg;
+                // Only completed scalar loads. Snapshot both representations
+                // before any reuse of the source SGPR or its descriptor.
+                spills.emplace(b.value,Spill{sm.read(a.reg),sm.value(a.reg)});
+            } else {
+                const auto saved = spills.find(b.value);
+                check(slot.reg == scratch && saved != spills.end());
+                save(d.reg,saved->second.word,saved->second.offset);
+                spills.erase(saved);
+            }
+            break;
+        }
         case VReadfirstlaneB32: {
             check(phase == body && guards.empty() && i.family == F::VOP1 && i.wordCount == 1 &&
                   a.kind == K::VectorRegister && d.kind == K::ScalarRegister);
@@ -829,6 +890,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             break;
         }
         case ImageSample: case ImageLoad:
+        case TbufferLoadFormatXy:
         case BufferLoadDword: case BufferLoadDwordx2: case BufferLoadDwordx3:
         case BufferLoadDwordx4: case BufferLoadFormatX: case BufferLoadFormatXy:
         case BufferLoadFormatXyz: case BufferLoadFormatXyzw: {
@@ -920,7 +982,10 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             std::string expr;
             if (i.family == F::VOP1 && i.op == VMovB32)
                 expr = move ? sdwa_move(i,read,check) : read(a);
-            else if (i.family == F::VOP1 && (i.op == VSinF32 || i.op == VCosF32)) {
+            else if (i.op == VCvtFlrI32F32) {
+                floor_convert = true;
+                expr = floor_i32(i,false,read,check);
+            } else if (i.family == F::VOP1 && (i.op == VSinF32 || i.op == VCosF32)) {
                 const auto src = i.rawWords[0] & 511u;
                 check(src < 249 || src >= 255);
                 turns = true;
@@ -965,8 +1030,19 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                       (a.kind == K::ScalarRegister || a.kind == K::VccLo || a.kind == K::VccHi) &&
                       b.kind == K::VectorRegister && c.kind == K::IntegerInlineConstant);
                 expr = "(" + read(a) + " + " + read(b) + ") << (" + read(c) + " & 31u)";
+            } else if (i.family == F::VOP3 && (i.op == VBfiB32 || i.op == VAndOrB32 || i.op == VLshlOrB32)) {
+                check(c.kind == K::VectorRegister && (i.op == VLshlOrB32 ?
+                    a.kind == K::VectorRegister && b.kind == K::IntegerInlineConstant :
+                    a.kind == K::LiteralConstant && b.kind == K::VectorRegister));
+                expr = vector_logic3(i.op,read(a),read(b),read(c));
+            } else if (i.family == F::VOP3 && (i.op == VCubeidF32 || i.op == VCubescF32 || i.op == VCubetcF32)) {
+                check(a.kind == K::VectorRegister && b.kind == K::VectorRegister && c.kind == K::VectorRegister);
+                cube = true;
+                expr = cube_expr(i.op,read(a),read(b),read(c));
             } else if (i.family == F::VOP3 && i.op == VLshlAddU32)
                 expr = "(" + read(a) + " << (" + read(b) + " & 31u)) + " + read(c);
+            else if (i.op == VOrB32)
+                expr = vector_or(i,read,check);
             else if (i.family == F::VOP2 && i.op == VAndB32)
                 expr = read(a) + " & " + read(b);
             else if (i.family == F::VOP2 && i.op == VLshrrevB32)
@@ -1012,7 +1088,10 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                        as_float(b) + "), " + as_float(c) + "))";
             } else if (i.family == F::VOP2 && (i.op == VMinF32 || i.op == VMaxF32)) {
                 const auto src = i.rawWords[0] & 511u;
-                check(clamp_max || src < 249 || src >= 255);
+                // For minimum the shared SDWA guard requires unmodified DWORDs.
+                check(clamp_max || src < 249 || src >= 255 ||
+                      (i.op == VMinF32 && d.explicitSdwaDst &&
+                       a.kind == K::ScalarRegister && b.kind == K::ScalarRegister));
                 const std::string fn = i.op == VMinF32 ? "fmin" : "fmax";
                 expr = float_result(d,fn + "(" + as_float(a) + ", " + as_float(b) + ")");
             } else if (i.family == F::VOP2 && i.op == VSubrevF32) {
@@ -1041,6 +1120,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             if (uniform_move) broadcasts.insert(dst);
         }
         }
+        // Check before any guard joins can hide a clobber, including a
+        // secondary result or a component of a pending vector load.
+        if (!spills.empty()) check(vgpr[scratch].empty() && !vm.pending[scratch] && phase == body);
         // A descriptor select can be scheduled after independent vector
         // work. These instructions preserve SCC and both scalar operands.
         const bool preserves_comparison = i.op == SNop ||
@@ -1080,6 +1162,8 @@ inline uint med3_bits(uint a, uint b, uint c) {
     return med3_key(c) < med3_key(lo) ? lo : (med3_key(c) > med3_key(hi) ? hi : c);
 }
 )";
+    if (floor_convert) source += floor_i32_msl;
+    if (cube) source += cube_msl;
     if (turns) source += turns_msl;
     if (uses_extract64) source += R"(
 inline uint vertex_extract64(uint lo, uint hi, uint field, bool upper) {

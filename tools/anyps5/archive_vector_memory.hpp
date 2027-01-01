@@ -2,6 +2,7 @@
 #include "archive_bindings.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
 #include <bit>
+#include <unordered_set>
 #include <vector>
 
 namespace archive_graphics {
@@ -25,6 +26,11 @@ struct ReadQueue {
 };
 
 struct VectorMemory : ReadQueue {
+    // Key facts by immutable emitted value. Reusing a VGPR, merging
+    // different definitions or entering a loop with a carried value
+    // produces a different name and cannot inherit a proof.
+    std::unordered_set<std::string> aligned_64, zero_offsets;
+
     struct Split {
         ReadQueue entry;
         unsigned first_retired{};
@@ -57,6 +63,18 @@ struct VectorMemory : ReadQueue {
 
     [[noreturn]] static void unsupported(const ShaderRecompiler::RdnaInstruction& i, const char* reason) {
         throw std::runtime_error(std::string(reason) + " at byte " + std::to_string(i.programCounter));
+    }
+
+    // Snapshot uploads cannot establish ownership or order side effects.
+    // A VM read wait is insufficient even when the result is discarded.
+    static void reject_write(const ShaderRecompiler::RdnaInstruction& i) {
+        using enum ShaderRecompiler::RdnaOpcode;
+        switch (i.op) {
+        case BufferAtomicAdd: unsupported(i,"unproven writable buffer and atomic ordering");
+        case BufferStoreFormatX: unsupported(i,"unproven writable formatted buffer and store ordering");
+        case ImageStore: unsupported(i,"unproven writable image and store ordering");
+        default: break;
+        }
     }
 
     static std::string texture(MetalStage& out, Sample pair, auto require) {
@@ -181,12 +199,32 @@ struct VectorMemory : ReadQueue {
         const auto count = i.dataDwordCount, dst = i.destination.reg;
         // Index only. Bind any proven scalar offset against the current snapshot.
         require(i.wordCount == 2 && count && count <= 4 && dst+count <= pending.size());
-        const bool typed = i.op == RdnaOpcode::TbufferLoadFormatX;
-        if (typed) {
+        TypedFormat typed = TypedFormat::none;
+        const bool wide = i.op == RdnaOpcode::TbufferLoadFormatXy ||
+                          i.op == RdnaOpcode::TbufferLoadFormatXyz ||
+                          i.op == RdnaOpcode::TbufferLoadFormatXyzw;
+        if (i.op == RdnaOpcode::TbufferLoadFormatX) {
+            typed = TypedFormat::float_x;
             // RDNA 2 MTBUF format 22 (32_FLOAT). Preserve the float bits.
             // One aligned word with IDXEN, no SOFFSET, cache flags or TFE.
             require(i.family == RdnaInstructionFamily::MTBUF && count == 1 &&
                     (i.rawWords[0] & 0xfffff003u) == 0xe8b02000u &&
+                    (i.rawWords[1] & 0xffe00000u) == 0x80000000u);
+        } else if (wide) {
+            // IDXEN + OFFEN reads the offset from VADDR+1. Only discard
+            // it after checking readiness and proving zero for this value.
+            if (i.offen && (!i.idxen || !zero_offsets.contains(get(i.source0.reg+1))))
+                unsupported(i,"unproven typed buffer byte offset");
+            // Formats 64 and 77 preserve the leading float words. Bind
+            // the complete identity view even for a partial float4 read.
+            const bool pair = (i.rawWords[0] & 0xfffff003u) == 0xea013000u;
+            typed = pair ? TypedFormat::float_xy : TypedFormat::float_xyzw;
+            const unsigned lanes = i.op == RdnaOpcode::TbufferLoadFormatXy ? 2 :
+                                   i.op == RdnaOpcode::TbufferLoadFormatXyz ? 3 : 4;
+            const auto expected = (pair ? 0xea002000u : 0xea682000u) |
+                                  ((lanes-1) << 16) | (i.offen ? 0x1000u : 0u);
+            require(i.family == RdnaInstructionFamily::MTBUF && count == lanes &&
+                    (i.rawWords[0] & 0xfffff003u) == expected &&
                     (i.rawWords[1] & 0xffe00000u) == 0x80000000u);
         } else {
             require(i.family == RdnaInstructionFamily::MUBUF &&
@@ -210,16 +248,16 @@ struct VectorMemory : ReadQueue {
         }
         const auto source = formatted ? sm.composed(i.source1.reg) : sm.reference(i.source1.reg,4);
         auto it = std::ranges::find_if(out.buffers,[&](const auto& b) {
-            return b.descriptor == source && b.base_offset == offset && b.typed_float_x == typed;
+            return b.descriptor == source && b.base_offset == offset && b.typed == typed;
         });
         const auto id = std::to_string(it-out.buffers.begin());
         if (it == out.buffers.end()) {
             it = out.buffers.insert(it,{source,0,0});
             it->base_offset = std::move(offset);
-            it->typed_float_x = typed;
+            it->typed = typed;
         }
         it->extent = std::max(it->extent,i.memoryOffset+4*count);
-        if (formatted) {
+        if (formatted || wide) {
             it->formatted_words = std::max(it->formatted_words,count);
             it->formatted_offset = std::max(it->formatted_offset,i.memoryOffset);
         }

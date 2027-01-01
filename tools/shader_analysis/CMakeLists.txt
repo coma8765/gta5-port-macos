@@ -82,7 +82,7 @@ if(BUILD_TESTING)
     "${EMULATOR_ROOT}/tools/test_shader_1663.py")
   add_test(NAME gpu.shader_1662 COMMAND "${Python3_EXECUTABLE}" -B
     "${EMULATOR_ROOT}/tools/test_shader_1662.py" --probe "$<TARGET_FILE:shader_probe>" --source)
-  foreach(issue 1660 1661 1666 1688 1689 1690 1691 1693 1788 graph)
+  foreach(issue 1660 1661 1666 1688 1689 1690 1691 1693 1788 vector_alu graph)
     add_test(NAME gpu.shader_${issue} COMMAND "${Python3_EXECUTABLE}" -B
       "${EMULATOR_ROOT}/tools/test_shader_${issue}.py" --probe "$<TARGET_FILE:shader_probe>")
   endforeach()
@@ -96,6 +96,9 @@ if(BUILD_TESTING)
   add_test(NAME gpu.shader_probe COMMAND "${CMAKE_COMMAND}" -E env
     "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
     "${EMULATOR_ROOT}/tools/test_analyze_shaders.py")
+  add_test(NAME gpu.archive_comparisons COMMAND "${CMAKE_COMMAND}" -E env
+    "PS5_TEST_SHADER_PROBE=$<TARGET_FILE:shader_probe>" "${Python3_EXECUTABLE}" -B
+    "${direct}/test_archive_comparisons.py")
   foreach(component bindings vertex pixel smem memory)
     set(test_target archive_${component}_test)
     add_executable(${test_target} "${direct}/${test_target}.cpp")

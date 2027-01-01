@@ -479,6 +479,43 @@ static void float_forms() {
     reject(code,9);
 }
 
+static void min3_negation() {
+    // V_MIN3_F32 v5, v4, v5, v6. Preserve qNaN and both zero signs
+    // through the float bitcasts and read the old v5 before replacing it.
+    constexpr uint32_t sources = 260u | (261u << 9) | (262u << 18);
+    uint32_t code[]{0x7e0802ff,0x7fc00000,0x7e0a02ff,0,0x7e0c02ff,0x80000000,
+                    0xd5510005,sources,0xf800180f,0x05050505,0xbf810000};
+    for (unsigned neg = 0; neg < 8; ++neg) {
+        code[7] = sources | (neg << 29);
+        const auto p = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9);
+        check(p.source.contains("uint r0 = 2143289344u;") && p.source.contains("uint r8 = 0u;") &&
+              p.source.contains("uint r16 = 2147483648u;") && p.source.contains("uint4(r24, r24, r24, r24)"));
+        auto arg = [&](unsigned index) {
+            return std::string(neg & (1u << index) ? "-" : "") +
+                   "as_type<float>(r" + std::to_string(8*index) + ")";
+        };
+        check(p.source.contains("uint r24 = as_type<uint>(fmin(fmin(" + arg(0) + ", " +
+                                arg(1) + "), " + arg(2) + "));"));
+    }
+    code[6] |= 0x200u;
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).source.contains(
+        "fmin(fmin(-as_type<float>(r0), -abs(as_type<float>(r8))), -as_type<float>(r16))"));
+
+    for (auto first : {0xd5510805u,0xd5518005u,0xd5540005u}) {
+        code[6] = first; // OP_SEL, clamp, negated MAX3
+        reject(code,9);
+    }
+    code[6] = 0xd5510005;
+    code[7] |= 1u << 27; // OMOD
+    reject(code,9);
+    for (unsigned shift : {0u,9u,18u}) {
+        for (unsigned invalid : {128u,287u}) { // inline constant or undefined v31
+            code[7] = (sources & ~(511u << shift)) | (invalid << shift) | (7u << 29);
+            reject(code,9);
+        }
+    }
+}
+
 static void scaled_arithmetic() {
     // gfx1010 e32 SIN/COS, full-width SDWA MUL and e64 MAX3.
     uint32_t code[]{0xbf800000,0x7e006b02,0x7e026d03,0x100002f9,0x0606e600,
@@ -628,6 +665,7 @@ int main() {
     quad_and_volume();
     scaled_arithmetic();
     float_forms();
+    min3_negation();
     arithmetic();
     multiple_samples();
     sampling();
