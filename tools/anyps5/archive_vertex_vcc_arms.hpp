@@ -221,8 +221,28 @@ struct VertexVccReload {
                                  std::to_string(pc));
     }
 
+    // begin() tied this reload to the retired X, NLT and SAVEEXEC.
+    // Check that the entire pair and its drain are still inside that
+    // EXECZ arm, on the correct side of the uniform VCCZ split.
+    bool linked_scope(const auto& guards) const {
+        if (guards.size() == 1) return true;
+        if (guards.size() != 2) return false;
+        const auto& outer = guards.front();
+        const auto& inner = guards.back();
+        if (!outer.paired || !outer.mask.uniform || inner.mask.uniform ||
+            inner.restore_pc || inner.restore >= 106 || !inner.reload ||
+            &*inner.reload != this || pair_pc >= inner.target || inner.target - pair_pc < 12)
+            return false;
+        const auto& arms = *outer.paired;
+        if (outer.alternate_start)
+            return outer.alternate_start == arms.second && outer.target == arms.join &&
+                   pair_pc > arms.second && inner.target < arms.join;
+        return outer.target == arms.second && outer.alternate_end == arms.join &&
+               pair_pc > arms.first && inner.target < arms.second - 4;
+    }
+
     void load_pair(const ShaderRecompiler::RdnaInstruction& i, std::span<const Read> reads,
-                   std::span<const unsigned> unconditional, const auto& state, bool linked, auto require) {
+                   std::span<const unsigned> unconditional, const auto& state, const auto& guards, auto require) {
         using K = ShaderRecompiler::RdnaOperandKind;
         require(!waiting && !payload && i.programCounter == pair_pc && i.wordCount == 2 &&
                 i.dataDwordCount == 2 && i.destination.kind == K::VccLo &&
@@ -242,7 +262,7 @@ struct VertexVccReload {
             waiting = true;
             return;
         }
-        if (linked) {
+        if (state.linked_pairs() && linked_scope(guards)) {
             state.check_pair_program();
             const auto pair = bind_guarded_pair(state,reads,unconditional,descriptor,i.memoryOffset);
             payload = pair.read;

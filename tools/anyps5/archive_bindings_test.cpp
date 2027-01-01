@@ -441,6 +441,7 @@ static void predicate_evidence() {
 }
 
 #include "archive_pixel_float_loop_test.hpp"
+#include "archive_nested_pair_test.hpp"
 
 // A generated standalone SAVEEXEC/EXECZ arm. The unconditional x4 is
 // s[36:37]+80. A separate direct V# at s24 binds a prefix through +100.
@@ -766,6 +767,7 @@ int main() try {
     nested_vcc_word();
     guarded_pair_bindings();
     linked_pair_translation();
+    nested_pair_translation();
     float_loop_bounds();
     float_loop_reads();
     predicate_words();

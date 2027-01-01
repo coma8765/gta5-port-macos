@@ -31,14 +31,36 @@ FIELDS = [0x876bff03, 0xfff80000, 0x9386ff04, 0x70007, 0x8f6a8c06, 0x88076a6b,
 # Four synthetic 12-bit values with nonzero padding in each halfword.
 PAIR = [mov(72, 255), 0xfabc8001, mov(73, 255), 0xffffa234]
 WIDE = 0x94ea6a48
+# The unconditional table is s[56:59], indexed from s52. Apply the same
+# control rewrite and byte offset as the conditional s[0:3] and s4.
+XYZ_BASE = PAIR + TABLE_BASE + [
+    0x9397ff34, FIELD[1], 0x876bff3b, FIELDS[1], 0x9386ff34, FIELDS[3],
+    *FIELDS[4:6], 0x93eaff34, *FIELDS[7:], WIDE, 0x886a6a07, 0xbf068006, 0x853b6a3b,
+    0xe0082000, 0x170e0905, VM_WAIT]
+XYZ_ARM = GROUP + TABLE + FIELDS + [WIDE, 0x886a6a07, 0xbf068006, 0x85036a03]
+XYZ = [0xe0082000, 0x05000000, VM_WAIT]
 VOTES = [GT[0], 0x86860005, GT[0], 0x86868406, GT[0], 0x86868607]
 
 
-def nested(active, alternate=(0x7e0a0283,), outer=(), gap=()):
+def nested(active, alternate=(0x7e0a0283,), outer=(), gap=(), vote_reg=48):
     target = [*QUAD, *VOTES, *gap, 0xbf860001 + len(active), *active,
               0xbf820000 + len(alternate), *alternate]
-    return [*PRIOR, *GT, 0xbf860003 + len(outer), *outer, 0x7e0a0281, 0x7e100282,
+    return [0xf428000c | vote_reg << 6, *PRIOR[1:], GT[0], 0x86860000 | vote_reg,
+            0xbf860003 + len(outer), *outer, 0x7e0a0281, 0x7e100282,
             0xbf820000 + len(target), *target]
+
+
+def matrix(base):
+    return [0xf430000a | base << 6, 0xfa000000, LOAD_WAIT] + XYZ_BASE
+
+
+def transform(base):
+    return [0xd541000b, (base+12) << 18 | 0x20400 | (base+8),
+            0xd541000a, (base+13) << 18 | 0x20400 | (base+9),
+            0xd541000c, (base+14) << 18 | 0x20400 | (base+10),
+            0xd5410002, 0x42e0200 | (base+4),
+            0x3e140200 | (base+5), 0x3e180200 | (base+6),
+            0x3e040000 | base, 0x3e140000 | (base+1), 0x3e180000 | (base+2)]
 
 
 def branch(target, skip=0, vote=0xbf860003):
@@ -85,33 +107,93 @@ constexpr bool run(uint bits, uint x, uint y) {
             self.lower(PRIOR + GT + branch(QUAD + USE) + [0x7e0a0200 | reg], 'VMovB32')
         self.lower(PRIOR + GT + branch(QUAD + VOTES[:3] + [0x86868405]), 'VCmpGtF32')
 
-    def check_nested_join(self, stage, fallback, cases=((31, 31),), upper=False):
+    def check_nested_join(self, stage, fallback, cases=((31, 31),), upper=False,
+                          matrix=False, rounding=False, joined=False):
         helper = re.search(r'inline uint rdna_order.*?inline bool rdna_compare.*?\n}', stage, re.S)
         body = re.search(r'instance_id\]\].*?\) \{(.*?)return float4\(as_type<float>\((\w+)\), '
                          r'as_type<float>\((\w+)\)', stage, re.S)
         wide = re.search(r'inline uint vertex_extract64.*?\n}', stage, re.S)
         helpers = helper[0] + (wide[0] if wide else '')
         code = '#include <algorithm>\nusing std::min;\n' if wide else ''
+        if matrix:
+            code += '#include <bit>\nusing std::bit_cast;\n'
+            code += 'template<class T, class U> constexpr T as_type(U x) { return bit_cast<T>(x); }\n'
         code += 'using uint = unsigned;\n'
         code += helpers.replace('inline ', 'constexpr ') + """
 constexpr bool run(uint outer, uint inner, uint next, uint x, uint y, uint raw = 31, uint last = 0) {
     struct uint2 { uint x, y; };
-    uint2 shapes[]{{0, 42}};
-    uint b16[20]{}, b0[]{raw}, data0[]{31}, id = 41, inst = 42;
+    uint2 shapes[]{{0, 42}, {4, 43}};
+    uint b16[20]{}, b0[]{raw}, data0[]{31,32,33}, id = 41, inst = 42;
+    uint b20[4]{}, xyz[172]{};
+    for (uint n = 0; n < 3; ++n) {
+        xyz[4*id+n] = 101+n;
+        xyz[4*inst+n] = 201+n;
+    }
+    const uint* data1 = !outer && inner ? xyz : nullptr;
     uint b22[]{0}, b1[]{0, 0, 0, 0xabcdef01u};
     b16[16] = outer;
     b16[9] = inner;
     b16[10] = next;
     b16[11] = last;
-""" + body[1] + f"return {body[2]} == x && {body[3]} == y;\n}}\n" + """
-static_assert(run(1, 1, 1, 1, 2));
-static_assert(run(0x7fc00000u, 0x80000000u, 1, 3, 42));
-""" + f"static_assert(run(0, 0, 0, {fallback}, 42));"
+"""
+        if matrix:
+            code += """
+    uint b12[16]{};
+    for (uint j = 0; j < 12; ++j) b12[j+j/3] = as_type<uint>(float(j+1));
+    for (uint n = 0; n < 3; ++n) xyz[4*id+n] = as_type<uint>(float(n+2));
+"""
+            if rounding:
+                code += 'b12[8] = 0x3f800001u; xyz[4*id+2] = 0x3f7ffffeu; b12[12] = 0xbf800000u;'
+        code += "\n{" + body[1] + f"return {body[2]} == x && {body[3]} == y;\n}}\n}}\n"
+        code += f"static_assert(run(1, 1, 1, {32 if joined else 1}, 2));\n"
+        code += f"static_assert(run(0x7fc00000u, 0x80000000u, 1, {32 if joined else 3}, 42));\n"
+        code += f"static_assert(run(0, 0, 0, {fallback}, 42));"
         if upper:
             code += "\nstatic_assert(run(0, 0, 0, 4, 42, 0, 1));"
         for raw, expected in cases:
             code += f"\nstatic_assert(run(0, 1, 1, {expected}, 42, {raw}u));"
         self.compile_join(code)
+
+    def test_nested_transform(self):
+        for base in (32, 36):
+            ops = transform(base)
+            for dst, result in ((2, 52), (10, 62), (12, 72)):
+                active = XYZ_ARM + XYZ + ops + [0x7e0a0300 | dst]
+                stage = self.lower(matrix(base) + nested(active, vote_reg=64))
+                self.assertIn('#pragma clang fp contract(off)', stage)
+                self.assertEqual(len(re.findall(r'float p\d+ = ', stage)), 9)
+                self.assertNotIn('fma(', stage)
+                self.check_nested_join(stage, 3, [(0, f'as_type<uint>({result}.0f)')], matrix=True)
+            # v10 held mandatory Y before either branch. Read it after
+            # reconvergence, including both paths which skip the transform.
+            stage = self.lower(matrix(base) + nested(XYZ_ARM + XYZ + ops, vote_reg=64) + [0x7e0a030a])
+            self.check_nested_join(stage, 32, [(0, 'as_type<uint>(62.0f)')], matrix=True, joined=True)
+            # (1+2^-23)*(1-2^-23) rounds to 1 before adding -1.
+            stage = self.lower(matrix(base) + nested(XYZ_ARM + XYZ + ops[:2] + [0x7e0a030b], vote_reg=64))
+            self.check_nested_join(stage, 3, [(0, 0)], matrix=True, rounding=True)
+
+    def test_nested_transform_rejections(self):
+        ops = transform(32)
+        prior = matrix(32)
+        active = XYZ_ARM + XYZ
+        self.lower(prior + nested(XYZ_ARM + XYZ[:2] + ops), 'VMadF32')
+        self.lower(prior + nested(XYZ_ARM + XYZ[:2] + [VM_WAIT+1] + ops), 'SWaitcnt')
+        self.lower(prior + nested(active + [0x7e040281] + ops), 'VMadF32')
+        self.lower(prior + nested(active + ops[:8] + [0x7e140281] + ops[8:]), 'VMacF32')
+        for reg in (32, 37, 42, 44):
+            self.lower(prior + [mov(reg, 129)] + nested(active + ops), 'VMadF32')
+        self.lower([prior[0], 0xfa000010] + prior[2:] + nested(active + ops), 'VMadF32')
+        # Wrong destination, ABS, source, Z, addend, NEG, fused MAD,
+        # wrong accumulator, fused MAC and wrong final coefficient.
+        for index, flip in ((0, 9), (0, 256), (1, 1), (1, 512), (1, 1 << 18),
+                            (1, 1 << 29), (0, 0x0a0000), (8, 1 << 17), (8, 0x68000000), (12, 1)):
+            bad = ops.copy()
+            bad[index] ^= flip
+            self.lower(prior + nested(active + bad), '(?:VMadF32|VMacF32|VFmaF32)')
+        wrong = nested(active + ops)
+        wrong[-len(active + ops)-3] ^= 0x10000
+        self.lower(prior + wrong, 'SCbranchVccz')
+        self.lower(prior + nested(active + ops) + [0x7e0a030c], 'VMovB32')
 
     def test_nested_word_join(self):
         # The skipped raw load restores the word-2 vote in s[4:5].
@@ -334,6 +416,34 @@ static_assert(run(0x7fc00000u, 0x80000000u, 1, 3, 42));
             self.lower(TABLE_BASE + nested(active, use), 'VMovB32')
             self.lower(TABLE_BASE + nested(active) + use, 'VMovB32')
         self.lower(TABLE_BASE + nested(active) + [0xbf840001, 0x7e0a0283], 'SCbranchScc0')
+
+    def test_nested_xyz(self):
+        # The mandatory view is always present. A null data1 on either
+        # bypass catches speculative reads even if the join hides them.
+        for n in range(3):
+            use = 0x7e0a0300 + n
+            stage = self.lower(XYZ_BASE + nested(XYZ_ARM + XYZ + [use]))
+            self.check_nested_join(stage, 3, [(0, 101+n), (1 << 26, 201+n)])
+            self.lower(XYZ_BASE + nested(XYZ_ARM + XYZ[:2] + [use, VM_WAIT]), 'VMovB32')
+        self.lower(XYZ_BASE + nested(XYZ_ARM + XYZ[:2]), 'SBranch')
+        self.lower(XYZ_BASE + nested(XYZ_ARM + XYZ[:2] + [VM_WAIT+1]), 'SWaitcnt')
+        self.lower(XYZ_BASE + nested(XYZ_ARM + XYZ, [0x7e0a0302]), 'VMovB32')
+        self.lower(XYZ_BASE + nested(XYZ_ARM + XYZ) + [0x7e0a0302], 'VMovB32')
+
+    def test_nested_xyz_coverage(self):
+        active = XYZ_ARM + XYZ
+        # Same table but no unconditional payload, different offset,
+        # different control rewrite, and a narrower mandatory view.
+        self.lower(XYZ_BASE[:-3] + nested(active), 'BufferLoadFormatXyz')
+        for index, change in ((len(PAIR + TABLE_BASE)+1, 1), (-4, 1), (-3, 0xc0000)):
+            prior = XYZ_BASE.copy()
+            prior[index] ^= change
+            self.lower(prior + nested(active), 'BufferLoadFormatXyz')
+        self.lower(XYZ_BASE + [mov(72, 129)] + nested(active), 'BufferLoadFormatXyz')
+        for first, second in ((4, 0), (0, 1), (0, 0x100), (0, 0x10000), (0, 1 << 24)):
+            bad = [XYZ[0] ^ first, XYZ[1] ^ second, VM_WAIT]
+            self.lower(XYZ_BASE + nested(XYZ_ARM + bad), 'BufferLoadFormatXyz')
+        self.lower(XYZ_BASE + nested(XYZ_ARM[:-1] + [0x7e0a0281] + XYZ), 'BufferLoadFormatXyz')
 
     def test_nested_table(self):
         alternate = [0x87ea047e, 0xbf860001, 0x7e0a0283]

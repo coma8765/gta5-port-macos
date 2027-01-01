@@ -32,6 +32,7 @@ struct VertexVccRead {
     int test = -1;
     unsigned descriptor{}, data{};
     int payload = -1;
+    unsigned fallback_table{};
 
     // Only the two private pairs killed by the outer join. Check the
     // reaching load before predicate() overwrites the aliased upper pair.
@@ -306,7 +307,7 @@ struct VertexVccRead {
     // bypass. Require its exact indexed x4 on the same direct table, so
     // the substituted offset cannot demand even one new byte.
     void validate_table(std::span<const Read> reads, std::span<const unsigned> mandatory,
-                        auto require) const {
+                        auto require) {
         using E = ScalarOffset;
         auto index = [](unsigned load) {
             return E::combine(E::shl,E::combine(E::bit_and,{{{E::loaded,load,0}}},
@@ -320,7 +321,7 @@ struct VertexVccRead {
                 table.raw && table.parent == -1 && !table.program && !table.offset &&
                 table.bytes == 16 && table.soffset == index(word));
         for (const auto& prior : reads.first(reads.size()-1)) require(prior.slot != table.slot);
-        require(std::ranges::any_of(mandatory,[&](unsigned m) {
+        const auto match = std::ranges::find_if(mandatory,[&](unsigned m) {
             const auto& prior = reads[m];
             if (!prior.raw || prior.parent != -1 || prior.program || prior.offset || !prior.soffset ||
                 prior.sgpr != table.sgpr || prior.bytes != 16) return false;
@@ -330,7 +331,108 @@ struct VertexVccRead {
             const auto& base = reads[n];
             return base.raw && base.parent == -1 && !base.program && !base.soffset &&
                    base.sgpr == selected.sgpr && !base.offset && base.bytes == 4;
-        }));
+        });
+        require(match != mandatory.end());
+        fallback_table = *match;
+    }
+
+    bool xyz(const ShaderRecompiler::RdnaInstruction& i, unsigned ops) const {
+        using namespace ShaderRecompiler;
+        using K = RdnaOperandKind;
+        return ops == 10 && i.programCounter == start+160 && i.family == RdnaInstructionFamily::MUBUF &&
+               i.op == RdnaOpcode::BufferLoadFormatXyz && i.wordCount == 2 && i.sourceCount == 3 &&
+               i.rawWords[0] == 0xe0082000u && i.rawWords[1] == 0x05000000u &&
+               i.idxen && !i.offen && !i.memoryOffset && i.dataDwordCount == 3 &&
+               i.destination.kind == K::VectorRegister && i.destination.reg == 0 &&
+               i.source0.kind == K::VectorRegister && i.source0.reg == 0 &&
+               i.source1.kind == K::ScalarRegister && i.source1.reg == 0 &&
+               i.source2.kind == K::ScalarRegister && i.source2.reg == 5;
+    }
+
+    // VADDR is also VDATA. All three words must still belong to this
+    // issue when the immediate VM_CNT(0) retires it on this edge alone.
+    bool xyz_wait(const ShaderRecompiler::RdnaInstruction& i, const auto& vm) const {
+        return i.programCounter == start+168 && i.wordCount == 1 && i.rawWords[0] == 0xbf8c3f70u &&
+               vm.issued == vm.retired+1 && vm.pending[0] == vm.issued &&
+               vm.pending[1] == vm.issued && vm.pending[2] == vm.issued;
+    }
+
+    // After the exact XYZ drain, accept only a contiguous prefix of
+    // ((Z * row2 + row3) + Y * row1) + X * row0. The fourth MAD
+    // replaces v2 only after all three uses of Z. MAC reads old VDST.
+    struct Transform {
+        bool issued{}, ready{};
+        unsigned step{}, base{};
+
+        bool advance(const ShaderRecompiler::RdnaInstruction& i, unsigned start,
+                     const ScalarMemory& sm, std::span<const Read> reads,
+                     std::span<const unsigned> mandatory) {
+            using namespace ShaderRecompiler;
+            using K = RdnaOperandKind;
+            using F = RdnaInstructionFamily;
+            using E = ScalarOffset;
+            if (!ready || step >= 9 || i.programCounter != start+172+4*(step+std::min(step,4u)))
+                return false;
+            if (!step) {
+                if (i.source0.reg != 40 && i.source0.reg != 44) return false;
+                base = i.source0.reg-8;
+                // All twelve live words must still name the same retired
+                // unconditional x16. The fourth column is scratch space.
+                const auto first = sm.value(base);
+                if (first.terms.size() != 1 || first.terms.front().op != E::loaded) return false;
+                const unsigned n = first.terms.front().value;
+                if (std::ranges::find(mandatory,n) == mandatory.end()) return false;
+                const auto& r = reads[n];
+                if (!r.prefix() || r.sgpr != 12 || r.offset || r.bytes != 64) return false;
+                for (unsigned j = 0; j < 16; ++j)
+                    if (j%4 != 3 && sm.value(base+j) != E{{{E::loaded,n,j}}}) return false;
+            }
+            constexpr unsigned dst[] = {11,10,12,2,10,12,2,10,12};
+            const unsigned col = step%3, row = 2-step/3;
+            const unsigned a = base+4*row+col, d = dst[step];
+            if (i.destination.kind != K::VectorRegister || i.destination.reg != d ||
+                i.source0.kind != K::ScalarRegister || i.source0.reg != a ||
+                i.source1.kind != K::VectorRegister || i.source1.reg != row) return false;
+            if (step < 4) {
+                const unsigned c = row == 2 ? base+12+col : 267;
+                if (i.family != F::VOP3 || i.op != RdnaOpcode::VMadF32 || i.wordCount != 2 ||
+                    i.sourceCount != 3 || i.rawWords[0] != (0xd5410000u | d) ||
+                    i.rawWords[1] != (a | ((256+row)<<9) | (c<<18)) ||
+                    i.source2.kind != (row == 2 ? K::ScalarRegister : K::VectorRegister) ||
+                    i.source2.reg != (c & 255)) return false;
+            } else if (i.family != F::VOP2 || i.op != RdnaOpcode::VMacF32 || i.wordCount != 1 ||
+                       i.sourceCount != 2 || i.rawWords[0] != (0x3e000000u | (d<<17) | (row<<9) | a))
+                return false;
+            ++step;
+            return true;
+        }
+    };
+
+    // On either skip, select_word and validate_table reduce these two
+    // logical reads to the mandatory pair. Compare the complete computed
+    // view, including the rewritten control word and the scalar byte bias.
+    bool covered_xyz(const MetalStage& stage, std::span<const unsigned> mandatory) const {
+        const auto& view = stage.buffers.back();
+        auto desc = view.descriptor;
+        auto bias = view.base_offset;
+        if (desc.computed.size() != 4 || !bias || !fallback_table) return false;
+        const unsigned word = unsigned(payload)+1;
+        const auto base = stage.reads[fallback_table].soffset.terms.front().value;
+        auto substitute = [&](ScalarOffset& expr) {
+            for (auto& term : expr.terms) {
+                if (term.op != ScalarOffset::loaded) continue;
+                if (term.value == word) term.value = base;
+                else if (term.value == word+1) term.value = fallback_table;
+            }
+        };
+        for (auto& expr : desc.computed) substitute(expr);
+        substitute(bias);
+        return std::ranges::any_of(mandatory,[&](unsigned n) {
+            const auto& prior = stage.buffers[n];
+            return prior.typed == TypedFormat::none && prior.formatted_words == 3 &&
+                   prior.extent == 12 && !prior.formatted_offset &&
+                   prior.descriptor == desc && prior.base_offset == bias;
+        });
     }
 
     void validate(std::vector<Read>& reads, auto require) {

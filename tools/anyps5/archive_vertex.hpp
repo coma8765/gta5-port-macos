@@ -279,7 +279,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     ScalarMemory sm(8);
     VertexExecWide::Views mandatory_views;
     std::bitset<32> mandatory_xy;
-    std::vector<unsigned> unconditional_reads;
+    std::vector<unsigned> unconditional_reads, unconditional_xyz;
     enum class Extent { unknown, full, empty };
     struct LaneMask {
         std::string condition;
@@ -323,6 +323,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         std::optional<LaneMask> nested_pair{};
         VertexVccRead::FieldStep field_step{};
         unsigned table_ops{};
+        VertexVccRead::Transform transform{};
         std::optional<LaneMask> upper_vote{};
         std::optional<VertexVccArms> paired{};
         std::optional<VertexVccReload> reload{};
@@ -636,7 +637,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         vm.guard(guards.size(),check);
         bool guarded_reload = false, guarded_pair = false, target_read = false, paired = false, paired_x = false;
         bool guarded_quad = false, local_save = false;
-        bool nested_raw = false, nested_table = false;
+        bool nested_raw = false, nested_table = false, nested_xyz = false;
         bool local_product = false, local_increment = false;
         if (!guards.empty()) {
             for (const auto& g : guards)
@@ -864,9 +865,21 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 if (pending) {
                     check(i.op == SWaitcnt && i.wordCount == 1 && i.rawWords[0] == 0xbf8cc07fu);
                     nested_wait = true;
+                } else if (i.op == BufferLoadFormatXyz) {
+                    check(vm.issued == vm.retired && guards.size() == 2 && read_arm.xyz(i,arm.table_ops));
+                    arm.transform.issued = nested_xyz = true;
+                } else if (i.op == SWaitcnt) {
+                    check(arm.transform.issued && read_arm.xyz_wait(i,vm));
+                    arm.transform.ready = true;
+                    nested_wait = true;
                 } else if (i.op == SLoadDwordx4) {
                     check(read_arm.begin_table(i,sm,arm.field_step));
                     nested_table = true;
+                } else if (arm.transform.issued && (i.op == VMadF32 || i.op == VMacF32)) {
+                    check(guards.size() == 2 && arm.alternate_end == guards.front().target &&
+                          arm.mask.uniform && guards.front().mask.uniform && vm.issued == vm.retired &&
+                          arm.transform.advance(i,read_arm.start,sm,stage.reads,unconditional_reads));
+                    separate_mac = true;
                 } else if (i.op != SBranch && (i.op != VMovB32 || d.kind != K::VectorRegister)) {
                     if (arm.field_step == VertexVccRead::FieldStep::descriptor_read) {
                         check(read_arm.table_op(i,sm,arm.table_ops));
@@ -1718,8 +1731,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             if (guarded_reload) {
                 auto& arm = guards.back();
                 if (arm.reload) {
-                    arm.reload->load_pair(i,stage.reads,unconditional_reads,state,
-                                          guards.size() == 1 && state.linked_pairs(),check);
+                    arm.reload->load_pair(i,stage.reads,unconditional_reads,state,guards,check);
                     arm.clobbers_vcc = true;
                     save(106,{});
                     save(107,{});
@@ -1820,8 +1832,9 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                       ((xy || xyz || xyzw) && i.source2.kind == K::ScalarRegister) ||
                       ((xyz || xyzw) && i.source2.kind == K::VccHi)));
             } else
-                check(phase == body && (guards.empty() || (guards.size() == 1 && (formatted || paired_x))));
-            const auto active = guards.empty() ? std::string{} : guards.front().mask.condition;
+                check(phase == body && (guards.empty() || nested_xyz || (guards.size() == 1 && (formatted || paired_x))));
+            auto active = guards.empty() ? std::string{} : guards.front().mask.condition;
+            if (nested_xyz) active = "(" + active + ") && (" + guards.back().mask.condition + ")";
             auto get = [&](unsigned r) {
                 check(r < vgpr.size() && !vm.pending[r] && !vgpr[r].empty());
                 return vgpr[r];
@@ -1838,7 +1851,13 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 // operand that buffer_load uses for its bounds check.
                 const auto address = state.vertex_count && i.op == BufferLoadFormatX && guards.empty()
                     ? get(a.reg) : std::string{};
+                const auto before = stage.buffers.size();
                 vm.buffer_load(i,stage,msl,sm,get,put,check,active,paired_x);
+                if (nested_xyz)
+                    check(stage.buffers.size() == before+1 &&
+                          guards.front().target_read.covered_xyz(stage,unconditional_xyz));
+                if (guards.empty() && i.op == BufferLoadFormatXyz && stage.buffers.size() > before)
+                    unconditional_xyz.push_back(before);
                 if (guards.empty()) {
                     mandatory_views.record(i,sm);
                     if (VertexSccPair::direct_xy(i,sm)) mandatory_xy.set(i.source1.reg-8);
