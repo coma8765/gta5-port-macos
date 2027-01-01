@@ -674,6 +674,40 @@ def fixtures(probe, tmp):
     for j in (1, 3, 4, 5, 6, 7, 8, 9):
         immediate('field-' + str(j), tail=global_flush[:j] + [global_flush[j] ^ 1] + global_flush[j+1:])
 
+    # A one-dimensional dispatch is legal on its own. Without the exact
+    # adjacent binding and acquire, its partial flush must still stop there.
+    immediate('linear', packet=grid, tail=global_flush + draw,
+              expected=dict(status='reduced', draws=1))
+    immediate('linear-alone', packet=grid, tail=[], expected=dict(status='reduced', draws=0))
+    load_direct = table[:-1] + [len(direct)]
+    binding = load_direct + twelve
+
+    def reject_linear(name, prefix=binding, packet=grid, tail=global_flush, regs=direct):
+        data = b''.join(struct.pack('<II', *pair) for pair in regs)
+        check_marker('linear-' + name, prefix + packet + tail,
+                     dict(status='blocked', reason='unsupported_sync', word=len(prefix) + len(packet)),
+                     [(0x8000, data)])
+
+    reject_linear('absent', twelve)
+    reject_linear('stale', [0xc0017600, 0x209, 1] + table[:-1] + [len(direct)-1] + twelve,
+                  regs=direct[:-1])
+    reject_linear('conflict', table[:-1] + [len(direct)+1] + twelve, regs=direct + [(0x213, 14 << 1)])
+    reject_linear('alias', release[:3] + [0x8000, 0] + release[5:] + binding)
+    reject_linear('command-alias', alias + binding)
+    reject_linear('short', load_direct + bank)
+    reject_linear('interrupted', load_direct + draw + twelve)
+    reject_linear('overwrite', binding + [0xc0017600, 0x240, 1])
+    reject_linear('threads', packet=grid[:-1] + [0x61])
+    reject_linear('no-acquire', tail=partial)
+    reject_linear('gap', tail=partial + draw + global_flush[2:])
+    reject_linear('buffer', tail=global_flush[:-1] + [0x103e0])
+    for j in (1, 3, 4, 5, 6, 7, 8, 9):
+        reject_linear('field-' + str(j), tail=global_flush[:j] + [global_flush[j] ^ 1] + global_flush[j+1:])
+    for j in (1, 2, 3, 4):
+        immediate('linear-invalid-' + str(j), packet=grid[:j] + [0] + grid[j+1:])
+    check_marker('linear-missing', binding + grid + global_flush,
+                 dict(status='blocked', reason='missing_range', word=0), [])
+
     # Two one-dimensional buffer stores, one CX restore and one shared flush.
     stores = compute[:3] + [(0x213, 8 << 1)] + compute[4:]
     restore = [0xc0039f00, 0x8200, 0, 0x80000000, 2]

@@ -831,7 +831,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                            fresh_compute_table(input.words, body[i-2], users, *current, releases) && owns_commands();
                 };
                 if ((bank == 0xc0097600 && indexed_marker < i && matches(9, full)) ||
-                    (bank == 0xc00c7600 && w[1] > 1 && matches(12, partial))) {
+                    (bank == 0xc00c7600 && matches(12, partial))) {
                     const size_t packets = bank == 0xc0097600 ? 3 : 2;
                     emit({CommandKind::dispatch, p.offset, w[0], current, false, w[1], w[2]});
                     record_flush(body.subspan(i+1, packets));
