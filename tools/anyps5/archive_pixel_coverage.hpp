@@ -265,7 +265,8 @@ struct PixelCoverage {
         }
         if (i.destination.kind != RdnaOperandKind::VectorRegister) return;
         if (!whole_quad) exact_writes = true;
-        if (!exact_writes) return;
+        // Track both phases from the first expansion. A later narrowed
+        // write can require this proof without touching either coordinate.
         const unsigned dst = i.destination.reg;
         if (dst >= quad_uv.size()) return; // ordinary operand validation rejects this
         // Check addresses above before an overlapping sample replaces them.

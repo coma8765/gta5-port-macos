@@ -61,7 +61,33 @@ static void exercise(unsigned filters, unsigned selected, UV mode, bool varying 
     }
 }
 
+// The first narrowed write can occur after both full-quad interpolations.
+// A write outside the pair preserves them. A write to either member loses
+// the proof, even after the inner EXEC restore.
+static void narrowed_write(unsigned dst) {
+    const Word words[]{
+        0xbefc030c,0xbe98047e,0xbefe0a7e,
+        0xc8180000,0xc81c0100,0xc8190001,0xc81d0101, // UV in v6:v7
+        0x7d840480,0xbe94246a,0xbf880001,0x7e000280u | (dst << 17),0xbefe0414,
+        0x7d840480,0x89ea6a6a,0x8a986a18,0xbf840008,0xbefe0a18,
+        0xf0800108,0x00400206,0xbf8c3f70,0xbefe0418,
+        0xf800180f,0x02020202,0xbf810000,0xbefe0480,0xf8001c00,0,0xbf810000};
+    const auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(words);
+    if (dst == 10) {
+        const auto stage = pixel_msl(program);
+        check(stage.samples.size() == 1 && stage.source.contains("image0.sample"));
+        return;
+    }
+    try { pixel_msl(program); }
+    catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()).contains("at byte 68 "));
+        return;
+    }
+    throw std::runtime_error("accepted partially overwritten coordinates");
+}
+
 int main() {
+    for (unsigned dst : {10u,6u,7u}) narrowed_write(dst);
     for (unsigned filters : {1u,2u})
         for (unsigned sample = 0; sample < 3; ++sample)
             for (auto mode : {UV::fresh,UV::exact,UV::split,UV::rebuilt})
