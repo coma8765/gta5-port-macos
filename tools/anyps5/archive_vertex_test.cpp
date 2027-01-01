@@ -4480,6 +4480,26 @@ int main() try {
         if (bit != 21) reject(less,18,1u << bit); // plain comparison already supported
     reject(less,18,5u ^ 30u);
     reject(guarded({0xbeea0381,0xbeeb0381,lt_vcc,abs5}),16,1u << 9);
+    // A retired SGPR supplies the signed threshold. Overwrite it before
+    // consuming VCC to distinguish a snapshot from a deferred scalar read.
+    constexpr Word lt2 = 0x7c0204f9;
+    const auto scalar_less = guarded({load2,offset,wait,lt2,abs5,0xbe820380,choose,select_vcc});
+    if (!translate(scalar_less).contains("(rdna_compare((id & 0x7fffffffu), b4[0], 1u)) ? inst : id;"))
+        throw std::runtime_error("lost ordered absolute comparison against retired SGPR");
+    reject_at(guarded({lt2,abs5}),14);
+    reject_at(guarded({literal2,0,load2,offset,lt2,abs5}),18);
+    reject_at(guarded({load2,offset,wait | 0x100,lt2,abs5}),17);
+    for (Word half : {106u,107u}) {
+        reject_at(guarded({literal2,0,0xf4200006 | (half << 6),offset,lt2,abs5}),18);
+        reject_at(guarded({literal2,0,0xbe800381 | (half << 16),lt2,abs5,0x7e0a0200 | half}),19);
+        reject_at(guarded({literal2,0,lt2,abs5,0xbe800380 | (half << 16),choose,select_vcc}),19);
+    }
+    for (Word branch : {0xbf860001u,0xbf870001u})
+        reject_at(guarded({literal2,0,lt2,abs5,branch,mov_id}),18);
+    for (unsigned bit = 8; bit < 32; ++bit)
+        if (bit != 21) reject(scalar_less,18,1u << bit);
+    reject(scalar_less,17,(2u ^ 128u) << 9); // inline zero
+    reject(scalar_less,18,5u ^ 30u); // undefined VGPR
     // Save the incoming EXEC, restore it, then select the saved pair or
     // zero. Only a proven full mask can authorize the second arm's load.
     constexpr Word saved_select = 0x85948018, in_place = 0x85948014;
