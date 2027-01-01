@@ -26,6 +26,7 @@ struct PixelWqmSpill {
         PixelPredicates::ExecCopy copy;
         unsigned source;
         bool intersected{};
+        bool literal_used{};
     };
     std::optional<Filter> filtered;
     bool recovering = false;
@@ -127,6 +128,83 @@ struct PixelWqmSpill {
         pred.enter(pred.masks[local].bit,i.programCounter,i.branchTarget,local,inputs,require);
     }
 
+    // The VCCZ decision precedes any scratch writes. Even an empty EXEC
+    // can reach these scalar instructions. Translate the fallthrough with
+    // its own definitions and let join() forget every written word. The
+    // independent local pair, including helper bits, still gates VGPRs.
+    void guarded(const Instruction& i, const PixelPredicates& pred, auto require) {
+        const auto& arm = pred.regions.back();
+        const auto source = filtered->source;
+        require(arm.condition == pred.masks[arm.restore].bit && pred.scc.empty());
+        if (i.op == O::SMovB32) {
+            // save() checks the pending word and invalidates the entire
+            // ballot. Its untouched high half remains opaque on both edges.
+            require(i.family == F::SOP1 && i.wordCount == 2 && i.sourceCount == 1 &&
+                    i.dataDwordCount == 1 && i.destination.kind == K::VccLo &&
+                    i.source0.kind == K::LiteralConstant && i.rawWords[0] == 0xbeea03ffu &&
+                    i.rawWords[1] == i.source0.value && (!arm.written[106] || filtered->literal_used));
+            filtered->literal_used = false;
+            return;
+        }
+        if (i.op == O::VReadlaneB32) {
+            // The source pair has served both intersections. Replace its
+            // low word only, using a fixed scalar spill in the same VGPR.
+            // The ordinary lane handler verifies the reaching key and
+            // pending writes. This transfer also ignores EXEC.
+            require(arm.written[106] && !arm.written[source] && i.destination.reg == source &&
+                    i.source0.kind == K::VectorRegister &&
+                    i.source0.reg == expanded.high/64 && i.source1.kind == K::IntegerInlineConstant &&
+                    i.source1.value < 64);
+            const auto key = i.source0.reg*64 + i.source1.value;
+            require(!contains(key));
+            check_read(i,key,require);
+            return;
+        }
+        require(i.destination.kind == K::VectorRegister && i.destination.reg != expanded.high/64);
+        const bool literal = i.family == F::VOP2 && i.wordCount == 2 &&
+            i.source0.kind == K::LiteralConstant && i.source1.kind == K::VectorRegister &&
+            (i.rawWords[0] & 511u) == 255u;
+        if (i.op == O::VSubF32 && literal) return;
+        // From here on, accept only full lane-local writes. The shared
+        // ALU handlers validate modifiers and read operands before put().
+        require(arm.written[106] && arm.written[source]);
+        const bool vectors = i.family == F::VOP2 && i.wordCount == 1 &&
+            i.source0.kind == K::VectorRegister && i.source1.kind == K::VectorRegister;
+        switch (i.op) {
+        case O::VSubF32: case O::VMulF32: require(vectors); return;
+        case O::VMinF32: require(literal || vectors); return;
+        case O::VMaxF32:
+            require(vectors || (i.family == F::VOP2 && i.wordCount == 1 &&
+                    i.source0.kind == K::IntegerInlineConstant && !i.source0.value &&
+                    i.source1.kind == K::VectorRegister));
+            return;
+        case O::VMadF32:
+            require(i.family == F::VOP3 && i.wordCount == 2 && !(i.rawWords[0] & 0xff00u) &&
+                    !(i.rawWords[1] >> 27) && i.source0.kind == K::VectorRegister &&
+                    i.source1.kind == K::VectorRegister && i.source2.kind == K::VectorRegister);
+            return;
+        case O::VMadmkF32:
+            require(i.family == F::VOP2 && i.wordCount == 2 && i.opcodeId == 0x20 &&
+                    i.source0.kind == K::VectorRegister && i.source1.kind == K::LiteralConstant &&
+                    i.source2.kind == K::VectorRegister);
+            return;
+        case O::VSqrtF32:
+            require(i.family == F::VOP1 && i.wordCount == 1 && i.source0.kind == K::VectorRegister);
+            return;
+        case O::VAddF32:
+            if (literal) return;
+            // One whole-DWORD SDWA use per local VCC_LO definition.
+            // Never reinterpret its stale partner as data or a predicate.
+            require(!filtered->literal_used && !pred.literals[106].empty() &&
+                    i.family == F::VOP2 && i.wordCount == 2 && (i.rawWords[0] & 511u) == 249u &&
+                    (i.rawWords[1] & ~0x10000000u) == 0x2686066au && i.source0.kind == K::VccLo &&
+                    i.source1.kind == K::VectorRegister && i.source1.absolute);
+            filtered->literal_used = true;
+            return;
+        default: require(false);
+        }
+    }
+
     // The lane handlers check the keys and pending writes. Keep the two
     // stores adjacent and the two reloads adjacent. Permit only operations
     // with known effects while the snapshot is live.
@@ -140,12 +218,7 @@ struct PixelWqmSpill {
                     pred.regions.back().restore == filtered->copy.pair &&
                     pred.regions.back().target == filtered->copy.restore_pc);
             if (i.programCounter != filtered->copy.restore_pc) {
-                // No scalar effects, cross-lane reads, waits or spill writes
-                // on the edge whose wave-wide execution is unknown.
-                require(i.op == O::VSubF32 && i.family == F::VOP2 && i.wordCount == 2 &&
-                        i.source0.kind == K::LiteralConstant && i.source1.kind == K::VectorRegister &&
-                        (i.rawWords[0] & 511u) == 255u && i.destination.kind == K::VectorRegister &&
-                        i.destination.reg != high/64);
+                guarded(i,pred,require);
                 return;
             }
         }

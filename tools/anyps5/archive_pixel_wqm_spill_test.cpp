@@ -242,6 +242,23 @@ int main() {
         code.insert(code.begin()+24,{narrow,0xbf860002,subtract,four});
         return code;
     };
+    // Two different low-word literals, one fixed-lane reload into s4,
+    // and overlapping VGPR definitions. Only v0 is live on the bypass.
+    constexpr uint32_t low = 0xbeea03ff, half = 0x3f000000, two = 0x40000000;
+    const Code scratch{
+        low,half,0xd7600004,0x10908,             // 28: VCC_LO, s4 = v8[4]
+        0x10020100,0xd5410001,257u | (256u<<9) | (256u<<18),
+        0x7e026701,0x060202ff,four,              // 35: root and add
+        0x060002f9,0x2686066a,                  // 38: v0 = half + abs(v1)
+        low,two,0x20000300,0x1e0000ff,four,
+        0x060200f9,0x3686066a,                  // 45: v1 = two - abs(v0)
+        0x20020280,0x40000101,half,0x08000300,0x1e000300};
+    auto extend = [](Code arm, const Code& body) {
+        arm[14] += body.size();
+        arm[25] += body.size();
+        arm.insert(arm.begin()+28,body.begin(),body.end());
+        return arm;
+    };
     regs[0xa1b3] = regs[0xa1b4] = 0x302; // position.x in v2
     for (bool varying : {false,true}) for (unsigned limit : {7u,8u}) {
         auto code = masked;
@@ -281,6 +298,24 @@ int main() {
         check(merged.contains("join112_0 = p92 ? r104 : r72;"));
         auto branch = guarded(intersect(transfer(code)));
         check(translate(branch,64) == merged);
+        // Give the independent SAVEEXEC control two unconditional scalar
+        // constants. The arithmetic needs no VCC writes, reload or branch.
+        auto reference_code = direct;
+        reference_code[3] = 0xbe8e03ff;
+        reference_code[4] = half;
+        reference_code[5] = 0xbe8f03ff;
+        reference_code[6] = two;
+        reference_code.insert(reference_code.begin()+28,scratch.begin(),scratch.end());
+        std::fill_n(reference_code.begin()+28,4,nop);
+        reference_code[40] = reference_code[41] = nop;
+        reference_code[39] = 0x2686060e; // s14
+        reference_code[46] = 0x3686060f; // s15
+        const auto arithmetic = translate(reference_code,0);
+        check(arithmetic.contains("as_type<float>(1056964608u) + abs(as_type<float>(r144))"));
+        check(arithmetic.contains("as_type<float>(1073741824u) + -abs(as_type<float>(r172))"));
+        check(arithmetic.contains("join208_0 = p92 ? r204 : r72;"));
+        check(translate(extend(branch,scratch),64) == arithmetic);
+
         // VCC and the OR-NOT pair retain the selected bit after both
         // restores. Neither half of either pair was scratch for the join.
         direct.insert(direct.begin()+35,4,nop); // align the final select
@@ -458,11 +493,91 @@ int main() {
     changed[26] |= 1u<<17; // v1 has no definition on the bypass
     changed[42] = 0x01010101;
     check(translate(changed,64,{.stop=41}).empty());
-    changed = arm;
+    // A dead literal changes only the PC of the vector join.
+    changed = extend(arm,{low,half});
+    check(translate(changed,64).contains("join120_0 = p92 ? r104 : r72;"));
+    changed[41] = 0xd5010000;
+    changed[42] = (4u<<18) | (129<<9) | 128;
+    check(!translate(changed,64).empty()); // OR-NOT pair still intact without the reload
+    changed[42] = (106u<<18) | (129<<9) | 128;
+    check(translate(changed,64,{.stop=41}).empty());
+
+    const auto local = extend(arm,scratch);
+    check(translate(local,0,{.stop=3}).empty());
+    check(translate(local,32,{.stop=3}).empty());
+    check(translate(local,64,{.stale=true,.stop=3}).empty());
+    check(translate(local,64,{.missing=true,.stop=3}).empty());
+    changed = local;
+    changed.insert(changed.begin()+14,{0xd7610008,0x14c82}); // distinct scalar in lane 38
+    changed[33] = 0x14d08;
+    check(!translate(changed,64).empty());
+    auto reject_local = [&](unsigned word, uint32_t op, unsigned stop,
+                            std::source_location at = std::source_location::current()) {
+        auto code = local;
+        code.at(word) = op;
+        check(translate(code,64,{.stop=stop}).empty(),at);
+    };
+    reject_local(7,0x14204,3);      // collide with original high
+    reject_local(11,0x1027e,10);    // collide with expanded high
+    reject_local(25,0xbf87001a,25); // inverted branch
+    reject_local(25,0xbf86001b,25); // bypass local restore
+    for (unsigned r : {4u,5u,10u,11u,107u}) {
+        reject_local(28,0xbe8003ffu | (r<<16),28);
+        reject_local(40,0xbe8003ffu | (r<<16),40);
+    }
+    for (unsigned r : {5u,10u,11u,106u,107u}) reject_local(30,0xd7600000u | r,30);
+    for (unsigned lane : {0u,1u,32u,33u,63u}) // both masks or no scalar definition
+        reject_local(31,0x10108 | (lane<<9),30);
+    reject_local(31,0x10909,30);    // different VGPR
+    reject_local(32,0x10100100,32); // overwrite spill VGPR
+    reject_local(32,0x10020108,32); // mixed VGPR as vector
+    reject_local(32,0x10020004,32); // conditional lane value as scalar
+    reject_local(39,0x2686066b,38); // stale VCC_HI
+    reject_local(46,0x36860604,45); // s4 in place of the literal
+    reject_local(46,0x3686266a,45); // unproved clamp
+    reject_local(52,0xbefe0402,14); // wrong local target
+    reject_local(54,0x14108,53);    // original before expanded
+    reject_local(57,0xbefe0406,57); // outer before expanded
+    reject_local(62,0xbefe0402,62); // missing original restore
+    reject_local(38,low,38); // clobber before the first use
+    changed = local;
+    std::copy_n(local.begin()+30,2,changed.begin()+40); // repeated transfer to s4
+    check(translate(changed,64,{.stop=40}).empty());
+    auto repeated = scratch;
+    repeated.insert(repeated.end(),{0x060200f9,0x3686066a});
+    check(translate(extend(arm,repeated),64,{.stop=52}).empty());
+
+    // Empty EXEC can still fall through when ~W supplies inactive bits.
+    // At the join neither the old pair nor the replacement low word is
+    // available on both paths. The independent local predicate survives.
+    for (unsigned r : {4u,5u,106u,107u})
+        reject_local(63,0x7e000200u | r,63);
+    reject_local(63,select,63); // no SCC proof
+    reject_local(63,0xbf860001,63);
+    changed = local;
+    changed[63] = 0xd5010000;
+    for (unsigned r : {4u,106u,10u}) {
+        changed[64] = (r<<18) | (129<<9) | 128;
+        if (r == 10) check(translate(changed,64).contains("(p92) ? 1u : 0u"));
+        else check(translate(changed,64,{.stop=63}).empty());
+    }
+    // A pending scalar word must drain before either pair is established.
+    for (unsigned r : {4u,5u,106u,107u}) {
+        changed = local;
+        const unsigned at = r < 106 ? 19 : 3;
+        if (r < 106) changed[14] += 3;
+        changed.insert(changed.begin()+at,{0xf4200000u | (r<<6),0xfa000000,nop});
+        check(translate(changed,64,{.stop=r < 106 ? 24u : 22u}).empty());
+        changed[at+2] = 0xbf8cc07f;
+        check(!translate(changed,64).empty());
+    }
+    changed = local;
     changed[14] += 2;
-    changed[25] += 2;
-    changed.insert(changed.begin()+28,{0xbeea03ff,0x3f000000}); // VCC_LO literal on one edge
-    check(translate(changed,64,{.stop=28}).empty());
+    changed.insert(changed.begin()+20,{0xf4200300,0xfa000000}); // unrelated pending s12
+    check(translate(changed,64,{.stop=67}).empty());
+    changed[65] = 0xbf8cc07f; // only the unconditional wait retires it
+    check(!translate(changed,64).empty());
+
     auto reject_arm = [&](unsigned word, uint32_t op, unsigned stop,
                           std::source_location at = std::source_location::current()) {
         auto code = arm;
