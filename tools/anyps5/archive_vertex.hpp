@@ -786,7 +786,9 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             if (arm.waiting_pair)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
-            bool nested_wait = false, nested_field = false;
+            bool nested_field = false;
+            bool nested_wait = !pending && !partition && !required_prefix &&
+                vm.third_vote_wait(program,i,guards,no_restore,vgpr);
             if (guards.size() == 2 && arm.alternate_end == guards.front().target &&
                 arm.mask.uniform && guards.front().mask.uniform && !pending &&
                 (i.op == SLoadDword || i.op == SWaitcnt) && read_arm.nested(program,pc)) {
