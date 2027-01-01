@@ -26,25 +26,40 @@ int main() {
         0x7e000280,
         0xd7600002,0x10108,0xd7600003,0x10308,
         0xbf800000,0xbefe0402,0xbefe0404,0xf800180f,0,0xbf810000};
-    auto translate = [&](Code code, unsigned width, bool stale = false) {
+    struct Control {
+        bool stale{}, missing{};
+        unsigned stop = ~0u; // first rejected word, when specified
+    };
+    auto translate = [&](Code code, unsigned width, Control control = {}) {
         regs[0xa1b6] = width == 32 ? 0x8000 : 0;
         RdnaProgram program;
         try { program = RdnaInstructionDecoder{}.Decode(code); }
-        catch (const std::invalid_argument&) { return std::string{}; } // unsupported modifiers
+        catch (const std::invalid_argument&) {
+            if (control.stop != ~0u) throw;
+            return std::string{}; // unsupported modifiers
+        }
         const ps5::gpu::Snapshot allocation[]{{entry,
             {reinterpret_cast<const uint8_t*>(code.data()),code.size()*sizeof(uint32_t)}}};
         auto request = draw_pixel_request(get,{});
         if (!width) regs.erase(0xa1b6);
         request.resources(get,allocation);
         request.base = entry;
-        if (stale) code[3] ^= 512;
-        check(pixel_lane_width(request,program) == (stale ? 0 : width));
+        if (control.stale) code[3] ^= 512;
+        if (control.missing) request.memory = {};
+        check(pixel_lane_width(request,program) == (control.stale || control.missing ? 0 : width));
         try { return pixel_msl(program,request).source; }
-        catch (const std::runtime_error&) { return std::string{}; }
+        catch (const std::runtime_error& e) {
+            if (control.stop != ~0u) {
+                const auto where = "at byte " + std::to_string(4*control.stop);
+                const std::string_view message = e.what();
+                if (!message.ends_with(where) && !message.contains(where + " ")) throw;
+            }
+            return std::string{};
+        }
     };
     const auto source = translate(good,64);
     check(!source.empty());
-    check(translate(good,64,true).empty());
+    check(translate(good,64,{.stale=true}).empty());
     for (unsigned width : {0u,32u,64u}) {
         // Removing a redundant snapshot must produce the same shader,
         // including when there is no proof of the hardware width.
@@ -139,7 +154,7 @@ int main() {
     check(translate(reuse,64) == expected);
     check(translate(reuse,32).empty());
     check(translate(reuse,0).empty());
-    check(translate(reuse,64,true).empty());
+    check(translate(reuse,64,{.stale=true}).empty());
     auto reject_reuse = [&](size_t index, uint32_t word,
                             std::source_location at = std::source_location::current()) {
         auto code = reuse;
@@ -187,6 +202,92 @@ int main() {
         code.insert(code.begin()+first+6,0xbf8cc07f);
         check(translate(code,64).empty());
         std::rotate(code.begin()+first+2,code.begin()+first+6,code.begin()+first+7);
+        check(!translate(code,64).empty());
+    }
+
+    // Save original EXEC in lanes 33:32 and expanded EXEC in 1:0.
+    // Reload 7 into s4, compare, then reuse s4:5 for VCC | ~EXEC.
+    // Clobber VCC before consuming the result after all three restores.
+    constexpr uint32_t nop = 0xbf800000, select = 0x85ea807e, orn = 0x8b847e6a;
+    const Code masked{
+        0xbe84047e,0xbefe0a7e,nop,
+        0xd7610008,0x14205,0xbe8a047e,0xd7610008,0x14004,
+        0xd7610008,0x1027f,0xd7610008,0x1007e,
+        0xd7610008,0x10887,0xbf880008,
+        0xd7600004,0x10908,0xbf048804,nop,select,nop,orn,0xbeea0380,
+        0xbefe040a,
+        0xd7600002,0x10108,0xd7600003,0x10308,0xbefe0402,
+        0xd7600006,0x14108,0xd7600007,0x14308,0xbefe0406,
+        0xd5010000,0x100000 | (129<<9) | 128,0xf800180f,0,0xbf810000};
+    regs[0xa1b3] = regs[0xa1b4] = 0x302; // position.x in v2
+    for (bool varying : {false,true}) for (unsigned limit : {7u,8u}) {
+        auto code = masked;
+        code[17] = 0xbf048004 | (limit<<8);
+        if (varying) {
+            code[2] = 0x7d8a0480; // 0 != position.x under expanded EXEC
+            code[19] = 0x85ea806a; // VCC = SCC ? VCC : 0
+        }
+        // On every represented lane the expected bit is the scalar test
+        // gated by the optional position test. Select directly into s4:5
+        // without any spills, EXEC changes, OR-NOT or width evidence.
+        Code direct(34,nop);
+        direct[2] = code[2];
+        direct[17] = 0xbf048087 | (limit<<8);
+        direct[19] = varying ? 0x8584806a : 0x8584807e;
+        direct.insert(direct.end(),code.begin()+34,code.end());
+        const auto reference = translate(direct,0);
+        check(!reference.empty() && translate(code,64) == reference);
+    }
+    check(translate(masked,0,{.stop=3}).empty());
+    check(translate(masked,32,{.stop=3}).empty());
+    check(translate(masked,64,{.stale=true,.stop=3}).empty());
+    check(translate(masked,64,{.missing=true,.stop=3}).empty());
+    auto changed = masked;
+    changed[18] = 0xbe840380; // changing the input after compare preserves SCC
+    check(translate(changed,64) == translate(masked,64));
+    auto reject_mask = [&](unsigned index, uint32_t word, unsigned stop,
+                           std::source_location at = std::source_location::current()) {
+        auto code = masked;
+        code.at(index) = word;
+        check(translate(code,64,{.stop=stop}).empty(),at);
+    };
+    reject_mask(19,nop,21); // no VCC definition
+    reject_mask(20,0xbeea0380,21); // low VCC clobber
+    reject_mask(20,0xbeeb0380,21); // high VCC clobber
+    reject_mask(21,0x8b846a7e,21); // reversed polarity
+    reject_mask(21,0x8b847e6b,21); // VCC high alone
+    reject_mask(21,0x8b847f6a,21); // EXEC high alone
+    reject_mask(21,0x8b857e6a,21); // unaligned destination
+    reject_mask(21,0x8b8a7e6a,21); // local EXEC copy
+    reject_mask(21,0x8bea7e6a,21); // VCC destination
+    reject_mask(21,0x8bfe7e6a,21); // EXEC destination
+    reject_mask(22,0xbe840380,34); // low result clobber
+    reject_mask(22,0xbe850380,34); // high result clobber
+    reject_mask(22,select,22); // cannot reuse pre-OR SCC
+    reject_mask(22,0xbf820000,22); // changed control flow
+    reject_mask(22,0xbeea0404,22); // no general mask copies in the spill interval
+    reject_mask(25,0x14108,24); // original lane instead of expanded
+    reject_mask(32,0x10308,31); // stale expanded lane instead of original
+
+    // A valid VCC and a free destination alone are insufficient. Exercise
+    // a single snapshot, a reassembled pair and the original-only suffix.
+    auto single = good;
+    single.insert(single.begin()+7,{0xbf048887,select,0x8b8c7e6a});
+    check(translate(single,64,{.stop=9}).empty());
+    for (unsigned word : {28u,29u}) {
+        auto code = masked;
+        code[22] = nop; // retain VCC
+        code.insert(code.begin()+word,0x8b8c7e6a); // s12:13
+        check(translate(code,64,{.stop=word}).empty());
+    }
+    // A pending write to either destination word must retire before OR-NOT.
+    for (unsigned reg : {4u,5u}) {
+        auto code = masked;
+        code[14] += 2; // keep EXECZ targeting the local restore
+        code.insert(code.begin()+20,{0xf4200000u | (reg<<6),0xfa000000});
+        code[24] = 0xbf8cc07f;
+        check(translate(code,64,{.stop=23}).empty());
+        std::swap(code[22],code[24]);
         check(!translate(code,64).empty());
     }
 }

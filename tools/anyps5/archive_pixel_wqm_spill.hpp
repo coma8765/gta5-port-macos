@@ -112,6 +112,13 @@ struct PixelWqmSpill {
             // Only the existing proven nonempty fallthrough is compatible.
             require(!complete && pred.local_copy());
             return;
+        case O::SOrn2B64:
+            // Only displace() proves both disjoint wave64 snapshots. Stop
+            // admitting OR-NOT as soon as either reload starts. EXEC has
+            // not changed, so the shared VCC | ~EXEC handler can use the
+            // reaching lane predicate, check both SGPR writes and clear SCC.
+            require(original.low != none && expanded.low != none && pair == none);
+            return;
         case O::VReadlaneB32: case O::VWritelaneB32:
         case O::SNop: case O::SWaitcnt: case O::SMovB32:
         case O::SCmpLtI32: case O::SCselectB64:
