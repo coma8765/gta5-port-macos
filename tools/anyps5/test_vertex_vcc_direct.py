@@ -1,5 +1,9 @@
 """CPU controls for the direct x4 VCCZ alternate. Set PS5_TEST_SHADER_PROBE and PS5_TEST_CXX."""
+import os
+from pathlib import Path
 import re
+import subprocess
+import tempfile
 import unittest
 
 import test_vertex_nlt as vertex
@@ -23,6 +27,9 @@ CAPTURE = 0x8580807e  # s[0:1] = SCC ? EXEC : 0
 SHIFT = 0x8f6a846b  # VCC_LO = VCC_HI << 4
 CHOOSE = [0xd5010000, 0x20b08]  # v0 = s[0:1] ? v5 : v8
 GROUP = [*RAW, *FIELD, *LOW, MASK, COMPARE, CAPTURE, SHIFT, *CHOOSE]
+# Mandatory x4 and nested x4 both use s[28:29] + ((word & 31) << 4).
+TABLE_BASE = BASE + [0x876b9f34, SHIFT, 0xf4080e0e, 0xd4000000, LOAD_WAIT]
+TABLE = [0xf408000e, 0xd4000000, LOAD_WAIT]
 VOTES = [GT[0], 0x86860005, GT[0], 0x86868406, GT[0], 0x86868607]
 
 
@@ -245,6 +252,99 @@ static_assert(run(0x7fc00000u, 0x80000000u, 1, 3, 42));
         for reg in (0, 1, 4, 5, 106, 107):
             self.lower(BASE + nested(GROUP[:10] + [mov(reg, 129)] + GROUP[10:]), 'SMovB32')
         self.lower(nested(GROUP), 'SLoadDword')
+
+    def test_nested_table(self):
+        alternate = [0x87ea047e, 0xbf860001, 0x7e0a0283]
+        for reg in range(4):
+            use = [0x7e0a0200 | reg]
+            stage = self.lower(TABLE_BASE + nested(GROUP + TABLE + use, alternate))
+            self.assertIn(f'= b1[{reg}];', stage)
+            self.lower(TABLE_BASE + nested(GROUP + TABLE, use), 'VMovB32')
+            self.lower(TABLE_BASE + nested(GROUP + TABLE) + use, 'VMovB32')
+            self.lower(TABLE_BASE + nested(GROUP + TABLE[:2] + use + [LOAD_WAIT]), 'VMovB32')
+        self.lower(TABLE_BASE + nested(GROUP + TABLE[:2]), 'SBranch')
+        self.lower(TABLE_BASE + nested(GROUP + TABLE[:2] + [LOAD_WAIT | 0x100]), 'SWaitcnt')
+        self.lower(TABLE_BASE + nested(GROUP + TABLE + CHOOSE), 'VCndmaskB32')
+        self.lower(TABLE_BASE + nested(GROUP + TABLE + TABLE), 'SLoadDwordx4')
+
+    def test_nested_table_rejections(self):
+        op, offset, wait = TABLE
+        for first, second in ((op+1, offset), (op+256, offset), (op, offset+4),
+                              (op, 0xd6000000), (op, 0xfa000000)):
+            self.lower(TABLE_BASE + nested(GROUP + [first, second, wait]), 'SLoadDwordx4')
+        for reg in (28, 29):
+            self.lower(TABLE_BASE + [mov(reg, 128)] + nested(GROUP + TABLE), 'SLoadDwordx4')
+        for reg in (106, 107):
+            self.lower(TABLE_BASE + nested(GROUP + [mov(reg, 128)] + TABLE), 'SMovB32')
+        # A different mandatory table, scale, mask, displacement or width
+        # cannot cover the skipped read. Neither can a stale +0 word.
+        for index, change in ((3, 0x100), (4, 0x100), (5, 1), (5, 0xc0000), (6, 4)):
+            prior = TABLE_BASE.copy()
+            prior[index] ^= change
+            self.lower(prior + nested(GROUP + TABLE), 'SLoadDwordx4')
+        stale = BASE + [mov(52, 129)] + TABLE_BASE[3:]
+        self.lower(stale + nested(GROUP + TABLE), 'SLoadDwordx4')
+        self.lower(TABLE_BASE + nested(GROUP[:-2] + [0x7e0a0281, 0x7e100282] + TABLE), 'SLoadDwordx4')
+
+    def test_nested_table_bind(self):
+        # Compile against the probe's decoder and bind the actual lowered
+        # requests to disjoint, exact snapshots. No GPU or guest state.
+        root = Path(__file__).resolve().parents[2]
+        build = Path(os.environ['PS5_TEST_SHADER_PROBE']).resolve().parent
+        cache = (build / 'CMakeCache.txt').read_text()
+        deps = Path(re.search(r'^ANYPS5_ROOT:PATH=(.+)$', cache, re.M)[1])
+        words = vertex.program(TABLE_BASE + nested(GROUP + TABLE + [0x7e0a0203]))
+        code = """
+#include <cassert>
+#include "archive_vertex.hpp"
+using namespace archive_graphics;
+using namespace ps5::gpu;
+int main() {
+    Word code[]{""" + ','.join(map(str, words)) + """};
+    auto stage = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+    Word users[24]{}, votes[20]{}, raw[]{2, 31}, old[]{1,2,3,4}, next[]{5,6,7,8};
+    users[16] = 0x1000;
+    users[17] = 16u << 16;
+    users[18] = 5;
+    users[19] = 0x4dfac;
+    users[20] = 0x2000;
+    users[22] = 0x3000;
+    auto run = [&](Word outer, Word inner, unsigned bytes, Word expected) {
+        votes[16] = outer;
+        votes[9] = inner;
+        Snapshot mem[]{{0x1000,{reinterpret_cast<const uint8_t*>(votes),sizeof(votes)}},
+                       {0x3000,{reinterpret_cast<const uint8_t*>(raw),bytes ? 8u : 4u}},
+                       {0x2020,{reinterpret_cast<const uint8_t*>(old),16}},
+                       {0x21f0,{reinterpret_cast<const uint8_t*>(next),bytes}}};
+        try {
+            auto buffers = archive_graphics::bind(stage.reads,users,mem);
+            auto b = std::ranges::find(buffers,stage.reads.back().slot,&Bound::slot);
+            assert(expected && b != buffers.end() && b->data.size() == 16);
+            Word last;
+            std::memcpy(&last,b->data.data()+12,4);
+            assert(last == expected);
+        } catch (const Error& e) {
+            assert(!expected && std::string_view(e.reason) == "missing_range" &&
+                   e.address == 0x21f0 && e.bytes == 16);
+        }
+    };
+    run(1,1,0,4);
+    run(0,0,0,4);
+    run(0,1,15,0);
+    run(0,1,16,8);
+    raw[1] = 2;
+    run(0,1,16,4);
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'table.cpp'
+            source.write_text(code)
+            exe = source.with_suffix('')
+            subprocess.run([os.environ.get('PS5_TEST_CXX', 'c++'), '-std=c++23',
+                            '-I', root / 'tools/anyps5', '-I', root / 'include', '-I', root / 'src',
+                            '-I', deps / 'core/shader/recompiler/RdnaDecoder/include',
+                            source, build / 'libfrontend.a', '-o', exe], check=True)
+            subprocess.run([exe], check=True)
 
     def test_nested_word_rejections(self):
         arm = nested(RAW)

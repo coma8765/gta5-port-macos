@@ -618,7 +618,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         vm.guard(guards.size(),check);
         bool guarded_reload = false, guarded_pair = false, target_read = false, paired = false, paired_x = false;
         bool guarded_quad = false, local_save = false;
-        bool nested_raw = false;
+        bool nested_raw = false, nested_table = false;
         bool local_product = false, local_increment = false;
         if (!guards.empty()) {
             for (const auto& g : guards)
@@ -809,6 +809,9 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 if (pending) {
                     check(i.op == SWaitcnt && i.wordCount == 1 && i.rawWords[0] == 0xbf8cc07fu);
                     nested_wait = true;
+                } else if (i.op == SLoadDwordx4) {
+                    check(read_arm.begin_table(i,sm,arm.field_step));
+                    nested_table = true;
                 } else if (i.op != SBranch && (i.op != VMovB32 || d.kind != K::VectorRegister)) {
                     check(read_arm.advance_field(i,sm,arm.field_step));
                     nested_field = true;
@@ -822,7 +825,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             const bool field_group = arm.fields && arm.fields->accepts(pc);
             check(field_group || guarded_quad || guarded_reload || local_save || local_product || local_increment ||
                   (i.op == SBranch && arm.alternate_end) ||
-                  nested_raw || nested_wait || nested_field ||
+                  nested_raw || nested_wait || nested_field || nested_table ||
                   private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
@@ -1393,10 +1396,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 save(base+1,{}); // Discard the extracted field before restoring the pair.
                 masks[base] = *g.nested_pair;
                 g.nested_pair.reset();
-                // The private EXEC-or-zero mask supplies no words on bypass.
+                // Discard the private mask or its four-word replacement on bypass.
                 if (g.field_step >= VertexVccRead::FieldStep::selected) {
-                    save(0,{});
-                    save(1,{});
+                    const unsigned count = g.field_step == VertexVccRead::FieldStep::descriptor_read ? 4 : 2;
+                    for (unsigned n = 0; n < count; ++n) save(n,{});
                 }
             }
             // Restart from the incoming definitions. The ordinary join
@@ -1715,6 +1718,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             if (guards.empty()) unconditional_reads.push_back(stage.reads.size()-1);
             if (paired) guards.back().paired->record(stage.reads.back(),physical(d),i.dataDwordCount);
             if (nested_raw) guards.front().target_read.select_word(stage.reads,unconditional_reads,check);
+            if (nested_table) guards.front().target_read.validate_table(stage.reads,unconditional_reads,check);
             if (target_read) guards.back().target_read.validate(stage.reads,check);
             const auto& r = stage.reads.back();
             if (required_prefix && guards.empty() && r.prefix() &&
