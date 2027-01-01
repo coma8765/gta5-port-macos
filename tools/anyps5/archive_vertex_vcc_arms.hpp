@@ -163,30 +163,48 @@ struct VertexVccArms {
     }
 };
 
-// A varying EXECZ can skip both reads. Borrow only exact, unconditional
+// A varying EXECZ can skip both reads. Borrow only existing unconditional
 // bindings, and never publish the temporary descriptor to ScalarMemory.
 struct VertexVccReload {
-    unsigned pc, dst, descriptor;
+    unsigned dst, descriptor;
+    unsigned pair_pc{};
     std::optional<unsigned> payload{};
+    unsigned payload_word{};
     bool waiting = true;
 
+    // A standalone varying SAVEEXEC leaves one max(0, VGPR) before the
+    // reload. The enclosing guard has already checked the exact restore.
+    static bool standalone(const ShaderRecompiler::RdnaProgram& program, unsigned pc, unsigned saved) {
+        using namespace ShaderRecompiler;
+        if (pc < 12) return false;
+        const auto* save = FindInstructionAtProgramCounter(program,pc-12);
+        const auto* skip = FindInstructionAtProgramCounter(program,pc-8);
+        const auto* max = FindInstructionAtProgramCounter(program,pc-4);
+        return save && save->rawWords[0] == (0xbe80246au | (saved << 16)) &&
+               skip && skip->op == RdnaOpcode::SCbranchExecz &&
+               max && max->op == RdnaOpcode::VMaxF32 && max->wordCount == 1 &&
+               (max->rawWords[0] & 511u) == 128;
+    }
+
     static VertexVccReload begin(const ShaderRecompiler::RdnaProgram& program,
-            const ShaderRecompiler::RdnaInstruction& i, const VertexVccArms& arms,
+            const ShaderRecompiler::RdnaInstruction& i, const std::optional<VertexVccArms>& arms,
             unsigned saved, const ScalarMemory& sm, std::span<const Read> reads,
             std::span<const unsigned> unconditional, auto require) {
         using namespace ShaderRecompiler;
         using K = RdnaOperandKind;
         const auto pc = i.programCounter;
-        require(pc >= 28);
-        auto at = [&](unsigned delta) { return FindInstructionAtProgramCounter(program,pc-delta); };
-        // The paired proof checks the indexed X and its VM drain. Tie the
-        // actual result to the immediately following NLT, SAVEEXEC and EXECZ.
-        const auto* x = at(28);
-        const auto* cmp = at(16);
-        require(x && arms.indexed_x(program,*x) && cmp &&
-                cmp->op == RdnaOpcode::VCmpNltF32 && cmp->source0.reg == x->destination.reg &&
-                at(8) && at(8)->rawWords[0] == (0xbe80246au | (saved << 16)) &&
-                at(4) && at(4)->op == RdnaOpcode::SCbranchExecz);
+        if (arms) {
+            require(pc >= 28);
+            auto at = [&](unsigned delta) { return FindInstructionAtProgramCounter(program,pc-delta); };
+            // The paired proof checks the indexed X and its VM drain. Tie the
+            // actual result to the immediately following NLT, SAVEEXEC and EXECZ.
+            const auto* x = at(28);
+            const auto* cmp = at(16);
+            require(x && arms->indexed_x(program,*x) && cmp &&
+                    cmp->op == RdnaOpcode::VCmpNltF32 && cmp->source0.reg == x->destination.reg &&
+                    at(8) && at(8)->rawWords[0] == (0xbe80246au | (saved << 16)) &&
+                    at(4) && at(4)->op == RdnaOpcode::SCbranchExecz);
+        } else require(standalone(program,pc,saved));
         const unsigned base = i.source0.reg, dst = i.destination.reg;
         require(i.dataDwordCount == 4 && i.source0.kind == K::ScalarRegister && sm.direct(base,2) &&
                 i.destination.kind == K::ScalarRegister && !(dst & 3) && dst <= 100 &&
@@ -196,7 +214,7 @@ struct VertexVccReload {
         for (unsigned n : unconditional) {
             const auto& r = reads[n];
             if (r.raw && r.parent == -1 && !r.program && !r.soffset && r.sgpr == base-8 &&
-                r.offset == i.memoryOffset && r.bytes == 16) return {pc,dst,n};
+                r.offset == i.memoryOffset && r.bytes == 16) return {dst,n};
         }
         throw std::runtime_error("guarded descriptor requires unconditional x4 coverage at byte " +
                                  std::to_string(pc));
@@ -205,19 +223,23 @@ struct VertexVccReload {
     void load_pair(const ShaderRecompiler::RdnaInstruction& i, std::span<const Read> reads,
                    std::span<const unsigned> unconditional, auto require) {
         using K = ShaderRecompiler::RdnaOperandKind;
-        require(!waiting && !payload && i.programCounter == pc+12 && i.wordCount == 2 &&
+        require(!waiting && !payload && i.programCounter == pair_pc && i.wordCount == 2 &&
                 i.dataDwordCount == 2 && i.destination.kind == K::VccLo &&
                 i.source0.kind == K::ScalarRegister && i.source0.reg == dst &&
                 i.rawWords[0] == (0xf4241a80u | dst >> 1) &&
                 (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
         for (unsigned n : unconditional) {
             const auto& r = reads[n];
-            if (!r.raw && r.parent == int(descriptor) && !r.parent_word && !r.soffset &&
-                r.offset == i.memoryOffset && r.bytes == 8) {
-                payload = n;
-                waiting = true;
-                return;
-            }
+            // An indirect slot starts at the prior read's byte offset. Neither
+            // the descriptor itself nor a disjoint read covers a buffer prefix.
+            if (r.raw || r.parent != int(descriptor) || r.parent_word || r.soffset ||
+                r.bytes < 8 || r.offset > i.memoryOffset) continue;
+            const unsigned delta = i.memoryOffset - r.offset;
+            if (delta > r.bytes-8 || (delta & 3)) continue;
+            payload = n;
+            payload_word = delta/4;
+            waiting = true;
+            return;
         }
         throw std::runtime_error("guarded VCC payload requires unconditional x2 coverage at byte " +
                                  std::to_string(i.programCounter));

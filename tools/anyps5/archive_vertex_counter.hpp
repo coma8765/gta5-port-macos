@@ -10,8 +10,23 @@ struct VertexCounterLoop {
     static constexpr unsigned prefix_size = 9; // seed through last index add
     unsigned bound, header, restore;
     std::array<unsigned,2> descriptors{};
-    std::array<unsigned,6> indices{};
     unsigned weight_base{}, element_base{};
+
+    // Keep the actual issue order and register allocation. In particular
+    // the last MAC need not read the last component of the last load.
+    struct Update {
+        unsigned source, destination;
+        bool factor_first;
+        bool operator==(const Update&) const = default;
+    };
+    struct Recurrence {
+        std::array<unsigned,6> indices{};
+        std::array<Update,12> updates{};
+        unsigned factor{}, scale_bits{}, saved_exec{};
+        std::bitset<256> pending;
+        bool operator==(const Recurrence&) const = default;
+    } arithmetic;
+    bool separate_mac{};
 
     static VertexCounterLoop prove(std::span<const ShaderRecompiler::RdnaInstruction> ops,
                                    unsigned saved, unsigned restore, const ScalarMemory& sm, ReadQueue queue,
@@ -28,6 +43,9 @@ struct VertexCounterLoop {
               ops[5].op == SMulI32 && ops[6].rawWords[0] == 0x816b816bu &&
               ops[7].op == VAddNcU32 && ops[8].op == VAddNcU32);
         VertexCounterLoop loop{ops[2].source1.reg,ops[2].programCounter,restore};
+        loop.arithmetic.saved_exec = saved;
+        for (unsigned r = 0; r < queue.pending.size(); ++r)
+            loop.arithmetic.pending[r] = queue.pending[r] != 0;
         check(byte_counts.contains(incoming.at(loop.bound)));
         // EXEC only loses lanes. At step k a surviving lane has k < bound
         // <= 255, so the one signed increment cannot overflow. No other
@@ -79,7 +97,7 @@ struct VertexCounterLoop {
                       i.source0.reg == addr && i.destination.reg == addr && addr+width <= 256);
                 if (!k) loop.descriptors[group] = base;
                 check(loop.descriptors[group] == base);
-                loop.indices[group*3+k] = addr;
+                loop.arithmetic.indices[group*3+k] = addr;
                 queue.issue(check);
                 for (unsigned n = addr; n < addr+width; ++n) {
                     check(!invariant[n] && !queue.pending[n]);
@@ -103,6 +121,10 @@ struct VertexCounterLoop {
         const unsigned factor = scale.destination.reg;
         check(scale.rawWords[0] == (0x100000ffu | (weight << 9) | (factor << 17)) &&
               !invariant[factor] && factor != element);
+        loop.arithmetic.factor = factor;
+        loop.arithmetic.scale_bits = scale.rawWords[1];
+        loop.separate_mac = cvt.rawWords[0] == (0x7e000d00u | (weight << 17) | weight) &&
+                        scale.wordCount == 2 && scale.source0.kind == K::LiteralConstant;
         invariant.set(factor);
         const auto& triple = take(VLshlAddU32);
         check(triple.rawWords[0] == (0xd7460000u | element) &&
@@ -128,8 +150,14 @@ struct VertexCounterLoop {
             check(mac.wordCount == 1 && mac.source0.kind == K::VectorRegister &&
                   mac.source1.kind == K::VectorRegister && (reversed || mac.source1.reg == factor) &&
                   !queue.pending[x] && !queue.pending[dst] && !consumed[x] && !defined[dst] && !invariant[dst] &&
-                  !incoming[dst].empty() && std::ranges::any_of(std::span(loop.indices).last(3),
+                  !incoming[dst].empty() && std::ranges::any_of(std::span(loop.arithmetic.indices).last(3),
                       [&](unsigned base) { return x >= base && x < base+4; }));
+            // VOP2 0x1f and 0x2b share a decoder name. Only the former
+            // rounds its product before the addition. A fused instruction
+            // can still describe memory evidence, never this recurrence.
+            loop.separate_mac &= mac.family == F::VOP2 && mac.opcodeId == 0x1f &&
+                mac.rawWords[0] == (0x3e000100u | (dst << 17) | (mac.source1.reg << 9) | mac.source0.reg);
+            loop.arithmetic.updates[k] = {x,dst,reversed};
             consumed.set(x);
             defined.set(dst);
         }

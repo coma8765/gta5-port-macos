@@ -551,7 +551,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         while (!guards.empty() && guards.back().restore == no_restore && guards.back().target == pc)
             join();
         vm.guard(guards.size(),check);
-        bool nested_load = false, guarded_pair = false, target_read = false, paired = false, paired_x = false;
+        bool guarded_reload = false, guarded_pair = false, target_read = false, paired = false, paired_x = false;
         bool local_save = false;
         bool local_product = false, local_increment = false;
         if (!guards.empty()) {
@@ -676,21 +676,28 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 // Until the exact restore, only vector consumers can observe
                 // the retired words. No further scalar definitions or exits.
                 if (arm.reload->waiting) {
-                    check(i.op == SWaitcnt && i.rawWords[0] == 0xbf8cc07fu);
-                    nested_load = true;
+                    // The standalone arm schedules independent arithmetic before
+                    // LGKM drains. Both the old and pending words are undefined
+                    // until the wait, so ordinary read() rejects any alias.
+                    if (i.op == SWaitcnt) {
+                        check(i.rawWords[0] == 0xbf8cc07fu);
+                        guarded_reload = true;
+                    } else check(guards.size() == 1 && d.kind == K::VectorRegister &&
+                        (i.op == VMulF32 || i.op == VMacF32 || i.op == VMadF32 || i.op == VSubrevF32));
                 } else if (i.op == SBufferLoadDwordx2) {
-                    nested_load = true;
+                    guarded_reload = true;
                 } else check(pc == arm.target || (d.kind == K::VectorRegister &&
                     (i.family == F::VOP1 || i.family == F::VOP2 || i.family == F::VOP3)));
-            } else if (i.op == SLoadDwordx4 && guards.size() == 2 && guards.front().paired &&
+            } else if (i.op == SLoadDwordx4 && (guards.size() == 1 ||
+                       (guards.size() == 2 && guards.front().paired)) &&
                        arm.target && !arm.restore_pc && arm.restore < 106 && !arm.mask.uniform &&
                        !pending && vm.issued == vm.retired && !partition && !required_prefix) {
-                nested_load = true;
+                guarded_reload = true;
             }
             if (arm.waiting_pair)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
             const bool target_compare = guards.size() == 1 && arm.target_read.compare(i,sm);
-            check(nested_load || local_save || local_product || local_increment || (i.op == SBranch && arm.alternate_end) ||
+            check(guarded_reload || local_save || local_product || local_increment || (i.op == SBranch && arm.alternate_end) ||
                   private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
@@ -1421,7 +1428,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         case SBufferLoadDword: case SBufferLoadDwordx2: case SBufferLoadDwordx4:
         case SBufferLoadDwordx8: case SBufferLoadDwordx16: {
             check(phase == body || (phase == position && primitive_done));
-            if (nested_load) {
+            if (guarded_reload) {
                 auto& arm = guards.back();
                 if (arm.reload) {
                     arm.reload->load_pair(i,stage.reads,unconditional_reads,check);
@@ -1429,7 +1436,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                     save(106,{});
                     save(107,{});
                 } else {
-                    arm.reload = VertexVccReload::begin(program,i,*guards.front().paired,arm.restore,
+                    arm.reload = VertexVccReload::begin(program,i,guards.front().paired,arm.restore,
                                                        sm,stage.reads,unconditional_reads,check);
                     for (unsigned j = 0; j < 4; ++j) save(arm.reload->dst+j,{});
                 }
@@ -1542,14 +1549,17 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             break;
         }
         case SWaitcnt:
-            if (nested_load) {
+            if (guarded_reload) {
                 auto& reload = *guards.back().reload;
                 const auto& r = stage.reads[reload.payload.value_or(reload.descriptor)];
-                const auto active = "(" + guards.front().mask.condition + ") && (" +
-                                    guards.back().mask.condition + ")";
-                for (unsigned j = 0; j < r.bytes/4; ++j)
+                auto active = "(" + guards.back().mask.condition + ")";
+                if (guards.size() == 2) active = "(" + guards.front().mask.condition + ") && " + active;
+                // A wider backing read still retires only the two VCC words.
+                const unsigned count = reload.payload ? 2 : 4;
+                for (unsigned j = 0; j < count; ++j)
                     save((reload.payload ? 106 : reload.dst)+j,emit(active + " ? b" +
-                         std::to_string(r.slot) + "[" + std::to_string(j) + "] : 0u"));
+                         std::to_string(r.slot) + "[" + std::to_string(reload.payload_word+j) + "] : 0u"));
+                if (!reload.payload) reload.pair_pc = pc+4;
                 reload.waiting = false;
                 break;
             }

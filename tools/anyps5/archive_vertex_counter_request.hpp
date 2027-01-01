@@ -1,5 +1,7 @@
 #pragma once
 #include "archive_vertex_counter.hpp"
+#include <cfenv>
+#include <limits>
 
 namespace archive_graphics {
 // Resolve one step or the entire linked, contiguous draw at this stop.
@@ -7,6 +9,7 @@ namespace archive_graphics {
 // says nothing about other lanes in the same wave.
 struct VertexCounterRequest final : std::runtime_error {
     using Words = std::array<uint32_t,4>;
+    static constexpr unsigned trip_words = 3 + 3*4; // X, X, X, then three XYZW
     struct Selection {
         unsigned key_root, table_root, key_offset, table_offset;
         uint64_t key_pointer, table_pointer;
@@ -42,6 +45,7 @@ struct VertexCounterRequest final : std::runtime_error {
     };
 
     struct Draw : Inputs {
+        std::optional<VertexCounterLoop::Recurrence> recurrence;
         unsigned active_vertices{};
         uint64_t iterations{};
         std::optional<XY> first_xy;
@@ -291,10 +295,16 @@ struct VertexCounterRequest final : std::runtime_error {
             ((computed || overlap) && incoming[8] != "inst")) return {};
         const auto prefix = before.last(VertexCounterLoop::prefix_size);
         before = before.first(before.size()-prefix.size());
+        std::bitset<256> initialized;
+        bool zero_seeds = true;
         while (!before.empty() && before.back().op == VMovB32) {
             const auto& move = before.back();
             if (move.destination.reg == loop.element_base || move.destination.reg == loop.weight_base ||
                 move.destination.reg == loop.bound) return {};
+            const unsigned dst = move.destination.reg;
+            zero_seeds &= move.wordCount == 1 && !initialized.test(dst) &&
+                          move.rawWords[0] == (0x7e000280u | (dst << 17));
+            initialized.set(dst);
             before = before.first(before.size()-1);
         }
         const bool xy = stage.buffers.size() == 3 && stage.buffers.back().formatted_words == 2;
@@ -339,7 +349,11 @@ struct VertexCounterRequest final : std::runtime_error {
             extract[2].rawWords[1] != (stride | ((256u+loop.bound) << 9)) ||
             extract[3].rawWords[0] != (0x4a000100u | (weight << 17) | (packed << 9) | element) ||
             weight == element) return {};
-        return VertexCounterRequest(pc,stage.reads,src,stage.buffers,loop);
+        VertexCounterRequest request(pc,stage.reads,src,stage.buffers,loop);
+        if (loop.separate_mac && zero_seeds && initialized.count() == loop.arithmetic.updates.size() &&
+            std::ranges::all_of(loop.arithmetic.updates,[&](auto u) { return initialized.test(u.destination); }))
+            request.recurrence = loop.arithmetic;
+        return request;
     }
 
     Step step(const auto& state, unsigned id, unsigned iteration) const {
@@ -384,10 +398,126 @@ struct VertexCounterRequest final : std::runtime_error {
         if (validate(state) != prior) throw ps5::gpu::Error{"stale_counter_draw",0};
     }
 
+    // CPU evidence at the local EXEC restore only. Unwritten VGPRs
+    // retain their incoming values. No state is inferred for the other
+    // stride arm, a subsequent join, or the rest of the shader.
+    struct Lane {
+        std::bitset<256> written;
+        std::array<uint32_t,256> vgpr{};
+        unsigned count{};
+        void set(unsigned reg, uint32_t bits) {
+            written.set(reg);
+            vgpr[reg] = bits;
+        }
+    };
+    struct Wave {
+        std::array<Lane,64> lanes{};
+        uint64_t exec{};
+        unsigned saved_exec{}, counter{}; // saved SGPR pair and final VCC_HI
+        std::optional<uint32_t> vcc_lo; // unset means unchanged
+        std::optional<bool> scc;
+        std::bitset<256> pending;
+    };
+
+    Wave evaluate_wave(const auto& state, const Draw& prior, unsigned first,
+                       unsigned width, std::optional<unsigned> float_mode) const {
+        using ps5::gpu::Error;
+        if (!recurrence || prior.stride <= 1 || (width != 32 && width != 64) ||
+            first % width || first >= prior.vertices)
+            throw Error{"unproven_counter_wave",first};
+        if (!ScalarFloatSource::supported(float_mode) || std::fegetround() != FE_TONEAREST)
+            throw Error{"invalid_loop_float_mode",first};
+        // Bind once and compare the entire draw before consuming the
+        // immutable, lane-major transcript. Never trust caller offsets.
+        const auto draw = validate(state);
+        if (draw != prior) throw Error{"stale_counter_draw",first};
+        const auto& loop = *recurrence;
+        const float scale = operand(loop.scale_bits,first);
+        if (!(scale > 0)) throw Error{"invalid_counter_float",first};
+        Wave wave;
+        wave.saved_exec = loop.saved_exec;
+        wave.pending = loop.pending;
+        const unsigned size = std::min(width,draw.vertices-first);
+        const uint64_t saved = UINT64_MAX >> (64-size);
+        unsigned prefix = 0;
+        for (const auto& v : views) prefix += v.formatted_words;
+        std::array<size_t,64> cursor{};
+        size_t start = 0;
+        for (unsigned id = 0; id < first+size; ++id) {
+            const auto count = draw.selected.at(start) & 255u;
+            if (id >= first) {
+                auto& lane = wave.lanes[id-first];
+                lane.count = count;
+                cursor[id-first] = start+prefix;
+                for (auto u : loop.updates) lane.set(u.destination,0);
+            }
+            start += prefix + trip_words*count;
+        }
+
+        wave.exec = saved;
+        for (;;) {
+            for (unsigned n = 0; n < size; ++n)
+                if (wave.counter >= wave.lanes[n].count) wave.exec &= ~(uint64_t{1} << n);
+            if (!wave.exec) break;
+            // The first executed VM(0) drains earlier work. The back
+            // edge always has a drained queue, even as EXEC shrinks.
+            wave.pending.reset();
+            wave.vcc_lo = wave.counter * draw.stride;
+            wave.scc = false; // signed increment of a byte cannot overflow
+            for (auto mask = wave.exec; mask; mask &= mask-1) {
+                const unsigned n = std::countr_zero(mask);
+                auto& lane = wave.lanes[n];
+                const auto data = std::span(draw.selected).subspan(cursor[n],trip_words);
+                cursor[n] += trip_words;
+                // Preserve the order of final writes: the factor can reuse
+                // an X destination and the records can overwrite all three.
+                for (unsigned j = 0; j < 3; ++j) lane.set(loop.indices[j],data[j]);
+                const float weight = rounded(double(data[1]),first+n);
+                lane.set(loop.indices[1],std::bit_cast<uint32_t>(weight));
+                const float factor = rounded(double(weight)*scale,first+n);
+                lane.set(loop.factor,std::bit_cast<uint32_t>(factor));
+                for (unsigned j = 0; j < 12; ++j)
+                    lane.set(loop.indices[3+j/4]+j%4,data[3+j]);
+                for (const auto& u : loop.updates) {
+                    const float x = operand(lane.vgpr[u.source],first+n);
+                    const float acc = operand(lane.vgpr[u.destination],first+n);
+                    const float product = rounded(u.factor_first ? double(factor)*x : double(x)*factor,first+n);
+                    lane.set(u.destination,std::bit_cast<uint32_t>(rounded(double(product)+acc,first+n)));
+                }
+            }
+            ++wave.counter;
+        }
+        wave.exec = saved;
+        return wave;
+    }
+
 private:
+    // Restrict the oracle to mode-independent finite normals and zeros.
+    // Check the bits before the host can flush a denormal input.
+    static float operand(uint32_t bits, unsigned id) {
+        const auto mag = bits & 0x7fffffffu;
+        if (mag >= 0x7f800000u || (mag && mag < 0x00800000u))
+            throw ps5::gpu::Error{"invalid_counter_float",id};
+        return std::bit_cast<float>(bits);
+    }
+
+    static float rounded(double value, unsigned id) {
+        static_assert(std::numeric_limits<float>::is_iec559 && std::numeric_limits<float>::digits == 24 &&
+                      std::numeric_limits<double>::digits >= 53);
+        // Binary64 holds every u32 and exact binary32 product. Force a
+        // distinct binary32 rounding boundary before any subsequent add.
+        if (value > std::numeric_limits<float>::max() || value < -std::numeric_limits<float>::max())
+            throw ps5::gpu::Error{"invalid_counter_float",id};
+        volatile float result = static_cast<float>(value);
+        const float f = result;
+        if (value != 0 && f == 0) throw ps5::gpu::Error{"invalid_counter_float",id};
+        return operand(std::bit_cast<uint32_t>(f),id);
+    }
+
     enum class Scope { all, prove_empty, recheck_empty };
     Draw validate_draw(const auto& state, Scope scope) const {
         Draw draw{};
+        draw.recurrence = recurrence;
         static_cast<Inputs&>(draw) = resolve(state,0,0,&draw,scope);
         return draw;
     }
@@ -497,7 +627,7 @@ private:
                     if (scope == Scope::prove_empty) throw *this;
                     throw Error{"stale_counter_draw",id};
                 }
-                words += 15*trips();
+                words += trip_words*trips();
                 if (words > max_words) throw Error{"counter_evidence_limit",id};
             }
             draw->selected.resize(words);
@@ -560,6 +690,7 @@ private:
         return out;
     }
 
+    std::optional<VertexCounterLoop::Recurrence> recurrence;
     std::vector<Read> reads;
     ScalarOffset multiplier;
     std::vector<IndexedBuffer> views;

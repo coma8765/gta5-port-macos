@@ -25,6 +25,16 @@ RAW = [0xf4080f12, 0xfa000050, LOAD_WAIT]
 PAIR = [0xf4241a9e, 0xfa000058, LOAD_WAIT]
 
 
+def standalone(body):
+    # 0 < v5, save EXEC under VCC and take max(0, v5) in the active arm.
+    return [0x7c020a80, SAVE, 0xbf880001 + len(body), 0x20000a80, *body, RESTORE]
+
+
+# Independent arithmetic between issue and each LGKM drain.
+MUL, MAC = 0x10040b08, 0x3e040b08
+RELOAD = [*RAW[:2], MUL, MAC, LOAD_WAIT, *PAIR[:2], MUL, MAC, LOAD_WAIT, 0x7e0a026a, 0x7e10026b]
+
+
 def paired(inner=(), suffix=(), replacements=(0x7e0a0308, 0x7e0a0281)):
     # Generate two VCCZ arms. Each converts v6 to an index in v5, loads
     # into v5, then conditionally replaces the result under EXEC.
@@ -116,7 +126,91 @@ class VertexNlt(unittest.TestCase):
         wrong[wrong.index(RESTORE)] += 2
         self.lower(wrong, 'SCbranchVccz|SCbranchExecz')
 
-    def check_join(self, stage):
+    def test_payload_subspan(self):
+        # Keep the same descriptor but vary the indirect slot's starting byte.
+        # Only the two requested words may be read, even at the upper boundary.
+        for opcode, first in [(0xf4281018, 0), (0xf4281018, 2),
+                              (0xf42c1018, 3), (0xf4301018, 14)]:
+            prior = PRIOR[:3] + [opcode, PAIR[1] - 4*first, LOAD_WAIT]
+            stage = self.lower(prior + paired(RAW + PAIR, replacements=(0x7e0a026a, 0x7e0a026b)))
+            self.assertEqual(stage.count('[[buffer('), self.lower(prior + paired()).count('[[buffer('))
+            self.assertEqual(re.findall(r'\? b0\[(\d+)\]', stage), [str(first), str(first+1)] * 2)
+            self.check_join(stage, first)
+
+    def test_uncovered_payload(self):
+        # A four-byte overlap at either end, a disjoint later range, and a
+        # descriptor without payload coverage must all fail at the pair.
+        for delta in (-16, -12, 4, 8, 64):
+            prior = PRIOR[:3] + [0xf4281018, PAIR[1]+delta, LOAD_WAIT]
+            self.lower(prior + paired(RAW + PAIR), 'SBufferLoadDwordx2')
+        # A different table entry supplies the right byte offsets.
+        other = [0xf4080e12, PRIOR[1]+16, LOAD_WAIT, 0xf428101c, PAIR[1], LOAD_WAIT]
+        self.lower(PRIOR[:3] + other + paired(RAW + PAIR), 'SBufferLoadDwordx2')
+        # A later matching access behind another EXECZ can also be skipped.
+        self.lower(PRIOR[:3] + paired(RAW + PAIR) + paired(RAW + PAIR), 'SBufferLoadDwordx2')
+        wide = PRIOR[:3] + [0xf4281018, PAIR[1]-8, LOAD_WAIT]
+        self.lower(wide + paired(RAW + PAIR[:-1]), 'VMovB32')
+        self.lower(wide + paired(RAW + PAIR, suffix=[0x7e0a026b]), 'VMovB32')
+
+    def test_standalone_reload(self):
+        # Recycle the original descriptor destination. Its reaching pointer
+        # and the immutable binding remain intact.
+        prior = PRIOR + [mov(48, 128)]
+        stage = self.lower(prior + standalone(RELOAD))
+        self.assertEqual(stage.count('[[buffer('), self.lower(prior).count('[[buffer('))
+        self.assertEqual(stage.count('(rdna_compare(0u, id, 1u)) ? b'), 6)
+        helper = re.search(r'inline uint rdna_order.*?inline bool rdna_compare.*?\n}', stage, re.S)
+        body = re.search(r'instance_id\]\].*?\) \{(.*?)return float4\(as_type<float>\((\w+)\), '
+                         r'as_type<float>\((\w+)\)', stage, re.S)
+        # Null slots on the bypass make any speculative access fail compilation.
+        code = """#include <bit>
+using uint = unsigned;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+constexpr float fmax(float a, float b) { return a > b ? a : b; }
+""" + helper[0].replace('inline ', 'constexpr ') + """
+constexpr bool run(uint id, bool active) {
+    uint inst = 0x3f800000u, descriptor[4]{}, payload[]{37, 53};
+    auto b28 = active ? descriptor : nullptr;
+    auto b0 = active ? payload : nullptr;
+""" + body[1] + f'return {body[2]} == (active ? 37u : id) && {body[3]} == (active ? 53u : inst);' + """
+}
+static_assert(run(0x3f800000u, true));
+static_assert(run(0xbf800000u, false));
+static_assert(run(0u, false));
+static_assert(run(0x80000000u, false));
+"""
+        self.compile_join(code)
+        self.lower(PRIOR[:3] + standalone(RELOAD[:5] + [0x7e0a023c]))
+
+    def test_standalone_rejection(self):
+        arm = standalone(RELOAD)
+        for prior in ([], PRIOR + [mov(36, 129)], PRIOR + [mov(37, 129)],
+                      [PRIOR[0], PRIOR[1]+16, *PRIOR[2:]]):
+            self.lower(prior + arm, 'SLoadDwordx4')
+        # A retired x4 ending at the requested pair is disjoint. The x2
+        # after the restore is disjoint on the opposite side as well.
+        adjacent = PRIOR[:3] + [0xf4281018, PAIR[1]-16, LOAD_WAIT]
+        self.lower(adjacent + arm + [PRIOR[3], PAIR[1]+8, LOAD_WAIT], 'SBufferLoadDwordx2')
+        for index, replacement, op in [
+            (0, 0xf4080512, 'SLoadDwordx4'),  # overlaps the saved pair
+            (1, RAW[1]+4, 'SLoadDwordx4'),
+            (2, 0x10040a3c, 'VMulF32'),  # pending descriptor
+            (4, LOAD_WAIT | 0x100, 'SWaitcnt'),
+            (5, PAIR[0]+2, 'SBufferLoadDwordx2'),
+            (7, 0x10040a6b, 'VMulF32'),  # pending VCC_HI
+            (9, VM_WAIT, 'SWaitcnt'),
+        ]:
+            bad = RELOAD.copy()
+            bad[index] = replacement
+            self.lower(PRIOR + standalone(bad), op)
+        self.lower(PRIOR + standalone(RELOAD[:4] + RELOAD[5:]), 'SBufferLoadDwordx2')
+        self.lower(PRIOR + standalone(RELOAD[:9]), 'SMovB64')
+        self.lower(PRIOR + arm[:-1] + [RESTORE+2], 'SCbranchExecz')
+        for reg in (60, 61, 62, 63, 106, 107):
+            self.lower(PRIOR + [mov(reg, 129)] + arm + [0x7e0a0200 | reg], 'VMovB32')
+        self.lower(PRIOR + arm + SELECT, 'VCndmaskB32')
+
+    def check_join(self, stage, first=0):
         helper = re.search(r'inline uint rdna_order.*?inline bool rdna_compare.*?\n}', stage, re.S)
         body = re.search(r'    const uint2 shape0.*?return float4\(as_type<float>\((\w+)\)', stage, re.S)
         code = """#include <bit>
@@ -126,14 +220,20 @@ template<class T> constexpr T as_type(uint x) { return std::bit_cast<T>(x); }
 """ + helper[0].replace('inline ', 'constexpr ') + """
 constexpr uint run(uint gate, uint value) {
     uint b1[]{gate}, b2[]{gate}, data0[]{0, value}, inst = 42;
-    uint descriptor[4]{}, payload[]{42, 1};
+    uint descriptor[4]{}, payload[16]{};
+    constexpr uint first = """ + str(first) + """;
+    payload[first] = 42;
+    payload[first+1] = 1;
     // Constant evaluation rejects even one dereference on a skipped lane.
     bool skip = as_type<float>(value) < 0;
     auto b28 = skip ? nullptr : descriptor;
     auto b0 = skip ? nullptr : payload;
     uint2 shapes[]{{1, 2}};
 """ + body[0].split('return float4')[0] + 'return ' + body[1] + ';}\n'
-        for gate, replacement in [(0, 1), (0x80000000, 1), (0x3f800000, 42)]:
+        self.compile_join(code, [(0, 1), (0x80000000, 1), (0x3f800000, 42)])
+
+    def compile_join(self, code, nlt_cases=()):
+        for gate, replacement in nlt_cases:
             for bits in (0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000,
                          0x7fc00001, 0xff800001, 1, 0x80000001):
                 value, = struct.unpack('<f', struct.pack('<I', bits))
