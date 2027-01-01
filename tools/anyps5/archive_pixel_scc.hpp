@@ -1,6 +1,8 @@
 #pragma once
 
 #include "archive_pixel_predicates.hpp"
+#include "archive_pixel_signed_quad_112.hpp"
+#include "archive_pixel_signed_quad_264_empty.hpp"
 
 namespace archive_graphics {
 // Both unsigned x > 0 and 0 != x test all 32 bits. A VCC scalar
@@ -9,6 +11,9 @@ struct PixelScc {
     ScalarOffset::Term source;
     bool nonzero;
     uint32_t mask{}; // zero selects the existing whole-word comparison
+
+    bool signed_empty{};
+    bool signed_quad_264_empty{};
 
     // Resolve only the pointer pair and its child, never the indexed
     // descriptor or any other request on the selected edge.
@@ -115,7 +120,9 @@ struct PixelReadPlan : std::span<const Read> {
 inline std::vector<Bound> bind(const PixelReadPlan& plan, std::span<const uint32_t> users,
                                std::span<const ps5::gpu::Snapshot> memory) {
     for (const auto& c : plan.controls)
-        if ((c.mask ? PixelScc::bit_set(c.source,c.mask,plan,users,memory) :
+        if ((c.signed_quad_264_empty ? PixelSignedQuad264Empty::empty(c.source,plan,users,memory) :
+             c.signed_empty ? PixelSignedQuad112::empty(c.source,plan,users,memory) :
+             c.mask ? PixelScc::bit_set(c.source,c.mask,plan,users,memory) :
                       PixelScc::evaluate(c.source,plan,users,memory)) != c.nonzero)
             throw ps5::gpu::Error{"stale_scalar_predicate",c.source.value};
     return archive_graphics::bind(std::span<const Read>(plan),users,memory);

@@ -61,6 +61,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     using F = RdnaInstructionFamily;
     PixelStageBuilder result;
     std::vector<PixelScc> controls;
+    PixelSignedQuad112 signed_quad;
     unsigned bit_branch = 0;
     uint32_t bit_mask = 0;
     ScalarOffset bit_source;
@@ -1106,6 +1107,26 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     break;
                 }
             }
+            if (i.op == O::SCbranchScc0 && !pred.guarded() && !wqm && !loop && !outer && !row &&
+                !mask_loop && !coverage.empty && controls.empty() && !result.specialized() &&
+                inputs.issued == inputs.retired && choices.waiting.empty() && back_edges.size() == 1 &&
+                signed_quad.skip(program,i,pred,sm,result.reads,request)) {
+                controls.push_back({signed_quad.source,true,0,true});
+                skip_until = signed_quad.exit;
+                pred.scc = "false";
+                break;
+            }
+            if (i.op == O::SCbranchScc0 && wqm && !pred.guarded() && !pending && !loop &&
+                !outer && !row && !mask_loop && !coverage.empty && !result.specialized() &&
+                controls.empty() && choices.waiting.empty() && inputs.issued == inputs.retired &&
+                back_edges.size() == 1) {
+                if (auto src = PixelSignedQuad264Empty::skip(program,i,pred,sm,result.reads,request)) {
+                    controls.push_back({.source=*src,.nonzero=true,.signed_quad_264_empty=true});
+                    skip_until = i.branchTarget;
+                    pred.scc = "false";
+                    break;
+                }
+            }
             // The emitted SSA name must still be the reaching SCC definition.
             // Follow exactly one edge, so skipped waits and writes have no effect.
             // Rebinding checks SCC decisions before floating VCC votes.
@@ -1922,7 +1943,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             break;
         }
         case O::Exp:
-            require(saved == pred.none && !wqm && !pending && entry_spill.high == entry_spill.none);
+            require(saved == pred.none && !wqm && entry_spill.high == entry_spill.none &&
+                    (!pending || (signed_quad.terminal && pc == signed_quad.terminal)));
             if (coverage.empty && !exports.seen)
                 body += "    if (!" + coverage.keep + ") discard_fragment();\n";
             exports.emit(i,request,inputs.packed,result,body,read);
