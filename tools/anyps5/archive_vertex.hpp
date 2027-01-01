@@ -201,11 +201,14 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         const bool move = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VMovB32;
         const bool log = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VLogF32;
         const bool rcp_abs = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VRcpF32;
+        const bool neg_add = d.explicitSdwaDst && i.family == F::VOP2 && i.op == VAddF32 &&
+                             a.negate && b.negate;
         const bool fp_sdwa = log || (d.explicitSdwaDst && i.family == F::VOP2 &&
                                     (i.op == VMulF32 || i.op == VSubF32));
         auto plain = [&](const Arg& x, bool extract = false, bool dest = false) {
             const bool fp = mad || fp_sdwa || ((extrema || select) && !dest);
-            check((!x.absolute || (!dest && (fp || rcp_abs))) && (!x.negate || (!dest && (fp || move))) &&
+            check((!x.absolute || (!dest && (fp || rcp_abs))) &&
+                  (!x.negate || (!dest && (fp || move || neg_add))) &&
                   !x.negateHi && (!x.clamp || (dest && fp)) &&
                   (!x.omod || (dest && fp_sdwa && x.omod <= 3)) &&
                   !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext &&
@@ -221,12 +224,17 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 // DWORD abs(VGPR) to DWORD, without other modifiers or reserved bits.
                 check(a.kind == K::VectorRegister && a.absolute &&
                       (i.rawWords[1] & 0xffffff00u) == 0x00260600u);
+            } else if (neg_add) {
+                // Full DWORD -VGPR + -VGPR, with no output modifiers.
+                check(a.kind == K::VectorRegister && b.kind == K::VectorRegister &&
+                      (i.rawWords[1] & 0xffffff00u) == 0x16160600u);
             } else if (i.op == VMulF32) {
-                // Additional full-DWORD form: SGPR * abs(VGPR), no other modifiers.
+                // Full DWORD SGPR or VGPR times abs(VGPR), no other modifiers.
                 const auto flags = i.rawWords[1] & 0xffffff00u;
                 check((flags & 0x6f6fbf00u) == 0x06060600u ||
-                      (flags == 0x26860600u && a.kind == K::ScalarRegister &&
-                       b.kind == K::VectorRegister && b.absolute));
+                      (b.kind == K::VectorRegister && b.absolute &&
+                       ((flags == 0x26860600u && a.kind == K::ScalarRegister) ||
+                        (flags == 0x26060600u && a.kind == K::VectorRegister))));
             } else if (fp_sdwa) {
                 // Full DWORD sources and destination only, no ignored bits.
                 check(!d.sdwaDstUnused && !(i.rawWords[1] & (log ? 0xff400000u : 0x40400000u)));
