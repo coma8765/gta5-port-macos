@@ -46,7 +46,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     bool pending = false, norm = false, ended = false, pack = false;
     unsigned pc = 0, skip_until = 0;
     unsigned opcode = 0;
-    unsigned joined_restore = 0;
+    unsigned joined_restore = 0, image_restore = 0;
     auto physical = PixelPredicates::physical;
     auto require = [&](bool ok, std::source_location at = std::source_location::current()) {
         if (!ok) throw LoweringError("unsupported pixel operation at byte " + std::to_string(pc) +
@@ -423,18 +423,22 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 if (pred.guarded()) {
                     const auto& region = pred.regions.back();
                     require(region.restore != pred.none && i.rawWords[0] == (0xbefe0400u | region.restore));
+                    // A comparison narrows the original coverage itself.
+                    // Its verified immediate wait has no intervening consumer.
+                    if (pc == image_restore) inputs.wait(0);
                     pred.join(pc,inputs,body,require);
-                } else {
-                    require(saved != pred.none && i.rawWords[0] == (0xbefe0400u | saved));
-                    // WQM predicates may retain helper bits outside restored
-                    // EXEC. Their lane bits survive, but combining them with
-                    // EXEC no longer proves a wave-wide zero flag.
-                    if (wqm) for (auto& mask : masks) mask.uniform = false;
-                    exec_spill = {};
-                    wqm = false;
-                    masks[saved] = {"true",true};
-                    saved = pred.none;
+                    if (pc != image_restore) break;
+                    image_restore = 0;
                 }
+                require(saved != pred.none && i.rawWords[0] == (0xbefe0400u | saved));
+                // WQM predicates may retain helper bits outside restored
+                // EXEC. Their lane bits survive, but combining them with
+                // EXEC no longer proves a wave-wide zero flag.
+                if (wqm) for (auto& mask : masks) mask.uniform = false;
+                exec_spill = {};
+                wqm = false;
+                masks[saved] = {"true",true};
+                saved = pred.none;
             } else {
                 pred.write_pair(i.destination,pred.mask(i.source0,require),sm,require);
             }
@@ -617,6 +621,18 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 break;
             default: require(false);
             }
+            break;
+        }
+        case O::VCmpxNltF32: {
+            require(!pred.guarded() && !loop && wqm && saved != pred.none && !coverage.empty &&
+                    inputs.issued == inputs.retired && exec_spill.high == exec_spill.none &&
+                    entry_spill.high == entry_spill.none);
+            image_restore = PixelCoverage::image_arm(program,i,saved,require);
+            pred.compare_float = true;
+            const auto bit = define("bool","rdna_compare(" + read(i.source0) + ", " +
+                                          read(i.source1) + ", 14u)");
+            pred.enter(bit,pc,image_restore,saved,inputs,require);
+            skip_until = pc+12; // the checked EXECZ is part of the arm
             break;
         }
         case O::VCmpLtF32: case O::VCmpEqF32: case O::VCmpLeF32: case O::VCmpGtF32:

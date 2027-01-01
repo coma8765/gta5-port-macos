@@ -6,6 +6,35 @@ namespace archive_graphics {
 // For a pure live path, keep helper computations intact and apply the
 // per-fragment coverage bit only at the first export.
 struct PixelCoverage {
+    // V_CMPX writes EXEC directly. Admit only a complete lane-local
+    // image arm whose original coverage is restored before a full wait.
+    static unsigned image_arm(const ShaderRecompiler::RdnaProgram& program,
+                              const ShaderRecompiler::RdnaInstruction& i, unsigned saved, auto require) {
+        using namespace ShaderRecompiler;
+        using O = RdnaOpcode;
+        require(i.family == RdnaInstructionFamily::VOPC && i.opcodeId == 0x1e &&
+                i.destination.kind == RdnaOperandKind::ExecLo && i.wordCount == 2 &&
+                (i.rawWords[0] & 511u) == 249 && (i.rawWords[1] & 0x7fffff00u) == 0x06060000u);
+        auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(program,pc); };
+        const auto* branch = at(i.programCounter+8);
+        require(branch && branch->op == O::SCbranchExecz && branch->wordCount == 1 &&
+                branch->unsupportedReason.empty());
+        unsigned pc = i.programCounter+12;
+        const auto* load = at(pc);
+        while (load && load->op == O::VMovB32 && pc < branch->branchTarget) {
+            require(load->wordCount == 1);
+            pc += 4;
+            load = at(pc);
+        }
+        require(load && load->op == O::ImageLoad && load->wordCount == 2 &&
+                pc+8 == branch->branchTarget);
+        const auto* restore = at(pc+8);
+        const auto* wait = at(pc+12);
+        require(restore && restore->rawWords[0] == (0xbefe0400u | saved) &&
+                wait && wait->rawWords[0] == 0xbf8c3f70u);
+        return pc+8;
+    }
+
     unsigned empty{}, pair = PixelPredicates::none;
     std::string keep;
     bool restored{};
