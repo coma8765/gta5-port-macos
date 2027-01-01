@@ -117,6 +117,8 @@ For a live-origin PS5S on graphics queue 1 with a rendering wait at a packet bou
 
 For a straight indexed display pass of up to 128 draws, `program_pairs` lists the local primitive and pixel IDs from `request/records.csv` at each draw word. The probe checks the SH registers in packet order, full relocated header pairs and exact code allocations, then cross-checks the registration inventory. A missing or ambiguous pair, an overlapping synchronization write or an unsupported pass leaves `program_pairs` null for the entire plan. The matches describe the saved register state. They do not establish resource bindings, actual execution or presentation.
 
+For image stores before the wait, the probe checks each dispatch in order against its compute registration, frozen register table, scalar input and dense image extent. Each output must be disjoint from the captured resources, command buffers, prior outputs and synchronization writes through the last draw. An unknown write range leaves `program_pairs` null. Even when this check succeeds, the probe keeps pixel resource inspection disabled for plans containing dispatches.
+
 ### Optional bounded CPU capture
 
 The following command executes guest CPU instructions. It requires an ordinary compatible native checkpoint made with the same binary, image, launch settings and host deadline. Diagnostic replay saves use a different identity. Use a new output file outside the source tree.
