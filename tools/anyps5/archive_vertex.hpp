@@ -527,10 +527,10 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             // SOPK immediates are already sign-extended by the decoder.
             save(physical(d), read(a), scalar_result(sm,i));
             break;
-        case SCmpEqU32: case SCmpLgU32:
+        case SCmpEqU32: case SCmpLgU32: case SCmpGtU32:
             check(phase == body && i.family == F::SOPC);
             comparison = scalar_result(sm,i);
-            scc = read(a) + (i.op == SCmpEqU32 ? " == " : " != ") + read(b);
+            scc = Compare::integer(i.op,read(a),read(b));
             break;
         case SCselectB32:
             check(phase == body && !scc.empty());

@@ -390,6 +390,24 @@ int main() try {
     constexpr Word save = 0xbe982414, restore = 0xbefe0418, execz = 0xbf880000;
     constexpr Word load = 0xf4240000 | (4u << 6) | 6u, offset = 0xfa000000;
     constexpr Word wait = 0xbf8cc07f, move = 0xbe860305, consume = 0x7e0a0206;
+    // Compare a complete VCC high word, then reuse it before the SCC branch.
+    constexpr Word scalar_gt = 0xbf08806b, mov_id = 0x7e0a0308;
+    for (Word value : {0u,1u,0x7fffffffu,0x80000000u,~0u}) {
+        for (Word branch : {0xbf840001u,0xbf850001u}) {
+            const auto src = translate(guarded({0xbeeb03ff,value,scalar_gt,0xbeeb0380,branch,mov_id}));
+            const auto condition = std::to_string(value) + "u > 0u";
+            const auto fallthrough = branch == 0xbf840001u ? condition : "!(" + condition + ")";
+            if (!src.contains("(" + fallthrough + ") ? r0 : id"))
+                throw std::runtime_error("unsigned SCC branch mismatch");
+        }
+    }
+    constexpr Word select_word = 0x85068182; // s6 = SCC ? 2 : 1
+    if (!translate(guarded({load,offset,wait,0xbf088104,select_word})).contains("(b4[0] > 1u) ? 2u : 1u") ||
+        !translate(guarded({0xbf088081,empty,select_word})).contains("(0u == 1u) ? 2u : 1u"))
+        throw std::runtime_error("retired scalar or replaced SCC mismatch");
+    reject_at(guarded({load,offset,0xbf088104}),16);
+    reject_at(guarded({scalar_gt}),14);
+    reject_at(guarded({0xbeeb0381,0x7d840a83,scalar_gt}),16); // varying mask replaces both words
     auto arm = guarded({0xbe860381, full, select_exec, save, execz | 4,
                         load, offset, wait, move, restore, consume});
     auto taken = decode(arm);
