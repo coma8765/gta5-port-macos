@@ -506,6 +506,76 @@ void scheduled_descriptor() {
     reject_descriptor(mixed,136);
 }
 
+void descriptor_lifetimes() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    for (unsigned lanes : {2u,3u,4u}) {
+        auto code = fixture(20,3);
+        code.resize(14);
+        code.insert(code.end(),{
+            0xf40c0304,0xfa000000,0xbf8cc07f, // descriptor, alternate, condition, offset
+            0x7e0e0305,0x7e100305,            // old Z and W for short loads
+        });
+        if (lanes == 2) code.push_back(0xbe94047e); // save EXEC in s20:21
+        if (lanes == 4) code.insert(code.end(),{
+            0xbeea0310,                     // alternate in VCC low
+            0xe00c2000,0x80031405,          // pending v20:23
+        });
+        code.push_back(0xbf068011); // s17 == 0
+        const unsigned gap = code.size();
+        if (lanes == 2) code.push_back(0xbeea0414); // move predicate to VCC
+        if (lanes == 3) code.insert(code.end(),{0xf4080504,0xfa000000}); // s20:23
+        if (lanes == 4) code.insert(code.end(),{
+            0xbf8c3f71,0xd746000a,261u | (131u << 9) | (193u << 18)
+        });
+        code.push_back(lanes == 4 ? 0x850f6a0fu : 0x850f100fu);
+        const unsigned read = code.size();
+        code.insert(code.end(),{
+            0xe0002004u | ((lanes-1) << 18),0x12030505, // index aliases X
+            0xbf8c0070,0xf80008cf,0x08070605,0xbf810000
+        });
+        const auto stage = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+        const auto& req = stage.buffers.back();
+        if (req.formatted_words != lanes || req.extent != 4+4*lanes ||
+            stage.reads.size() != (lanes == 3 ? 2u : 1u))
+            throw std::runtime_error("unexpected scheduled read");
+        std::array<Word,2> users{0x1000,0};
+        std::array<Word,8> table{0x2000,24u << 16,2,0,0,0,4};
+        uint8_t data[48]{};
+        const Snapshot memory[]{{0x1000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}},
+                                {0x2000,data}};
+        for (Word condition : {0u,1u}) {
+            table[5] = condition;
+            table[3] = condition ? 0x14204 : 0x4dfac;
+            table[4] = condition ? 0x4dfac : 0x14204;
+            auto bound = archive_graphics::bind(stage.reads,users,memory);
+            auto desc = descriptor<4>(req.descriptor,stage.reads,bound,users);
+            if (desc != std::array<Word,4>{0x2000,24u << 16,2,0x4dfac})
+                throw std::runtime_error("lost descriptor source");
+            auto view = indexed_view(req,desc,memory,stage.reads,bound,users);
+            if (view.address != 0x2004 || view.stride != 24 || view.bytes.size() != 44)
+                throw std::runtime_error("lost indexed byte offset");
+        }
+        reject(code,read+1,(18u ^ 7u) << 24); // unknown offset
+        reject(code,read+2,1); // VM still outstanding
+        if (lanes == 2) reject(code,gap+1,(16u ^ 106u) << 8); // VCC now holds a predicate
+        if (lanes == 3) {
+            for (unsigned dst : {12u,16u}) // pending descriptor or select operands
+                reject(code,gap,(20u ^ dst) << 6);
+            reject(code,read+1,(18u ^ 20u) << 24); // new load still pending
+            // Isolate a replacement of the compared word. Neither select
+            // arm nor the offset uses the pending destination.
+            auto replaced = code;
+            replaced.insert(replaced.begin()+gap-1,0xbe940311); // s20 = s17
+            reject(replaced,gap,17u ^ 20u);
+        }
+        if (lanes == 4) {
+            reject(code,gap,0x100); // mixed wait
+            reject(code,gap+2,5u ^ 20u); // shift reads pending v20
+        }
+    }
+}
+
 void spill_descriptors() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -844,6 +914,7 @@ int main() try {
     volume_sample();
     formatted_offsets();
     scheduled_descriptor();
+    descriptor_lifetimes();
     indexed_descriptor_select();
     spill_descriptors();
     {
