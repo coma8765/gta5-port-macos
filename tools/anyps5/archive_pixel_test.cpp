@@ -1,6 +1,7 @@
 #include "archive_pixel.hpp"
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cfloat>
 #include <source_location>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -824,6 +825,66 @@ static void conversions() {
           p.source.contains("med3_bits(r0, r4, r8)"));
     code[7] ^= 1u << 16; // partial SDWA source
     reject(code,9);
+}
+
+static void literal_xor() {
+    // v1 = literal ^ v0, then overwrite v0 and consume v1 in place.
+    uint32_t code[]{0x7e0002ff,0,0x3a0200ff,0,0x7e000280,0x3a0202ff,0xffffffff,
+                    0xf800180f,0x01010101,0xbf810000};
+    struct Case { uint32_t input, literal, expected; };
+    for (Case c : {Case{0,0,0}, Case{0xffffffff,0xffffffff,0},
+                   Case{0x80000000,0,0x80000000}, Case{0x3f800000,0x80000000,0xbf800000},
+                   Case{0x7fc12345,0xffffffff,0x803edcba}, Case{0x80000000,0x7fa12345,0xffa12345}}) {
+        code[1] = c.input;
+        code[3] = c.literal;
+        const auto source = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).source;
+        const auto start = source.find("uint r0 = ");
+        check(start != std::string::npos);
+        unsigned input, literal, mask;
+        int end = 0;
+        check(std::sscanf(source.c_str()+start,
+            "uint r0 = %uu; uint r8 = %uu ^ r0; uint r16 = 0u; uint r20 = %uu ^ r8;%n",
+            &input,&literal,&mask,&end) == 3 && end > 0);
+        check(input == c.input && literal == c.literal && (input ^ literal) == c.expected &&
+              (input ^ literal ^ mask) == ~c.expected);
+    }
+
+    auto conflict = [&](auto mutate) {
+        auto program = RdnaInstructionDecoder{}.Decode(code);
+        mutate(program.instructions.at(1));
+        try { pixel_msl(program,9); }
+        catch (const std::runtime_error&) { return; }
+        check(false);
+    };
+    conflict([](auto& i){ i.wordCount = 1; });
+    conflict([](auto& i){ i.sourceCount = 3; });
+    conflict([](auto& i){ i.opcodeId = 0x1c; });
+    conflict([](auto& i){ i.rawWords[0] ^= 1; });
+    conflict([](auto& i){ i.rawWords[0] ^= 1u << 9; });
+    conflict([](auto& i){ i.rawWords[0] ^= 1u << 17; });
+    conflict([](auto& i){ i.rawWords[0] ^= 1u << 25; });
+    conflict([](auto& i){ i.rawWords[1] ^= 1; });
+    conflict([](auto& i){ i.source0.absolute = true; });
+    conflict([](auto& i){ i.source1.negate = true; });
+    conflict([](auto& i){ i.destination.clamp = true; });
+    conflict([](auto& i){ i.source2.kind = RdnaOperandKind::VccLo; });
+    conflict([](auto& i){ i.destination2.kind = RdnaOperandKind::VccHi; });
+    conflict([](auto& i){ i.source0.kind = RdnaOperandKind::VccLo; });
+    code[2] |= 31u << 9;
+    reject(code,9); // undefined v31
+    uint32_t vectors[]{0x7e000281,0x3a000100,0xf800180f,0,0xbf810000};
+    reject(vectors,9); // two defined vector operands remain outside the literal form
+
+    // A literal neither consumes nor overwrites the live comparison.
+    uint32_t live[]{0x7e0002f2,0x7c0600f0,0x3a0000ff,1,0x02020080,
+                    0xf800180f,0x01010101,0xbf810000};
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(live),9).source.contains("(p4) ? r8 : 0u;"));
+
+    uint32_t pending[]{0x7e080281,0x7e0a0281,0x7e000280,0xf0000108,4,0xbf8c3f71,
+                       0x3a0000ff,0x80000000,0xbf8c3f70,0xf800180f,0,0xbf810000};
+    reject(pending,9); // old v0 superseded by the outstanding image load
+    pending[5] = 0xbf8c3f70;
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(pending),9).source.contains("2147483648u ^ "));
 }
 
 static void pixel_predicates() {
@@ -1940,6 +2001,7 @@ static void draw_lane_width() {
 #include "archive_pixel_export_binding_test.hpp"
 
 int main() {
+    literal_xor();
     pixel_abs_exec();
     draw_lane_width();
     pixel_exports();
