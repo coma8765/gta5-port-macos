@@ -314,11 +314,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         const bool neg_mac = i.family == F::VOP3 && i.op == VMacF32;
         if (neg_mac) {
             // The decoder takes the accumulator from VDST and ignores the SRC2 field.
-            const bool vector_mac = a.kind == K::VectorRegister &&
-                (i.opcodeId == 0x11f || i.opcodeId == 0x12b) && a.negate != b.negate;
-            const bool scalar_mac = a.kind == K::ScalarRegister && i.opcodeId == 0x11f &&
-                a.negate && !b.negate;
-            check(i.wordCount == 2 && (vector_mac || scalar_mac) && b.kind == K::VectorRegister &&
+            const bool separate = i.opcodeId == 0x11f &&
+                (a.kind == K::VectorRegister || a.kind == K::ScalarRegister);
+            const bool fused = i.opcodeId == 0x12b && a.kind == K::VectorRegister;
+            check(i.wordCount == 2 && (separate || fused) && b.kind == K::VectorRegister &&
+                  a.negate != b.negate &&
                   (i.rawWords[1] & 0xfffc0000u) == (a.negate ? 1u << 29 : 1u << 30));
         }
         const bool extrema = i.family == F::VOP3 && (i.op == VMin3F32 || i.op == VMax3F32);
