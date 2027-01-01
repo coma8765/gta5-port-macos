@@ -2,6 +2,8 @@
 
 #include "archive_pixel_exec_spill.hpp"
 #include "archive_pixel_predicates.hpp"
+#include <optional>
+#include <utility>
 
 namespace archive_graphics {
 // An exact copy of unfiltered whole-quad EXEC. Neither word is scalar
@@ -9,6 +11,7 @@ namespace archive_graphics {
 struct PixelWqmSpill {
     using O = ShaderRecompiler::RdnaOpcode;
     using K = ShaderRecompiler::RdnaOperandKind;
+    using F = ShaderRecompiler::RdnaInstructionFamily;
     using Instruction = ShaderRecompiler::RdnaInstruction;
     static constexpr unsigned none = ~0u;
     struct Lanes {
@@ -18,6 +21,15 @@ struct PixelWqmSpill {
     Lanes expanded, original;
     unsigned pair = none;
     bool complete = false;
+    unsigned orn_pair = none, vcc_pair = none;
+    struct Filter {
+        PixelPredicates::ExecCopy copy;
+        unsigned source;
+        bool intersected{};
+        bool literal_used{};
+    };
+    std::optional<Filter> filtered;
+    bool recovering = false;
 
     const Lanes& next() const { return expanded.high != none ? expanded : original; }
     bool live() const { return next().high != none; }
@@ -80,24 +92,181 @@ struct PixelWqmSpill {
         }
     }
 
+    // Only the adjacent in-place AND defines this local copy. Both it
+    // and live EXEC started with the same whole-quad mask W. For the
+    // intact source M = VCC | ~W, both intersections are W & M, including
+    // helpers. Inactive bits of M cannot activate a lane or prove SCC.
+    void intersect(const Instruction& i, PixelPredicates& pred, auto require) {
+        require(filtered && !filtered->intersected && original.low != none && expanded.low != none &&
+                pair == none && pred.saved == pred.none && pred.copies.empty());
+        const auto src = filtered->source;
+        require(i.wordCount == 1 && i.sourceCount == 2 && i.dataDwordCount == 2 &&
+                i.source0.kind == K::ExecLo && i.source1.kind == K::ScalarRegister &&
+                i.source1.reg == src && i.rawWords[0] == (0x87fe007eu | (src << 8)));
+        const auto& active = pred.masks[filtered->copy.pair];
+        const auto mask = pred.mask(i.source1,require);
+        require(!active.bit.empty() && !active.uniform && !mask.uniform &&
+                !pred.masks[106].uniform && mask.bit == pred.masks[106].bit);
+        pred.scc.clear();
+        filtered->intersected = true;
+    }
+
+    // EXEC is a subset of VCC, so a taken VCCZ skips only lanes that
+    // cannot write. The converse need not hold: inactive VCC bits may
+    // force fallthrough with empty EXEC. Merge pure vector writes using
+    // the filtered lane bit, never a wave vote. The earlier EXECZ has
+    // already checked the exact local restore at this same target.
+    void branch(const Instruction& i, PixelPredicates& pred, const PixelInputs& inputs, auto require) const {
+        require(filtered && filtered->intersected && !pred.guarded() &&
+                i.op == O::SCbranchVccz && i.wordCount == 1 &&
+                (i.rawWords[0] & 0xffff8000u) == 0xbf860000u &&
+                i.branchTarget == i.programCounter+4+4*(i.rawWords[0] & 0xffffu) &&
+                i.branchTarget == filtered->copy.restore_pc &&
+                inputs.issued == inputs.retired &&
+                std::ranges::all_of(inputs.partial, [](unsigned n){ return !n; }));
+        const auto local = filtered->copy.pair;
+        pred.enter(pred.masks[local].bit,i.programCounter,i.branchTarget,local,inputs,require);
+    }
+
+    // The VCCZ decision precedes any scratch writes. Even an empty EXEC
+    // can reach these scalar instructions. Translate the fallthrough with
+    // its own definitions and let join() forget every written word. The
+    // independent local pair, including helper bits, still gates VGPRs.
+    void guarded(const Instruction& i, const PixelPredicates& pred, auto require) {
+        const auto& arm = pred.regions.back();
+        const auto source = filtered->source;
+        require(arm.condition == pred.masks[arm.restore].bit && pred.scc.empty());
+        if (i.op == O::SMovB32) {
+            // save() checks the pending word and invalidates the entire
+            // ballot. Its untouched high half remains opaque on both edges.
+            require(i.family == F::SOP1 && i.wordCount == 2 && i.sourceCount == 1 &&
+                    i.dataDwordCount == 1 && i.destination.kind == K::VccLo &&
+                    i.source0.kind == K::LiteralConstant && i.rawWords[0] == 0xbeea03ffu &&
+                    i.rawWords[1] == i.source0.value && (!arm.written[106] || filtered->literal_used));
+            filtered->literal_used = false;
+            return;
+        }
+        if (i.op == O::VReadlaneB32) {
+            // The source pair has served both intersections. Replace its
+            // low word only, using a fixed scalar spill in the same VGPR.
+            // The ordinary lane handler verifies the reaching key and
+            // pending writes. This transfer also ignores EXEC.
+            require(arm.written[106] && !arm.written[source] && i.destination.reg == source &&
+                    i.source0.kind == K::VectorRegister &&
+                    i.source0.reg == expanded.high/64 && i.source1.kind == K::IntegerInlineConstant &&
+                    i.source1.value < 64);
+            const auto key = i.source0.reg*64 + i.source1.value;
+            require(!contains(key));
+            check_read(i,key,require);
+            return;
+        }
+        require(i.destination.kind == K::VectorRegister && i.destination.reg != expanded.high/64);
+        const bool literal = i.family == F::VOP2 && i.wordCount == 2 &&
+            i.source0.kind == K::LiteralConstant && i.source1.kind == K::VectorRegister &&
+            (i.rawWords[0] & 511u) == 255u;
+        if (i.op == O::VSubF32 && literal) return;
+        // From here on, accept only full lane-local writes. The shared
+        // ALU handlers validate modifiers and read operands before put().
+        require(arm.written[106] && arm.written[source]);
+        const bool vectors = i.family == F::VOP2 && i.wordCount == 1 &&
+            i.source0.kind == K::VectorRegister && i.source1.kind == K::VectorRegister;
+        switch (i.op) {
+        case O::VSubF32: case O::VMulF32: require(vectors); return;
+        case O::VMinF32: require(literal || vectors); return;
+        case O::VMaxF32:
+            require(vectors || (i.family == F::VOP2 && i.wordCount == 1 &&
+                    i.source0.kind == K::IntegerInlineConstant && !i.source0.value &&
+                    i.source1.kind == K::VectorRegister));
+            return;
+        case O::VMadF32:
+            require(i.family == F::VOP3 && i.wordCount == 2 && !(i.rawWords[0] & 0xff00u) &&
+                    !(i.rawWords[1] >> 27) && i.source0.kind == K::VectorRegister &&
+                    i.source1.kind == K::VectorRegister && i.source2.kind == K::VectorRegister);
+            return;
+        case O::VMadmkF32:
+            require(i.family == F::VOP2 && i.wordCount == 2 && i.opcodeId == 0x20 &&
+                    i.source0.kind == K::VectorRegister && i.source1.kind == K::LiteralConstant &&
+                    i.source2.kind == K::VectorRegister);
+            return;
+        case O::VSqrtF32:
+            require(i.family == F::VOP1 && i.wordCount == 1 && i.source0.kind == K::VectorRegister);
+            return;
+        case O::VAddF32:
+            if (literal) return;
+            // One whole-DWORD SDWA use per local VCC_LO definition.
+            // Never reinterpret its stale partner as data or a predicate.
+            require(!filtered->literal_used && !pred.literals[106].empty() &&
+                    i.family == F::VOP2 && i.wordCount == 2 && (i.rawWords[0] & 511u) == 249u &&
+                    (i.rawWords[1] & ~0x10000000u) == 0x2686066au && i.source0.kind == K::VccLo &&
+                    i.source1.kind == K::VectorRegister && i.source1.absolute);
+            filtered->literal_used = true;
+            return;
+        default: require(false);
+        }
+    }
+
     // The lane handlers check the keys and pending writes. Keep the two
     // stores adjacent and the two reloads adjacent. Permit only operations
     // with known effects while the snapshot is live.
-    void check(const Instruction& i, const PixelPredicates& pred, auto require) {
+    void check(const Instruction& i, PixelPredicates& pred, auto require) {
         if (!live()) return;
+        const auto previous_orn = std::exchange(orn_pair,none);
+        const auto previous_vcc = std::exchange(vcc_pair,none);
         const auto& [high,low] = next();
+        if (pred.guarded()) {
+            require(filtered && filtered->intersected && pred.regions.size() == 1 &&
+                    pred.regions.back().restore == filtered->copy.pair &&
+                    pred.regions.back().target == filtered->copy.restore_pc);
+            if (i.programCounter != filtered->copy.restore_pc) {
+                guarded(i,pred,require);
+                return;
+            }
+        }
+        if (filtered) {
+            if (i.op == O::SAndB64 && i.destination.kind == K::ExecLo) return;
+            if (i.op == O::SCbranchVccz) return;
+            // The local restore can now narrow EXEC. Let the normal handler
+            // check its exact pair and EXECZ target, but elide its effect
+            // only if nothing can observe it before expanded EXEC returns.
+            require(i.op == O::SMovB64 && i.destination.kind == K::ExecLo &&
+                    i.source0.kind == K::ScalarRegister && i.source0.reg == filtered->copy.pair &&
+                    i.wordCount == 1 && i.rawWords[0] == (0xbefe0400u | filtered->copy.pair));
+            // The guarded path already owns the restore through its region.
+            if (!pred.guarded()) pred.copies.push_back(filtered->copy);
+            filtered.reset();
+            recovering = true;
+            return;
+        }
         if (low == none) {
             require(i.op == O::VWritelaneB32 && i.source0.kind == K::ExecLo);
             return;
         }
-        if (pair != none && !complete) {
+        // A filtered restore permits only the two fixed-lane reads (which
+        // ignore EXEC even when empty) and the exact expanded restore.
+        if ((recovering || pair != none) && !complete) {
+            const auto key = pair == none ? low : high;
             require(i.op == O::VReadlaneB32 && i.source0.kind == K::VectorRegister &&
                     i.source1.kind == K::IntegerInlineConstant &&
-                    i.source0.reg == high/64 && i.source1.value == high%64);
+                    i.source0.reg == key/64 && i.source1.value == key%64);
             return;
         }
+        if (recovering) require(i.op == O::SMovB64 && i.destination.kind == K::ExecLo);
         switch (i.op) {
         case O::SMovB64:
+            if (i.destination.kind == K::VccLo) {
+                // Only the adjacent OR-NOT owns this pair. Its ordinary
+                // write checked both words and retained no wave decision.
+                // The shared move transfers that lane bit and checks both
+                // VCC writes without touching the EXEC copy stack.
+                require(previous_orn != none && i.source0.kind == K::ScalarRegister &&
+                        i.source0.reg == previous_orn && i.wordCount == 1 &&
+                        i.sourceCount == 1 && i.dataDwordCount == 2 &&
+                        i.rawWords[0] == (0xbeea0400u | previous_orn));
+                const auto mask = pred.mask(i.source0,require);
+                require(!mask.uniform && mask.bit == pred.masks[106].bit && pred.scc.empty());
+                vcc_pair = previous_orn;
+                return;
+            }
             // The normal local-copy handler verifies the exact encoding,
             // source pair and any EXECZ target before popping the copy.
             require(i.destination.kind == K::ExecLo && pred.local_copy());
@@ -106,12 +275,44 @@ struct PixelWqmSpill {
                 expanded = {};
                 pair = none;
                 complete = false;
+                recovering = false;
             }
             return;
         case O::SCbranchExecz:
             // Only the existing proven nonempty fallthrough is compatible.
             require(!complete && pred.local_copy());
             return;
+        case O::SOrn2B64:
+            // Only displace() proves both disjoint wave64 snapshots. Stop
+            // admitting OR-NOT as soon as either reload starts. EXEC has
+            // not changed, so the shared VCC | ~EXEC handler can use the
+            // reaching lane predicate, check both SGPR writes and clear SCC.
+            require(original.low != none && expanded.low != none && pair == none &&
+                    i.destination.kind == K::ScalarRegister && pred.pair(i.destination) &&
+                    i.rawWords[0] == (0x8b807e6au | (i.destination.reg << 16)));
+            orn_pair = i.destination.reg;
+            return;
+        case O::SAndB64: {
+            // Consume just the intact local WQM copy, in place. Its bit
+            // is set on every represented lane. Neither spill is consumed.
+            require(previous_vcc != none && pred.copies.size() == 1 && pred.local_copy());
+            const auto local = pred.copies.back().pair;
+            require(i.wordCount == 1 && i.sourceCount == 2 && i.dataDwordCount == 2 &&
+                    i.destination.kind == K::ScalarRegister && pred.pair(i.destination) &&
+                    i.destination.reg == local &&
+                    i.source0.kind == K::ScalarRegister && i.source0.reg == local &&
+                    i.source1.kind == K::ScalarRegister && i.source1.reg == previous_vcc &&
+                    i.rawWords[0] == (0x87800000u | (local << 16) | (previous_vcc << 8) | local));
+            const auto mask = pred.mask(i.source1,require);
+            require(local != previous_vcc && pred.masks[local].bit.empty() &&
+                    !mask.uniform && !pred.masks[106].uniform && mask.bit == pred.masks[106].bit);
+            // The ordinary AND snapshots both operands, checks both writes
+            // and clears SCC. Keep the restore obligation separately.
+            filtered = Filter{pred.copies.back(),previous_vcc};
+            pred.copies.pop_back();
+            pred.masks[local] = {"true",false};
+            return;
+        }
         case O::VReadlaneB32: case O::VWritelaneB32:
         case O::SNop: case O::SWaitcnt: case O::SMovB32:
         case O::SCmpLtI32: case O::SCselectB64:
