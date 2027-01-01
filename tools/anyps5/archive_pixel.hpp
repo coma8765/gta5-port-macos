@@ -33,6 +33,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     ScalarMemory sm(0);
     ProgramAdd relocation;
     PixelPredicates pred;
+    PixelReadChoice choices;
     // Defer binding until VCCZ actually consumes this definition. SGPRs
     // can be recycled in between, so retain their compare-time provenance.
     struct UniformCompare {
@@ -130,6 +131,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         if (pc < skip_until) {
             pc += 4*i.wordCount;
             continue;
+        }
+        // Until the common drain only independent mask writes and
+        // another checked choice may intervene. No arm can bypass it.
+        if (!choices.waiting.empty() && i.op != O::SWaitcnt && i.op != O::SCbranchVccz) {
+            require((i.op == O::SAndB64 || i.op == O::VCmpLtF32) && pred.pair(i.destination));
+            for (const auto& word : choices.waiting) require((word.dst & ~1u) != physical(i.destination));
         }
         if (joined_restore && pc == joined_restore) {
             joined_restore = 0; // Already selected the live VGPRs at the common suffix.
@@ -723,13 +730,23 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             // A unique emitted bit identifies the reaching VCC writer.
             // Both ends must be on the nonempty entry path (or its WQM
             // expansion). A selected scalar edge changes no EXEC bits.
-            if (i.op == O::SCbranchVccz && comparison && condition == comparison->bit &&
+            if (choices.waiting.empty() && i.op == O::SCbranchVccz && comparison &&
+                condition == comparison->bit &&
                 !pred.guarded() && !loop && !outer && !coverage.empty) {
                 const bool any = comparison->source.specialize_compare_f32(
                     comparison->op,comparison->reg,result.reads,request.users,request.memory);
                 if (!any) skip_until = i.branchTarget;
                 break;
             }
+            if (i.op == O::SCbranchVccz && i.wordCount == 1 && i.branchTarget == pc+16 &&
+                !pred.guarded() && !loop && !outer && !coverage.empty && !wqm &&
+                pred.copies.empty() &&
+                condition != "true" && condition != "false" &&
+                choices.select(program,pc,condition,pred,sm,result,body,require)) {
+                skip_until = pc+24;
+                break;
+            }
+            require(choices.waiting.empty());
             if (i.op == O::SCbranchVccnz || i.op == O::SCbranchScc1) condition = pred.invert(condition);
             pred.enter(condition,pc,i.branchTarget,pred.none,inputs,require);
             if (pred.activity() == PixelPredicates::Activity::inactive) skip_until = i.branchTarget;
@@ -775,6 +792,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             if (pixel_scalar_read(i,pred,sm,result,args,require)) pending = true;
             break;
         case O::SWaitcnt:
+            if (!choices.waiting.empty() && !(i.rawWords[0] & 0x3f00u)) {
+                for (const auto& word : choices.waiting) literals[word.dst] = word.name;
+                choices.waiting.clear();
+            }
             if (pending && !(i.rawWords[0] & 0x3f00u)) { // lgkmcnt(0)
                 if (pred.activity() != PixelPredicates::Activity::active) {
                     // Only a verified EXEC complement can supply the other
@@ -1278,6 +1299,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         throw std::runtime_error("unsupported pixel scalar dataflow at byte " + std::to_string(pc) +
                                  " (RDNA op " + std::to_string(opcode) + ")");
     }
+    require(choices.waiting.empty());
+    choices.validate(result,require);
     require(ended && !loop && !outer && !pred.guarded() && entry_spill.high == entry_spill.none);
     result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (pred.compare_float) result.source += Compare::float_msl;
