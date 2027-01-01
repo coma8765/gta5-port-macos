@@ -2267,6 +2267,52 @@ int main() try {
             table[3+choice] = 0x14204;
             invalid();
         }
+        // Snapshot PARAM1 before using the selected mask to overwrite Y.
+        constexpr Word exp_wait = 0xbf8cff0f;
+        for (bool drain : {false,true}) for (Word input : {0u,0x80000000u}) {
+            auto scheduled = program;
+            scheduled.insert(scheduled.begin()+31,{init_lo,input,equal_lo});
+            if (drain) scheduled.insert(scheduled.begin()+34,exp_wait);
+            const unsigned read_index = 34 + drain;
+            scheduled.insert(scheduled.begin()+read_index+2,exec4);
+            scheduled.insert(scheduled.end()-1,{choose9,args4,0xf8000223,0x0709});
+            const auto result = decode(scheduled);
+            const auto& text = result.source;
+            const auto word = "word" + std::to_string(4*read_index);
+            const auto& view = result.buffers.at(0);
+            if (result.buffers.size() != 1 || view.descriptor != req.descriptor ||
+                view.base_offset != req.base_offset || view.formatted_words != width ||
+                !text.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+                !text.contains("float4(as_type<float>(r5), as_type<float>(r3), 0.0f, 0.0f), "
+                               "float4(as_type<float>(" + word + "_0), as_type<float>(" + word + "_1)") ||
+                !text.contains("float4(as_type<float>(r11), as_type<float>(r3)"))
+                throw std::runtime_error("scheduled select changed descriptor or exports");
+
+            // Evaluate the emitted condition independently. Only active
+            // invocations choose X on equality, otherwise they keep id.
+            unsigned lhs, rhs;
+            const auto at = text.find("uint r8 = ");
+            if (at == std::string::npos ||
+                std::sscanf(text.c_str()+at,"uint r8 = %uu | %uu;", &lhs,&rhs) != 2 ||
+                !text.contains("r11 = (0u == r8) ? " + word + "_0 : id;") ||
+                (lhs | rhs) != input || ((lhs | rhs) == 0 ? data[32] : 1u) != (input ? 1u : 13u))
+                throw std::runtime_error("wrong scheduled EXEC choice");
+
+            auto stale = scheduled;
+            stale.insert(stale.begin()+read_index,0x88068080); // clobber SCC only, keep VCC
+            reject_at(stale,read_index+3);
+            reject(scheduled,read_index+2,1); // EXEC high alone
+            reject(scheduled,read_index+2,1u << 16); // unaligned pair
+            reject(scheduled,read_index+2,1u << 8); // nonzero alternative
+            reject(scheduled,read_index+1,(18u ^ 7u) << 24); // undefined offset
+            reject(scheduled,read_index+5,1); // VM still pending
+            auto early = scheduled;
+            early[read_index+5] = exp_wait;
+            reject_at(early,read_index+6); // export wait cannot retire VMEM
+            auto pending = scheduled;
+            pending.insert(pending.begin()+31,{0xf4040104,offset});
+            reject_at(pending,read_index+4); // s4:5 still outstanding
+        }
         reject(program,25,1u << 8); // pending scalar table
         reject(program,31,0x1000); // additional vector offset
         reject(program,32,(18u ^ 7u) << 24); // undefined offset

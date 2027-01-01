@@ -1710,7 +1710,12 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         if (!spills.empty()) check(vgpr[scratch].empty() && !vm.pending[scratch] && phase == body);
         // A descriptor select can be scheduled after independent vector
         // work. These instructions preserve SCC and both scalar operands.
-        const bool preserves_comparison = i.op == SNop || neg_mac ||
+        // After POS0 the export-only wait leaves both memory queues
+        // untouched. A validated indexed XY read writes only VGPRs.
+        const bool parameter_gap = parameters &&
+            ((i.op == SWaitcnt && i.rawWords[0] == 0xbf8cff0fu) ||
+             (i.family == F::MUBUF && i.op == BufferLoadFormatXy && i.source2.kind == K::ScalarRegister));
+        const bool preserves_comparison = parameter_gap || i.op == SNop || neg_mac ||
             (i.family == F::VOP1 && (i.op == VCvtF32U32 || i.op == VCvtF32I32 ||
                                      i.op == VRcpF32 || i.op == VMovB32)) ||
             (i.family == F::VOP2 && (i.op == VMulF32 || i.op == VAddF32 || i.op == VSubF32 ||
