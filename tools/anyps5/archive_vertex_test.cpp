@@ -2,6 +2,8 @@
 #include "archive_pixel.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdio>
 #include <iostream>
 #include <string_view>
@@ -424,6 +426,38 @@ int main() try {
     reject_at(guarded({add_shift,inputs_hi}),14);
     reject_at(guarded({0xbeeb0381,0x7d840a83,add_shift,inputs_hi}),16);
     reject_at(guarded({0xbe840381,load,offset,add_shift,inputs_hi ^ 107u ^ 4u}),17);
+    constexpr Word floor5 = 0x7e0a4800; // v_floor_f32 v5, src
+    struct FloorCase { Word bits, expected; };
+    for (FloorCase t : {FloorCase{0,0}, {0x80000000,0x80000000},
+                        {0x3fc00000,0x3f800000}, {0xbfc00000,0xc0000000},
+                        {0xbe800000,0xbf800000}, {0x7f7fffff,0x7f7fffff},
+                        {0x7f800000,0x7f800000}, {0xff800000,0xff800000},
+                        {0x7fc01234,0x7fc00000}}) {
+        for (Word reg : {20u,106u,107u}) {
+            const auto text = translate(guarded({0xbe8003ff | (reg << 16),t.bits,floor5 | reg}));
+            const auto pos = text.find("uint r0 = ");
+            unsigned bits;
+            int end = 0;
+            if (pos == std::string::npos ||
+                std::sscanf(text.c_str()+pos,"uint r0 = as_type<uint>(floor(as_type<float>(%uu)));%n",
+                            &bits,&end) != 1 || !end || bits != t.bits)
+                throw std::runtime_error("incorrect floor operand");
+            const float result = std::floor(std::bit_cast<float>(bits));
+            if (std::isnan(std::bit_cast<float>(t.expected)) ? !std::isnan(result) :
+                std::bit_cast<Word>(result) != t.expected)
+                throw std::runtime_error("incorrect binary32 floor");
+        }
+    }
+    const auto overlap = translate(guarded({floor5 | 261}));
+    if (!overlap.contains("uint r0 = as_type<uint>(floor(as_type<float>(id)));") ||
+        !overlap.contains("7u & r0")) throw std::runtime_error("floor lost vector overlap");
+    reject_at(guarded({floor5 | 107}),14);
+    reject_at(guarded({0xbeeb0381,0x7d840a83,floor5 | 107}),16);
+    reject_at(guarded({0xbe840381,load,offset,floor5 | 4}),17);
+    reject_at(guarded({floor5 | 300}),14);
+    reject_at(guarded({floor5 | 129}),14);
+    reject(guarded({floor5 | 249,0x00260605}),14,0); // SDWA ABS
+    reject(guarded({floor5 | 249,0x00160605}),14,0); // SDWA NEG
     // Compare a complete VCC high word, then reuse it before the SCC branch.
     constexpr Word scalar_gt = 0xbf08806b, mov_id = 0x7e0a0308;
     for (Word value : {0u,1u,0x7fffffffu,0x80000000u,~0u}) {
