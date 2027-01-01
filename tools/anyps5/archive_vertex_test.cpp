@@ -1670,6 +1670,45 @@ int main() try {
     reject_at(guarded({add_shift,inputs_hi}),14);
     reject_at(guarded({0xbeeb0381,0x7d840a83,add_shift,inputs_hi}),16);
     reject_at(guarded({0xbe840381,load,offset,add_shift,inputs_hi ^ 107u ^ 4u}),17);
+    {
+        // v5 = ((v5 * v8) + v10) * 2, with a rounded binary32 product.
+        constexpr Word mad5 = 0xd5410005, args = 261u | (264u << 9) | (266u << 18) | (1u << 27);
+        auto scaled = [&](float x, float y, float z, float expected) {
+            const auto src = translate(guarded({0x7e0a02ff,std::bit_cast<Word>(x),
+                                                0x7e1002ff,std::bit_cast<Word>(y),
+                                                0x7e1402ff,std::bit_cast<Word>(z),mad5,args}));
+            if (!src.contains("#pragma clang fp contract(off)") ||
+                !src.contains("float p3 = as_type<float>(r0) * as_type<float>(r1);") ||
+                !src.contains("r3 = as_type<uint>((p3 + as_type<float>(r2)) * 2.0f);") ||
+                !src.contains("7u & r3"))
+                throw std::runtime_error("incorrect scaled MAD order or overlap");
+            volatile float product = x * y;
+            const float sum = product + z;
+            if (std::ldexp(sum,1) != expected)
+                throw std::runtime_error("incorrect scaled MAD result");
+        };
+        // Fusing the first case gives 2^-45. Scaling the product early overflows in the second.
+        scaled(-0x1.000002p0f,0x1.fffffcp-1f,1.0f,0.0f);
+        scaled(0x1.fffffep127f,1.0f,-0x1.fffffep126f,0x1.fffffep127f);
+
+        constexpr Word mad9 = 0xd5410009, init10 = 0x7e1402f2;
+        const auto code = guarded({init10,mad9,args});
+        (void)translate(code);
+        for (unsigned bit = 8; bit < 16; ++bit) reject(code,15,1u << bit);
+        for (unsigned bit = 28; bit < 32; ++bit) reject(code,16,1u << bit);
+        reject(code,16,3u << 27); // scale by four
+        reject(code,15,mad9 ^ 0xd54b0009u); // scaled FMA
+        for (unsigned shift : {0u,9u,18u}) {
+            const Word input = (args >> shift) & 511u;
+            reject_at(guarded({0xbe940381,init10,mad9,args ^ ((input ^ 20u) << shift)}),16); // ready s20
+            reject(code,16,(input ^ 242u) << shift); // ready inline 1
+            reject(code,16,(input ^ 286u) << shift); // undefined v30
+            // Overwrite each defined input with a load. Only the wait makes it readable.
+            const Word load_args = 0x80030005u | ((input & 255u) << 8);
+            (void)translate(guarded({init10,0xe0002000,load_args,0xbf8c3f70,mad9,args}));
+            reject_at(guarded({init10,0xe0002000,load_args,mad9,args,0xbf8c3f70}),17);
+        }
+    }
     constexpr Word mac5 = 0xd51f0005, fmac5 = 0xd52b0005, vectors = 261u | (264u << 9);
     for (Word neg : {1u << 29,1u << 30}) {
         const std::string x = neg == (1u << 29) ? "-as_type<float>(id)" : "as_type<float>(id)";

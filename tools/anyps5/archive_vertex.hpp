@@ -402,6 +402,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         }
         const auto &a = i.source0, &b = i.source1, &c = i.source2, &d = i.destination;
         const bool mad = i.family == F::VOP3 && (i.op == VMadF32 || i.op == VFmaF32);
+        // Native three-VGPR MAD with only the post-add x2 modifier.
+        const bool scaled_mad = mad && i.op == VMadF32 && i.wordCount == 2 && i.sourceCount == 3 &&
+                                a.kind == K::VectorRegister && b.kind == K::VectorRegister &&
+                                c.kind == K::VectorRegister && d.omod == 1 &&
+                                (i.rawWords[0] & 0xffffff00u) == 0xd5410000u &&
+                                (i.rawWords[1] >> 27) == 1u;
         const bool neg_mac = i.family == F::VOP3 && i.op == VMacF32;
         if (neg_mac) {
             // The decoder takes the accumulator from VDST and ignores the SRC2 field.
@@ -435,7 +441,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             check((!x.absolute || (!dest && (fp || rcp_abs || (src0 && (abs_gt || abs_lt))))) &&
                   (!x.negate || (!dest && (fp || move || neg_add || neg_mac || (src0 && neg_exp)))) &&
                   !x.negateHi && (!x.clamp || (dest && (fp || clamp_max))) &&
-                  (!x.omod || (dest && (scaled_add || (fp_sdwa && x.omod <= 3)))) &&
+                  (!x.omod || (dest && (scaled_add || scaled_mad || (fp_sdwa && x.omod <= 3)))) &&
                   !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext &&
                   (x.sdwaSel == 6 || (src0 && move && x.sdwaSel < 6)));
         };
@@ -482,7 +488,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const auto reserved = pair_out ? 0x8000u : mad ? 0x7800u :
                                   extrema ? 0xf800u : select ? 0xfc00u : 0xff00u;
             const auto modifiers = mad ? 0x18000000u : select || neg_mac ? 0x98000000u : 0xf8000000u;
-            check(!(i.rawWords[0] & reserved) && !(i.rawWords[1] & modifiers));
+            check(!(i.rawWords[0] & reserved) && (scaled_mad || !(i.rawWords[1] & modifiers)));
         }
         if (partition && pc == partition->complement) {
             auto& g = guards.back();
@@ -1596,7 +1602,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 if (i.op == VFmaF32 || (!mad && (i.opcodeId & 255u) >= 0x2b))
                     expr = float_result(d,"fma(" + x + ", " + y + ", " + z + ")");
                 else {
-                    separate_mac |= neg_mac;
+                    separate_mac |= neg_mac || scaled_mad;
                     auto product = "p" + std::to_string(serial);
                     msl += "    float " + product + " = " + x + " * " + y + ";\n";
                     expr = float_result(d,product + " + " + z);
