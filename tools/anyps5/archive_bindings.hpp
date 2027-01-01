@@ -489,6 +489,44 @@ inline uint32_t resolve_word(const ScalarOffset& expr, std::span<const Read> rea
     return expr.resolve(user,sources);
 }
 
+// A direct scalar pair can share its Metal slot with longer prefixes.
+// Keep the logical request index and the complete descriptor. The bound
+// word is always the high DWORD, independent of the uploaded prefix size.
+struct ScalarFloatSource {
+    unsigned load, root, slot, offset, bits, mode;
+    std::array<uint32_t,4> view;
+    bool operator==(const ScalarFloatSource&) const = default;
+
+    static bool direct_pair(const Read& r) {
+        return r.prefix() && r.parent == -1 && !r.parent_word && !r.program && r.bytes == 8 &&
+               !r.predicate && !r.expected_zero_f32 && !(r.offset & 3);
+    }
+    static bool supported(std::optional<unsigned> mode) {
+        return mode && *mode <= 255 && !(*mode & 3u); // binary32 round-to-nearest
+    }
+
+    // Check identity before following changed pointers or touching a
+    // resource from the previously selected path.
+    void validate(std::span<const Read> reads, std::span<const uint32_t> users,
+                  std::optional<unsigned> current) const {
+        using ps5::gpu::Error;
+        if (!supported(current) || *current != mode)
+            throw Error{"invalid_loop_float_mode",load};
+        if (load >= reads.size() || !direct_pair(reads[load]) ||
+            reads[load].sgpr != root || reads[load].slot != slot || reads[load].offset != offset)
+            throw Error{"invalid_loop_scalar_request",load};
+        if (root > 28 || root+4 > users.size() || !std::ranges::equal(view,users.subspan(root,4)))
+            throw Error{"stale_loop_descriptor",load};
+    }
+
+    void verify_word(std::span<const Read> reads, std::span<const Bound> buffers,
+                     std::span<const uint32_t> users) const {
+        const ScalarOffset high{{{ScalarOffset::loaded,load,1}}};
+        if (resolve_word(high,reads,buffers,users) != bits)
+            throw ps5::gpu::Error{"stale_loop_scalar",load};
+    }
+};
+
 inline bool ScalarMemory::specialize_compare_f32(ScalarCompare op, unsigned reg,
         std::span<Read> reads, std::span<const uint32_t> users,
         std::span<const ps5::gpu::Snapshot> memory) const {

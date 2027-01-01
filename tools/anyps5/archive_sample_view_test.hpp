@@ -16,6 +16,133 @@ inline void check_pixel_bindings() {
         throw std::runtime_error("accepted invalid archive pixel binding");
     };
 
+    // Both DIM values can reach the same decoder dimension. Change only
+    // the descriptor to distinguish six array slices from one square cube.
+    {
+        constexpr Address address = 0x1000;
+        std::array<uint8_t,6*512> storage{};
+        storage[256] = 11;
+        storage[4*512+4] = 22;
+        storage[5*512+256+4] = 33;
+        storage[5*512+4] = 44;
+        std::array snapshots{Snapshot{address, storage}};
+        std::array<Word,8> image{0x10, 0x43800000, 0x80004000, 0xd0000fac, 5};
+        std::array<Word,4> sampler{0x92, 0, 0, 0};
+        std::array<Word,2> instruction{0xf09c0f18, 0x00400000};
+        std::array<float,4> args{1.75f, 1.25f, 5.f, 0.f};
+        unsigned count = 3;
+        bool wqm = false;
+        auto read = [&] {
+            return resolve_layered_texel(instruction, wqm, std::span(args).first(count),
+                                         image, sampler, snapshots);
+        };
+        const auto array = read();
+        check(array.kind == LayeredKind::array2d && array.layer == 5 && array.rgba[0] == 33);
+        image[3] = 0xb0000fac;
+        const auto face = read();
+        check(face.kind == LayeredKind::cube && face.layer == 5 && face.rgba[0] == 44);
+        args = {1.25f, 1.75f, 0.f};
+        check(read().rgba[0] == 11);
+        for (float index : {-1.f, 0.5f, 6.f, 7.f, 8.f, INFINITY, NAN}) {
+            args[2] = index;
+            reject("unsupported_layered_coordinate", read);
+        }
+        args = {NAN, 1.75f, 0.f};
+        reject("unsupported_layered_coordinate", read);
+        args[0] = 1.25f;
+        image[2] = 0x80000000;
+        reject("unsupported_layered_extent", read); // non-square
+        image[2] = 0x80004000;
+        for (Word extent : {0u, 4u, 6u, 0x10006u}) {
+            image[4] = extent;
+            reject("unsupported_layered_extent", read);
+        }
+        for (Word view : {0u, 0x90000facu, 0xa0000facu, 0xd0100facu, 0xd0010facu}) {
+            image[3] = view;
+            reject("unsupported_layered_binding", read);
+        }
+        image[3] = 0xd0000fac;
+        image[4] = 0x50004;
+        reject("unsupported_layered_extent", read);
+        image[4] = 0x30004;
+        args = {0.75f, 0.25f, 1.f, 0.f};
+        instruction[0] = 0xf0900f28; // explicit LOD after the relative slice
+        reject("unsupported_layered_sample", read);
+        count = 4;
+        sampler = {0x92, 0x00fff000, 0x05000000, 0};
+        check(read().layer == 4 && read().rgba[0] == 22);
+        args[2] = 2.f;
+        reject("unsupported_layered_coordinate", read);
+        args[2] = 1.f;
+        args[3] = 1.f;
+        reject("unsupported_layered_sample", read);
+        args[3] = 0.f;
+        instruction[0] = 0xf0800f28;
+        reject("unsupported_layered_sample", read);
+        count = 3;
+        reject("unsupported_layered_sample", read); // implicit without whole-quad mode
+        wqm = true;
+        check(read().rgba[0] == 22);
+        for (Word op : {0xf09c0f08u, 0xf09c0f10u, 0xf0940f28u, 0xf09c0f2au}) {
+            instruction[0] = op; // 2D, volume, bias, NSA
+            reject("unsupported_layered_sample", read);
+        }
+        instruction[0] = 0xf09c0f28;
+        instruction[1] = 0x00200000; // sampler aliases the second half of T#
+        reject("unsupported_layered_descriptors", read);
+        instruction[1] = 24u << 16; // T# s96..103, S# s0..3
+        check(read().rgba[0] == 22);
+        instruction[1] = 25u << 16;
+        reject("unsupported_layered_descriptors", read);
+        instruction[1] = 26u << 21; // S# s104..107 straddles VCC
+        reject("unsupported_layered_descriptors", read);
+        instruction[1] = (25u << 21) | (252u << 8);
+        check(read().rgba[0] == 22); // four results through v255
+        instruction[1] += 1u << 8;
+        reject("unsupported_layered_sample", read);
+        instruction = {0xf09c0828, (25u << 21) | (255u << 8)};
+        check(read().rgba[0] == 22); // alpha alone occupies one VGPR
+        instruction[0] = 0xf09c0928;
+        reject("unsupported_layered_sample", read);
+
+        // Direct image and a sampler loaded from a user pointer into s100..103.
+        instruction = {0xf09c0f28, 25u << 21};
+        ScalarMemory sm(0);
+        std::vector<Read> reads;
+        std::string bindings;
+        sm.load(reads, bindings, false, 8, 100, 4, 0);
+        std::array<Word,10> users{};
+        std::ranges::copy(image, users.begin());
+        users[8] = 0x2000;
+        std::array<uint8_t,16> state{};
+        std::memcpy(state.data(), sampler.data(), state.size());
+        const std::array draw{snapshots[0], Snapshot{users[8], state}};
+        auto preflight = [&] {
+            return preflight_layered_texel(instruction, wqm, std::span(args).first(count),
+                                            sm, reads, users, draw);
+        };
+        try {
+            preflight();
+            throw std::runtime_error("accepted pending sampler load");
+        } catch (const ScalarMemory::DataflowError&) {}
+        sm.wait();
+        check(preflight().rgba.data() == read().rgba.data());
+        state[0] = 0;
+        reject("unsupported_sampler", preflight);
+        instruction[1] = 0x00400000;
+        reject("unsupported_layered_binding", [&] {
+            resolve_layered_texel(instruction, wqm, std::span(args).first(3), {}, sampler, snapshots);
+        });
+        sampler[2] |= 1u << 20;
+        reject("unsupported_sampler", read);
+        reject("unsupported_sampler", [&] {
+            resolve_layered_texel(instruction, wqm, std::span(args).first(3), image, {}, snapshots);
+        });
+        sampler[2] = 0x05000000;
+        snapshots[0].data = std::span(storage).first(5*512-1);
+        reject("missing_range", read); // include final padding even for an earlier texel
+    }
+
     // 2x2x2 with a different RGBA8 texel at (1,1) in each padded plane.
     constexpr Address base = 0x120000001000;
     std::array<uint8_t,1024> bytes{};
