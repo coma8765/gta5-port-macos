@@ -36,7 +36,7 @@ add_executable(shader_probe probe.cpp "${CMAKE_CURRENT_BINARY_DIR}/names.hpp")
 target_include_directories(shader_probe PRIVATE "${direct}" "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include" "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(shader_probe PRIVATE frontend ZLIB::ZLIB)
 # Read embedded programs through the project content and module readers.
-target_sources(shader_probe PRIVATE embedded.cpp
+target_sources(shader_probe PRIVATE embedded.cpp indexed_plan.cpp
   "${EMULATOR_ROOT}/src/gpu/commands.cpp"
   "${EMULATOR_ROOT}/src/gpu/submission.cpp"
   "${EMULATOR_ROOT}/src/loader/module.cpp"

@@ -157,8 +157,10 @@ def fixtures(probe, tmp):
         analyze(kind+'-corrupt', '--snapshot', path, fails=True)
     # A generic release is valid outside an ordered barrier. Keep the
     # embedded registered program unchanged as we vary the command stream.
-    def submission(words, change=None, empty=False):
+    def submission(words, change=None, empty=False, live=False):
         data = snapshot(change)
+        if live:
+            struct.pack_into('<I', data, 8, 2)  # Simulate a queue capture for structural checks.
         struct.pack_into('<I', data, 40, len(words))
         data[44:48] = struct.pack(f'<{len(words)}I', *words)
         if empty:
@@ -190,6 +192,25 @@ def fixtures(probe, tmp):
         assert result['snapshot']['command_reduction'] == dict(status='blocked', reason=reason, word=at)
         assert result['snapshot']['request_shader_count'] == 1
 
+    # Use a live-origin fixture only to exercise the indexed planner. The
+    # shader registration alone cannot establish the program at either draw.
+    wait = [0xc0021018, 1, 0, 0]
+    flip = [0xc004105c, 1, 0, 1, 0, 0]
+    irq = [0xc0064900, 0x528, 0x42000000, 0x8000, 0, 0, 0, 0]
+    indexed = [0xc0042700, 3, 0x9000, 0, 3, 0]
+    prefix = [0xc0002f00, 1] + wait + [0xc0017a00, 0x20000243, 0x400] + indexed + indexed
+    result = analyze('indexed', '--snapshot', submission(prefix + flip + irq, live=True))['snapshot']
+    assert result['command_reduction'] == dict(status='blocked', reason='unsupported_operation', word=2)
+    assert result['indexed_display_plan'] == dict(status='planned', render_wait_word=2,
+                                                   effects=1, draw_words=[9, 15]), result
+    for tag, words in [('no-flip', prefix + irq), ('bad-pair', prefix + [flip[0], 2] + flip[2:] + irq),
+                       ('bad-end', prefix + flip + irq[:-1] + [1]),
+                       ('bad-irq', prefix + flip + irq[:-1]), ('no-terminal', prefix + flip)]:
+        result = analyze(tag, '--snapshot', submission(words, live=True))['snapshot']
+        assert result['indexed_display_plan']['status'] == 'rejected', result
+        assert result['request_shader_count'] == 1
+    result = analyze('ordinary', '--snapshot', submission([0xc0017600, 0, wait[0]] + draw, live=True))['snapshot']
+    assert 'indexed_display_plan' not in result and result['command_reduction']['draws'] == 1
     for tag, words, options, expected in [
             ('empty', missing, {'empty': True}, 'resources=0 registrations=0 blocked=missing_range word=0'),
             ('invalid', release + draw, {'change': 16}, 'resources=2 registrations=0 reduced_draws=1')]:
