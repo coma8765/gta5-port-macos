@@ -120,6 +120,30 @@ def run(probe):
           contains=['attr1'])
     pixel('split-pair', [0xBEFC0300, *arm[1:], 0xC8140500, restore(12), 0xC8150501], 'VInterpP2F32')
 
+    # An inner drain on both alternatives can supply a consumer after
+    # a join. A local drain cannot free words on the other path.
+    def arms(a, b, pair=12):
+        return [save(pair, VCC), 0xBF880000 | len(a), *a, sop2(21, 126, pair, 126),
+                0xBF880000 | len(b), *b, restore(pair)]
+    left, right, consume = [LOAD_WAIT, 0x7E0E0204], [LOAD_WAIT], 0x7E000204
+    prefix = [*read, varying]
+    pixel('split-wait', [*prefix, *arms(left, right), consume])
+    pixel('split-conflict', [*prefix, *arms(left, [0x7E000280]), consume], 'VMovB32')
+    pixel('split-before', [*prefix, *arms(left, [consume, LOAD_WAIT]), consume], 'VMovB32')
+    pixel('split-later', [*prefix, *arms(left, [0x7E000280]), LOAD_WAIT, consume])
+    pixel('split-clobber', [*prefix, *arms([LOAD_WAIT, mov(4, 128)], right), consume], 'SAndn2B64')
+    pixel('split-nested', [*prefix, *arms(arms(left, right, 14), right), consume], 'SWaitcnt')
+    initial = [*coords, *sample, varying]
+    pixel('split-vm', [*initial, *arms([vm], [vm]), 0x7E000308])
+    pixel('split-vm-one', [*initial, *arms([vm], [LOAD_WAIT]), 0x7E000308], 'VMovB32')
+    pixel('split-vm-nested', [*initial, *arms(arms([vm], [vm], 14), [vm]), 0x7E000308])
+    pixel('split-vm-nested-skip', [*initial, *arms(arms([vm], [LOAD_WAIT], 14), [vm]),
+                                  0x7E000308], 'VMovB32')
+    pixel('split-vm-partial', [*coords, *sample, *image, varying, *arms([vm | 1], [vm]),
+                               0x7E000308, vm])
+    pixel('split-vm-latest', [*coords, *sample, *image, varying, *arms([vm], [vm | 1]),
+                              0x7E000309, vm], 'VMovB32')
+
     # Shared image binding with three coordinates, including NSA padding.
     xyz_regs = [0x7E080280, 0x7E0A0281, 0x7E0C0281]
     check(probe, 'volume', [*xyz_regs, 0xF0000510, 4, vm, 0xF800180F, 0x01000100, 0xBF810000],
@@ -207,6 +231,18 @@ def run(probe):
     pixel('max-undefined', [0x24000880], 'VMaxI32')
     pixel('and-or-pending', [*coords, *sample, *vop3(0xD7710000, 264, 128, 128)], 'VAndOrB32')
     pixel('shift-or-undefined', vop3(0xD76F0000), 'VLshlOrB32')
+    choose_bits = [0x7E0A02FF, 0x80000000, 0x7E1002FF, 0x7FC00001, compare(0xC2, 261, 8)]
+    for mods in (1, 2, 3):
+        words = vop3(0xD5010005, 261, 264, 106)
+        words[1] |= mods << 29
+        vertex('condition-neg', [*choose_bits, *words], contains=[
+               '(r0 ^ 0x80000000u)' if mods & 1 else ': r0;',
+               '(r1 ^ 0x80000000u)' if mods & 2 else '? r1 :'])
+    vertex('condition-abs', [*choose_bits, *vop3(0xD5010305, 261, 264, 106)],
+           contains=['r0 & 0x7fffffffu', 'r1 & 0x7fffffffu'])
+    vertex('condition-stale', [*choose_bits, mov(107,128), *vop3(0xD5010005, 261, 264, 106)], 'VCndmaskB32')
+    vertex('condition-pending', [*choose_bits, *xy, *vop3(0xD5010005, 261, 264, 106)], 'VCndmaskB32')
+    vertex('condition-reserved', vop3(0xD5010805, 261, 264, 106), decode_error='VOP3')
     vertex('reverse', [0x0A0A1105], contains=['as_type<float>(inst) - as_type<float>(id)'])
     vertex('madak', [0x420A1105, 0x3F800000], contains=['float p0 =', 'p0 + as_type<float>(1065353216u)'])
     vertex('fmaak', [0x5A0A1105, 0x3F800000], contains=['fma('])

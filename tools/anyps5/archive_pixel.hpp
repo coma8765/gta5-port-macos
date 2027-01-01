@@ -124,8 +124,6 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             }
             require(i.family != F::MUBUF && i.family != F::EXP &&
                     i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32 && i.op != O::SWqmB64);
-            if (i.op == O::SWaitcnt && pending && !(i.rawWords[0] & 0x3f00u))
-                require(pred.activity() == PixelPredicates::Activity::active);
         }
         if (!loop && !pred.guarded() && !joined_restore && inputs.issued == inputs.retired &&
             entry_spill.high == entry_spill.none && exec_spill.high == exec_spill.none) {
@@ -347,6 +345,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require(i.op == O::SAndn2B64 && pred.guarded() && pred.pair(i.source0) &&
                         physical(i.source0) == pred.regions.back().restore && i.source1.kind == K::ExecLo &&
                         (!pred.regions.back().target || pc == pred.regions.back().target));
+                auto& arm = pred.regions.back();
+                if (arm.first_wait.any()) {
+                    require((arm.first_wait & arm.written).none());
+                    sm.restore_pending(arm.first_wait);
+                    pending = true;
+                }
                 pred.alternate(pc,0,inputs,require);
                 pred.scc.clear();
                 break;
@@ -499,9 +503,21 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             if (pixel_scalar_read(i,pred,sm,result,args,require)) pending = true;
             break;
         case O::SWaitcnt:
-            // Scalar readiness is shared across paths. Only a guaranteed
-            // wait can discharge it. VM_CNT has its own skipped-path state.
-            if ((!pred.guarded() || pred.activity() == PixelPredicates::Activity::active) && !(i.rawWords[0] & 0x3f00u)) { // lgkmcnt(0)
+            if (pending && !(i.rawWords[0] & 0x3f00u)) { // lgkmcnt(0)
+                if (pred.activity() != PixelPredicates::Activity::active) {
+                    // Only a verified EXEC complement can supply the other
+                    // path. Re-arm the same pending words at S_ANDN2. They
+                    // stay pending past restore unless both arms wait.
+                    require(pred.regions.size() == 1);
+                    auto& arm = pred.regions.back();
+                    if (!arm.alternate) {
+                        const auto* next = FindInstructionAtProgramCounter(program,arm.target);
+                        require(arm.restore != pred.none && next && next->op == O::SAndn2B64 &&
+                                next->destination.kind == K::ExecLo);
+                        arm.first_wait = sm.pending_words();
+                        require(arm.first_wait.any());
+                    } else require(arm.first_wait.any());
+                }
                 sm.wait();
                 pending = false;
             }
