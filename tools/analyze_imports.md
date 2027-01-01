@@ -42,6 +42,56 @@ loader the parent directory and check which images it selects.
   reuses earlier labels. Conflicting names remain blank. Neither option can
   authorize a binding.
 
+## Compare import reports
+
+Keep a separate private baseline for each application and content version.
+Use the same source layout and lookup policy on both revisions. Compare
+two saved reports with Python alone, or inspect the application again
+against the earlier report.
+
+```sh
+python3 -B tools/analyze_imports.py /private/tmp/current/report.json \
+  --against /private/tmp/baseline/report.json --fail-on-regression \
+  --out /private/tmp/import-diff
+
+python3 -B tools/analyze_imports.py /path/to/app --build build-imports \
+  --against /private/tmp/baseline --fail-on-regression \
+  --out /private/tmp/checked
+```
+
+A report directory also works in place of either JSON file. Saved comparisons
+write `comparison.json` and `comparison.md`. A fresh scan includes the
+`comparison` object in `report.json` and a section in `report.md`.
+Follow the one-based `before` and `after` data rows in the named CSV,
+or subtract one to index the corresponding JSON array. Lookup rows refer
+to `lookup_evidence.events`. Differences omit application paths, names and
+raw event values. The full reports remain private.
+
+- Both inventories must be complete scoped reports. Shared title IDs and
+  application labels must agree and entry requests must overlap. With no
+  shared metadata, the complete set of entry requests must match. Older
+  reports with identical requests can be indistinguishable. Verify which
+  build produced each baseline.
+- Startup slots match on importer, dependency, module, library, NID,
+  kind, ABI, both version words, symbol index and eager or lazy timing.
+  Repeated slots count separately. A new deferred, rejected or unresolved
+  slot counts even if another gap closed. A working binding becoming
+  terminal, a provider contradicting the selected image or runtime, and
+  a qualified dependency becoming missing or unqualified also count.
+  A qualified replacement can change provider without losing coverage.
+  Inspect the current bundled provider decisions for rejection reasons.
+- Required calls match on importer, operation, module path and symbol.
+  A prior success with no known failure followed by a confirmed required
+  failure counts. Confirmed fallback is a change. Missing observations
+  and incomplete fallback evidence leave the outcome unknown. Static
+  plugin candidates and optional misses cannot establish failures.
+- Without `--fail-on-regression`, comparison is advisory. With it, new
+  regressions return **3** after writing the results. Otherwise the normal
+  status applies. A completed inspection returns **0** unless it has
+  required lookup failures, which still return **1** even if pre-existing.
+  Invalid or incompatible inputs and incomplete scans return **1**.
+  Using the strict flag without `--against` returns **2**.
+
 ## Compare one bounded session with static descriptors
 
 Use the [static Release build](../README.md#build-and-test) and its Python

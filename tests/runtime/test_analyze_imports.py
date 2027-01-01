@@ -178,6 +178,7 @@ def run(build, fixture, root):
         assert all(r["dependency"] == "libkernel.prx" and r["provider"] == r["status"] == "runtime" for r in slots)
         placement = mappings()
         if mode == "dependencies":
+            comparisons(root, linked, report, app)
             assert placement["admission"] == "no_static_blocker"
             for profile in ("default", "extended_mappings"):
                 layout = placement["mappings"][profile]
@@ -220,6 +221,122 @@ def run(build, fixture, root):
     with (root / "bundled-denied/plugin_plans.csv").open() as file:
         blocked = next(r for r in csv.DictReader(file) if r["plugin"] == plugin)
     assert blocked["decision"] == "blocked" and provider in blocked["first_blocker"], blocked
+
+
+def comparisons(root, linked, report, app):
+    from copy import deepcopy
+    from import_lookups import correlate
+
+    baseline = root / "dependencies-report"
+    strict = ["--against", baseline, "--fail-on-regression"]
+    same = report("same", *strict)["comparison"]
+    assert same["unchanged_gaps"] == 1 and not same["regressions"] and same["unavailable"]
+
+    inner = app / "Media/Modules/inner.prx"
+    data = inner.read_bytes()
+    inner.unlink()
+    missing = report("lost-guest", *strict, expected=3)["comparison"]
+    assert {r["reason"] for r in missing["regressions"]} == {"guest_to_missing", "guest_to_deferred"}
+    assert "guest_to_missing" in (root / "lost-guest/report.md").read_text()
+    inner.write_bytes(data)
+
+    def saved(name, current, expected=0, prior=linked, flags=("--fail-on-regression",)):
+        old, new, out = root / "old.json", root / "new.json", root / name
+        old.write_text(json.dumps(prior))
+        new.write_text(json.dumps(current))
+        result = subprocess.run([sys.executable, "-B", repo / "tools/analyze_imports.py",
+                                 new, "--against", old, "--out", out, *flags], capture_output=True, text=True)
+        assert result.returncode == expected, (name, result.stderr, result.stdout)
+        assert "private-name" not in result.stdout + result.stderr
+        if expected == 1 and not out.exists():
+            assert "Inspection failed" in result.stderr and "Traceback" not in result.stderr
+            return
+        diff = json.loads((out / "comparison.json").read_text())
+        assert json.loads(result.stdout) == diff and "private-name" not in (out / "comparison.md").read_text()
+        return diff
+
+    # Swap a gap between two importers of the same versioned resolver.
+    before = deepcopy(linked)
+    a, b = [r for r in before["imports"] if r["nid"] == "vNe1w4diLCs"]
+    a.update(status="deferred", provider="")
+    after = deepcopy(linked)
+    a, b = [r for r in after["imports"] if r["nid"] == "vNe1w4diLCs"]
+    b.update(status="deferred", provider="")
+    for r in after["imports"]:
+        r["function"] = "private-name"
+    after["imports"].reverse()
+    diff = saved("swap", after, 3, before)
+    assert [r["reason"] for r in diff["regressions"]] == ["runtime_to_deferred"]
+    assert saved("advisory", after, prior=before, flags=()) == diff
+    for field in [*audit.IDENTITY, "symbol_index", "timing"]:
+        other = deepcopy(after)
+        target = next(r for r in other["imports"] if r == b)
+        target[field] = {"kind": "data", "timing": "eager"}.get(field, target[field] + "2")
+        assert audit.compare(after, other)["regressions"][0]["reason"] == "new_to_deferred"
+
+    # A repeated relocation with the same index is still a separate slot.
+    repeated = deepcopy(linked)
+    repeated["imports"].append(dict(repeated["imports"][0]))
+    repeated["totals"]["import_slots"] += 1
+    lost = deepcopy(repeated)
+    lost["imports"][-1].update(status="unresolved", provider="")
+    assert saved("repeat", lost, 3, repeated)["regressions"][0]["reason"] == "runtime_to_unresolved"
+    reordered = deepcopy(lost)
+    reordered["imports"].reverse()
+    assert not saved("reordered", reordered, 0, lost)["regressions"]
+
+    changed = deepcopy(linked)
+    guest = next(r for r in changed["imports"] if r["status"] == "guest")
+    guest["provider"] = "private-name"
+    assert saved("wrong-provider", changed, 3)["regressions"][0]["reason"] == "guest_to_incompatible_provider"
+    guest.update(provider="runtime", status="runtime")
+    assert saved("compatible", changed)["changes"][0]["reason"] == "qualified_provider_change"
+    guest["status"] = "terminal"
+    assert saved("terminal", changed, 3)["regressions"][0]["reason"] == "guest_to_terminal"
+
+    invalid_slot = deepcopy(linked)
+    del invalid_slot["imports"][0]["abi"]
+    for i, invalid in enumerate([None, {}, invalid_slot, dict(linked, profile="other"), dict(linked, inventory_complete=False),
+                                 dict(linked, imports=[{}]), dict(linked, lookup_evidence={}),
+                                 json.loads((root / "agc-report/report.json").read_text())]):
+        assert saved("invalid-" + str(i), linked, 1, invalid) is None
+
+    other_title = dict(linked, title_id="different")
+    assert saved("unrelated", other_title, 1, dict(linked, title_id="original")) is None
+    bad = root / "private-name.json"
+    bad.write_text("{")
+    for flags, status in [(["--against", bad], 1), (["--fail-on-regression"], 2)]:
+        result = subprocess.run([sys.executable, "-B", repo / "tools/analyze_imports.py", baseline, *flags],
+                                capture_output=True, text=True)
+        assert result.returncode == status and "private-name" not in result.stderr
+
+    def evidence(ok, fallback=False, truncated=False, required=True, module="private-name.prx"):
+        policy = root / "policy.json"
+        log = root / "events.log"
+        rule = dict(importer="eboot.bin", module=module, symbol="private-name", required=required)
+        if fallback or truncated:
+            rule["fallback"] = ["other.prx"]
+        policy.write_text(json.dumps([rule]))
+        event = dict(importer="/app0/eboot.bin", module=module, symbol="private-name", op="resolve",
+                     seq=1, event=1, thread=1, offset=1, handle=1, outcome="ok" if ok else "missing",
+                     provider=module if ok else "", result=0 if ok else 2**31)
+        events = [event]
+        if fallback:
+            events.append(dict(event, seq=2, event=2, module="other.prx", provider="other.prx", outcome="ok", result=0))
+        if truncated:
+            events.append(dict(truncated=True))
+        log.write_text("".join("PLUGIN_LOOKUP " + json.dumps(e) + "\n" for e in events))
+        return dict(linked, lookup_evidence=correlate([], log, policy))
+
+    success = evidence(True)
+    failure = evidence(False)
+    assert saved("required", failure, 3, success)["regressions"][0]["reason"] == "required_lookup_failed"
+    assert not saved("existing", failure, 1, failure)["regressions"]
+    assert not saved("other-module", evidence(False, module="other.prx"), 1, success)["regressions"]
+    assert saved("fallback", evidence(False, fallback=True), 0, success)["changes"][0]["reason"] == "confirmed_fallback"
+    for i, unknown in enumerate([linked, evidence(False, required=False), evidence(False, truncated=True)]):
+        diff = saved("unknown-" + str(i), unknown, 0, success)
+        assert diff["unavailable"] and not diff["regressions"]
 
 
 def web_providers(app, report):
@@ -282,6 +399,14 @@ def web_providers(app, report):
     assert [(r["nid"], r["status"], r["provider"]) for r in selected["imports"] if r["importer"] == "eboot.bin"] == [
         (symbol, "guest", provider), (symbol, "guest", provider), (runtime, "runtime", "runtime")]
 
+    # The loader declines a version-incompatible replacement. The imports
+    # still request the original version, so both guest bindings are lost.
+    (app / provider).write_bytes(offer(version=0x102))
+    wrong = report("web-regression", "--against", app.parent / "web-selected/report.json",
+                   "--fail-on-regression", expected=3)
+    assert [r["reason"] for r in wrong["comparison"]["regressions"] if r["table"] == "imports"] == [
+        "guest_to_deferred", "guest_to_deferred"]
+    (app / provider).write_bytes(offer())
     (app / f"{web}.prx").write_bytes(offer())
     duplicate = report("web-duplicate", "--all")
     assert "ambiguous_dependency" in duplicate["blockers"]

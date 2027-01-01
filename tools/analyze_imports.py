@@ -5,7 +5,8 @@ From a configured macOS checkout with the ps5_import_probe target built:
     python3 tools/analyze_imports.py /path/to/app --all --out /path/to/new-report
 The loader needs the entire application layout, even when eboot.bin is passed.
 No downloads, game execution, game code generation or checkout edits.
-An exit code of 0 means inventory completed with no observed required lookup failure.
+With --against, the positional input can also be a saved report.json or report directory.
+Strict regressions return 3. Otherwise completed scans without required failures return 0.
 Inspect admission separately for startup status.
 The optional name files label NIDs and never supply provider decisions.
 """
@@ -21,12 +22,10 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-FIELDS = "importer dependency module library nid kind abi module_version library_version symbol_index timing status reason provider".split()
-IDENTITY = FIELDS[1:9]
-DEPS = "importer dependency resolution selected_image candidate_on_disk candidate_note".split()
+from import_comparison import DEPS, FIELDS, GAPS, IDENTITY, compare, read_report, comparison_lines
+
 BUNDLED = "root importer path decision reason imports eager".split()
 PLUGINS = "plugin decision blocker_count first_blocker".split()
-GAPS = {"deferred", "rejected", "unresolved"}
 
 
 def run(cmd, **kwargs):
@@ -425,6 +424,8 @@ def summary(report):
         "The emulator’s scoped session loader checked the application without running guest code.",
         "",
     ]
+    if "comparison" in report:
+        lines += comparison_lines(report["comparison"])
     if report.get("checkout"):
         lines += [
             f"Emulator checkout at `{report['checkout'][:12]}`. The admission decision comes from the scoped startup probe.",
@@ -627,9 +628,29 @@ def main():
     parser.add_argument(
         "--out", type=Path, default=Path("import-report"), help="A new directory for the report"
     )
+    parser.add_argument("--against", type=Path, help="Compare with a prior report.json or report directory")
+    parser.add_argument("--fail-on-regression", action="store_true", help="Return 3 for new regressions")
     args = parser.parse_args()
+    if args.fail_on_regression and not args.against:
+        parser.error("--fail-on-regression requires --against")
     os.umask(0o077)
-    source = args.application.expanduser().resolve(strict=True)
+    baseline = read_report(args.against) if args.against else None
+    source = args.application.expanduser()
+    if args.against and (source.suffix == ".json" or (source / "report.json").is_file()):
+        if any((args.all, args.trace, args.names, args.stubs, args.lookup_events, args.lookup_policy)):
+            parser.error("Scan options cannot be used with a saved report")
+        report = read_report(source)
+        result = compare(baseline, report)
+        output = args.out.expanduser()
+        output.mkdir(mode=0o700, parents=True, exist_ok=False)
+        data = json.dumps(result, indent=2)
+        (output / "comparison.json").write_text(data + "\n", encoding="utf-8")
+        (output / "comparison.md").write_text("\n".join(comparison_lines(result)), encoding="utf-8")
+        print(data)
+        if args.fail_on_regression and result["regressions"]:
+            return 3
+        return int(bool(report.get("lookup_evidence", {}).get("required_failures")))
+    source = source.resolve(strict=True)
     if source.is_file() and source.name == "eboot.bin":
         source = source.parent
     folders = [args.repo] if args.repo else [Path.cwd(), Path(__file__).resolve().parent.parent]
@@ -678,6 +699,8 @@ def main():
             meta_file = source / "sce_sys" / "param.json"
             if meta_file.is_file() and not meta_file.is_symlink() and meta_file.stat().st_size <= 1048576:
                 meta = json.loads(meta_file.read_text(encoding="utf-8-sig"))
+                if isinstance(meta, dict) and isinstance(meta.get("titleId"), str):
+                    report["title_id"] = meta["titleId"][:64]
                 strings = meta["localizedParameters"]
                 title = strings[strings["defaultLanguage"]]["titleName"]
                 if isinstance(title, str):
@@ -691,6 +714,8 @@ def main():
             report["checkout"] = run(["git", "-C", root, "rev-parse", "HEAD"]).strip()
         except (OSError, ValueError):
             pass
+    if args.against:
+        report["comparison"] = compare(baseline, report)
     export(report, output)
     print(
         json.dumps(
@@ -700,11 +725,13 @@ def main():
                 blockers=report["blockers"],
                 **report.get("totals", {}),
                 **({"required_lookup_failures": len(failures)} if args.lookup_events else {}),
-                **{k: report[k] for k in ("additional_totals", "scan_warnings") if k in report},
+                **{k: report[k] for k in ("additional_totals", "scan_warnings", "comparison") if k in report},
             ),
             indent=2,
         )
     )
+    if args.fail_on_regression and report["comparison"]["regressions"]:
+        return 3
     return 0 if report["inventory_complete"] and not report.get("scan_warnings") and not failures else 1
 
 

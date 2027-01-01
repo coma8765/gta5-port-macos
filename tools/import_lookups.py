@@ -16,13 +16,28 @@ def _decode(data):
         raise ValueError("Lookup JSON nesting too deep") from exc
 
 
-def _events(path):
-    prefix = b"PLUGIN_LOOKUP "
+def validate_event(item, sequence):
     outcomes = ("ok", "missing", "absent", "busy", "fault", "invalid", "exhausted", "ambiguous", "error")
     text = ("importer", "module", "symbol", "provider", "op", "outcome")
     numbers = {"seq": 4096, "event": 2**64 - 1, "thread": 2**32 - 1, "offset": 2**64 - 1,
                "handle": 2**32 - 1, "result": 2**32 - 1}
     fields = set(text) | numbers.keys()
+    if (
+        not isinstance(item, dict) or item.keys() != fields
+        or any(type(item[k]) is not int or not 0 <= item[k] <= limit for k, limit in numbers.items())
+        or any(not isinstance(item[k], str) or len(item[k]) > 1024 for k in text)
+        or item["seq"] != sequence
+        or item["op"] not in ("load", "resolve", "unload") or item["outcome"] not in outcomes
+        or (item["op"] != "resolve" and item["symbol"])
+        or (item["outcome"] == "ok") != (item["result"] < 2**31)
+        or (item["outcome"] == "ok" and (not item["module"] or item["provider"] != item["module"]))
+        or (item["outcome"] != "ok" and item["provider"])
+    ):
+        raise ValueError(f"Invalid plugin lookup record {sequence}")
+
+
+def _events(path):
+    prefix = b"PLUGIN_LOOKUP "
     events, truncated = [], False
     remaining = 64 * 1024 * 1024
     with Path(path).open("rb") as stream:
@@ -40,18 +55,7 @@ def _events(path):
             if isinstance(item, dict) and item.get("truncated") is True and len(item) == 1:
                 truncated = True
                 continue
-            if (
-                not isinstance(item, dict) or item.keys() != fields
-                or any(type(item[k]) is not int or not 0 <= item[k] <= limit for k, limit in numbers.items())
-                or any(not isinstance(item[k], str) or len(item[k]) > 1024 for k in text)
-                or item["seq"] != len(events) + 1
-                or item["op"] not in ("load", "resolve", "unload") or item["outcome"] not in outcomes
-                or (item["op"] != "resolve" and item["symbol"])
-                or (item["outcome"] == "ok") != (item["result"] < 2**31)
-                or (item["outcome"] == "ok" and (not item["module"] or item["provider"] != item["module"]))
-                or (item["outcome"] != "ok" and item["provider"])
-            ):
-                raise ValueError(f"Invalid plugin lookup record {len(events) + 1}")
+            validate_event(item, len(events) + 1)
             item.update(requirement="unknown", fallback_for=0, recovered_by=0)
             events.append(item)
     return events, truncated
