@@ -61,7 +61,7 @@ if(BUILD_TESTING)
     "${EMULATOR_ROOT}/tools/test_shader_1663.py")
   add_test(NAME gpu.shader_1662 COMMAND "${Python3_EXECUTABLE}" -B
     "${EMULATOR_ROOT}/tools/test_shader_1662.py" --probe "$<TARGET_FILE:shader_probe>" --source)
-  foreach(issue 1660 1661 1666 1688 1689 1690 1691 1693 1788)
+  foreach(issue 1660 1661 1666 1688 1689 1690 1691 1693 1788 graph)
     add_test(NAME gpu.shader_${issue} COMMAND "${Python3_EXECUTABLE}" -B
       "${EMULATOR_ROOT}/tools/test_shader_${issue}.py" --probe "$<TARGET_FILE:shader_probe>")
   endforeach()

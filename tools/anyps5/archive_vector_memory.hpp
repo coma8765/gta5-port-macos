@@ -108,7 +108,7 @@ struct VectorMemory : ReadQueue {
                      const std::string& active = {}) {
         using namespace ShaderRecompiler;
         const auto count = i.dataDwordCount, dst = i.destination.reg;
-        // Index only, zero inline SOFFSET, aligned immediate byte offset.
+        // Index only. Bind any proven scalar offset against the current snapshot.
         require(i.family == RdnaInstructionFamily::MUBUF && i.wordCount == 2 &&
                 (i.rawWords[0] & 0x3f003u) == 0x2000 && !(i.rawWords[1] & 0x00e00000u) &&
                 count && count <= 4 && dst+count <= pending.size());
@@ -116,15 +116,27 @@ struct VectorMemory : ReadQueue {
                                i.op == RdnaOpcode::BufferLoadFormatXy ||
                                i.op == RdnaOpcode::BufferLoadFormatXyz ||
                                i.op == RdnaOpcode::BufferLoadFormatXyzw;
-        if (formatted && i.source2.kind == RdnaOperandKind::ScalarRegister)
-            unsupported(i,"unproven formatted buffer scalar offset");
-        if (formatted && (i.source2.kind == RdnaOperandKind::VccLo || i.source2.kind == RdnaOperandKind::VccHi))
-            unsupported(i,"unproven formatted buffer VCC offset");
-        require((i.rawWords[1] >> 24) == 128);
-        const auto source = sm.reference(i.source1.reg,4);
-        auto it = std::ranges::find(out.buffers,source,&IndexedBuffer::descriptor);
+        ScalarOffset offset;
+        if ((i.rawWords[1] >> 24) != 128) {
+            require(formatted);
+            using K = RdnaOperandKind;
+            const bool vcc = i.source2.kind == K::VccLo || i.source2.kind == K::VccHi;
+            require(i.source2.kind == K::ScalarRegister || vcc);
+            try {
+                offset = sm.defined_value(i.rawWords[1] >> 24);
+            } catch (const ScalarMemory::DataflowError&) {
+                unsupported(i,vcc ? "unproven formatted buffer VCC offset" : "unproven formatted buffer scalar offset");
+            }
+        }
+        const auto source = formatted ? sm.composed(i.source1.reg) : sm.reference(i.source1.reg,4);
+        auto it = std::ranges::find_if(out.buffers,[&](const auto& b) {
+            return b.descriptor == source && b.base_offset == offset;
+        });
         const auto id = std::to_string(it-out.buffers.begin());
-        if (it == out.buffers.end()) it = out.buffers.insert(it, {source,0,0});
+        if (it == out.buffers.end()) {
+            it = out.buffers.insert(it,{source,0,0});
+            it->base_offset = std::move(offset);
+        }
         it->extent = std::max(it->extent,i.memoryOffset+4*count);
         if (formatted) {
             it->formatted_words = std::max(it->formatted_words,count);

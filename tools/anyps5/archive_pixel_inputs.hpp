@@ -146,7 +146,7 @@ struct PixelInputs : VectorMemory {
             unsupported(i,"unresolved or modified image descriptor");
         }
         try {
-            pair.sampler = sm.reference(sampler,4);
+            pair.sampler = sm.composed(sampler,true);
         } catch (const ScalarMemory::DataflowError&) {
             unsupported(i,"unresolved or modified sampler descriptor");
         }

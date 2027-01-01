@@ -55,6 +55,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     std::array<LaneMask, 108> masks{};
     std::array<std::string, 108> words{};
     std::string scc;
+    ScalarOffset comparison;
     struct Guard {
         std::string condition;
         unsigned target, restore;
@@ -222,7 +223,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const auto x = read(a), y = read(b);
             const auto shifted = emit(x + " << " + std::to_string(shift) + "u");
             const auto sum = emit(shifted + " + " + y);
-            save(physical(d), sum);
+            save(physical(d), sum, scalar_result(sm,i));
             // Both a shift losing bits and an unsigned add carry set SCC.
             scc = "((" + x + " >> " + std::to_string(32-shift) + "u) != 0u || " +
                   sum + " < " + shifted + ")";
@@ -237,8 +238,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const auto args = low + ", " + high + ", " + field;
             const auto lo = emit("vertex_extract64(" + args + ", false)");
             const auto hi = emit("vertex_extract64(" + args + ", true)");
-            save(dst, lo);
-            save(dst+1, hi);
+            using E = ScalarOffset;
+            const auto x = sm.value(src), y = sm.value(src+1);
+            const auto z = b.kind == K::IntegerInlineConstant || b.kind == K::LiteralConstant ?
+                E{{{E::literal,b.value}}} : sm.value(physical(b));
+            save(dst, lo, E::three(E::extract_lo,x,y,z));
+            save(dst+1, hi, E::three(E::extract_hi,x,y,z));
             scc = "(" + lo + " | " + hi + ") != 0u";
             break;
         }
@@ -262,7 +267,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 bits = "((" + bits + ") ^ " + sign + ") - " + sign;
             }
             auto value = emit(bits);
-            save(physical(d), value);
+            save(physical(d), value, scalar_result(sm,i));
             scc = value + " != 0u";
             break;
         }
@@ -408,11 +413,13 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             break;
         case SCmpEqU32: case SCmpLgU32:
             check(phase == body && i.family == F::SOPC);
+            comparison = scalar_result(sm,i);
             scc = read(a) + (i.op == SCmpEqU32 ? " == " : " != ") + read(b);
             break;
         case SCselectB32:
             check(phase == body && !scc.empty());
-            save(physical(d), emit("(" + scc + ") ? " + read(a) + " : " + read(b)));
+            save(physical(d), emit("(" + scc + ") ? " + read(a) + " : " + read(b)),
+                 scalar_result(sm,i,comparison));
             break;
         case SCselectB64:
             // EXEC is true for this invocation. Do not expose a lane-local
@@ -527,7 +534,13 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             break;
         }
         case SWaitcnt:
-            if (phase == body && (pending || vm.issued != vm.retired)) {
+            // A position-only export wait does not switch masks when
+            // primitive connectivity was already emitted.
+            if (phase == position && primitive_done && immediate(a,0xff0f)) break;
+            // Position export snapshots its four source expressions. VMEM
+            // for subsequent parameter exports can still be outstanding.
+            if ((phase == body || phase == position) && (pending || vm.issued != vm.retired) &&
+                !(phase == position && immediate(a,0xff0f))) {
                 if (!(i.rawWords[0] & 0x3f00u)) {
                     pending = false;
                     sm.wait();
@@ -573,7 +586,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             phase = finished;
             break;
         default: {
-            check(phase == body);
+            check(phase == body || phase == position);
             std::string expr;
             if (i.family == F::VOP1 && i.op == VMovB32)
                 expr = move ? sdwa_move(i,read,check) : read(a);
@@ -648,6 +661,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             dst = emit(expr);
         }
         }
+        // Only the immediately preceding comparison is proven for selection.
+        if (i.op != SCmpEqU32 && i.op != SCmpLgU32) comparison = {};
         pc += i.wordCount * 4;
     } catch (const ScalarMemory::DataflowError&) {
         throw std::runtime_error("unsupported vertex scalar dataflow at byte " + std::to_string(pc) +
