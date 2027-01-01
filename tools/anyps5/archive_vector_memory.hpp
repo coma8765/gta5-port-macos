@@ -1,5 +1,6 @@
 #pragma once
 #include "archive_bindings.hpp"
+#include "archive_multisample.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
 #include <bit>
 #include <unordered_set>
@@ -144,12 +145,33 @@ struct VectorMemory : ReadQueue {
         }
     }
 
+    static MultisampleLoad multisample_load(const ShaderRecompiler::RdnaInstruction& i,
+                                             ScalarMemory& sm, auto require) {
+        using namespace ShaderRecompiler;
+        require(i.family == RdnaInstructionFamily::MIMG && i.op == RdnaOpcode::ImageLoad &&
+                i.imageDimension == RdnaImageDimension::Dim2DMsaa && i.imageDmask && i.imageDmask <= 15 &&
+                i.rawWords[0] == (0xf0000030u | (i.imageDmask << 8) | (i.imageNsaDwordCount << 1)) &&
+                !(i.rawWords[1] >> 21) && i.dataDwordCount == unsigned(std::popcount(i.imageDmask)) &&
+                i.destination.reg + i.dataDwordCount <= 256);
+        const auto image = sm.reference(i.source1.reg,8);
+        require(image.load == -1);
+        const auto sample = address(i,2,3,require);
+        require(sample < 256);
+        return {image,address(i,0,3,require),address(i,1,3,require),sample,i.imageDmask};
+    }
+
     void image_load(const ShaderRecompiler::RdnaInstruction& i, MetalStage& out,
                     std::string& body, ScalarMemory& sm, auto get, auto put, auto require,
                     const std::string& active = {}) {
         using namespace ShaderRecompiler;
-        if (i.imageDimension == RdnaImageDimension::Dim2DMsaa)
+        if (i.imageDimension == RdnaImageDimension::Dim2DMsaa) {
+            const auto load = multisample_load(i,sm,require);
+            get(load.x_reg);
+            get(load.y_reg);
+            get(load.sample_reg);
+            // Static translation has no verified draw surface or selector bound.
             unsupported(i,"unsupported multisample image load");
+        }
         const bool volume = i.imageDimension == RdnaImageDimension::Dim3D;
         const unsigned dims = volume ? 3u : 2u;
         require(i.family == RdnaInstructionFamily::MIMG &&

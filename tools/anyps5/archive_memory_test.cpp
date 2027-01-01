@@ -420,7 +420,100 @@ static void check_pixel_writeback() {
     reject(texture);
 }
 
+static void check_multisample_loads() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    auto check = [](bool ok) {
+        if (!ok) throw std::runtime_error("incorrect multisample load");
+    };
+    auto decode = [](std::initializer_list<Word> words) {
+        return RdnaInstructionDecoder{}.Decode(std::span(words)).instructions.at(0);
+    };
+    ScalarMemory sm(0);
+    const auto op = decode({0xf0000a30, 4, 0xbf810000});
+    const auto load = VectorMemory::multisample_load(op,sm,check);
+    check(load.x_reg == 4 && load.y_reg == 5 && load.sample_reg == 6);
+    const auto nsa = VectorMemory::multisample_load(
+        decode({0xf0000532, 4, 0x0907, 0xbf810000}),sm,check);
+    check(nsa.x_reg == 4 && nsa.y_reg == 7 && nsa.sample_reg == 9);
+
+    // A 65x65 view spans four complete 64 KiB blocks. Independent offsets
+    // from the R64KB_X bit equation, including Y's XOR into fragment bit 0.
+    MultisampleSurface view{0x10000,65,65,4,4};
+    std::array<Word,8> user{0x100,0x03800000,0x00100010,0xe1b20fac,0,0x20,0,0};
+    std::vector<uint8_t> bytes(4*65536);
+    bytes[0x24+1] = 51;
+    bytes[0x24+3] = 255;
+    bytes[0x38c00] = 102;
+    bytes[0x38c02] = 204;
+    const Snapshot memory[]{{view.base,bytes}};
+    std::array<Word,10> regs{};
+    regs[4] = 1;
+    regs[5] = 2;
+    auto get = [&](unsigned reg) { return regs.at(reg); };
+    auto read = [&] { return load.read(user,view,memory,get); };
+    view.identity_mapping = true;
+    check(read() == std::vector<float>{0.2f,1.0f});
+    regs[4] = regs[7] = 64;
+    regs[9] = 3;
+    check(nsa.read(user,view,memory,get) == std::vector<float>{0.4f,0.8f});
+
+    auto reject = [&](std::string_view reason, auto operation) {
+        try { operation(); }
+        catch (const Error& e) { check(reason == e.reason); return; }
+        throw std::runtime_error("accepted invalid multisample view");
+    };
+    view.identity_mapping = false;
+    reject("unsupported_multisample_view",read);
+    view.identity_mapping = true;
+    for (auto reg : {4,5,6}) {
+        const auto saved = regs[reg];
+        regs[reg] = reg == 6 ? 4 : 65;
+        reject("invalid_multisample_index",read);
+        regs[reg] = saved;
+    }
+    reject("invalid_graphics_descriptor",[&] {
+        load.read(std::span(user).first(7),view,memory,get);
+    });
+    // Stale base, format, width, non-MSAA, array, tile, fragment count,
+    // array base, MAX_MIP, and compression/metadata words.
+    for (auto [word,mask] : {std::pair{0,0x300u}, {1,1u<<20}, {2,1u}, {3,0x70000000u},
+                             {3,1u<<28}, {3,1u<<20}, {3,1u<<16}, {4,1u<<16}, {5,16u},
+                             {6,1u}, {7,1u}}) {
+        user[word] ^= mask;
+        reject("unsupported_multisample_view",read);
+        user[word] ^= mask;
+    }
+    for (auto count : {&view.samples,&view.fragments}) {
+        *count = 2;
+        reject("unsupported_multisample_view",read);
+        *count = 4;
+    }
+    reject("missing_range",[&] { load.read(user,view,{},get); });
+    const Snapshot short_view[]{{view.base,std::span(bytes).first(bytes.size()-1)}};
+    reject("missing_range",[&] { load.read(user,view,short_view,get); });
+    const Snapshot alias[]{memory[0],short_view[0]};
+    reject("overlapping_snapshot",[&] { load.read(user,view,alias,get); });
+
+    auto invalid = [&](auto instruction) {
+        try { VectorMemory::multisample_load(instruction,sm,check); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted invalid multisample instruction");
+    };
+    invalid(decode({0xf0000a38,4,0xbf810000})); // array has a fourth operand
+    auto malformed = op;
+    malformed.imageDmask = 0;
+    invalid(malformed);
+    malformed = op;
+    malformed.source0.reg = 254; // selector past v255
+    invalid(malformed);
+    invalid(decode({0xf0000a32,4,0x010907,0xbf810000})); // nonzero NSA padding
+    sm.invalidate(7);
+    invalid(op);
+}
+
 int main() {
+    check_multisample_loads();
     check_typed_offsets();
     check_pixel_writeback();
     check_pixel_writes();
