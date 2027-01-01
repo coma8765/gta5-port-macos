@@ -1634,6 +1634,97 @@ void counter_loop() {
         catch (const Error& e) { if (why == e.reason) return; throw; }
         throw std::runtime_error("accepted invalid counter binding");
     };
+    // A metadata DWORD selects vertex versus instance, the table entry,
+    // and a nonzero packed offset. Use different roots and temporaries
+    // from the direct ID case. Neither raw read occupies the stride slot.
+    for (bool vote : {false,true}) {
+        Code selected{
+            0xf40001d0,0xfa000004,          // s7 from s32:33 + 4
+            0xbea803ff,0x204,0xbea903ff,0,
+            0xf4200106,0xfa000000,0xbf8cc07f,    // s4 from s12:15
+            0x9386ff07,0xc000e,0x93eaff07,0x1001a,0x876b9f07,
+            0xbf066a80,0x8580807e,0x8f6a846b,0xd501000a,0x20b08,
+            0xf4080011,0xd4000000};        // s0:3 from s34:35 + VCC_LO
+        if (vote) selected.insert(selected.end(),{0xbf088104,0x859c807e});
+        const auto drain = selected.size();
+        selected.insert(selected.end(),{0xbf8cc07f,0x876bff03,0xfff80000,
+            0x93a4ff07,0x70007,0x8f6a8c24,0x88256a6b,0x93eaff07,0x20005,
+            0x98eaff6a,0xc0000,0x94ea6a28,0x886a6a25,0xbf068024,0x85036a03,
+            vote ? 0xbeea041cu : 0xbf088104u,0xe0002000,0x06000a0a});
+        const auto vm_wait = selected.size();
+        selected.insert(selected.end(),exact.begin()+6,exact.end());
+        if (vote) selected[vm_wait+7] ^= 0x20000; // uniform VCCZ instead of SCC0
+        const auto indirect = request(selected);
+        std::array<Word,28> bank{};
+        std::copy(users.begin(),users.end(),bank.begin());
+        bank[24] = 0x1800;
+        bank[26] = 0x1900;
+        Word key[]{0,(4u << 14) | 2};
+        Word descriptor_words[]{0x2000,8u << 16,3,0x14204};
+        Word stream[]{91,0,92,0x401,93,0x4ff};
+        const Snapshot regions[]{memory[0],{0x1800,bytes(key)},{0x1920,bytes(descriptor_words)},
+                                 {0x2000,bytes(stream)},memory[2],memory[3]};
+        VertexState linked{.users=bank,.memory=regions,.vertex_count=3};
+        const auto proof = indirect.step(linked,2,254);
+        if (!proof.selection || proof.selection->table_offset != 32 ||
+            proof.indices != plan.step(draw,2,254).indices || proof.packed != 0x4ff ||
+            !proof.active || indirect.step(linked,1,1).active)
+            throw std::runtime_error("wrong computed counter input");
+        auto limited_draw = linked;
+        limited_draw.memory = limited_draw.memory.first(4);
+        if (indirect.step(limited_draw,0,0).active)
+            throw std::runtime_error("empty computed lane requested loop views");
+        scalar[0] = 1;
+        if (indirect.step(limited_draw,1,0).active)
+            throw std::runtime_error("computed branch ignored the stride");
+        scalar[0] = 3;
+        fails("missing_range",[&]{ indirect.step(limited_draw,1,0); });
+        limited_draw.memory = limited_draw.memory.first(2);
+        fails("missing_range",[&]{ indirect.step(limited_draw,1,0); });
+        key[1] += 4u << 14; // offset reaches the next record
+        fails("buffer_bounds",[&]{ indirect.step(linked,1,0); });
+        key[1] -= 4u << 14;
+        bank[24] = 0x2000; // first packed word is also a valid key of zero
+        bank[26] = 0x1920;
+        fails("counter_view_alias",[&]{ indirect.step(linked,1,0); });
+        bank[24] = 0x1800;
+        bank[26] = 0x1900;
+        key[1] |= 1u << 26;
+        fails("unproven_counter_instance",[&]{ indirect.step(linked,1,0); });
+        key[1] ^= 1u << 26;
+        key[1] |= 1u << 31;
+        fails("stale_counter_step",[&]{ indirect.recheck(linked,proof); });
+        key[1] ^= 1u << 31;
+        key[1] ^= 1;
+        fails("missing_range",[&]{ indirect.recheck(linked,proof); });
+        key[1] ^= 1;
+        bank[27] = 0x10000;
+        fails("buffer_overflow",[&]{ indirect.step(linked,1,0); });
+        bank[27] = 0;
+        linked.vertex_count = 2;
+        fails("invalid_counter_draw",[&]{ indirect.recheck(linked,proof); });
+        linked.vertex_count = 3;
+        indirect.recheck(linked,proof);
+        for (auto pos : {size_t(8),drain,vm_wait}) {
+            auto bad = selected;
+            bad[pos] |= pos == vm_wait ? 1u : 0x100u;
+            auto program = fixture(16,7);
+            program.insert(program.begin()+14,bad.begin(),bad.end());
+            try { (void)translate(program); }
+            catch (const VertexCounterRequest&) { throw; }
+            catch (const std::runtime_error&) { continue; }
+            throw std::runtime_error("accepted pending packed input");
+        }
+        auto stale = selected;
+        stale[vote ? drain-2 : vm_wait-3] ^= 0x100; // changed branch threshold
+        reject_request(stale);
+        stale = selected;
+        stale[12] ^= 1; // different selector bit
+        reject_request(stale);
+        stale = selected;
+        stale[18] ^= 13; // use the vertex on both edges
+        reject_request(stale);
+    }
     auto limited = draw;
     limited.memory = limited.memory.first(2);
     if (plan.step(limited,0,0).active || plan.step(limited,1,1).active)
