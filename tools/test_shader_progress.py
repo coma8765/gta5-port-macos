@@ -497,6 +497,85 @@ def fixtures(probe, tmp):
                               input=submission(words).read_bytes(), capture_output=True)
 
     bind = [0xc0027600, 8, 0x20, 0]
+    # The two outcomes differ only in the high predicate dword. A taken
+    # child binds the pixel program. Its words never shift the parent draw.
+    def call(child, value=1, before=(), after=(), resources=(), change=None, expected=None):
+        packet = [0xc0022000, 0x31100, 0xb000, 0, 0xc0023f01, 0xc000, 0,
+                  0x0f200000 | len(child), 0xc0022000, 0x1100, 0, 0]
+        memory = [(0xb000, struct.pack('<Q', value)), (0xc000, raw(*child)), *resources]
+        if change:
+            change(packet, memory)
+        data = submission(list(before) + packet + list(after), extra=memory).read_bytes()
+        result = subprocess.check_output([probe, '--no-metal', '--steps-submission'], input=data)
+        want = expected or f'blocked\t{len(before)+4}\tunsupported_operation'
+        assert result.decode().splitlines()[0] == want, (result, want)
+        return data
+
+    push_cx = [0xc0031068, 3, 0, 0, 0]
+    pop_cx = [0xc0011068, 2, 0]
+    inner = push_cx + [0xc0039f00, 0xd000, 0, 0x80000000, 1] + bind + pop_cx
+    for value, line in [(0, b'UNMATCHED\t28'), (1 << 32, b'END\tpixel-1-28')]:
+        data = call(inner, value, cx, acquire + setup, [(0xd000, raw(0x1b6, 1))],
+                    expected='reduced\t1')
+        pixel = subprocess.run([probe, '--no-metal', '--pixel-draws', '-p---'],
+                               input=data, capture_output=True)
+        assert pixel.returncode == 0 and line in pixel.stdout.splitlines(), pixel
+    call(bind, after=[0xc000ff00, 0], expected='blocked\t12\tunsupported_operation')
+    call(inner, before=release[:3] + [0xd000, 0] + release[5:], resources=[(0xd000, raw(0, 0))])
+    call(inner, value=0, expected='reduced\t0')  # The skipped table is absent.
+    call(bind, before=draw)
+    call(bind, before=release[:3] + [0xb000, 0] + release[5:])
+    call(bind, before=release[:3] + [0xc008, 0] + release[5:])
+    for index, bit in [(5, 1), (7, 1 << 20), (7, 1), (9, 1)]:
+        call(bind, change=lambda p, m: p.__setitem__(index, p[index] ^ bit))
+    for index in (0, 1):
+        call(bind, change=lambda p, m: m.pop(index))
+        call(bind, change=lambda p, m: m.__setitem__(index, (m[index][0], m[index][1][:-1])))
+    for invalid in [bind[:-1], push_cx, pop_cx, push_cx + push_cx + pop_cx + pop_cx,
+                    [0xc0023f01, 0xc000, 0, 0x0f200004], [0xc0023f00, 0xe000, 0, 0x0f200004],
+                    [0xc0001000, 1], [0xc000ff00, 0], inner]:
+        call(invalid)
+    # Even with no explicit pixel setter, a cleared CX bank says nothing
+    # about inherited SH registers on a standalone queue snapshot.
+    depth = push_cx + [0xc0004600, 0x2c] + draw + pop_cx
+    call(depth, expected='blocked\t4\tunproven_depth_shader_state')
+    call(depth, value=0, expected='reduced\t0')
+
+    # Independent scalar broadcast fixture. The read ends exactly at the
+    # end of a larger allocation. A one-byte gap or a stale load must fail.
+    header = shader_header(0, 0x20c)
+    struct.pack_into('<Q', header, 16, 0x11000)
+    struct.pack_into('<Q', header, 32, 0x10060)
+    struct.pack_into('<I', header, 68, 64)
+    struct.pack_into('<I', header, 100, 0x110)
+    kernel = raw(0xd7460000, 0x04010c08, 0xf4201a82, 0xfa000000, 0xbf8cc07f,
+                 0x7e02026a, 0xe0102000, 0x80000100, 0xbf810000) + bytes(28)
+    regs = raw(0x20c, 0x110, 0x20d, 0, 0x212, 0x402c0040, 0x213, 0x90,
+               0x207, 64, 0x208, 1, 0x209, 1)
+    assets = [(0x8000, regs), (0x10000, header), (0x11000, kernel), (0x12000, bytes(12))]
+
+    def broadcast(dest):
+        return (table[:-1] + [7] + bank[:2] + [dest, 4 << 16, 64, 0x14204, 0x12008,
+                16 << 16, 1, 0x4dfac] + [grid[0], 1, 1, 1, 0x41])
+
+    run_store = broadcast(0x14000)
+    call(bind, before=run_store, resources=assets, expected='reduced\t0')
+    for index in (1, 2, 3):
+        expected = "blocked\t24\tmissing_range" if index == 3 else None
+        call(bind, before=run_store, resources=assets[:index] + assets[index+1:], expected=expected)
+        addr, block = assets[index]
+        short = assets[:index] + [(addr, block[:-1])] + assets[index+1:]
+        call(bind, before=run_store, resources=short, expected=expected)
+    for dest in (0xaffc, 0xb000, 0xbff8, 0xc008):
+        call(bind, before=broadcast(dest), resources=assets)
+    for addr in (0x8000, 0x10000, 0x11000, 0x12008):
+        call(bind, before=release[:3] + [addr, 0] + release[5:] + run_store, resources=assets)
+    bad = assets[:2] + [(0x11000, raw(0) + kernel[4:])] + assets[3:]
+    call(bind, before=run_store, resources=bad)
+    duplicate = header.copy()
+    struct.pack_into('<Q', duplicate, 32, 0x15060)
+    call(bind, before=run_store, resources=assets + [(0x15000, duplicate)])
+
     check_marker('cx', cx + bind + setup, dict(status='reduced', draws=1))
     pixel = pixel_result(cx + bind + setup)
     assert pixel.returncode == 0 and b'END\tpixel-1-12' in pixel.stdout.splitlines(), pixel
@@ -941,6 +1020,39 @@ def fixtures(probe, tmp):
         mixed_run('release-' + str(addr), before=release[:3] + [addr, 0] + release[5:])
 
     load_context = restore[:-1] + [len(context)]
+    # Two different scalar kernels use disjoint slices of one allocation.
+    # Reject a first store that reaches only the second scalar input.
+    image_header = header.copy()
+    struct.pack_into('<Q', image_header, 16, 0x17000)
+    struct.pack_into('<Q', image_header, 32, 0x16060)
+    struct.pack_into('<I', image_header, 100, 0x170)
+    image_code = raw(0xd7460000, 0x0401060c, 0xf4201a84, 0xfa000000, 0xbf8cc07f,
+                     0x7e06026a, 0xd7460001, 0x0405060d, 0x7e04020e, 0xf0200128,
+                     0x300, 0xbf810000) + bytes(16)
+    image_regs = [(0x20c, 0x170), (0x20d, 0), (0x212, 0x402c0080), (0x213, 0xb98),
+                  (0x207, 8), (0x208, 8), (0x209, 1)]
+    image_bank = twelve[:2] + [0x200, 5 << 20, 0, 0xd1800204, 0, 0, 0, 0,
+                               0x12000, 16 << 16, 1, 0x4dfac]
+    mixed_assets = assets + pair_resources([], image_regs, context)[1:] + [
+        (0x16000, image_header), (0x17000, image_code)]
+
+    def before_call(dest):
+        return (barrier + run_store[:5] + cache + broadcast(dest)[5:] + second[:5] +
+                image_bank + run_store[-5:] + load_context + global_flush)
+
+    call(bind, before=before_call(0x14000), resources=mixed_assets, expected='reduced\t0')
+    call(depth, before=before_call(0x14000), resources=mixed_assets,
+         expected=f'blocked\t{len(before_call(0x14000))+4}\tunproven_depth_shader_state')
+    call(bind, before=before_call(0x11f04), resources=mixed_assets)
+    call(bind, before=before_call(0x14000), resources=mixed_assets[:-1])
+
+    for value, marker in [(0, b'UNMATCHED\t'), (1, b'END\tpixel-1-')]:
+        before = cx + graphics_barrier(len(cx)) + before_call(0x14000)[len(barrier):]
+        data = call(bind, value, before, setup, mixed_assets, expected='reduced\t1')
+        pixel = subprocess.run([probe, '--no-metal', '--pixel-draws', '-p' + '-' * (2 + len(mixed_assets))],
+                               input=data, capture_output=True)
+        assert pixel.returncode == 0 and marker + str(len(before)+15).encode() in pixel.stdout.splitlines(), pixel
+
     uncached = first + second[:5] + users12 + linear + load_context
     check_marker('mixed-no-cache', uncached + global_flush,
                  dict(status='blocked', reason='unsupported_sync', word=len(uncached)),
