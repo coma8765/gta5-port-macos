@@ -2603,13 +2603,13 @@ int main() try {
     auto bfm = [](Word dst, Word width, Word start) {
         return 0x92000000u | (dst << 16) | ((128u + start) << 8) | (128u + width);
     };
-    for (auto [width,start] : {std::pair{0u,7u}, {1u,31u}, {31u,0u}, {32u,1u},
+    for (Word dst : {6u,107u}) for (auto [width,start] : {std::pair{0u,7u}, {1u,31u}, {31u,0u}, {32u,1u},
                                {33u,32u}, {8u,23u}, {12u,29u}, {31u,63u}}) {
         Word expected = 0;
         for (unsigned bit = start % 32; bit < 32 && bit < start % 32 + width % 32; ++bit)
             expected |= 1u << bit;
         const auto out = translate(after_position({
-            0xf8000203,0x0709,bfm(6,width,start),0x7e120206,0xf8000213,0x0709}));
+            0xf8000203,0x0709,bfm(dst,width,start),0x7e120200 | dst,0xf8000213,0x0709}));
         if (!out.contains("uint r6 = " + std::to_string(expected) + "u;") ||
             !out.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
             !out.contains("float4(as_type<float>(r5), as_type<float>(r3), 0.0f, 0.0f), "
@@ -2626,7 +2626,7 @@ int main() try {
         first.insert(first.begin()+18,mask);
         reject_at(first,18); // connectivity still owed
         reject_at(guarded({full,select_exec,save,execz|1,mask,restore}),18);
-        for (Word bad : {bfm(106,3,2),bfm(107,3,2),bfm(126,3,2),
+        for (Word bad : {bfm(106,3,2),bfm(126,3,2),
                          0x92068206u,0x92060683u,0x920682f0u})
             reject_at(after_position({mask,bad}),24);
         reject_at(after_position({0x920682ff,3}),23); // literal width
@@ -2804,6 +2804,52 @@ int main() try {
     // when the next scalar instruction changes both SCC and VCC low.
     constexpr Word exec4 = 0x8584807e, choose9 = 0xd5010009;
     constexpr Word args4 = 261u | (264u << 9) | (4u << 18);
+    {
+        constexpr Word exec_vcc = 0x85ea807e, args_vcc = 261u | (264u << 9) | (106u << 18);
+        const Word high = bfm(107,3,2);
+        // Compare the independent low word. BFM writes a nonzero mask
+        // regardless of SCC, then a fresh pair replaces both scalar words.
+        for (Word input : {0u,1u}) {
+            const auto text = translate(after_position({init_lo,input,equal_lo,high,
+                0x7e0e026a,0x7e12026b,exec_vcc,0xf8000203,0x0709,choose9,args_vcc,
+                0xf8000213,0x0709}));
+            unsigned lhs, rhs;
+            const auto at = text.find("uint r6 = ");
+            if (at == std::string::npos ||
+                std::sscanf(text.c_str()+at,"uint r6 = %uu | %uu;", &lhs,&rhs) != 2 ||
+                (lhs | rhs) != input || ((lhs | rhs) == 0 ? 13u : 1u) != (input ? 1u : 13u) ||
+                !text.contains("r7 = r6;") || !text.contains("r8 = 28u;") ||
+                !text.contains("r9 = (0u == r6) ? r4 : id;") ||
+                !text.contains("float4(as_type<float>(r8), as_type<float>(r7), 0.0f, 0.0f), "
+                               "float4(as_type<float>(r9), as_type<float>(r7)"))
+                throw std::runtime_error("BFM changed VCC low, SCC or saved parameters");
+        }
+        reject_at(after_position({lo,equal_lo,exec_vcc,high,choose9,args_vcc}),27);
+        reject_at(after_position({lo,equal_lo,exec_vcc,high,0x7e12026a}),27);
+        reject_at(after_position({lo,high,choose9,args_vcc}),25);
+        reject_at(after_position({high,exec_vcc}),24);
+        auto first = position_first();
+        first.insert(first.begin()+18,high);
+        reject_at(first,18);
+        reject_at(guarded({full,select_exec,save,execz|1,high,restore}),18);
+        for (Word bad : {0x926b8206u,0x926b0683u,0x926b82f0u,0x926bff83u,0x926b82ffu})
+            reject_at(after_position({bad,0xbf800000}),23);
+        constexpr Word load_hi = load_lo + 64, load_pair = 0xf4241a86;
+        for (Word op : {load_hi,load_pair}) {
+            reject_at(after_position({op,offset,high,wait}),25);
+            (void)translate(after_position({op,offset,wait,high,0x7e12026b}));
+        }
+        reject_at(after_position({load_lo,offset,high,0x7e12026a,wait}),26);
+        (void)translate(after_position({load_lo,offset,high,wait,0x7e12026a}));
+        // Snapshot both the descriptor and VCC offset at issue.
+        const auto stage = decode(after_position({bfm(107,1,2),0xe0082004,0x6b030809,
+                                                 high,bfm(15,1,3),vmwait}));
+        const auto& req = stage.buffers.at(0);
+        const std::array<Word,8> users{0,0,0,0,0x2000,24u << 16,2,0x4dfac};
+        if (archive_graphics::resolve_word(req.base_offset,stage.reads,{},users) != 4 ||
+            archive_graphics::descriptor<4>(req.descriptor,stage.reads,{},users)[3] != users[7])
+            throw std::runtime_error("BFM changed an issued buffer read");
+    }
     for (Word input : {0u,1u}) {
         auto text = translate(after_position({init_lo,input,equal_lo,0xbf800000,exec4,lo,
                                               choose9,args4,0xf8000203,0x0709}));

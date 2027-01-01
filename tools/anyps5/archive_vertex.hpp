@@ -861,10 +861,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             break;
         case SBfmB32: {
             check(i.family == F::SOP2 && i.wordCount == 1 && i.sourceCount == 2 &&
-                  (phase == body || (parameters && d.kind == K::ScalarRegister)) &&
+                  (phase == body || (parameters && (d.kind == K::ScalarRegister || d.kind == K::VccHi))) &&
                   a.kind == K::IntegerInlineConstant && b.kind == K::IntegerInlineConstant);
             // BFM leaves SCC intact. Use the same literal for parameter data
             // and scalar address provenance, retiring no pending reads.
+            // Saving VCC_HI kills the predicate but leaves scalar VCC_LO intact.
             auto mask = scalar_result(sm,i);
             check(mask.terms.size() == 1 && mask.terms.front().op == ScalarOffset::literal);
             const auto value = mask.terms.front().value;
@@ -1809,8 +1810,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         // After POS0 the export-only wait leaves both memory queues
         // untouched. Validated indexed formatted reads write
         // only VGPRs, even when they snapshot VCC_HI before pair reuse.
+        // A constant high-word write also preserves the VCC_LO comparison.
         const bool parameter_gap = parameters &&
-            ((i.op == SWaitcnt && i.rawWords[0] == 0xbf8cff0fu) ||
+            ((i.op == SBfmB32 && d.kind == K::VccHi) ||
+             (i.op == SWaitcnt && i.rawWords[0] == 0xbf8cff0fu) ||
              (i.family == F::MUBUF && i.op == BufferLoadFormatXy && i.source2.kind == K::ScalarRegister));
         const bool preserves_comparison = parameter_gap || i.op == SNop || neg_mac ||
             (i.family == F::VOP1 && (i.op == VCvtF32U32 || i.op == VCvtF32I32 ||
