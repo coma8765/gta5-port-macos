@@ -2,7 +2,78 @@
 #include "scoped_effect_vertex.hpp"
 
 namespace {
+void test_effect_vertex_gather() {
+    using W=uint32_t;
+    auto bits=[](float x) { return std::bit_cast<W>(x); };
+    std::array<W,22> program{
+        0xbefc03ff,0x1003,0xbf900009,0xbefe0481,0xf8000941,0,0xbefe0487,
+        0x7e20020b,                      // v_mov_b32 v16, s11
+        0x4222200a,bits(.25f),           // v_madak_f32 v17, s10, v16, 0.25
+        0x7e241111,0x34262484,           // v18=trunc(v17), v19=v18<<4
+        0xdc388000,0x01080013,0xbf8c3f70, // global_load_dwordx4 v[1:4], v19, s[8:9]
+        0xf80008cf,0x04030201,0xf800020f,0x01020304,0xf8000213,0x0302,0xbf810000};
+    constexpr uint64_t base=0x1234567800;
+    std::array<W,4> user{W(base),W(base>>32),bits(1.f),bits(1.5f)};
+    const std::array<float,4> values{.25f,.5f,.75f,1.f};
+    uint64_t expected=base+16;
+    unsigned fetches=0;
+    bool truncated=false;
+    auto input=[&](uint64_t at,size_t n) {
+        ++fetches;
+        check(at==expected && n==16);
+        auto bytes=std::bit_cast<std::array<uint8_t,16>>(values);
+        return std::vector<uint8_t>(bytes.begin(),bytes.end()-truncated);
+    };
+    auto run=[&] {
+        const auto code=std::bit_cast<std::array<uint8_t,sizeof(program)>>(program);
+        return scoped_detail::run_effect_vertex(code,user,1,input);
+    };
+    check(run().position==values); // 1.75 -> 1
+    expected=base;
+    user[3]=bits(-1.f);
+    check(run().position==values); // -0.75 -> 0
+    // 4097 squared rounds to 16785408 before addition. Fusing gives 3.
+    user[2]=user[3]=bits(4097.f);
+    program[9]=bits(-16785406.f);
+    expected=base+32;
+    check(run().position==values && fetches==3);
+
+    auto reject=[&](W& field,W value) {
+        const auto saved=field;
+        field=value;
+        try { run(); }
+        catch (const std::runtime_error& e) {
+            field=saved;
+            check(std::string_view(e.what())=="unsupported_scoped_effect_vertex");
+            return;
+        }
+        throw std::runtime_error("invalid_vertex_gather_accepted");
+    };
+    user[2]=user[3]=bits(1.f);
+    program[9]=bits(.25f);
+    expected=base+16;
+    reject(user[3],bits(0x1p31f));
+    reject(user[3],bits(-0x1.000002p31f));
+    reject(user[3],bits(std::numeric_limits<float>::infinity()));
+    reject(user[3],bits(std::numeric_limits<float>::quiet_NaN()));
+    reject(program[8],0x42222110); // MADAK with vector first operand
+    reject(program[10],0x7e24100b); // scalar conversion source
+    reject(program[11],0x34262511); // dynamic shift
+    reject(program[12],0xdc38800c); // byte displacement
+    reject(program[12],0xdc398000); // GLC
+    reject(program[13],0x017d0012); // VGPR-only address
+    reject(program[13],0x01090013); // odd SGPR pair
+    user[0]=0xffffffe8;
+    reject(user[1],0xffff); // last eight bytes extend past 48 bits
+    user[0]=W(base);
+    check(fetches==3);
+    truncated=true;
+    reject(user[3],bits(1.5f));
+    check(fetches==4);
+}
+
 void test_scoped_effect_vertex() {
+    test_effect_vertex_gather();
     // Synthetic GFX10 program. Fetch four floats from a user-supplied
     // scalar pointer, then export position, reversed color and constant UV.
     std::array<uint32_t,23> program{
