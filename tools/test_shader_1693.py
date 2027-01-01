@@ -211,8 +211,15 @@ int main() {
         (0x2686066A, nan, 0xBF800000, None),
         (0x2686266A, 0x40000000, 0xBF800000, 0x3F800000),
         (0x2686266A, nan, 0xBF800000, 0),
+        (0x2686266B, 0x40000000, 0xBE800000, 0x3F000000),
+        (0x2686266B, 0xBF800000, 0xBF000000, 0),
+        (0x2686266B, 0x40000000, 0xBF800000, 0x3F800000),
+        (0x2686266B, nan, 0xBF800000, 0),
     ]:
-        if (control & 255) == 106:
+        if (control & 255) == 107:
+            out = inspect([mov(107, 255), scalar, mov(106, 128), mul, control, 0x7E100305])
+            assert "uint r1 = r0;" in out
+        elif (control & 255) == 106:
             out = inspect([0xBEEA03FF, scalar, mul, control])
         else:
             out = inspect([mul, control], users=(scalar,))

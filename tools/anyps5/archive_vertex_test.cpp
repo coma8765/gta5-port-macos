@@ -855,7 +855,18 @@ int main() try {
     reject_at(guarded({0x7d840a83,0xbeeb0381,mul5,abs_vector_lo}),16); // high cannot restore low
     reject_at(guarded({0xbeeb0381,mul5,abs_vector_lo}),15); // high alone
     reject_at(guarded({0xbeea0381,0x7d840a83,mul5,clamp_lo}),16); // mask replaces word
-    reject_at(guarded({0xbeeb0381,mul5,clamp_lo ^ 1}),15); // unsupported high input
+    constexpr Word clamp_hi = 0x2686266b, load_hi = load_lo + (1u << 6);
+    // A scalar write owns just its DWORD, independently of the wave width.
+    const auto high = guarded({0x7d840a83,0x926b9787,0xbeea0380,mul5,clamp_hi,0x7e100305});
+    if (!translate(high).contains("saturate(as_type<float>(1065353216u) * abs(as_type<float>(id)))") ||
+        !translate(guarded({load_hi,offset,wait,mul5,clamp_hi})).contains(
+            "saturate(as_type<float>(b4[0]) * abs(as_type<float>(id)))"))
+        throw std::runtime_error("lost high VCC scalar product");
+    reject_at(guarded({0xbeea0381,mul5,clamp_hi}),15);
+    reject_at(guarded({0xbeeb0381,0x7d840a83,0xbeea0381,mul5,clamp_hi}),17);
+    reject_at(guarded({0xbeeb0381,load_hi,offset,mul5,clamp_hi}),17);
+    reject_at(guarded({load_hi,offset,wait | 0x100,mul5,clamp_hi}),17);
+    for (unsigned bit = 8; bit < 32; ++bit) reject(high,18,1u << bit);
     if (!translate(guarded({load,offset,wait,mul5,abs_scalar ^ 20u ^ 4u})).contains(
             "abs(as_type<float>(b4[0])) * as_type<float>(id)"))
         throw std::runtime_error("retired scalar absolute source missing");

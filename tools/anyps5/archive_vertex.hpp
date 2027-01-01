@@ -260,12 +260,13 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                       (i.rawWords[1] & 0xffffff00u) == 0x16160600u);
             } else if (i.op == VMulF32) {
                 // Full DWORD absolute forms. read() requires a defined word even
-                // for VCC_LO: a lane predicate cannot supply scalar float bits.
+                // for either VCC half. A lane predicate supplies no scalar bits.
                 const auto flags = i.rawWords[1] & 0xffffff00u;
                 check((flags & 0x6f6fbf00u) == 0x06060600u ||
                       (b.kind == K::VectorRegister &&
                        ((flags == 0x06a60600u && a.kind == K::ScalarRegister && a.absolute) ||
                         (flags == 0x26060600u && a.kind == K::VectorRegister && b.absolute) ||
+                        (flags == 0x26862600u && a.kind == K::VccHi && b.absolute && d.clamp) ||
                         ((flags == 0x26860600u || flags == 0x26862600u) && b.absolute &&
                          (a.kind == K::ScalarRegister || a.kind == K::VccLo)))));
             } else if (fp_sdwa) {
