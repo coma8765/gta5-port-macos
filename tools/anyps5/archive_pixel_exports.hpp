@@ -23,6 +23,24 @@ struct PixelRequest {
     bool linked{}, verified_draw{};
     std::optional<unsigned> float_mode; // SPI_SHADER_PGM_RSRC1_PS
     unsigned wave_size{}; // zero until this draw supplies SPI_PS_IN_CONTROL
+    std::vector<uint32_t> users{};
+    std::span<const ps5::gpu::Snapshot> memory{};
+
+    // Only the initialized prefix of this draw's declared PS user bank
+    // may supply descriptor roots. Never fill missing registers with zero.
+    void resources(auto get, std::span<const ps5::gpu::Snapshot> snapshots) {
+        users.clear();
+        memory = snapshots;
+        const auto state = get(0x2c0b);
+        if (!state) return;
+        const unsigned count = ((*state >> 1) & 31) | ((*state >> 22) & 32);
+        if (count > 32) return;
+        for (unsigned n = 0; n < count; ++n) {
+            const auto word = get(0x2c0c+n);
+            if (!word) break;
+            users.push_back(*word);
+        }
+    }
 };
 
 inline PixelRequest pixel_request(auto get, const std::array<unsigned,32>& vertex_masks,
@@ -91,6 +109,10 @@ inline PixelRequest draw_pixel_request(auto get, const std::array<unsigned,32>& 
 // write_mask in physical attachment order, one RGBA nibble per slot.
 struct PixelStage : MetalStage {
     unsigned formats{}, write_mask{}, flat_inputs{};
+
+    bool specialized() const {
+        return std::ranges::any_of(reads, [](const Read& r){ return r.predicate.has_value(); });
+    }
 };
 
 // Inline operands are raw DWORDs. A binary64 product has enough bits

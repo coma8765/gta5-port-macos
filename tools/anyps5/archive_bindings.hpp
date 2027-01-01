@@ -264,6 +264,12 @@ public:
     bool specialize_zero_f32(unsigned reg, std::span<Read> reads,
                              std::span<const uint32_t> users,
                              std::span<const ps5::gpu::Snapshot> memory) const;
+    bool supports_compare_f32(ScalarCompare op, unsigned reg, std::span<const Read> reads) const {
+        if (reg >= general) return false;
+        const auto& src = regs[reg];
+        return !src.pending && src.load >= 0 && unsigned(src.load) < reads.size() &&
+               predicate_source(reads[src.load],reads.first(src.load),op,src.word);
+    }
     bool specialize_compare_f32(ScalarCompare op, unsigned reg, std::span<Read> reads,
                                 std::span<const uint32_t> users,
                                 std::span<const ps5::gpu::Snapshot> memory) const;
@@ -426,11 +432,9 @@ inline uint32_t resolve_word(const ScalarOffset& expr, std::span<const Read> rea
 inline bool ScalarMemory::specialize_compare_f32(ScalarCompare op, unsigned reg,
         std::span<Read> reads, std::span<const uint32_t> users,
         std::span<const ps5::gpu::Snapshot> memory) const {
-    check(reg < general && !regs[reg].pending);
+    check(supports_compare_f32(op,reg,reads));
     const auto& src = regs[reg];
-    check(src.load >= 0 && unsigned(src.load) < reads.size());
     auto& request = reads[src.load];
-    check(predicate_source(request,reads.first(src.load),op,src.word));
     // Bind only through the defining request, before adding the selected arm.
     const auto prior = reads.first(src.load+1);
     const auto buffers = archive_graphics::bind(prior,users,memory);

@@ -66,6 +66,114 @@ static void resource_reads() {
         check(slot != stage.user_slot && slot != stage.reads[0].slot);
 }
 
+static void uniform_scalar_branches() {
+    using namespace ps5::gpu;
+    using Code = std::vector<Word>;
+    constexpr Word wait = 0xbf8cc07f, load = 0xf4200a00, raw = 0xf4080a04;
+    const Code direct{
+        load,0xfa000004,wait,             // s40 = buffer(s0)[1]
+        0x7c0900f9,0x86860028,            // VCC = s40 > 0
+        0xbea80381,0xbf860003,            // reuse s40, skip on VCCZ
+        raw,0xfa000010,wait,              // s40:43 = *(s8:9 + 16)
+        0x7e000228,0xf800180f,0,0xbf810000
+    };
+    Word descriptor[]{0x2000,16u<<16,1,0x4dfac};
+    Word data[4]{};
+    const std::array<uint8_t,16> payload{42};
+    const Snapshot memory[]{
+        {0x2000,{reinterpret_cast<const uint8_t*>(data),sizeof(data)}},
+        {0x1000,{reinterpret_cast<const uint8_t*>(descriptor),sizeof(descriptor)}},
+        {0x3010,payload}};
+    auto lower = [](const Code& code, const PixelRequest& request) {
+        return pixel_msl(RdnaInstructionDecoder{}.Decode(code),request);
+    };
+    auto invalid = [&](const Code& code, const PixelRequest& request, unsigned index) {
+        try { lower(code,request); }
+        catch (const std::runtime_error& e) {
+            if (!std::string_view(e.what()).contains("at byte " + std::to_string(index*4))) throw;
+            return;
+        }
+        throw std::runtime_error("accepted unproven pixel scalar path");
+    };
+    PixelRequest request;
+    request.formats = 9;
+    for (unsigned form : {0u,1u,2u}) {
+        const bool indirect = form != 0, wide = form == 2;
+        Code code = direct;
+        if (indirect) {
+            code[0] |= 16; // descriptor in s32:35
+            code.insert(code.begin(),{0xf4080800,0xfa000000,wait});
+        }
+        if (wide) {
+            code[3] = 0xf4280a10;
+            code[4] = 0xfa000000;
+            code[6] = 0x7c1a56f9; // 0 != s43
+            code[7] = 0x86860080;
+        }
+        for (Word bits : {0u,0x80000000u,1u,0xbf800000u,0x7f800000u,0x7fc00000u}) {
+            const auto x = std::bit_cast<float>(bits);
+            const bool active = wide ? 0.f != x : x > 0.f;
+            std::ranges::fill(data,active ? 0u : 0x3f800000u);
+            data[wide ? 3 : 1] = bits;
+            Word users[]{0x1000,0,0,0,0,0,0,0,active ? 0x3000u : 0u,0};
+            if (!indirect) std::ranges::copy(descriptor,users);
+            request.resources([&](Word reg) -> std::optional<Word> {
+                if (reg == 0x2c0b) return 10u << 1;
+                return users[reg-0x2c0c];
+            },std::span(memory).first(active ? 3 : 2));
+            auto ps = lower(code,request);
+            const auto buffers = archive_graphics::bind(ps.reads,request.users,request.memory);
+            check(ps.reads.size() == 1u+indirect+active && buffers.size() == ps.reads.size());
+            const auto& predicate = ps.reads[indirect].predicate;
+            check(predicate && predicate->expected == active && predicate->word == (wide ? 3 : 0));
+            check(ps.source.contains("[[buffer(8)]]") == active &&
+                  ps.source.contains(active ? "b8[0];" : "1u;"));
+            if (active) check(buffers.back().data.data() == payload.data());
+            data[wide ? 3 : 1] = active ? 0u : 1u;
+            try { archive_graphics::bind(ps.reads,request.users,request.memory); check(false); }
+            catch (const Error& e) { check(std::string_view(e.reason) == "stale_scalar_predicate"); }
+        }
+    }
+    std::ranges::copy(descriptor,request.users.begin());
+    request.users[8] = 0x3000;
+    request.memory = memory;
+    data[1] = 1;
+    auto arm = direct;
+    arm[2] |= 0x100;
+    invalid(arm,request,3); // pending predicate
+    arm = direct;
+    arm[9] |= 0x100;
+    invalid(arm,request,10); // pending surviving load
+    for (Word reg : {106u,107u}) {
+        arm = direct;
+        arm[5] = 0xbe800381 | (reg << 16);
+        invalid(arm,request,6);
+    }
+    arm = direct;
+    arm[3] = 0x7c0850f9; // 0 > s40
+    arm[4] = 0x86860080;
+    invalid(arm,request,7);
+    arm = direct;
+    arm[4] |= 0x200000; // negated source
+    invalid(arm,request,7);
+    arm = direct;
+    arm.insert(arm.begin()+6,{0x7c0900f9,0x86860028}); // VCC replaced using the new s40
+    invalid(arm,request,9);
+    arm = direct;
+    arm.insert(arm.begin()+6,0xbe982480); // EXEC &= 0, scalar execution continues
+    invalid(arm,request,8);
+    arm = direct;
+    arm.insert(arm.begin()+6,0xbf860004); // nested, same reaching comparison
+    check(lower(arm,request).reads.size() == 2);
+    data[1] = 0;
+    check(lower(arm,request).reads.size() == 1);
+    arm = direct;
+    arm.insert(arm.begin()+6,{load,0xfa000004});
+    invalid(arm,request,12); // skipped wait cannot retire earlier s40
+    request.memory = {};
+    invalid(direct,request,7);
+}
+
 static void sampling() {
     // Generated e32 P1/P2 in v6:7. Export only G and A, packed twice.
     uint32_t uv[]{0xbefc030c,0xc8180000,0xc81c0100,0xc8190001,0xc81d0101,
@@ -297,6 +405,7 @@ static void user_data() {
 
 int main() {
     resource_reads();
+    uniform_scalar_branches();
     user_data();
     scalar_and_vector_bits();
     conversions();

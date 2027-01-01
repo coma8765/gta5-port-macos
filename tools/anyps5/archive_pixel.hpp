@@ -31,6 +31,15 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     PixelInputs inputs(request);
     ScalarMemory sm(0);
     PixelPredicates pred;
+    // Defer binding until VCCZ actually consumes this definition. SGPRs
+    // can be recycled in between, so retain their compare-time provenance.
+    struct UniformCompare {
+        std::string bit;
+        ScalarCompare op;
+        unsigned reg;
+        ScalarMemory source;
+    };
+    std::optional<UniformCompare> comparison;
     PixelExecSpill exec_spill;
     // Direct EXEC operands are opaque. They can only be reassembled as
     // the original mask on an unmodified, known-width entry path.
@@ -637,6 +646,16 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require(!vcc || masks[106].uniform);
             auto condition = vcc ? masks[106].bit : pred.scc;
             require(!condition.empty());
+            // A unique emitted bit identifies the reaching VCC writer.
+            // Both ends must be on the nonempty entry path (or its WQM
+            // expansion). A selected scalar edge changes no EXEC bits.
+            if (i.op == O::SCbranchVccz && comparison && condition == comparison->bit &&
+                !pred.guarded() && !loop && !coverage.empty) {
+                const bool any = comparison->source.specialize_compare_f32(
+                    comparison->op,comparison->reg,result.reads,request.users,request.memory);
+                if (!any) skip_until = i.branchTarget;
+                break;
+            }
             if (i.op == O::SCbranchVccnz || i.op == O::SCbranchScc1) condition = pred.invert(condition);
             pred.enter(condition,pc,i.branchTarget,pred.none,inputs,require);
             if (pred.activity() == PixelPredicates::Activity::inactive) skip_until = i.branchTarget;
@@ -824,6 +843,22 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 condition = "rdna_compare(" + a + ", " + b + ", " + std::to_string(i.opcodeId) + "u)";
             } else condition = Compare::integer(i.op,a,b);
             pred.write_pair(i.destination,{define("bool",condition),uniform},sm,require);
+            if (dst == 106) comparison.reset();
+            if (uniform && i.destination.kind == K::VccLo && !request.memory.empty() &&
+                !pred.guarded() && !loop && !coverage.empty && compare_mods &&
+                (i.rawWords[1] & 0xffffff00u) == 0x86860000u &&
+                (i.op == O::VCmpNeqF32 || i.op == O::VCmpGtF32)) {
+                const bool neq = i.op == O::VCmpNeqF32;
+                const auto& zero = neq ? i.source0 : i.source1;
+                const auto& operand = neq ? i.source1 : i.source0;
+                const auto op = neq ? ScalarCompare::zero_neq_src : ScalarCompare::src_gt_zero;
+                // Other sources retain the symbolic guard. Once selected,
+                // specialization still requires complete binding evidence.
+                if (zero.kind == K::IntegerInlineConstant && !zero.value &&
+                    operand.kind == K::ScalarRegister && literals[operand.reg].empty() &&
+                    sm.supports_compare_f32(op,operand.reg,result.reads))
+                    comparison.emplace(masks[106].bit,op,operand.reg,sm);
+            }
             break;
         }
         case O::VCndmaskB32: {

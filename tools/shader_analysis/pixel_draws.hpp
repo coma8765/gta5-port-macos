@@ -16,6 +16,7 @@ struct Draw {
     const SubmissionCapture& capture;
     std::string_view stages;
     const CommandEvent& event;
+    std::span<const Snapshot> memory;
 
     std::optional<size_t> program(Word reg, char stage) const {
         const auto lo = event.get(reg), hi = event.get(reg+1);
@@ -51,7 +52,9 @@ struct Draw {
                 throw std::runtime_error("unproven primitive varying masks");
             }
         }
-        return archive_graphics::draw_pixel_request(get,masks);
+        auto result = archive_graphics::draw_pixel_request(get,masks);
+        result.resources(get,memory);
+        return result;
     }
 };
 
@@ -75,7 +78,7 @@ inline void analyze(std::string_view stages, auto emit) {
         const auto* event = std::get_if<CommandEvent>(&item);
         if (!event || !event->is_reduced_draw()) continue;
         if (++count > 128) throw std::runtime_error("pixel draw limit exceeded");
-        Draw draw{capture,stages,*event};
+        Draw draw{capture,stages,*event,snapshots};
         if (auto index = draw.program(0x2c08,'p')) emit(draw,*index);
         else std::cout << "UNMATCHED\t" << event->offset << '\n';
     }

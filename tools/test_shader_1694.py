@@ -24,8 +24,8 @@ def registers(mode=2, mask=3, info=RG):
             0xa1b3: 0, 0xa1b4: 0, 0xa1b6: 0}
 
 
-def snapshot(code, draws, varying=False):
-    resources = []
+def snapshot(code, draws, varying=False, extra=()):
+    resources = list(extra)
 
     def program(stage, address, reg, body):
         body += bytes(-len(body) % 16)
@@ -46,7 +46,9 @@ def snapshot(code, draws, varying=False):
     for regs in draws:
         commands.extend([0xc0027600, 8, regs.get(8, 0x200), 0])
         for reg, value in regs.items():
-            if reg != 8:
+            if 0x2c00 <= reg < 0x3000:
+                commands.extend([0xc0017600, reg-0x2c00, value])
+            elif reg != 8:
                 commands.extend([0xc0016900, reg-0xa000, value])
         commands.extend([0xc0012d00, 3, 2])
     data = struct.pack("<4s4IQI", b"PS5S", 1, 1, 1, 1, 4, len(resources))
@@ -57,10 +59,10 @@ def snapshot(code, draws, varying=False):
 
 
 class PixelDrawTest(unittest.TestCase):
-    def check_draws(self, code, *draws, varying=False, error=None, trailing=None):
+    def check_draws(self, code, *draws, varying=False, error=None, trailing=None, extra=()):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "draw.ps5s"
-            path.write_bytes(snapshot(code, draws, varying))
+            path.write_bytes(snapshot(code, draws, varying, extra))
             out = path.parent / "out"
             result = subprocess.run([sys.executable, "-B", HERE / "analyze_shaders.py",
                                      "--probe", os.environ["PS5_TEST_SHADER_PROBE"], "--no-metal",
@@ -90,6 +92,33 @@ class PixelDrawTest(unittest.TestCase):
         self.assertIn("partial export at byte 4", raw)
         self.assertEqual(rg, "requested 2 write_mask 3")
         self.assertEqual(ar, "requested 3 write_mask 9")
+
+    def test_uniform_vccz(self):
+        code = (0xf4200a00, 0xfa000004, 0xbf8cc07f, 0x7c0900f9, 0x86860028,
+                0xbea80381, 0xbf860003, 0xf4080a04, 0xfa000010, 0xbf8cc07f,
+                0x7e000228, 0xf8001803, 0)
+
+        def draw(base, pointer):
+            users = (base, 16 << 16, 1, 0x4dfac, 0, 0, 0, 0, pointer, 0)
+            return {**registers(), 0x2c0b: len(users) << 1, **dict(enumerate(users, 0x2c0c))}
+
+        resources = [(0x40000, words(0, 0x3f800000, 0, 0)), (0x41000, bytes(16)),
+                     (0x42010, words(42, 0, 0, 0))]
+        raw, skipped, invalid, missing, short, active = self.check_draws(
+            code, draw(0x41000, 0), draw(0x40000, 0), draw(0x43000, 0),
+            {**draw(0x40000, 0x42000), 0x2c0b: 4 << 1}, draw(0x40000, 0x42000), extra=resources)
+        self.assertIn("unproven pixel scalar read path", raw)
+        self.assertEqual(skipped, "requested 2 write_mask 3")
+        self.assertIn("invalid_scalar_pointer", invalid)
+        self.assertIn("missing_range", missing)
+        self.assertIn("invalid_scalar_descriptor_slot", short)
+        self.assertEqual(active, skipped)
+        # A two-word load is outside the single-word GT proof. Keep the
+        # symbolic branch and reject the guarded read at its own instruction.
+        wider = (0xf4240a00, *code[1:])
+        raw, linked = self.check_draws(wider, draw(0x40000, 0x42000), extra=resources)
+        self.assertIn("unproven pixel scalar read path", raw)
+        self.assertEqual(linked, raw)
 
     def test_evidence(self):
         for reg, reason in [(0xa1c5, "render state"), (0xa31c, "attachment"),

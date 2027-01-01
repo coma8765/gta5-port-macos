@@ -76,14 +76,16 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
     const auto vertex_user = user_words(0x2c8c);
     auto vs = vertex_msl(RdnaInstructionDecoder{}.Decode(vertex.words),
                          {.users = vertex_user, .memory = memory});
-    const auto request = pixel_request([&](unsigned reg){ return draw.get(reg); },vs.varyings,true);
+    auto get = [&](unsigned reg){ return draw.get(reg); };
+    auto request = pixel_request(get,vs.varyings,true);
+    request.resources(get,memory);
     auto ps = pixel_msl(RdnaInstructionDecoder{}.Decode(fragment.words),request);
     // This diagnostic owns one RGBA32Float texture. Never bind an integer
     // output, a second attachment or a different recorded destination to it.
     if (ps.formats > 9 || *request.shader_mask > 15 || !request.color_info[0] ||
         ((*request.color_info[0] >> 2) & 31) != 14 || ((*request.color_info[0] >> 8) & 7) != 7)
         throw Error{"unsupported_pixel_destination",draw.offset};
-    const auto pixel_user = user_words(0x2c0c);
+    const auto pixel_user = ps.specialized() ? request.users : user_words(0x2c0c);
     std::span<const Word> prefix;
     if (ps.m0 != 128 || ps.user_words)
         prefix = pixel_user_prefix(ps, draw.require(0x2c0b), pixel_user, draw.offset);

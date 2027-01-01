@@ -284,6 +284,8 @@ struct Shader {
             if (pixel) {
                 const auto request = draw ? draw->request() : inspect ? inspect_pixel(inspect) : archive_graphics::PixelRequest{};
                 auto ps = archive_graphics::pixel_msl(program,request);
+                if (draw && ps.specialized())
+                    archive_graphics::bind(ps.reads,request.users,request.memory);
                 mode = (request.formats ? "requested " : "inferred ") + std::to_string(ps.formats);
                 if (draw) mode += " write_mask " + std::to_string(ps.write_mask);
                 if (inspect) std::cout << "write_mask " << ps.write_mask << '\n' << ps.source;
@@ -294,6 +296,10 @@ struct Shader {
                 stage = inspect_vertex(program,inspect);
             } else stage = archive_graphics::vertex_msl(program);
             line("direct_msl","ok",mode);
+        } catch (const ps5::gpu::Error& e) {
+            const std::runtime_error failure(e.reason);
+            line("direct_msl","failed","",&failure);
+            return;
         } catch (const std::exception& e) { line("direct_msl","failed","",&e); return; }
         if (!metal) { line("metal","skipped"); return; }
         try {
