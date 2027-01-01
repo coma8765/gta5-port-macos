@@ -333,7 +333,7 @@ void vcc_target_read() {
     Snapshot memory[]{{0x1010,bytes(descriptor)},{0x2020,bytes(test)},{0x2010,bytes(payload)}};
     auto missing = [&](std::span<const Snapshot> ranges) {
         try { archive_graphics::bind(stage.reads,users,ranges); }
-        catch (const Error& e) { if (e.reason == "missing_range") return; throw; }
+        catch (const Error& e) { if (std::string_view(e.reason) == "missing_range") return; throw; }
         throw std::runtime_error("accepted missing VCCZ range");
     };
     for (Word bits : {1u,0u,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0x7fc00000u,~0u}) {
