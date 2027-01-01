@@ -525,6 +525,10 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             // No scalar memory or saved EXEC pair is involved.
             const bool literal = i.op == SMovB32 && i.wordCount == 2 &&
                 i.rawWords[0] == 0xbeea03ffu && a.kind == K::LiteralConstant;
+            // The inline clear needs no binding. save() invalidates the
+            // predicate immediately and the join discards both scalar words.
+            const bool clear_hi = i.op == SMovB32 && i.wordCount == 1 &&
+                d.kind == K::VccHi && a.kind == K::IntegerInlineConstant && a.value == 0;
             // A scalar branch selects the entire wave without narrowing EXEC.
             // mask() requires an intact aligned predicate, and predicate()
             // checks both VCC words for pending loads. Never infer a wave
@@ -534,7 +538,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 ((a.kind == K::ExecLo && b.kind == K::ScalarRegister) ||
                  (b.kind == K::ExecLo && a.kind == K::ScalarRegister));
             const bool local_vcc = guards.size() == 1 && guards.back().restore == no_restore &&
-                d.kind == K::VccLo && (literal || i.family == F::VOPC || intersection);
+                (clear_hi || (d.kind == K::VccLo && (literal || i.family == F::VOPC || intersection)));
             if (local_vcc) {
                 guards.back().clobbers_vcc = true;
                 guards.back().clobbers_scc |= intersection;

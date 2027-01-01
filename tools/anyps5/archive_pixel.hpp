@@ -55,6 +55,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         ScalarMemory source;
     };
     std::optional<UniformCompare> comparison;
+    const auto lane_width = pixel_lane_width(request,program);
     PixelExecSpill exec_spill;
     // Direct EXEC operands are opaque. They can only be reassembled as
     // the original mask on an unmodified, known-width entry path.
@@ -1139,7 +1140,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             // in wave32 and wave64. Never expose a partial spill as a VGPR.
             require(i.family == F::VOP3 && !(i.rawWords[0] & 0xff00u) && !(i.rawWords[1] >> 18) &&
                     i.source1.kind == K::IntegerInlineConstant);
-            if (i.source1.value >= 32 && request.wave_size != 64)
+            if (i.source1.value >= 32 && lane_width != 64)
                 throw std::runtime_error("pixel lane requires wave size at byte " + std::to_string(pc));
             const bool write = i.op == O::VWritelaneB32;
             const auto& vgpr = write ? i.destination : i.source0;
@@ -1159,7 +1160,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 // be reloaded until a full definition replaces the mixed VGPR.
                 if (inputs.position[reg]) position_spilled[reg] = true;
                 if (i.source0.kind == K::ExecHi || i.source0.kind == K::ExecLo) {
-                    if (request.wave_size != 64)
+                    if (lane_width != 64)
                         throw std::runtime_error("direct EXEC spill requires wave size 64 at byte " + std::to_string(pc));
                     require(!wqm && saved == pred.none);
                     if (i.source0.kind == K::ExecHi) {
@@ -1184,7 +1185,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     spills[key] = read(i.source0);
                 }
             } else if (entry_spill.contains(key)) {
-                require(request.wave_size == 64 && !wqm && saved == pred.none &&
+                require(lane_width == 64 && !wqm && saved == pred.none &&
                         i.destination.kind == K::ScalarRegister && dst < 102);
                 if (key == entry_spill.low) {
                     require(entry_spill.restoring == entry_spill.none && !(dst & 1u));

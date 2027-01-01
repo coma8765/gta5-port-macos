@@ -27,11 +27,26 @@ struct PixelRequest {
     std::span<const ps5::gpu::Snapshot> memory{};
 
     uint64_t base{}; // exact active PS entry for this allocation only
+    uint64_t wave_entry{}; // active PS when the width was decoded, never a verified base
+
+    static uint64_t active_pixel(auto get) {
+        const auto lo = get(0x2c08), hi = get(0x2c09);
+        if (!lo || !hi || *hi > 255) return 0;
+        return (uint64_t(*hi) << 40) | (uint64_t(*lo) << 8);
+    }
 
     // Only the initialized prefix of this draw's declared PS user bank
     // may supply descriptor roots. Never fill missing registers with zero.
     void resources(auto get, std::span<const ps5::gpu::Snapshot> snapshots) {
         base = 0;
+        // Rebinding resources cannot supply a new width to old draw state.
+        // Check before any early return, including draws without user data.
+        if (wave_size) {
+            const auto control = get(0xa1b6);
+            if (!wave_entry || active_pixel(get) != wave_entry || !control ||
+                *control != (attributes | (wave_size == 32 ? 0x8000u : 0u)))
+                wave_size = 0;
+        }
         users.clear();
         memory = snapshots;
         const auto state = get(0x2c0b);
@@ -73,6 +88,7 @@ inline PixelRequest pixel_request(auto get, const std::array<unsigned,32>& verte
         r.attributes = *control & ~0x8000u;
         if (r.attributes > 32) throw std::runtime_error("unsupported_pixel_inputs");
         r.wave_size = (*control & 0x8000u) ? 32 : 64;
+        r.wave_entry = PixelRequest::active_pixel(get);
     }
     for (unsigned n = 0; n < 32; ++n)
         r.routes[n] = get(0xa191+n).value_or(~0u);
@@ -84,6 +100,7 @@ inline PixelRequest pixel_request(auto get, const std::array<unsigned,32>& verte
 inline PixelRequest draw_pixel_request(auto get, const std::array<unsigned,32>& varyings) {
     auto r = pixel_request(get, varyings);
     r.verified_draw = true;
+    if (!r.wave_entry) r.wave_size = 0;
     if (!get(0xa1b3) || !get(0xa1b4) || !get(0xa1b6) || r.attributes > 32)
         throw std::runtime_error("missing or unsupported pixel interpolation state");
     for (unsigned n = 0; n < r.attributes; ++n) {
