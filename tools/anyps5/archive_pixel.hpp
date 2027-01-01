@@ -463,7 +463,21 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     break;
                 }
                 const auto rejected = pred.mask(i.source1,require);
-                coverage.keep = define("bool","!(" + rejected.bit + ")");
+                if (coverage.scalar_filter) {
+                    // SCbranchVccz already proved a uniform vote. Its snapshot
+                    // survives the later VCC write. Bypassing leaves EXEC intact.
+                    require(!loop);
+                    coverage.keep = define("bool","!(" + pred.active_lanes() + " && " + rejected.bit + ")");
+                    masks[saved] = {};
+                    pred.scc.clear();
+                    skip_until = pc+8; // join both paths at the actual restore
+                    break;
+                }
+                const auto survives = "!(" + rejected.bit + ")";
+                if (coverage.second_quad_filter) {
+                    require(!loop);
+                    coverage.keep = define("bool",coverage.keep + " && " + survives);
+                } else coverage.keep = define("bool",survives);
                 uniform_values.clear();
                 saved = pred.none;
                 pred.write_pair(i.destination,{},sm,require);

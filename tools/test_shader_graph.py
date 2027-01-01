@@ -220,6 +220,42 @@ def run(probe):
     quad = [0xBE98047E, 0xBEFE0A7E, varying, sop2(21, 24, 24, VCC)]
     check(probe, 'quad-filter', terminal(quad, 24, [zero, restore(24), *END],
           restore_word=0xBEFE0A18), contains=['discard_fragment();', '!(p8)'])
+
+    def quad_twice(name, *args, between=(), after=(), first_delta=0, second_delta=0,
+                   expand=0xBEFE0A18, final_pair=24, **kwargs):
+        live = [*after, zero, restore(final_pair), *END]
+        second = [varying, *between, saved[-1], 0xBF840000 | (len(live)+1+second_delta),
+                  expand, *live]
+        check(probe, name, [*quad, 0xBF840000 | (len(second)+1+first_delta),
+                            0xBEFE0A18, *second, *disabled], *args, **kwargs)
+
+    quad_twice('quad-repeat', contains=['bool p12 = !(p8);', 'bool p28 = p12 && !(p24);',
+                                       'if (!p28) discard_fragment();'])
+    quad_twice('quad-disjoint', between=(compare(0xC4, 128, 2),),
+               contains=['bool p32 = p12 && !(p28);', 'if (!p32) discard_fragment();'])
+    quad_twice('quad-third', 'SAndn2B64', after=(varying, saved[-1], 0xBF840006, 0xBEFE0A18))
+    quad_twice('quad-first-exit', 'SAndn2B64', first_delta=1)
+    quad_twice('quad-second-exit', 'SAndn2B64', second_delta=1)
+    quad_twice('quad-expand-pair', 'SAndn2B64', expand=0xBEFE0A16)
+    quad_twice('quad-restore-pair', 'SMovB64', final_pair=22)
+    for half in (0, 1):
+        quad_twice('quad-stale', 'SAndn2B64', between=(mov(VCC + half, 128),))
+        quad_twice('quad-save', 'SMovB32', between=(mov(24 + half, 128),))
+    quad_twice('quad-first-read', 'SLoadDwordx4', between=read)
+    quad_twice('quad-second-read', 'SLoadDwordx4', after=read)
+    quad_twice('quad-incomplete', 'ImageLoad', after=image)
+    quad_twice('quad-derivatives', 'ImageSample', after=(*coords, 0xF0800108, sample[1], vm))
+    # Exhaust one quad, including helper-only rejections and either empty exit.
+    for entry in range(16):
+        for first in range(16):
+            remaining = entry & ~first
+            helpers = 15 if remaining else 0
+            for second in range(16):
+                restored = remaining & ~(second & helpers)
+                kept = sum(bit for bit in (1, 2, 4, 8)
+                           if entry & bit and not first & bit and not second & bit)
+                assert restored == kept
+
     def after_restore(name, steps, *args, **kwargs):
         live = [zero, restore(24), *steps, *END]
         check(probe, name, terminal(quad, 24, live, restore_word=0xBEFE0A18), *args, **kwargs)
@@ -279,6 +315,34 @@ def run(probe):
     guarded_kill('kill-helpers', 'SAndn2B64', helpers=[0xBEFE0A7E])
     guarded_kill('kill-twice', 'SAndn2B64', suffix=[sop2(21, 24, 24, VCC), 0xBF840004])
     guarded_kill('kill-scc', 'SCbranchScc0', suffix=[0xBF840000])
+
+    # The branch sees a uniform VCC, the update a different, varying VCC.
+    def bypass_kill(name, *args, vote=test, body=(varying,), delta=0, exit_delta=0,
+                    live=END, tail=disabled, **kwargs):
+        branch = 0xBF860000 | (len(body) + 2 + delta)
+        words = [zero, convert, vote, saved[0], branch, *body, saved[-1]]
+        check(probe, name, [*words, 0xBF840004 + exit_delta, restore(24), *live, *tail],
+              *args, **kwargs)
+
+    bypass_kill('vote-kill', contains=['bool p24 = !(p8 && p20);', 'if (!p24) discard_fragment();'])
+    bypass_kill('vote-alias', body=(), contains=['bool p20 = !(p8 && p8);'])
+    null = [0xF8001890, 0, 0xBF810000]
+    bypass_kill('vote-null', 'Exp', live=null, tail=[disabled[0], *null])
+    bypass_kill('vote-null-mismatch', 'SAndn2B64', tail=[disabled[0], *null])
+    bypass_kill('vote-lane', 'SCbranchVccz', vote=varying)
+    bypass_kill('vote-target', 'SAndn2B64', delta=1)
+    bypass_kill('vote-exit', 'SAndn2B64', exit_delta=1)
+    bypass_kill('vote-read', 'SLoadDwordx4', body=(*read, varying))
+    for half in (0, 1):
+        bypass_kill('vote-stale', 'SAndn2B64', body=(varying, mov(VCC + half, 128)))
+        bypass_kill('vote-save', 'SMovB32', body=(mov(24 + half, 128), varying))
+    for entry in range(16):
+        for vote_taken in (False, True):
+            for rejected in range(16):
+                expected = entry if not vote_taken else entry & ~rejected
+                kept = sum(bit for bit in (1, 2, 4, 8)
+                           if entry & bit and not (vote_taken and rejected & bit))
+                assert kept == expected
 
     # A shared target must restore the enclosing pair exactly. A bypassed
     # inner save can be overwritten, but the live outer save is protected.
