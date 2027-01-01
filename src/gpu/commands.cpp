@@ -224,6 +224,42 @@ bool fresh_compute_table(std::span<const Word> words, const Packet& table, Word 
     return seen.all();
 }
 
+// The indexed planner consumes one CX table after both grids. The reducer
+// applies its pairs in order, with no observer inside the packet. For a
+// changing address require complete, contiguous color-0 records (see
+// indexed_attachment_from_cx), with all layout and extension words stable.
+// This proves register state only, not a usable attachment or draw.
+bool ordered_context_restore(std::span<const Word> pairs, const RegisterFile& state) {
+    constexpr std::array<Word, 16> fields{
+        0x318, 0x31b, 0x31c, 0x31d, 0x31e, 0x31f, 0x321, 0x323,
+        0x324, 0x325, 0x390, 0x398, 0x3a0, 0x3a8, 0x3b0, 0x3b8};
+    bool changed = false;
+    for (size_t i = 0; i < pairs.size(); i += 2) {
+        if (state.get(cx + pairs[i]) == pairs[i+1]) continue;
+        if (pairs[i] != 0x318 && pairs[i] != 0x321 && pairs[i] != 0x325) return false;
+        changed = true;
+    }
+    if (!changed) return true;
+
+    std::span<const Word> last;
+    for (size_t i = 0; i < pairs.size();) {
+        if (std::ranges::find(fields, pairs[i]) == fields.end()) {
+            i += 2;
+            continue;
+        }
+        if (pairs.size() - i < 2 * fields.size()) return false;
+        last = pairs.subspan(i, 2 * fields.size());
+        for (size_t j = 0; j < fields.size(); ++j) {
+            if (last[2*j] != fields[j]) return false;
+            if (fields[j] >= 0x390 && fields[j] <= 0x3a8 && last[2*j+1] > 255) return false;
+        }
+        i += last.size();
+    }
+    for (size_t i = 0; i < last.size(); i += 2)
+        if (state.get(cx + last[i]) != last[i+1]) return false;
+    return true;
+}
+
 // scoped_indexed_plan permits a shared flush immediately after the pair
 // or after one CX restore. Both dispatches have already frozen their SH state.
 bool paired_buffer_flush(std::span<const Word> words, std::span<const Packet> packets,
@@ -245,9 +281,7 @@ bool paired_buffer_flush(std::span<const Word> words, std::span<const Packet> pa
         if (i < 7 || !restore->address ||
             restore->address > (Address{1} << 48) - restore->pairs.size() * sizeof(Word) ||
             released_table(*restore, releases)) return false;
-        // Identical restores can repeat. Reject conflicting evidence.
-        for (size_t j = 0; j < restore->pairs.size(); j += 2)
-            if (state.get(cx + restore->pairs[j]) != restore->pairs[j+1]) return false;
+        if (!ordered_context_restore(restore->pairs, state)) return false;
     }
 
     auto overlaps = [](const Packet& a, const Packet& b) {
@@ -255,13 +289,23 @@ bool paired_buffer_flush(std::span<const Word> words, std::span<const Packet> pa
                b.address < a.address + a.pairs.size() * sizeof(Word);
     };
     const size_t end = restore ? i-1 : i;
+    if (ordered.size() < 2) return false;
+    auto launches = ordered.last(2);
     for (size_t j : {end-6, end-3}) {
+        const auto* launch = std::get_if<CommandEvent>(&launches.front());
+        launches = launches.subspan(1);
         const auto& table = packets[j];
         const auto& bank = packets[j+1];
         const auto& grid = packets[j+2];
         if (words[grid.offset] != 0xc0031500 || grid.payload[1] != 1 || grid.payload[3] != 0x41 ||
             words[bank.offset] != 0xc0087600 || bank.payload[0] != 0x240 ||
-            !fresh_compute_table(words, table, 8, state, releases)) return false;
+            !launch || launch->kind != CommandKind::dispatch || launch->offset != grid.offset ||
+            !launch->state || !fresh_compute_table(words, table, 8, *launch->state, releases)) return false;
+        for (size_t k = 0; k < table.pairs.size(); k += 2)
+            if (table.pairs[k] != 0x22a && launch->get(sh + table.pairs[k]) != table.pairs[k+1])
+                return false;
+        for (size_t k = 0; k < 8; ++k)
+            if (launch->get(sh + 0x240 + k) != bank.payload[k+1]) return false;
         if (restore && overlaps(table, *restore)) return false;
     }
     return !overlaps(packets[end-6], packets[end-3]);

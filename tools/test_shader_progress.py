@@ -615,11 +615,14 @@ def fixtures(probe, tmp):
     first = table[:-1] + [len(stores)] + bank + grid
     second = [table[0], 0x8100, *table[2:4], len(stores)] + bank + grid
 
+    def pair_resources(left, right, cx):
+        return [(addr, b''.join(struct.pack('<II', *pair) for pair in regs))
+                for addr, regs in [(0x8000, left), (0x8100, right), (0x8200, cx)]]
+
     def buffer_pair(name, run=first + second, load=restore, tail=strong, before=(),
                     left=stores, right=stores, cx=((4, 7), (4, 7)), expected=None):
         prefix = list(before) + run + load
-        resources = [(addr, b''.join(struct.pack('<II', *pair) for pair in regs))
-                     for addr, regs in [(0x8000, left), (0x8100, right), (0x8200, cx)]]
+        resources = pair_resources(left, right, cx)
         check_marker('stores-' + name, prefix + tail,
                      expected or dict(status='blocked', reason='unsupported_sync', word=len(prefix)),
                      resources)
@@ -653,6 +656,37 @@ def fixtures(probe, tmp):
     # The immediate form consumes exactly two fresh launches. Vary the
     # program, user data and group count independently on the second grid.
     different = second[:7] + list(range(8, 16)) + [grid[0], 9, *grid[2:]]
+    # Complete color-0 records may replace addresses in packet order.
+    # Exercise distinct frozen banks and programs on either side of the pair.
+    def target(base):
+        return [(0x318, base), (0x31b, 0), (0x31c, 0x10008024), (0x31d, 0),
+                (0x31e, 0x180028), (0x31f, 0), (0x321, base), (0x323, 0),
+                (0x324, 0), (0x325, base + 256), (0x390, 0), (0x398, 0),
+                (0x3a0, 0), (0x3a8, 0), (0x3b0, 63 << 14 | 63), (0x3b8, 0x4dc6c000)]
+
+    def replacement(name, records, **kwargs):
+        buffer_pair('replace-' + name, load=restore[:-1] + [len(records)], cx=records, **kwargs)
+
+    old, new = target(512), target(1024)
+    records = old + [(4, 9)] + old + new
+    replacement('ordered', records, run=first + different, right=[(0x20c, 12)] + stores[1:],
+                before=draw, tail=strong + draw, expected=dict(status='reduced', draws=2))
+    replacement('frame', records, before=flip)
+    replacement('reverse', new + old, expected=dict(status='reduced', draws=0))
+    replacement('partial-first', old[1:] + new)
+    replacement('partial-last', old + new[:-1])
+    replacement('interleaved', old + new[:1] + [(4, 7)] + new[1:])
+    replacement('swapped', old + new[:1] + new[2:0:-1] + new[3:])
+    replacement('stray', records + [(0x318, 512)])
+    replacement('layout', old + new[:-1] + [(0x3b8, 0)])
+    replacement('unrelated', [(4, 8)] + records)
+    replacement('extension', [((reg, 256) if reg == 0x390 else (reg, value))
+                              for reg, value in records])
+    replacement('release', records, before=release[:3] + [0x8208, 0] + release[5:])
+    replacement('stale', records, left=stores[:-1] + [(0x22a, 0)])
+    replacement('interference', records, run=first + draw + second)
+    replacement('acquire', records, tail=strong[:-1] + [0x103c0])
+
     buffer_pair('adjacent', run=first + different, load=[], right=[(0x20c, 12)] + stores[1:],
                 expected=dict(status='reduced', draws=0))
     buffer_pair('adjacent-draw', before=draw, load=[], tail=strong + draw,
@@ -678,6 +712,23 @@ def fixtures(probe, tmp):
                     tail=strong[:j] + [strong[j] ^ 1] + strong[j+1:])
 
     prefix = [0xc0002f00, 1] + wait + [0xc0017a00, 0x20000243, 0x400] + indexed + indexed
+    # The indexed planner journals the event and acquire before the wait.
+    # Generic reduction must reach that wait but cannot consume it.
+    pair = first + second + restore[:-1] + [len(records)]
+    extra = pair_resources(stores, stores, records)
+    for tag, flush_words in [('valid', strong), ('invalid', strong[:-1] + [0])]:
+        words = pair + flush_words + prefix + flip + irq
+        report = analyze('indexed-restore-' + tag, '--snapshot',
+                         submission(words, live=True, extra=extra))['snapshot']
+        plan = report['indexed_display_plan']
+        if tag == 'valid':
+            assert plan == dict(status='planned', render_wait_word=57, effects=3,
+                                draw_words=[64, 70], program_pairs=None), plan
+            assert report['command_reduction'] == dict(status='blocked', reason='unsupported_operation', word=57)
+        else:
+            assert plan['status'] == 'rejected'
+            assert report['command_reduction'] == dict(status='blocked', reason='unsupported_sync', word=45)
+
     result = analyze('indexed', '--snapshot', submission(prefix + flip + irq, live=True))['snapshot']
     assert result['command_reduction'] == dict(status='blocked', reason='unsupported_operation', word=2)
     assert result['indexed_display_plan'] == dict(status='planned', render_wait_word=2,
