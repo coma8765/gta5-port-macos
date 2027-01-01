@@ -1077,7 +1077,10 @@ static void draw_lane_width() {
     }
 }
 
+#include "archive_pixel_abs_exec_test.hpp"
+
 int main() {
+    pixel_abs_exec();
     draw_lane_width();
     pixel_exports();
     carried_intersection();

@@ -402,6 +402,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         }
         const auto &a = i.source0, &b = i.source1, &c = i.source2, &d = i.destination;
         const bool mad = i.family == F::VOP3 && (i.op == VMadF32 || i.op == VFmaF32);
+        // Native three-VGPR MAD with only the post-add x2 modifier.
+        const bool scaled_mad = mad && i.op == VMadF32 && i.wordCount == 2 && i.sourceCount == 3 &&
+                                a.kind == K::VectorRegister && b.kind == K::VectorRegister &&
+                                c.kind == K::VectorRegister && d.omod == 1 &&
+                                (i.rawWords[0] & 0xffffff00u) == 0xd5410000u &&
+                                (i.rawWords[1] >> 27) == 1u;
         const bool neg_mac = i.family == F::VOP3 && i.op == VMacF32;
         if (neg_mac) {
             // The decoder takes the accumulator from VDST and ignores the SRC2 field.
@@ -423,6 +429,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                                b.kind == K::VectorRegister && (i.rawWords[1] & 0xffffff00u) == 0x06862600u;
         const bool neg_add = d.explicitSdwaDst && i.family == F::VOP2 && i.op == VAddF32 &&
                              a.negate && b.negate;
+        const bool scaled_add = d.explicitSdwaDst && i.family == F::VOP2 && i.op == VAddF32 &&
+                                d.omod == 1 && a.kind == K::VectorRegister && b.kind == K::VectorRegister &&
+                                (i.rawWords[1] & 0xffffff00u) == 0x06064600u;
         const bool fp_sdwa = log || (d.explicitSdwaDst && i.family == F::VOP2 &&
                                     (i.op == VMulF32 || i.op == VSubF32));
         const bool abs_gt = i.op == VCmpGtF32 && a.absolute;
@@ -432,7 +441,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             check((!x.absolute || (!dest && (fp || rcp_abs || (src0 && (abs_gt || abs_lt))))) &&
                   (!x.negate || (!dest && (fp || move || neg_add || neg_mac || (src0 && neg_exp)))) &&
                   !x.negateHi && (!x.clamp || (dest && (fp || clamp_max))) &&
-                  (!x.omod || (dest && fp_sdwa && x.omod <= 3)) &&
+                  (!x.omod || (dest && (scaled_add || scaled_mad || (fp_sdwa && x.omod <= 3)))) &&
                   !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext &&
                   (x.sdwaSel == 6 || (src0 && move && x.sdwaSel < 6)));
         };
@@ -471,7 +480,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             } else if (fp_sdwa) {
                 // Full DWORD sources and destination only, no ignored bits.
                 check(!d.sdwaDstUnused && !(i.rawWords[1] & (log ? 0xff400000u : 0x40400000u)));
-            } else check(clamp_max || (i.family == F::VOP2 && (i.rawWords[1] & 0x7f7fff00u) == 0x06060600u));
+            } else check(scaled_add || clamp_max || (i.family == F::VOP2 && (i.rawWords[1] & 0x7f7fff00u) == 0x06060600u));
         }
         // Reject reserved modifier combinations ignored by the decoder too.
         if (i.family == F::VOP3) {
@@ -479,7 +488,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const auto reserved = pair_out ? 0x8000u : mad ? 0x7800u :
                                   extrema ? 0xf800u : select ? 0xfc00u : 0xff00u;
             const auto modifiers = mad ? 0x18000000u : select || neg_mac ? 0x98000000u : 0xf8000000u;
-            check(!(i.rawWords[0] & reserved) && !(i.rawWords[1] & modifiers));
+            check(!(i.rawWords[0] & reserved) && (scaled_mad || !(i.rawWords[1] & modifiers)));
         }
         if (partition && pc == partition->complement) {
             auto& g = guards.back();
@@ -519,7 +528,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         vm.guard(guards.size(),check);
         bool guarded_pair = false;
         bool local_save = false;
-        bool local_product = false;
+        bool local_product = false, local_increment = false;
         if (!guards.empty()) {
             for (const auto& g : guards)
                 check(!g.target || pc < g.target || (&g == &guards.back() && pc == g.target &&
@@ -580,14 +589,17 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 i.op == SMovB64 && d.kind == K::ScalarRegister && a.kind == K::ExecLo;
             local_product = arm.local_exec && i.op == SMulI32 && i.wordCount == 1 &&
                 d.kind == K::VccLo && a.kind == K::ScalarRegister && b.kind == K::VccHi;
-            if (arm.local_exec && pc != arm.target && !local_product)
+            local_increment = arm.local_exec && i.op == SAddI32 && i.wordCount == 1 &&
+                d.kind == K::VccHi && a.kind == K::VccHi &&
+                b.kind == K::IntegerInlineConstant && b.value == 1;
+            if (arm.local_exec && pc != arm.target && !local_product && !local_increment)
                 check((i.family == F::VOP1 || i.family == F::VOP2) && d.kind == K::VectorRegister);
             guarded_pair = !partition && guards.size() == 1 && !arm.alternate_end && arm.target && !arm.restore_pc &&
                 arm.restore < 106 && arm.mask.extent == Extent::unknown &&
                 i.op == SBufferLoadDwordx2 && d.kind == K::VccLo;
             if (arm.waiting_pair)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
-            check(local_save || local_product || (i.op == SBranch && arm.alternate_end) ||
+            check(local_save || local_product || local_increment || (i.op == SBranch && arm.alternate_end) ||
                   private_compare || guarded_pair || scalar_arm || local_vcc ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
@@ -769,6 +781,21 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         }
         case SAddI32: case SMulI32: {
             check(phase == body && i.family == F::SOP2);
+            if (local_increment) {
+                // Only the first step after the verified product. The CMPX
+                // condition and product already snapshot the old high word.
+                const auto* prev = FindInstructionAtProgramCounter(program,pc-4);
+                const auto high = sm.value(107);
+                check(prev && prev->op == SMulI32 && guards.back().clobbers_vcc &&
+                      high.terms.size() == 1 && high.terms[0].op == ScalarOffset::literal &&
+                      high.terms[0].value == 0);
+                // 0 + 1 cannot overflow. Only active vector consumers may
+                // see 1. A skipped wave retains its incoming SCC, so discard
+                // the flag at reconvergence along with both VCC words.
+                save(107,"1u");
+                guards.back().clobbers_scc = true;
+                break;
+            }
             if (local_product) {
                 // Require the retired load itself, not a copied expression
                 // or a new binding. VCC_HI is the unchanged CMPX operand.
@@ -1575,7 +1602,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 if (i.op == VFmaF32 || (!mad && (i.opcodeId & 255u) >= 0x2b))
                     expr = float_result(d,"fma(" + x + ", " + y + ", " + z + ")");
                 else {
-                    separate_mac |= neg_mac;
+                    separate_mac |= neg_mac || scaled_mad;
                     auto product = "p" + std::to_string(serial);
                     msl += "    float " + product + " = " + x + " * " + y + ";\n";
                     expr = float_result(d,product + " + " + z);
