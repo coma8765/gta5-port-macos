@@ -157,19 +157,22 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
             }
         }
         auto bind_indexed = [&](const MetalStage& stage, const auto& views, bool vertex_stage) {
+            if (views.empty()) return;
+            const auto words = indexed_shapes(views);
+            const auto slot = stage.buffers.front().shape_slot;
+            const auto length = words.size() * sizeof(words[0]);
+            if (vertex_stage) [encoder setVertexBytes:words.data() length:length atIndex:slot];
+            else [encoder setFragmentBytes:words.data() length:length atIndex:slot];
             for (size_t n = 0; n < views.size(); ++n) {
                 const auto& b = stage.buffers[n];
                 const auto& view = views[n];
-                const Word shape[]{view.stride / 4, view.records};
                 auto buffer = [device newBufferWithBytes:view.bytes.data() length:view.bytes.size()
                                                   options:MTLResourceStorageModeShared];
                 if (!buffer) throw Error{"graphics_buffer", draw.offset};
                 if (vertex_stage) {
                     [encoder setVertexBuffer:buffer offset:0 atIndex:b.slot];
-                    [encoder setVertexBytes:shape length:sizeof(shape) atIndex:b.shape_slot];
                 } else {
                     [encoder setFragmentBuffer:buffer offset:0 atIndex:b.slot];
-                    [encoder setFragmentBytes:shape length:sizeof(shape) atIndex:b.shape_slot];
                 }
             }
         };

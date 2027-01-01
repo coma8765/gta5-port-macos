@@ -71,6 +71,18 @@ struct MetalStage {
     std::vector<IndexedBuffer> buffers;
 };
 
+// Metal uint2 layout. Rebuild from the resolved views on every draw.
+// Never derive a stride from another view of the same resource.
+inline std::vector<uint32_t> indexed_shapes(std::span<const ps5::gpu::BufferView> views) {
+    std::vector<uint32_t> words;
+    words.reserve(2*views.size());
+    for (const auto& view : views) {
+        words.push_back(view.stride / 4);
+        words.push_back(view.records);
+    }
+    return words;
+}
+
 // RSRC2 describes the entire initialized bank, including descriptors.
 // Only the prefix referenced directly by the pixel function goes to Metal.
 inline std::span<const uint32_t> pixel_user_prefix(const MetalStage& ps, uint32_t rsrc2,

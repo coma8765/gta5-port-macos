@@ -887,7 +887,7 @@ inline uint pack_norm(uint bits, bool snorm) {
         if (!args.empty()) args += ", ";
         args += "constant uint* user_data [[buffer(" + std::to_string(result.user_slot) + ")]]";
     }
-    inputs.buffers(result,args,require);
+    inputs.buffers(result,args,body,require);
     if (quad) {
         if (!args.empty()) args += ", ";
         args += "uint lane [[thread_index_in_quadgroup]]";

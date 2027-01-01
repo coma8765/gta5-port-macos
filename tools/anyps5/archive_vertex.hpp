@@ -724,7 +724,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     }
     check(phase == finished && !pending && vm.issued == vm.retired);
     vm.textures(stage,params_msl);
-    vm.buffers(stage,params_msl,check);
+    vm.buffers(stage,params_msl,msl,check);
     std::string source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (compare_float) source += Compare::float_msl;
     if (uses_extract64) source += R"(
