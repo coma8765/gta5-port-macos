@@ -46,6 +46,7 @@ struct VertexCounterRequest final : std::runtime_error {
 
     struct Draw : Inputs {
         std::optional<VertexCounterLoop::Recurrence> recurrence;
+        std::optional<VertexCounterLoop::Join> join;
         unsigned active_vertices{};
         uint64_t iterations{};
         std::optional<XY> first_xy;
@@ -353,6 +354,34 @@ struct VertexCounterRequest final : std::runtime_error {
         if (loop.separate_mac && zero_seeds && initialized.count() == loop.arithmetic.updates.size() &&
             std::ranges::all_of(loop.arithmetic.updates,[&](auto u) { return initialized.test(u.destination); }))
             request.recurrence = loop.arithmetic;
+        // match() has proved the unsigned stride > 1 compare, including
+        // the EXEC/zero copy used by VCCZ. Check the taken destination
+        // independently of the first loop's EXECZ exit.
+        if (request.recurrence && loop.join && before.back().branchTarget == loop.restore+8 &&
+            loop.bound != element && loop.bound != weight) {
+            auto join = *loop.join;
+            join.vote = before.back().op == SCbranchVccz;
+            // Keep the order of earlier XYZ issues. On a zero-trip wave
+            // the pending mask still applies to these exact destinations.
+            std::bitset<256> pending;
+            unsigned n = 0;
+            if (overlap) {
+                for (const auto& i : before) {
+                    if (i.op != BufferLoadFormatXyz && i.op != BufferLoadFormatXy) continue;
+                    const unsigned width = i.op == BufferLoadFormatXyz ? 3 : 2;
+                    if (n == join.extra.size() || n+1 >= stage.buffers.size() ||
+                        stage.buffers[n+1].formatted_words != width || i.destination.reg+width > 256)
+                        return request;
+                    join.extra[n++] = i.destination.reg;
+                    if (!xy)
+                        for (unsigned j = 0; j < width; ++j) pending.set(i.destination.reg+j);
+                }
+                if (n+1 != stage.buffers.size()) return request;
+                if (xy) join.high_word = before.last(3).front().destination.reg;
+            }
+            if (pending == loop.arithmetic.pending && !(pending & initialized).any())
+                request.join = join;
+        }
         return request;
     }
 
@@ -362,6 +391,13 @@ struct VertexCounterRequest final : std::runtime_error {
 
     Draw validate(const auto& state) const {
         return validate_draw(state,Scope::all);
+    }
+
+    // Separate transcript for the common join. The existing first-arm
+    // validate/bypass contract must never mistake this for a skipped arm.
+    Draw validate_join(const auto& state) const {
+        if (!join) throw ps5::gpu::Error{"unproven_counter_join",0};
+        return validate_draw(state,Scope::join);
     }
 
     // Only the two adjacent joins proven by the loop and the outer
@@ -395,18 +431,20 @@ struct VertexCounterRequest final : std::runtime_error {
     }
 
     void recheck(const auto& state, const Draw& prior) const {
-        if (validate(state) != prior) throw ps5::gpu::Error{"stale_counter_draw",0};
+        if ((prior.join ? validate_join(state) : validate(state)) != prior) throw ps5::gpu::Error{"stale_counter_draw",0};
     }
 
-    // CPU evidence at the local EXEC restore only. Unwritten VGPRs
-    // retain their incoming values. No state is inferred for the other
-    // stride arm, a subsequent join, or the rest of the shader.
+    // The local and joined oracles both return a delta relative to the
+    // outer branch. Unwritten VGPRs retain their incoming values.
     struct Lane {
-        std::bitset<256> written;
+        // At the join, known also includes unchanged count and bases,
+        // plus earlier XYZ/XY values (usable only when !wave.pending[r]).
+        std::bitset<256> written, known;
         std::array<uint32_t,256> vgpr{};
         unsigned count{};
         void set(unsigned reg, uint32_t bits) {
             written.set(reg);
+            known.set(reg);
             vgpr[reg] = bits;
         }
     };
@@ -421,17 +459,31 @@ struct VertexCounterRequest final : std::runtime_error {
 
     Wave evaluate_wave(const auto& state, const Draw& prior, unsigned first,
                        unsigned width, std::optional<unsigned> float_mode) const {
+        return evaluate(state,prior,first,width,float_mode,false);
+    }
+
+    Wave evaluate_join(const auto& state, const Draw& prior, unsigned first,
+                       unsigned width, std::optional<unsigned> float_mode) const {
+        return evaluate(state,prior,first,width,float_mode,true);
+    }
+
+private:
+    Wave evaluate(const auto& state, const Draw& prior, unsigned first,
+                  unsigned width, std::optional<unsigned> float_mode, bool joined) const {
         using ps5::gpu::Error;
-        if (!recurrence || prior.stride <= 1 || (width != 32 && width != 64) ||
+        if (!recurrence || (!joined && prior.stride <= 1) || (width != 32 && width != 64) ||
             first % width || first >= prior.vertices)
             throw Error{"unproven_counter_wave",first};
         if (!ScalarFloatSource::supported(float_mode) || std::fegetround() != FE_TONEAREST)
             throw Error{"invalid_loop_float_mode",first};
         // Bind once and compare the entire draw before consuming the
         // immutable, lane-major transcript. Never trust caller offsets.
-        const auto draw = validate(state);
+        const auto draw = joined ? validate_join(state) : validate(state);
         if (draw != prior) throw Error{"stale_counter_draw",first};
-        const auto& loop = *recurrence;
+        const bool narrow = draw.stride <= 1;
+        const auto& loop = narrow ? join->alternate : *recurrence;
+        const unsigned x_words = narrow ? 2 : 3;
+        const unsigned words = x_words + 12;
         const float scale = operand(loop.scale_bits,first);
         if (!(scale > 0)) throw Error{"invalid_counter_float",first};
         Wave wave;
@@ -448,10 +500,22 @@ struct VertexCounterRequest final : std::runtime_error {
             if (id >= first) {
                 auto& lane = wave.lanes[id-first];
                 lane.count = count;
+                if (joined) {
+                    const auto base = draw.selected[start] >> 8;
+                    size_t word = start+1;
+                    for (unsigned j = 1; j < views.size(); ++j)
+                        for (unsigned k = 0; k < views[j].formatted_words; ++k)
+                            lane.set(join->extra[j-1]+k,draw.selected[word++]);
+                    lane.set(join->bound,count);
+                    lane.set(join->element_base,base);
+                    lane.set(join->weight_base,base + draw.stride*count);
+                    if (draw.first_xy) lane.set(join->high_word,draw.selected[word-1] >> 16);
+                    lane.written.reset();
+                }
                 cursor[id-first] = start+prefix;
                 for (auto u : loop.updates) lane.set(u.destination,0);
             }
-            start += prefix + trip_words*count;
+            start += prefix + words*count;
         }
 
         wave.exec = saved;
@@ -467,17 +531,17 @@ struct VertexCounterRequest final : std::runtime_error {
             for (auto mask = wave.exec; mask; mask &= mask-1) {
                 const unsigned n = std::countr_zero(mask);
                 auto& lane = wave.lanes[n];
-                const auto data = std::span(draw.selected).subspan(cursor[n],trip_words);
-                cursor[n] += trip_words;
+                const auto data = std::span(draw.selected).subspan(cursor[n],words);
+                cursor[n] += words;
                 // Preserve the order of final writes: the factor can reuse
                 // an X destination and the records can overwrite all three.
-                for (unsigned j = 0; j < 3; ++j) lane.set(loop.indices[j],data[j]);
+                for (unsigned j = 0; j < x_words; ++j) lane.set(loop.indices[j],data[j]);
                 const float weight = rounded(double(data[1]),first+n);
                 lane.set(loop.indices[1],std::bit_cast<uint32_t>(weight));
                 const float factor = rounded(double(weight)*scale,first+n);
                 lane.set(loop.factor,std::bit_cast<uint32_t>(factor));
                 for (unsigned j = 0; j < 12; ++j)
-                    lane.set(loop.indices[3+j/4]+j%4,data[3+j]);
+                    lane.set(loop.indices[3+j/4]+j%4,data[x_words+j]);
                 for (const auto& u : loop.updates) {
                     const float x = operand(lane.vgpr[u.source],first+n);
                     const float acc = operand(lane.vgpr[u.destination],first+n);
@@ -491,7 +555,6 @@ struct VertexCounterRequest final : std::runtime_error {
         return wave;
     }
 
-private:
     // Restrict the oracle to mode-independent finite normals and zeros.
     // Check the bits before the host can flush a denormal input.
     static float operand(uint32_t bits, unsigned id) {
@@ -514,10 +577,11 @@ private:
         return operand(std::bit_cast<uint32_t>(f),id);
     }
 
-    enum class Scope { all, prove_empty, recheck_empty };
+    enum class Scope { all, join, prove_empty, recheck_empty };
     Draw validate_draw(const auto& state, Scope scope) const {
         Draw draw{};
         draw.recurrence = recurrence;
+        if (scope == Scope::join) draw.join = join;
         static_cast<Inputs&>(draw) = resolve(state,0,0,&draw,scope);
         return draw;
     }
@@ -613,21 +677,22 @@ private:
                 out.xy = XY{views[n].descriptor.word,reads[pair+1].offset,0};
             } else if (state.vertex_count > pending[n-1].records) throw Error{"counter_index_bounds",id};
         }
-        auto trips = [&] { return out.stride > 1 ? out.packed & 255u : 0u; };
+        const bool narrow = scope == Scope::join && out.stride <= 1;
+        auto trips = [&] { return (narrow || out.stride > 1) ? out.packed & 255u : 0u; };
         if (draw) {
             // Limit owned evidence to 16 MiB before allocating. Each trip
-            // selects three X words and three XYZW records. Count from the
+            // selects two or three X words and three XYZW records. Count from the
             // already bound packed view, never from an unchecked draw size.
             constexpr uint64_t max_words = 1u << 22;
             uint64_t words = uint64_t(state.vertex_count)*lane_words;
             if (words > max_words) throw Error{"counter_evidence_limit",0};
             for (id = 0; id < state.vertex_count; ++id) {
                 fetch(input,id,1,&out.packed);
-                if (trips() && scope != Scope::all) {
+                if (trips() && scope != Scope::all && scope != Scope::join) {
                     if (scope == Scope::prove_empty) throw *this;
                     throw Error{"stale_counter_draw",id};
                 }
-                words += trip_words*trips();
+                words += (trip_words-unsigned(narrow))*trips();
                 if (words > max_words) throw Error{"counter_evidence_limit",id};
             }
             draw->selected.resize(words);
@@ -655,8 +720,12 @@ private:
             };
             read(0,element,*x,1);
             read(1,base + uint64_t(out.stride)*count + k,*x,1);
-            read(2,element+1,*x,1);
-            const uint64_t first = 3ull * ((uint64_t(out.data[2][0]) << 8) | out.data[0][0]);
+            uint64_t record = out.data[0][0];
+            if (!narrow) {
+                read(2,element+1,*x,1);
+                record |= uint64_t(out.data[2][0]) << 8;
+            }
+            const uint64_t first = 3*record;
             if (!xyzw) xyzw = view(out.descriptors[3],records);
             for (unsigned j = 0; j < 3; ++j) read(j+3,first+j,*xyzw,4);
             out.active = true;
@@ -691,6 +760,7 @@ private:
     }
 
     std::optional<VertexCounterLoop::Recurrence> recurrence;
+    std::optional<VertexCounterLoop::Join> join;
     std::vector<Read> reads;
     ScalarOffset multiplier;
     std::vector<IndexedBuffer> views;

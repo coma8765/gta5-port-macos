@@ -1801,6 +1801,137 @@ void counter_loop() {
         catch (const Error& e) { if (why == e.reason) return; throw; }
         throw std::runtime_error("accepted invalid counter binding");
     };
+    // Append a genuine second arm with its own allocation. Use SDWA
+    // DWORD adds, reverse MAC operands and put the first W first in VM(0).
+    const auto split = exact.size();
+    auto both = [&](Code code) {
+        const auto shift = code.size()-split;
+        const auto branch = shift+13;
+        const auto skip = code.size();
+        code.push_back(0xbf820000);
+        code[branch]++;
+        code.insert(code.end(),exact.begin()+14,exact.begin()+seed+delta+4);
+        const auto exit = code.size()-1;
+        code.insert(code.end(),{0x4aa2d6f9,0x86060634,0x936a6b04,0x816b816b,
+            0x4aa0d4f9,0x86060633,0xe0002000,0x80025050,0xe0002000,0x80025151,
+            0xbf8c3f71,0xd7460050,0x150u << 18 | 129u << 9 | 0x150u,
+            0xbf8c3f70,0x7ea20d51,0x4aa8a081,0x4ab0a082,0x10b8a2ff,0x3f000000});
+        for (Word r : {80u,84u,88u})
+            code.insert(code.end(),{0xe00c2000,0x80060000u | (r << 8) | r});
+        for (Word j : {0u,1u,2u,3u,4u,5u,6u,11u,7u,8u,9u,10u}) {
+            if (j == 0 || j == 3 || j == 11)
+                code.push_back(j == 0 ? 0xbf8c3f72 : j == 3 ? 0xbf8c3f71 : 0xbf8c3f70);
+            const auto source = j == 11 ? 83 : 80+j+(j >= 3);
+            code.push_back(0x3e00015c | ((64+j) << 17) | (source << 9));
+        }
+        code.push_back(0xbf820000 | ((exit-2-code.size()) & 65535));
+        code[exit] = 0xbf880000 | (code.size()-exit-1);
+        code.push_back(0xbefe0416);
+        code[skip] |= code.size()-skip-1;
+        return code;
+    };
+    {
+        const auto program = both(exact);
+        const auto joined = request(program);
+        fails("unproven_counter_join",[&]{ plan.validate_join(draw); });
+        Word values[1024]{}, vectors[1536*4]{};
+        Word counts[]{0x400,1,0x4ff};
+        const Snapshot spans[]{memory[0],{0x2000,bytes(counts)},{0x4000,bytes(values)},{0x8000,bytes(vectors)}};
+        auto state = draw;
+        state.memory = spans;
+        for (unsigned j = 0; j < 1536*4; ++j)
+            vectors[j] = std::bit_cast<Word>(float(1+j%12));
+        for (Word stride : {0u,1u,2u,3u}) {
+            scalar[0] = stride;
+            const bool narrow = stride <= 1;
+            std::fill_n(values,1024,0);
+            values[stride] = 2;
+            for (unsigned k = 0; k < 255; ++k) values[4+255*stride+k] = k+1;
+            const auto proof = joined.validate_join(state);
+            const auto wave = joined.evaluate_join(state,proof,0,64,0);
+            if (proof.iterations != 256 || proof.active_vertices != 2 ||
+                proof.selected.size() != 3+256*(narrow ? 14 : 15) ||
+                wave.exec != 7 || wave.counter != 255 || wave.vcc_lo != stride*254 ||
+                wave.scc != false || wave.saved_exec != 22 || wave.pending.any() ||
+                wave.lanes[3].known.any())
+                throw std::runtime_error("incorrect stride selection or join mask");
+            for (unsigned n = 0; n < 3; ++n) {
+                const auto& lane = wave.lanes[n];
+                const auto count = counts[n]&255, base = counts[n]>>8;
+                if (!lane.known[50] || lane.vgpr[50] != count || lane.vgpr[51] != base ||
+                    lane.vgpr[52] != base+stride*count || lane.written[50] || lane.written[51] ||
+                    lane.written[52] || lane.written[80] != (n && narrow) ||
+                    lane.written[32] != (n && !narrow) || lane.written[5] ||
+                    (n && lane.vgpr[narrow ? 92 : 60] != std::bit_cast<Word>(n == 1 ? 1.f : 127.5f)))
+                    throw std::runtime_error("incorrect join live-outs");
+                const unsigned sum = n == 0 ? 0 : n == 1 ? 2 : 255*128;
+                for (unsigned j = 0; j < 12; ++j) {
+                    const unsigned component = j == 11 ? 3 : j+(j >= 3);
+                    if (!lane.written[64+j] ||
+                        lane.vgpr[64+j] != std::bit_cast<Word>(float(sum*(1+component))/2))
+                        throw std::runtime_error("incorrect join component");
+                }
+            }
+            auto stale = proof;
+            stale.join->alternate.updates[0].factor_first = false;
+            fails("stale_counter_draw",[&]{ joined.evaluate_join(state,stale,0,64,0); });
+            fails("invalid_loop_float_mode",[&]{ joined.evaluate_join(state,proof,0,32,{}); });
+            values[4+255*stride+254]++;
+            fails("stale_counter_draw",[&]{ joined.recheck(state,proof); });
+        }
+        scalar[0] = 1;
+        counts[2] = 0;
+        values[0] = 512;
+        fails("counter_index_bounds",[&]{ joined.validate_join(state); });
+        values[0] = 0xffffffff;
+        fails("counter_index_bounds",[&]{ joined.validate_join(state); });
+        values[0] = 0;
+        values[1] = 2;
+        vectors[0] = 1;
+        const auto bad = joined.validate_join(state);
+        fails("invalid_counter_float",[&]{ joined.evaluate_join(state,bad,0,32,0); });
+        // Two distinct records and reversed operands. The separately
+        // rounded second product cancels the first exactly.
+        auto normalized = program;
+        normalized[first+delta+12] = normalized[split+17+18] = 0x3b808081;
+        const auto scaled = request(normalized);
+        counts[1] = 2;
+        values[1] = 1;
+        values[2] = 255;
+        values[3] = 3;
+        vectors[0] = 0xbc54073c;
+        vectors[12] = 0x3f8ccccd;
+        const auto result = scaled.evaluate_join(state,scaled.validate_join(state),0,32,0);
+        if (result.lanes[1].vgpr[64] || result.lanes[1].vgpr[92] != 0x3c40c0c2 ||
+            result.lanes[1].vgpr[80] != vectors[12])
+            throw std::runtime_error("alternate record or product rounding");
+        counts[1] = 0;
+        state.memory = state.memory.first(2);
+        const auto empty = joined.evaluate_join(state,joined.validate_join(state),0,32,0);
+        if (empty.exec != 7 || empty.counter || empty.scc || empty.vcc_lo ||
+            empty.lanes[1].written.count() != 12 || empty.lanes[1].known.count() != 15)
+            throw std::runtime_error("zero trip join");
+        const auto start = split+17;
+        auto reject_join = [&](const Code& changed) {
+            const auto other = request(changed);
+            fails("unproven_counter_join",[&]{ other.validate_join(state); });
+        };
+        for (auto [pos,mask] : {std::pair{split,1u}, {split+1,1u}, {start-2,0x200u},
+                {start-1,1u}, {start+1,1u}, {start+2,1u}, {start+5,0x20000u},
+                {start+7,0x10000u}, {start+10,3u}, {start+12,512u}, {start+13,1u},
+                {start+15,(84u^81u)<<17}, {start+17,(92u^88u)<<17}, {start+18,1u},
+                {start+25,1u}, {start+26,0x68000000u}, {start+29,1u}, {start+34,1u},
+                {program.size()-2,1u}, {program.size()-1,2u}}) {
+            auto changed = program;
+            changed[pos] ^= mask;
+            reject_join(changed);
+        }
+        auto swapped = program;
+        swapped[start+26] ^= 1u << 17;
+        swapped[start+27] ^= 1u << 17;
+        reject_join(swapped);
+        scalar[0] = 3;
+    }
     {
         // Independent oracle: each component is constant across records,
         // so the reference is an integer arithmetic series times 1/2.
@@ -2071,7 +2202,7 @@ void counter_loop() {
     linked_controls(early);
     {
         // Only the last lane beyond two waves needs the conditional views.
-        Word counts[1100]{};
+        Word counts[1175]{};
         const Snapshot spans[]{memory[0],{0x2000,bytes(counts)},memory[2],memory[3]};
         auto roots = users;
         roots[22] = 130;
@@ -2102,8 +2233,12 @@ void counter_loop() {
         counts[129] = 0x4ff;
         plan.recheck(many,last);
         roots[22] = many.vertex_count = 1100;
-        std::fill_n(counts,1100,0x4ff);
+        std::fill_n(counts,1175,0x4ff);
         fails("counter_evidence_limit",[&]{ plan.validate(many); });
+        scalar[0] = 1;
+        roots[22] = many.vertex_count = 1175;
+        fails("counter_evidence_limit",[&]{ request(both(exact)).validate_join(many); });
+        scalar[0] = 3;
     }
     // A metadata DWORD selects vertex versus instance, the table entry,
     // and a nonzero packed offset. Use different roots and temporaries
@@ -2137,6 +2272,15 @@ void counter_loop() {
                                  {0x2000,bytes(stream)},memory[2],memory[3]};
         VertexState linked{.users=bank,.memory=regions,.vertex_count=3};
         const auto computed_draw = indirect.validate(linked);
+        const auto branch = request(both(selected));
+        scalar[0] = 1;
+        auto one = linked;
+        one.vertex_count = 2;
+        const auto taken = branch.validate_join(one);
+        if (taken.join->vote != vote || taken.iterations != 1 || taken.selected.size() != 16)
+            throw std::runtime_error("incorrect stride predicate");
+        scalar[0] = 3;
+        fails("stale_counter_draw",[&]{ branch.recheck(one,taken); });
         const auto proof = indirect.step(linked,2,254);
         if (!proof.selection || proof.selection->table_offset != 32 ||
             proof.indices != plan.step(draw,2,254).indices || proof.packed != 0x4ff ||
@@ -2267,6 +2411,25 @@ void counter_loop() {
             mixed.vertex_count = 2;
             for (unsigned j = 768*4; j < 771*4; ++j) records[j] = std::bit_cast<Word>(2.f);
             const auto active = check.evaluate_wave(mixed,check.validate(mixed),0,32,0);
+            const auto pair = request(both(multi));
+            scalar[1] = 1;
+            xyz[0] = 123;
+            other[1] = 456;
+            auto single = mixed;
+            single.vertex_count = 1;
+            const auto waiting = pair.evaluate_join(single,pair.validate_join(single),0,32,0);
+            if (waiting.pending.count() != pending*3 || !waiting.pending[12] ||
+                waiting.lanes[0].vgpr[12] != 123 || waiting.lanes[0].written[12] ||
+                (pending == 2 && (!waiting.pending[16] || waiting.lanes[0].vgpr[16] != 456)))
+                throw std::runtime_error("lost pending join inputs");
+            for (unsigned j = 0; j < 12; ++j) records[j] = std::bit_cast<Word>(2.f);
+            const auto ready = pair.evaluate_join(mixed,pair.validate_join(mixed),0,32,0);
+            if (ready.pending.any() || ready.lanes[0].vgpr[12] != 123 || ready.lanes[0].written[80] ||
+                ready.lanes[1].vgpr[64] != std::bit_cast<Word>(1.f))
+                throw std::runtime_error("wrong retirement at mixed join");
+            for (unsigned j = 0; j < 12; ++j) records[j] = j+900;
+            xyz[0] = other[1] = 0;
+            scalar[1] = 3;
             if (active.pending.any() || active.lanes[0].written[32] ||
                 active.lanes[1].vgpr[64] != std::bit_cast<Word>(1.f))
                 throw std::runtime_error("mixed wave did not retire earlier reads");
@@ -2370,6 +2533,15 @@ void counter_loop() {
                     throw std::runtime_error("wrong independent XY evidence");
                 addressed.recheck(lane,step);
                 const auto xy_draw = addressed.validate(lane);
+                auto single_xy = lane;
+                single_xy.vertex_count = 1;
+                const auto arms_xy = request(both(indexed));
+                xy[29] |= 17u << 16;
+                const auto drained = arms_xy.evaluate_join(single_xy,arms_xy.validate_join(single_xy),0,32,0);
+                if (drained.pending.any() || drained.lanes[0].vgpr[21] != xy[29] ||
+                    drained.lanes[0].vgpr[10] != 17 || drained.lanes[0].written[10])
+                    throw std::runtime_error("wrong XY live-outs");
+                xy[29] &= 65535;
                 xy[62]++; // untouched Z
                 addressed.recheck(lane,xy_draw);
                 addressed.recheck(lane,step);
