@@ -851,11 +851,13 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 const bool neq = i.op == O::VCmpNeqF32;
                 const auto& zero = neq ? i.source0 : i.source1;
                 const auto& operand = neq ? i.source1 : i.source0;
+                const auto op = neq ? ScalarCompare::zero_neq_src : ScalarCompare::src_gt_zero;
+                // Other sources retain the symbolic guard. Once selected,
+                // specialization still requires complete binding evidence.
                 if (zero.kind == K::IntegerInlineConstant && !zero.value &&
                     operand.kind == K::ScalarRegister && literals[operand.reg].empty() &&
-                    !sm.direct(operand.reg,1))
-                    comparison.emplace(masks[106].bit,neq ? ScalarCompare::zero_neq_src :
-                                       ScalarCompare::src_gt_zero,operand.reg,sm);
+                    sm.supports_compare_f32(op,operand.reg,result.reads))
+                    comparison.emplace(masks[106].bit,op,operand.reg,sm);
             }
             break;
         }

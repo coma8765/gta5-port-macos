@@ -113,6 +113,12 @@ class PixelDrawTest(unittest.TestCase):
         self.assertIn("missing_range", missing)
         self.assertIn("invalid_scalar_descriptor_slot", short)
         self.assertEqual(active, skipped)
+        # A two-word load is outside the single-word GT proof. Keep the
+        # symbolic branch and reject the guarded read at its own instruction.
+        wider = (0xf4240a00, *code[1:])
+        raw, linked = self.check_draws(wider, draw(0x40000, 0x42000), extra=resources)
+        self.assertIn("unproven pixel scalar read path", raw)
+        self.assertEqual(linked, raw)
 
     def test_evidence(self):
         for reg, reason in [(0xa1c5, "render state"), (0xa31c, "attachment"),
