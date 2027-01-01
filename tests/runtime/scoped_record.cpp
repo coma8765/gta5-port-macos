@@ -324,6 +324,57 @@ int main() try {
                {0xc0031500, 7, 8, 9, 0xa079});
     grow_fixed(sites[11].nid, {.rdi=dcb, .rsi=upper | 120, .rdx=0x100}, {0xc0012d00, 120, 0x22});
 
+    // A draw offset is indivisible. Preserve both the original operands
+    // and the reserved tail while a guest callback replaces the DCB.
+    for (uint32_t count : {0u, 17u}) {
+        constexpr std::string_view nid = "B+aG9DUnTKA";
+        const cpu::Registers args{.rdi=dcb, .rsi=upper | 7, .rdx=upper | count,
+                                  .rcx=count ? 0x100000100ull : 0x100ull};
+        const auto plan = scoped_fixed_words(nid, args);
+        check(plan && plan->checked_append && plan->size == 5 && plan->groups[0] == 5);
+        check(!scoped_fixed_words("B+aG9DUnTK", args) && !scoped_fixed_words("B+aG9DUnTKAX", args));
+        ScopedContextOp op;
+        op.begin(dcb, *plan);
+        store(dcb, Descriptor{cursor, cursor + 24, cursor, 0, 0, user, 2});
+        fail_advance(op, false, "unsupported_agc_command_capacity");
+        store(dcb, Descriptor{cursor, cursor + 24, cursor, 0, target, user, UINT32_MAX});
+        fail_advance(op, false, "unsupported_agc_command_capacity");
+        store(dcb, Descriptor{cursor, cursor + 24, cursor, 0, target, user, 2});
+        const auto before = snapshot();
+        check(!op.advance(*engine, false) && op.requested == 7 && op.callback == target &&
+              op.user == user && before == snapshot());
+        auto short_resume = op;
+        fail_advance(short_resume, true, "insufficient_agc_growth");
+        auto bad_resume = op;
+        store(dcb, Descriptor{scratch, scratch + 28, scratch, 0, target, user, 2});
+        fail_advance(bad_resume, true, "invalid_agc_packet_range");
+
+        const auto next = cursor + 128;
+        store(dcb, Descriptor{next, next + 28, next, 0, target, user, 2});
+        const std::array<uint32_t, 5> words{0xc0033500, count ? count : 1u, 7, count, count ? 0u : 0x20u};
+        auto expected = snapshot();
+        const auto end = next + sizeof(words);
+        std::memcpy(expected.data() + 16, &end, sizeof(end));
+        std::memcpy(expected.data() + (next - dcb), words.data(), sizeof(words));
+        check(op.advance(*engine, true) == next && snapshot() == expected);
+        fail_advance(op, true, "invalid_agc_context_resume");
+
+        // An exact fit needs no callback and must produce the same packet.
+        store(next, sentinel);
+        store(dcb, Descriptor{next, next + 28, next, 0, target, user, 2});
+        op.begin(dcb, *plan);
+        check(op.advance(*engine, false) == next && !op.requested && !op.callback);
+        std::array<uint8_t, sizeof(words)> recorded{};
+        engine->read(next, recorded);
+        check(std::bit_cast<std::array<uint32_t, 5>>(recorded) == words);
+
+        constexpr auto local = scratch + 128, storage = local + sizeof(Descriptor);
+        store(local, Descriptor{storage, storage + 0x400, storage + 0x3f0, storage + 0x400, target});
+        op.begin(local, *plan, scratch, {scratch, scratch + map_size});
+        fail_advance(op, false, "invalid_agc_scratch_cursor");
+        check(!op.requested && !op.callback);
+    }
+
     // An empty command buffer can acquire its first backing through the
     // guest callback. A zero jump target is a placeholder for later patching.
     auto grow_jump = [&](std::string_view nid, cpu::Registers args, std::array<uint32_t, 4> words) {
