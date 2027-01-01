@@ -33,6 +33,7 @@ struct PixelPredicates {
         std::bitset<108> written;
         bool alternate{};
         bool outer_restore{};
+        bool discarded{};
         unsigned restore_pc{};
         std::bitset<108> first_wait{};
         bool full_wait_after_restore{};
@@ -279,11 +280,13 @@ struct PixelPredicates {
     void join(unsigned pc, PixelInputs& inputs, std::string& body, auto require) {
         auto& region = regions.back();
         require(!local_copy() && (!region.target || pc == region.target));
-        if (region.condition == "false" && region.target) {
-            // The branch skipped every instruction in this arm. Restore
-            // even definitions which existed only in the first arm.
+        if (region.discarded || (region.condition == "false" && region.target)) {
+            // Only the opposite arm can export. In a verified lane-local
+            // suffix even a definition exclusive to that arm is sufficient.
+            // Unlike a skipped arm, a discarded arm may have scalar effects.
             inputs.regs = std::move(region.before);
             inputs.packed = region.packed_before;
+            if (region.discarded) forget_writes(region);
             regions.pop_back();
             return;
         }

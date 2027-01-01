@@ -248,6 +248,38 @@ def run(probe):
           restore_word=0xBEFE0A18), 'SAndn2B64')
     check(probe, 'filtered-save', terminal(quad, 24, [mov(25, 129), zero, restore(24), *END],
           restore_word=0xBEFE0A18), 'SMovB32')
+    # EXECZ bypasses the kill when its arm is empty. SCC0 skips the
+    # whole wave only when the updated original coverage is empty.
+    def guarded_kill(name, *args, alternate=False, before=(), after=(), suffix=(),
+                     mask=VCC, outer=24, tail=disabled, first=(zero,), common=(), helpers=(), **kwargs):
+        kill = sop2(21, 24, 24, 126)
+        branch = 0xBF840000 | (len(after) + len(common) + len(suffix) + 2 + len(END))
+        body = [*before, kill, branch, *after]
+        region = (arms(first, body) if alternate else
+                  [save(12, mask), 0xBF880000 | len(body), *body, restore(12)])
+        region[-1:-1] = common
+        check(probe, name, [saved[0], *helpers, zero, varying, *region, *suffix, restore(outer), *END, *tail],
+              *args, **kwargs)
+
+    guarded_kill('kill-first', contains=['bool p20 = !(p8);', 'if (!p20) discard_fragment();'])
+    guarded_kill('kill-complement', alternate=True,
+                 contains=['bool p32 = !(!p8);', 'if (!p32) discard_fragment();'])
+    guarded_kill('kill-live-source', alternate=True, first=[0x7E080281], suffix=[0x7E000304],
+                 contains=['uint r44 = r20;'])
+    guarded_kill('kill-dead-source', before=[0x7E080281], suffix=[0x7E000304], stop='VMovB32')
+    guarded_kill('kill-wave', mask=24, contains=['!(true)', 'discard_fragment();'])
+    guarded_kill('kill-before-high', 'SMovB32', before=[mov(25, 128)])
+    guarded_kill('kill-after-low', 'SMovB32', suffix=[mov(24, 128)])
+    guarded_kill('kill-early-restore', 'SMovB64', after=[restore(12)])
+    guarded_kill('kill-wrong-outer', 'SMovB64', outer=12)
+    guarded_kill('kill-invalid-tail', 'SAndn2B64', tail=[disabled[0], *END])
+    guarded_kill('kill-image', 'ImageSample', after=sample)
+    guarded_kill('kill-read', 'SLoadDwordx4', suffix=read)
+    guarded_kill('kill-common-read', 'SLoadDwordx4', common=read)
+    guarded_kill('kill-helpers', 'SAndn2B64', helpers=[0xBEFE0A7E])
+    guarded_kill('kill-twice', 'SAndn2B64', suffix=[sop2(21, 24, 24, VCC), 0xBF840004])
+    guarded_kill('kill-scc', 'SCbranchScc0', suffix=[0xBF840000])
+
     # A shared target must restore the enclosing pair exactly. A bypassed
     # inner save can be overwritten, but the live outer save is protected.
     nested = [*arm, 0xBF880004, save(14, VCC), 0xBF880002, 0x7E000281]
