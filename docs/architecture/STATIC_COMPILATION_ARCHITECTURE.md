@@ -341,6 +341,19 @@ to off. Unresolved comparisons that require guest execution use the
 [checked frame](../../experiments/live/scoped_comparator.hpp) and ordinary
 dispatch. Invalid targets still follow the service's error path.
 
+The [four-way verification](CALLBACK_VERIFICATION.md) keeps both defaults off.
+The following matrix separates proof reuse from compiled dispatch. No route
+uses the title, a shader identity or a fixed guest address.
+
+| Live capability | Route and decision |
+| --- | --- |
+| Trivial request or [verified narrow sort](../../experiments/live/scoped_live.cpp#L2141-L2159) | Existing synchronous service. No new proof credit. |
+| Expanded unsigned sort | [Validate the key](../../experiments/live/scoped_qsort.hpp) at the live RCX target. Opt-in metadata can replace decoding. A miss still tries runtime verification. Keep the existing stable commit. |
+| Nonempty isolated search | Only [main before worker creation](../../experiments/live/scoped_live.cpp#L1588-L1596) can opt into the [R8 unsigned dword loop](../../experiments/live/scoped_bsearch.hpp#L31-L87). Require the current proof, exact body, bridge and disjoint checked operands. Publish the frame and registers once. |
+| Effectful or unproved comparator | Use the scheduled [guest call and return](../../experiments/live/scoped_comparator.hpp). A current compiled body runs through the [dispatcher](../../src/cpu/arm_native.cpp). An unknown entry keeps checked execution. |
+| Changed target, image, epoch or ABI | [Refuse stale proof](../../src/cpu/arm_native.cpp#L994-L1024). Apply ordinary live validation, preserve faults and resume from committed state. |
+| Lifecycle or other non-comparator | Keep the providers and scheduler below. No direct entry. |
+
 The [compiled comparison study](../../experiments/live/callback_profile.md#side-effecting-compiled-comparisons)
 at `9f7cb397` found one outer probe per productive entry. The miss after
 return belonged to the continuation. In [20 generated comparisons](https://github.com/coma8765/gta5-port-macos/pull/2270),
@@ -359,7 +372,7 @@ a lifecycle hook. Direct entry remains disabled for every family below.
 | Notification | [NP and NetCtl polls](../../experiments/live/scoped_np_callbacks.hpp) keep nested polls per thread, validate the target and advance after each guest return. |
 
 The [signed worker regression](../../tests/runtime/static_worker.py) compares
-three once requests with both experiments off and on. The first body fails,
+three once requests under all four switch combinations. The first body fails,
 a changed body succeeds and the published flag completes the third request
 without a call. The [checkpoint guard](../../experiments/live/scoped_live.cpp#L722-L740)
 rejects a save inside the first body. The [scheduler fixture](../../tests/runtime/scoped_workers.cpp)
