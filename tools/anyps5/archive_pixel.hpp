@@ -1,6 +1,9 @@
 #pragma once
 
 #include "archive_pixel_guarded_read.hpp"
+#include "archive_pixel_exec_buffer_eight.hpp"
+#include "archive_pixel_direct_exec_word.hpp"
+#include "archive_pixel_direct_exec_112.hpp"
 #include "archive_pixel_dual_scc_pair.hpp"
 #include "archive_pixel_pair_compare.hpp"
 #include "archive_pixel_pair_multiply.hpp"
@@ -15,6 +18,7 @@
 #include "archive_pixel_post_sibling_word.hpp"
 #include "archive_pixel_cmpx_lt_restore.hpp"
 #include "archive_pixel_scc.hpp"
+#include "archive_pixel_quad_taken_scc.hpp"
 #include "archive_pixel_saved_vote.hpp"
 #include "archive_pixel_math.hpp"
 #include "archive_pixel_writeback.hpp"
@@ -51,6 +55,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     unsigned bit_branch = 0;
     uint32_t bit_mask = 0;
     ScalarOffset bit_source;
+    PixelQuadTakenScc taken_quad;
     std::string unsigned_bit;
     ScalarOffset unsigned_source;
     std::optional<unsigned> write_pc;
@@ -60,6 +65,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     }
     PixelExports exports;
     PixelCoverage coverage;
+    PixelDirectExec112 direct112;
     PixelDualSccPair dual_pair;
     PixelPairCompare pair_compare;
     PixelPairWord pair_word;
@@ -69,6 +75,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     ProgramAdd relocation;
     PixelPredicates pred;
     PixelReadChoice choices;
+    PixelExecBufferEight eight;
+    PixelDirectExecWord direct_word;
     PixelNestedExecPair nested;
     PixelSingleExecPair single_pair;
     PixelSiblingWord sibling_word;
@@ -220,6 +228,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         if (pair_arm && !choices.waiting.empty())
             require(choices.waiting.size() == (pc == pair_compare.compare+136 ? 8 : 4));
         else if (!choices.waiting.empty() && !delayed && !filtered_mad &&
+                 pc >= eight.drain && pc >= direct_word.drain &&
                  pc >= single_pair.drain && pc >= cmpx_lt.drain &&
                  pc >= sibling_word.drain && pc >= post_word.drain &&
                  i.op != O::SWaitcnt && i.op != O::SCbranchVccz) {
@@ -1103,6 +1112,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             }
             require(choices.waiting.empty() || (pair_arm && i.op == O::SCbranchScc1 &&
                     pc == pair_compare.compare+16 && choices.waiting.size() == 4));
+            if (i.op == O::SCbranchScc0 && condition == unsigned_bit && !pred.guarded() &&
+                !pending && choices.waiting.empty() && inputs.issued == inputs.retired)
+                taken_quad.branch(program,i,condition,unsigned_source);
             if (i.op == O::SCbranchVccnz || i.op == O::SCbranchScc1) condition = pred.invert(condition);
             pred.enter(condition,pc,i.branchTarget,pred.none,inputs,require);
             if (pred.activity() == PixelPredicates::Activity::inactive) skip_until = i.branchTarget;
@@ -1155,6 +1167,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             } else if (cmpx_lt.load && pc == cmpx_lt.load) {
                 require(!pending && choices.waiting.empty() && pred.regions.size() == 2);
                 choices.covered(i,pred.active_lanes(),nullptr,pred,sm,result,body,require);
+            } else if (!loop && !outer && !row && !mask_loop && !pending && !coverage.empty &&
+                       !vote_join && !retained_end && back_edges.empty() && inputs.issued == inputs.retired &&
+                       direct112.issue(program,i,pred,sm,result,choices,body,require)) {
+                comparison.reset();
             } else if (i.op == O::SBufferLoadDwordx4 && complement_pc &&
                        (pred.regions.size() == 1 || (pc < vote_join && pred.regions.size() == 2 &&
                         pred.regions.back().target == vote_join)) &&
@@ -1172,8 +1188,20 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                          sibling_word.issue(program,i,pred,sm,result,choices,body,require)) ||
                         post_word.issue(program,i,pred,sm,result,choices,inputs,body,require))) {
                 comparison.reset();
+            } else if (!loop && !outer && !row && !mask_loop && !pending && !coverage.empty &&
+                       !vote_join && !retained_end && back_edges.empty() &&
+                       (eight.issue(program,i,pred,sm,result,choices,body,require) ||
+                        direct_word.issue(program,i,pred,sm,result,choices,body,require))) {
+                comparison.reset();
+            } else if (!loop && !outer && !row && !mask_loop && !pending && !coverage.empty &&
+                       back_edges.empty() && choices.waiting.empty() && inputs.issued == inputs.retired &&
+                       taken_quad.matches(program,i,pred,sm,result)) {
+                choices.covered(i,pred.regions.front().condition,nullptr,pred,sm,result,body,require);
+                comparison.reset();
             } else if (pixel_scalar_read(program,i,pred,sm,result,args,require)) {
+                eight.commit(pc,result.reads.back(),pred,body,require);
                 nested.commit(pc,result.reads.back(),pred,body,require);
+                direct_word.commit(pc,result.reads.back(),pred,require);
                 pending = true;
             }
             break;
@@ -1848,7 +1876,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                                  " (RDNA op " + std::to_string(opcode) + ")");
     }
     require(choices.waiting.empty());
-    require(!nested.owner);
+    require(!nested.owner && !direct_word.owner);
+    require(!eight.owner && !eight.second);
     choices.validate(result,require);
     require(!wqm_spill.live());
     require(ended && !mask_loop && !loop && !outer && !pred.guarded() && entry_spill.high == entry_spill.none);
