@@ -116,6 +116,7 @@ if(BUILD_TESTING)
                     pixel_after_exec_inputs pixel_exec_indirect_pair pixel_exec_s40_quad pixel_exec_word_184
                     pixel_filtered_word pixel_indexed_filter pixel_mad_entry pixel_reloaded_exec_word
                     pixel_single_scc_quad vertex_scc_raw_word
+                    pixel_bfe_entry pixel_mixed_pack
                     vertex_count_arm vertex_direct_count vertex_scc_word_shape vertex_count_xy
                     vertex_scc_direct_quad vertex_entry_vote_pair
                     vertex_scc_pointer_quad vertex_exec_two_joins vertex_exec_descriptor_980
