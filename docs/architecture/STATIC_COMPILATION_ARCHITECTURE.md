@@ -215,8 +215,9 @@ compare compiler changes separately from timed worker preparation.
    optimizing each handler.
 
    The [emitter][units] targets 18,432 dedicated instructions per ordinary
-   compilation unit, with 2 to 24 units per image. It rotates groups of up
-   to 128 adjacent blocks across units and keeps graph wrappers together.
+   compilation unit, with 2 to 24 units per image with lowered blocks.
+   It rotates groups of up to 128 adjacent blocks across units and keeps
+   graph wrappers together.
    The [owner unit][combined] combines the images' address tables and
    descriptors into a single program. For each image with native spans,
    the [generator](../../tools/arm_spans.py) streams their bytes in guest
@@ -224,7 +225,9 @@ compare compiler changes separately from timed worker preparation.
    guest address order, independent of library load order. Each 24-byte
    `Span` carries the guest PC, a pointer relocation with a byte offset
    into that image's payload, and the length. Gaps take no storage.
-   A checked-only library retains its image descriptor without a payload.
+   A checked-only library retains its image descriptor and shared header
+   without a span payload or C++ job. The owner's ordered includes identify
+   every image for memory accounting, span validation and cold audit.
 
    The [entry writer](../../tools/arm_entries.py) produces one ARM64
    Mach-O object in image address order. Each 16-byte record has the exact

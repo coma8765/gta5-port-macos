@@ -76,7 +76,8 @@ class Provenance(unittest.TestCase):
 
     def test_combined_owner_with_checked_only_library(self):
         audit = self.attempt('cold')
-        headers = [write(self.stage / 'program.hpp')]
+        includes = ''.join(f'#include "{i}/program.hpp"\n' for i in range(3))
+        headers = [write(self.stage / 'program.hpp', includes.encode())]
         write(self.stage / 'shared.hpp')
         for name in ('entries.o', 'spans.o'):
             write(self.stage / name)
@@ -84,18 +85,30 @@ class Provenance(unittest.TestCase):
         for index in range(3):
             directory = self.stage / str(index)
             directory.mkdir(mode=0o700)
-            headers.append(write(directory / 'image0.hpp'))
             write(directory / 'shared.hpp')
             header = write(directory / 'program.hpp')
             if index != 1:
+                headers.append(write(directory / 'image0.hpp'))
                 write(header, f'extern "C" const uint8_t ps5_spans_{4096 + index}[1];'.encode())
                 assembly.append(write(directory / 'span_data.s'))
                 write(directory / 'spans.bin')
         for invalid in (assembly[:1], assembly[::-1], [*assembly, assembly[0]]):
             with self.assertRaises(ValueError):
                 audit.generated(headers, invalid)
+        checked = self.stage / '1'
+        stale = write(checked / 'image0.hpp')
+        with self.assertRaises(ValueError):
+            audit.generated(headers, assembly)
+        stale.unlink()
+        for name in ('program.hpp', 'shared.hpp'):
+            (checked / name).unlink()
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                audit.generated(headers, assembly)
+            write(checked / name)
         audit.generated(headers, assembly)
         self.assertEqual(list(audit.units.values()), [*headers, *assembly])
+        for name in ('program.hpp', 'shared.hpp'):
+            self.assertEqual(audit.artifacts['1/' + name]['origin'], 'generate')
 
     def test_cache_miss_still_requires_a_fresh_producer(self):
         audit, obj, compile_cmd = self.cold()

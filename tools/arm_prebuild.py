@@ -291,6 +291,10 @@ class ImageUnits:
         width = max(1, (ordinary + count - 1) // count)
         self.width = min(BLOCKS_PER_STRIPE, width)
         print('#include "shared.hpp"', file=owner)
+        # Compact blocks still need both resume tables. Only an entirely
+        # checked library has no definitions to route to ordinary units.
+        if self.library and not blocks and not graphs:
+            count = 0
         self.parts = [self.image(f'image{index}.hpp') for index in range(count)]
         self.next = self.graph = 0
 
@@ -445,10 +449,22 @@ def generate_images(header, rx, base, entry, stats, seeds, timings, libraries, *
     return finish(headers)
 
 
+def image_directories(owner):
+    """Follow the combined owner's ordered includes, even for images with no jobs."""
+    directories = []
+    with owner.open('rb') as stream:
+        while (line := stream.readline(128)).startswith(b'#include "') and line.endswith(b'/program.hpp"\n'):
+            index = len(directories)
+            if line != f'#include "{index}/program.hpp"\n'.encode():
+                raise Failure('invalid_image_inventory')
+            directories.append(owner.parent / str(index))
+    return directories or [owner.parent]
+
+
 def assembly_sources(headers, span_data):
     # A checked-only library contributes its descriptor but no spans.
     # Every nonempty image needs its bytes even without resume handlers.
-    directories = list(dict.fromkeys(h.parent for h in headers[1:]))
+    directories = image_directories(headers[0])
     expected = []
     for directory in directories:
         declarations = re.findall(rb'^extern "C" const uint8_t ps5_spans_([0-9]+)\[([0-9]+)\];$',
@@ -542,7 +558,7 @@ def compile_headers(headers, compile_unit, result):
     shared = headers[0].with_name('shared.hpp').stat().st_size
     sizes = [path.stat().st_size + shared for path in headers]
     # The combined owner includes each image's declarations and descriptor.
-    directories = {path.parent for path in headers[1:] if path.parent != headers[0].parent}
+    directories = set(image_directories(headers[0])) - {headers[0].parent}
     for directory in directories:
         sizes[0] += sum((directory / name).stat().st_size
                         for name in ('program.hpp', 'shared.hpp'))

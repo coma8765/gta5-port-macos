@@ -72,7 +72,9 @@ class Audit:
                     for h in headers[1:]))
         expected = {*headers, self.stage / 'shared.hpp'}
         data = []
-        for directory in dict.fromkeys(h.parent for h in headers[1:]):
+        directories = prebuild.image_directories(headers[0]) if headers[1:] else []
+        require(all(h.parent in directories for h in headers[1:]))
+        for directory in directories:
             if directory != self.stage:
                 expected.update(directory / name for name in ('program.hpp', 'shared.hpp'))
             if directory == self.stage or re.search(rb'extern "C" const uint8_t ps5_spans_[0-9]+\[[0-9]+\];',

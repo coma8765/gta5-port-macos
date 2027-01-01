@@ -111,7 +111,7 @@ class CompileSchedule(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             headers = [root / 'program.hpp']
-            headers[0].touch()
+            headers[0].write_text('#include "0/program.hpp"\n#include "1/program.hpp"\n')
             (root / 'shared.hpp').touch()
             for name in ('0', '1'):
                 directory = root / name
@@ -129,6 +129,11 @@ class CompileSchedule(unittest.TestCase):
             memory.return_value = 5 * GIB
             self.assertEqual(prebuild.compile_headers(headers, headers.index, result), [0, 1, 2])
             self.assertEqual(result['compile_workers'], 2)
+            # The second descriptor and declarations remain in the owner
+            # even when that image contributes no jobs.
+            headers.pop()
+            self.assertEqual(prebuild.compile_headers(headers, headers.index, result), [0, 1])
+            self.assertEqual(result['compile_workers'], 1)
 
     @patch.object(subprocess, 'check_output')
     def test_capacity(self, probe):

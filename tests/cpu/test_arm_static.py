@@ -406,6 +406,28 @@ class LibraryInputs(unittest.TestCase):
                 self.assertIn(symbol, resumes)
                 self.assertIn(f'_{symbol}:', assembly)
 
+    def test_checked_libraries_add_no_compile_jobs(self):
+        base = 0x10000
+        main = bytes.fromhex('75 02 90 90 90 90 75 02 90 90 eb 00') * 4 + b'\xc3'
+        self.write('image', main)
+        self.write('seeds', b'elf no-unwind-header\n')
+        self.write('checked', bytes.fromhex('0f 0b'))
+        for count in (0, 1, 2, 4, 8):
+            with self.subTest(count=count):
+                stage = self.root / str(count)
+                stage.mkdir()
+                callbacks, tables = stage / 'callbacks', stage / 'tables'
+                callbacks.touch()
+                tables.touch()
+                libraries = [arm_prebuild.Library(pc, pc, 'a'*64, self.root / 'checked',
+                                                  callbacks, tables, self.root / 'seeds')
+                             for pc in range(2 * base, (count + 2) * base, base)]
+                headers, spans, _ = arm_prebuild.generate_images(
+                    stage / 'program.hpp', self.root / 'image', base, base, False, (), {}, libraries)
+                self.assertEqual(len(headers), 4)
+                self.assertEqual(len(arm_prebuild.assembly_sources(headers, spans)), 2)
+                self.assertEqual(len(arm_prebuild.image_directories(headers[0])), count + 1)
+
     def test_checked_only_library_retains_identity(self):
         # UD2 has no native lowering. Only the main image must yield a graph.
         code = bytes.fromhex('0f 0b')
@@ -416,7 +438,17 @@ class LibraryInputs(unittest.TestCase):
         self.write('image', bytes.fromhex('eb 00 c3'))
         images = self.parse([dict(self.row, entry=self.row['base'])])
         header = self.root / 'program.hpp'
-        arm_prebuild.generate_images(header, self.root / 'image', BASE, BASE, False, (), {}, images)
+        headers, payloads, _ = arm_prebuild.generate_images(
+            header, self.root / 'image', BASE, BASE, False, (), {}, images)
+        self.assertFalse(any(h.parent == self.root / '1' for h in headers))
+        self.assertEqual(set(p.name for p in (self.root / '1').iterdir()), {'program.hpp', 'shared.hpp'})
+        arm_prebuild.assembly_sources(headers, payloads)
+        descriptor = self.root / '1/program.hpp'
+        original = descriptor.read_bytes()
+        descriptor.write_bytes(original + b'extern "C" const uint8_t ps5_spans_123[1];\n')
+        with self.assertRaisesRegex(arm_prebuild.Failure, 'invalid_static_spans'):
+            arm_prebuild.assembly_sources(headers, payloads)
+        descriptor.write_bytes(original)
         self.assertIn('const Entry entries[2]', header.read_text())
         self.assertFalse((self.root / '1/resumes.hpp').exists())
         self.assertFalse((self.root / '1/resume_data.s').exists())

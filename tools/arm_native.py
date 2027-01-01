@@ -688,7 +688,7 @@ def emit(blocks, spans, observed, regions=None, graphs=(), *, shortcuts=None,
             # walks every target for each step that indexes the table.
             units.stream = units.parts[0]
             yield from resumes.heads(shared_resume, linked=True)
-        # Every image has at least two ordinary units. Separate the step
+        # Every image with resumes has at least two ordinary units. Separate the step
         # pointers from advance() so LLVM cannot expand the dispatch cycle.
         step_unit = units.parts[1] if linked else None
         units.stream = units.image('resumes.hpp')
