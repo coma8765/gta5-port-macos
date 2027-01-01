@@ -508,6 +508,34 @@ def fixtures(probe, tmp):
     prefix_release = [0xc0064900, 0x52d, 0x20010000, 0x3008, 0, 1, 0, 0]
     check_marker('cx-release-alias', cx + prefix_release + setup + write_barrier(22),
                  dict(status='blocked', reason='sync_label', word=5))
+    # A release neither binds a program nor changes a previous binding.
+    # Original draw words include the five-word CX and the eight-word release.
+    pixel = pixel_result(cx + setup + bind + release + indexed)
+    assert pixel.returncode == 0, pixel
+    assert [line for line in pixel.stdout.splitlines() if line.startswith((b'UNMATCHED', b'END'))] == [
+        b'UNMATCHED\t8', b'END\tpixel-1-26'], pixel
+    pixel = pixel_result(cx + release + setup)
+    assert pixel.returncode == 0 and pixel.stdout == b'UNMATCHED\t16\n', pixel
+    pixel = pixel_result(cx + bind + release + bind[:2] + [0x21, 0] + setup)
+    assert pixel.returncode == 0 and pixel.stdout == b'UNMATCHED\t24\n', pixel
+    assert pixel_result(cx + release + bind + setup + write_barrier(26)).returncode == 0
+    for words, reason in [
+            (cx + setup + release[:-1], b'truncated_packet'),
+            (cx + [release[0]-0x10000] + release[1:-1] + setup, b'invalid_release'),
+            (cx + [release[0], release[1] | 0x80000000] + release[2:] + setup,
+             b'invalid_standalone_release'),
+            (cx + setup + event, b'incomplete_sync'),
+            (cx + event + release + setup, b'unsupported_sync'),
+            (cx + prefix_release + setup + write_barrier(22), b'sync_label'),
+            (cx + release + missing + setup, b'missing_range'),
+            (cx + release + [0xc0031500, 1, 2, 1, 0x41] + setup, b'unsupported_dispatch'),
+            (cx + release + setup[:5] + [0x3000] + setup[6:] + write_barrier(22), b'sync_label')]:
+        pixel = pixel_result(words)
+        assert pixel.returncode == 2 and not pixel.stdout and pixel.stderr.strip() == reason, pixel
+    for address in (0x1000, 0x1ffc, 0x3008, 0x3030, 0x9000):
+        write = prefix_release[:3] + [address] + prefix_release[4:]
+        pixel = pixel_result(cx + write + bind + setup)
+        assert pixel.returncode == 2 and not pixel.stdout and pixel.stderr.strip() == b'sync_label', pixel
     check_marker('cx-missing', cx + missing + setup,
                  dict(status='blocked', reason='missing_range', word=5), [])
     for tag, words, at in [
