@@ -5,6 +5,10 @@ ARM64 recompilation, start with a generated application and check that its
 signed worker runs code compiled before launch. Run the commands below from
 the repository root. After setup, they need no network access or game files.
 
+For shader translator changes, run the [golden shader tests](../../TESTING.md#golden-shader-regression-tests).
+The [generated Animal Well lighting example](SHADER_GOLDENS.md) checks
+descriptor bindings, translated source and offscreen Metal pixels.
+
 ## Check a generated static worker
 
 Follow the [Release build instructions](../../README.md#build-and-test).
