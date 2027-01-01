@@ -51,7 +51,13 @@ struct PixelCoverage {
         using O = RdnaOpcode;
         using F = RdnaInstructionFamily;
         if (!empty) return;
-        if (restored) require(i.op == O::Exp || i.op == O::SEndpgm);
+        if (restored) {
+            // A plain lane-local move may prepare an export. The normal
+            // operand checks still validate both source and destination.
+            const auto src = i.rawWords[0] & 511u;
+            const bool move = i.op == O::VMovB32 && i.family == F::VOP1 && (src < 249 || src >= 255);
+            require(move || i.op == O::Exp || i.op == O::SEndpgm);
+        }
         // A discarded wave might have skipped every resource access.
         if (i.family == F::SMEM)
             throw std::runtime_error("unproven pixel scalar read path at byte " +

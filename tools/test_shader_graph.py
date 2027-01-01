@@ -159,6 +159,16 @@ def run(probe):
     quad = [0xBE98047E, 0xBEFE0A7E, varying, sop2(21, 24, 24, VCC)]
     check(probe, 'quad-filter', terminal(quad, 24, [zero, restore(24), *END],
           restore_word=0xBEFE0A18), contains=['discard_fragment();', '!(p8)'])
+    def after_restore(name, steps, *args, **kwargs):
+        live = [zero, restore(24), *steps, *END]
+        check(probe, name, terminal(quad, 24, live, restore_word=0xBEFE0A18), *args, **kwargs)
+
+    after_restore('setup-value', [zero], contains=['discard_fragment();'])
+    after_restore('setup-copy', [0x7E020300, 0x7E000301], contains=['discard_fragment();'])
+    after_restore('setup-undefined', [0x7E00032F], 'VMovB32')
+    after_restore('setup-permute', [0x7E0002FA, 0xFF00E400], 'VMovB32')
+    after_restore('setup-control', [0xBF820000], 'SBranch')
+    after_restore('setup-read', read, 'SLoadDwordx4')
     all_off = [0xBE8C047E, sop2(21, 12, 12, 12)]
     check(probe, 'discard-all', terminal(all_off, 12, final), contains=['!(true)'])
     all_on = [0xBE8C0480, sop2(21, VCC, 126, 12)]
@@ -289,6 +299,19 @@ def run(probe):
     for bits in (0x80000000, 0x3F000000, 0x3FC00000, 0x40200000, 0xBFC00000):
         vertex('nearest-even', [0x7E0A02FF, bits, 0x7E0A4705],
                contains=[f'{bits}u', 'rint(as_type<float>(r0))'])
+    for opcode, fn in [(0xD5510005, 'fmin'), (0xD5540005, 'fmax')]:
+        for mask in (0, 1, 2, 4, 7):
+            args = [f'as_type<float>({v})' for v in ('id', 'inst', 'id')]
+            x, y, z = [f'abs({v})' if mask & (1 << k) else v for k, v in enumerate(args)]
+            vertex(f'{fn}-three-{mask}', vop3(opcode | mask << 8),
+                   contains=[f'{fn}({fn}({x}, {y}), {z})'])
+    vertex('max3-early', xy + vop3(0xD5540008), 'VMax3F32')
+    vertex('min3-dst', xy + vop3(0xD5510005, 264, 264, 264), 'VMin3F32')
+    vertex('max3-missing', vop3(0xD5540005, z=273), 'VMax3F32')
+    vertex('max3-selection', vop3(0xD5540805), decode_error='VOP3')
+    scaled = vop3(0xD5540005)
+    scaled[1] |= 1 << 27
+    vertex('max3-scale', scaled, 'VMax3F32')
     vertex('nearest-early', xy + [0x7E0A4705], 'VRndneF32')
     vertex('nearest-dst', xy + [0x7E0A4708], 'VRndneF32')
     vertex('nearest-unknown', [0x7E0A4709], 'VRndneF32')
