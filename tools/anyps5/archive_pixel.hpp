@@ -130,6 +130,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     std::optional<PixelLoop> loop, outer, row;
     std::optional<PixelMaskLoop> mask_loop;
     std::vector<PixelLoop> retained_loops;
+    std::bitset<256> retained_writes;
     unsigned retained_compare = 0, retained_reg = 0, retained_end = 0;
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
@@ -176,11 +177,19 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 if (pc == retained_loops.back().latch) {
                     PixelMaskLoop::retained_literals(program,retained_loops.back(),pred);
                     retained_loops.clear();
+                    retained_writes.reset();
                 }
                 pc += 4;
                 continue;
             }
-            require(PixelMaskLoop::retained_effect(i));
+            // A pre-WQM or loop-carried value need not cover helpers.
+            // Require an in-place read of a fresh straight-line definition.
+            // Keep both loop matchers on their original arithmetic subset.
+            if (i.op == O::VRsqF32) {
+                const auto r = i.source0.reg;
+                require(retained_loops.empty() && PixelMaskLoop::retained_rsq(i) &&
+                        retained_writes[r] && !inputs.regs[r].empty());
+            } else require(PixelMaskLoop::retained_effect(i));
         }
         if (pred.guarded()) pred.filter_join(pc,inputs,body,require);
         if (pred.guarded() && pred.regions.back().target == pc && pred.regions.back().restore_pc) {
@@ -412,6 +421,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             const auto name = "r" + std::to_string(pc);
             body += "    uint " + name + " = " + value + ";\n";
             inputs.put(dst,name,require);
+            if (pc < retained_end) retained_writes.set(dst,!sdwa);
             return name;
         };
         auto emit_float = [&](std::string value) {
@@ -1068,6 +1078,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         i.source1.kind == K::VectorRegister && i.source1.reg == retained_reg);
                 auto& arm = pred.regions.back();
                 require(!arm.target && arm.restore != pred.none && arm.start+4 == pc);
+                retained_writes.reset();
                 retained_end = comparison_arm(program,i,arm.restore,require);
                 arm.target = retained_end;
                 const auto bit = define("bool",arm.condition + " && (" +
