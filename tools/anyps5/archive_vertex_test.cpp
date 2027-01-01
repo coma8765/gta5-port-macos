@@ -632,7 +632,9 @@ void descriptor_lifetimes() {
 void spill_descriptors() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
-    for (bool extract : {false,true}) {
+    enum Schedule { reload, field, field_mac };
+    for (auto schedule : {reload,field,field_mac}) {
+        const bool extract = schedule != reload;
         auto code = fixture(20,3);
         code.resize(14);
         code.insert(code.end(), {
@@ -662,9 +664,17 @@ void spill_descriptors() {
                 0xd569001a,0x20a28,           // restored s40 * id
             });
         }
+        if (schedule == field_mac)
+            code.insert(code.end(), {0xd51f0008,261u | (264u << 9) | (1u << 29)}); // inst += -id * inst
         const auto pick = unsigned(code.size());
+        code.push_back(0x850f6a0f); // s15 = SCC ? s15 : VCC low
+        if (schedule == field_mac) {
+            // Overwrite the compared word, SCC and the replacement after selection.
+            code.insert(code.end(), {0x9391ff10,0xc000e,0x93eaff10,0x1001a});
+        }
+        const auto load = unsigned(code.size());
         code.insert(code.end(), {
-            0x850f6a0f,0xe00c2004,0x6b030c05,0xbf8c3f70,
+            0xe00c2004,0x6b030c05,0xbf8c3f70,
             0xf80008cf,0x0f0e0d0c,0xbf810000
         });
         auto stage = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
@@ -698,6 +708,11 @@ void spill_descriptors() {
         table[5] = 0;
         invalid(0); // select the loaded control
         table[3] = 0x4dfac;
+        if (schedule == field_mac) {
+            table[6] = 1u << 5; // invalid replacement must be ignored on equality
+            if (view(0x4dfac).address != 0x2008 || request.extent != 20)
+                throw std::runtime_error("wrong selected range after MAC");
+        }
         table[4] = 0;
         if (view(0x4dfac).address != 0x2000) throw std::runtime_error("stale offset");
         for (Word offset : {1u,12u}) {
@@ -717,9 +732,17 @@ void spill_descriptors() {
             throw std::runtime_error("accepted invalid descriptor schedule at " + std::to_string(index));
         };
         reject_at(code,16,0x100,17); // pending offset source
-        reject_at(code,17,1u << 16,pick+1); // VCC high undefined
-        reject_at(code,pick+2,2u << 16,pick+1); // incomplete descriptor
-        reject_at(code,pick+3,1,pick+4); // vector load outstanding
+        reject_at(code,17,1u << 16,load); // VCC high undefined
+        reject_at(code,load+1,2u << 16,load); // incomplete descriptor
+        reject_at(code,load+2,1,load+3); // vector load outstanding
+        if (schedule == field_mac) {
+            reject_at(code,pick-1,1u << 18,pick-2); // unexpected SRC2
+            reject_at(code,pick-1,1u << 29,pick-2); // missing negation
+            reject_at(code,pick+2,14u ^ 31u,pick+1); // field crosses word
+            auto clobber = code;
+            clobber.insert(clobber.begin()+pick,0x87128310); // SCC overwritten
+            reject_at(clobber,load+1,0,load+1);
+        }
         if (extract) {
             reject_at(code,27,1u << 16,27); // odd destination
             reject_at(code,27,14u << 16,27); // s104:105
