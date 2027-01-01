@@ -300,6 +300,19 @@ void declared_fetch_test(cpu::Engine& engine, services::ScopedMap& mappings, aut
     bad = input;
     bad.commands.words[40] = 1;
     observe(bad,image);
+    {
+        services::ScopedVm vm;
+        auto compressed=input;
+        auto& w=compressed.commands.words;
+        const std::array<W,8> bc3{image>>8,0xcae00000,0x001fc01f,0x90970fac,0,0x700070,0,0};
+        std::ranges::copy(bc3,w.begin()+34);
+        check(has(observe(compressed,0,0,&vm),image,65536));
+        w[34]=unmapped>>8;
+        observe(compressed,unmapped,65536,&vm);
+        w[34]=image>>8;
+        w[39]^=0x10;
+        journal_reject("invalid_indexed_bc3_tail",[&]{observe(compressed,0,0,&vm);});
+    }
     auto truncated = input;
     truncated.commands.words[31] = 7u<<1;
     check(!has(observe(truncated),image,2*65536));

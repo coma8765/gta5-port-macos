@@ -2,6 +2,7 @@
 #include "gpu/compiled_draw.hpp"
 #include "gpu/compiled_sampling.hpp"
 #include "gpu/indexed_standard_input.hpp"
+#include "gpu/indexed_bc3.hpp"
 #include "gpu/dcc_sample.hpp"
 #include "gpu/indexed_display_sample.hpp"
 #include "gpu/indexed_fetch.hpp"
@@ -68,6 +69,7 @@ struct IndexedOrderedSamples {
     std::optional<IndexedArrayUse> layered;
     std::vector<Image> images;
     Word sampler_count{}, linear_mask{};
+    bool bc3_chain{};
 };
 
 struct IndexedResources {
@@ -319,10 +321,13 @@ class Resolver {
             // passes resolve the same Standard256 control with ordered sampling.
             const auto control = image->guest_descriptor[3];
             if (layered || image->count>1 || sampler->count>1 || control==0x91b0022c ||
-                (control==0x90100fac && in.read_rg16) || control==0x90100f2e) {
+                ((control==0x90100fac || control==0x90970fac) && in.read_rg16) || control==0x90100f2e) {
                 require(bool(in.read_rg16),"invalid_indexed_sample");
                 IndexedOrderedSamples samples;
                 samples.sampler_count = sampler->count;
+                // Restrict this profile to independent direct texture slots.
+                // Samplers still require individual direct or indirect matches.
+                samples.bc3_chain = !layered && !literal && control==0x90970fac;
                 for (Word i=0; i<sampler->count; ++i) {
                     const auto s = std::span(sampler->guest_descriptor).subspan(i*4,4).first<4>();
                     if (literal && (layered->image_samplers.front() & (1u<<i))) {
@@ -333,6 +338,11 @@ class Resolver {
                         continue;
                     }
                     match(layout.direct_samplers,table.direct_samplers,s);
+                    if (samples.bc3_chain) {
+                        require(std::ranges::equal(s,std::array<Word,4>{0x600,0xfff000,0x06f00000,0}),
+                                "invalid_indexed_sampler");
+                        continue;
+                    }
                     require(decode_compiled_sampler(s,in.draw.packet_word_offset)==CompiledSampler::nearest_clamp,
                             "invalid_indexed_sampler");
                 }
@@ -350,7 +360,12 @@ class Resolver {
                     std::array<Word,8> t;
                     std::copy_n(image->guest_descriptor.begin()+8*i,8,t.begin());
                     const auto slot = match(layout.direct_images,table.direct_images,t);
-                    if (t[3]==0x91b0022c) {
+                    if (samples.bc3_chain) {
+                        require(slot<32,"invalid_indexed_bc3_slot");
+                        const auto plane=indexed_bc3_tail(t,in.draw.packet_word_offset);
+                        samples.images.push_back({{plane.address,128,128,plane.bytes},
+                                                  read(plane.address,plane.bytes)});
+                    } else if (t[3]==0x91b0022c) {
                         const auto view = tiled_image_geometry(t,TiledFormatPolicy::compiled);
                         require(slot<32 && view.format==TiledPixelFormat::rg16_float && view.size<=budget,
                                 "invalid_indexed_rg16_sample");

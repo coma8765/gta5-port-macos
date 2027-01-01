@@ -32,6 +32,24 @@ fragment float4 lookup(constant uint *push [[buffer(0)]], device const float4 *c
     float4 color=volume.sample(samplers[0],uv,layer);
     return float4(color.r,images[1].sample(samplers[1],uv).g,images[1].sample(samplers[2],uv).b,colors[1].a);
 }
+fragment float4 compressed3(constant uint *push [[buffer(0)]], device const float4 *colors [[buffer(1)]],
+                         constant uint *sizes [[buffer(25)]], array<texture2d<float>,3> images [[texture(3)]],
+                         array<sampler,3> samplers [[sampler(2)]]) {
+    if (push[28]!=0xc000 || sizes[1]!=32) return float4(0);
+    for (uint l=0; l<8; ++l) {
+        float4 a=images[0].read(uint2(0),l);
+        float4 b=images[1].read(uint2(0),l);
+        float4 c=images[2].read(uint2(0),l);
+        if (a[l%3]!=1 || b[(l+1)%3]!=1 || c[(l+2)%3]!=1) return float4(0);
+    }
+    // An intermediate red endpoint distinguishes sRGB from unorm.
+    float red=images[0].read(uint2(4,0),0).r;
+    if (red<0.21 || red>0.25) return float4(0);
+    float2 uv=float2(.5);
+    return float4(images[0].sample(samplers[0],uv,level(7)).g,
+                  images[1].sample(samplers[1],uv,level(7)).b,
+                  images[2].sample(samplers[2],uv,level(7)).r,colors[1].a);
+}
 fragment float4 nearest3(constant uint *push [[buffer(0)]], device const float4 *colors [[buffer(1)]],
                          constant uint *sizes [[buffer(25)]], array<texture2d<float>,3> images [[texture(3)]],
                          array<sampler,3> samplers [[sampler(2)]]) {
@@ -185,6 +203,36 @@ struct Fixture {
         add(0xc000,{0x92,0xfff000,0x05000000,0,0x92,0xfff000,0x05000000,0,0xa000,16<<16,2,0x4dfac});
         add(0x10000,Words(64,0x40));
         add(0x10100,Words(64,0xc000));
+    }
+    void compressed_three() {
+        nearest_three();
+        Words users;
+        constexpr Word sampler[] = {0x600,0xfff000,0x06f00000,0};
+        for (Word i=0;i<3;++i)
+            users.insert(users.end(),{0x400+0x100*i,0xcae00000,0x1fc01f,0x90970fac,0,0x700070,0,0});
+        users.insert(users.end(),std::begin(sampler),std::end(sampler));
+        for (Word i=0;i<users.size();++i) bindings.sh[12+i]=users[i];
+        auto& ps=draw.fragment;
+        std::memcpy(ps.push_constants.data(),users.data(),users.size()*4);
+        ps.bindings[1].guest_descriptor.assign(users.begin(),users.begin()+24);
+        for (Word i=0;i<3;++i)
+            std::copy_n(sampler,4,ps.bindings[2].guest_descriptor.begin()+4*i);
+        for (auto& r:capture.resources) if (r.address==0xc000)
+            for (int i=0;i<2;++i) std::memcpy(r.bytes.data()+16*i,sampler,sizeof(sampler));
+        // Every level starts at a different 256-byte-aligned tail offset.
+        // Test the first 4x4 block of each level.
+        constexpr Word blocks[] = {32768,16384,8192,4096,2048,1536,1280,1024};
+        for (Word i=0;i<3;++i) {
+            Words tile(65536/4);
+            for (Word level=0;level<8;++level) {
+                const Word color = ((i+level)%3==0 ? 0xf800 : (i+level)%3==1 ? 0x07e0 : 0x001f);
+                const Word offset = blocks[level]/4;
+                tile[offset] = 0xff;
+                tile[offset+2] = color;
+            }
+            if (!i) tile[(blocks[0]+64)/4+2] = 0x8000;
+            add(0x40000+i*65536,tile);
+        }
     }
     void layered_lookup() {
         nearest_three();
@@ -693,6 +741,38 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
         multiple.draw.fragment.bindings[1].image_samplers[2]=4;
         multiple.draw.fragment.bindings[2].guest_descriptor[10]^=1;
         reject("indexed_descriptor_mismatch",execute);
+
+        std::array<Word,8> tail{0x400,0xcae00003,0x1fc01f,0x90970fac,0,0x700070,0,0};
+        const auto plane=indexed_bc3_tail(tail,5);
+        if (plane.address!=((3ull<<40)|0x40000) || plane.bytes!=65536)
+            throw std::runtime_error("wrong indexed BC3 allocation");
+        for (size_t j=0; j<tail.size(); ++j) {
+            auto bad=tail;
+            bad[j]^=j==1 ? 1u<<20 : 1u;
+            reject("invalid_indexed_bc3_tail",[&]{ (void)indexed_bc3_tail(bad,5); });
+        }
+        reject("invalid_indexed_bc3_tile",[] {
+            const std::vector<uint8_t> short_tile(65535);
+            indexed_bc3_levels(short_tile,5,[](auto...){throw std::runtime_error("short BC3 accepted");});
+        });
+        Fixture compressed;
+        compressed.compressed_three();
+        abi[@"entry_point"]=@"compressed3";
+        multi.fragment=[library newFunctionWithName:@"compressed3"];
+        auto render_bc3=[&] {
+            return replay_bound_indexed_batch(queue,target,initial,multi,vs,
+                indexed_binding_inputs(compressed,compressed.draw,IndexedBindingScope::independent));
+        };
+        const auto blocks=render_bc3();
+        if (blocks.size()!=initial.size()) throw std::runtime_error("short BC3 output");
+        for (size_t i=0;i<blocks.size();i+=4)
+            if (blocks[i]!=255 || blocks[i+1]!=255 || blocks[i+2]!=255 || blocks[i+3]!=255)
+                throw std::runtime_error("wrong indexed BC3 mip tail");
+        compressed.memory.stale_padding=0x40000;
+        reject("changed_indexed_binding",render_bc3);
+        compressed.memory.stale_padding=0;
+        compressed.draw.fragment.bindings[1].image_samplers[1]=1;
+        reject("invalid_indexed_sample",render_bc3);
     }
     {
         Fixture f;
