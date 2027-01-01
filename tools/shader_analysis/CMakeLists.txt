@@ -129,6 +129,8 @@ if(BUILD_TESTING)
                     pixel_sibling_save pixel_sibling_word pixel_sibling_join pixel_outer_vm_wait
                     pixel_post_sibling_word pixel_final_sample_join
                     pixel_exec_buffer_eight pixel_direct_exec_word pixel_direct_exec_112 pixel_quad_taken_scc
+                    pixel_signed_quad_112 pixel_signed_eight_100 pixel_signed_eight_empty
+                    pixel_signed_quad_264 pixel_signed_quad_264_empty
                     pixel_exec_quad_632 pixel_nested_compare_764
                     pixel_vcc_descriptor_72 pixel_exec_sampler_396 pixel_exec_descriptor_272
                     pixel_vcc_formatted_184 pixel_vcc_nested_204 pixel_vcc_parent_212
