@@ -242,6 +242,42 @@ int main() try {
     // Lane-varying VCC cannot prove whether the wave executes the move.
     reject_at(guarded({0xbe860381, 0x7d840a80, 0xbe98246a, execz | 1,
                        0xbe860382, restore, consume}), 18);
+    // Reference masks for unsigned VOPC over a wave containing both
+    // boundary values. A split sample disproves a constant mask.
+    constexpr Word eq = 0x7d840a00, ne = 0x7d8a0a00, lt = 0x7d820a00,
+                   le = 0x7d860a00, gt = 0x7d880a00, ge = 0x7d8c0a00;
+    constexpr Word id = 261, zero = 128, maximum = 193;
+    auto wave = [&](Word op, Word lhs, auto compare) {
+        Word active = 0;
+        for (unsigned lane = 0; lane < 32; ++lane) {
+            const Word value = lane == 31 ? ~0u : lane;
+            const Word x = lhs == id ? value : lhs == zero ? 0u : ~0u;
+            if (compare(x,value)) active |= 1u << lane;
+        }
+        auto program = guarded({op | lhs, 0xbe98246a, execz | 3,
+                                load, offset, wait, restore});
+        if (active && active != ~0u) return reject_at(program,17);
+        if (!active) program[17] ^= 6u; // missing descriptor must be skipped
+        if (decode(program).reads.size() != unsigned(active != 0))
+            throw std::runtime_error("wrong scalar read count for unsigned EXEC mask");
+    };
+    for (Word lhs : {id,zero,maximum}) {
+        wave(eq,lhs,[](Word x, Word y) { return x == y; });
+        wave(ne,lhs,[](Word x, Word y) { return x != y; });
+        wave(lt,lhs,[](Word x, Word y) { return x < y; });
+        wave(le,lhs,[](Word x, Word y) { return x <= y; });
+        wave(gt,lhs,[](Word x, Word y) { return x > y; });
+        wave(ge,lhs,[](Word x, Word y) { return x >= y; });
+    }
+    // Distinct inputs may differ. Even identical float inputs may be NaN.
+    for (Word cmp : {eq | 264u, 0x7c0c0a00u | id})
+        reject_at(guarded({cmp, 0xbe98246a, execz | 3, load, offset, wait, restore}), 17);
+    // Replacing VCC removes the earlier proof, even for a nested full save.
+    reject_at(guarded({eq | id, eq | zero, 0xbe98246a, execz | 6,
+                       0xbe9a247e, execz | 3, load, offset, wait,
+                       0xbefe041a, restore}), 20);
+    reject_at(guarded({load, offset, ne | id, 0xbe98246a, execz | 1,
+                       wait, restore, 0x7e0a0205}), 21); // skipped wait leaves load pending
     // Capture an SCC comparison in a lane mask, then overwrite both
     // SCC and VCC before choosing the index used by position and param0.
     Code fields = fixture(16, 7);

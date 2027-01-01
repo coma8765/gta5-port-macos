@@ -375,7 +375,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             save(define("uint", pred.scc + " ? " + read(i.source0) + " : " + read(i.source1)));
             break;
         case O::SCselectB64: case O::SAndB64: case O::SOrB64: case O::SAndn2B64:
-        case O::SNandB64: case O::SNorB64: {
+        case O::SNandB64: case O::SNorB64: case O::SXorB64: {
             require(i.family == F::SOP2);
             if (i.destination.kind == K::ExecLo) {
                 require(i.op == O::SAndn2B64 && pred.guarded() && pred.pair(i.source0) &&
@@ -407,6 +407,15 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 break;
             }
             const auto a = pred.mask(i.source0,require), b = pred.mask(i.source1,require);
+            // A validated pair cancels itself across the whole wave, even
+            // when its individual bits vary. Equal lane expressions alone
+            // do not prove this for masks from different EXEC regions.
+            if (i.op == O::SXorB64 && pred.pair(i.source0) && pred.pair(i.source1) &&
+                physical(i.source0) == physical(i.source1)) {
+                pred.write_pair(i.destination,{"false",true},sm,require);
+                pred.scc = "false";
+                break;
+            }
             // NAND and NOR may set inactive bits. Their wave-wide zero flags
             // cannot be inferred from agreement across the active lanes.
             const bool invert = i.op == O::SNandB64 || i.op == O::SNorB64;
@@ -419,6 +428,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     break;
                 }
                 value = pred.scc + " ? " + a.bit + " : " + b.bit;
+            } else if (i.op == O::SXorB64) {
+                value = a.bit + " != " + b.bit;
             } else if (invert) {
                 value = "!(" + a.bit + (i.op == O::SNandB64 ? " && " : " || ") + b.bit + ")";
             } else {
