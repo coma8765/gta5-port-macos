@@ -565,9 +565,12 @@ def fixtures(probe, tmp):
             return body + raw(zlib.crc32(body))
 
         def check_history(target, want, first=prior, replace=None, ranges=bytes(16), stale=False, clocks=0,
-                          displays=()):
+                          displays=(), following=None, alter=None):
             journal = 'PS5GPU 1\n'
-            for i, (data, queue, serial) in enumerate([(first, 1, 1), (prior, 2, 1), (target, 1, 3)], 1):
+            records = [(first, 1, 1, 1), (prior, 2, 1, 1), (target, 1, 3, clocks)]
+            if following:
+                records.append((following, 1, 5, 2))
+            for i, (data, queue, serial, samples) in enumerate(records, 1):
                 path = history/str(i)
                 path.mkdir(exist_ok=True)
                 data = position(data, queue, serial)
@@ -576,17 +579,19 @@ def fixtures(probe, tmp):
                 journal += f'submit {i} {queue} {serial} {zlib.crc32(data[:-4])} {zlib.crc32(ranges)}\n'
                 if displays:
                     journal += displays[i-1]
-                journal += 'clock 1\n' * (1 if i != 3 else clocks)
+                journal += 'clock 1\n' * samples
                 journal += f'retire {i}\n'
-                if i == 1:
-                    journal += 'suspend 1 2\n'
+                if i == 1 or (i == 3 and following):
+                    journal += f'suspend 1 {serial+1}\n'
             if replace:
                 assert replace[0] in journal
                 journal = journal.replace(*replace, 1)
-            journal += f'end 3 {zlib.crc32(journal.encode())}\n'
+            journal += f'end {len(records)} {zlib.crc32(journal.encode())}\n'
             (history/'stream.ps5gpu').write_text(journal)
+            if alter:
+                alter(history/'3')
             result = subprocess.check_output([probe, '--no-metal', '--steps-submission', '--history', history],
-                                             input=position(prior, 1, 3) if stale else data)
+                                             input=position(prior, 1, serial) if stale else data)
             assert result.decode().strip() == want, (result, want)
 
         target = depth_target()
@@ -933,6 +938,83 @@ def fixtures(probe, tmp):
         for address, start in [(0x1c000, close_at), (0x1d000, close_at+len(close))]:
             finish(invalid_sync(start), change=lambda p, m: m.update({address: bytes(16)}))
             finish(f'blocked\t{start}\tmissing_range', change=lambda p, m: m.pop(address))
+
+        # Reuse the complete mixed submission as history for one subsequent
+        # graphics configuration. Its command storage and two timestamps are new.
+        # The exact immutable CX allocation can be shared across retirement.
+        users = [0xc0107600, 0x240] + list(range(16))
+        leading = close[:3] + [0x21000] + close[4:]
+        restore = [0xc0039f00, 0x14000, 0, 0x80000000, 1]
+        trailing = close[:3] + [0x22000] + close[4:]
+        next_setup = users + leading + restore + trailing
+        owners = {0x21000: bytes(8), 0x22000: bytes(8), 0x14000: raw(1, 0)}
+        boundary = f'blocked\t{len(next_setup)}\tunsupported_operation'
+
+        def successor(words, assets=owners, base=0x90000):
+            data = bytearray(submission(words, resources=list(assets.items())).read_bytes())
+            struct.pack_into('<Q', data, 32, base)
+            return position(data, 1, 5)
+
+        next_wait = successor(next_setup + wait)
+        detached = subprocess.check_output([probe, '--no-metal', '--steps-submission'], input=next_wait)
+        assert detached.decode().strip() == boundary
+
+        def history_after_flip(want, following=next_wait, registration=display, **kwargs):
+            finish(want, following=following, displays=(display,)*3 + (registration,), **kwargs)
+
+        history_after_flip('reduced\t0', successor(next_setup))
+        history_after_flip(boundary)
+        history_after_flip(boundary, child=unbound, value=0)
+        history_after_flip(blocked, child=unbound)
+        history_after_flip('blocked\t0\tcapture_target_mismatch', stale=True)
+        history_after_flip('blocked\t0\ttarget_clock_mismatch', clocks=2)
+        history_after_flip('blocked\t0\tstale_display_registration', registration='')
+        history_after_flip('blocked\t0\tstale_display_registration',
+                           registration=display.replace('1048576', '1114112'))
+        history_after_flip(f'blocked\t{close_at+len(close)}\tincomplete_sync',
+                           suffix=ending[:-len(interrupt)])
+        history_after_flip('blocked\t0\tunproven_queue_history', suffix=(), clocks=2)
+        history_after_flip(f'blocked\t{12+len(barrier)}\tunproven_queue_history',
+                           change=lambda p, m: m.update({0x14000: raw(1, 0, 2, 0)}))
+        for old, new, reason in [
+                ('retire 3\n', '', 'suspend_before_retirement'),
+                ('suspend 1 4\n', '', 'queue_sequence_gap'),
+                ('retire 4\n', '', 'unretired_submission'),
+                ('submit 3 1 3 ', 'submit 3 2 2 ', 'queue_sequence_gap')]:
+            history_after_flip('blocked\t0\t' + reason, replace=(old, new))
+        for name, reason in [('frame.ps5s', 'capture_submission_checksum'),
+                             ('ranges.bin', 'capture_resource_checksum')]:
+            def truncate(path):
+                file = path/name
+                file.write_bytes(file.read_bytes()[:-1])
+            history_after_flip('blocked\t0\t' + reason, alter=truncate)
+        # Cross the boundary with both partial and complete aliases of
+        # scratch, timestamps, image and volume stores, and the active slot.
+        for address in (first[22], 0x13004, 0x18000, 0x1c004, 0x1d000, 0x1fffc,
+                        0x30000, 0x4fffc, 0x5fffc, 0x100000):
+            history_after_flip('blocked\t0\tstale_mixed_history',
+                               successor(next_setup, {**owners, address: bytes(8)}))
+        history_after_flip('blocked\t0\tstale_mixed_history', successor(next_setup, base=0x50000))
+        history_after_flip('blocked\t0\tstale_call_history', successor(next_setup, {**owners, 0x4004: bytes(8)}))
+        history_after_flip('blocked\t0\tconflicting_mixed_history',
+                           successor(next_setup, {**owners, 0x14000: raw(2, 0)}))
+        history_after_flip('blocked\t0\tconflicting_mixed_history',
+                           successor(next_setup, {**owners, 0xe004: bytes(4)}))
+        history_after_flip(f'blocked\t{len(users)}\tunproven_setup_owner',
+                           successor(next_setup, {**owners, 0x21000: bytes(16)}))
+        history_after_flip(f'blocked\t{len(users)}\tunproven_setup_release',
+                           successor(users + [leading[0], 0x528] + leading[2:] + restore + trailing))
+        history_after_flip(f'blocked\t{len(next_setup)-len(trailing)}\tunproven_setup_owner',
+                           successor(users + leading + restore + leading))
+        for address, reason in [(0x14000, 'unproven_setup_owner'), (0xb000, 'unproven_setup_release')]:
+            alias = users + leading + restore + trailing[:3] + [address] + trailing[4:]
+            history_after_flip(f'blocked\t{len(users+leading+restore)}\t' + reason,
+                               successor(alias, {**owners, address: raw(1, 0)}))
+        other = users + leading[:3] + [0x110000] + leading[4:] + restore + trailing
+        finish(f'blocked\t{len(users)}\tactive_display_write', displays=pair_display + pair_display[:1],
+               following=successor(other, {**owners, 0x110000: bytes(8)}))
+        history_after_flip('blocked\t0\tunsupported_operation', successor(draw + next_setup))
+        history_after_flip(boundary)
 
         volume(tail, 'blocked\t0\tcapture_target_mismatch', stale=True)
         rejected = f'blocked\t{12+at}\tunsupported_dispatch'

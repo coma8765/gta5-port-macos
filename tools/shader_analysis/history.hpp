@@ -154,8 +154,8 @@ inline void extend(std::span<const uint8_t> data, SubmissionCapture& capture) {
     require(data.empty(), "trailing_capture_range");
 }
 
-// This prefix accepts sync and blank packets only. Once registered, a
-// slot cannot silently change owners or double as synchronization storage.
+// Once registered, a slot cannot silently change owners or double as
+// synchronization storage.
 struct DisplayPrefix {
     const OfflineDisplay* registration{};
     bool continuous{true};
@@ -188,6 +188,11 @@ struct DisplayPrefix {
         const auto it = written_words.lower_bound(address > 3 ? address-3 : 0);
         if (it != written_words.end() && (*it < address || *it-address < bytes))
             throw Error{"stale_call_history", at};
+    }
+
+    void check_slots(BufferRange range, size_t at) const {
+        for (size_t i = 0; i < registration->addresses.size(); ++i)
+            DisplayUse{*registration, registration->start + Word(i)}.check_write(range.address, range.bytes, at);
     }
 };
 
@@ -232,8 +237,9 @@ inline void check_sync(const SubmissionCapture& capture, std::span<const Snapsho
 // Every packet after the flip must have its own sync event in parent order.
 // Scratch lives in the command buffer. No registered surface, including a
 // different slot on the same port, can also own a synchronization write.
-inline void check_flip_events(const OfflineDisplay& display, std::span<const Packet> packets,
-                              std::span<const OrderedEvent> events, size_t flip) {
+inline void check_flip_events(const DisplayPrefix& display, std::span<const Packet> packets,
+                              std::span<const OrderedEvent> events, size_t flip,
+                              std::vector<BufferRange>* writes) {
     const auto start = std::ranges::upper_bound(packets, flip, {}, &Packet::offset);
     if (start == packets.end() || size_t(packets.end()-start) != events.size())
         throw Error{"incomplete_sync", flip};
@@ -242,10 +248,79 @@ inline void check_flip_events(const OfflineDisplay& display, std::span<const Pac
         if (!sync || sync->offset != start[i].offset) throw Error{"sync_order", start[i].offset};
         if (sync->kind != SyncOp::write_data && sync->kind != SyncOp::release_mem &&
             sync->kind != SyncOp::standalone_release) continue;
-        for (size_t j = 0; j < display.addresses.size(); ++j)
-            DisplayUse{display, display.start + Word(j)}.check_write(sync->address, sync->bytes, sync->offset);
+        display.check_slots({sync->address, sync->bytes}, sync->offset);
+        if (writes && sync->kind == SyncOp::standalone_release)
+            writes->push_back({sync->address, sync->bytes});
     }
 }
+
+// One retired depth/volume submission, immediately before the requested
+// graphics submission. A suspension consumes a serial, not a submission.
+// Keep whole extents, including stores with no snapshot of their destination.
+struct MixedPrefix {
+    std::vector<BufferRange> reserved;
+    std::vector<Resource> resources;
+
+    void finish(SubmissionCapture& capture, const DisplayPrefix& display, FlipRequest flip) {
+        // All scratch writes are inside the protected parent. The wait proof
+        // supplied the preceding stores and labels, the flip the final two.
+        reserved.push_back({capture.commands.address, capture.commands.words.size()*sizeof(Word)});
+        for (auto range : reserved) {
+            display.check_slots(range, flip.offset);
+            display.check_fresh(range.address, range.bytes, flip.offset);
+        }
+        // No other registered slot may double as a table or shader input.
+        // Retirement of the queue entry says nothing about scan-out.
+        const auto& port = *display.registration;
+        for (const auto& r : capture.resources)
+            if (r.address != port.address(flip.buffer))
+                display.check_slots({r.address, r.bytes.size()}, flip.offset);
+        reserved.push_back({port.address(flip.buffer), port.allocation_size()});
+        resources = std::move(capture.resources);
+    }
+
+    void check_setup(const DisplayPrefix& display, const WordBuffer& commands,
+                     std::span<const Snapshot> memory, std::span<const Packet> packets) const {
+        require(display.continuous, "stale_display_registration");
+        // extend() bounded every range to the 48-bit guest address space.
+        auto fresh = [&](Address address, size_t bytes, std::span<const uint8_t> shared = {}) {
+            display.check_fresh(address, bytes, 0);
+            for (auto range : reserved)
+                require(address >= range.address + range.bytes || range.address >= address + bytes,
+                        "stale_mixed_history");
+            for (const auto& r : resources) {
+                if (address >= r.address + r.bytes.size() || r.address >= address + bytes) continue;
+                require(address == r.address && std::ranges::equal(r.bytes, shared),
+                        "conflicting_mixed_history");
+            }
+        };
+        const size_t size = commands.words.size()*sizeof(Word);
+        fresh(commands.address, size);
+        display.check_slots({commands.address, size}, 0);
+        for (const auto& r : memory) fresh(r.address, r.data.size(), r.data);
+
+        // Only register setup and independently owned timestamps can precede
+        // the next wait. Leave the wait itself to the ordinary reducer.
+        std::set<Address> owners;
+        for (const auto& p : packets) {
+            const auto header = commands.words[p.offset];
+            if (header == 0xc0021018) break;
+            if (header == 0xc0107600 && p.payload[0] == 0x240) continue;
+            const bool table = header == 0xc0039f00;
+            if (!table && header != 0xc0064900) throw Error{"unsupported_operation", p.offset};
+            const auto w = p.payload;
+            const Address base = table ? p.address : w[2] | (Address(w[3]) << 32);
+            const size_t bytes = table ? p.pairs.size()*sizeof(Word) : 8;
+            const auto it = std::ranges::find(memory, base, &Snapshot::address);
+            if (!base || it == memory.end() || it->data.size() != bytes || !owners.insert(base).second)
+                throw Error{"unproven_setup_owner", p.offset};
+            display.check_slots({base, bytes}, p.offset);
+            if (!table && (w[0] != 0x06000528 || w[1] != 0x60000000 || w[4] || w[5] || w[6] ||
+                           std::ranges::find(resources, base, &Resource::address) != resources.end()))
+                throw Error{"unproven_setup_release", p.offset};
+        }
+    }
+};
 } // namespace history
 
 // Keep the proof local to one fresh reducer. No reusable permission or
@@ -257,8 +332,13 @@ public:
         using namespace history;
         const auto requested = decode_submission(target);
         require(requested.queue_id == 1, "invalid_graphics_queue");
+        const auto entries = journal(directory);
+        auto matches = [&](const Entry& e) { return e.queue == 1 && e.serial == requested.sequence; };
+        CommandReducer reducer;
+        std::optional<MixedPrefix> mixed;
         DisplayPrefix display;
-        for (const auto& entry : journal(directory)) {
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto& entry = entries[i];
             display.observe(entry);
             require(entry.retired && !fs::is_symlink(entry.file.parent_path()), "invalid_capture_entry");
             auto bytes = read_file(entry.file, max_submission_bytes);
@@ -272,16 +352,32 @@ public:
             extend(ranges, capture);
             std::vector<Snapshot> memory;
             for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
-            if (entry.queue != 1 || entry.serial != requested.sequence) {
-                check_sync(capture, memory, entry.clocks, display);
-                continue;
-            }
-            require(bytes == target, "capture_target_mismatch");
+            const bool prior = !matches(entry);
+            if (prior) {
+                try {
+                    check_sync(capture, memory, entry.clocks, display);
+                    continue;
+                } catch (const offline::SyncDecodeError&) {
+                    // The sync decoder consumes the whole buffer before
+                    // check_sync records any effects. Never retry a bad owner.
+                    if (entry.queue != 1 || i+1 == entries.size() || !matches(entries[i+1])) throw;
+                    mixed.emplace();
+                }
+            } else require(bytes == target, "capture_target_mismatch");
             const auto& commands = capture.commands;
             Submission input{commands.words, memory};
             size_t clocks = 0;
             const auto packets = inspect(input);
             for (const auto& p : packets) {
+                // Only the checked child supplies UC tables in this prefix.
+                // A parent UC table could hide a queue control tag. Do not
+                // inherit a table assembled across distinct allocations.
+                if (prior && !p.pairs.empty()) {
+                    const auto owner = std::ranges::find(memory, p.address, &Snapshot::address);
+                    if (p.opcode == 0x64 || !p.address || owner == memory.end() ||
+                        owner->data.size() != p.pairs.size()*sizeof(Word))
+                        throw Error{"unproven_queue_history", p.offset};
+                }
                 if (commands.words[p.offset] != 0xc0064900) continue;
                 const auto select = p.payload[1] >> 29;
                 // The reducer checks scratch dwords against their NOP.
@@ -298,11 +394,15 @@ public:
                 }
             }
             require(clocks == entry.clocks, "target_clock_mismatch");
+            if (!prior && mixed) {
+                mixed->check_setup(display, commands, memory, packets);
+                // Retain the same SH, CX, UC and draw state across retirement.
+                return reducer.reduce_generic_ordered(input, commands.address);
+            }
             std::vector<OrderedEvent> events;
             std::optional<RenderingWaitRequest> waited;
             std::optional<FlipRequest> flipped;
             size_t sync_start{};
-            CommandReducer reducer;
             reducer.reduce_impl(input, commands.address, &events, nullptr, FramePolicy::generic,
                                 DrawSupport::mixed, [&](std::span<const Word> child) {
                 require(offline_depth(capture, child, true).empty(), "unrepresented_depth_writes");
@@ -323,6 +423,7 @@ public:
                     commands.words[pos[3].offset] == 0xc0023f01) {
                     display.check_fresh(commands.address, input.words.size_bytes(), pos[3].offset);
                     for (const auto& r : memory) display.check_fresh(r.address, r.data.size(), pos[3].offset);
+                    if (prior) mixed->reserved.assign(writes.begin(), writes.end());
                     waited = request;
                 }
             }, [&](FlipRequest request) -> BufferRange {
@@ -336,8 +437,11 @@ public:
                 return {entry.display->address(request.buffer), entry.display->allocation_size()};
             });
             if (flipped)
-                check_flip_events(*entry.display, packets, std::span(events).subspan(sync_start), flipped->offset);
-            return events;
+                check_flip_events(display, packets, std::span(events).subspan(sync_start),
+                                  flipped->offset, prior ? &mixed->reserved : nullptr);
+            if (!prior) return events;
+            require(flipped.has_value(), "unproven_queue_history");
+            mixed->finish(capture, display, *flipped);
         }
         throw Error{"missing_capture_target", 0};
     }
