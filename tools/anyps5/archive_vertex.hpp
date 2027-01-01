@@ -46,7 +46,13 @@ inline std::optional<uint32_t> formatted_lane_index(
     const auto& load = ops[0];
     const auto& shift = ops[2];
     const auto& lane = ops[3];
-    const auto& move = ops[4];
+    const bool loop = ops[4].op == VCmpxEqU32;
+    if (loop && (ops.size() < 12 || ops[4].wordCount != 1 ||
+                 ops[4].family != RdnaInstructionFamily::VOPC ||
+                 ops[4].source0.kind != K::ScalarRegister || ops[4].source0.reg != lane.destination.reg ||
+                 ops[4].source1.kind != K::VectorRegister || ops[4].source1.reg != lane.source0.reg))
+        return {};
+    const auto& move = ops[loop ? 5 : 4];
     const unsigned base = load.source1.reg;
     if (load.op != BufferLoadFormatX || load.dataDwordCount != 1 ||
         (load.rawWords[0] & 0xfffff003u) != 0xe0002000u ||
@@ -61,7 +67,7 @@ inline std::optional<uint32_t> formatted_lane_index(
         (lane.destination.reg >= base && lane.destination.reg < base+4) ||
         move.op != SMovB32 || move.destination.kind != K::M0 ||
         move.source0.kind != K::ScalarRegister || move.source0.reg != lane.destination.reg ||
-        ops[5].op != VMovrelsB32) return {};
+        ops[loop ? 6 : 5].op != VMovrelsB32) return {};
 
     const unsigned offset = load.memoryOffset;
     IndexedBuffer request{sm.reference(base,4),offset+4,1};
@@ -178,6 +184,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     Value m0 = unknown;
     RelativeSource relative;
     unsigned lane_pc = 0;
+    const RdnaInstruction* exhaust = nullptr;
     std::optional<uint32_t> lane_index;
     enum Phase { setup, allocated, prim_mask, exported, waited, body, position, finished };
     Phase phase = setup;
@@ -208,6 +215,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         std::string condition;
         bool uniform = false;
         Extent extent = Extent::unknown;
+        bool saved_exec = false;
     };
     const LaneMask vertex_exec{"true", true, Extent::full};
     const LaneMask empty_exec{"false", true, Extent::empty};
@@ -862,6 +870,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         }
         case SOrB64: case SAndB64: case SAndn2B64: {
             check(phase == body && i.family == F::SOP2);
+            if (&i == exhaust) {
+                // The checked compare retained the whole remaining set.
+                // remaining & ~EXEC is empty, so SCC1 cannot branch. No
+                // vector instruction runs before the original EXEC restore.
+                predicate(d,empty_exec);
+                scc = "false";
+                skip_until = pc+12;
+                break;
+            }
             const auto x = a.kind == K::ExecLo ? vertex_exec : mask(a);
             const auto y = b.kind == K::ExecLo ? vertex_exec : mask(b);
             const auto op = i.op == SOrB64 ? ") || (" : i.op == SAndB64 ? ") && (" : ") && !(";
@@ -880,14 +897,43 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                     join();
                 }
             } else {
-                predicate(d, a.kind == K::ExecLo ? vertex_exec : mask(a));
+                auto source = a.kind == K::ExecLo ? vertex_exec : mask(a);
+                source.saved_exec = guards.empty() && a.kind == K::ExecLo;
+                predicate(d,source);
             }
             break;
         case VCmpxLtI32: case VCmpxEqU32: {
-            // Require a fresh full-entry EXEC copy. An arbitrary predicate
-            // or a nested snapshot cannot establish this restore.
             check(phase == body && guards.empty() && pc >= 4 &&
                   (i.op != VCmpxEqU32 || a.kind == K::ScalarRegister));
+            if (lane_index && pc == lane_pc+4 && i.op == VCmpxEqU32) {
+                // The proven scalar and its unchanged VGPR agree on every
+                // live lane. Keep EXEC unchanged only for this exact loop.
+                const auto ops = std::span(program.instructions).subspan(&i - program.instructions.data());
+                check(ops.size() >= 8 && d.kind == K::ExecLo);
+                for (const auto& op : ops.first(8))
+                    check(op.wordCount == 1 && op.unsupportedReason.empty());
+                const auto& first = ops[2];
+                const auto& second = ops[3];
+                const auto& remove = ops[4];
+                const auto& retry = ops[6];
+                const auto& restore = ops[7];
+                check(second.op == VMovrelsB32 && *lane_index < 256 &&
+                      first.destination.reg != second.source0.reg + *lane_index &&
+                      first.destination.reg != second.destination.reg);
+                check(remove.op == SAndn2B64 && remove.destination.kind == K::ScalarRegister &&
+                      remove.source0.kind == K::ScalarRegister &&
+                      remove.source0.reg == remove.destination.reg && remove.source1.kind == K::ExecLo &&
+                      mask(remove.source0).saved_exec);
+                check(ops[5].op == SMovB64 && ops[5].rawWords[0] == (0xbefe0400u | remove.destination.reg) &&
+                      retry.op == SCbranchScc1 && retry.branchTarget == lane_pc &&
+                      restore.op == SMovB64 && restore.destination.kind == K::ExecLo &&
+                      restore.source0.kind == K::ScalarRegister &&
+                      restore.source0.reg != remove.destination.reg && mask(restore.source0).saved_exec);
+                exhaust = &remove;
+                break;
+            }
+            // Require a fresh full-entry EXEC copy. An arbitrary predicate
+            // or a nested snapshot cannot establish this restore.
             const auto* copy = FindInstructionAtProgramCounter(program,pc-4);
             check(copy && copy->op == SMovB64 && copy->source0.kind == K::ExecLo &&
                   copy->destination.kind == K::ScalarRegister &&

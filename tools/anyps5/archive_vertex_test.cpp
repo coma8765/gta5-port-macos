@@ -782,6 +782,67 @@ void formatted_relative() {
     invalid();
 }
 
+void formatted_relative_loop() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    Code code = fixture(20,3);
+    code.resize(14);
+    code.insert(code.end(), {
+        0x7d840a83, // varying VCC for partial-mask controls
+        0xbe98047e,0xbe9a047e, // original EXEC and remaining lanes
+        0x7e0c0308,0x7e0e0305, // v6 = inst, v7 = id
+        0xe0002000,0x80020c05,0xbf8c3f70,
+        0x341a1881, // v13 = v12 << 1
+        0x7e1c050d,0x7da41a0e, // s14 = first active v13, EXEC &= s14 == v13
+        0xbefc030e,0x7e208704,0x7e228705, // v16:17 = v[4:5 + M0]
+        0x8a9a7e1a,0xbefe041a,0xbf85fff8,0xbefe0418, // remove, retry, restore
+        0x850f8180, // observe SCC after the loop
+        0xf80008cf,0x11101110,0xbf810000
+    });
+    std::array<Word,4> users{0x3000,4u << 16,3,0x14204};
+    std::array<Word,3> data{1,0x80000001,1};
+    const Snapshot memory[]{{0x3000,{reinterpret_cast<const uint8_t*>(data.data()),sizeof(data)}}};
+    auto run = [&] {
+        return vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code),
+                          {0,users,memory,{},3}).source;
+    };
+    const auto source = run();
+    if (!source.contains("uint r3 = r0;") || !source.contains("uint r4 = r1;") ||
+        !source.contains("(false) ? 0u : 1u"))
+        throw std::runtime_error("wrong single-iteration relative pair or SCC");
+    auto invalid = [&] {
+        try { (void)run(); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted unproven relative loop");
+    };
+    auto reject = [&](unsigned at, Word replacement) {
+        const auto original = code.at(at);
+        code[at] = replacement;
+        invalid();
+        code[at] = original;
+    };
+    data.back() = 0;
+    invalid(); // unequal indices would require a second iteration
+    data.back() = 1;
+    reject(15,0xbe98046a); // partial final restore
+    reject(16,0xbe9a046a); // partial remaining mask
+    reject(16,0xbe9a0418); // predicate copy instead of a fresh EXEC snapshot
+    code.insert(code.begin()+19,0xbe9b0380); // stale high word of remaining lanes
+    invalid();
+    code.erase(code.begin()+19);
+    reject(24,0x7da41a0f); // unrelated scalar
+    reject(24,0x7da40a0e); // compare against id
+    reject(25,0xbefc0382); // unrelated M0
+    reject(26,0x7e0e8704); // first write clobbers second source
+    reject(27,0x7e228707); // second source undefined
+    reject(27,0x7e2287fe); // second source overflows
+    reject(28,0x8a9a7e18); // wrong remaining pair
+    reject(29,0xbefe0418); // re-enable original mask before retry
+    reject(30,0xbf85fff9); // wrong loop header
+    reject(30,0xbf84fff8); // reversed SCC sense
+    reject(31,0xbefe041a); // restore exhausted mask
+}
+
 void formatted_offsets() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -998,6 +1059,7 @@ int main() try {
     parameter_exports();
     volume_sample();
     formatted_relative();
+    formatted_relative_loop();
     formatted_offsets();
     scheduled_descriptor();
     descriptor_lifetimes();
