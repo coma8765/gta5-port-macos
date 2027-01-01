@@ -37,7 +37,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     std::optional<unsigned> write_pc;
     if (output) {
         if (!request.linked) throw std::runtime_error("output requires a linked draw");
-        write_pc = output->validate(program,request.users);
+        write_pc = output->validate(program,request.users,request.memory);
     }
     PixelExports exports;
     PixelCoverage coverage;
