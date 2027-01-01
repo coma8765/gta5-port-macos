@@ -2071,6 +2071,53 @@ int main() try {
         reject_at(guarded({full,scc0 | 4,clear_hi,load ^ 6u,offset,wait}),17);
         reject_at(guarded({full,scc0 | 1,0xbeeb0308}),16); // no speculative user word
     }
+    {
+        constexpr Word copy = 0xbe96047e, cmpx = 0x7d220a6b, back = 0xbefe0416;
+        constexpr Word clear = 0xbeeb0380, seven = 0x7e0a0287;
+        // Inner signed comparison selects against the incoming vertex ID.
+        // The enclosing whole-wave branch independently selects that result.
+        for (Word cmp : {full,empty}) {
+            auto nested = guarded({cmp,scc0 | 6,clear,copy,cmpx,execz | 1,seven,back});
+            const auto stage = decode(nested);
+            if (!stage.reads.empty() || !stage.source.contains("uint r0 = 7u;") ||
+                !stage.source.contains("r1 = (as_type<int>(0u) < as_type<int>(id)) ? r0 : id;") ||
+                !stage.source.contains(cmp == full ? "(0u == 0u) ? r1 : id;" : "(0u == 1u) ? r1 : id;"))
+                throw std::runtime_error("local EXEC restore lost a branch condition");
+            reject(nested,17,1u << 16); // unaligned save
+            reject(nested,17,2); // not EXEC
+            reject(nested,18,1); // not the proven high word
+            reject(nested,19,1); // wrong target
+            reject(nested,21,2); // different restore pair
+            reject(nested,15,6 ^ 5); // outer edge lands on inner restore
+        }
+        const auto vote = translate(guarded({full,0x85ea807e,0xbf860006,clear,copy,cmpx,execz | 1,seven,back}));
+        if (!vote.contains("(true) ? r1 : id;")) throw std::runtime_error("lost outer VCC vote");
+        for (Word half : {22u,23u}) {
+            const Word init = 0xbe800381 | (half << 16), use = 0x7e0a0200 | half;
+            reject_at(guarded({init,full,scc0 | 6,clear,copy,cmpx,execz | 1,seven,back,use}),23);
+            reject_at(guarded({init,full,scc0 | 6,clear,copy,cmpx,execz | 1,use,back}),21);
+            reject_at(guarded({0xf4200006u | (half << 6),offset,full,scc0 | 6,
+                               clear,copy,cmpx,execz | 1,seven,back,wait}),19);
+            reject_at(guarded({full,scc0 | 6,clear,copy,cmpx,execz | 1,init,back}),20);
+        }
+        reject_at(guarded({full,scc0 | 5,copy,cmpx,execz | 1,seven,back}),16); // undefined high word
+        reject_at(guarded({clear,lane3,full,scc0 | 5,copy,cmpx,execz | 1,seven,back}),18);
+        // Neither half of the incoming s12:15 descriptor can survive a
+        // conditional EXEC save. A disjoint descriptor retains its slot.
+        auto alias = guarded({full,scc0 | 6,clear,0xbe8c047e,cmpx,execz | 1,seven,0xbefe040c,
+                              load,offset,wait});
+        reject_at(alias,22);
+        alias[17] = 0xbe8e047e;
+        alias[21] = 0xbefe040e;
+        reject_at(alias,22);
+        alias[22] = load ^ 2u;
+        const auto other = decode(alias);
+        if (other.reads.size() != 1 || other.reads[0].sgpr != 0 || other.reads[0].slot != 0)
+            throw std::runtime_error("local EXEC save changed an independent descriptor");
+        reject_at(guarded({full,scc0 | 8,clear,copy,cmpx,execz | 3,load,offset,wait,back}),20);
+        reject_at(guarded({full,scc0 | 6,clear,copy,cmpx,execz | 1,0xbf82fffd,back}),20);
+        reject_at(guarded({copy,full,scc0 | 6,clear,copy,cmpx,execz | 1,seven,back,back}),23);
+    }
     for (Word op : {intersect, reverse}) {
         for (Word cmp : {full, empty}) {
             const auto src = translate(guarded({lane3,copy_mask,cmp,scc0 | 3,op,choose,select_vcc}));

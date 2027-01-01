@@ -256,6 +256,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         unsigned alternate_end{};
         bool waiting_pair{};
         bool clobbers_scc{};
+        bool local_exec{};
     };
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
@@ -517,6 +518,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             join();
         vm.guard(guards.size(),check);
         bool guarded_pair = false;
+        bool local_save = false;
         if (!guards.empty()) {
             for (const auto& g : guards)
                 check(!g.target || pc < g.target || (&g == &guards.back() && pc == g.target &&
@@ -571,12 +573,18 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                     check(dst + count <= g.restore || dst >= g.restore + 2);
             }
             auto& arm = guards.back();
+            // A scalar branch leaves the incoming EXEC intact. Inside its
+            // CMPX region only lane-local ALU writes may precede the restore.
+            local_save = guards.size() == 1 && arm.restore == no_restore &&
+                i.op == SMovB64 && d.kind == K::ScalarRegister && a.kind == K::ExecLo;
+            if (arm.local_exec && pc != arm.target)
+                check((i.family == F::VOP1 || i.family == F::VOP2) && d.kind == K::VectorRegister);
             guarded_pair = !partition && guards.size() == 1 && !arm.alternate_end && arm.target && !arm.restore_pc &&
                 arm.restore < 106 && arm.mask.extent == Extent::unknown &&
                 i.op == SBufferLoadDwordx2 && d.kind == K::VccLo;
             if (arm.waiting_pair)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
-            check((i.op == SBranch && arm.alternate_end) || private_compare || guarded_pair || scalar_arm || local_vcc ||
+            check(local_save || (i.op == SBranch && arm.alternate_end) || private_compare || guarded_pair || scalar_arm || local_vcc ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
@@ -957,7 +965,22 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         }
         case SMovB64:
             check(phase == body && i.family == F::SOP1);
-            if (d.kind == K::ExecLo) {
+            if (local_save) {
+                const auto saved = pair(d);
+                const auto* cmp = FindInstructionAtProgramCounter(program,pc+4);
+                check(i.wordCount == 1 && i.rawWords[0] == (0xbe80047eu | (saved << 16)) &&
+                      cmp && cmp->op == VCmpxLtI32 && cmp->wordCount == 1 &&
+                      cmp->unsupportedReason.empty() && !cmp->clampResult);
+                const auto target = comparison_arm(program,*cmp,saved,check);
+                check(target < guards.back().target);
+                // Keep the restore identity only. Kill both incoming words
+                // (including descriptor provenance) and reject pending aliases.
+                predicate(d,{});
+                const auto bit = exec_comparison(*cmp,read,compare_float,check);
+                guards.push_back({{bit},target,saved,vgpr});
+                guards.back().local_exec = true;
+                skip_until = pc+12; // adjacent CMPX and its verified EXECZ
+            } else if (d.kind == K::ExecLo) {
                 if (guards.empty()) check(mask(a).extent == Extent::full);
                 else {
                     check(pair(a) == guards.back().restore);
