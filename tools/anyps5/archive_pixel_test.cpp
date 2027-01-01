@@ -559,8 +559,65 @@ static void multiple_samples() {
     check(pixel_msl(RdnaInstructionDecoder{}.Decode(overlap),4).samples.size() == 2);
     overlap[10] = 0xbf8c3f71; // v9 is still pending
     reject(overlap,4);
+    overlap[11] = 0x7e1448f9; // v10 = floor(v9) / 2
+    overlap[12] = 0x0006c609;
+    reject(overlap,4);
+    overlap[10] = 0xbf8c3f70;
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(overlap),4).samples.size() == 2);
     code[10] = 0x7e140309; // v9 remains pending
     reject(code,4);
+}
+
+static void half_scale_floor() {
+    // v5 is both a distinct source and, in the second run, the destination.
+    uint32_t code[]{0x7e0a02ff,0,0x7e0048f9,0x0006c605,0xf800180f,0,0xbf810000};
+    struct Case { float input, expected; };
+    for (unsigned dst : {0u,5u}) {
+        code[2] = 0x7e0048f9 | (dst << 17);
+        code[5] = dst * 0x01010101u;
+        for (Case t : {Case{1.75f,.5f}, Case{-.25f,-.5f}, Case{-1.25f,-1},
+                       Case{0,0}, Case{-0.f,0}, Case{3,1.5f}, Case{-3,-1.5f},
+                       Case{0x1.fffffep+0f,.5f}, Case{-0x1.000002p+1f,-1.5f},
+                       Case{0x1p23f,0x1p22f}, Case{FLT_MAX,0x1.fffffep126f},
+                       Case{INFINITY,INFINITY}, Case{-INFINITY,-INFINITY}, Case{NAN,NAN}}) {
+            code[1] = std::bit_cast<uint32_t>(t.input);
+            const auto program = RdnaInstructionDecoder{}.Decode(code);
+            const auto* op = FindInstructionAtProgramCounter(program,8);
+            check(op && op->op == RdnaOpcode::VFloorF32 && op->source0.reg == 5 &&
+                  op->destination.reg == dst && op->destination.omod == 3);
+            const float x = std::bit_cast<float>(code[1]);
+            const float actual = x == 0 ? 0.f : std::ldexp(std::floor(x),-1);
+            check(std::isnan(t.expected) ? std::isnan(actual) :
+                  std::bit_cast<uint32_t>(actual) == std::bit_cast<uint32_t>(t.expected));
+            const auto source = pixel_msl(program,9).source;
+            check(source.contains("uint r0 = " + std::to_string(code[1]) + "u;") &&
+                  source.contains("uint p8 = r0 & 0x7fffffffu;") &&
+                  source.contains("uint r8 = p8 < 0x00800000u ? 0u : p8 > 0x7f800000u ? "
+                                  "(r0 | 0x00400000u) : as_type<uint>((floor(as_type<float>(r0))) * 0.5f);") &&
+                  source.contains("uint4(r8, r8, r8, r8)"));
+        }
+    }
+    for (unsigned mode : {0x10u,0x20u,0x30u}) {
+        PixelRequest request;
+        request.formats = 9;
+        request.float_mode = mode;
+        try {
+            pixel_msl(RdnaInstructionDecoder{}.Decode(code),request);
+            check(false);
+        } catch (const LoweringError&) {}
+    }
+    for (unsigned bit = 8; bit < 32; ++bit) {
+        code[3] = 0x0006c605 ^ (1u << bit);
+        reject(code,9);
+    }
+    code[3] = 0x00060605; // unscaled SDWA
+    reject(code,9);
+    code[3] = 0x0006c61f; // undefined v31
+    reject(code,9);
+
+    uint32_t plain[]{0x7e0002f2,0x7e004900,0xf800180f,0,0xbf810000};
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(plain),9).source.contains(
+        "uint r4 = as_type<uint>(floor(as_type<float>(r0)));"));
 }
 
 static void median_negation() {
@@ -1125,6 +1182,11 @@ static void carried_intersection() {
     check(pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).reads.size() == 1);
     code[51] = 0xbf8cc17f; // median cannot retire the nested scalar load
     reject(code,9);
+    code[49] = 0x7e0448f9; // floor may overlap the same load under both guards
+    code[50] = 0x0006c602;
+    reject(code,9);
+    code[51] = 0xbf8cc07f;
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).reads.size() == 1);
     code = nested_read;
     code.insert(code.begin()+57,0x7e000230); // after outer EXEC restoration
     reject(code,9);
@@ -1895,6 +1957,7 @@ int main() {
     scaled_arithmetic();
     doubled_mad();
     median_negation();
+    half_scale_floor();
     float_forms();
     min3_negation();
     arithmetic();
