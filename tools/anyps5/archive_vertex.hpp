@@ -3,6 +3,7 @@
 #include "archive_sdwa.hpp"
 #include "archive_exec_suffix.hpp"
 #include "archive_alu.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -51,18 +52,20 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     VectorMemory vm;
     bool pending = false;
     ScalarMemory sm(8);
+    enum class Extent { unknown, full, empty };
     struct LaneMask {
         std::string condition;
-        bool full_exec = false;
         bool uniform = false;
+        Extent extent = Extent::unknown;
     };
-    const LaneMask vertex_exec{"true", true, true};
+    const LaneMask vertex_exec{"true", true, Extent::full};
+    const LaneMask empty_exec{"false", true, Extent::empty};
     std::array<LaneMask, 108> masks{};
     std::array<std::string, 108> words{};
     std::string scc;
     ScalarOffset comparison;
     struct Guard {
-        std::string condition;
+        LaneMask mask;
         unsigned target, restore;
         decltype(vgpr) before;
         unsigned restore_pc{};
@@ -79,7 +82,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     std::string fields, attributes;
     unsigned serial = 0, pc = 0;
     unsigned opcode = 0;
-    unsigned joined_restore = 0;
+    unsigned joined_restore = 0, skip_until = 0;
     auto check = [&](bool ok, std::source_location at = std::source_location::current()) {
         if (!ok) throw LoweringError("unsupported vertex dataflow at byte " + std::to_string(pc) +
                                     " (RDNA op " + std::to_string(opcode) + ")", at);
@@ -170,7 +173,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 value.clear();
                 continue;
             }
-            value = emit("(" + g.condition + ") ? " + value + " : " + old);
+            value = emit("(" + g.mask.condition + ") ? " + value + " : " + old);
         }
         // A scalar definition from a skipped arm cannot replace an
         // earlier flag or either half of the VCC pair after the join.
@@ -187,6 +190,10 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         check(i.programCounter == pc && phase != finished && !i.clampResult && i.unsupportedReason.empty());
+        if (pc < skip_until) {
+            pc += 4*i.wordCount;
+            continue;
+        }
         const auto &a = i.source0, &b = i.source1, &c = i.source2, &d = i.destination;
         const bool mad = i.family == F::VOP3 && (i.op == VMadF32 || i.op == VFmaF32);
         const bool extrema = i.family == F::VOP3 && (i.op == VMin3F32 || i.op == VMax3F32);
@@ -249,7 +256,22 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const bool local_vcc = guards.size() == 1 && guards.back().restore == no_restore &&
                 d.kind == K::VccLo && (literal || i.family == F::VOPC);
             if (local_vcc) guards.back().clobbers_vcc = true;
-            check(local_vcc || (i.op == SWaitcnt && !pending && guards.size() == 1) ||
+            // A per-lane predicate cannot establish wave activity. Only
+            // publish scalar definitions when every enclosing EXECZ is
+            // proven to fall through, and never overwrite a live save.
+            const bool load = i.op == SBufferLoadDword || i.op == SBufferLoadDwordx2 ||
+                              i.op == SBufferLoadDwordx4 || i.op == SBufferLoadDwordx8 ||
+                              i.op == SBufferLoadDwordx16;
+            const bool scalar_arm = (load || i.op == SMovB32 || i.op == SWaitcnt) &&
+                std::ranges::all_of(guards, [](const Guard& g) {
+                    return g.restore != no_restore && g.target && g.mask.extent == Extent::full;
+                });
+            if (scalar_arm && i.op != SWaitcnt) {
+                const auto dst = physical(d), count = load ? unsigned(i.dataDwordCount) : 1u;
+                for (const auto& g : guards)
+                    check(dst + count <= g.restore || dst >= g.restore + 2);
+            }
+            check(scalar_arm || local_vcc || (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
                   (i.op == SMovB64 && d.kind == K::ExecLo) || d.kind == K::VectorRegister);
@@ -356,7 +378,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const auto bit = add_with_carry(read(a),read(b),carry.condition,emit,
                 [&](const std::string& expr) { return reg(d) = emit(expr); });
             const bool uniform = carry.uniform && a.kind != K::VectorRegister && b.kind != K::VectorRegister;
-            predicate(i.destination2, {bit,false,uniform});
+            predicate(i.destination2, {bit,uniform});
             break;
         }
         case VMadU64U32: {
@@ -486,16 +508,20 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             save(physical(d), emit("(" + scc + ") ? " + read(a) + " : " + read(b)),
                  scalar_result(sm,i,comparison));
             break;
-        case SCselectB64:
+        case SCselectB64: {
             // EXEC is true for this invocation. Do not expose a lane-local
             // predicate as a scalar word or as a resource descriptor.
             check(phase == body && !scc.empty());
-            if (a.kind == K::ExecLo && immediate(b, 0)) predicate(d, {scc,false,true});
-            else {
-                check(immediate(a, 0) && b.kind == K::ExecLo);
-                predicate(d, {"!(" + scc + ")",false,true});
-            }
+            const bool positive = a.kind == K::ExecLo && immediate(b, 0);
+            check(positive || (immediate(a, 0) && b.kind == K::ExecLo));
+            const auto& terms = comparison.terms;
+            if (terms.size() == 3 && terms[0].op == ScalarOffset::literal &&
+                terms[1].op == ScalarOffset::literal) {
+                const bool active = bool(comparison.resolve({},{})) == positive;
+                predicate(d, active ? vertex_exec : empty_exec);
+            } else predicate(d, {positive ? scc : "!(" + scc + ")",true});
             break;
+        }
         case SOrB64: case SAndB64: case SAndn2B64: {
             check(phase == body && i.family == F::SOP2);
             const auto x = a.kind == K::ExecLo ? vertex_exec : mask(a);
@@ -503,14 +529,14 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const auto op = i.op == SOrB64 ? ") || (" : i.op == SAndB64 ? ") && (" : ") && !(";
             const auto bit = "mask" + std::to_string(pc);
             msl += "    bool " + bit + " = (" + x.condition + op + y.condition + ");\n";
-            predicate(d, {bit,false,x.uniform && y.uniform});
+            predicate(d, {bit,x.uniform && y.uniform});
             scc = x.uniform && y.uniform ? bit : "";
             break;
         }
         case SMovB64:
             check(phase == body && i.family == F::SOP1);
             if (d.kind == K::ExecLo) {
-                if (guards.empty()) check(mask(a).full_exec);
+                if (guards.empty()) check(mask(a).extent == Extent::full);
                 else {
                     check(pair(a) == guards.back().restore);
                     join();
@@ -523,10 +549,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             check(phase == body && i.family == F::SOP1 && guards.size() < 32);
             const auto saved = pair(d);
             for (const auto& g : guards) check(saved != g.restore);
-            const auto bit = mask(a).condition;
+            const auto active = a.kind == K::ExecLo ? vertex_exec :
+                a.kind == K::IntegerInlineConstant && !a.value ? empty_exec : mask(a);
             // A nested snapshot cannot be reused as a full-wave predicate.
             predicate(d, guards.empty() ? vertex_exec : LaneMask{});
-            guards.push_back({bit,0,saved,vgpr});
+            guards.push_back({active,0,saved,vgpr});
             scc.clear();
             break;
         }
@@ -540,6 +567,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 guards.back().restore_pc = end;
             }
             guards.back().target = i.branchTarget;
+            // Only the branch skips scalar effects. The target and exact
+            // restore have already been checked, including common suffixes.
+            if (guards.back().mask.extent == Extent::empty) skip_until = i.branchTarget;
             break;
         }
         case SCbranchVccz: case SCbranchVccnz: case SCbranchScc0: case SCbranchScc1: {
@@ -550,7 +580,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             auto bit = vcc ? masks[106].condition : scc;
             check(!bit.empty());
             if (i.op == SCbranchVccnz || i.op == SCbranchScc1) bit = "!(" + bit + ")";
-            guards.push_back({bit,i.branchTarget,no_restore,vgpr});
+            guards.push_back({{bit},i.branchTarget,no_restore,vgpr});
             break;
         }
         case VCmpEqU32: case VCmpNeU32: case VCmpGtU32: case VCmpGeU32: case VCmpLtU32: case VCmpLeU32:
@@ -567,7 +597,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const auto condition = floating ?
                 "rdna_compare(" + read(a) + ", " + read(b) + ", " + std::to_string(i.opcodeId) + "u)" :
                 Compare::integer(i.op,read(a),read(b));
-            predicate(d, {condition,false,uniform});
+            predicate(d, {condition,uniform});
             break;
         }
         case VReadfirstlaneB32: {
@@ -595,7 +625,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const bool formatted = i.op == BufferLoadFormatXy || i.op == BufferLoadFormatXyz ||
                                    i.op == BufferLoadFormatXyzw;
             check(phase == body && (guards.empty() || (guards.size() == 1 && formatted)));
-            const auto active = guards.empty() ? std::string{} : guards.front().condition;
+            const auto active = guards.empty() ? std::string{} : guards.front().mask.condition;
             auto get = [&](unsigned r) {
                 check(r < vgpr.size() && !vm.pending[r] && !vgpr[r].empty());
                 return vgpr[r];
