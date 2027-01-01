@@ -289,6 +289,12 @@ std::vector<OrderedEvent> CommandReducer::reduce_ordered(Submission input, Addre
     return ordered;
 }
 
+std::vector<OrderedEvent> CommandReducer::reduce_generic_ordered(Submission input, Address commands) {
+    std::vector<OrderedEvent> ordered;
+    reduce_impl(input, commands, &ordered, nullptr, FramePolicy::generic, DrawSupport::mixed);
+    return ordered;
+}
+
 FrameCommands CommandReducer::reduce_frame(Submission input, Address commands, FramePolicy policy) {
     FrameCommands frame{};
     reduce_impl(input, commands, &frame.events, &frame, policy);

@@ -96,7 +96,7 @@ python3 -B tools/shader_progress.py --probe build-shaders/shader_probe \
   --snapshot "$PRIVATE/next.ps5s" --out "$PRIVATE/request-check"
 ```
 
-Use one PS5S resource capture or one PS5C compute request. The existing reader verifies exact resource pairs and writes ordinary checks into `request/`. Only registered graphics allocations enter the additional trace. Compute requests keep their dispatch identity and IR results. Comparisons require the same snapshot digest. The PS5S command reduction is a separate diagnostic. A blocked reduction can leave valid standalone programs. A successful reduction alone cannot establish which program a draw used. A command root with no recognized registrations is insufficient for this check.
+Use one PS5S resource capture or one PS5C compute request. The existing reader verifies exact resource pairs and writes ordinary checks into `request/`. Only registered graphics allocations enter the additional trace. Compute requests keep their dispatch identity and IR results. Comparisons require the same snapshot digest. The PS5S command reduction is a separate diagnostic. A blocked reduction can leave valid standalone programs. A successful reduction alone cannot establish which program a draw used. Unframed PS5S submissions use the generic standalone release and acquire checks, including ordered barrier validation. If shader registration fails, the command exits with status 2 and reports resource and registration counts. For PS5S it also reports the command failure and word offset or the reduced draw count. No partial report is written.
 
 ### Optional bounded CPU capture
 

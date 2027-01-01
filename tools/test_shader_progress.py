@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 import shader_progress as progress
 from test_analyze_shaders import snapshot
@@ -132,7 +133,7 @@ def fixtures(probe, tmp):
         assert result.returncode == (2 if fails else status), result.stderr
         if fails:
             assert ((out/'summary.json').read_bytes() if (out/'summary.json').is_file() else None) == previous
-            return
+            return result.stderr
         return json.loads((out/'summary.json').read_text())
 
     assert analyze('first', good, good, bad)['direct_msl'] == {'ok':1, 'failed':1}
@@ -154,6 +155,48 @@ def fixtures(probe, tmp):
         analyze(kind+'-mixed', '--snapshot', path, good, fails=True)
         path.write_bytes(payload[:-2] + b'xx')
         analyze(kind+'-corrupt', '--snapshot', path, fails=True)
+    # A generic release is valid outside an ordered barrier. Keep the
+    # embedded registered program unchanged as we vary the command stream.
+    def submission(words, change=None, empty=False):
+        data = snapshot(change)
+        struct.pack_into('<I', data, 40, len(words))
+        data[44:48] = struct.pack(f'<{len(words)}I', *words)
+        if empty:
+            struct.pack_into('<I', data, 28, 0)
+            del data[44+len(words)*4+24:-4]
+        struct.pack_into('<I', data, len(data)-4, zlib.crc32(data[:-4]))
+        saved = tmp/'commands.ps5s'
+        saved.write_bytes(data)
+        return saved
+
+    release = [0xc0064900, 0x0422062f, 0x41030000, 0x56789ab8, 0x1234,
+               0x55667788, 0x11223344, 0x01234567]
+    acquire = [0xc0065800, 0x40, 0x123, 0x23, 0x3456, 0x12345, 0x3456, 0x5e345]
+    draw = [0xc0012d00, 3, 2]
+    event = [0xc0004600, 0x410]
+    missing = [0xc0039f00, 0x8000, 0, 0x80000000, 1]
+    result = analyze('release', '--snapshot', submission(release + acquire + draw))
+    assert result['snapshot']['command_reduction'] == dict(status='reduced', draws=1)
+    assert result['snapshot']['request_shader_count'] == 1
+    for words, reason, at in [
+            (release[:-1], 'truncated_packet', 0),
+            ([release[0]-0x10000] + release[1:-1], 'invalid_release', 0),
+            ([release[0], 0] + release[2:], 'invalid_standalone_release', 0),
+            (event, 'incomplete_sync', 2),
+            (event + draw, 'sync_order', 2),
+            (event + release, 'unsupported_sync', 2),
+            (release + missing, 'missing_range', 8)]:
+        result = analyze(reason, '--snapshot', submission(words))
+        assert result['snapshot']['command_reduction'] == dict(status='blocked', reason=reason, word=at)
+        assert result['snapshot']['request_shader_count'] == 1
+
+    for tag, words, options, expected in [
+            ('empty', missing, {'empty': True}, 'resources=0 registrations=0 blocked=missing_range word=0'),
+            ('invalid', release + draw, {'change': 16}, 'resources=2 registrations=0 reduced_draws=1')]:
+        error = analyze(tag, '--snapshot', submission(words, **options), fails=True)
+        assert error.strip() == f'missing or invalid shader registration in snapshot ({expected})', error
+        assert not (tmp/tag).exists()
+
     path.write_bytes(request(sequence=2))
     analyze('mismatch', '--snapshot', path, '--against', tmp/'ps5c', fails=True)
 
