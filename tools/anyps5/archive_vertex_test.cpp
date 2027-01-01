@@ -4737,6 +4737,52 @@ int main() try {
         reject_at(guarded({empty,select_exec,invert,execz | 2,load ^ 6u,offset,restore}),18);
         reject_at(guarded({lane3,copy_mask,invert,execz | 2,load,offset,restore}),18);
         reject_at(guarded({full,lane3,copy_mask,invert,execz | 1,set5,restore,branch,mov_id}),21);
+        // A nonzero raw offset binds an exact subspan. Reuse its four
+        // words even after the original destination has been overwritten.
+        constexpr Word prior = 0xf4080304, reload = 0xf4080104, at = offset | 32;
+        constexpr Word use = 0x7e0a0204;
+        auto replay = guarded({prior,at,wait,0xbe8c0381,lane3,copy_mask,invert,execz | 6,
+                               set5,reload,at,set5,wait,use,restore});
+        for (unsigned j = 0; j < 4; ++j) {
+            replay[27] = use + j;
+            const auto result = decode(replay);
+            if (result.reads.size() != 1 || !result.reads[0].raw || result.reads[0].offset != 32 ||
+                result.reads[0].bytes != 16 ||
+                !result.source.contains("(!(3u == id)) ? b0[" + std::to_string(j) + "] : 0u;") ||
+                !result.source.contains("uint r6 = r" + std::to_string(2+j) + ";") ||
+                !result.source.contains("(!(3u == id)) ? r6 : id;"))
+                throw std::runtime_error("wrong inverted descriptor result");
+            auto early = replay;
+            std::swap(early[26],early[27]);
+            reject_at(early,26);
+            auto escaped = replay;
+            escaped.insert(escaped.begin()+29,use+j);
+            reject_at(escaped,29);
+        }
+        auto active = replay;
+        active[18] = empty;
+        active[19] = select_exec;
+        if (decode(active).reads.size() != 1) throw std::runtime_error("duplicate descriptor");
+        active[18] = full;
+        active[23] = reload ^ 6u;
+        if (decode(active).reads.size() != 1) throw std::runtime_error("issued bypassed descriptor");
+        for (auto [index,value] : std::initializer_list<std::pair<unsigned,Word>>{
+                {14,prior ^ 0xc0000u}, {14,prior ^ 0x200000u}, {15,at+4},
+                {17,0xbe880381}, {17,0xbe890381}, {23,reload ^ 1u},
+                {23,0xf4080604}, {23,0xf4080204}, {24,at+4}}) {
+            auto bad = replay;
+            bad[index] = value;
+            reject_at(bad,23);
+        }
+        auto pending_read = replay;
+        pending_read[16] = set5;
+        pending_read[17] = set5;
+        reject_at(pending_read,23);
+        auto no_wait = replay;
+        no_wait[26] = no_wait[27] = set5;
+        reject_at(no_wait,28);
+        no_wait[26] = wait | 0x100;
+        reject_at(no_wait,26);
         reject_at(guarded({invert,execz | 1,set5,restore}),14);
         for (Word half : {0u,1u}) {
             const Word write = 0xbe800381 | (half << 16);
