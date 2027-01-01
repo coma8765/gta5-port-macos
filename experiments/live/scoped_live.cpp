@@ -1786,7 +1786,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                     } else if (nid == acb_flip_nid) value = video.record_flip(engine, regs, stack);
                     else if (offer.nid == context_state_nid) {
                         if (!record(scoped_context_words(uint32_t(regs.rsi)), true)) continue;
-                    } else if (offer.nid == instances_nid) {
+                    } else if (offer.nid == instances_nid ||
+                               (offer.nid == scoped_draw_index_offset_nid && !growing.contains(thread))) {
                         if (!record(scoped_fixed_words(nid, regs).value(), true)) continue;
                     } else {
                         value = fixed_packet(nid, engine, regs, stack, false, agc.cx_versions());

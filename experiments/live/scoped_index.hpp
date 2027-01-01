@@ -32,6 +32,12 @@ inline uint32_t draw_initiator(uint64_t modifier, bool indexed) {
     return flag | (indexed ? 0u : 2u);
 }
 
+inline auto draw_index_offset_words(const cpu::Registers& regs) {
+    const auto count = uint32_t(regs.rdx);
+    return std::array<uint32_t, 5>{0xc0033500, count ? count : 1u, uint32_t(regs.rsi), count,
+                                   draw_initiator(regs.rcx, true)};
+}
+
 inline uint32_t draw_location(uint32_t modifier, uint32_t enable, unsigned shift) {
     if (!(modifier & enable)) return 0x280;
     const auto stage = modifier >> 29;
@@ -39,6 +45,8 @@ inline uint32_t draw_location(uint32_t modifier, uint32_t enable, unsigned shift
     return base + ((modifier >> shift) & 31u);
 }
 }
+
+inline constexpr auto scoped_draw_index_offset_nid = scoped_index_nids[5];
 
 // AnyPS5 7251c7a8 libSceAgc/{Acb,DcbFlow}/src/Dispatch.cpp and
 // DcbDraw/src/{DrawIndexed,DrawNonIndexed,IndexBuffer}.cpp. Argument and
@@ -57,7 +65,8 @@ inline uint64_t scoped_index(cpu::Engine& engine, std::string_view nid, const cp
     if (nid == ids[1]) return emit({0xc0021600, a, hi(r.rsi), (b & 0xa038u) | 0x41u});
     if (nid == ids[3]) return emit({0xc0001300, a});
     if (nid == ids[4]) return emit({0xc0012600, a & ~1u, hi(r.rsi)});
-    if (nid == ids[5]) return emit({0xc0033500, b ? b : 1u, a, b, draw_initiator(r.rcx, true)});
+    if (nid == scoped_draw_index_offset_nid)
+        return scoped_append(engine, r, scoped_detail::draw_index_offset_words(r), stack);
     if (nid == ids[7]) {
         if (!r.rdx) throw std::runtime_error("invalid_scoped_index_address");
         return emit({0xc0042700, a, b, hi(r.rdx), a, draw_initiator(r.rcx, true)});
