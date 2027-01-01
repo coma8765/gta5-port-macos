@@ -347,24 +347,30 @@ struct VertexCounterRequest final : std::runtime_error {
     }
 
     Draw validate(const auto& state) const {
-        return validate_draw(state,false);
+        return validate_draw(state,Scope::all);
     }
 
     // Only the two adjacent joins proven by the loop and the outer
     // stride branch are eligible. Rebind before changing either snapshot.
     // Never touch the real VM queue or consume a conditional view here.
     bool bypass(const auto& state, const Draw* prior, auto& guards) const {
-        if (!prior || prior->active_vertices || prior->iterations || guards.size() != 2 ||
-            !guards.back().local_exec || guards.front().alternate_end ||
+        if (guards.size() != 2 || !guards.back().local_exec || guards.front().alternate_end ||
             guards.front().target != guards.back().target+4) return false;
-        if (validate_draw(state,true) != *prior)
+        if (prior && (prior->active_vertices || prior->iterations)) return false;
+        // Replay passes an exact program base and invocation range on each
+        // translation. Verify that snapshot here, without requiring a cached
+        // Draw or binding the loop views when a nonempty lane is encountered.
+        if (!prior && (!state.base || !state.vertex_count || state.memory.empty() || !state.fixture.empty()))
+            return false;
+        const auto current = validate_draw(state,prior ? Scope::recheck_empty : Scope::prove_empty);
+        if (prior && current != *prior)
             throw ps5::gpu::Error{"stale_counter_draw",0};
 
         // Stride <= 1 skips even the initializer moves. Otherwise every
         // count is zero and those moves ran under the incoming EXEC.
         // Give the normal EXEC restore and scalar join the same proven
         // values, so neither join invents a conditional VGPR definition.
-        if (prior->stride <= 1) guards.back().before = guards.front().before;
+        if (current.stride <= 1) guards.back().before = guards.front().before;
         else guards.front().before = guards.back().before;
         return true;
     }
@@ -379,15 +385,16 @@ struct VertexCounterRequest final : std::runtime_error {
     }
 
 private:
-    Draw validate_draw(const auto& state, bool empty_only) const {
+    enum class Scope { all, prove_empty, recheck_empty };
+    Draw validate_draw(const auto& state, Scope scope) const {
         Draw draw{};
-        static_cast<Inputs&>(draw) = resolve(state,0,0,&draw,empty_only);
+        static_cast<Inputs&>(draw) = resolve(state,0,0,&draw,scope);
         return draw;
     }
 
     // Borrowed views and scratch values never survive a validation attempt.
     // A failed rebind cannot publish partial evidence or reuse an old view.
-    Step resolve(const auto& state, unsigned id, unsigned iteration, Draw* draw, bool empty_only = false) const {
+    Step resolve(const auto& state, unsigned id, unsigned iteration, Draw* draw, Scope scope = Scope::all) const {
         using namespace ps5::gpu;
         if (!state.fixture.empty() || id >= state.vertex_count || state.memory.empty())
             throw Error{"invalid_counter_draw",id};
@@ -486,7 +493,10 @@ private:
             if (words > max_words) throw Error{"counter_evidence_limit",0};
             for (id = 0; id < state.vertex_count; ++id) {
                 fetch(input,id,1,&out.packed);
-                if (empty_only && trips()) throw Error{"stale_counter_draw",id};
+                if (trips() && scope != Scope::all) {
+                    if (scope == Scope::prove_empty) throw *this;
+                    throw Error{"stale_counter_draw",id};
+                }
                 words += 15*trips();
                 if (words > max_words) throw Error{"counter_evidence_limit",id};
             }

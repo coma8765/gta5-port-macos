@@ -1899,48 +1899,57 @@ void counter_loop() {
     packed[1] = 0x401;
     packed[2] = 0x4ff;
 
-    // The optional translator hook consumes a borrowed Draw only during
-    // this invocation. Keep the CPU controls usable without that hook.
+    // An explicit prior must be checked again. Replay can also prove an
+    // empty draw directly from its immutable inputs on each translation.
     auto lower_counter = [](const Code& ops, auto state, const VertexCounterRequest::Draw* proof) {
-        if constexpr (requires { state.counter_draw; }) state.counter_draw = proof;
+        state.counter_draw = proof;
         auto code = fixture(16,7);
         code.insert(code.begin()+14,ops.begin(),ops.end());
         return vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code),state);
     };
     auto linked_controls = [&](auto state) {
-        if constexpr (requires { state.counter_draw; }) {
-            auto live = exact;
-            // v32 survives the speculative index adds. v64 is initialized
-            // only when the stride branch falls through. Consume both,
-            // select on incoming SCC, then save and restore full EXEC.
-            live.insert(live.begin()+3,{0x7e400287,0x7e800289});
-            live.insert(live.end(),{0x7e0a0320,0x7e0c0340,0x85068182,0xbe86047e,0xbefe0406});
-            for (Word stride : {0u,1u,3u}) {
-                scalar[0] = stride;
-                packed[1] = stride > 1 ? 0x400 : 0x401;
-                packed[2] = stride > 1 ? 0x400 : 0x4ff;
-                const auto prior = plan.validate(state);
-                const auto stage = lower_counter(live,state,&prior);
-                if (stage.buffers.size() != 1 || stage.reads.size() != 1 ||
-                    !stage.source.contains(" > 1u) ? 2u : 1u") || !stage.source.contains(" = r0;") ||
-                    !stage.source.contains(stride > 1 ? " = r6;" : " = r1;"))
-                    throw std::runtime_error("linked counter bypass lost incoming state");
-                packed[2] ^= 256;
-                fails("stale_counter_draw",[&]{ lower_counter(live,state,&prior); });
-                packed[2] ^= 256;
-            }
-            // A newly active final vertex must reject the old proof
-            // before requesting a conditional range from this snapshot.
-            packed[2] = 0x4ff;
-            fails("stale_counter_draw",[&]{ lower_counter(live,state,&empty_counts); });
-            packed[1] = 0x401;
-            state.fixture = state.memory;
-            fails("invalid_counter_draw",[&]{ lower_counter(live,state,&empty_counts); });
-            for (const auto* proof : {&whole,static_cast<const VertexCounterRequest::Draw*>(nullptr)}) {
-                try { (void)lower_counter(live,draw,proof); }
-                catch (const VertexCounterRequest&) { continue; }
-                throw std::runtime_error("lowered unproven counter loop");
-            }
+        auto live = exact;
+        // v32 survives the speculative index adds. v64 is initialized
+        // only when the stride branch falls through. Consume both,
+        // select on incoming SCC, then save and restore full EXEC.
+        live.insert(live.begin()+3,{0x7e400287,0x7e800289});
+        live.insert(live.end(),{0x7e0a0320,0x7e0c0340,0x85068182,0xbe86047e,0xbefe0406});
+        for (Word stride : {0u,1u,3u}) {
+            scalar[0] = stride;
+            packed[1] = stride > 1 ? 0x400 : 0x401;
+            packed[2] = stride > 1 ? 0x400 : 0x4ff;
+            const auto prior = plan.validate(state);
+            const auto stage = lower_counter(live,state,&prior);
+            auto linked = state;
+            linked.base = 0x10000;
+            const auto fresh = lower_counter(live,linked,nullptr);
+            if (fresh.source != stage.source || fresh.buffers.size() != 1 || fresh.reads.size() != 1)
+                throw std::runtime_error("fresh draw differed from rechecked empty draw");
+            if (stage.buffers.size() != 1 || stage.reads.size() != 1 ||
+                !stage.source.contains(" > 1u) ? 2u : 1u") || !stage.source.contains(" = r0;") ||
+                !stage.source.contains(stride > 1 ? " = r6;" : " = r1;"))
+                throw std::runtime_error("linked counter bypass lost incoming state");
+            packed[2] ^= 256;
+            fails("stale_counter_draw",[&]{ lower_counter(live,state,&prior); });
+            packed[2] ^= 256;
+        }
+        // A newly active final vertex must reject the old proof
+        // before requesting a conditional range from this snapshot.
+        packed[2] = 0x4ff;
+        auto active = state;
+        active.base = 0x10000;
+        bool blocked = false;
+        try { (void)lower_counter(live,active,nullptr); }
+        catch (const VertexCounterRequest&) { blocked = true; }
+        if (!blocked) throw std::runtime_error("fresh draw ignored late active vertex");
+        fails("stale_counter_draw",[&]{ lower_counter(live,state,&empty_counts); });
+        packed[1] = 0x401;
+        state.fixture = state.memory;
+        fails("invalid_counter_draw",[&]{ lower_counter(live,state,&empty_counts); });
+        for (const auto* proof : {&whole,static_cast<const VertexCounterRequest::Draw*>(nullptr)}) {
+            try { (void)lower_counter(live,draw,proof); }
+            catch (const VertexCounterRequest&) { continue; }
+            throw std::runtime_error("lowered unproven counter loop");
         }
     };
     linked_controls(early);
@@ -2020,12 +2029,10 @@ void counter_loop() {
         if (indirect.step(limited_draw,1,0).active)
             throw std::runtime_error("computed branch ignored the stride");
         auto computed_skip = [&](auto state) {
-            if constexpr (requires { state.counter_draw; }) {
-                const auto prior = indirect.validate(state);
-                const auto stage = lower_counter(selected,state,&prior);
-                if (stage.buffers.size() != 1 || stage.reads.size() != 3)
-                    throw std::runtime_error("computed bypass changed selected views");
-            }
+            const auto prior = indirect.validate(state);
+            const auto stage = lower_counter(selected,state,&prior);
+            if (stage.buffers.size() != 1 || stage.reads.size() != 3)
+                throw std::runtime_error("computed bypass changed selected views");
         };
         computed_skip(limited_draw);
         scalar[0] = 3;
@@ -2152,29 +2159,27 @@ void counter_loop() {
             // The skipped loop contains VM waits. They cannot retire
             // either earlier XYZ load, even on a uniform stride bypass.
             auto check_pending = [&](auto linked) {
-                if constexpr (requires { linked.counter_draw; }) {
-                    auto use = multi;
-                    use.push_back(0x7e0a030c); // read v12 immediately after restore
-                    auto wait = use;
-                    wait.insert(wait.end()-1,0xbf8c3f70);
-                    for (Word stride : {1u,3u}) {
-                        scalar[1] = stride;
-                        stream[3] = stride > 1 ? 0x400 : 0x401;
-                        stream[5] = stride > 1 ? 0x400 : 0x4ff;
-                        const auto prior = check.validate(linked);
-                        const auto stage = lower_counter(wait,linked,&prior);
-                        if (stage.buffers.size() != 1+pending)
-                            throw std::runtime_error("empty loop added conditional views");
-                        xyz[8]++;
-                        fails("stale_counter_draw",[&]{ lower_counter(wait,linked,&prior); });
-                        xyz[8]--;
-                        try { (void)lower_counter(use,linked,&prior); }
-                        catch (const LoweringError&) { continue; }
-                        throw std::runtime_error("skipped counter wait retired XYZ");
-                    }
-                    stream[3] = 0x401;
-                    stream[5] = 0x4ff;
+                auto use = multi;
+                use.push_back(0x7e0a030c); // read v12 immediately after restore
+                auto wait = use;
+                wait.insert(wait.end()-1,0xbf8c3f70);
+                for (Word stride : {1u,3u}) {
+                    scalar[1] = stride;
+                    stream[3] = stride > 1 ? 0x400 : 0x401;
+                    stream[5] = stride > 1 ? 0x400 : 0x4ff;
+                    const auto prior = check.validate(linked);
+                    const auto stage = lower_counter(wait,linked,&prior);
+                    if (stage.buffers.size() != 1+pending)
+                        throw std::runtime_error("empty loop added conditional views");
+                    xyz[8]++;
+                    fails("stale_counter_draw",[&]{ lower_counter(wait,linked,&prior); });
+                    xyz[8]--;
+                    try { (void)lower_counter(use,linked,&prior); }
+                    catch (const LoweringError&) { continue; }
+                    throw std::runtime_error("skipped counter wait retired XYZ");
                 }
+                stream[3] = 0x401;
+                stream[5] = 0x4ff;
             };
             check_pending(state);
             state.memory = state.memory.first(5+pending);
