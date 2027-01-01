@@ -1,5 +1,6 @@
 #include "gpu/commands.hpp"
 #include "gpu/sync.hpp"
+#include "gpu/predicated_call.hpp"
 #include "gpu/draw_packet.hpp"
 
 #include <algorithm>
@@ -413,6 +414,135 @@ bool direct_run_flush(std::span<const Word> words, std::span<const Packet> packe
     return count == 1 || !overlaps(packets[start], packets[end-3]);
 }
 
+// The parent reducer has validated the sync stream. Its scratch writes
+// stay inside the command buffer. Account for every external effect before
+// sampling either allocation. Earlier draws have no proven write set here.
+std::vector<Word> verified_child(Submission input, Address commands, std::span<const Packet> body,
+                                 size_t i, std::span<const OrderedEvent> events,
+                                 const std::set<Address>& releases) {
+    using call_detail::require;
+    using namespace ps5::runtime::live_profile;
+    require(i && i+1 < body.size() && input.words[body[i-1].offset] == 0xc0022000 &&
+            input.words[body[i+1].offset] == 0xc0022000 && releases.size() <= max_submission_resources &&
+            body[i].payload.size() == 3 && input.snapshots.size() <= max_submission_resources);
+    const auto jump = scoped_predicated_jump(input.words.subspan(body[i-1].offset, 12));
+    require(jump.count <= max_submission_words);
+    // Do not search another IB for registration headers or scalar data.
+    // Exclude whole owners, including a target embedded in a larger range.
+    std::vector<Snapshot> available;
+    for (auto r : input.snapshots) {
+        const auto reserved = [&](const Packet& packet) {
+            if (packet.opcode != 0x3f || packet.payload.size() != 3) return false;
+            const BufferRange target{pointer(packet.payload), (packet.payload[2] & 0xfffffu) * sizeof(Word)};
+            return call_detail::overlaps(target, {r.address, r.data.size()});
+        };
+        if (!std::ranges::any_of(body.subspan(i+1), reserved)) available.push_back(r);
+    }
+    call_detail::Evidence proof{available, {jump.child, jump.count * sizeof(Word)},
+                                {jump.predicate, 8}, {}, {}};
+    const auto child = proof.exact(proof.child);
+    const auto predicate = proof.exact(proof.predicate);
+    require(!call_detail::overlaps(proof.child, proof.predicate));
+    for (auto address : releases) proof.writes.push_back({address, 8});
+    for (const auto& item : events) {
+        const auto* launch = std::get_if<CommandEvent>(&item);
+        if (!launch) continue;
+        require(launch->kind == CommandKind::dispatch && launch->state && proof.writes.size() < max_submission_resources);
+        const auto it = std::ranges::lower_bound(body, launch->offset, {}, &Packet::offset);
+        require(it != body.end() && it - body.begin() >= 2 && it->offset == launch->offset);
+        const auto& bank = it[-1];
+        const auto users = bank.payload.size() - 1;
+        require((users == 8 || users == 12) && bank.opcode == 0x76 && bank.payload[0] == 0x240);
+        const auto index = size_t(it - body.begin());
+        const bool cached = users == 8 && index >= 4 && it[-2].opcode == 0x58 &&
+                            prelaunch_cache_pair(input.words, body, index-3, *launch->state, releases);
+        const auto& table = it[cached ? -4 : -2];
+        require(fresh_compute_table(input.words, table, users, *launch->state, releases));
+        proof.exact({table.address, table.pairs.size() * sizeof(Word)});
+        const auto output = proof.store(*launch, bank.payload.subspan(1));
+        proof.stable(output);
+        for (auto read : proof.inputs) require(!call_detail::overlaps(output, read));
+        proof.writes.push_back(output);
+    }
+    proof.stable({commands, input.words.size_bytes()});
+    for (const auto& packet : body) {
+        if (packet.pairs.empty()) continue;
+        const BufferRange table{packet.address, packet.pairs.size() * sizeof(Word)};
+        require(!call_detail::overlaps(proof.child, table) && !call_detail::overlaps(proof.predicate, table));
+        proof.stable(table);
+    }
+    // A later pixel association must not consume a stale allocation.
+    if (std::ranges::any_of(body.subspan(i+1), [](const Packet& p) {
+            return p.opcode == 0x27 || p.opcode == 0x35 || p.opcode == 0x2d;
+        })) {
+        for (auto r : input.snapshots) proof.stable({r.address, r.data.size()});
+    }
+    proof.stable(proof.child);
+    proof.stable(proof.predicate);
+    if (std::ranges::all_of(predicate, [](auto byte) { return byte == 0; })) return {};
+    std::vector<Word> words(jump.count);
+    std::memcpy(words.data(), child.data(), proof.child.bytes);
+    // Depth one. Nested calls (including cycles) are rejected before
+    // decoding any referenced tables. Never look up a skipped child's bytes.
+    validate_scoped_jump_child(words);
+    for (size_t at = 0; at < words.size();) {
+        const auto p = next_packet(words, at);
+        if (p.opcode != 0x63 && p.opcode != 0x64 && p.opcode != 0x9f) continue;
+        require(p.payload.size() == 4 && p.payload[3] && p.payload[3] <= 0x3fff);
+        const BufferRange table{pointer(p.payload), p.payload[3] * 8ull};
+        require(!call_detail::overlaps(proof.child, table) && !call_detail::overlaps(proof.predicate, table));
+        proof.exact(table);
+    }
+    return words;
+}
+
+// Only changes representable at the parent boundary may escape the call.
+// ApplyContextState saves and clears CX alone. A balanced pop discards
+// those local writes, leaving SH, UC and instance changes in effect.
+void return_from_child(std::span<const Word> words, std::span<const Snapshot> memory,
+                       RegisterFile& state, auto write, const auto& depth) {
+    using call_detail::require;
+    bool pushed = false, depth_event = false;
+    for (const auto& p : inspect({words, memory})) {
+        const auto header = words[p.offset];
+        const auto w = p.payload;
+        if (header == 0xc0031068) {
+            require(!pushed && w[0] == 3 && !w[1] && !w[2] && !w[3]);
+            pushed = true;
+        } else if (header == 0xc0004600 && pushed && !depth_event && w[0] == 0x2c) {
+            // The pop remains blocked until the complete pass is proven inert.
+            depth_event = true;
+        } else if (header == 0xc0012d00 && pushed && depth_event && w[0] == 3 && w[1] == 2) {
+            // offline_depth requires clean graphics queue history. A cleared
+            // CX bank does not establish that no pixel shader was inherited.
+            if (!depth || state.get(sh + 8) || state.get(sh + 9))
+                throw Error{"unproven_depth_shader_state", p.offset};
+            depth(words);
+            depth_event = false;
+        } else if (header == 0xc0011068) {
+            require(pushed && !depth_event && w[0] == 2 && !w[1]);
+            pushed = false;
+        } else if ((header & 0xffff) == 0x1000) {
+            require(std::ranges::all_of(w, [](Word v) { return !v; }));
+        } else if (header == 0xc0002f00) {
+            state.draw.update(words.subspan(p.offset, 2), p.offset);
+        } else if (header == 0xc0036300 || header == 0xc0036400 || header == 0xc0039f00) {
+            const auto bank = p.opcode == 0x63 ? sh : p.opcode == 0x64 ? uc : cx;
+            for (size_t j = 0; j < p.pairs.size(); j += 2) {
+                const Word reg = p.pairs[j];
+                require(reg < bank_size && (bank != uc || (reg != 0x342 && reg != 0x243)));
+                if (bank == cx) require(pushed);
+                else write(bank, reg, p.pairs[j+1]);
+            }
+        } else if (p.opcode == 0x76 && !(header & 255)) {
+            for (size_t j = 1; j < w.size(); ++j) write(sh, w[0]+j-1, w[j]);
+        } else {
+            require(false);
+        }
+    }
+    require(!pushed);
+}
+
 bool terminated_marker(const Packet& p) {
     // scoped_copy::append_marker zero-pads the terminated text to a word.
     bool terminated = false;
@@ -664,7 +794,8 @@ FrameCommands CommandReducer::reduce_frame(Submission input, Address commands, F
 std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address commands,
                                                        std::vector<OrderedEvent>* ordered,
                                                        FrameCommands* frame, FramePolicy policy,
-                                                       DrawSupport support) try {
+                                                       DrawSupport support,
+                                                       const std::function<void(std::span<const Word>)>& depth) try {
     auto current = state;
     std::shared_ptr<RegisterFile> pending;
     std::vector<CommandEvent> events;
@@ -741,6 +872,8 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     size_t indexed_marker = body.size(), delayed_grid = body.size();
     size_t prelaunch_event = body.size(), validated_cache = body.size();
     std::set<Address> releases;
+    // Bound child expansion to one call per submission, without recursion.
+    bool called = false;
     bool scratch_owned = false, command_alias = false;
     auto check_alias = [&](Address address, size_t bytes, size_t offset) {
         if (!overlaps_commands(address, bytes)) return;
@@ -785,6 +918,27 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         }
         const auto packet = input.words.subspan(p.offset, 1 + p.payload.size());
         const bool draw_op = p.opcode == 0x2d || p.opcode == 0x35 || p.opcode == 0x27;
+        auto write = [&](Word bank, Word index, Word value) {
+            if (index >= bank_size || (allowed && !allowed(bank + index)))
+                throw Error{"unsupported_register", p.offset};
+            const auto reg = bank + index;
+            if (current && current->get(reg) == value) return;
+            writable().set(reg, value);
+            if (reg == uc + 0x243) pending->draw.type = value;
+        };
+        if (!frame && mixed && policy == FramePolicy::generic && header == 0xc0023f01 &&
+            !sync.active() && !called && owns_commands()) {
+            try {
+                const auto child = verified_child(input, commands, body, i, *ordered, releases);
+                if (!child.empty()) return_from_child(child, input.snapshots, writable(), write, depth);
+                called = true;
+                continue;
+            } catch (const std::runtime_error&) {
+                throw Error{"unsupported_operation", p.offset};
+            } catch (const Error& error) {
+                throw Error{error.reason, p.offset};
+            }
+        }
         if ((header & 0xff) && !(ordered && p.opcode == 0x79) && !(mixed && draw_op))
             throw Error{"unsupported_operation", p.offset};
         // Indirect tables are read from the pre-execution snapshots. A table
@@ -797,14 +951,6 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         if (sync.active() && (updated || draw_op || direct || p.opcode == 0x76 ||
                               !p.pairs.empty() || p.opcode == 0x15))
             throw Error{"sync_order", p.offset};
-        auto write = [&](Word bank, Word index, Word value) {
-            if (index >= bank_size || (allowed && !allowed(bank + index)))
-                throw Error{"unsupported_register", p.offset};
-            const auto reg = bank + index;
-            if (current && current->get(reg) == value) return;
-            writable().set(reg, value);
-            if (reg == uc + 0x243) pending->draw.type = value;
-        };
         if (updated) {
             if (p.opcode == 0x7a) write(uc, 0x243, draw_state.type);
             else writable().draw = draw_state;
