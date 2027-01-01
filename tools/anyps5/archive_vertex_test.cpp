@@ -1296,7 +1296,112 @@ static void vertex_typed_bytes() {
     change(26,0xbf8c3f71); // Y still pending
 }
 
+// Generate a counter loop with independent register allocation. Its six
+// reads are conditional. Only an all-zero bound can skip both views.
+void counter_loop() {
+    Code body{0xf4240106,0xfa000000,0xbf8cc07f, // s4:5, retired
+              0x36640aff,255,                   // v50 = id & 255
+              0xbf068080,0xbf840000};
+    for (Word r = 64; r < 76; ++r) body.push_back(0x7e000280 | (r << 17));
+    const auto seed = body.size();
+    body.insert(body.end(),{0xbeeb0380,0xbe96047e,0x7d22646b,0xbf880000,
+        0x4a420a6b,0x936a6b04,0x816b816b,0x4a40106a,0x4a444081});
+    const auto first = body.size();
+    auto issue = [&](Word base, Word reg, bool wide) {
+        body.push_back(wide ? 0xe00c2000 : 0xe0002000);
+        body.push_back(0x80000000 | ((base/4) << 16) | (reg << 8) | reg);
+    };
+    for (Word r : {32u,33u,34u}) issue(8,r,false);
+    body.insert(body.end(),{0xbf8c3f71,0x7e420d21,0xbf8c3f70,
+        0xd76f0020,0x120u << 18 | 136u << 9 | 0x122u,
+        0x107842ff,0x3f000000,0xd7460020,0x120u << 18 | 129u << 9 | 0x120u,
+        0x4a504081,0x4a584082});
+    const auto second = body.size();
+    for (Word r : {32u,40u,44u}) issue(24,r,true);
+    Word dst = 64;
+    for (Word r : {32u,33u,34u,40u,41u,42u,43u,44u,45u,46u,47u,35u}) {
+        if (r == 32 || r == 40 || r == 44)
+            body.push_back(r == 32 ? 0xbf8c3f72 : r == 40 ? 0xbf8c3f71 : 0xbf8c3f70);
+        body.push_back(0x3e000100 | (dst++ << 17) | (60u << 9) | r);
+    }
+    const auto edge = body.size();
+    body.push_back(0xbf820000 | ((seed+2-edge-1) & 0xffff));
+    body[seed+3] |= body.size()-seed-4;
+    body.push_back(0xbefe0416);
+    body[6] |= body.size()-7;
+    auto verify = [&](const Code& input, bool expected) {
+        auto code = fixture(16,7);
+        code.insert(code.begin()+14,input.begin(),input.end());
+        try { (void)translate(code); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()).starts_with("guarded counter loop requires conditional buffer binding") == expected)
+                return;
+            throw;
+        }
+        throw std::runtime_error("bound a conditional loop view");
+    };
+    verify(body,true);
+    auto single = body;
+    single[4] = 1; // mixed zero/one lanes still require conditional views
+    verify(single,true);
+    for (Word count : {1u,255u}) {
+        auto uniform = body;
+        uniform.insert(uniform.begin()+3,{0x7e0a02ff,count});
+        verify(uniform,true);
+    }
+    auto zero = body;
+    zero[4] = 0;
+    // Give the overwritten index a live incoming value, then consume it
+    // and SCC after restoration. Neither loop descriptor has a valid view.
+    zero.insert(zero.begin()+5,0x7e400287); // v32 = 7
+    zero.insert(zero.end(),{0x85068182,0x7e0a0320});
+    auto code = fixture(16,7);
+    code.insert(code.begin()+14,zero.begin(),zero.end());
+    const auto skipped = archive_graphics::vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+    if (!skipped.buffers.empty() || skipped.reads.size() != 1 || skipped.reads[0].sgpr != 4 ||
+        !skipped.source.contains("(0u == 0u) ? 2u : 1u") || !skipped.source.contains(" = r1;"))
+        throw std::runtime_error("empty counter loop changed bindings or incoming state");
+    auto stale_zero = zero;
+    stale_zero.insert(stale_zero.begin()+5,0x7e640281);
+    verify(stale_zero,false);
+    auto pending = zero;
+    pending.insert(pending.begin()+5,{0xe0002000,0x80061f05}); // outstanding v31
+    pending.push_back(0x7e0a031f);
+    verify(pending,false); // skipped waits cannot retire the earlier read
+    pending.insert(pending.end()-1,0xbf8c3f70);
+    auto drained = fixture(16,7);
+    drained.insert(drained.begin()+14,pending.begin(),pending.end());
+    (void)translate(drained);
+    auto change = [&](size_t pos, Word mask) {
+        auto bad = body;
+        bad[pos] ^= mask;
+        verify(bad,false);
+    };
+    change(4,256);                       // wider bound
+    change(2,0x100);                     // multiplier still pending
+    change(seed,1);                      // nonzero seed
+    change(seed+6,3);                    // wrong step
+    change(seed+3,1);                    // exit skips restore
+    change(first+1,1);                   // wrong index
+    change(first+3,1u << 16);            // different descriptor
+    change(first+6,3);                   // weight still pending
+    change(first+8,1);                   // adjacent element pending
+    change(first+10,1);                  // changed shift source
+    change(second+5,1u << 16);
+    change(second+6,1);                  // first XYZW still pending
+    change(second+7,(64u ^ 50u) << 17);  // clobber bound
+    change(edge-1,1);                    // duplicate component
+    change(edge,1);                       // back edge misses CMPX
+    change(edge+1,2);
+    for (Word stale : {0x7e640280u,0xbe880381u}) {
+        auto bad = body;
+        bad.insert(bad.begin()+5,stale); // replaced bound or descriptor
+        verify(bad,false);
+    }
+}
+
 int main() try {
+    counter_loop();
     vertex_typed_bytes();
     vertex_pc();
     vcc_target_read();
