@@ -52,6 +52,84 @@ def run(probe):
     pixel('sampler', sampler + tex, contains=['image0.sample(state0'])
     pixel('missing-sampler-word', sampler[:-1] + tex, 'ImageSample')
 
+    # MIMG loads and samples share an issue-ordered counter. Each
+    # destination remains pending until its own issue has retired.
+    coords = [0x7E0802F0, 0x7E0A02F0]
+    sample = [0xF09C0108, 0x00400804]
+    image = [0xF0000108, 0x00000904]
+    for first, second, a, b in ((sample, image, 8, 9), (image, sample, 9, 8)):
+        copy_a, copy_b = 0x7E000300 | a, 0x7E000300 | b
+        seq = coords + first + second
+        pixel('mimg-partial', seq + [vm | 1, copy_a, vm, copy_b])
+        pixel('mimg-full', seq + [vm, copy_b, copy_a])
+        pixel('mimg-newest', seq + [vm | 1, copy_b, vm], 'VMovB32')
+        pixel('mimg-early', seq + [copy_a, vm], 'VMovB32')
+    pixel('repeat', coords + sample + [image[0], 0x00000804, vm], 'ImageLoad')
+    # Branching around a VM wait never publishes the retired queue at
+    # the join. Nesting a second skip must preserve the outer pending set.
+    cmp = 0xBF060180
+    nested = [cmp, 0xBF840003, cmp, 0xBF840001, vm]
+    pixel('nested-wait', coords + sample + nested + [vm, 0x7E000308])
+    pixel('nested-early', coords + sample + nested + [0x7E000308, vm], 'VMovB32')
+    pixel('straddle', coords + sample + nested + image + [vm | 1, 0x7E000308, vm])
+    pixel('skipped-vm', coords + sample + [0xBF820001, vm, 0x7E000308], 'VMovB32')
+
+    # A VM-only drain must neither reject nor release an outstanding
+    # scalar read, even if the scalar wait is nested two levels deep.
+    read = [0xF4080100, 0xFA000010]
+    pixel('nested-lgkm', read + nested + [LOAD_WAIT, 0x7E000204])
+    pixel('nested-lgkm-pending', read + nested + [0x7E000204], 'VMovB32')
+    pixel('nested-lgkm-conditional', read + nested[:-1] + [LOAD_WAIT, 0x7E000204], 'SWaitcnt')
+    pixel('nested-skipped', coords + sample + [0xBF068180, *nested[1:], 0x7E000308], 'VMovB32')
+
+    # Shared image binding with three coordinates, including NSA padding.
+    xyz_regs = [0x7E080280, 0x7E0A0281, 0x7E0C0281]
+    check(probe, 'volume', [*xyz_regs, 0xF0000510, 4, vm, 0xF800180F, 0x01000100, 0xBF810000],
+          contains=['uint3(r0, r4, r8)', 'get_depth()', 'texel12.x', 'texel12.z'],
+          absent=['texel12.y', 'sampler state'])
+    vertex('volume', [*xyz_regs, 0xF0000F10, 0x00020504, vm],
+           contains=['texture3d<float>', 'uint3(', '.get_depth()', '.read('])
+    vertex('volume-early', [*xyz_regs, 0xF0000F10, 0x00020504], 'Exp')
+    vertex('missing-z', [*xyz_regs[:2], 0xF0000F10, 0x00020504, vm], 'ImageLoad')
+    wqm = [0xBE98047E, 0xBEFE0A7E]
+    nsa = [0xF0800F12, 0x00400004, 0x0605]
+    pixel('nsa', [*xyz_regs, *wqm, *nsa, vm, restore(24)],
+          contains=['image0.sample(state0, float3(', 'as_type<float>(r8)'])
+    pixel('nsa-reserved', [*xyz_regs, *wqm, *nsa[:2], 0x01000605], 'ImageSample')
+    pixel('nsa-missing', [*xyz_regs[:2], *wqm, *nsa], 'ImageSample')
+    pixel('nsa-overlap', [*xyz_regs, *wqm, nsa[0], 4, nsa[2]], 'ImageSample')
+    pixel('nsa-width', [*xyz_regs, *wqm, nsa[0], nsa[1] | 255 << 8, nsa[2]], decode_error='data register range overflow')
+    pixel('nsa-no-wqm', [*xyz_regs, *nsa], 'ImageSample')
+    pixel('nsa-pending', [*xyz_regs, *wqm, *nsa, 0x7E0A0300], 'VMovB32')
+    vs_sample = 0x00A20504
+    vertex('vertex-lz', [*xyz_regs, 0xF09C0F08, vs_sample, vm], contains=['level(0.0f)'])
+    vertex('vertex-lod', [*xyz_regs, 0xF0900F08, vs_sample, vm], contains=['level(as_type<float>(r2))'])
+    vertex('vertex-implicit', [*xyz_regs, 0xF0800F08, vs_sample, vm], 'ImageSample')
+    vertex('vertex-no-level', [*xyz_regs[:2], 0xF0900F08, vs_sample, vm], 'ImageSample')
+    vertex('vertex-overlap', [*xyz_regs, 0xF09C0F08, 0x00420504, vm], 'ImageSample')
+    vertex('vertex-early', [*xyz_regs, 0xF09C0F08, vs_sample], 'Exp')
+    vertex('vertex-stale-image', [*xyz_regs, mov(8, 128), 0xF09C0F08, vs_sample, vm], 'ImageSample')
+    vertex('vertex-stale-sampler', [*xyz_regs, mov(20, 128), 0xF09C0F08, vs_sample, vm], 'ImageSample')
+
+    vertex('reverse', [0x0A0A1105], contains=['as_type<float>(inst) - as_type<float>(id)'])
+    vertex('madak', [0x420A1105, 0x3F800000], contains=['float p0 =', 'p0 + as_type<float>(1065353216u)'])
+    vertex('fmaak', [0x5A0A1105, 0x3F800000], contains=['fma('])
+    vertex('lt', [*sdwa(1, 5, 8, 0x06060000, 24), *select(24)], contains=['rdna_compare(id, inst, 1u)'])
+    vertex('gt', [compare(4, 261, 8), *select(VCC)], contains=['rdna_compare(id, inst, 4u)'])
+    vertex('lt-mod', sdwa(1, 5, 8, 0x06260000, 24), 'VCmpLtF32')
+    sub = sop(0x81800000, 106, 128, 255)
+    for bits in (0, 7, 0xFFFFFFFF, 0x80000000):
+        vertex('subtract', [sub, bits, sop(0x85000000, 22, 129, 128), 0x7E0A0216],
+               contains=[f'0u - {bits}u', '0x80000000u) != 0u'])
+    vertex('sub-undefined', [sop(0x81800000, 106, 128, 80)], 'SSubI32')
+    vertex('bit-mask', [0x926A8090, 0x7E0A026A], contains=['65535u'])
+    vertex('scc-preserved', load + offset + [choose[0], 0x7E0E0D05, *choose[1:], 0xE0042000, 0x14030505, vm])
+    vertex('scc-clobber', load + offset + [choose[0], sop(0x87000000, 21, 12, 129),
+           *choose[1:], 0xE0042000, 0x14030505, vm], 'BufferLoadFormatXy')
+    vertex('broadcast', [0x7E0C0281, 0x7E120506, 0x7E0A0209], contains=['uint r1 = r0;'])
+    vertex('varying-first-lane', [0x7E120505], 'VReadfirstlaneB32')
+    vertex('stale-broadcast', [0x7E0C0281, 0x7E0C0305, 0x7E120506], 'VReadfirstlaneB32')
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)

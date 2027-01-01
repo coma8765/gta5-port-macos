@@ -26,6 +26,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     ScalarMemory sm(0);
     PixelPredicates pred;
     PixelExecSpill exec_spill;
+    // Direct EXEC operands are opaque. They can only be reassembled as
+    // the original mask on an unmodified, known-width entry path.
+    PixelExecSpill entry_spill;
     auto& saved = pred.saved;
     auto& literals = pred.literals;
     auto& masks = pred.masks;
@@ -81,6 +84,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         exec_spill.check(i,require);
+        if (entry_spill.high != entry_spill.none && entry_spill.low == entry_spill.none)
+            require(!wqm && !pred.guarded() && i.op != O::SWqmB64 && i.op != O::SAndSaveexecB64 &&
+                    i.op != O::SMovB64 && (i.family != F::SOPP || i.op == O::SWaitcnt || i.op == O::SNop));
+        if (entry_spill.restoring != entry_spill.none) require(i.op == O::VReadlaneB32);
         require(i.programCounter == pc && !ended && (!exports.done || i.op == O::SEndpgm));
         if (pc < skip_until) {
             pc += 4*i.wordCount;
@@ -89,7 +96,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         while (pred.guarded() && pc == pred.regions.back().target &&
                pred.regions.back().restore == pred.none)
             pred.join(pc,inputs,body,require);
-        inputs.guard(pred.guarded(),require);
+        inputs.guard(pred.regions.size(),require);
         if (pred.guarded()) {
             for (const auto& r : pred.regions) {
                 if (!r.target) continue;
@@ -99,8 +106,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require((i.family != F::MIMG || (pred.regions.size() == 1 && i.op == O::ImageSampleLzO)) &&
                     i.family != F::MUBUF && i.family != F::VINTRP && i.family != F::EXP &&
                     i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32 && i.op != O::SWqmB64);
-            if (i.op == O::SWaitcnt) require(pred.regions.size() == 1 &&
-                (!pending || pred.activity() == PixelPredicates::Activity::active));
+            if (i.op == O::SWaitcnt && pending && !(i.rawWords[0] & 0x3f00u))
+                require(pred.activity() == PixelPredicates::Activity::active);
         }
         const bool mad = i.op == O::VMadF32 || i.op == O::VFmaF32;
         const bool mac64 = i.op == O::VMacF32 && i.family == F::VOP3;
@@ -561,7 +568,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             // in wave32 and wave64. Never expose a partial spill as a VGPR.
             require(i.family == F::VOP3 && !(i.rawWords[0] & 0xff00u) && !(i.rawWords[1] >> 18) &&
                     i.source1.kind == K::IntegerInlineConstant);
-            if (i.source1.value >= 32)
+            if (i.source1.value >= 32 && request.wave_size != 64)
                 throw std::runtime_error("pixel lane requires wave size at byte " + std::to_string(pc));
             const bool write = i.op == O::VWritelaneB32;
             const auto& vgpr = write ? i.destination : i.source0;
@@ -570,16 +577,45 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             // definition supersedes all spills and prevents stale readback.
             require(vgpr.kind == K::VectorRegister && reg >= inputs.allocated && reg < inputs.regs.size() &&
                     inputs.regs[reg].empty() && !pred.conditional[reg] && !inputs.partial[reg] && !inputs.pending[reg]);
-            const auto key = reg * 32 + i.source1.value;
+            require(i.source1.value < 64);
+            const auto key = reg * 64 + i.source1.value;
+            if (entry_spill.restoring != entry_spill.none) require(key == entry_spill.high);
             if (write) {
                 require(i.source0.kind != K::VectorRegister);
-                require(!exec_spill.contains(key));
-                if (wqm && saved != pred.none && i.source0.kind == K::ScalarRegister &&
+                require(!exec_spill.contains(key) && !entry_spill.contains(key));
+                if (i.source0.kind == K::ExecHi || i.source0.kind == K::ExecLo) {
+                    if (request.wave_size != 64)
+                        throw std::runtime_error("direct EXEC spill requires wave size 64 at byte " + std::to_string(pc));
+                    require(!wqm && saved == pred.none);
+                    if (i.source0.kind == K::ExecHi) {
+                        require(entry_spill.high == entry_spill.none);
+                        entry_spill.high = key;
+                    } else {
+                        require(entry_spill.high != entry_spill.none && entry_spill.high/64 == reg &&
+                                entry_spill.low == entry_spill.none);
+                        entry_spill.low = key;
+                    }
+                    spills.erase(key);
+                } else if (saved != pred.none && i.source0.kind == K::ScalarRegister &&
                     (i.source0.reg & ~1u) == saved) {
                     exec_spill.store(program,i,key,i.source0.reg,saved,require);
                     spills.erase(key);
                 } else {
                     spills[key] = read(i.source0);
+                }
+            } else if (entry_spill.contains(key)) {
+                require(request.wave_size == 64 && !wqm && saved == pred.none &&
+                        i.destination.kind == K::ScalarRegister && dst < 102);
+                if (key == entry_spill.low) {
+                    require(entry_spill.restoring == entry_spill.none && !(dst & 1u));
+                    entry_spill.restoring = dst;
+                    save({});
+                } else {
+                    require(entry_spill.restoring != entry_spill.none && dst == entry_spill.restoring+1);
+                    save({});
+                    saved = entry_spill.restoring;
+                    masks[saved] = {"true",true};
+                    entry_spill = {};
                 }
             } else if (exec_spill.contains(key)) {
                 require(wqm && saved == pred.none && i.destination.kind == K::ScalarRegister);
@@ -758,7 +794,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             break;
         }
         case O::Exp:
-            require(saved == pred.none && !wqm && !pending);
+            require(saved == pred.none && !wqm && !pending && entry_spill.high == entry_spill.none);
             exports.emit(i,request,inputs.packed,result,body,read);
             break;
         case O::SEndpgm:
@@ -773,7 +809,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         throw std::runtime_error("unsupported pixel scalar dataflow at byte " + std::to_string(pc) +
                                  " (RDNA op " + std::to_string(opcode) + ")");
     }
-    require(ended && !pred.guarded());
+    require(ended && !pred.guarded() && entry_spill.high == entry_spill.none);
     result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (pred.compare_float) result.source += Compare::float_msl;
     // Order numeric bit patterns with -0 below +0. Like the pinned

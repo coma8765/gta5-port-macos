@@ -45,7 +45,9 @@ struct PixelPredicates {
     Activity activity() const {
         bool uncertain = false;
         for (const auto& r : regions) {
-            if (r.target && r.condition == "false") return Activity::inactive;
+            // EXEC alone masks vector lanes. It does not skip scalar work.
+            if (!r.target) continue;
+            if (r.condition == "false") return Activity::inactive;
             uncertain |= r.condition != "true";
         }
         return uncertain ? Activity::unresolved : Activity::active;
@@ -123,6 +125,8 @@ struct PixelPredicates {
     void alternate(unsigned pc, unsigned target, PixelInputs& inputs, auto require) {
         auto& r = regions.back();
         require(!r.alternate);
+        // End the first arm and begin the second from the pre-branch queue.
+        inputs.guard(regions.size()-1,require);
         r.alternate = true;
         r.start = pc;
         r.target = target;

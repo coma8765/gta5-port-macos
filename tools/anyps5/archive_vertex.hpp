@@ -9,6 +9,7 @@
 #include <string>
 #include "archive_smem.hpp"
 #include <vector>
+#include <unordered_set>
 #include "RdnaDecoder/RdnaProgram.hpp"
 
 namespace archive_graphics {
@@ -37,6 +38,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     bool uses_extract64 = false, compare_float = false;
     bool primitive_done = false;
     std::array<std::string, 256> vgpr;
+    // SSA names, never register numbers. A write automatically supersedes
+    // the proof even if a VGPR is reused for a varying value.
+    std::unordered_set<std::string> broadcasts;
     vgpr[5] = "id";
     vgpr[8] = "inst";
     std::string params_msl = "uint id [[vertex_id]], uint inst [[instance_id]]";
@@ -195,7 +199,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         // particular, do not speculate scalar memory across an EXECZ skip.
         while (!guards.empty() && guards.back().restore == no_restore && guards.back().target == pc)
             join();
-        vm.guard(!guards.empty(),check);
+        vm.guard(guards.size(),check);
         if (!guards.empty()) {
             for (const auto& g : guards)
                 check(!g.target || pc < g.target || (&g == &guards.back() && pc == g.target &&
@@ -325,7 +329,22 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             check(phase == setup && m0 == allocation && immediate(a, 9));
             phase = allocated;
             break;
+        case SBfmB32: {
+            check(phase == body && i.family == F::SOP2 && a.kind == K::IntegerInlineConstant &&
+                  b.kind == K::IntegerInlineConstant);
+            const uint32_t value = ((1u << (a.value & 31u)) - 1u) << (b.value & 31u);
+            save(physical(d),std::to_string(value)+"u",scalar_result(sm,i));
+            break;
+        }
         case SSubI32:
+            if (phase == body) {
+                check(i.family == F::SOP2);
+                const auto x = read(a), y = read(b);
+                const auto diff = emit(x + " - " + y);
+                save(physical(d),diff,scalar_result(sm,i));
+                scc = "((" + x + " ^ " + y + ") & (" + x + " ^ " + diff + ") & 0x80000000u) != 0u";
+                break;
+            }
             check(immediate(a, 64) && (phase == allocated || phase == exported ||
                   phase == position || phase == waited));
             if (sgpr(b) == primitives && !primitive_done) assign(d, prim_shift);
@@ -485,15 +504,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             break;
         }
         case VCmpEqU32: case VCmpNeU32: case VCmpGtU32: case VCmpGeU32: case VCmpLtU32: case VCmpLeU32:
-        case VCmpGeF32: case VCmpLeF32: {
-            check(phase == body && i.family == F::VOPC);
+        case VCmpGeF32: case VCmpLeF32: case VCmpLtF32: case VCmpGtF32: {
+            check((phase == body || (phase == position && primitive_done)) && i.family == F::VOPC);
             if ((i.rawWords[0] & 511) == 249) {
                 const auto mod = i.rawWords[1];
                 check((mod & 0x7f7f0000u) == 0x06060000u &&
                       ((mod & 0x8000u) || !(mod & 0x7f00u)));
             }
             const bool uniform = a.kind != K::VectorRegister && b.kind != K::VectorRegister;
-            const bool floating = i.op == VCmpGeF32 || i.op == VCmpLeF32;
+            const bool floating = i.opcodeId < 16;
             compare_float |= floating;
             const auto condition = floating ?
                 "rdna_compare(" + read(a) + ", " + read(b) + ", " + std::to_string(i.opcodeId) + "u)" :
@@ -501,17 +520,25 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             predicate(d, {condition,false,uniform});
             break;
         }
+        case VReadfirstlaneB32: {
+            check(phase == body && guards.empty() && i.family == F::VOP1 && i.wordCount == 1 &&
+                  a.kind == K::VectorRegister && d.kind == K::ScalarRegister);
+            const auto x = read(a);
+            if (!broadcasts.contains(x)) unsupported("primitive first active lane requires a uniform source");
+            save(physical(d),x);
+            break;
+        }
         case SLoadDword: case SLoadDwordx2: case SLoadDwordx4:
         case SLoadDwordx8: case SLoadDwordx16:
         case SBufferLoadDword: case SBufferLoadDwordx2: case SBufferLoadDwordx4:
         case SBufferLoadDwordx8: case SBufferLoadDwordx16: {
-            check(phase == body);
+            check(phase == body || (phase == position && primitive_done));
             scalar_load(sm,stage.reads,params_msl,i,physical(d));
             for (unsigned j = 0; j < i.dataDwordCount; ++j) overwrite(physical(d)+j);
             pending = true;
             break;
         }
-        case ImageLoad:
+        case ImageSample: case ImageLoad:
         case BufferLoadDword: case BufferLoadDwordx2: case BufferLoadDwordx3:
         case BufferLoadDwordx4: case BufferLoadFormatX: case BufferLoadFormatXy:
         case BufferLoadFormatXyz: case BufferLoadFormatXyzw: {
@@ -530,6 +557,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 vgpr[r] = std::move(x);
             };
             if (i.op == ImageLoad) vm.image_load(i,stage,msl,sm,get,put,check);
+            else if (i.op == ImageSample) vm.vertex_sample(i,stage,msl,sm,get,put,check);
             else vm.buffer_load(i,stage,msl,sm,get,put,check,active);
             break;
         }
@@ -586,7 +614,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             phase = finished;
             break;
         default: {
-            check(phase == body || phase == position);
+            check(phase == body || (phase == position && primitive_done));
             std::string expr;
             if (i.family == F::VOP1 && i.op == VMovB32)
                 expr = move ? sdwa_move(i,read,check) : read(a);
@@ -641,13 +669,17 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 check(src < 249 || src >= 255);
                 const std::string fn = i.op == VMinF32 ? "fmin" : "fmax";
                 expr = "as_type<uint>(" + fn + "(" + as_float(a) + ", " + as_float(b) + "))";
+            } else if (i.family == F::VOP2 && i.op == VSubrevF32) {
+                const auto src = i.rawWords[0] & 511u;
+                check(src < 249 || src >= 255);
+                expr = "as_type<uint>(" + as_float(b) + " - " + as_float(a) + ")";
             } else if (i.family == F::VOP2 && (i.op == VSubF32 || i.op == VAddF32 || i.op == VMulF32)) {
                 const char* op = i.op == VSubF32 ? " - " : i.op == VAddF32 ? " + " : " * ";
                 auto value = as_float(a) + op + as_float(b);
                 if (d.omod) value = "(" + value + ") * 2.0f";
                 expr = "as_type<uint>(" + value + ")";
-            } else if (mad || (i.family == F::VOP2 && (i.op == VMacF32 || i.op == VMadmkF32))) {
-                // The decoder shares MAC/MK opcodes between separate and fused products.
+            } else if (mad || (i.family == F::VOP2 && (i.op == VMacF32 || i.op == VMadmkF32 || i.op == VMadakF32))) {
+                // The decoder shares MAC/MK/AK opcodes between separate and fused products.
                 const auto x = as_float(a), y = as_float(b), z = as_float(i.op == VMacF32 ? d : c);
                 if (!mad && i.opcodeId >= 0x2b)
                     expr = "as_type<uint>(fma(" + x + ", " + y + ", " + z + "))";
@@ -657,12 +689,18 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                     expr = "as_type<uint>(" + product + " + " + z + ")";
                 }
             } else check(false);
+            const bool uniform_move = i.op == VMovB32 && guards.empty() &&
+                (a.kind != K::VectorRegister || broadcasts.contains(reg(a)));
             auto& dst = reg(d);
             dst = emit(expr);
+            if (uniform_move) broadcasts.insert(dst);
         }
         }
-        // Only the immediately preceding comparison is proven for selection.
-        if (i.op != SCmpEqU32 && i.op != SCmpLgU32) comparison = {};
+        // A pure vector conversion neither changes SCC nor the compared
+        // scalar expressions. Branches and unknown writers end the proof.
+        if (i.op != SCmpEqU32 && i.op != SCmpLgU32 &&
+            !(i.family == F::VOP1 && (i.op == VCvtF32U32 || i.op == VCvtF32I32)))
+            comparison = {};
         pc += i.wordCount * 4;
     } catch (const ScalarMemory::DataflowError&) {
         throw std::runtime_error("unsupported vertex scalar dataflow at byte " + std::to_string(pc) +

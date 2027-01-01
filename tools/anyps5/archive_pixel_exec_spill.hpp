@@ -17,13 +17,31 @@ struct PixelExecSpill {
                unsigned src, unsigned saved, auto require) {
         using namespace ShaderRecompiler;
         if (src == saved+1) {
-            // Accept only a complete high-then-low spill. Interpolation
-            // cannot change the saved scalar pair.
+            // A separated pair is safe only on one straight-line path.
+            // The translator still validates every intervening instruction.
             auto next = FindInstructionAtProgramCounter(program,i.programCounter + 4*i.wordCount);
-            while (next && next->family == RdnaInstructionFamily::VINTRP)
-                next = FindInstructionAtProgramCounter(program,next->programCounter + 4*next->wordCount);
-            require(high == none && next && next->op == RdnaOpcode::VWritelaneB32 &&
-                    next->source0.kind == RdnaOperandKind::ScalarRegister && next->source0.reg == saved);
+            using F = RdnaInstructionFamily;
+            using K = RdnaOperandKind;
+            using O = RdnaOpcode;
+            for (; next && next->op != O::VWritelaneB32;
+                 next = FindInstructionAtProgramCounter(program,next->programCounter + 4*next->wordCount)) {
+                const auto& d = next->destination;
+                if (next->family == F::VINTRP) {
+                    require(d.kind == K::VectorRegister && d.reg != i.destination.reg);
+                } else if (next->op == O::SWqmB64 || next->op == O::SWaitcnt || next->op == O::SNop) {
+                    continue;
+                } else if (next->op == O::SMovB32 && d.kind == K::M0) {
+                    continue;
+                } else {
+                    const bool load = next->family == F::SMEM;
+                    require(load || next->op == O::SBfmB32 || next->op == O::SMovB32 || next->op == O::SMovkI32);
+                    const auto words = load ? next->dataDwordCount : 1u;
+                    require(words && d.kind == K::ScalarRegister && (d.reg+words <= saved || d.reg >= saved+2));
+                }
+            }
+            require(high == none && next && next->source0.kind == K::ScalarRegister &&
+                    next->source0.reg == saved && next->destination.reg == i.destination.reg &&
+                    next->source1.kind == K::IntegerInlineConstant && next->source1.value != i.source1.value);
             high = key;
         } else {
             require(src == saved && high != none && low == none);
