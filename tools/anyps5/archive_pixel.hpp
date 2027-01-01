@@ -28,6 +28,7 @@
 #include "archive_relative.hpp"
 #include "archive_program.hpp"
 #include "archive_pixel_exec_spill.hpp"
+#include "archive_pixel_wqm_spill.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
 #include <array>
 #include <map>
@@ -88,6 +89,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     // Direct EXEC operands are opaque. They can only be reassembled as
     // the original mask on an unmodified, known-width entry path.
     PixelExecSpill entry_spill;
+    PixelWqmSpill wqm_spill;
     auto& saved = pred.saved;
     auto& literals = pred.literals;
     auto& masks = pred.masks;
@@ -168,6 +170,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         opcode = static_cast<unsigned>(i.op);
         uniform_prefix = uniform_prefix && pred.preserves_uniformity(i);
         exec_spill.check(i,require);
+        if (wqm_spill.live()) {
+            require(wqm && !pred.guarded() && pc >= skip_until);
+            wqm_spill.check(i,pred,require);
+        }
         if (entry_spill.high != entry_spill.none && entry_spill.low == entry_spill.none)
             require(!wqm && !pred.guarded() && i.op != O::SWqmB64 && i.op != O::SAndSaveexecB64 &&
                     i.op != O::SAndn1SaveexecB64 &&
@@ -1486,14 +1492,22 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             if (entry_spill.restoring != entry_spill.none) require(key == entry_spill.high);
             if (write) {
                 require(i.source0.kind != K::VectorRegister);
-                require(!exec_spill.contains(key) && !entry_spill.contains(key));
+                require(!exec_spill.contains(key) && !entry_spill.contains(key) && !wqm_spill.contains(key));
                 // Other lanes retain their values. Only exact spill keys can
                 // be reloaded until a full definition replaces the mixed VGPR.
                 if (inputs.position[reg]) position_spilled[reg] = true;
                 if (i.source0.kind == K::ExecHi || i.source0.kind == K::ExecLo) {
                     if (lane_width != 64)
                         throw std::runtime_error("direct EXEC spill requires wave size 64 at byte " + std::to_string(pc));
-                    require(!wqm && saved == pred.none);
+                    if (wqm) {
+                        require(!loop && !outer && !mask_loop && !coverage.empty && !pred.expanding &&
+                                entry_spill.high == entry_spill.none && !exec_spill.between_stores() &&
+                                (saved != pred.none || exec_spill.low != exec_spill.none));
+                        wqm_spill.store(i,key,require);
+                        spills.erase(key);
+                        break;
+                    }
+                    require(saved == pred.none);
                     if (i.source0.kind == K::ExecHi) {
                         require(entry_spill.high == entry_spill.none);
                         entry_spill.high = key;
@@ -1515,6 +1529,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 } else {
                     spills[key] = read(i.source0);
                 }
+            } else if (wqm_spill.contains(key)) {
+                save({});
+                wqm_spill.reload(i,key,pred,require);
             } else if (entry_spill.contains(key)) {
                 require(lane_width == 64 && !wqm && saved == pred.none &&
                         i.destination.kind == K::ScalarRegister && dst < 102);
@@ -1829,6 +1846,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     require(choices.waiting.empty());
     require(!nested.owner);
     choices.validate(result,require);
+    require(!wqm_spill.live());
     require(ended && !mask_loop && !loop && !outer && !pred.guarded() && entry_spill.high == entry_spill.none);
     result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (pred.compare_float) result.source += Compare::float_msl;
