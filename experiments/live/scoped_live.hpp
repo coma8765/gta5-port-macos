@@ -89,7 +89,7 @@ struct Checkpoints {
     }
 
     bool parse(int argc, char** argv, bool automatic_window = false) {
-        bool timeout_set = false, divisor_set = false;
+        bool timeout_set = false, divisor_set = false, buttons_set = false;
         for (int i = 3; i < argc; ++i) {
             std::string_view flag(argv[i]);
             if (flag == "--native-arm64" && !explicit_native) { explicit_native = true; continue; }
@@ -122,6 +122,9 @@ struct Checkpoints {
             else if (flag == "--shader-store" && !shader_store && !arg.starts_with("--")) shader_store = argv[i];
             else if (flag == "--menu-probe-flips") {
                 if (!menu.parse(arg)) return false;
+            } else if (flag == "--menu-probe-buttons") {
+                if (buttons_set || !menu.parse_buttons(arg)) return false;
+                buttons_set = true;
             } else if (flag == "--checkpoint-save" && !save) save = argv[i];
             else if (flag == "--checkpoint-load" && !load) load = argv[i];
             else if (flag == "--gpu-capture-dir" && !gpu_directory) gpu_directory = argv[i];
@@ -160,6 +163,7 @@ struct Checkpoints {
         if (!valid_seconds()) return false;
         if (skip_draw_flips && (menu.enabled() || until_submission || enabled() || capture ||
                                 gpu_directory || shader_library)) return false;
+        if (buttons_set && !menu.enabled()) return false;
         if (menu.enabled() && until_submission) return false;
         if ((menu.enabled() || until_submission) && (enabled() || capture || gpu_directory)) return false;
         // The archive does not cover the large direct-memory budget.

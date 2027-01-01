@@ -105,6 +105,29 @@ void menu_probe() {
     parse({flag, "1,2,3", "--checkpoint-observe-from", "1"}, false);
     parse({flag, "1,2,3", "--checkpoint-save", "file", "--checkpoint-after-init"}, false);
     parse({flag, "1,2,3", "--stop-after-first-submission"}, false);
+    constexpr auto buttons = "--menu-probe-buttons";
+    parse({buttons, "down,up"}, false);
+    parse({buttons, "down,up", flag, "1,2,3", buttons, "up,down"}, false);
+    for (auto bad : {"", "down", "down,up,", "down,,up", ",up", "down,", "Down,up",
+                     "down, up", "other,up", "down,unknown", "down,up,cross"})
+        parse({flag, "1,2,3", buttons, bad}, false);
+    auto reverse = parse({buttons, "down,up", flag, "2,5,8"}, true);
+    auto across = parse({flag, "2,5,8", buttons, "left,right"}, true);
+    auto cancel = parse({flag, "2,5,8", buttons, "cross,circle"}, true);
+    auto pair = [](MenuProbe probe, uint32_t first, uint32_t second) {
+        check(probe.select(2) && probe.buttons() == first, "first selected button");
+        probe.delivered();
+        check(!probe.buttons(), "first selected release");
+        probe.delivered();
+        check(probe.select(5) && probe.buttons() == second, "second selected button");
+        probe.delivered();
+        check(!probe.buttons(), "second selected release");
+        probe.delivered();
+        check(probe.select(8) && probe.complete(), "selected sequence did not finish");
+    };
+    pair(reverse, 0x40, 0x10);
+    pair(across, 0x80, 0x20);
+    pair(cancel, 0x4000, 0x2000);
 
     auto probe = parse({flag, "2,5,8", "--shader-library", "library", "--validate-runtime", "--extended-mappings"}, true);
     auto reject = [](MenuProbe copy, uint64_t id, std::string_view reason) {

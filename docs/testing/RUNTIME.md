@@ -65,6 +65,34 @@ The saved run's final failure describes the later import. The
 transfers and include the call and event counts at the saved boundary.
 Retirement alone gives no evidence of a displayed frame.
 
+## Check menu navigation without a window
+
+For a private local selection, choose three increasing retired surface
+numbers. The first should show a settled menu. Leave enough time before
+each later sample for the application to poll the pad twice and redraw.
+Use a fresh private directory for each run.
+
+```sh
+frames=$(mktemp -d)
+PS5_SCOPED_READBACK_DIR="$frames" PS5_SCOPED_READBACK_CHANGES=0 \
+  python3 -B tools/arm_prebuild.py --build-dir build --source "$SOURCE" \
+  --launch --auto --validate-runtime --menu-probe-flips "$SURFACES" \
+  --menu-probe-buttons down,up
+```
+
+Set `SOURCE` to the local selection and `SURFACES` to a comma-separated
+triple such as `100,130,160`. The optional button pair defaults to
+`down,cross`. Choose two names from `up`, `right`, `down`, `left`, `circle`
+and `cross`. Directions also move the left stick. After each of the first
+two captures, the next successful connected pad read receives the press
+and the following read receives the release. The probe rejects a missing
+surface or an incomplete pair of reads before the next capture.
+
+Check all four events in `menu_events` and inspect the three `flip-N.ppm`
+files. For `down,up`, verify the selection moved and returned. Delivery
+alone cannot establish a menu response or desktop presentation. Keep the
+frames, sidecars and launch output private.
+
 ## Read a validation report
 
 `--validate-runtime` keeps the ordinary result on stdout. On a runtime
