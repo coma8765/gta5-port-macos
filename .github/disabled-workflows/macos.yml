@@ -1,3 +1,4 @@
+# Paused. GitHub Actions only loads workflows from .github/workflows/.
 name: macOS checks
 on:
   pull_request:
@@ -26,24 +27,6 @@ defaults:
     shell: bash
 
 jobs:
-  analysis:
-    name: Benchmark and report unit tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Test benchmark analysis with synthetic inputs
-        run: |
-          python3 -B .github/test_pr_report.py
-          python3 -B tools/test_skip_draw.py
-          python3 -B tools/test_first_submission.py
-          python3 -B .github/test_static_benchmark.py
-          python3 -B tools/test_cpu_bench.py
-          PYTHONPATH=. python3 -B tools/test_session_bench.py
-          # cpu.fex_fallback runs the FEX analysis suite with both compiled probes.
-
   build:
     name: Build
     runs-on: macos-26
@@ -347,7 +330,7 @@ jobs:
 
   report-test:
     name: Report tests
-    needs: [analysis, build, test]
+    needs: [build, test]
     if: >-
       !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'master' &&
       github.repository == 'coma8765/gta5-port-macos' &&

@@ -1,9 +1,9 @@
 # Physical M1 Pro runner (inactive)
 
-[macOS checks](../workflows/macos.yml) uses GitHub-hosted runners for every
-event. Builds, tests and benchmarks run on `macos-26`. The `ENABLE_M1_CI`
-variable and the `metal-check`, `metal-photo` and `metal-video` labels no
-longer schedule work. CI does not collect physical GPU frame samples.
+[CI](../workflows/analysis.yml) runs Python unit tests on Ubuntu.
+The [hosted macOS workflow](../disabled-workflows/macos.yml) is paused.
+The `ENABLE_M1_CI` variable and the `metal-check`, `metal-photo` and
+`metal-video` labels no longer schedule work on the physical Mac.
 
 <details>
 <summary>Archived workflow and runner setup</summary>
