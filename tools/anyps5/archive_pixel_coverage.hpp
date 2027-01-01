@@ -39,7 +39,7 @@ struct PixelCoverage {
     unsigned exact_start{}, immediate_restore{};
     std::string keep;
     bool restored{}, arm_filter{}, scalar_filter{}, second_quad_filter{};
-    bool guarded_compare{};
+    bool guarded_compare{}, packed_filter{};
     unsigned bound_sample_pc{};
 
     // Limit scalar specialization to straight-line setup of an implicit
@@ -86,6 +86,66 @@ struct PixelCoverage {
             exp && exp->op == RdnaOpcode::Exp && exp->wordCount == 2)
             return restore->programCounter;
         return start;
+    }
+
+    // CMPX selects lanes of the expanded quad. An EXECZ bypass leaves
+    // original coverage C intact. Otherwise SCC0 tests C & ~EXEC, which
+    // can be empty even with surviving helpers. Only covered lanes can
+    // export, so their own comparison bit suffices after the two restores.
+    static bool packed_arm(const ShaderRecompiler::RdnaProgram& program,
+                           const PixelPredicates::Region& arm, unsigned saved, unsigned pc) {
+        using namespace ShaderRecompiler;
+        using O = RdnaOpcode;
+        using K = RdnaOperandKind;
+        using F = RdnaInstructionFamily;
+        auto at = [&](unsigned pos) { return FindInstructionAtProgramCounter(program,pos); };
+        // comparison_arm checked EXECZ and its exact restore. The region
+        // protects both words of that copy while pred.saved protects C.
+        if (arm.alternate || arm.restore_pc || arm.restore == saved || arm.start < 8 ||
+            arm.start+12 != pc || arm.target != pc+8) return false;
+        const auto* cmp = at(arm.start);
+        const auto* limit = at(arm.start-8);
+        // Require a DWORD compare against a fresh literal. Excluding zero
+        // and subnormal limits keeps the result independent of FP32 flush.
+        if (!cmp || cmp->op != O::VCmpxLtF32 || cmp->wordCount != 2 ||
+            cmp->destination2.kind != K::Unknown || cmp->source0.kind != K::VectorRegister ||
+            cmp->source1.kind != K::ScalarRegister || (cmp->rawWords[1] >> 8) != 0x860600u ||
+            !limit || limit->op != O::SMovB32 || limit->source0.kind != K::LiteralConstant ||
+            limit->destination.kind != K::ScalarRegister || limit->destination.reg != cmp->source1.reg ||
+            !(limit->source0.value & 0x7f800000u)) return false;
+
+        // Keep the prefix straight-line. CMPX already requires a drained
+        // vector queue. Require all earlier scalar issues to have retired too.
+        bool pending = false;
+        for (const auto& op : program.instructions) {
+            if (op.programCounter >= arm.start) break;
+            if (op.family == F::SOPP && op.op != O::SWaitcnt && op.op != O::SInstPrefetch &&
+                op.op != O::SNop) return false;
+            if (op.family == F::SMEM) pending = true;
+            if (op.op == O::SWaitcnt && !(op.rawWords[0] & 0x3f00u)) pending = false;
+        }
+        if (pending) return false;
+
+        // Only two lane-local RTZ packs may run on the restored quad.
+        // Each can overwrite its own input. The second must still read
+        // the pre-pack channels and both definitions must reach EXP.
+        auto pack = [](const RdnaInstruction* op) {
+            return op && op->op == O::VCvtPkrtzF16F32 && op->family == F::VOP2 &&
+                op->wordCount == 1 && op->source0.kind == K::VectorRegister &&
+                op->source1.kind == K::VectorRegister && op->destination.kind == K::VectorRegister;
+        };
+        const auto* xy = at(pc+12);
+        const auto* zw = at(pc+16);
+        const auto* restore = at(pc+20);
+        const auto* live = at(pc+24);
+        const auto* disabled = at(pc+40);
+        if (!pack(xy) || !pack(zw) || xy->destination.reg == zw->destination.reg ||
+            xy->destination.reg == zw->source0.reg || xy->destination.reg == zw->source1.reg)
+            return false;
+        return restore && restore->rawWords[0] == (0xbefe0400u | saved) &&
+            live && live->op == O::Exp && (live->rawWords[0] & ~0x70u) == 0xf8001c0fu &&
+            live->rawWords[1] == (xy->destination.reg | (zw->destination.reg << 8)) &&
+            disabled && disabled->rawWords[0] == (live->rawWords[0] & ~15u);
     }
 
     bool match(const ShaderRecompiler::RdnaProgram& program,
@@ -151,15 +211,15 @@ struct PixelCoverage {
                 arm.target != i.programCounter+8 || !join ||
                 join->rawWords[0] != (0xbefe0400u | dst)) return false;
         } else if (pred.guarded()) {
-            // One ordinary EXEC arm, with no added helpers. EXECZ can
-            // bypass this write only when every bit it removes is zero.
-            // Both paths must reach the checked restore. A deferred
-            // restore still subjects every intervening read to check_live.
+            // Both paths must reach the checked local restore. A deferred
+            // restore is only allowed outside whole-quad mode.
             const auto& arm = pred.regions.back();
             const auto* join = at(arm.restore_pc ? arm.restore_pc : arm.target);
-            if (wqm || !saved || i.source1.kind != K::ExecLo || pred.regions.size() != 1 ||
+            if (!saved || i.source1.kind != K::ExecLo || pred.regions.size() != 1 ||
                 arm.restore == pred.none || !join || arm.target < i.programCounter+8 ||
                 join->rawWords[0] != (0xbefe0400u | arm.restore)) return false;
+            if (wqm && (exact_writes || !branch || branch->branchTarget != i.programCounter+36 ||
+                        !packed_arm(program,arm,dst,i.programCounter))) return false;
         } else {
             const auto* set = at(i.programCounter+8);
             if (!pred.pair(i.source1) || !set || !set->unsupportedReason.empty()) return false;
@@ -203,6 +263,7 @@ struct PixelCoverage {
         guarded_compare = guarded_vcc;
         scalar_filter = bypass || guarded_vcc;
         arm_filter = pred.guarded() && !scalar_filter;
+        packed_filter = wqm && arm_filter;
         // Reuse the conjunction of lane bits for both forms. Exact EXEC
         // has no further helper work and confers no wave activity proof.
         second_quad_filter = empty != 0;
@@ -218,6 +279,11 @@ struct PixelCoverage {
         using O = RdnaOpcode;
         using F = RdnaInstructionFamily;
         if (!empty) return check_coordinates(i,wqm && !pred.guarded(),require);
+        // The pack instructions alone are not destination evidence. On a
+        // verified draw PixelExports still checks the format and routing.
+        if (packed_filter && i.op == O::Exp && !verified_draw)
+            throw std::runtime_error("missing pixel render state for packed export at byte " +
+                                     std::to_string(i.programCounter));
         if (immediate_restore && !restored) require(i.programCounter == immediate_restore);
         // A discarded wave might have skipped every resource access.
         const bool table = i.programCounter < bound_sample_pc && wave == Activity::active &&
