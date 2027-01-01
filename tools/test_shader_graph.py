@@ -220,6 +220,42 @@ def run(probe):
     quad = [0xBE98047E, 0xBEFE0A7E, varying, sop2(21, 24, 24, VCC)]
     check(probe, 'quad-filter', terminal(quad, 24, [zero, restore(24), *END],
           restore_word=0xBEFE0A18), contains=['discard_fragment();', '!(p8)'])
+
+    def quad_twice(name, *args, between=(), after=(), first_delta=0, second_delta=0,
+                   expand=0xBEFE0A18, final_pair=24, **kwargs):
+        live = [*after, zero, restore(final_pair), *END]
+        second = [varying, *between, saved[-1], 0xBF840000 | (len(live)+1+second_delta),
+                  expand, *live]
+        check(probe, name, [*quad, 0xBF840000 | (len(second)+1+first_delta),
+                            0xBEFE0A18, *second, *disabled], *args, **kwargs)
+
+    quad_twice('quad-repeat', contains=['bool p12 = !(p8);', 'bool p28 = p12 && !(p24);',
+                                       'if (!p28) discard_fragment();'])
+    quad_twice('quad-disjoint', between=(compare(0xC4, 128, 2),),
+               contains=['bool p32 = p12 && !(p28);', 'if (!p32) discard_fragment();'])
+    quad_twice('quad-third', 'SAndn2B64', after=(varying, saved[-1], 0xBF840006, 0xBEFE0A18))
+    quad_twice('quad-first-exit', 'SAndn2B64', first_delta=1)
+    quad_twice('quad-second-exit', 'SAndn2B64', second_delta=1)
+    quad_twice('quad-expand-pair', 'SAndn2B64', expand=0xBEFE0A16)
+    quad_twice('quad-restore-pair', 'SMovB64', final_pair=22)
+    for half in (0, 1):
+        quad_twice('quad-stale', 'SAndn2B64', between=(mov(VCC + half, 128),))
+        quad_twice('quad-save', 'SMovB32', between=(mov(24 + half, 128),))
+    quad_twice('quad-first-read', 'SLoadDwordx4', between=read)
+    quad_twice('quad-second-read', 'SLoadDwordx4', after=read)
+    quad_twice('quad-incomplete', 'ImageLoad', after=image)
+    quad_twice('quad-derivatives', 'ImageSample', after=(*coords, 0xF0800108, sample[1], vm))
+    # Exhaust one quad, including helper-only rejections and either empty exit.
+    for entry in range(16):
+        for first in range(16):
+            remaining = entry & ~first
+            helpers = 15 if remaining else 0
+            for second in range(16):
+                restored = remaining & ~(second & helpers)
+                kept = sum(bit for bit in (1, 2, 4, 8)
+                           if entry & bit and not first & bit and not second & bit)
+                assert restored == kept
+
     def after_restore(name, steps, *args, **kwargs):
         live = [zero, restore(24), *steps, *END]
         check(probe, name, terminal(quad, 24, live, restore_word=0xBEFE0A18), *args, **kwargs)

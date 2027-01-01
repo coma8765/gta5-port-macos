@@ -57,7 +57,7 @@ struct PixelCoverage {
 
     unsigned empty{}, pair = PixelPredicates::none;
     std::string keep;
-    bool restored{}, arm_filter{}, scalar_filter{};
+    bool restored{}, arm_filter{}, scalar_filter{}, second_quad_filter{};
 
     bool match(const ShaderRecompiler::RdnaProgram& program,
                const ShaderRecompiler::RdnaInstruction& i,
@@ -65,9 +65,14 @@ struct PixelCoverage {
         using namespace ShaderRecompiler;
         using O = RdnaOpcode;
         using K = RdnaOperandKind;
-        if (empty || i.op != O::SAndn2B64 || i.wordCount != 1 || !pred.pair(i.destination)) return false;
+        if (i.op != O::SAndn2B64 || i.wordCount != 1 || !pred.pair(i.destination)) return false;
         const unsigned dst = pred.physical(i.destination);
         const bool saved = dst == pred.saved && pred.pair(i.source0) && pred.physical(i.source0) == dst;
+        // Whole-quad expansion of a subset cannot add a new quad. Every
+        // surviving quad still executes with all its helpers, but only
+        // surviving original lanes may contribute to the final export.
+        if (empty && (!wqm || restored || second_quad_filter || pred.guarded() ||
+                      !saved || dst != pair || i.source1.kind != K::VccLo)) return false;
         if (!saved && !(i.source0.kind == K::ExecLo && !wqm && pred.saved == pred.none)) return false;
         auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(program,pc); };
         const auto* branch = at(i.programCounter+4);
@@ -98,6 +103,7 @@ struct PixelCoverage {
         if (!branch || branch->op != O::SCbranchScc0 || branch->wordCount != 1 ||
             !branch->unsupportedReason.empty()) return false;
         const auto target = branch->branchTarget;
+        if (empty && target != empty) return false;
         if (target <= i.programCounter+12 || program.instructions.back().programCounter != target+12)
             return false;
         const auto* done = at(target-4);
@@ -118,6 +124,7 @@ struct PixelCoverage {
             return false;
         scalar_filter = bypass;
         arm_filter = pred.guarded() && !bypass;
+        second_quad_filter = empty != 0;
         empty = target;
         pair = dst;
         return true;

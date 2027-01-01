@@ -473,7 +473,11 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     skip_until = pc+8; // join both paths at the actual restore
                     break;
                 }
-                coverage.keep = define("bool","!(" + rejected.bit + ")");
+                const auto survives = "!(" + rejected.bit + ")";
+                if (coverage.second_quad_filter) {
+                    require(!loop);
+                    coverage.keep = define("bool",coverage.keep + " && " + survives);
+                } else coverage.keep = define("bool",survives);
                 uniform_values.clear();
                 saved = pred.none;
                 pred.write_pair(i.destination,{},sm,require);
