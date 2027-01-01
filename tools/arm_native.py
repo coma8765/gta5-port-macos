@@ -90,7 +90,9 @@ def candidates(rows, count, *, image=None):
     # Compare each overlap with the furthest reaching prior span.
     anchor, prior = 0, b''
     result = []
-    for (offset, data), (sources, weight) in sorted(unique.items()):
+    for key in sorted(unique):
+        offset, data = key
+        sources, weight = unique.pop(key)
         pos = offset-anchor
         overlap = min(len(data), len(prior)-pos)
         if overlap > 0 and prior[pos:pos+overlap] != data[:overlap]:
@@ -149,7 +151,10 @@ def inventory(rows, count, *, allow_empty=False, image=None, stats=None, instruc
     # Decode each publication separately so a short tail cannot borrow
     # bytes from a gap. Checked instructions reserve their boundaries too.
     sizes, targets, bodies = {}, set(), {}
-    for shape in shapes:
+    # Consume the private list in ascending order, releasing each prior shape.
+    shapes.reverse()
+    while shapes:
+        shape = shapes.pop()
         entry = base + shape.offset
         observed.add(entry)
         if shape.weight is None:

@@ -168,6 +168,44 @@ class StaticProgram(unittest.TestCase):
                 self.assertEqual(first.operands[1].mem.disp, displacement)
             self.assertEqual(output, list(emit(*plan, resume_all=True)))
 
+    def test_candidate_cut_and_inventory_lifetime(self):
+        rows = [dict(pc=BASE+1, hex='c3', retired=5),
+                dict(pc=BASE, hex='90c3', retired=9, sources=('z',)),
+                dict(pc=BASE, hex='90', retired=6),
+                dict(pc=BASE, hex='90c3', retired=5, sources=('a', 'z')),
+                dict(pc=BASE, hex='cc', retired=5)]
+        original = [row.copy() for row in rows]
+        base, shapes = candidates(rows, 4)
+        self.assertEqual(base, BASE)
+        self.assertEqual(shapes, [
+            arm_native.Candidate(0, b'\x90', ('profile',), 6),
+            arm_native.Candidate(0, b'\x90\xc3', ('a', 'z'), 9),
+            arm_native.Candidate(1, b'\xc3', ('profile',), 5)])
+        seen = []
+        decode = arm_native.decoded_shape
+
+        def track(shape, pc, instructions):
+            if seen:
+                self.assertIsNone(seen[-1]())
+            self.assertEqual(shape, shapes[len(seen)])
+            seen.append(weakref.ref(shape))
+            yield from decode(shape, pc, instructions)
+
+        with patch.object(arm_native, 'decoded_shape', track):
+            inventory(rows, 4)
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(rows, original)
+
+    def test_validate_all_candidates_before_lowering(self):
+        rows = [dict(pc=BASE, hex='909090c3', sources=('entry',)),
+                dict(pc=BASE+1, hex='90', sources=('seed',)),
+                dict(pc=BASE+3, hex='90', sources=('seed',))]
+        with patch.object(arm_native, 'lower', side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, 'conflicting instruction bytes'):
+                inventory(rows, 1)
+            with self.assertRaisesRegex(ValueError, 'invalid executable range'):
+                inventory(rows + [dict(rows[0], pc=0)], 1)
+
     def test_conflicts_and_checked_interiors(self):
         def trained(offset, raw):
             return dict(pc=BASE+offset, hex=raw, retired=1)
