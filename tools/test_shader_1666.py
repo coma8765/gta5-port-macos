@@ -36,6 +36,19 @@ def read(lane, dst=6):
     return vop3(0x360, dst, 264, 128 + lane)
 
 
+# Save entry EXEC in s4:5, then snapshot live WQM EXEC in s10:11
+# between stores. The load evicts s4:5, forcing a real lane reload.
+WQM = (0xBE84047E, 0xBEFE0A7E)
+HIGH = write(19, 5)
+LOW = write(2, 4)
+COPY = 0xBE8A047E
+RESTORE_COPY = 0xBEFE040A
+EVICT = (0xF4280100, 0xFA000010)
+WAIT = 0xBF8C007F
+SPILLED = (*WQM, *HIGH, COPY, *LOW, *EVICT)
+RELOAD = (*read(19, 13), *read(2, 12))
+
+
 def positive():
     # Name, generated body, exact exported bits. Use the old destination
     # as an operand so a write cannot discard the reaching definition.
@@ -66,6 +79,18 @@ def positive():
     yield "mov-fill", (*vector(1, 0x80), 0x7E0002F9, 0x00060901), 0xffff8000
     yield "spill", (*scalar(4, 42), *write(31), *scalar(4, 9), *write(0),
                     *read(31), *read(0, 7), 0x81860706, 0x7E000206), 33
+    # An independent uniform lane in the same VGPR must survive both restores.
+    for name, order in [("restore-first", (RESTORE_COPY, *RELOAD)),
+                        ("reload-first", (*RELOAD, RESTORE_COPY))]:
+        yield f"two-exec-{name}", (*write(7, 157), *SPILLED, WAIT, *order, 0xBEFE040C,
+                                  *read(7), 0x7E000206), 29
+    # The wait retires a load into the future copy pair. A disjoint load
+    # after the snapshot can remain pending until after the low store.
+    yield "two-exec-loads", (*WQM, 0xF4280200, 0xFA000010, *HIGH, WAIT, COPY,
+                             0xF4280300, 0xFA000010, *LOW, WAIT, RESTORE_COPY,
+                             0xBEFE0404, ZERO), 0
+    yield "two-exec-wait", (*WQM, *HIGH, COPY, *LOW, *EVICT, WAIT, *read(19, 5),
+                            *read(2, 4), RESTORE_COPY, 0xBEFE0404, ZERO), 0
     yield "spill-replace", (*write(3, 129), *write(3, 130), *read(3), 0x7E000206), 2
     for x, expected in [(0, 0), (7, 0x3ee00000), (8, 0xbf000000), (255, 0xbd800000)]:
         yield f"offset-{x}", (*vector(1, x), 0x7E001D01), expected
@@ -150,9 +175,9 @@ def negative():
         yield f"med-abs-mod-{mod}", (ZERO,), (med | 0x200, sources | mod << 27)
     # Prefix is known-good. Require rejection at the tested instruction,
     # even if the later wait or full overwrite would conceal the error.
-    load = (0xF4280100, 0xFA000010)
+    load = EVICT
     sample = (0x7E0002F2, 0x7E0202F2, 0xF09C0108, 0x00400800)
-    saved = (0xBE84047E, 0xBEFE0A7E)
+    saved = WQM
     yield "undefined-mul", (), (0x10000804,)
     yield "undefined-mad", (), vop3(0x141, 0, 260, 5, 6)
     yield "undefined-preserve", (), (0x7E0002F9, 0x00801004)
@@ -164,6 +189,29 @@ def negative():
     yield "pending-vgpr", sample, (0x30001081,)
     yield "pending-lane-dst", sample, write(0)
     yield "pending-preserve", sample, (0x7E1002F9, 0x00801004)
+    for name, gap in [
+        ("alias", (0xBE84047E,)), ("overlap", (0xBE85047E,)),
+        ("scalar-source", (0xBE8A0404,)), ("exec-write", (0xBEFE0404,)),
+        ("duplicate", (COPY, 0xBE8C047E)), ("vector", (COPY, *vector(8, 0))),
+        ("saved-write", (COPY, *scalar(5, 0))), ("copy-write", (COPY, *scalar(10, 0))),
+        ("restore", (COPY, RESTORE_COPY)), ("load-alias", (COPY, 0xF4280200, 0xFA000010)),
+    ]:
+        yield f"two-exec-{name}", WQM, (*HIGH, *gap, *LOW)
+    yield "two-exec-missing", WQM, (*HIGH, COPY)
+    yield "two-exec-same-lane", WQM, (*HIGH, COPY, *write(19, 4))
+    yield "two-exec-pending-copy", (*WQM, 0xF4280200, 0xFA000010, *HIGH), (COPY, *LOW)
+    yield "two-exec-opaque", SPILLED, write(6, 10)
+    yield "two-exec-missing-copy-restore", SPILLED, (0xBEFE0404,)
+    yield "two-exec-clobber", SPILLED, scalar(11, 0)
+    yield "two-exec-reuse", SPILLED, write(2, 129)
+    yield "two-exec-stale", (*SPILLED, *vector(8, 0)), read(19, 13)
+    yield "two-exec-pending", (*SPILLED, 0xBF8C3F70), read(19, 5)
+    yield "two-exec-copy-dst", SPILLED, read(19, 11)
+    yield "two-exec-low-first", SPILLED, read(2, 12)
+    yield "two-exec-wrong-pair", (*SPILLED, *read(19, 13)), read(2, 14)
+    yield "two-exec-partial", (*SPILLED, *read(19, 13)), (RESTORE_COPY,)
+    yield "two-exec-wrong-order", (*SPILLED, *RELOAD), (0xBEFE040C,)
+    yield "two-exec-wrong-outer", (*SPILLED, *RELOAD, RESTORE_COPY), (0xBEFE0404,)
     yield "saved-read", saved, write(0, 5)
     yield "saved-write", saved, (0x81058181,)
     yield "saved-restore", (*saved, *write(0, 130)), read(0, 4)

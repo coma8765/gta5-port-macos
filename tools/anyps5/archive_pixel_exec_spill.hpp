@@ -10,6 +10,12 @@ struct PixelExecSpill {
     static constexpr unsigned none = ~0u;
     unsigned high = none, low = none, restoring = none;
 
+    // The outer mask stays in the spill lanes. A single intervening
+    // snapshot of live WQM EXEC belongs to the predicate copy stack.
+    unsigned copy = none;
+
+    bool between_stores() const { return high != none && low == none; }
+
     bool contains(unsigned key) const { return key == high || key == low; }
 
     void store(const ShaderRecompiler::RdnaProgram& program,
@@ -30,13 +36,19 @@ struct PixelExecSpill {
                     require(d.kind == K::VectorRegister && d.reg != i.destination.reg);
                 } else if (next->op == O::SWqmB64 || next->op == O::SWaitcnt || next->op == O::SNop) {
                     continue;
+                } else if (next->op == O::SMovB64) {
+                    require(copy == none && d.kind == K::ScalarRegister && d.reg <= 100 &&
+                            !(d.reg & 1u) && d.reg != saved && next->source0.kind == K::ExecLo &&
+                            next->rawWords[0] == (0xbe80047eu | (d.reg << 16)));
+                    copy = d.reg;
                 } else if (next->op == O::SMovB32 && d.kind == K::M0) {
                     continue;
                 } else {
                     const bool load = next->family == F::SMEM;
                     require(load || next->op == O::SBfmB32 || next->op == O::SMovB32 || next->op == O::SMovkI32);
                     const auto words = load ? next->dataDwordCount : 1u;
-                    require(words && d.kind == K::ScalarRegister && (d.reg+words <= saved || d.reg >= saved+2));
+                    require(words && d.kind == K::ScalarRegister && (d.reg+words <= saved || d.reg >= saved+2) &&
+                            (copy == none || d.reg+words <= copy || d.reg >= copy+2));
                 }
             }
             require(high == none && next && next->source0.kind == K::ScalarRegister &&

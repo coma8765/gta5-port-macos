@@ -464,7 +464,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             if (i.source0.kind == K::ExecLo) {
                 if (wqm) {
                     require(saved != pred.none && !loop && !image_restore && !coverage.empty &&
-                            exec_spill.high == exec_spill.none && entry_spill.high == entry_spill.none);
+                            entry_spill.high == entry_spill.none);
+                    if (exec_spill.high != exec_spill.none)
+                        require(exec_spill.between_stores() && exec_spill.copy == dst &&
+                                pred.copies.empty() && !pred.guarded());
                     // Neither a lane predicate nor a wave-wide nonzero flag
                     // follows from copying a potentially narrowed mask.
                     pred.write_pair(i.destination,{},sm,require);
@@ -863,7 +866,11 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     spills.erase(key);
                 } else if (saved != pred.none && i.source0.kind == K::ScalarRegister &&
                     (i.source0.reg & ~1u) == saved) {
-                    require(pred.copies.empty());
+                    if (exec_spill.between_stores() && exec_spill.copy != exec_spill.none)
+                        require(wqm && pred.copies.size() == 1 && pred.local_copy() &&
+                                pred.copies.back().pair == exec_spill.copy);
+                    else
+                        require(pred.copies.empty());
                     exec_spill.store(program,i,key,i.source0.reg,saved,require);
                     spills.erase(key);
                 } else {
@@ -885,6 +892,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 }
             } else if (exec_spill.contains(key)) {
                 require(wqm && saved == pred.none && i.destination.kind == K::ScalarRegister);
+                // save checks pending words and protects both halves of any
+                // still-live EXEC copy before the outer pair is reconstructed.
                 save({}); // invalidate ordinary scalar and mask definitions
                 exec_spill.reload(key,dst,saved,require);
             } else {
