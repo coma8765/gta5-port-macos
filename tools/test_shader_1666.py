@@ -5,6 +5,7 @@ Expected uint results refer to v0 at export. Use --assertions FILE to generate
 C++23 compile-time checks for the expressions returned by --pixel-inspect.
 """
 import argparse
+from itertools import permutations
 from pathlib import Path
 import re
 import struct
@@ -95,6 +96,23 @@ def positive():
         inputs = (*vector(1, a), *vector(2, b), *vector(0, c))
         yield f"med-clamp-{name}", (*inputs, med | 0x8000, sources), bits
     yield "med-plain", (*vector(0, 0x40000000), *vop3(0x157, 0, 256, 256, 256)), 0x40000000
+    # Inline float, |VGPR|, inline integer bits. The destination aliases v0
+    # except in the distinct-source case, where old v0 is deliberately zero.
+    for name, left, middle, right, expected in [
+        ("negative", 242, 0xbf000000, 128, 0x3f000000),
+        ("positive", 242, 0x3f000000, 128, 0x3f000000),
+        ("distinct", 244, 0xbfc00000, 128, 0x3fc00000),
+        ("tie", 242, 0xbf800000, 128, 0x3f800000),
+        ("negative-left", 243, 0xbf000000, 128, 0),
+        ("negative-zero", 243, 0x80000000, 129, 0),
+        ("positive-zero", 243, 0, 129, 0),
+        ("negative-inf", 242, 0xff800000, 128, 0x3f800000),
+        ("positive-inf", 242, 0x7f800000, 128, 0x3f800000),
+        ("nan", 243, 0xffc00123, 128, 0xbf800000),
+    ]:
+        reg = 3 if name == "distinct" else 0
+        med, sources = vop3(0x157, 0, left, 256 + reg, right)
+        yield f"med-abs-{name}", (ZERO, *vector(reg, middle), med | 0x200, sources), expected
     # (1+2^-23)*(1-2^-23)-1 distinguishes two roundings from a fused operation.
     args = (*vector(4, 0x3f800001), *scalar(5, 0x3f7ffffe), *scalar(6, 0xbf800000))
     yield "mixed-mad", (*args, *vop3(0x141, 0, 260, 5, 6)), 0
@@ -119,6 +137,17 @@ def positive():
 
 
 def negative():
+    # Move ABS with its operand. Only the validated source order is supported.
+    for order in permutations((242, 256, 128)):
+        if order != (242, 256, 128):
+            med, sources = vop3(0x157, 0, *order)
+            yield f"med-order-{order[0]}-{order[1]}", (ZERO,), (med | 0x100 << order.index(256), sources)
+    med, sources = vop3(0x157, 0, 242, 256, 128)
+    yield "med-abs-undefined", (), (med | 0x200, sources)
+    for flags in (0x100, 0x400, 0x300, 0x600, 0x700, 0x8200):
+        yield f"med-flags-{flags}", (ZERO,), (med | flags, sources)
+    for mod in (1, 2, 3, 4, 8, 16):
+        yield f"med-abs-mod-{mod}", (ZERO,), (med | 0x200, sources | mod << 27)
     # Prefix is known-good. Require rejection at the tested instruction,
     # even if the later wait or full overwrite would conceal the error.
     load = (0xF4280100, 0xFA000010)
