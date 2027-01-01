@@ -46,10 +46,6 @@ public:
             const uint32_t expected[]{uint32_t(address >> 8),uint32_t(address >> 40) | (56u << 20),
                                       1u << 31,0x90000fac,63,0,0,0};
             if (!std::ranges::equal(users,expected)) throw std::runtime_error("image binding mismatch");
-        } else {
-            const auto view = ps5::gpu::describe_buffer(users,1);
-            if (view.address != address || view.stride != 4 || view.records != 1)
-                throw std::runtime_error("buffer binding mismatch");
         }
         std::optional<unsigned> write;
         std::bitset<256> endpoints;
@@ -72,14 +68,25 @@ public:
             if (write || i.wordCount != 2 || !i.unsupportedReason.empty())
                 throw std::runtime_error("unsupported output program");
             const auto first = i.rawWords[0], binding = i.rawWords[1] >> 16;
-            if (kind == OutputKind::counter && i.op == BufferAtomicAdd && binding == 0x8000 &&
+            if (kind != OutputKind::image) {
+                // Only SRSRC may vary above VADDR/VDATA. Require inline
+                // zero SOFFSET and the complete group in this draw's bank.
+                const unsigned base = (binding & 31u) * 4;
+                if ((binding & ~31u) != 0x8000u || i.source1.kind != K::ScalarRegister ||
+                    i.source1.reg != base || users.size() > 32 || base + 4 > users.size())
+                    throw std::runtime_error("unsupported output binding");
+                const auto view = ps5::gpu::describe_buffer(users.subspan(base,4),1);
+                if (view.address != address || view.stride != 4 || view.records != 1)
+                    throw std::runtime_error("buffer binding mismatch");
+            }
+            if (kind == OutputKind::counter && i.op == BufferAtomicAdd &&
                 first == (i.glc ? 0xe0c86000u : 0xe0c82000u)) {
                 wait = i.glc;
             } else if (kind == OutputKind::image && i.op == ImageStore && !binding && first == 0xf0200f08u) {
                 for (unsigned c = 0; c < 4; ++c)
                     if (!endpoints.test(i.destination.reg+c)) throw std::runtime_error("unsupported RGBA8 value");
             } else if (kind != OutputKind::buffer || i.op != BufferStoreFormatX ||
-                       binding != 0x8000 || first != 0xe0102000u) {
+                       first != 0xe0102000u) {
                 throw std::runtime_error("unsupported output instruction");
             }
             write = i.programCounter;

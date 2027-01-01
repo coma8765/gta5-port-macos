@@ -110,8 +110,10 @@ returns an 8 × 8 RGBA32Float readback. Neither operation retires a game frame.
 
 For a generated single-triangle draw, `gpu_replay DRAW.ps5s --probe-graphics-counter ADDRESS`
 allocates a fresh zeroed four-byte counter. Supply a decimal, aligned address
-outside all captured ranges. The direct s[0:3] descriptor must match it exactly
-with stride 4, one record and control `0x1014fac`. Only a single index-zero
+outside all captured ranges. SRSRC selects a four-word descriptor at s[4n:4n+3]
+within the initialized pixel user registers (at most 32 words). That group
+must match the address exactly with stride 4, one record and control
+`0x1014fac`. Both scalar and byte offsets must be zero. Only a single index-zero
 atomic add with constant moves, waits and color export is supported. GLC
 requires an immediate full VM wait. The completed output starts with the
 little-endian counter followed by the usual pixels. Atomic lane order is

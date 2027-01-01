@@ -162,7 +162,7 @@ static void check_pixel_writes() {
             throw std::runtime_error("accepted unproven pixel write");
         }
     };
-    for (Word operands : {0x80030004u,0x80190004u}) { // user descriptor or undefined s100
+    for (Word operands : {0x80030004u,0x80060004u,0x80190004u}) { // user descriptor or undefined s100
         check(0xe0c82000,operands,"unproven writable buffer and atomic ordering");
         check(0xe0c86000,operands,"unproven writable buffer and atomic ordering");
         check(0xe0102000,operands,"unproven writable formatted buffer and store ordering");
@@ -201,6 +201,8 @@ static void check_masked_writes() {
         reject(0xbe8c246a,op,operands); // VCC
         reject(empty,op,operands,0xbefe040e); // wrong restore pair
     };
+    check(0xe0102000,0x80030004);
+    check(0xe0c86000,0x80060004);
     check(0xe0102000,0x80000004);
     check(0xe0c82000,0x80000004);
     check(0xe0c86000,0x80000000); // address aliases returned value
@@ -262,6 +264,39 @@ static void check_pixel_writeback() {
         reject(translate);
         word = original;
     };
+    // Relocating the descriptor must not change the emitted operation.
+    const auto descriptor = request.users;
+    auto groups = [&](Word& operands, auto generate) {
+        const auto expected = generate();
+        for (unsigned base = 0; base < 32; base += 4) {
+            operands = 0x80000004u | ((base / 4) << 16);
+            request.users.assign(32,0);
+            std::ranges::copy(descriptor,request.users.begin()+base);
+            if (generate() != expected) throw std::runtime_error("changed output after relocation");
+            // A valid descriptor elsewhere cannot rescue the selected group.
+            std::ranges::copy(descriptor,request.users.begin()+(base ^ 4));
+            request.users[base] += 4;
+            reject(generate);
+            request.users[base] -= 4;
+            request.users.resize(base+3);
+            reject(generate);
+        }
+        operands = 0x80000004;
+        request.users = descriptor;
+    };
+    groups(code[4],[&] { return translate().source; });
+    request.users.insert(request.users.begin(),24,0);
+    code[4] = 0x80060004;
+    invalid(request.users[25],8 << 16);
+    invalid(request.users[26],2);
+    invalid(request.users[27],0x4dfac);
+    invalid(code[4],0x81060004); // nonzero scalar offset
+    invalid(code[4],0x80260004); // reserved bit
+    invalid(code[4],0x80060704); // undefined payload
+    invalid(code[4],0x80060007); // undefined index
+    invalid(code[5],0xbf8c3f71); // vmcnt(1)
+    request.users = descriptor;
+    code[4] = 0x80000004;
     invalid(request.users[0],0x70004);
     invalid(request.users[1],8 << 16);
     invalid(request.users[2],2);
@@ -277,8 +312,14 @@ static void check_pixel_writeback() {
     if (ignored.contains("old_count") || !ignored.contains("uint4(r0, r0, r0, r0)") ||
         !ignored.contains("if (!simd_is_helper_thread()) atomic_fetch_add_explicit"))
         throw std::runtime_error("counter clobbered the addend");
+    groups(code[4],[&] { return translate().source; });
+    invalid(code[3],0xe0c86000); // returned add without a wait
     code.insert(code.begin()+5,{0xe0c82000,0x80000004});
     reject(translate);
+    request.users.insert(request.users.end(),descriptor.begin(),descriptor.end());
+    code[6] = 0x80010004;
+    reject(translate); // a second group aliasing the same output is still a second writer
+    request.users = descriptor;
 
     capture.resources = {{0x700ff,{0}}}; // last byte of padded row
     reject([&] { PixelWriteback invalid(capture,0x70000,OutputKind::image); });
@@ -295,6 +336,7 @@ static void check_pixel_writeback() {
     if (!word.contains("device uint* destination [[buffer(0)]]") ||
         !word.contains("if (!simd_is_helper_thread()) destination[0] = r0;"))
         throw std::runtime_error("incorrect formatted store");
+    groups(code[7],[&] { return store(buffer); });
     reject(translate); // a counter cannot authorize a formatted store
     code[4] = 0x7e080281;
     reject([&] { store(buffer); });
