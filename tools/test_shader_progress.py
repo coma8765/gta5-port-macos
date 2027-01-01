@@ -636,7 +636,7 @@ def fixtures(probe, tmp):
     buffer_pair('interrupted', run=first + draw + second)
     buffer_pair('flags', run=first[:-1] + [0x61] + second)
     buffer_pair('base', run=first + second[:6] + [0x241] + second[7:])
-    buffer_pair('missing', load=[])
+    buffer_pair('missing-cx', load=[0xc0016900, 4, 7])
     buffer_pair('double', load=restore * 2)
     buffer_pair('uc', load=[0xc0036400] + restore[1:])
     buffer_pair('cx-conflict', cx=((4, 1), (4, 2)))
@@ -649,6 +649,33 @@ def fixtures(probe, tmp):
     buffer_pair('ordinary', tail=global_flush)
     for j in (1, 3, 4, 5, 6, 7, 8, 9):
         buffer_pair('field-' + str(j), tail=strong[:j] + [strong[j] ^ 1] + strong[j+1:])
+
+    # The immediate form consumes exactly two fresh launches. Vary the
+    # program, user data and group count independently on the second grid.
+    different = second[:7] + list(range(8, 16)) + [grid[0], 9, *grid[2:]]
+    buffer_pair('adjacent', run=first + different, load=[], right=[(0x20c, 12)] + stores[1:],
+                expected=dict(status='reduced', draws=0))
+    buffer_pair('adjacent-draw', before=draw, load=[], tail=strong + draw,
+                expected=dict(status='reduced', draws=2))
+    write = [0xc0017600, 0x240, 1]
+    short = [0xc0077600, 0x240] + list(range(7))
+    for name, run in [
+            ('single', first), ('alias', first + first), ('extra', first + first + second),
+            ('extra-write', grid + write + first + second),
+            ('between', first + write + second), ('after', first + second + write),
+            ('short-left', first[:5] + short + grid + second),
+            ('short-right', first + second[:5] + short + grid),
+            ('order', bank + first[:5] + grid + second),
+            ('flags', first + second[:-1] + [0x61])]:
+        buffer_pair('adjacent-' + name, run=run, load=[])
+    buffer_pair('adjacent-stale', load=[], right=stores[:-1] + [(0x22a, 0)])
+    buffer_pair('adjacent-conflict', load=[], left=stores[:-1] + [(0x213, 18)])
+    buffer_pair('adjacent-release', load=[], before=release[:3] + [0x8100, 0] + release[5:])
+    buffer_pair('adjacent-gap', load=[], tail=partial + write + strong[2:])
+    buffer_pair('adjacent-short', load=[], tail=partial)
+    for j in (1, 3, 4, 5, 6, 7, 8, 9):
+        buffer_pair('adjacent-field-' + str(j), load=[],
+                    tail=strong[:j] + [strong[j] ^ 1] + strong[j+1:])
 
     prefix = [0xc0002f00, 1] + wait + [0xc0017a00, 0x20000243, 0x400] + indexed + indexed
     result = analyze('indexed', '--snapshot', submission(prefix + flip + irq, live=True))['snapshot']

@@ -224,37 +224,47 @@ bool fresh_compute_table(std::span<const Word> words, const Packet& table, Word 
     return seen.all();
 }
 
-// Two independent buffer stores share one flush in scoped_indexed_plan.
-// Both grids have already frozen their state and the CX load has gone
-// through normal table reduction. None of these writes can change SH origins.
-bool restored_buffer_flush(std::span<const Word> words, std::span<const Packet> packets,
-                           size_t i, const RegisterFile& state, const std::set<Address>& releases) {
+// scoped_indexed_plan permits a shared flush immediately after the pair
+// or after one CX restore. Both dispatches have already frozen their SH state.
+bool paired_buffer_flush(std::span<const Word> words, std::span<const Packet> packets,
+                         size_t i, const RegisterFile& state, const std::set<Address>& releases,
+                         std::span<const OrderedEvent> ordered) {
     constexpr std::array<Word, 10> flush{
         0xc0004600, 0x407, 0xc0065800, 0, UINT32_MAX, 0xff, 0, 0, 0x19, 0x103e0};
     const auto tail = words.subspan(packets[i].offset);
-    if (i < 7 || (i > 7 && packets[i-8].opcode == 0x15) ||
-        tail.size() < flush.size() || !std::ranges::equal(tail.first(flush.size()), flush))
+    if (i < 6 || tail.size() < flush.size() || !std::ranges::equal(tail.first(flush.size()), flush))
         return false;
 
-    const auto& restore = packets[i-1];
-    if (words[restore.offset] != 0xc0039f00 || !restore.address ||
-        restore.address > (Address{1} << 48) - restore.pairs.size() * sizeof(Word) ||
-        released_table(restore, releases)) return false;
-    // Identical restores can repeat. Reject conflicting evidence.
-    for (size_t j = 0; j < restore.pairs.size(); j += 2)
-        if (state.get(cx + restore.pairs[j]) != restore.pairs[j+1]) return false;
+    // Register writes do not end a run of launches.
+    if (ordered.size() > 2) {
+        const auto* previous = std::get_if<CommandEvent>(&ordered[ordered.size()-3]);
+        if (previous && previous->kind == CommandKind::dispatch) return false;
+    }
+    const auto* restore = words[packets[i-1].offset] == 0xc0039f00 ? &packets[i-1] : nullptr;
+    if (restore) {
+        if (i < 7 || !restore->address ||
+            restore->address > (Address{1} << 48) - restore->pairs.size() * sizeof(Word) ||
+            released_table(*restore, releases)) return false;
+        // Identical restores can repeat. Reject conflicting evidence.
+        for (size_t j = 0; j < restore->pairs.size(); j += 2)
+            if (state.get(cx + restore->pairs[j]) != restore->pairs[j+1]) return false;
+    }
 
-    for (size_t j : {i-7, i-4}) {
+    auto overlaps = [](const Packet& a, const Packet& b) {
+        return a.address < b.address + b.pairs.size() * sizeof(Word) &&
+               b.address < a.address + a.pairs.size() * sizeof(Word);
+    };
+    const size_t end = restore ? i-1 : i;
+    for (size_t j : {end-6, end-3}) {
         const auto& table = packets[j];
         const auto& bank = packets[j+1];
         const auto& grid = packets[j+2];
         if (words[grid.offset] != 0xc0031500 || grid.payload[1] != 1 || grid.payload[3] != 0x41 ||
             words[bank.offset] != 0xc0087600 || bank.payload[0] != 0x240 ||
             !fresh_compute_table(words, table, 8, state, releases)) return false;
-        if (table.address < restore.address + restore.pairs.size() * sizeof(Word) &&
-            restore.address < table.address + table.pairs.size() * sizeof(Word)) return false;
+        if (restore && overlaps(table, *restore)) return false;
     }
-    return true;
+    return !overlaps(packets[end-6], packets[end-3]);
 }
 
 bool terminated_marker(const Packet& p) {
@@ -756,7 +766,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             }
             if (!frame && policy == FramePolicy::generic && !sync.active() &&
                 header == 0xc0004600 && w[0] == 0x407 && owns_commands()) {
-                if (current && restored_buffer_flush(input.words, body, i, *current, releases)) {
+                if (current && paired_buffer_flush(input.words, body, i, *current, releases, *ordered)) {
                     record_flush(body.subspan(i, 2));
                     ++i;
                     continue;
