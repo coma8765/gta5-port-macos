@@ -1500,15 +1500,18 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                     check(phase == position && !i.exportIsLast && i.exportTarget >= 32);
                     const unsigned location = i.exportTarget - 32;
                     check(location < varying_masks.size() && !varying_masks[location]);
-                    check(i.exportEnableMask == 3 || i.exportEnableMask == 15);
-                    varying_masks[location] = i.exportEnableMask;
+                    const unsigned mask = i.exportEnableMask;
+                    check(mask == 3 || mask == 7 || mask == 15);
+                    varying_masks[location] = mask;
                     auto n = std::to_string(location);
                     fields += "    float4 attr" + n + " [[user(locn" + n + ")]];\n";
-                    // ZW padding is never a supplied value. PixelInputs::finish
+                    // Padding is never a supplied value. PixelInputs::finish
                     // checks each linked read against the routed mask above.
                     attributes += ", float4(" + component(a) + ", " + component(b) + ", ";
-                    attributes += i.exportEnableMask == 3 ? "0.0f, 0.0f)" :
-                                  component(c) + ", " + component(i.source3) + ")";
+                    attributes += (mask & 4) ? component(c) : "0.0f";
+                    attributes += ", ";
+                    attributes += (mask & 8) ? component(i.source3) : "0.0f";
+                    attributes += ")";
                 }
             }
             break;

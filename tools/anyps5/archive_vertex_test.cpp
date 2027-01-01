@@ -265,7 +265,36 @@ void parameter_exports() {
         !rgba.source.contains("float4(as_type<float>(r2), as_type<float>(r3), as_type<float>(r4), as_type<float>(r5))"))
         throw std::runtime_error("incorrect full parameter");
 
-    // Route flat pixel input 0 to PARAM1 and fetch one component at a time.
+    // PARAM2 snapshots v9, v6, v8 before a load replaces v8:v9. PARAM0
+    // then reads the new values. Only PARAM0 supplies W.
+    auto three = fixture(16,7);
+    three.insert(three.end()-1, {0xf8000227,0xff080609,0xe0042004,0x80030809,
+                                 0xbf8c3f70,0xf800020f,0x06090708});
+    const auto xyz = vertex_msl(decoder.Decode(three));
+    if (xyz.varyings != std::array<unsigned,32>{15,0,7} ||
+        !xyz.source.contains("attr2 [[user(locn2)]];\n    float4 attr0 [[user(locn0)]]") ||
+        !xyz.source.contains("float4(as_type<float>(r5), as_type<float>(r2), as_type<float>(r4), 0.0f), "
+                             "float4(as_type<float>(word100_0), as_type<float>(r3), as_type<float>(word100_1), as_type<float>(r2))"))
+        throw std::runtime_error("incorrect XYZ parameter snapshot");
+    for (unsigned lane = 0; lane < 3; ++lane)
+        reject(three,24,0x80u << (8*lane)); // undefined enabled source
+    reject(three,23,0x400); // compressed
+    reject(three,23,0x800); // last
+    reject(three,23,0x1000); // valid mask
+    reject(three,28,0x20); // duplicate PARAM2
+    for (Word mask = 0; mask < 16; ++mask)
+        if (mask != 3 && mask != 7 && mask != 15)
+            reject(full,23,15 ^ mask); // all four sources defined
+
+    // Move the wait past PARAM0. Only disabled W may name a pending result.
+    std::rotate(three.begin()+27,three.begin()+28,three.end()-1);
+    three[27] = 0xf8000207;
+    three[28] = 0x09070605;
+    (void)translate(three);
+    for (unsigned lane = 0; lane < 3; ++lane)
+        reject(three,28,((5u+lane) ^ 9u) << (8*lane));
+
+    // Route flat pixel input 0 and fetch one component at a time.
     auto consume = [&](const MetalStage& stage, Word route, Word channel, bool expected) {
         PixelRequest request;
         request.formats = 9;
@@ -277,7 +306,8 @@ void parameter_exports() {
         try {
             const auto ps = pixel_msl(decoder.Decode(pixel),request);
             if (expected && ps.varyings[0] == (1u << channel) &&
-                ps.source.contains("attr0 [[user(locn1), flat]]")) return;
+                ps.source.contains("attr0 [[user(locn" + std::to_string(route & 31) + "), flat]]") &&
+                ps.source.contains(std::string("in.attr0.") + "xyzw"[channel])) return;
         } catch (const std::runtime_error& e) {
             if (!expected && std::string_view(e.what()).starts_with("unmatched_varying:")) return;
             throw;
@@ -286,8 +316,28 @@ void parameter_exports() {
     };
     for (Word channel = 0; channel < 4; ++channel) {
         consume(xy,1025,channel,channel < 2);
+        consume(xyz,1026,channel,channel < 3);
         consume(rgba,1025,channel,true);
     }
+    consume(xyz,1024,3,true);  // W exists only at PARAM0
+    consume(xyz,1025,2,false); // unwritten location
+    consume(xyz,2,2,false);    // conflicting interpolation
+    consume(xyz,~0u,2,false);  // missing route
+    PixelRequest duplicate;
+    duplicate.formats = 9;
+    duplicate.linked = true;
+    duplicate.attributes = 2;
+    duplicate.routes[0] = duplicate.routes[1] = 1026;
+    duplicate.vertex_masks = xyz.varyings;
+    Code pair{0xbefc0300,0xc8020202,0xc8060402,0xf800180f,0x01000100,0xbf810000};
+    try {
+        (void)pixel_msl(decoder.Decode(pair),duplicate);
+        throw std::runtime_error("accepted duplicate PARAM2 route");
+    } catch (const std::runtime_error& e) {
+        if (!std::string_view(e.what()).contains("duplicate pixel interpolation route")) throw;
+    }
+    duplicate.routes[1] = 1024;
+    (void)pixel_msl(decoder.Decode(pair),duplicate);
     consume(xy,1024,0,false); // unwritten location
     consume(xy,1,0,false);    // conflicting interpolation
     consume(xy,~0u,0,false);  // missing route
