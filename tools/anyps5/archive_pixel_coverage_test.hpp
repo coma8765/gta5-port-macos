@@ -11,8 +11,8 @@ inline void check_pixel_coverage() {
     auto check = [](bool ok) {
         if (!ok) throw std::runtime_error("incorrect pixel coverage");
     };
-    auto failure = [&](const Words& words, std::string_view reason) {
-        try { lower(words); }
+    auto failure = [&](const Words& words, std::string_view reason, const PixelRequest& request = {}) {
+        try { pixel_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(words),request); }
         catch (const std::runtime_error& error) {
             check(std::string_view(error.what()).contains(reason));
             return;
@@ -78,5 +78,75 @@ inline void check_pixel_coverage() {
     check(source.contains("out.depth =") && source.find("discard_fragment") < source.find("out.depth ="));
     reject(depth,8,color);
     reject(depth,14,0xf8001881);
+
+    // Two adjacent raw descriptors share a pointer, but each owns only
+    // its 32 bytes. A varying comparison can leave EXEC empty or mixed,
+    // including when WQM has added helper lanes.
+    using namespace ps5::gpu;
+    constexpr Word wait = 0xbf8cc07f;
+    const Words adjacent{
+        0xf40c0800,0xfa000000,wait,zero, // s32:39, default export
+        save,quad,gt_x,0xbe94246a,0xbf880004,
+        0xf40c0a00,0xfa000020,wait,0x7e00022f, // s40:47, consume last word
+        0xbefe0414,restore,color,0,end};
+    auto stage = [](const Words& code) {
+        return pixel_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+    };
+    failure(adjacent,"unproven pixel scalar read path at byte 36");
+    // Mask a varying input to four bits and exclude 7 and 0. Neither
+    // comparison supplies a whole-wave vote, even with a drained queue.
+    auto masked = adjacent;
+    masked.erase(masked.begin()+6);
+    masked.insert(masked.begin()+6,{0x3602048f,0x7d8a02f9,0x0686a087,
+                                    0x7d8a0280,0x87ea206a});
+    failure(masked,"unproven pixel scalar read path at byte 52");
+    auto exact_wave = adjacent;
+    exact_wave.erase(exact_wave.begin()+4,exact_wave.begin()+6);
+    exact_wave.erase(exact_wave.begin()+12);
+    failure(exact_wave,"unproven pixel scalar read path at byte 28");
+
+    auto known = adjacent;
+    known[7] = 0xbe942480; // EXEC &= 0, branch skips the second load and wait
+    const auto off = stage(known);
+    check(off.reads.size() == 1 && off.reads[0].raw && off.reads[0].bytes == 32 &&
+          off.reads[0].offset == 0);
+    const Word users[]{0x1000,0}, moved[]{0x2000,0};
+    const std::array<uint8_t,64> data{};
+    const Snapshot first[]{{0x1000,std::span(data).first(32)}};
+    check(archive_graphics::bind(off.reads,users,first).size() == 1);
+
+    known[7] = 0xbe94247e; // EXEC &= EXEC
+    const auto on = stage(known);
+    check(on.reads.size() == 2 && on.reads[1].raw && on.reads[1].offset == 32 &&
+          on.reads[1].bytes == 32 && on.reads[0].slot != on.reads[1].slot);
+    const Snapshot full[]{{0x1000,data}}, relocated[]{{0x2000,data}};
+    const auto bound = archive_graphics::bind(on.reads,users,full);
+    check(bound.size() == 2 && bound.back().data.data() == data.data()+32);
+    auto invalid = [&](std::span<const Word> bank, std::span<const Snapshot> memory,
+                       std::string_view reason) {
+        try { archive_graphics::bind(on.reads,bank,memory); }
+        catch (const Error& e) { check(e.reason == reason); return; }
+        throw std::runtime_error("accepted invalid guarded descriptor range");
+    };
+    const Snapshot short_view[]{{0x1000,std::span(data).first(63)}};
+    const Snapshot conflict[]{full[0],{0x103c,std::span(data).last(4)}};
+    invalid(users,short_view,"missing_range");
+    invalid(users,conflict,"overlapping_snapshot");
+    invalid(moved,full,"missing_range");
+    check(archive_graphics::bind(on.reads,moved,relocated).size() == 2);
+    // A previous active translation and a complete table cannot prove
+    // the next wave active. Even a higher raw offset owns no prefix.
+    PixelRequest request;
+    request.users = {0x1000,0};
+    request.memory = full;
+    failure(masked,"unproven pixel scalar read path at byte 52",request);
+    auto higher = adjacent;
+    higher[1] = 0xfa000040;
+    failure(higher,"unproven pixel scalar read path at byte 36");
+    reject(known,11,wait | 0x100); // last word still pending
+    reject(known,13,restore); // wrong inner join
+    auto stale = adjacent;
+    stale.insert(stale.begin()+7,0xbe810380); // changed high pointer word
+    failure(stale,"unproven pixel scalar read path at byte 40");
 }
 }
