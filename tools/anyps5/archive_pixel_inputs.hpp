@@ -134,7 +134,7 @@ struct PixelInputs : VectorMemory {
         const auto opcode = sample_offset ? 0xf0dc0000u : offset ? 0xf15c0000u : gathering ? 0xf11c0000u :
                             lod ? 0xf0900000u : lz ? 0xf09c0000u : 0xf0800000u;
         require(i.family == RdnaInstructionFamily::MIMG && mask &&
-                (volume ? !i.imageNsaDwordCount : i.imageDimension == RdnaImageDimension::Dim2D) &&
+                (volume || i.imageDimension == RdnaImageDimension::Dim2D) &&
                 (gathering ? (!volume && std::has_single_bit(mask)) : (lz || lod || wqm)) &&
                 (i.rawWords[0] & ~0xf02u) == (opcode | (volume ? 16u : 8u)) &&
                 !(i.rawWords[1] >> 26) && (image+8 <= sampler || sampler+4 <= image) &&

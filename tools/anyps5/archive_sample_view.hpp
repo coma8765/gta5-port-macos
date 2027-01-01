@@ -15,19 +15,16 @@ inline SampleView resolve_sample(const Sample& sample, std::span<const Read> rea
                                  std::span<const ps5::gpu::Snapshot> memory) {
     using namespace ps5::gpu;
     const auto image = descriptor<8>(sample.image, reads, buffers, user);
-    if (sample.load) {
-        if (sample.volume) throw Error{"unsupported_volume_load", 0, 0, 0, "resource"};
-        return {resolve_image_load(image, memory), 1};
+    if (sample.load && !sample.volume) return {resolve_image_load(image, memory), 1};
+    if (!sample.load) {
+        const auto sampler = descriptor<4>(sample.sampler, reads, buffers, user);
+        if (!sample.volume) return {resolve_image(image, sampler, memory), 1};
+        // Normalized clamp-to-edge, point XY and point Z, one mip level.
+        constexpr std::array<Word,4> nearest{0x92, 0, 0x01000000, 0};
+        constexpr std::array<Word,4> nearest_ranged{0x92, 0x00fff000, 0x05000000, 0};
+        if (sampler != nearest && sampler != nearest_ranged)
+            throw Error{"unsupported_volume_sampler", 0, 0, 0, "resource"};
     }
-    const auto sampler = descriptor<4>(sample.sampler, reads, buffers, user);
-    if (!sample.volume) return {resolve_image(image, sampler, memory), 1};
-
-    // As in resolve_image, require normalized clamp-to-edge and point XY.
-    // A 3D view also needs Z_FILTER=POINT, even with only one mip level.
-    constexpr std::array<Word,4> nearest{0x92, 0, 0x01000000, 0};
-    constexpr std::array<Word,4> nearest_ranged{0x92, 0x00fff000, 0x05000000, 0};
-    if (sampler != nearest && sampler != nearest_ranged)
-        throw Error{"unsupported_volume_sampler", 0, 0, 0, "resource"};
 
     // Same linear RGBA8Unorm, identity XYZW, level-one resource as the
     // 2D profile. For TYPE=3D word 4 is depth minus one, never a pitch.

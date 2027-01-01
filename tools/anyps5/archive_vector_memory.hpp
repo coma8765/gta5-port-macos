@@ -87,19 +87,49 @@ struct VectorMemory : ReadQueue {
         using namespace ShaderRecompiler;
         if (i.imageDimension == RdnaImageDimension::Dim2DMsaa)
             unsupported(i,"unsupported multisample image load");
+        const bool volume = i.imageDimension == RdnaImageDimension::Dim3D;
+        const unsigned dims = volume ? 3u : 2u;
         require(i.family == RdnaInstructionFamily::MIMG &&
-                i.imageDimension == RdnaImageDimension::Dim2D && i.imageDmask &&
-                (i.rawWords[0] & ~0xf02u) == 0xf0000008u && !(i.rawWords[1] >> 21));
-        const auto x = get(address(i,0,2,require)), y = get(address(i,1,2,require));
+                (volume || i.imageDimension == RdnaImageDimension::Dim2D) && i.imageDmask &&
+                (i.rawWords[0] & ~0xf02u) == (volume ? 0xf0000010u : 0xf0000008u) &&
+                !(i.rawWords[1] >> 21) && i.destination.reg+i.dataDwordCount <= pending.size());
+        const auto x = get(address(i,0,dims,require)), y = get(address(i,1,dims,require));
         const auto id = std::to_string(i.programCounter);
-        const auto image = "image" + texture(out, {sm.reference(i.source1.reg,8),{},false,true}, require);
+        const auto image = "image" + texture(out, {sm.reference(i.source1.reg,8),{},volume,true}, require);
         const auto xy = "xy" + id;
         const auto value = "texel" + id;
-        body += "    uint2 " + xy + " = uint2(" + x + ", " + y + ");\n";
-        body += "    float4 " + value + " = all(" + xy + " < uint2(" + image +
-                ".get_width(), " + image + ".get_height())) ? " + image + ".read(" + xy +
+        const std::string type = volume ? "uint3" : "uint2";
+        const auto z = volume ? ", " + get(address(i,2,dims,require)) : "";
+        const auto depth = volume ? ", " + image + ".get_depth()" : "";
+        body += "    " + type + " " + xy + " = " + type + "(" + x + ", " + y + z + ");\n";
+        body += "    float4 " + value + " = all(" + xy + " < " + type + "(" + image +
+                ".get_width(), " + image + ".get_height()" + depth + ")) ? " + image + ".read(" + xy +
                 ", 0u) : float4(0.0f);\n";
         issue(Kind::image,require);
+        texel(i.destination.reg,i.imageDmask,value,put);
+    }
+
+    // Vertex requests have no implicit derivatives. Accept only an explicit
+    // level or an encoded level-zero operation on a checked 2D view.
+    void vertex_sample(const ShaderRecompiler::RdnaInstruction& i, MetalStage& out,
+                       std::string& body, ScalarMemory& sm, auto get, auto put, auto require) {
+        using namespace ShaderRecompiler;
+        const bool lod = i.imageSampleFlags == RdnaImageSampleFlagLod;
+        const unsigned image = i.source1.reg, sampler = i.source2.reg;
+        require(i.family == RdnaInstructionFamily::MIMG && i.imageDimension == RdnaImageDimension::Dim2D &&
+                (lod || i.imageSampleFlags == RdnaImageSampleFlagLevelZero) &&
+                (i.rawWords[0] & ~0xf02u) == (lod ? 0xf0900008u : 0xf09c0008u) &&
+                !(i.rawWords[1] >> 26) && i.imageDmask && i.destination.reg+i.dataDwordCount <= pending.size() &&
+                (image+8 <= sampler || sampler+4 <= image));
+        const auto slot = texture(out,{sm.reference(image,8),sm.composed(sampler,true)},require);
+        auto arg = [&](unsigned n) {
+            return "as_type<float>(" + get(address(i,n,2+lod,require)) + ")";
+        };
+        const auto u = arg(0), v = arg(1), level = lod ? arg(2) : "0.0f";
+        const auto value = "texel" + std::to_string(i.programCounter);
+        body += "    float4 " + value + " = image" + slot + ".sample(state" + slot +
+                ", float2(" + u + ", " + v + "), level(" + level + "));\n";
+        issue(Kind::sample,require);
         texel(i.destination.reg,i.imageDmask,value,put);
     }
 

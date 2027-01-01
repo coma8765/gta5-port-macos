@@ -99,11 +99,8 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
     const auto vertex_indexed = indexed(vs, vertex_buffers, vertex_user);
     const auto pixel_indexed = indexed(ps, pixel_buffers, pixel_user);
     std::vector<SampleView> vertex_images;
-    for (const auto& sample : vs.samples) {
-        if (sample.volume || !sample.load) throw Error{"unsupported_vertex_texture", draw.offset};
-        const auto image = descriptor<8>(sample.image, vs.reads, vertex_buffers, vertex_user);
-        vertex_images.push_back({resolve_image_load(image, memory), 1});
-    }
+    for (const auto& sample : vs.samples)
+        vertex_images.push_back(resolve_sample(sample,vs.reads,vertex_buffers,vertex_user,memory));
     std::vector<SampleView> images;
     for (const auto& sample : ps.samples)
         images.push_back(resolve_sample(sample, ps.reads, pixel_buffers, pixel_user, memory));
@@ -200,12 +197,7 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
             }
             return texture;
         };
-        for (size_t slot = 0; slot < vertex_images.size(); ++slot)
-            [encoder setVertexTexture:upload(vertex_images[slot], false) atIndex:slot];
-        for (size_t slot = 0; slot < images.size(); ++slot) {
-            const bool volume = ps.samples[slot].volume;
-            [encoder setFragmentTexture:upload(images[slot], volume) atIndex:slot];
-            if (ps.samples[slot].load) continue;
+        auto sampler_for = [&](bool volume) {
             auto state = [MTLSamplerDescriptor new];
             state.normalizedCoordinates = YES;
             state.minFilter = state.magFilter = MTLSamplerMinMagFilterNearest;
@@ -213,7 +205,17 @@ Pixels probe_draw(const CommandEvent& draw, const WordBuffer& vertex,
             if (volume) state.rAddressMode = MTLSamplerAddressModeClampToEdge;
             auto sampler = [device newSamplerStateWithDescriptor:state];
             if (!sampler) throw Error{"graphics_texture", draw.offset};
-            [encoder setFragmentSamplerState:sampler atIndex:slot];
+            return sampler;
+        };
+        for (size_t slot = 0; slot < vertex_images.size(); ++slot) {
+            const auto& s = vs.samples[slot];
+            [encoder setVertexTexture:upload(vertex_images[slot], s.volume) atIndex:slot];
+            if (!s.load) [encoder setVertexSamplerState:sampler_for(s.volume) atIndex:slot];
+        }
+        for (size_t slot = 0; slot < images.size(); ++slot) {
+            const auto& s = ps.samples[slot];
+            [encoder setFragmentTexture:upload(images[slot], s.volume) atIndex:slot];
+            if (!s.load) [encoder setFragmentSamplerState:sampler_for(s.volume) atIndex:slot];
         }
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:draw.count];
         [encoder endEncoding];

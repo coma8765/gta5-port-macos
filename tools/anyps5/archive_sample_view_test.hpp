@@ -118,6 +118,14 @@ inline void check_pixel_bindings() {
     ps.samples[0].sampler = {};
     check(sample().image.bytes.size() == 512);
     ps.samples[0].volume = true;
-    reject("unsupported_volume_load", sample);
+    reject("unsupported_volume_binding", sample); // 2D metadata cannot supply a volume
+    user[3] = 0xa0000fac;
+    user[4] = 1;
+    const auto volume_load = sample();
+    check(volume_load.depth == 2 && volume_load.image.bytes.size() == 2*volume_load.slice_bytes());
+    check(volume_load.image.bytes[volume_load.image.row_bytes+4] == 0xff);
+    check(volume_load.image.bytes[volume_load.slice_bytes()+volume_load.image.row_bytes+5] == 0xff);
+    user[4] = 2;
+    reject("missing_range",sample);
 }
 }
