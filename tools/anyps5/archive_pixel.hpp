@@ -39,6 +39,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     auto& literals = pred.literals;
     auto& masks = pred.masks;
     std::map<unsigned,std::string> spills;
+    std::array<bool,256> position_spilled{};
     // Track the emitted definition, never the register number. A new
     // writer or an uncertain join must prove uniformity again.
     std::unordered_set<std::string> uniform_values;
@@ -63,7 +64,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require(operand.reg < inputs.regs.size());
             if (inputs.regs[operand.reg].empty()) {
                 require(!inputs.pending[operand.reg] && !inputs.partial[operand.reg] &&
-                        !pred.conditional[operand.reg]);
+                        !pred.conditional[operand.reg] && !position_spilled[operand.reg]);
                 const auto component = inputs.position[operand.reg];
                 if (!component) {
                     const auto reason = request.linked ? "undefined v" : "pixel input layout unavailable for undefined v";
@@ -797,9 +798,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             const bool write = i.op == O::VWritelaneB32;
             const auto& vgpr = write ? i.destination : i.source0;
             const auto reg = vgpr.reg;
-            // Addressed inputs may have implicit definitions. An ordinary VGPR
-            // definition supersedes all spills and prevents stale readback.
-            require(vgpr.kind == K::VectorRegister && reg >= inputs.allocated && reg < inputs.regs.size() &&
+            // Only position has a known, independent input component. Keep
+            // interpolation pairs and unknown addressed slots reserved.
+            require(vgpr.kind == K::VectorRegister && reg < inputs.regs.size() &&
+                    (reg >= inputs.allocated || inputs.position[reg]) &&
                     inputs.regs[reg].empty() && !pred.conditional[reg] && !inputs.partial[reg] && !inputs.pending[reg]);
             require(i.source1.value < 64);
             const auto key = reg * 64 + i.source1.value;
@@ -807,6 +809,9 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             if (write) {
                 require(i.source0.kind != K::VectorRegister);
                 require(!exec_spill.contains(key) && !entry_spill.contains(key));
+                // Other lanes retain their values. Only exact spill keys can
+                // be reloaded until a full definition replaces the mixed VGPR.
+                if (inputs.position[reg]) position_spilled[reg] = true;
                 if (i.source0.kind == K::ExecHi || i.source0.kind == K::ExecLo) {
                     if (request.wave_size != 64)
                         throw std::runtime_error("direct EXEC spill requires wave size 64 at byte " + std::to_string(pc));
