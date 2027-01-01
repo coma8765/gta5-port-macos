@@ -1931,7 +1931,7 @@ void counter_loop() {
         fails("missing_counter_program",[&]{ split_plan.evaluate_join(identified,prior,0,32,0); });
         fails("missing_counter_program",[&]{ plan.evaluate_wave(identified,plan.validate(identified),0,64,0); });
     }
-    {
+    try {
         using Link = VertexCounterLink;
         auto code = fixture(16,7);
         const auto body = both(exact);
@@ -2007,6 +2007,96 @@ void counter_loop() {
                 fails("stale_counter_program",[&]{ link.evaluate(altered); });
             }
         }
+        auto multi = [&](Word width, Word stride, Word vertices) {
+            auto c = capture;
+            put(c,2,1,width == 32 ? 0x02402000 : 0x02002000);
+            put(c,5,0,stride);
+            c.commands.words[packet+1] = vertices;
+            c.commands.words[17+22] = vertices; // packed descriptor records
+            c.resources[6].bytes.resize(4*vertices);
+            for (unsigned i = 0; i < vertices; ++i) put(c,6,i,i%2 ? 0x401 : 0);
+            // Only the final lane uses record 2. Two weights (3 and 5)
+            // times 0.5 and a vector of twos give eight per component.
+            put(c,6,vertices-1,0x1002);
+            put(c,7,16,2);
+            put(c,7,16+stride,2);
+            put(c,7,16+2*stride,3);
+            put(c,7,17+2*stride,5);
+            return c;
+        };
+        for (Word width : {32u,64u}) for (Word stride : {1u,3u}) {
+            for (Word vertices : {width-1,width,width+1,2*width,2*width+3}) {
+                const auto c = multi(width,stride,vertices);
+                const auto bound = Link::bind(c,packet);
+                const auto result = bound.evaluate_all(c);
+                const unsigned lanes = (vertices-1)%width+1;
+                const auto& last = result.last;
+                if (result.waves != (vertices+width-1)/width || last.exec != (UINT64_MAX >> (64-lanes)) ||
+                    last.counter != 2 || last.vcc_lo != stride || last.lanes[lanes-1].count != 2)
+                    throw std::runtime_error("incorrect linked wave coverage");
+                for (unsigned n = 0; n < lanes; ++n) {
+                    const float expected = n+1 == lanes ? 8.f : n%2 ? (stride == 1 ? 1.f : 3.f) : 0.f;
+                    for (unsigned j = 64; j < 76; ++j)
+                        if (last.lanes[n].vgpr[j] != std::bit_cast<Word>(expected))
+                            throw std::runtime_error("wrong final linked accumulator");
+                }
+            }
+            auto c = multi(width,stride,2*width+1);
+            const auto bound = Link::bind(c,packet);
+            auto stale = c;
+            mode(stale,flags^(1u<<21));
+            fails("stale_counter_program",[&]{ bound.evaluate_all(stale); });
+            stale = c;
+            put(stale,7,17+2*stride,6);
+            fails("stale_counter_draw",[&]{ bound.evaluate_all(stale); });
+
+            // A finite operand overflows on multiplication only in the
+            // one-lane tail, then only in the middle wave on a fresh bind.
+            put(c,8,2*12,0x7f7fffff);
+            for (unsigned bad_id : {2*width,width}) {
+                put(c,6,2*width,0);
+                put(c,6,bad_id,0x1002);
+                const auto bad = Link::bind(c,packet);
+                const auto first_wave = bad.evaluate(c);
+                if (first_wave.counter != 1 || first_wave.exec != (UINT64_MAX >> (64-width)))
+                    throw std::runtime_error("wrong first wave before late failure");
+                for (unsigned n = 0; n < width; ++n) {
+                    const float expected = n%2 ? (stride == 1 ? 1.f : 3.f) : 0.f;
+                    for (unsigned j = 64; j < 76; ++j)
+                        if (first_wave.lanes[n].vgpr[j] != std::bit_cast<Word>(expected))
+                            throw std::runtime_error("incorrect first wave before late failure");
+                }
+                try { bad.evaluate_all(c); }
+                catch (const Error& e) {
+                    if (std::string_view(e.reason) == "invalid_counter_float" && e.offset == bad_id) continue;
+                    throw;
+                }
+                throw std::runtime_error("missed late linked overflow");
+            }
+            for (unsigned i = 0; i <= 2*width; ++i) put(c,6,i,0);
+            c.resources.resize(7);
+            const auto zero = Link::bind(c,packet).evaluate_all(c);
+            if (zero.waves != 3 || zero.last.exec != 1 || zero.last.counter || zero.last.vcc_lo)
+                throw std::runtime_error("wrong zero-trip linked waves");
+        }
+        auto oversized = multi(32,3,1100);
+        for (unsigned i = 0; i < 1100; ++i) put(oversized,6,i,0x4ff);
+        fails("counter_evidence_limit",[&]{ Link::bind(oversized,packet); });
+        auto instanced = capture;
+        instanced.commands.words.insert(instanced.commands.words.begin()+packet,{0xc0002f00,2});
+        fails("unsupported_draw",[&]{ Link::bind(instanced,packet+2); });
+        auto indexed = capture;
+        indexed.commands.words.resize(packet);
+        indexed.commands.words.insert(indexed.commands.words.end(),
+            {0xc0017a00,0x20000243,0x400,0xc0042700,3,0x60000,0,3,0});
+        fails("unsupported_draw",[&]{ Link::bind(indexed,packet+3); });
+        auto predicated = capture;
+        predicated.commands.words[packet] |= 1;
+        predicated.commands.words.insert(predicated.commands.words.begin()+packet,{0xc0022000,0x31100,0x60000,0});
+        fails("unsupported_draw",[&]{ Link::bind(predicated,packet+4); });
+        auto no_vertices = capture;
+        no_vertices.commands.words[packet+1] = 0;
+        fails("unsupported_draw",[&]{ Link::bind(no_vertices,packet); });
         // Generated extent controls only. Keep an interior entry in the
         // larger allocation and vary the header size independently.
         for (Word extent : {1408u,3264u}) {
@@ -2118,6 +2208,8 @@ void counter_loop() {
             const auto bad = Link::bind(altered,packet);
             fails("invalid_counter_float",[&]{ bad.evaluate(altered); });
         }
+    } catch (const Error& e) {
+        throw std::runtime_error(std::string("linked counter: ") + e.reason + " at " + std::to_string(e.offset));
     }
     {
         const auto program = both(exact);

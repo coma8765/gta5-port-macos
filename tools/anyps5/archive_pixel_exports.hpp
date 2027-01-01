@@ -18,6 +18,20 @@ struct PixelRequest {
     std::optional<unsigned> formats;
     std::optional<unsigned> shader_mask, target_mask;
     std::array<std::optional<unsigned>,8> color_info{};
+    struct Attachment {
+        unsigned lo, hi, dims;
+        bool operator==(const Attachment&) const = default;
+    };
+    std::array<Attachment,8> attachments{};
+
+    static std::optional<Attachment> attachment(auto get, unsigned slot) {
+        const auto lo = get(0xa318 + slot*15), hi = get(0xa390 + slot);
+        const auto dims = get(0xa3b0 + slot);
+        if (!lo || !hi || *hi > 255 || (!*lo && !*hi) || !dims || *dims >> 28)
+            return std::nullopt;
+        return Attachment{*lo,*hi,*dims};
+    }
+
     std::array<unsigned,32> routes{}, vertex_masks{};
     unsigned attributes{}, input_enable{}, input_address{};
     bool linked{}, verified_draw{};
@@ -38,6 +52,20 @@ struct PixelRequest {
     // Only the initialized prefix of this draw's declared PS user bank
     // may supply descriptor roots. Never fill missing registers with zero.
     void resources(auto get, std::span<const ps5::gpu::Snapshot> snapshots) {
+        // Identical program bytes can use different compressed formats.
+        // Before replacing any resources, check the verified export order
+        // and its physical destinations, even for an empty user bank.
+        if (verified_draw) {
+            if (!formats || !shader_mask || !target_mask || get(0xa1c5) != formats ||
+                get(0xa08f) != shader_mask || get(0xa08e) != target_mask)
+                throw std::runtime_error("stale pixel destination state");
+            for (unsigned slot = 0; slot < 8; ++slot) {
+                if (!((*shader_mask >> (4*slot)) & 15)) continue;
+                if (!color_info[slot] || get(0xa31c + slot*15) != color_info[slot] ||
+                    attachment(get,slot) != attachments[slot])
+                    throw std::runtime_error("stale pixel destination state");
+            }
+        }
         base = 0;
         // Rebinding resources cannot supply a new width to old draw state.
         // Check before any early return, including draws without user data.
@@ -114,11 +142,10 @@ inline PixelRequest draw_pixel_request(auto get, const std::array<unsigned,32>& 
         if (!(formats & 15) || (formats & 15) > 9)
             throw std::runtime_error("invalid pixel format for shader mask");
         formats >>= 4;
-        const auto lo = get(0xa318 + slot*15), hi = get(0xa390 + slot);
-        const auto dims = get(0xa3b0 + slot);
-        if (!r.color_info[slot] || !lo || !hi || *hi > 255 || (!*lo && !*hi) ||
-            !dims || *dims >> 28)
+        const auto target = PixelRequest::attachment(get,slot);
+        if (!r.color_info[slot] || !target)
             throw std::runtime_error("missing or invalid pixel attachment metadata");
+        r.attachments[slot] = *target;
     }
     if (formats || !*r.shader_mask)
         throw std::runtime_error("pixel format and shader mask disagree");

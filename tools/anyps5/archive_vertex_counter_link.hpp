@@ -32,6 +32,8 @@ private:
         std::vector<Word> users;
         bool operator==(const Program&) const = default;
 
+        unsigned width() const { return (stages & 0x00400000u) ? 32u : 64u; }
+
         // Pinned AgcDriver ShaderRegistry.cpp DecodeFloatMode, type 2.
         // Type 1 uses a different register and overflow bit.
         Mode mode() const {
@@ -91,11 +93,21 @@ private:
         for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
         // Start from unknown SH state. Never pair a separately supplied
         // CommandEvent with another capture or use the final register bank.
-        const auto events = CommandReducer{}.reduce({capture.commands.words,memory});
-        const auto it = std::ranges::find(events,packet,&CommandEvent::offset);
-        if (it == events.end() || !it->is_reduced_draw() || !it->operands().automatic ||
-            it->operands().predicated || it->operands().instances != 1 ||
-            it->require(vertex_base_register) || it->require(0xc242) != 4)
+        // reduce() admits only three vertices. Ordered mixed reduction
+        // supplies the generic vertex budget, but this proof still accepts
+        // only unpredicated automatic draws, with no synchronization writes.
+        const auto events = CommandReducer{}.reduce_ordered(
+            {capture.commands.words,memory},capture.commands.address,DrawSupport::mixed);
+        const CommandEvent* it = nullptr;
+        for (const auto& event : events) {
+            const auto* draw = std::get_if<CommandEvent>(&event);
+            if (!draw || !draw->is_reduced_draw() || !draw->operands().automatic ||
+                draw->operands().predicated || draw->operands().instances != 1 ||
+                draw->operands().initiator != 2 || draw->first_vertex())
+                throw Error{"unsupported_draw",packet};
+            if (draw->offset == packet) it = draw;
+        }
+        if (!it || it->require(vertex_base_register) || it->require(0xc242) != 4)
             throw Error{"invalid_counter_draw",packet};
         const auto stages = it->require(0xa2d5);
         // Restrict the contiguous route to the nonlegacy passthrough
@@ -157,8 +169,30 @@ public:
 
     Request::Wave evaluate(const Capture& capture, unsigned first = 0) const {
         return resolve(capture,program.packet,&program,[&](const Program& p, const Request& request, VertexState state) {
-            const auto width = (p.stages & 0x00400000u) ? 32u : 64u;
-            return request.evaluate(state,draw,first,width,p.mode().bits,true);
+            return request.evaluate(state,draw,first,p.width(),p.mode().bits,true);
+        });
+    }
+
+    // Publish only after the entire draw succeeds. Retain one wave for
+    // inspection regardless of the number of vertices in the submission.
+    struct Evaluation {
+        unsigned waves;
+        Request::Wave last;
+    };
+
+    Evaluation evaluate_all(const Capture& capture) const {
+        return resolve(capture,program.packet,&program,[&](const Program& p, const Request& request, VertexState state) {
+            const auto width = p.width();
+            const auto current = request.checked_evaluation(state,draw,0,width,p.mode().bits,true);
+            size_t start = 0;
+            for (unsigned first = 0; first < current.vertices; first += width) {
+                auto wave = request.run_wave(current,first,width,start);
+                if (current.vertices-first <= width) {
+                    if (start != current.selected.size()) throw ps5::gpu::Error{"stale_counter_draw",first};
+                    return Evaluation{first/width+1,std::move(wave)};
+                }
+            }
+            throw ps5::gpu::Error{"invalid_counter_draw",program.packet};
         });
     }
 };
