@@ -11,6 +11,43 @@ import tempfile
 from test_shader_1660 import LOAD_WAIT, PARAM, POSITION, bfe, mov, program, sop
 
 
+def check_reciprocal(inspect):
+    op, flags = 0x7E0A54F9, 0x00260600
+    out = inspect([op, flags | 5, 0x7E100305])  # v5 = rcp(abs(v5)), then copy to v8
+    expr = re.search(r"uint r0 = (.*?);", out)
+    assert expr and expr[1] == "as_type<uint>(1.0f / abs(as_type<float>(id)))"
+    assert "uint r1 = r0;" in out
+
+    # Execute the emitted expression as host C++ against fixed IEEE-754 results.
+    code = """
+#include <bit>
+#include <cmath>
+using uint = unsigned;
+using std::abs;
+template<class T, class U> T as_type(U x) { return std::bit_cast<T>(x); }
+uint reciprocal(uint id) { return """ + expr[1] + """; }
+int main() {
+    return !(reciprocal(0x3e800000u) == 0x40800000u &&
+             reciprocal(0xbf000000u) == 0x40000000u &&
+             reciprocal(0u) == 0x7f800000u && reciprocal(0x80000000u) == 0x7f800000u &&
+             reciprocal(0x7f800000u) == 0u && reciprocal(0xff800000u) == 0u &&
+             std::isnan(as_type<float>(reciprocal(0xffc12345u))));
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "reciprocal"
+        compiler = ["xcrun", "--sdk", "macosx", "c++"] if sys.platform == "darwin" else ["c++"]
+        subprocess.run([*compiler, "-std=c++20", "-x", "c++", "-", "-o", exe],
+                       input=code, text=True, check=True)
+        subprocess.run([exe], check=True)
+
+    assert "abs(as_type<float>(inst))" in inspect([op, flags | 8])
+    inspect([op, flags | 30], reject="VRcpF32")
+    # Partial destination, output scaling, negate, missing ABS, reserved bits, SGPR.
+    for bit in (9, 14, 20, 21, 22, 23, 24):
+        inspect([op, (flags ^ (1 << bit)) | 8], users=(1,), reject="VRcpF32")
+
+
 def check_median(inspect):
     med = 0xD5570005  # Overwrite the source v5.
     def sources(a, b, c):
@@ -154,6 +191,7 @@ def main():
             return result
 
         check_indexed_xy(inspect)
+        check_reciprocal(inspect)
         check_median(inspect)
         check_multiply(inspect)
         getpc = 0xBE801F00
