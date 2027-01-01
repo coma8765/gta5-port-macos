@@ -227,7 +227,92 @@ static void synthesized_descriptors() {
     require(descriptor<4>(sampler.composed(40,true),{},{},{})[0] == 1);
 }
 
+// Model only the host decision. The translator must prove uniform VCC and
+// select the arm before issuing any of its loads.
+static void conditional_raw_load() {
+    auto unsupported = [](auto op) {
+        try { op(); }
+        catch (const ScalarMemory::DataflowError&) { return; }
+        throw std::runtime_error("accepted unproven predicate or pending read");
+    };
+    auto rejects = [](std::string_view reason, auto op) {
+        try { op(); }
+        catch (const Error& e) { require(e.reason == reason); return; }
+        throw std::runtime_error("accepted invalid conditional resource");
+    };
+    std::array<Word,6> users{0x1000,16u<<16,1,0x4dfac,0x2000,0};
+    std::array<Word,4> constants{};
+    const std::array<uint8_t,4> raw{7,8,9,10};
+    const Snapshot memory[]{
+        {0x1000,{reinterpret_cast<const uint8_t*>(constants.data()),sizeof(constants)}},
+        {0x2014,raw}};
+    const auto only_source = std::span(memory).first(1);
+    const auto no_pointer = std::span(users).first(4);
+    // Independent expected outcomes for +0, -0, subnormal, normal,
+    // infinity and both quiet and signaling NaNs.
+    for (auto [bits, active] : std::initializer_list<std::pair<Word,bool>>{
+            {0,true},{0x80000000,true},{1,false},{0x80000001,false},
+            {0x3f800000,false},{0xff800000,false},{0x7fc00000,false},{0xff800001,false}}) {
+        constants = {active ? 1u : 0u,0,bits,0};
+        ScalarMemory sm(8);
+        std::vector<Read> reads;
+        std::string args;
+        sm.load(reads,args,true,8,40,4,0);
+        sm.load(reads,args,true,8,50,1,8);
+        auto decide = [&]{ return sm.specialize_zero_f32(50,reads,no_pointer,only_source); };
+        unsupported(decide);
+        sm.wait();
+        rejects("missing_range",[&]{ sm.specialize_zero_f32(50,reads,no_pointer,{}); });
+        const Snapshot overlap[]{memory[0],memory[0]};
+        rejects("overlapping_snapshot",[&]{ sm.specialize_zero_f32(50,reads,no_pointer,overlap); });
+        unsupported([&]{ sm.specialize_zero_f32(50,std::span(reads).first(1),users,memory); });
+        require(!reads[1].expected_zero_f32.has_value());
+        const bool take = decide();
+        require(take == active && reads[1].slot == reads[0].slot);
+        auto malformed = reads;
+        malformed[1].bytes = 8;
+        rejects("invalid_scalar_predicate",[&]{ archive_graphics::bind(malformed,users,memory); });
+        constants[2] = active ? 1 : 0;
+        rejects("stale_scalar_predicate",decide);
+        constants[2] = bits;
+        sm.invalidate(50);
+        unsupported(decide);
+        const auto before = args;
+        if (take) {
+            sm.load(reads,args,false,12,52,1,20);
+            unsupported([&]{ sm.read(52); });
+            unsupported([&]{ sm.invalidate(52); });
+            sm.wait();
+            require(sm.read(52) == "b4[0]");
+            rejects("missing_range",[&]{ archive_graphics::bind(reads,users,only_source); });
+            rejects("invalid_scalar_descriptor_slot",[&]{ archive_graphics::bind(reads,no_pointer,memory); });
+            const Snapshot partial[]{memory[0],{0x2014,std::span(raw).first(3)}};
+            rejects("missing_range",[&]{ archive_graphics::bind(reads,users,partial); });
+            const auto result = archive_graphics::bind(reads,users,memory);
+            require(result.size() == 2 && result[1].slot == 4 &&
+                    result[1].data.data() == raw.data() && result[1].data.size() == 4);
+        } else {
+            require(args == before && reads.size() == 2);
+            unsupported([&]{ sm.read(52); });
+            const auto result = archive_graphics::bind(reads,no_pointer,only_source);
+            require(result.size() == 1 && result[0].slot == 0 && result[0].data.size() == 16);
+        }
+        users[4] = 3;
+        auto invalid = [&]{ return archive_graphics::bind(reads,users,only_source); };
+        if (active) rejects("invalid_scalar_pointer",invalid);
+        else require(invalid().size() == 1);
+        // Both directions must fail before inspecting the conditional pointer.
+        constants[2] = active ? 1 : 0;
+        rejects("stale_scalar_predicate",invalid);
+        users[4] = 0x2000;
+        unsupported([&]{ sm.specialize_zero_f32(40,reads,users,memory); });
+        unsupported([&]{ sm.specialize_zero_f32(8,reads,users,memory); });
+        if (active) unsupported([&]{ sm.specialize_zero_f32(52,reads,users,memory); });
+    }
+}
+
 int main() try {
+    conditional_raw_load();
     synthesized_descriptors();
     image_loads();
     indexed_loads();
