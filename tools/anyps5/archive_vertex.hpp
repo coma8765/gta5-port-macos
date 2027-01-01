@@ -398,9 +398,14 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 }
                 break;
             }
-            check(phase == body);
+            // POS0 already owns immutable VGPR expressions. With connectivity
+            // complete, independent scalar logic may feed later parameters.
+            // read/save still require retired inputs and a free destination.
+            const bool logic = i.op == SAndB32 || i.op == SOrB32;
+            check(phase == body || (logic && phase == position && primitive_done &&
+                                    guards.empty() && i.family == F::SOP2));
             std::string expr;
-            if (i.op == SAndB32 || i.op == SOrB32)
+            if (logic)
                 expr = read(a) + (i.op == SAndB32 ? " & " : " | ") + read(b);
             else
                 expr = read(a) + (i.op == SLshlB32 ? " << (" : " >> (") + read(b) + " & 31u)";

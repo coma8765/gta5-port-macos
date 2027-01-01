@@ -398,6 +398,48 @@ int main() try {
     constexpr Word save = 0xbe982414, restore = 0xbefe0418, execz = 0xbf880000;
     constexpr Word load = 0xf4240000 | (4u << 6) | 6u, offset = 0xfa000000;
     constexpr Word wait = 0xbf8cc07f, move = 0xbe860305, consume = 0x7e0a0206;
+    // Snapshot v9 in POS0, then replace it for PARAM0. Both VCC words
+    // are complete scalars here, including the aliased OR destination.
+    constexpr Word lo = 0x876a8385, hi = 0x876bff86, combine = 0x886a6a6b;
+    auto after_position = [&](const Code& body) {
+        auto words = code;
+        words.insert(words.end()-1,body.begin(),body.end());
+        return words;
+    };
+    auto params = after_position({lo,hi,0x80000004,combine,0x7e12026a,0x7e0e026b,
+                                  0xf8000203,0x00000709});
+    auto output = translate(params);
+    const auto begin = output.find("uint r6 = ");
+    unsigned x,y,z,w;
+    int end = 0;
+    if (begin == std::string::npos ||
+        std::sscanf(output.c_str()+begin,"uint r6 = %uu & %uu; uint r7 = %uu & %uu; "
+                    "uint r8 = r7 | r6;%n",&x,&y,&z,&w,&end) != 4 || !end ||
+        ((z & w) | (x & y)) != 5 || (z & w) != 4 || !output.contains("r9 = r8;") ||
+        !output.contains("r10 = r7;") ||
+        !output.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+        !output.contains("), float4(as_type<float>(r9), as_type<float>(r10), 0.0f, 0.0f)"))
+        throw std::runtime_error("post-position scalar routing mismatch");
+    for (Word op : {lo,combine}) {
+        auto first = code;
+        std::rotate(first.begin()+7,first.begin()+12,first.end()-1);
+        std::rotate(first.end()-6,first.end()-2,first.end()-1);
+        first.insert(first.begin()+9,{lo,hi,4});
+        (void)translate(first);
+        first.insert(first.begin()+21,op);
+        reject_at(first,21); // position first, connectivity still owed
+        auto flags = translate(guarded({lo,hi,4,op,0x85068182}));
+        if (!flags.contains("(r2 != 0u) ? 2u : 1u"))
+            throw std::runtime_error("scalar logic SCC mismatch");
+    }
+    reject_at(after_position({0x8f048281}),23); // shift
+    reject_at(after_position({lo,combine}),24); // missing high word
+    reject_at(after_position({hi,4,combine}),25); // missing low word
+    reject_at(after_position({0x7d840a83,lo,combine}),25); // lane mask has no scalar high word
+    reject_at(after_position({load,offset,0x87068304,wait}),25); // pending source
+    reject_at(after_position({load,offset,0x88048381,wait}),25); // pending destination
+    (void)translate(after_position({load,offset,lo,wait,0x88046a04}));
+    reject_at(after_position({load,offset,lo}),27); // independent logic cannot retire a load
     // Overwrite v5 after reading its old value. Evaluate the emitted operands
     // on the host against fixed results, including wrap and masked counts.
     constexpr Word add_shift = 0xd7470005, rhs = 261u << 9;
