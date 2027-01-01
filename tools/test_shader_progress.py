@@ -267,6 +267,42 @@ def fixtures(probe, tmp):
         check_marker(name, prefix + body,
                      dict(status='blocked', reason='unsupported_operation', word=len(prefix)))
 
+    # Two complete twelve-word user banks share one SH table. Only this
+    # pair requires a partial flush immediately before the cache event.
+    first = [0xc00c7600, 0x240] + list(range(12))
+    second = [0xc00c7600, 0x240] + list(range(12, 24))
+    pair = table + first + grid + second + grid
+    partial = [0xc0004600, 0x407]
+    both = push + partial + flush + pop
+    check_marker('pair', pair + both, dict(status='reduced', draws=0))
+    check_marker('pair-draw', pair + both + draw, dict(status='reduced', draws=1))
+    check_marker('pair-missing', pair + both, dict(status='blocked', reason='missing_range', word=0), [])
+    check_marker('pair-truncated', pair + both[:-1],
+                 dict(status='blocked', reason='truncated_packet', word=58))
+    check_marker('bare-partial', partial, dict(status='blocked', reason='unsupported_sync', word=0))
+    for name, prefix, body in [
+            ('one', table + first + grid, both),
+            ('short-first', launch + second + grid, both),
+            ('short-second', table + first + grid + bank + grid, both),
+            ('wrong-bank', table + first + grid + [second[0], 0x241] + second[2:] + grid, both),
+            ('no-table', pair[len(table):], both),
+            ('rebind', table + first + grid + table + second + grid, both),
+            ('first-flags', table + first + grid[:-1] + [0x61] + second + grid, both),
+            ('second-flags', pair[:-1] + [0x61], both),
+            ('single', launch, both),
+            ('missing-partial', pair, marked),
+            ('reversed', pair, push + event + partial + flush[2:] + pop),
+            ('extra', pair, push + partial + partial + flush + pop),
+            ('padding', pair, push[:-1] + [0x100] + partial + flush + pop),
+            ('unclosed', pair, push + partial + flush)]:
+        check_marker('pair-' + name, prefix + body,
+                     dict(status='blocked', reason='unsupported_operation', word=len(prefix)))
+    for index in (0, *range(3, len(both))):
+        changed = both.copy()
+        changed[index] ^= 1
+        check_marker('pair-' + str(index), pair + changed,
+                     dict(status='blocked', reason='unsupported_operation', word=43))
+
     # Use a live-origin fixture only to exercise the indexed planner. The
     # shader registration alone cannot establish the program at either draw.
     wait = [0xc0021018, 1, 0, 0]
