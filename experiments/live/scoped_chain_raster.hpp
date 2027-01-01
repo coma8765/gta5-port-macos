@@ -45,8 +45,8 @@ inline void raster_chain_blended(const ScopedChainTriangle& triangle, gpu::Tiled
     for (float a : opacity)
         if (!(a >= 0 && a <= 1)) throw std::runtime_error("unsupported_scoped_effect_raster");
     const TriangleCoverage coverage(triangle,surface);
-    if (coverage.degenerate()) return;
-    for (uint32_t y=0; y<surface.height; ++y) {
+    const auto bounds = coverage.bounds();
+    for (uint32_t y=bounds.top; y<bounds.bottom; ++y) {
         const auto row = coverage.scan(y);
         for (uint32_t x=row.left; x<row.right; ++x) {
             const auto w = coverage.weights(x,y);
