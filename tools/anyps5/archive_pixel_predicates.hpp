@@ -32,9 +32,18 @@ struct PixelPredicates {
         std::array<unsigned,256> packed_before;
         std::bitset<108> written;
         bool alternate{};
+        unsigned restore_pc{};
     };
     std::vector<Region> regions;
     bool guarded() const { return !regions.empty(); }
+    std::string active_lanes() const {
+        std::string result;
+        for (const auto& r : regions) {
+            if (!result.empty()) result += " && ";
+            result += regions.size() == 1 ? r.condition : "(" + r.condition + ")";
+        }
+        return result;
+    }
     bool narrowed() const {
         for (const auto& r : regions)
             if (r.restore != none && r.condition != "true") return true;

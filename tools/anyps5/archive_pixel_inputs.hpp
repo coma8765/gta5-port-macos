@@ -12,6 +12,7 @@ namespace archive_graphics {
 struct PixelInputs : VectorMemory {
     std::array<std::string,256> regs{};
     std::array<unsigned,256> partial{};
+    std::array<unsigned,256> partial_region{};
     std::array<unsigned,256> packed{}; // reaching 16-bit conversion, cleared by every other write
     unsigned smooth_inputs{};
     unsigned center = 256, allocated{};
@@ -53,7 +54,7 @@ struct PixelInputs : VectorMemory {
         regs[r] = std::move(value);
     }
 
-    void interpolate(const ShaderRecompiler::RdnaInstruction& i, PixelStage& out, auto require) {
+    void interpolate(const ShaderRecompiler::RdnaInstruction& i, PixelStage& out, unsigned region, auto require) {
         using namespace ShaderRecompiler;
         const auto reg = i.destination.reg, attr = i.source1.value, lane = i.source2.value;
         const auto id = 1 + 4*attr + lane;
@@ -71,9 +72,12 @@ struct PixelInputs : VectorMemory {
             require(i.source0.reg == center && regs[center].empty() && !partial[center] &&
                     reg != center+1 && !partial[reg]);
             partial[reg] = id;
+            partial_region[reg] = region;
             return;
         } else {
             require(i.source0.reg == center+1 && regs[center+1].empty() && !partial[center+1] && partial[reg] == id);
+            // P1 and P2 must execute under the very same guard.
+            require(partial_region[reg] == region);
             partial[reg] = 0;
         }
         out.varyings[attr] |= 1u << lane;
@@ -127,7 +131,7 @@ struct PixelInputs : VectorMemory {
         const auto mask = i.imageDmask, dst = i.destination.reg;
         if (i.imageDimension == RdnaImageDimension::Dim2DArray)
             unsupported(i,"unsupported array or cube sampling");
-        if (!active.empty()) require(sample_offset);
+        if (!active.empty()) require(!gathering && (lz || lod || wqm));
         if ((sample_offset && (volume || !lz)) || (!offset && (i.imageSampleFlags & RdnaImageSampleFlagOffset)))
             unsupported(i,"unsupported offset sample mode");
         if (!gathering && !lz && !lod && !wqm) unsupported(i,"implicit derivatives require whole-quad mode");
@@ -165,8 +169,9 @@ struct PixelInputs : VectorMemory {
         } else {
             const std::string level = lod ? ", level(as_type<float>(" + arg(2+volume) + "))" :
                                       lz ? ", level(0.0f)" : "";
-            body += "    float4 " + value + " = image" + suffix + ".sample(state" + suffix +
-                    ", " + coords + level + ");\n";
+            auto read = "image" + suffix + ".sample(state" + suffix + ", " + coords + level + ")";
+            if (!active.empty()) read = "(" + active + ") ? " + read + " : float4(0.0f)";
+            body += "    float4 " + value + " = " + read + ";\n";
         }
         issue(Kind::sample,require);
         texel(dst,gathering ? 15u : mask,value,[&](unsigned r, auto x){ put(r,std::move(x),require); });

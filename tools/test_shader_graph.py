@@ -82,6 +82,44 @@ def run(probe):
     pixel('nested-lgkm-conditional', read + nested[:-1] + [LOAD_WAIT, 0x7E000204], 'SWaitcnt')
     pixel('nested-skipped', coords + sample + [0xBF068180, *nested[1:], 0x7E000308], 'VMovB32')
 
+    # EXECZ may target the first common scalar instruction. An actual
+    # lane-dependent scalar load on the taken path is still unresolved.
+    varying = compare(0xC2, 128, 2)
+    suffix = [*read, mov(22, 128), restore(12), LOAD_WAIT, 0x7E000204]
+    for mask in (VCC, 128, 126):
+        pixel('common', [varying, save(12, mask), 0xBF880001, 0x7E000281, *suffix],
+              contains=['b0[0]'])
+    arm = [0x7E000280, varying, save(12, VCC)]
+    pixel('pending-arm', [*arm, 0xBF880002, *read, *suffix], 'SLoadDwordx4')
+    pixel('no-restore', [*arm, 0xBF880001, 0x7E000281, *read], 'SCbranchExecz')
+    pixel('bad-pair', [*arm, 0xBF880001, 0x7E000281, *read, restore(14)], 'SCbranchExecz')
+    pixel('middle', [*arm, 0xBF880001, *read, restore(12)], 'SCbranchExecz')
+    pixel('damage', [*arm, 0xBF880001, 0x7E000281, mov(13, 129), *suffix], 'SCbranchExecz')
+    pixel('nested-common', [*arm, save(14, VCC), 0xBF880001, 0x7E000281,
+                            mov(22, 129), restore(14), restore(12)])
+    primitive_arm = [compare(0xC2, 128, 5), save(24, VCC), 0xBF880001, 0x7E0A0308]
+    vertex('vertex-common', [*primitive_arm, *load[:2], restore(24), LOAD_WAIT, 0x7E0A020C],
+           contains=['b0[0]', '? r'])
+    vertex('vertex-common-damage', [*primitive_arm, mov(25, 129), restore(24)], 'SCbranchExecz')
+    vertex('vertex-common-mismatch', [*primitive_arm, *load[:2], restore(26)], 'SCbranchExecz')
+    vertex('vertex-common-early', [*primitive_arm, *load[:2], restore(24), 0x7E0A020C], 'VMovB32')
+    # The mask controls the actual texture access as well as the final
+    # destination. Interpolation halves must have the same region identity.
+    initial = [*coords, 0x7E100280, 0x7E120280, *arm]
+    pixel('explicit-sample', [*initial, 0xBF880003, *sample, vm, restore(12), 0x7E000308],
+          contains=['? image0.sample(', 'level(0.0f)', 'join'])
+    pixel('nested-load', [*initial, save(14, VCC), *image, vm, restore(14), restore(12), 0x7E000309],
+          contains=['&& (p', '&& all(', 'join'])
+    pixel('skipped-sample', [*coords, save(12, 128), 0xBF880002, *sample, restore(12), 0x7E000280],
+          absent=['texture2d'])
+    pixel('undrained', [*initial, *image, restore(12), vm], 'SWaitcnt')
+    pixel('unresolved-image', [mov(1, 129), *initial, *sample, vm, restore(12)], 'ImageSample')
+    pixel('divergent-derivatives', [0xBE98047E, 0xBEFE0A7E, *initial, 0xF0800108, sample[1],
+          vm, restore(12), restore(24)], 'ImageSample')
+    pixel('guarded-pair', [0xBEFC0300, *arm[1:], 0xC8140500, 0xC8150501, restore(12), 0x7E000280],
+          contains=['attr1'])
+    pixel('split-pair', [0xBEFC0300, *arm[1:], 0xC8140500, restore(12), 0xC8150501], 'VInterpP2F32')
+
     # Shared image binding with three coordinates, including NSA padding.
     xyz_regs = [0x7E080280, 0x7E0A0281, 0x7E0C0281]
     check(probe, 'volume', [*xyz_regs, 0xF0000510, 4, vm, 0xF800180F, 0x01000100, 0xBF810000],

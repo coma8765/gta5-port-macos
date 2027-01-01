@@ -88,7 +88,8 @@ struct VectorMemory : ReadQueue {
     }
 
     void image_load(const ShaderRecompiler::RdnaInstruction& i, MetalStage& out,
-                    std::string& body, ScalarMemory& sm, auto get, auto put, auto require) {
+                    std::string& body, ScalarMemory& sm, auto get, auto put, auto require,
+                    const std::string& active = {}) {
         using namespace ShaderRecompiler;
         if (i.imageDimension == RdnaImageDimension::Dim2DMsaa)
             unsupported(i,"unsupported multisample image load");
@@ -107,7 +108,8 @@ struct VectorMemory : ReadQueue {
         const auto z = volume ? ", " + get(address(i,2,dims,require)) : "";
         const auto depth = volume ? ", " + image + ".get_depth()" : "";
         body += "    " + type + " " + xy + " = " + type + "(" + x + ", " + y + z + ");\n";
-        body += "    float4 " + value + " = all(" + xy + " < " + type + "(" + image +
+        const auto enabled = active.empty() ? "" : "(" + active + ") && ";
+        body += "    float4 " + value + " = " + enabled + "all(" + xy + " < " + type + "(" + image +
                 ".get_width(), " + image + ".get_height()" + depth + ")) ? " + image + ".read(" + xy +
                 ", 0u) : float4(0.0f);\n";
         issue(Kind::image,require);

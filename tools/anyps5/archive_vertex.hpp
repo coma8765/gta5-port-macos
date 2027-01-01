@@ -1,6 +1,7 @@
 #pragma once
 #include "archive_vector_memory.hpp"
 #include "archive_sdwa.hpp"
+#include "archive_exec_suffix.hpp"
 #include "archive_alu.hpp"
 #include <array>
 #include <cstdint>
@@ -64,6 +65,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         std::string condition;
         unsigned target, restore;
         decltype(vgpr) before;
+        unsigned restore_pc{};
     };
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
@@ -76,6 +78,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     std::string fields, attributes;
     unsigned serial = 0, pc = 0;
     unsigned opcode = 0;
+    unsigned joined_restore = 0;
     auto check = [&](bool ok, std::source_location at = std::source_location::current()) {
         if (!ok) throw LoweringError("unsupported vertex dataflow at byte " + std::to_string(pc) +
                                     " (RDNA op " + std::to_string(opcode) + ")", at);
@@ -194,6 +197,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const bool pair_out = i.op == VMadU64U32 || i.op == VAddcU32;
             check(!(i.rawWords[0] & (pair_out ? 0x8000u : 0xff00u)) &&
                   !(i.rawWords[1] & (mad ? 0x18000000u : 0xf8000000u)));
+        }
+        if (joined_restore && pc == joined_restore) {
+            joined_restore = 0;
+            pc += 4;
+            continue;
+        }
+        if (!guards.empty() && guards.back().target == pc && guards.back().restore_pc) {
+            joined_restore = guards.back().restore_pc;
+            join();
         }
         // Predicated VGPR writes have no effects on inactive lanes. In
         // particular, do not speculate scalar memory across an EXECZ skip.
@@ -487,8 +499,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         case SCbranchExecz: {
             check(!guards.empty() && !guards.back().target);
             forward(i.branchTarget);
-            const auto* target = FindInstructionAtProgramCounter(program,i.branchTarget);
-            check(target->rawWords[0] == (0xbefe0400u | guards.back().restore));
+            check(guards.back().restore != no_restore);
+            const auto end = exec_restore_pc(program,i.branchTarget,guards.back().restore,check);
+            if (end != i.branchTarget) {
+                for (const auto& g : guards) check(!g.target || end < g.target);
+                guards.back().restore_pc = end;
+            }
             guards.back().target = i.branchTarget;
             break;
         }
