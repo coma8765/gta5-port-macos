@@ -299,8 +299,8 @@ void test_chain_rectangles() {
         0xc8090001,0xc80d0101,0xc8110201,0xc8150301,
         0x10040508,0x10060709,0x1008090a,0x100a0b0b,
         0x5e000702,0x5e020b04,0xf8001c0f,0x100,0xbf810000};
-    const auto surface=gpu::rgba_tiles(0x800000,8,4);
-    const std::array<W,8> descriptor{0x9000,0x03800000,32|(2<<14),0x91b00fac,0,0x700000,0,0};
+    auto surface=gpu::rgba_tiles(0x800000,8,4);
+    std::array<W,8> descriptor{0x9000,0x03800000,32|(2<<14),0x91b00fac,0,0x700000,0,0};
     const auto image=gpu::tiled_image_geometry(descriptor);
     std::map<W,W> cx{{0x1b3,2},{0x1b4,2},{0x1c2,1},{0x204,0x80000},
                      {0x205,0x1000248},{0x1e0,0x20010001}};
@@ -320,9 +320,9 @@ void test_chain_rectangles() {
     unsigned samples=0,writes=0;
     auto input=[&](uint64_t at,size_t n) -> std::span<const uint8_t> {
         scratch.assign(n,255);
-        if (at==image.address) {
-            check(n==image.size);
+        if (at>=0x800000) {
             ++samples;
+            check(at==image.address && n==image.size);
         } else if (at==0x30000) {
             check(n==sizeof(descriptor));
             std::memcpy(scratch.data(),descriptor.data(),n);
@@ -334,10 +334,11 @@ void test_chain_rectangles() {
         }
         return scratch;
     };
+    ScopedChainState sources;
     auto execute=[&] {
         stage_chain_effect(cx,draw,std::bit_cast<std::array<uint8_t,sizeof(vs)>>(vs),
             std::bit_cast<std::array<uint8_t,sizeof(ps)>>(ps),input,surface,
-            [&](bool){++writes;return std::span(pixels);},nullptr);
+            [&](bool){++writes;return std::span(pixels);},nullptr,sources);
     };
     draw.vertex[2]=6;
     try { execute(); throw std::logic_error("short_vertex_buffer_accepted"); }
@@ -361,6 +362,58 @@ void test_chain_rectangles() {
     catch (const std::runtime_error& e) {
         check(e.what()==std::string_view("unsupported_scoped_chain_effect") && writes==4 && samples==2);
     }
+
+    // A DCC descriptor can only borrow the matching expanded attachment.
+    cx[0x1b3]=2;
+    samples=writes=0;
+    constexpr uint64_t keys=0xa03000;
+    descriptor[6]=0x6b0000 | (W(keys>>8)<<24);
+    descriptor[7]=W(keys>>16);
+    try { gpu::tiled_image_geometry(descriptor); throw std::logic_error("accepted_standalone_dcc"); }
+    catch (const gpu::Error& e) { check(std::string_view(e.reason)=="unsupported_tiled_image"); }
+    auto reject=[&] {
+        try { execute(); throw std::logic_error("accepted_invalid_chain_texture"); }
+        catch (const gpu::Error&) {}
+        catch (const std::runtime_error&) {}
+        check(!samples && !writes && pixels==expected);
+    };
+    reject(); // Missing producer.
+    auto& prior=sources.images[image.address];
+    prior.surface=image;
+    prior.dcc_keys=keys;
+    prior.pixels.resize(image.size-1);
+    reject();
+    prior.pixels.resize(image.size);
+    prior.dcc_keys=0;
+    reject(); // An uncompressed attachment is not a DCC producer.
+    prior.dcc_keys=keys;
+    for (auto [word,bit] : std::array<std::pair<W,W>,4>{{
+            {0,0x200}, {6,0x10000000}, {6,0x10000}, {2,1}}}) {
+        // Wrong color, wrong metadata, bad DCC flags, different width with identical padding.
+        descriptor[word]^=bit;
+        reject();
+        descriptor[word]^=bit;
+    }
+    const auto target=surface.address;
+    surface.address=image.address;
+    reject();
+    surface.address=keys & ~uint64_t{65535};
+    reject(); // Feedback through the metadata plane.
+    surface.address=target;
+    try { sources.read(target,image.address,image.size,input); throw std::logic_error("accepted_raw_dcc"); }
+    catch (const std::runtime_error& e) { check(std::string_view(e.what())=="scoped_chain_input_alias"); }
+
+    // UV zero wraps to four corners, including the second 128-pixel tile.
+    const std::array<uint8_t,4> texel{64,128,192,255};
+    for (W y : {0u,image.height-1}) for (W x : {0u,image.width-1})
+        std::ranges::copy(texel,prior.pixels.begin()+gpu::guest_surface_offset(image,x,y));
+    std::ranges::fill(pixels,0xa5);
+    execute();
+    for (W y=0;y<4;++y) for (W x=0;x<8;++x) {
+        const auto channel=x<4 ? 0 : 1;
+        expected[gpu::guest_surface_offset(surface,x,y)+channel]=texel[channel];
+    }
+    check(!samples && writes==2 && pixels==expected);
 }
 
 void test_chain_forwarding() {
