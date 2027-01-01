@@ -2,6 +2,7 @@
 #include "gpu/image_view.hpp"
 #include "archive_sample_view_test.hpp"
 #include <array>
+#include <bit>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -11,6 +12,18 @@ using namespace ps5::gpu;
 
 static void require(bool ok) {
     if (!ok) throw std::runtime_error("unexpected scalar binding");
+}
+
+static void unsupported(auto op) {
+    try { op(); }
+    catch (const ScalarMemory::DataflowError&) { return; }
+    throw std::runtime_error("accepted unproven predicate or pending read");
+}
+
+static void rejects(std::string_view reason, auto op) {
+    try { op(); }
+    catch (const Error& e) { require(e.reason == reason); return; }
+    throw std::runtime_error("accepted invalid conditional resource");
 }
 
 // Trace a pointer table -> nested table -> float4 V# -> two words.
@@ -230,16 +243,6 @@ static void synthesized_descriptors() {
 // Model only the host decision. The translator must prove uniform VCC and
 // select the arm before issuing any of its loads.
 static void conditional_raw_load() {
-    auto unsupported = [](auto op) {
-        try { op(); }
-        catch (const ScalarMemory::DataflowError&) { return; }
-        throw std::runtime_error("accepted unproven predicate or pending read");
-    };
-    auto rejects = [](std::string_view reason, auto op) {
-        try { op(); }
-        catch (const Error& e) { require(e.reason == reason); return; }
-        throw std::runtime_error("accepted invalid conditional resource");
-    };
     std::array<Word,6> users{0x1000,16u<<16,1,0x4dfac,0x2000,0};
     std::array<Word,4> constants{};
     const std::array<uint8_t,4> raw{7,8,9,10};
@@ -311,7 +314,131 @@ static void conditional_raw_load() {
     }
 }
 
+// Model VCCZ fallthrough with a nonempty EXEC. No branch outcome is
+// inferred from the shader alone. Compare against host IEEE operations.
+static void predicate_words() {
+    using enum ScalarCompare;
+    for (auto op : {zero_neq_src,src_gt_zero}) {
+        const bool wide = op == zero_neq_src;
+        for (bool indirect : {false,true}) {
+            if (wide && !indirect) continue;
+            for (Word bits : {0u,0x80000000u,1u,0x80000001u,0x007fffffu,0x3f800000u,
+                              0xbf800000u,0x7f800000u,0xff800000u,0x7fc00000u,0xff800001u}) {
+                const float x = std::bit_cast<float>(bits);
+                const bool expected = wide ? 0.0f != x : x > 0.0f;
+                const Word opposite = expected ? 0u : 0x3f800000u;
+                const Word descriptor[]{0x2000,16u<<16,2,0x4dfac};
+                const Word pointer[]{0x1000,0};
+                const auto users = indirect ? std::span<const Word>(pointer) :
+                                              std::span<const Word>(descriptor);
+                Word data[]{opposite,opposite,opposite,opposite,opposite,opposite,opposite,opposite};
+                const unsigned selected = wide ? 7 : 1;
+                data[selected] = bits;
+                const Snapshot memory[]{
+                    {0x2000,{reinterpret_cast<const uint8_t*>(data),sizeof(data)}},
+                    {0x1010,{reinterpret_cast<const uint8_t*>(descriptor),sizeof(descriptor)}}};
+                ScalarMemory sm(0);
+                std::vector<Read> reads;
+                std::string args;
+                const unsigned base = indirect ? 32 : 0;
+                if (indirect) {
+                    sm.load(reads,args,false,0,base,4,16);
+                    unsupported([&]{ sm.load(reads,args,true,base,40,1,4); });
+                    sm.wait();
+                }
+                // Reuse an exact indirect slot or a larger direct prefix.
+                const unsigned count = wide ? 4 : 1;
+                const unsigned offset = wide ? 16 : 4;
+                sm.load(reads,args,true,base,48,indirect ? count : 8,indirect ? offset : 0);
+                sm.load(reads,args,true,base,40,count,offset);
+                const unsigned reg = wide ? 43 : 40;
+                auto decide = [&]{ return sm.specialize_compare_f32(op,reg,reads,users,memory); };
+                unsupported(decide);
+                sm.wait();
+                if (wide) unsupported([&]{ sm.specialize_compare_f32(op,42,reads,users,memory); });
+                unsupported([&]{ sm.specialize_compare_f32(wide ? src_gt_zero : zero_neq_src,
+                                                            reg,reads,users,memory); });
+                require(!reads.back().predicate && reads.back().slot == reads[reads.size()-2].slot);
+                require(decide() == expected);
+                sm.invalidate(reg);
+                unsupported(decide);
+                if (indirect) sm.invalidate(base);
+                // Neither the conditional pointer nor its range is supplied.
+                if (expected) sm.load(reads,args,false,8,52,4,32);
+                auto bind_now = [&]{ return archive_graphics::bind(reads,users,memory); };
+                if (expected) rejects("invalid_scalar_descriptor_slot",bind_now);
+                else require(bind_now().size() == (indirect ? 2 : 1));
+                data[selected] = opposite;
+                rejects("stale_scalar_predicate",bind_now);
+            }
+        }
+    }
+}
+
+static void predicate_evidence() {
+    using enum ScalarCompare;
+    ScalarMemory sm(0);
+    std::vector<Read> reads;
+    std::string args;
+    const Word users[]{0x1000,0,0x3000,0};
+    Word descriptor[]{0x2000,16u<<16,2,0x4dfac};
+    Word data[]{0,0,0,1};
+    const Snapshot memory[]{
+        {0x1000,{reinterpret_cast<const uint8_t*>(descriptor),sizeof(descriptor)}},
+        {0x2010,{reinterpret_cast<const uint8_t*>(data),sizeof(data)}},
+        {0x3000,{reinterpret_cast<const uint8_t*>(data),sizeof(data)}}};
+    sm.load(reads,args,false,0,32,4,0);
+    sm.wait();
+    unsupported([&]{ sm.specialize_compare_f32(zero_neq_src,35,reads,users,memory); });
+    sm.load(reads,args,true,32,40,4,16);
+    sm.wait();
+    auto decide = [&](std::span<const Snapshot> snapshots) {
+        return sm.specialize_compare_f32(zero_neq_src,43,reads,users,snapshots);
+    };
+    rejects("missing_range",[&]{ decide(std::span(memory).subspan(1)); });
+    const Snapshot overlap[]{memory[0],memory[1],{0x201c,memory[1].data.last(4)}};
+    rejects("overlapping_snapshot",[&]{ decide(overlap); });
+    descriptor[2] = 1;
+    rejects("buffer_bounds",[&]{ decide(memory); });
+    descriptor[2] = 2;
+    require(!reads.back().predicate && decide(memory));
+    auto bind_now = [&]{ return archive_graphics::bind(reads,users,memory); };
+    reads[1].soffset = {{{ScalarOffset::literal,0}}};
+    rejects("invalid_scalar_predicate",bind_now);
+    reads[1].soffset = {};
+    reads[0].soffset = {{{ScalarOffset::literal,0}}};
+    rejects("invalid_scalar_predicate",bind_now);
+    reads[0].soffset = {};
+    reads[1].predicate->word = UINT32_MAX;
+    rejects("invalid_scalar_predicate",bind_now);
+    reads[1].predicate->word = 3;
+    reads[1].parent = 1;
+    rejects("invalid_scalar_predicate",bind_now);
+    reads[1].parent = 0;
+    reads[1].parent_word = UINT32_MAX;
+    rejects("invalid_scalar_predicate",bind_now);
+    reads[1].parent_word = 0;
+    reads[1].offset = UINT32_MAX-3;
+    rejects("scalar_offset_overflow",bind_now);
+    reads[1].offset = 16;
+    sm.load(reads,args,false,2,52,4,0);
+    require(bind_now().size() == 3);
+    const auto partial = std::span(memory).first(2);
+    rejects("missing_range",[&]{ archive_graphics::bind(reads,users,partial); });
+    descriptor[3] ^= 1;
+    rejects("unsupported_buffer_control",bind_now);
+    descriptor[3] ^= 1;
+    descriptor[0] = 0x4000;
+    rejects("missing_range",bind_now);
+    descriptor[0] = 0x2000;
+    data[3] = 0;
+    rejects("stale_scalar_predicate",[&]{ decide(partial); });
+    rejects("stale_scalar_predicate",[&]{ archive_graphics::bind(reads,users,partial); });
+}
+
 int main() try {
+    predicate_words();
+    predicate_evidence();
     conditional_raw_load();
     synthesized_descriptors();
     image_loads();

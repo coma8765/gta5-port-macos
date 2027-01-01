@@ -22,6 +22,15 @@ struct LoweringError final : std::runtime_error {
         : std::runtime_error(message), site(at) {}
 };
 
+// The translator proves the operand order, lack of modifiers and uniform
+// execution. The saved result is the comparison itself, before branch polarity.
+enum class ScalarCompare { zero_neq_src, src_gt_zero };
+struct ScalarPredicate {
+    ScalarCompare op;
+    unsigned word;
+    bool expected;
+};
+
 // Offset and width are bytes. The root is a stage user-data register index.
 // A child reads its pointer (raw S_LOAD) or V# (S_BUFFER_LOAD) from an
 // earlier load, preserving the definition even after register reuse.
@@ -35,6 +44,7 @@ struct Read {
     // If a uniform branch was specialized, recheck its outcome on every
     // bind, including when the skipped arm contributed no requests.
     std::optional<bool> expected_zero_f32{};
+    std::optional<ScalarPredicate> predicate{};
     bool prefix() const { return !raw && parent < 0 && !soffset; }
     bool zero_f32_source() const { return prefix() && bytes == 4; }
 };
@@ -42,6 +52,28 @@ struct Read {
 // Fallthrough of V_CMP_NEQ_F32 0, src followed by S_CBRANCH_VCCNZ.
 // Match rdna_compare condition 13 even for subnormals and unordered inputs.
 inline bool scalar_zero_f32(uint32_t bits) { return (bits & 0x7fffffffu) == 0; }
+
+// Only the observed immediate forms: one direct word or a V# supplied
+// by an earlier raw x4. bind() validates the pointer, descriptor and ranges.
+inline bool predicate_source(const Read& r, std::span<const Read> prior,
+                             ScalarCompare op, unsigned word) {
+    if (r.raw || r.soffset || r.parent_word || word >= r.bytes/4) return false;
+    if (r.parent == -1)
+        return op == ScalarCompare::src_gt_zero && r.bytes == 4;
+    if (unsigned(r.parent) >= prior.size()) return false;
+    const auto& parent = prior[r.parent];
+    if (!parent.raw || parent.parent != -1 || parent.soffset || parent.bytes != 16 ||
+        parent.sgpr != r.sgpr) return false;
+    return (op == ScalarCompare::zero_neq_src && r.bytes == 16 && word == 3) ||
+           (op == ScalarCompare::src_gt_zero && r.bytes == 4);
+}
+
+inline bool compare_scalar_f32(ScalarCompare op, uint32_t bits) {
+    // Positive subnormals through +infinity, excluding NaNs and both zeros.
+    if (op == ScalarCompare::src_gt_zero) return bits > 0 && bits <= 0x7f800000u;
+    if (op == ScalarCompare::zero_neq_src) return !scalar_zero_f32(bits);
+    throw ps5::gpu::Error{"invalid_scalar_predicate",0};
+}
 struct Bound { unsigned slot; std::span<const uint8_t> data; };
 
 struct DescriptorRef {
@@ -232,6 +264,9 @@ public:
     bool specialize_zero_f32(unsigned reg, std::span<Read> reads,
                              std::span<const uint32_t> users,
                              std::span<const ps5::gpu::Snapshot> memory) const;
+    bool specialize_compare_f32(ScalarCompare op, unsigned reg, std::span<Read> reads,
+                                std::span<const uint32_t> users,
+                                std::span<const ps5::gpu::Snapshot> memory) const;
 
     void load(std::vector<Read>& reads, std::string& args, bool buffer, unsigned base,
               unsigned dst, unsigned count, unsigned offset, unsigned soffset = 125) {
@@ -300,13 +335,17 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
     std::array<Range,31> slots{};
     std::vector<std::span<const uint8_t>> resolved;
     for (const auto& r : reads) {
-        const auto& [slot, displacement, bytes, raw, parent, word, output, dynamic, expected] = r;
+        const auto& [slot, displacement, bytes, raw, parent, word, output, dynamic, expected, pred] = r;
+        if (pred && !predicate_source(r,reads.first(resolved.size()),pred->op,pred->word))
+            throw Error{"invalid_scalar_predicate",slot};
         unsigned offset = displacement;
         if (dynamic) {
             const int64_t sum = int64_t(dynamic.resolve(user_data,resolved)) + int32_t(displacement);
             if (sum < 0 || sum + bytes > int64_t(UINT32_MAX) + 1)
                 throw Error{"scalar_offset_overflow",slot,0,bytes,"resource"};
             offset = unsigned(sum);
+        } else if (Address(offset)+bytes > Address(UINT32_MAX)+1) {
+            throw Error{"scalar_offset_overflow",slot,0,bytes,"resource"};
         }
         const unsigned width = raw ? 2 : 4;
         if (output >= slots.size() || parent < -1 || slot % 2 || slot >= 32)
@@ -348,6 +387,12 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
             throw Error{"scalar_slot_conflict", output, start, length, "resource"};
         range = {start, std::max(range.bytes,length)};
         resolved.push_back(resource_range(base+offset,bytes,memory));
+        if (pred) {
+            Word bits;
+            std::memcpy(&bits,resolved.back().data()+pred->word*4,sizeof(bits));
+            if (compare_scalar_f32(pred->op,bits) != pred->expected)
+                throw Error{"stale_scalar_predicate",slot};
+        }
         if (expected) {
             if (!r.zero_f32_source()) throw Error{"invalid_scalar_predicate",slot};
             Word bits;
@@ -376,6 +421,22 @@ inline uint32_t resolve_word(const ScalarOffset& expr, std::span<const Read> rea
         sources.push_back(b->data.subspan(start,read.bytes));
     }
     return expr.resolve(user,sources);
+}
+
+inline bool ScalarMemory::specialize_compare_f32(ScalarCompare op, unsigned reg,
+        std::span<Read> reads, std::span<const uint32_t> users,
+        std::span<const ps5::gpu::Snapshot> memory) const {
+    check(reg < general && !regs[reg].pending);
+    const auto& src = regs[reg];
+    check(src.load >= 0 && unsigned(src.load) < reads.size());
+    auto& request = reads[src.load];
+    check(predicate_source(request,reads.first(src.load),op,src.word));
+    // Bind only through the defining request, before adding the selected arm.
+    const auto prior = reads.first(src.load+1);
+    const auto buffers = archive_graphics::bind(prior,users,memory);
+    const bool result = compare_scalar_f32(op,resolve_word(value(reg),prior,buffers,users));
+    request.predicate = ScalarPredicate{op,src.word,result};
+    return result;
 }
 
 inline bool ScalarMemory::specialize_zero_f32(unsigned reg, std::span<Read> reads,
