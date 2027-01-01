@@ -551,7 +551,43 @@ int main() try {
     reject(negated,14,5u ^ 30u); // undefined accumulator
     reject(negated,15,5u ^ 30u); // undefined first input
     reject(negated,15,(8u ^ 30u) << 9);
-    reject(guarded({0xbe940381,mac5,20u | (264u << 9) | (1u << 29)}),16,0); // defined SGPR
+    constexpr Word scalar_mac = 20u | (264u << 9) | (1u << 29);
+    // Match the emitted two operations, then evaluate with independent binary32 results.
+    struct MacCase { Word scalar, input, acc, expected; };
+    for (MacCase t : {MacCase{0x3f800001,0x3f7ffffe,0x3f800000,0},
+                      {0,0x3f800000,0x80000000,0x80000000},
+                      {0x80000000,0x3f800000,0x80000000,0},
+                      {0x7f800000,0x40000000,0,0xff800000},
+                      {0x7f800000,0,0,0x7fc00000}, {0x7fc01234,0,0,0x7fc00000}}) {
+        const auto text = translate(guarded({0xbe9403ff,t.scalar,mac5,scalar_mac}));
+        const auto pos = text.find("float p0 = ");
+        unsigned bits;
+        int end = 0;
+        if (pos == std::string::npos || !text.contains("#pragma clang fp contract(off)") ||
+            std::sscanf(text.c_str()+pos,"float p0 = -as_type<float>(%uu) * as_type<float>(inst);"
+                        " uint r0 = as_type<uint>(p0 + as_type<float>(id));%n",&bits,&end) != 1 ||
+            !end || bits != t.scalar || !text.contains("7u & r0"))
+            throw std::runtime_error("scalar MAC operands or contraction mismatch");
+        volatile float product = -std::bit_cast<float>(bits) * std::bit_cast<float>(t.input);
+        const float result = product + std::bit_cast<float>(t.acc);
+        if (std::isnan(result) ? t.expected != 0x7fc00000 : std::bit_cast<Word>(result) != t.expected)
+            throw std::runtime_error("scalar MAC binary32 mismatch");
+    }
+    constexpr Word loaded_mac = scalar_mac ^ 20u ^ 4u ^ ((8u ^ 5u) << 9);
+    const auto alias_mac = translate(guarded({load,offset,wait,mac5,loaded_mac}));
+    if (!alias_mac.contains("float p0 = -as_type<float>(b4[0]) * as_type<float>(id);") ||
+        !alias_mac.contains("p0 + as_type<float>(id)"))
+        throw std::runtime_error("scalar MAC lost aliased accumulator");
+    reject_at(guarded({mac5,loaded_mac}),14);
+    reject_at(guarded({0xbe840381,load,offset,mac5,loaded_mac}),17);
+    reject_at(guarded({load,offset,wait | 0x100,mac5,loaded_mac}),17);
+    reject_at(guarded({full,select_exec,mac5,scalar_mac}),16);
+    const auto scalar_case = guarded({0xbe940381,mac5,scalar_mac});
+    reject(scalar_case,15,mac5 ^ fmac5);
+    reject(scalar_case,15,5u ^ 30u);
+    reject(scalar_case,16,3u << 29);
+    for (unsigned bit = 8; bit < 16; ++bit) reject(scalar_case,15,1u << bit);
+    for (unsigned bit = 18; bit < 32; ++bit) reject(scalar_case,16,1u << bit);
     reject(negated,15,261u ^ 128u); // inline input
     reject(negated,15,(264u ^ 128u) << 9);
     constexpr Word max5 = 0x200a0af9, max_flags = 0x06862680;
