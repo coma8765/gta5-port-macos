@@ -109,7 +109,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                (!op.omod || (fp_dest && (op.explicitSdwaDst || scale) && op.omod <= 3));
     };
     const auto back_edges = PixelLoop::edges(program);
-    std::optional<PixelLoop> loop;
+    std::optional<PixelLoop> loop, outer;
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         exec_spill.check(i,require);
@@ -176,7 +176,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         (i.op == O::SMovB64 && i.destination.kind == K::ExecLo &&
                          pc < pred.regions.back().target));
         }
-        if (!loop && !pred.guarded() && !joined_restore && inputs.issued == inputs.retired &&
+        if (!loop && (!pred.guarded() || outer) && !joined_restore && inputs.issued == inputs.retired &&
             entry_spill.high == entry_spill.none && exec_spill.high == exec_spill.none) {
             const auto it = back_edges.find(pc);
             if (it != back_edges.end() && it->second) {
@@ -184,8 +184,21 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 if (candidate.match(program,pc,it->second,pred)) {
                     loop = std::move(candidate);
                     loop->begin(pred,inputs,sm,body,require);
+                } else if (!outer) {
+                    PixelLoop arms;
+                    if (arms.match_arms(program,pc,it->second,pred)) {
+                        outer = std::move(arms);
+                        outer->begin(pred,inputs,sm,body,require);
+                    }
                 }
             }
+        }
+        if (outer && pc == outer->latch) {
+            require(!loop && !pred.guarded());
+            outer->branch(pc,pred,inputs,sm,body,require);
+            outer.reset();
+            pc += 4;
+            continue;
         }
         if (loop && (pc == loop->latch || (loop->exit_test && pc == loop->exit_test))) {
             loop->branch(pc,pred,inputs,sm,body,require);
@@ -699,7 +712,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             // Both ends must be on the nonempty entry path (or its WQM
             // expansion). A selected scalar edge changes no EXEC bits.
             if (i.op == O::SCbranchVccz && comparison && condition == comparison->bit &&
-                !pred.guarded() && !loop && !coverage.empty) {
+                !pred.guarded() && !loop && !outer && !coverage.empty) {
                 const bool any = comparison->source.specialize_compare_f32(
                     comparison->op,comparison->reg,result.reads,request.users,request.memory);
                 if (!any) skip_until = i.branchTarget;
@@ -1251,7 +1264,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         throw std::runtime_error("unsupported pixel scalar dataflow at byte " + std::to_string(pc) +
                                  " (RDNA op " + std::to_string(opcode) + ")");
     }
-    require(ended && !loop && !pred.guarded() && entry_spill.high == entry_spill.none);
+    require(ended && !loop && !outer && !pred.guarded() && entry_spill.high == entry_spill.none);
     result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (pred.compare_float) result.source += Compare::float_msl;
     if (classify) result.source += Compare::class_msl;

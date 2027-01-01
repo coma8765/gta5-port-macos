@@ -39,12 +39,19 @@ struct PixelLoop {
     }
 
     bool match(const ShaderRecompiler::RdnaProgram& program, unsigned start, unsigned end,
-               const PixelPredicates& pred) {
+               const PixelPredicates& pred, std::optional<unsigned> zeroed = {}) {
         using namespace ShaderRecompiler;
         const auto* edge = FindInstructionAtProgramCounter(program,end);
         if (!edge || !edge->unsupportedReason.empty() || edge->wordCount != 1 ||
             !FindInstructionAtProgramCounter(program,end+4)) return false;
         post = edge->op == O::SCbranchScc1;
+        // A scalar arm selects whole waves. Keep both the header and
+        // latch inside that arm, without crossing an EXEC restore or join.
+        if (pred.guarded() && (!post || pred.regions.size() != 1 ||
+            pred.regions.back().restore != none || end >= pred.regions.back().target ||
+            pred.local_copy() || pred.expanding)) return false;
+        const bool arm = zeroed.has_value() || pred.guarded();
+        bool sampled = false;
         entry = start;
         latch = end;
         prefix = "loop" + std::to_string(start);
@@ -57,6 +64,11 @@ struct PixelLoop {
             const auto& i = *p;
             at += 4*i.wordCount;
             switch (i.op) {
+            case O::VCosF32: case O::VSinF32: case O::VFloorF32: case O::VFractF32:
+            case O::VRcpF32: case O::VLogF32: case O::VSubF32:
+            case O::VMadmkF32: case O::VMadakF32:
+                if (!arm) return false;
+                [[fallthrough]];
             case O::VMovB32: case O::VMulF32: case O::VAddF32: case O::VMadF32:
             case O::VMacF32: case O::VFmaF32: case O::VExpF32: case O::VSqrtF32:
             case O::VCvtF32I32: case O::VCvtF32U32: case O::VLshrrevB32: case O::VAddNcU32:
@@ -64,14 +76,35 @@ struct PixelLoop {
             case O::ImageSample: case O::ImageSampleLz: {
                 if (i.destination.kind != K::VectorRegister || i.source0.dpp || i.source0.dpp8)
                     return false;
-                if (i.op == O::ImageLoad && !post) return false;
+                if (i.op == O::ImageLoad && (!post || arm)) return false;
                 const bool sample = i.op == O::ImageSample || i.op == O::ImageSampleLz;
-                if (sample && (post || !exit_test)) return false;
+                if (sample) {
+                    if (arm) {
+                        if (i.imageSampleFlags != RdnaImageSampleFlagLevelZero) return false;
+                    } else if (post || !exit_test) return false;
+                    sampled = true;
+                }
                 const unsigned count = i.op == O::ImageLoad || sample ? i.dataDwordCount : 1u;
                 if (!count || i.destination.reg+count > writes.size()) return false;
                 for (unsigned n = 0; n < count; ++n) writes.set(i.destination.reg+n);
                 break;
             }
+            case O::VCmpGtF32: case O::VCmpLtF32: case O::SAndB64: {
+                // Kill both halves on entry and exit. A read of a previous
+                // iteration's mask must fail before the local definition.
+                if (!arm || test || !pred.pair(i.destination)) return false;
+                const auto n = scalar(i.destination);
+                scratch.set(n);
+                scratch.set(n+1);
+                mask_result = false;
+                break;
+            }
+            case O::SBfmB32:
+                if (!arm || scalar(i.destination) == none ||
+                    i.source0.kind != K::IntegerInlineConstant ||
+                    i.source1.kind != K::IntegerInlineConstant) return false;
+                scratch.set(scalar(i.destination));
+                break;
             case O::SWaitcnt:
                 // No scalar loads inside. A prior load can be drained only
                 // in the unconditional prefix, before an exit test.
@@ -129,11 +162,12 @@ struct PixelLoop {
             default: return false;
             }
         }
-        if (!step || !test || (!post && !exit_test)) return false;
+        if (!step || !test || (!post && !exit_test) || (arm && !sampled)) return false;
         compare = test->programCounter;
         counter = scalar(step->source0);
         if (scratch[counter] || (counter & ~1u) == pred.saved) return false;
-        const auto& init = pred.literals[counter];
+        if (zeroed && *zeroed != counter) return false;
+        const auto init = zeroed ? "0u" : pred.literals[counter];
         unsigned value = 0;
         if (init.size() < 2 || init.back() != 'u') return false;
         const auto parsed = std::from_chars(init.data(),init.data()+init.size()-1,value);
@@ -169,6 +203,92 @@ struct PixelLoop {
         return copy == none || (copy & ~1u) != pred.saved;
     }
 
+    // A counted outer loop with a uniform VCC choice of two complete
+    // post-test loops. Save the old counter before the split. The arms
+    // may reuse its register, but neither may touch the saved value.
+    bool match_arms(const ShaderRecompiler::RdnaProgram& program, unsigned start, unsigned end,
+                    const PixelPredicates& pred) {
+        using namespace ShaderRecompiler;
+        if (pred.guarded() || !pred.copies.empty() || end < start+32) return false;
+        auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(program,pc); };
+        const auto *edge = at(end), *test = at(end-4), *step = at(end-8);
+        if (!edge || edge->op != O::SCbranchScc1 || edge->wordCount != 1 ||
+            !edge->unsupportedReason.empty() || !at(end+4) ||
+            !test || test->op != O::SCmpLtI32 || test->source1.kind != K::IntegerInlineConstant ||
+            test->source1.value > 0x7fffu || !step || step->op != O::SAddI32 ||
+            step->family != RdnaInstructionFamily::SOP2 || step->source1.kind != K::IntegerInlineConstant ||
+            step->source1.value != 1) return false;
+        counter = scalar(step->destination);
+        copy = scalar(step->source0);
+        if (counter >= 106 || copy >= 106 || counter == copy || scalar(test->source0) != copy ||
+            pred.literals[counter] != "0u") return false;
+
+        bool saved = false, vote = false;
+        unsigned pc = start;
+        for (; pc < end-8;) {
+            const auto* i = at(pc);
+            if (!i || !i->wordCount || !i->unsupportedReason.empty()) return false;
+            if (i->op == O::SCbranchVccz) break;
+            switch (i->op) {
+            case O::VCvtF32I32: case O::VFmaF32: case O::VCosF32:
+                if (i->destination.kind != K::VectorRegister || i->destination.reg >= writes.size() ||
+                    i->source0.dpp || i->source0.dpp8) return false;
+                writes.set(i->destination.reg);
+                break;
+            case O::SMovB32: {
+                const auto dst = scalar(i->destination);
+                if (dst >= 106 || dst == counter) return false;
+                if (dst == copy) {
+                    if (saved || scalar(i->source0) != counter) return false;
+                    saved = true;
+                } else {
+                    if (i->source0.kind != K::LiteralConstant) return false;
+                    scratch.set(dst);
+                }
+                break;
+            }
+            case O::SWaitcnt:
+                if (i->rawWords[0] != 0xbf8cc07fu) return false;
+                break;
+            case O::VCmpNeqF32:
+                if (vote || i->destination.kind != K::VccLo) return false;
+                vote = true;
+                scratch.set(106).set(107);
+                break;
+            default: return false;
+            }
+            pc += 4*i->wordCount;
+        }
+        if (!saved || !vote || pc >= end-8) return false;
+        const auto alternate = at(pc)->branchTarget;
+        if (alternate <= pc+12 || alternate >= end-16) return false;
+        const auto* jump = at(alternate-4);
+        if (!jump || jump->op != O::SBranch || jump->branchTarget != end-8) return false;
+        auto arm = [&](unsigned init, unsigned back) {
+            const auto *zero = at(init), *branch = at(back);
+            if (!zero || zero->op != O::SMovB32 || zero->wordCount != 1 ||
+                zero->source0.kind != K::IntegerInlineConstant || zero->source0.value ||
+                !branch || branch->op != O::SCbranchScc1 || branch->branchTarget != init+4)
+                return false;
+            PixelLoop inner;
+            if (!inner.match(program,init+4,back,pred,scalar(zero->destination)) ||
+                inner.counter == copy || inner.copy == copy || inner.scratch[copy]) return false;
+            scratch |= inner.scratch;
+            scratch.set(inner.counter);
+            if (inner.copy != none) scratch.set(inner.copy);
+            writes |= inner.writes;
+            return true;
+        };
+        // Each counter starts at zero. Even a comparison against the
+        // saved value with an inclusive short limit exits before 32770.
+        if (!arm(pc+4,alternate-8) || !arm(alternate,end-12)) return false;
+        post = true;
+        entry = start;
+        latch = end;
+        prefix = "loop" + std::to_string(start);
+        return true;
+    }
+
     std::string carried(unsigned reg) const { return prefix + "v" + std::to_string(reg); }
     void begin(PixelPredicates& pred, PixelInputs& inputs, ScalarMemory& sm, std::string& body, auto require) {
         body += "    uint " + prefix + " = " + pred.literals[counter] + ";\n";
@@ -202,7 +322,7 @@ struct PixelLoop {
 
     void branch(unsigned pc, PixelPredicates& pred, PixelInputs& inputs, ScalarMemory& sm,
                 std::string& body, auto require) {
-        require(!pred.guarded() && inputs.issued == inputs.retired);
+        require(inputs.issued == inputs.retired);
         if (pc == exit_test) {
             require(!pred.scc.empty());
             if (limit_reg != none) {
