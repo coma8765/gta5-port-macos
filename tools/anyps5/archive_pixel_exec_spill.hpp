@@ -2,7 +2,6 @@
 
 #include "archive_pixel_exports.hpp"
 #include "archive_program.hpp"
-#include <algorithm>
 
 namespace archive_graphics {
 // Registration is resolved after resources() on reduced draws. Check the
@@ -16,16 +15,6 @@ inline unsigned pixel_lane_width(const PixelRequest& request,
         program_pc(request.base,program,0,request.memory,"pixel");
     } catch (const std::runtime_error&) {
         return 0; // width-independent operations remain available
-    }
-    // program.code borrows storage. After an in-place rebind it can match
-    // the new snapshot while the decoded instructions still describe the
-    // old EXEC writes. Check the decoder's saved words at their own PCs.
-    for (const auto& i : program.instructions) {
-        const auto offset = i.programCounter / 4;
-        if (i.programCounter % 4 || !i.wordCount || i.wordCount > i.rawWords.size() ||
-            offset > program.code.size() || i.wordCount > program.code.size() - offset ||
-            !std::equal(i.rawWords.begin(),i.rawWords.begin()+i.wordCount,program.code.begin()+offset))
-            return 0;
     }
     return request.wave_size;
 }
