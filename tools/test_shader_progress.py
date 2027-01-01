@@ -708,8 +708,50 @@ def fixtures(probe, tmp):
     check_marker('linear-missing', binding + grid + global_flush,
                  dict(status='blocked', reason='missing_range', word=0), [])
 
-    # Two one-dimensional buffer stores, one CX restore and one shared flush.
+    # A completed graphics barrier precedes a fresh table. The cache
+    # event and whole-range acquire must both precede the eight users.
     stores = compute[:3] + [(0x213, 8 << 1)] + compute[4:]
+    cache = [0xc0004600, 44, 0xc0065800, 0x4000, 0xfffffffe, 0xff, 1, 0, 25, 0]
+
+    def prelaunch(name, regs=stores, before=(), gap=(), sync=cache, users=bank,
+                  packet=grid, tail=(), expected=None):
+        prefix = list(before) + graphics_barrier(len(before)) + table[:-1] + [len(regs)] + list(gap)
+        data = b''.join(struct.pack('<II', *pair) for pair in regs)
+        check_marker('prelaunch-' + name, prefix + sync + users + packet + list(tail),
+                     expected or dict(status='blocked', reason='sync_order', word=len(prefix)),
+                     [(0x8000, data)])
+
+    prelaunch('draw', tail=draw, expected=dict(status='reduced', draws=1))
+    prelaunch('unowned-flush', tail=global_flush,
+              expected=dict(status='blocked', reason='unsupported_sync',
+                            word=len(barrier)+5+len(cache + bank + grid)))
+    prelaunch('adjacent', before=release[:3] + [0x7ff8, 0] + release[5:],
+              expected=dict(status='reduced', draws=0))
+    prelaunch('alias', before=release[:3] + [0x8000, 0] + release[5:])
+    prelaunch('stale', before=[0xc0017600, 0x209, 1], regs=stores[:-1])
+    prelaunch('duplicate', regs=stores + stores[-1:])
+    prelaunch('count', regs=direct)
+    prelaunch('start', before=[0xc0017600, 0x204, 1])
+    prelaunch('gap', gap=acquire)
+    prelaunch('event', sync=[cache[0], 46] + cache[2:])
+    prelaunch('flags', sync=[cache[0] | 1] + cache[1:],
+              expected=dict(status='blocked', reason='unsupported_operation', word=len(barrier)+5))
+    prelaunch('missing', sync=cache[:2])
+    prelaunch('interrupted', sync=cache[:2] + draw + cache[2:])
+    prelaunch('reordered', sync=cache[2:] + cache[:2],
+              expected=dict(status='blocked', reason='sync_order', word=len(barrier)+5+8))
+    prelaunch('late', sync=bank + cache, users=[],
+              expected=dict(status='blocked', reason='sync_order', word=len(barrier)+5+len(bank)))
+    prelaunch('bank', users=[bank[0], 0x241] + bank[2:])
+    prelaunch('short', users=[0xc0077600] + bank[1:-1])
+    prelaunch('incomplete', packet=[])
+    prelaunch('zero', packet=[grid[0], 0] + grid[2:])
+    prelaunch('plane', packet=plane)
+    prelaunch('threads', packet=grid[:-1] + [0x61])
+    for j in range(2, len(cache)):
+        prelaunch('field-' + str(j), sync=cache[:j] + [cache[j] ^ 1] + cache[j+1:])
+
+    # Two one-dimensional buffer stores, one CX restore and one shared flush.
     restore = [0xc0039f00, 0x8200, 0, 0x80000000, 2]
     strong = global_flush[:-1] + [0x103e0]
     first = table[:-1] + [len(stores)] + bank + grid
