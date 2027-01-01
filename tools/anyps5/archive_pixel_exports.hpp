@@ -187,9 +187,10 @@ struct PixelExports {
         if (index > 8 || !mask || (mask & ~15u) || (seen & (1u << index)))
             fail("invalid pixel export target or mask");
         if (i.exportValidMask != (seen == 0) || done) fail("invalid pixel export flags");
-        // A format alone is also used by standalone translation tests.
-        // Never fall back to inference once destination state is supplied.
-        const bool destination = request.linked || request.verified_draw ||
+        // A linked varying layout and explicit SPI format can be tested
+        // without attachments. A verified draw or any destination metadata
+        // still requires complete routing state.
+        const bool destination = request.verified_draw ||
             request.shader_mask || request.target_mask ||
             std::ranges::any_of(request.color_info, [](auto v){ return v.has_value(); });
         if (index == 8) {
@@ -198,14 +199,15 @@ struct PixelExports {
             // need DB export enables and the viewport depth clamp range.
             if (seen || i.exportIsLast || i.exportIsCompressed || mask != 1)
                 fail("invalid pixel depth export target or mask");
-            if (destination || request.formats)
+            if (request.linked || destination || request.formats)
                 fail("missing pixel render state for depth export");
             fields += "    float depth [[depth(any)]];\n";
             body += "    out.depth = as_type<float>(" + read(i.source0) + ");\n";
             seen |= 1u << index;
             return;
         }
-        if (destination && (!request.formats || !request.shader_mask || !request.target_mask))
+        if ((request.linked && !request.formats) ||
+            (destination && (!request.formats || !request.shader_mask || !request.target_mask)))
             fail("missing pixel render state");
         seen |= 1u << index;
         done = i.exportIsLast;

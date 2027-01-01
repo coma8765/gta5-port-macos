@@ -903,6 +903,16 @@ static void pixel_exports() {
     check(lower(ambiguous,norm).source.contains("as_type<ushort2>"));
     const uint32_t typed[]{mov,0x5e000100,zero,0xf8001c0f,0x100,end};
     check(lower(typed).formats == 4);
+    PixelRequest layout;
+    layout.linked = true;
+    layout.formats = 4;
+    check(lower(typed,layout).formats == 4);
+    layout.verified_draw = true;
+    fails(typed,layout,"missing pixel render state");
+    layout.verified_draw = false;
+    layout.formats.reset();
+    fails(typed,layout,"missing pixel render state");
+    fails(depth,layout,"render state for depth");
     PixelRequest orphan;
     orphan.color_info[0] = rgba;
     fails(typed,orphan,"missing pixel render state");
