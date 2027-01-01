@@ -140,10 +140,26 @@ Keep the journal and the numbered submission directories together, including
 each frame and its range data. The probe checks the target against the journal
 and validates the preceding queue records before using the inherited graphics
 state. A changed, incomplete or unsupported prefix cannot prove a clean
-context. For a failure in the target, the reducer reports the parent packet's word
-offset. History errors can instead refer to an earlier packet or the journal.
-A later stop
-indicates progress in static command reduction only.
+context. For a failure in the target, the reducer reports the parent packet's
+word offset. History errors can instead refer to an earlier packet or the
+journal. Multiply a word offset by four to compare it with a byte offset.
+
+After a checked depth child returns, the probe can verify a bounded sequence
+of image and volume stores. An interior rendering wait requires a matching
+display registration and a slot free of conflicting writes. Only that ordered
+path can admit a second predicated call. Both calls must be nonrecursive.
+The second call checks its inputs against the writes made before and after
+the first call.
+
+If a flip follows the second call, it must match the earlier wait and the
+registered display slot. The probe checks both scratch barriers and the
+closing releases through the end of the submission. A mixed submission
+that passes as a target can still fail as an earlier queue record because
+the prefix reader accepts only synchronization and blank flips.
+
+The number after `reduced` counts parent draws. A result of zero can include
+a checked child draw. A later stop or a complete reduction is evidence of
+static command validation only. Neither establishes execution or presentation.
 
 ### Optional bounded CPU capture
 
