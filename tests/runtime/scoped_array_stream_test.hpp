@@ -2,7 +2,7 @@
 
 namespace {
 void array_stream_test(cpu::Engine& engine, services::ScopedMap& mappings, services::ScopedShader& registry,
-                       gpu::SubmissionCapture frame, uint32_t base, uint32_t image) {
+                       gpu::SubmissionCapture frame, uint32_t base, uint32_t image, uint32_t slot) {
     using W=uint32_t;
     auto& w=frame.commands.words;
     w[36]=(128u<<14)|32; // 129x129, two layers of four tiles each
@@ -95,6 +95,96 @@ void array_stream_test(cpu::Engine& engine, services::ScopedMap& mappings, servi
         std::array<uint8_t,4> bytes;
         engine.read(label,bytes);
         check(bytes==value);
+    }
+    // The array is borrowed for the independent pass. Neither its
+    // snapshot nor any single tile grants access to the other layers.
+    {
+        constexpr uint64_t first=services::ScopedVm::base+(64u<<20);
+        constexpr size_t tile=65536, page=services::ScopedVm::page;
+        auto reserve=[&](auto& owner,uint64_t at,size_t n) {
+            engine.write(slot,std::bit_cast<std::array<uint8_t,8>>(at));
+            check(!owner.reserve(engine.memory(),slot,n,0x10,page));
+        };
+        reserve(vm,first,6*tile);
+        auto map=[&](uint64_t at,size_t n,W protection=0x32) {
+            engine.write(slot,std::bit_cast<std::array<uint8_t,8>>(at));
+            check(!mappings.map(engine,{.rdi=slot,.rsi=n,.rdx=protection,.rcx=0x10,
+                .r8=(128u<<20)+at-first},[&](auto a,auto bytes){return vm.contains(a,bytes);},
+                [](auto,auto){return true;}));
+        };
+        auto capture=[&](uint64_t at,const services::ScopedVm& owner) {
+            auto sample=frame;
+            sample.resources.clear();
+            auto& words=sample.commands.words;
+            words[34]=W(at>>8);
+            words[35]=(50u<<20)|(3u<<30);
+            words[36]=0; // two 4x1 RGB10A2 layers, independent padding
+            engine.write(sample.commands.address,{reinterpret_cast<const uint8_t*>(words.data()),words.size()*4});
+            ScopedResourceState initial;
+            auto info=resource_detail::Snapshotter(engine,mappings,sample,registry,initial,nullptr)
+                .independent_dependencies(owner);
+            check(info.missing.empty() && info.arrays.size()==1);
+            check(std::ranges::find(sample.resources,at,&gpu::Resource::address)==sample.resources.end());
+            return std::pair{std::move(sample),info.arrays.front()};
+        };
+        map(first+tile,tile);
+        journal_reject("unreadable_indexed_array",[&]{capture(first,vm);}); // gap
+        map(first,tile);
+        services::ScopedVm separate;
+        reserve(separate,first,tile);
+        reserve(separate,first+tile,tile);
+        journal_reject("unreadable_indexed_array",[&]{capture(first,separate);});
+        map(first+2*tile,tile,2);
+        journal_reject("unreadable_indexed_array",[&]{capture(first+tile,vm);});
+        map(first+3*tile,page);
+        map(first+3*tile+page,2*tile-page);
+        journal_reject("unreadable_indexed_array",[&]{capture(first+3*tile,vm);});
+        auto [sample,request]=capture(first,vm);
+        engine.write(first,zero);
+        engine.write(first+tile,value);
+        engine.write(label,zero);
+        auto stream=[&](auto& journal) {
+            unsigned visits=0;
+            journal.stream_array(request,[&](W layer,W x,W y,W width,W height,std::span<const uint8_t> blocks) {
+                check(layer==visits++ && !x && !y && width==4 && height==1 && blocks.size()==16);
+                check(std::ranges::equal(blocks.first(4),layer ? value : zero));
+            });
+            check(visits==2);
+        };
+        {
+            ScopedWriteSet journal(engine,mappings,sample,base+5104,&separate);
+            journal_reject("invalid_scoped_image_input",[&]{journal.pin_array(request,{});});
+        }
+        {
+            ScopedWriteSet journal(engine,mappings,sample,base+5104,&vm);
+            journal.pin_array(request,{});
+            journal_reject("scoped_write_input_alias",[&]{journal.stage(first+2*tile-4,value);});
+        }
+        for (unsigned trial=0;trial<4;++trial) {
+            auto owner=vm;
+            ScopedWriteSet journal(engine,mappings,sample,base+5104,&owner);
+            journal.pin_array(request,{});
+            journal.stage(label,value);
+            stream(journal);
+            if (trial==0) {
+                engine.write(first+2*tile-4,value);
+                journal_reject("stale_indexed_array",[&]{journal.commit();});
+                engine.write(first+2*tile-4,zero);
+            } else if (trial==1) {
+                check(!owner.munmap(first,6*tile));
+                journal_reject("stale_scoped_copy_reservation",[&]{journal.commit();});
+            } else if (trial==2) {
+                map(first+5*tile,tile);
+                journal_reject("stale_scoped_mapping",[&]{journal.commit();});
+            } else {
+                journal.commit();
+                std::array<uint8_t,4> bytes;
+                engine.read(label,bytes);
+                check(bytes==value);
+                break;
+            }
+            unchanged();
+        }
     }
 }
 }

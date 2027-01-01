@@ -475,7 +475,12 @@ public:
         verify_owners();
         arrays->pin(use,stop,[&](uint64_t address,size_t bytes) {
             check_input_alias(address,bytes);
-            protect_image(address,bytes);
+            if (mappings.owns_virtual(address,bytes)) return protect_image(address,bytes);
+            if (command_alias(address,bytes) ||
+                !split_array_readable(engine,mappings,reservations,address,bytes))
+                throw std::runtime_error("invalid_scoped_image_input");
+            split_reservations.push_back({address,bytes});
+            immutable.push_back({address,bytes});
         },[&](auto a,auto data){return read_target(a,data);});
         verify_owners();
     } catch (...) { discard(); throw; }
