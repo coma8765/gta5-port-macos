@@ -10,6 +10,65 @@
 
 namespace ps5::runtime::live_profile::scoped_detail {
 
+// With no pixel user SGPRs the primitive mask is s0. Prove the center
+// interpolated MRT0 expression (attr0.rgb, attr0.a * attr1.a) before
+// rasterization. A destination may alias a source on its last use.
+inline void validate_chain_alpha_pixel(std::span<const uint8_t> ps) {
+    using W = uint32_t;
+    auto require = [](bool ok) {
+        if (!ok) throw std::runtime_error("unsupported_scoped_chain_alpha_pixel");
+    };
+    require(!(ps.size() & 3));
+    auto next = [&] {
+        require(ps.size() >= 4);
+        W word;
+        std::memcpy(&word,ps.data(),4);
+        ps = ps.subspan(4);
+        return word;
+    };
+    enum : unsigned { bary_x=1, bary_y, partial=8, attr=16, alpha=24, rg, ba };
+    std::array<unsigned,256> v{bary_x,bary_y};
+    bool m0{}, exported{};
+    W started{};
+    for (unsigned step=0; step<128; ++step) {
+        const W word = next(), op = word >> 16;
+        if (word == 0xbf810000) {
+            require(exported);
+            return;
+        }
+        require(!exported);
+        if (op == 0xbfa0 || op == 0xbf8c || op == 0xbf80) continue;
+        if (word == 0xbefc0300) m0 = true;
+        else if ((word & 0xfc0300ff) == 0xc8000000 || (word & 0xfc0300ff) == 0xc8010001) {
+            const W dst = (word >> 18) & 255, component = (word >> 8) & 255;
+            require(m0 && (component < 4 || component == 7));
+            if (word & 1) {
+                require(v[1] == bary_y && v[dst] == partial+component);
+                v[dst] = attr+component;
+            } else {
+                require(v[0] == bary_x && !(started & (1u << component)));
+                started |= 1u << component;
+                v[dst] = partial+component;
+            }
+        } else if ((word >> 25) == 8 || (word >> 25) == 0x2f) {
+            require(word & 256); // VGPR source, no literal or modifiers
+            const W lo = v[word & 255], hi = v[(word >> 9) & 255], dst = (word >> 17) & 255;
+            if ((word >> 25) == 8) {
+                require((lo == attr+3 && hi == attr+7) || (lo == attr+7 && hi == attr+3));
+                v[dst] = alpha;
+            } else {
+                require((lo == attr && hi == attr+1) || (lo == attr+2 && hi == alpha));
+                v[dst] = lo == attr ? rg : ba;
+            }
+        } else if (word == 0xf8001c0f) {
+            const W args = next();
+            require(!(args >> 16) && v[args & 255] == rg && v[args >> 8] == ba);
+            exported = true;
+        } else require(false);
+    }
+    throw std::runtime_error("unsupported_scoped_chain_alpha_pixel");
+}
+
 struct EffectPixel {
     std::array<float,4> factor{1,1,1,1};
     std::array<uint32_t,8> image{};

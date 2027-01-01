@@ -70,6 +70,47 @@ void test_scoped_triangle() {
         raster_scoped_triangle(triangle,surface,guest);
         check(guest==expected); // includes tile padding and uncovered texels
     };
+    // A translucent quad must blend once on its shared diagonal. Verify
+    // both the retained alpha and exact bytes outside the scissor.
+    auto blend = [&](bool reverse) {
+        ScopedChainTriangle a{{{{-1,1,0,1},{1,1,0,1},{-1,-1,0,1}}}};
+        ScopedChainTriangle b{{{{1,-1,0,1},{-1,-1,0,1},{1,1,0,1}}}};
+        a.scissor = b.scissor = {3,5,135,136};
+        std::vector<uint8_t> pixels(surface.size,0xa5);
+        for (uint32_t y=0; y<size; ++y)
+            for (uint32_t x=0; x<size; ++x) {
+                const uint8_t color[]{41,40,60,65};
+                std::memcpy(pixels.data()+gpu::guest_surface_offset(surface,x,y),color,4);
+            }
+        auto expected = pixels;
+        for (uint32_t y=5; y<136; ++y)
+            for (uint32_t x=3; x<135; ++x) {
+                const uint8_t color[]{148,20,30,160};
+                std::memcpy(expected.data()+gpu::guest_surface_offset(surface,x,y),color,4);
+            }
+        const std::array red{1.f,0.f,0.f,.5f};
+        for (auto t : {a,b}) {
+            if (reverse) std::swap(t.position[1],t.position[2]);
+            scoped_detail::raster_chain_source_over(t,{red,red,red},surface,pixels,{1,1,1});
+        }
+        check(pixels==expected);
+        a.viewport = {1,2,4,4};
+        a.scissor = {2,2,3,3};
+        std::array<std::array<float,4>,3> rgb{{{1,0,0,1},{0,1,0,1},{0,0,1,1}}};
+        if (reverse) {
+            std::swap(a.position[1],a.position[2]);
+            std::swap(rgb[1],rgb[2]);
+        }
+        scoped_detail::raster_chain_source_over(a,rgb,surface,pixels,{1,1,1});
+        const uint8_t gradient[]{128,96,32,255};
+        std::memcpy(expected.data()+gpu::guest_surface_offset(surface,2,2),gradient,4);
+        check(pixels==expected);
+        a.position[0]=a.position[1];
+        scoped_detail::raster_chain_source_over(a,rgb,surface,pixels,{1,1,1});
+        check(pixels==expected);
+    };
+    blend(false);
+    blend(true);
     // Nonuniform originals expose accidental padding, tile or row swaps.
     for (float extent : {-1.f, 1.f, 3.f}) {
         const auto wide = gpu::rgba_tiles(0x800000,385,259);

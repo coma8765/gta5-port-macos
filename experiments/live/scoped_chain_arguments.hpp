@@ -76,6 +76,7 @@ inline bool validate_chain_indirect(std::span<const uint32_t> packet, auto&& req
 struct ChainDrawRange {
     uint32_t first{}, count{};
     std::vector<uint32_t> ids;
+    bool indexed{}; // Automatic multi-draw also synthesizes an ID list.
 };
 
 // One 64 KiB tile per triangle against the chain's 4 GiB raster budget.
@@ -96,6 +97,7 @@ inline void append_chain_indices(ChainDrawRange& result, const gpu::DrawState& i
     catch (const gpu::Error&) { require(false); }
     const auto raw=input(view.address,view.bytes);
     require(raw.size()==view.bytes);
+    result.indexed = true;
     for (uint32_t j=0;j<view.count;++j) {
         uint32_t index{};
         std::memcpy(&index,raw.data()+size_t(j)*view.width,view.width);

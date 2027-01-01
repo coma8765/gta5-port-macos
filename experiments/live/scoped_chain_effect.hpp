@@ -4,6 +4,48 @@
 #include <vector>
 
 namespace ps5::runtime::live_profile {
+// One indexed triangle list, center interpolation of both parameters
+// and a straight-alpha MRT0 export. All loads use the protected reader.
+inline void stage_chain_alpha(const std::map<uint32_t,uint32_t>& cx,
+        const ChainDraw& draw, std::span<const uint8_t> vs, std::span<const uint8_t> ps,
+        auto&& input, gpu::TiledSurface surface, auto&& writable) {
+    auto require = [](bool ok) {
+        if (!ok) throw std::runtime_error("unsupported_scoped_chain_alpha");
+    };
+    auto c = [&](uint32_t key) {
+        require(cx.contains(key));
+        return cx.at(key);
+    };
+    const auto& r = draw.raster;
+    const auto barycentrics = c(0x1b3);
+    require(!draw.rectangle && c(0x1e0) == 0x65010504 && c(0x204) == 0x80000 &&
+            scoped_detail::chain_filled(c(0x205),false) &&
+            (barycentrics == 2 || barycentrics == 0x20) &&
+            c(0x1b4) == barycentrics && c(0x1c2) == 1 &&
+            draw.input_count == 2 && draw.interpolants[0] == 0 && draw.interpolants[1] == 1 &&
+            draw.pixel_count == 0 && draw.vertex_count <= draw.vertex.size() &&
+            gpu::generic_draw_range(r.vertex_count,r.first_vertex) &&
+            r.vertex_count % 3 == 0 && draw.ids.size() == r.vertex_count);
+    scoped_detail::validate_chain_alpha_pixel(ps);
+    // The caller charges one full surface per primitive. Resolve all
+    // indices before materializing a deferred destination.
+    const auto user = std::span(draw.vertex).first(draw.vertex_count);
+    std::vector<scoped_detail::ScopedEffectVertex> vertices(r.vertex_count);
+    for (uint32_t i=0; i<r.vertex_count; ++i)
+        vertices[i] = scoped_detail::run_effect_lane(vs,user,i%3,input,draw.ids[i],
+                                                    scoped_detail::EffectParameter::rgba);
+    auto pixels = writable();
+    for (uint32_t i=0; i<r.vertex_count; i+=3) {
+        const auto& a = vertices[i];
+        const auto& b = vertices[i+1];
+        const auto& d = vertices[i+2];
+        const ScopedChainTriangle triangle{{a.position,b.position,d.position},0,
+                                           draw.scissor,{r.x,r.y,r.width,r.height}};
+        scoped_detail::raster_chain_source_over(triangle,{a.color,b.color,d.color},surface,pixels,
+                                                {a.opacity,b.opacity,d.opacity});
+    }
+}
+
 inline void stage_chain_effect(const std::map<uint32_t,uint32_t>& cx,
         const ChainDraw& draw, std::span<const uint8_t> vs, std::span<const uint8_t> ps,
         auto&& input, gpu::TiledSurface surface, auto&& writable, const ScopedWriteSet* journal,
