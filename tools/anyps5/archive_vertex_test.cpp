@@ -681,8 +681,7 @@ int main() try {
     reject_at(after_position({load,offset,lo}),27); // independent logic cannot retire a load
     constexpr Word load_lo = 0xf4200000 | (106u << 6) | 6u;
     constexpr Word init_lo = 0x886aff80, equal_lo = 0xbf066a80, add_lo = 0x98eaff6a;
-    // CSELECT observes the shared SCC expressions in the body. It remains
-    // unsupported after POS0, where only the scalar words can be exported.
+    // The scalar CSELECT observes the shared SCC expressions only in the body.
     struct CarryCase { Word input, addend, result; bool equal, carry; };
     for (auto t : {CarryCase{0,7,7,true,false},
                    CarryCase{0x10000001,3,19,false,true}, // shift alone
@@ -746,6 +745,91 @@ int main() try {
     reject_at(after_position({lo,0x98ebff6a,7}),24); // different destination
     reject_at(after_position({lo,0x98ea816a}),24); // inline addend
     reject_at(after_position({lo,equal_lo,0x85068182}),25); // unverified consumer
+    // Select EXEC or zero into s4:5. The predicate snapshots SCC even
+    // when the next scalar instruction changes both SCC and VCC low.
+    constexpr Word exec4 = 0x8584807e, choose9 = 0xd5010009;
+    constexpr Word args4 = 261u | (264u << 9) | (4u << 18);
+    for (Word input : {0u,1u}) {
+        auto text = translate(after_position({init_lo,input,equal_lo,0xbf800000,exec4,lo,
+                                              choose9,args4,0xf8000203,0x0709}));
+        unsigned lhs, rhs;
+        const auto at = text.find("uint r6 = ");
+        if (at == std::string::npos || std::sscanf(text.c_str()+at,
+                        "uint r6 = %uu | %uu;", &lhs,&rhs) != 2 ||
+            !text.contains("r8 = (0u == r6) ? r4 : id;") ||
+            !text.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+            !text.contains("), float4(as_type<float>(r8), as_type<float>(r3)") ||
+            ((lhs | rhs) == 0 ? 0xffffffffu : 0u) != (input ? 0u : 0xffffffffu))
+            throw std::runtime_error("wrong post-position EXEC choice");
+    }
+    for (Word half : {4u,5u}) {
+        reject_at(after_position({seed,1,0x8805ff80,2,lo,equal_lo,exec4,0x7e120200 | half}),30);
+        reject_at(after_position({lo,equal_lo,exec4,0x88008180 | (half << 16),choose9,args4}),27);
+    }
+    reject_at(after_position({exec4}),23);
+    reject_at(after_position({lo,equal_lo,lo,exec4}),26);
+    reject_at(after_position({lo,equal_lo,exec4 | 0x100}),25);
+    reject_at(after_position({lo,equal_lo,exec4 | 0x10000}),25);
+    reject_at(after_position({load,offset,lo,equal_lo,exec4,wait}),27);
+    (void)translate(after_position({load,offset,wait,lo,equal_lo,exec4}));
+
+    // The two-bit index selects one of four origins. Both helper calls
+    // must use the old field, including when the low result replaces it.
+    constexpr Word seed5 = 0x8805ff80, index_lo = 0x93eaff6a, extract4 = 0x94ea6a04;
+    constexpr Word two_bits = 2u << 16;
+    auto pair_code = [&](Word index, Word control) {
+        return Code{seed,0x89abcdef,seed5,0x76543210,init_lo,index,index_lo,two_bits,
+                    add_lo,control,extract4};
+    };
+    for (Word index : {0u,1u,2u,3u}) {
+        auto body = pair_code(index,12u << 16);
+        body.insert(body.end(),{0x7e12026a,0x7e0e026b,0xf8000203,0x0709});
+        auto text = translate(after_position(body));
+        if (!text.contains("r8 = 0u | " + std::to_string(index) + "u;") ||
+            !text.contains("r9 = (r8 >> 0u) & 3u;") || !text.contains("r10 = r9 << 4u;") ||
+            !text.contains("r11 = r10 + 786432u;") ||
+            !text.contains("r12 = vertex_extract64(r6, r7, r11, false);") ||
+            !text.contains("r13 = vertex_extract64(r6, r7, r11, true);") ||
+            !text.contains("r14 = r12;") || !text.contains("r15 = r13;") ||
+            !text.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+            !text.contains("), float4(as_type<float>(r14), as_type<float>(r15)"))
+            throw std::runtime_error("aliased field or pair export mismatch");
+    }
+    (void)translate(after_position(pair_code(3,16u << 16))); // ends exactly at bit 64
+    for (Word bad : {0u,17u << 16,65u << 16,127u << 16,0x100040u,0x100001u})
+        reject_at(after_position(pair_code(0,bad)),33);
+    auto pair_body = pair_code(1,12u << 16);
+    pair_body[7] = 3u << 16; // shift could spill beyond the offset
+    reject_at(after_position(pair_body),33);
+    pair_body[7] = two_bits;
+    for (unsigned missing : {0u,2u}) {
+        auto partial = pair_body;
+        partial.erase(partial.begin()+missing,partial.begin()+missing+2);
+        reject_at(after_position(partial),31);
+    }
+    for (Word op : {extract4 | 1u,0x94846a04u,0x94ea6b04u}) {
+        auto wrong = pair_body;
+        wrong.back() = op;
+        reject_at(after_position(wrong),33);
+    }
+    for (Word write : {lo,0x7d840a83u}) {
+        auto stale = pair_body;
+        stale.insert(stale.end()-1,write);
+        reject_at(after_position(stale),34);
+    }
+    auto pending_pair = pair_body;
+    pending_pair.insert(pending_pair.end()-1,{load,offset});
+    pending_pair.push_back(wait);
+    reject_at(after_position(pending_pair),35);
+    pending_pair.insert(pending_pair.end()-2,wait);
+    pending_pair.pop_back();
+    (void)translate(after_position(pending_pair));
+    for (Word op : {exec4,extract4}) {
+        auto first = position_first();
+        first.insert(first.begin()+18,op);
+        reject_at(first,18);
+        reject_at(guarded({full,select_exec,save,execz | 1,op,restore}),18);
+    }
     // Overwrite v5 after reading its old value. Evaluate the emitted operands
     // on the host against fixed results, including wrap and masked counts.
     constexpr Word add_shift = 0xd7470005, rhs = 261u << 9;

@@ -82,8 +82,14 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
     std::optional<bool> vcc_zero;
+    unsigned vcc_index_max = ~0u;
+    bool vcc_field_valid = false;
     auto overwrite = [&](unsigned dst) {
         if (dst >= 106) vcc_zero.reset();
+        if (dst == 106) {
+            vcc_index_max = ~0u;
+            vcc_field_valid = false;
+        }
         scalar.at(dst) = unknown;
         words.at(dst).clear();
         masks.at(dst & ~1u) = {};
@@ -354,14 +360,23 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const auto x = read(a), y = read(b);
             const auto shifted = emit(x + " << " + std::to_string(shift) + "u");
             const auto sum = emit(shifted + " + " + y);
+            const auto index_max = vcc_index_max;
             save(physical(d), sum, scalar_result(sm,i));
+            // A bounded index supplies the low six offset bits. Prove that
+            // no possible shift/add reaches the width or crosses bit 63.
+            if (parameters && in_place && index_max <= 3 && !(b.value & ~0x7f003fu)) {
+                const unsigned width = b.value >> 16;
+                vcc_field_valid = width && width + (b.value & 63u) + 16*index_max <= 64;
+            }
             // Both a shift losing bits and an unsigned add carry set SCC.
             scc = "((" + x + " >> " + std::to_string(32-shift) + "u) != 0u || " +
                   sum + " < " + shifted + ")";
             break;
         }
         case SBfeU64: {
-            check(phase == body && i.family == F::SOP2);
+            check(i.family == F::SOP2 && (phase == body ||
+                  (parameters && vcc_field_valid && i.wordCount == 1 &&
+                   d.kind == K::VccLo && a.kind == K::ScalarRegister && b.kind == K::VccLo)));
             const auto src = pair(a), dst = pair(d);
             // Snapshot all three source words before an overlapping SGPR/VCC write.
             const auto low = word(src), high = word(src+1), field = read(b);
@@ -400,6 +415,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             }
             auto value = emit(bits);
             save(physical(d), value, scalar_result(sm,i));
+            if (parameters && d.kind == K::VccLo) vcc_index_max = ~0u >> (32-width);
             scc = value + " != 0u";
             break;
         }
@@ -600,7 +616,10 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         case SCselectB64: {
             // EXEC is true for this invocation. Do not expose a lane-local
             // predicate as a scalar word or as a resource descriptor.
-            check(phase == body && !scc.empty());
+            check(!scc.empty() && (phase == body ||
+                  (parameter_scalar && i.wordCount == 1 && d.kind == K::ScalarRegister &&
+                   a.kind == K::ExecLo && b.kind == K::IntegerInlineConstant && !b.value &&
+                   comparison && comparison.terms.back().op == ScalarOffset::equal)));
             // Read the proven lane mask before either destination word is
             // killed. Only inline integer zero supplies the other pair.
             const bool from_pair = a.kind == K::ScalarRegister;
