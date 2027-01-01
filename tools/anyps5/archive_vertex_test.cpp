@@ -205,6 +205,45 @@ void scalar_sdwa_min() {
         std::rotate(load.begin()+mod+1,load.begin()+mod+2,load.begin()+mod+4);
         reject(load,mod+1,0);
     }
+
+    // Keep the s9/v9 overlap. Overwrite VCC_LO again before exporting v9.
+    auto vcc_min = [&](Word x, Word y) {
+        auto words = fixture_min(x,y,9,106);
+        words[mod-3] = 0xbeea03ffu;
+        words.insert(words.end()-3,0xbeea0381u);
+        return words;
+    };
+    constexpr Word neg_two = 0xc0000000, one = 0x3f800000, minus_zero = 0x80000000;
+    constexpr Word inf = 0x7f800000, neg_inf = 0xff800000, nan = 0x7fc00001;
+    struct Minimum { Word x, y, result; };
+    for (auto [x,y,result] : {Minimum{neg_two,one,neg_two}, Minimum{one,one,one},
+                              Minimum{minus_zero,0,minus_zero}, Minimum{inf,one,one},
+                              Minimum{neg_inf,inf,neg_inf}, Minimum{one,nan,one},
+                              Minimum{nan,nan+1,nan}}) {
+        for (auto [lhs,rhs] : {std::pair{x,y},std::pair{y,x}}) {
+            const auto src = translate(vcc_min(lhs,rhs));
+            const auto start = src.find("uint r6 = ");
+            unsigned a, b;
+            int end = 0;
+            if (start == std::string::npos ||
+                std::sscanf(src.c_str()+start,
+                            "uint r6 = as_type<uint>(fmin(as_type<float>(%uu), as_type<float>(%uu)));%n",
+                            &a,&b,&end) != 2 || !end || a != lhs || b != rhs ||
+                !src.contains("float4(as_type<float>(r6),"))
+                throw std::runtime_error("incorrect VCC minimum operands or export");
+            const float value = std::fmin(std::bit_cast<float>(a),std::bit_cast<float>(b));
+            if (result == nan ? !std::isnan(value) : std::bit_cast<Word>(value) != result)
+                throw std::runtime_error("incorrect VCC minimum result");
+        }
+    }
+    auto low = vcc_min(1,2);
+    for (unsigned bit = 8; bit < 32; ++bit) reject(low,mod,1u << bit);
+    low.insert(low.begin()+mod-1,0xbeeb0381u); // high is defined too
+    reject(low,mod,(106u ^ 107u) << 9);
+    reject(low,mod+1,9u ^ 106u); // two VCC sources
+    reject(low,mod+1,9u ^ 40u);  // missing first source
+    low[mod] = min | (9u << 9);
+    reject(low,mod+1,9u ^ 106u); // VCC in the first slot
 }
 
 void parameter_exports() {
@@ -1389,6 +1428,16 @@ int main() try {
     (void)translate(after_position({load,offset,lo,wait,0x88046a04}));
     reject_at(after_position({load,offset,lo}),27); // independent logic cannot retire a load
     constexpr Word load_lo = 0xf4200000 | (106u << 6) | 6u;
+    // v5 = min(s4, VCC_LO). Require the failure at the consumer itself.
+    constexpr Word vmin_lo = 0x1e0ad4f9, min_s4 = 0x86860604, set4 = 0xbe840381;
+    const auto retired_min = translate(guarded({set4,load_lo,offset,wait,vmin_lo,min_s4}));
+    if (!retired_min.contains("7u & r0") || !retired_min.contains(
+            "r0 = as_type<uint>(fmin(as_type<float>(1u), as_type<float>(b4[0])))"))
+        throw std::runtime_error("incorrect retired VCC minimum");
+    reject_at(guarded({set4,0xbeea0381,load_lo,offset,vmin_lo,min_s4,wait}),18);
+    reject_at(guarded({set4,load_lo,offset,wait | 0x100,vmin_lo,min_s4,wait}),18);
+    reject_at(guarded({set4,0xbeea0381,0x7d840a83,0xbeeb0381,vmin_lo,min_s4}),18);
+    reject_at(guarded({set4,0xbeea0381,full,0xbf840002,0xbeea03ff,2,vmin_lo,min_s4}),20);
     constexpr Word init_lo = 0x886aff80, equal_lo = 0xbf066a80, add_lo = 0x98eaff6a;
     // Observe the shift-add carry and VCC equality in the body.
     struct CarryCase { Word input, addend, result; bool equal, carry; };

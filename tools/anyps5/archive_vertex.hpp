@@ -1512,10 +1512,13 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                        as_float(b) + "), " + as_float(c) + "))";
             } else if (i.family == F::VOP2 && (i.op == VMinF32 || i.op == VMaxF32)) {
                 const auto src = i.rawWords[0] & 511u;
-                // For minimum the shared SDWA guard requires unmodified DWORDs.
+                // The SDWA guard requires unmodified DWORDs. read() resolves
+                // VCC_LO only as a defined scalar or retired load. Predicates
+                // and conditional clobbers at joins invalidate that word.
                 check(clamp_max || src < 249 || src >= 255 ||
                       (i.op == VMinF32 && d.explicitSdwaDst &&
-                       a.kind == K::ScalarRegister && b.kind == K::ScalarRegister));
+                       a.kind == K::ScalarRegister &&
+                       (b.kind == K::ScalarRegister || b.kind == K::VccLo)));
                 const std::string fn = i.op == VMinF32 ? "fmin" : "fmax";
                 expr = float_result(d,fn + "(" + as_float(a) + ", " + as_float(b) + ")");
             } else if (i.family == F::VOP2 && i.op == VSubrevF32) {
