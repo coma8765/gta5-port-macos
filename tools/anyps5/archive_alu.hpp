@@ -5,6 +5,21 @@
 #include <string>
 
 namespace archive_graphics {
+// V_SIN_F32 and V_COS_F32 take turns. Every finite binary32 value
+// from 2^23 in magnitude is integral, including values that would
+// overflow if we doubled them for the pi-scaled functions.
+inline constexpr const char* turns_msl = R"(
+inline uint rdna_turn(uint bits, bool cosine) {
+    uint magnitude = bits & 0x7fffffffu;
+    if (magnitude > 0x7f800000u) return bits | 0x00400000u;
+    if (magnitude == 0x7f800000u) return 0xffc00000u;
+    if (magnitude == 0u) return cosine ? 0x3f800000u : bits;
+    if (magnitude >= 0x4b000000u) return cosine ? 0x3f800000u : 0u;
+    float x = as_type<float>(bits);
+    return as_type<uint>(cosine ? cospi(2.0f * x) : sinpi(2.0f * x));
+}
+)";
+
 // Apply floating-point result modifiers in instruction order.
 inline std::string float_result(const ShaderRecompiler::RdnaOperand& dst, std::string value) {
     switch (dst.omod) {

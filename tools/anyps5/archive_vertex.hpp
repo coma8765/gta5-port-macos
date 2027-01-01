@@ -36,7 +36,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     Value m0 = unknown;
     enum Phase { setup, allocated, prim_mask, exported, waited, body, position, finished };
     Phase phase = setup;
-    bool uses_extract64 = false, compare_float = false;
+    bool uses_extract64 = false, compare_float = false, turns = false;
     bool primitive_done = false;
     std::array<std::string, 256> vgpr;
     // SSA names, never register numbers. A write automatically supersedes
@@ -66,6 +66,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         unsigned target, restore;
         decltype(vgpr) before;
         unsigned restore_pc{};
+        bool clobbers_vcc{};
     };
     constexpr unsigned no_restore = 108;
     std::vector<Guard> guards;
@@ -171,6 +172,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             }
             value = emit("(" + g.condition + ") ? " + value + " : " + old);
         }
+        // A scalar definition from a skipped arm cannot replace an
+        // earlier flag or either half of the VCC pair after the join.
+        if (g.clobbers_vcc) {
+            save(106, {});
+            save(107, {});
+        }
         guards.pop_back();
     };
     auto forward = [&](unsigned target) {
@@ -235,7 +242,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             for (const auto& g : guards)
                 check(!g.target || pc < g.target || (&g == &guards.back() && pc == g.target &&
                       i.op == SMovB64 && d.kind == K::ExecLo));
-            check((i.op == SWaitcnt && !pending && guards.size()==1) || i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
+            // Only a whole-wave arm may use a private VCC temporary.
+            // No scalar memory or saved EXEC pair is involved.
+            const bool literal = i.op == SMovB32 && i.wordCount == 2 &&
+                i.rawWords[0] == 0xbeea03ffu && a.kind == K::LiteralConstant;
+            const bool local_vcc = guards.size() == 1 && guards.back().restore == no_restore &&
+                d.kind == K::VccLo && (literal || i.family == F::VOPC);
+            if (local_vcc) guards.back().clobbers_vcc = true;
+            check(local_vcc || (i.op == SWaitcnt && !pending && guards.size() == 1) ||
+                  i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
                   (i.op == SMovB64 && d.kind == K::ExecLo) || d.kind == K::VectorRegister);
         }
@@ -652,6 +667,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             std::string expr;
             if (i.family == F::VOP1 && i.op == VMovB32)
                 expr = move ? sdwa_move(i,read,check) : read(a);
+            else if (i.family == F::VOP1 && (i.op == VSinF32 || i.op == VCosF32)) {
+                const auto src = i.rawWords[0] & 511u;
+                check(src < 249 || src >= 255);
+                turns = true;
+                expr = "rdna_turn(" + read(a) + (i.op == VCosF32 ? ", true)" : ", false)");
+            }
             else if (i.family == F::VOP1 && (i.op == VLogF32 || i.op == VFractF32 || i.op == VExpF32)) {
                 const auto src = i.rawWords[0] & 511u;
                 check(log || src < 249 || src >= 255);
@@ -762,6 +783,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     vm.buffers(stage,params_msl,msl,check);
     std::string source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (compare_float) source += Compare::float_msl;
+    if (turns) source += turns_msl;
     if (uses_extract64) source += R"(
 inline uint vertex_extract64(uint lo, uint hi, uint field, bool upper) {
     const uint offset = field & 63u;
