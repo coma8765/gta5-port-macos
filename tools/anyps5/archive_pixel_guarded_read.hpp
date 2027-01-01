@@ -61,14 +61,12 @@ struct PixelReadChoice {
         return true;
     }
 
-    // Both terminal filters may reject every lane. Only reuse a prefix
-    // already required before either filter. A larger snapshot alone does
-    // not increase the bytes uploaded by bind(). The remaining path is
-    // lane-local, so discarded helpers need no value from this load.
-    void filtered(const ShaderRecompiler::RdnaInstruction& i, const std::string& keep,
-                  const PixelRequest& request, PixelPredicates& pred, ScalarMemory& sm,
-                  const PixelStageBuilder& stage, std::string& body, auto require) {
-        require(direct(&i) && sm.direct(i.source0.reg,4));
+    // Reuse only a mandatory direct prefix. Validate the instruction on
+    // scratch state so neither the binding plan nor its extent can grow.
+    void covered(const ShaderRecompiler::RdnaInstruction& i, const std::string& keep,
+                 const PixelRequest* draw, PixelPredicates& pred, ScalarMemory& sm,
+                 const PixelStageBuilder& stage, std::string& body, auto require) {
+        require(sm.direct(i.source0.reg,4));
         const unsigned dst = pred.physical(i.destination);
         auto state = sm;
         std::vector<Read> reads;
@@ -76,18 +74,50 @@ struct PixelReadChoice {
         scalar_load(state,reads,args,i,dst);
         const auto& word = reads.front();
         const auto owner = std::ranges::find_if(stage.reads,[&](const Read& r) {
-            return r.prefix() && r.sgpr == word.sgpr && r.offset+r.bytes >= word.offset+4;
+            return r.prefix() && r.sgpr == word.sgpr && r.offset+r.bytes >= word.offset+word.bytes;
         });
         require(owner != stage.reads.end());
-        // Validate the existing binding now. The unchanged plan repeats
-        // these checks against the current descriptor on every rebind.
-        archive_graphics::bind(std::span(&*owner,1),request.users,request.memory);
-        pred.overwrite(dst,require);
-        sm.invalidate(dst);
-        const auto name = "p" + std::to_string(i.programCounter);
-        body += "    uint " + name + " = " + keep + " ? b" + std::to_string(owner->slot) +
-                "[" + std::to_string(word.offset/4) + "] : 0u;\n";
-        waiting.push_back({dst,name});
+        if (draw) archive_graphics::bind(std::span(&*owner,1),draw->users,draw->memory);
+        for (unsigned n = 0; n < i.dataDwordCount; ++n) {
+            pred.overwrite(dst+n,require);
+            sm.invalidate(dst+n);
+            auto name = "p" + std::to_string(i.programCounter);
+            if (i.dataDwordCount > 1) name += "_" + std::to_string(n);
+            body += "    uint " + name + " = " + keep + " ? b" + std::to_string(owner->slot) +
+                    "[" + std::to_string(word.offset/4+n) + "] : 0u;\n";
+            waiting.push_back({dst+n,name});
+        }
+    }
+
+    // Both terminal filters may reject every lane. Only reuse a prefix
+    // already required before either filter. A larger snapshot alone does
+    // not increase the bytes uploaded by bind(). The remaining path is
+    // lane-local, so discarded helpers need no value from this load.
+    void filtered(const ShaderRecompiler::RdnaInstruction& i, const std::string& keep,
+                  const PixelRequest& request, PixelPredicates& pred, ScalarMemory& sm,
+                  const PixelStageBuilder& stage, std::string& body, auto require) {
+        require(direct(&i));
+        covered(i,keep,&request,pred,sm,stage,body,require);
+    }
+
+    // check_complement verified both EXECZ targets and the saved quad.
+    // A lane bit gates local uses only. It cannot decide a wave branch.
+    // bind() requires the entire prefix on every draw, even on the bypass.
+    void retained(const ShaderRecompiler::RdnaProgram& program,
+                  const ShaderRecompiler::RdnaInstruction& i, PixelPredicates& pred,
+                  ScalarMemory& sm, const PixelStageBuilder& stage, std::string& body, auto require) {
+        using namespace ShaderRecompiler;
+        const auto& arm = pred.regions.front();
+        const auto* wait = FindInstructionAtProgramCounter(program,i.programCounter+8);
+        require(i.family == RdnaInstructionFamily::SMEM && i.wordCount == 2 &&
+                i.dataDwordCount == 4 && i.source0.kind == RdnaOperandKind::ScalarRegister &&
+                i.destination.kind == RdnaOperandKind::ScalarRegister && (i.rawWords[1] >> 25) == 125 &&
+                waiting.empty() && sm.pending_words().none() && !arm.alternate &&
+                wait && wait->programCounter < arm.target && wait->op == RdnaOpcode::SWaitcnt &&
+                wait->rawWords[0] == 0xbf8cc07fu);
+        // The drain publishes literals, never descriptor definitions.
+        // alternate() forgets all four written words before the other arm.
+        covered(i,arm.condition,nullptr,pred,sm,stage,body,require);
     }
 
     void validate(const PixelStageBuilder& stage, auto require) const {
