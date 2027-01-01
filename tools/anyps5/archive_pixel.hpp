@@ -160,7 +160,15 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         // Only straight-line vector moves may separate the local comparison
         // from its consumer. Never promote this proof to PixelMask::uniform.
         if (i.op != O::VMovB32 && i.op != O::SCbranchVccz) arm_vote.clear();
-        if (pc < vote_join) {
+        // A nested load owns its entire queue. Its drain must precede
+        // the bypass target, even if the target itself is a wait.
+        if (vote_join && pc == vote_join) require(choices.waiting.empty());
+        const bool delayed = pc < vote_join && !choices.waiting.empty();
+        if (delayed) {
+            // Only lane-local arithmetic can overlap the load. The normal
+            // operand checks reject reads of the four invalidated words.
+            require(PixelReadChoice::before_drain(i));
+        } else if (pc < vote_join) {
             // Literal scratch writes invalidate their pair and are forgotten
             // at the join. SMEM must still pass the scalar issue check.
             require(i.family == F::SMEM ||
@@ -174,7 +182,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         // Ordinary read choices still allow only mask writes or another choice.
         const bool filtered_mad = coverage.second_quad_filter && i.op == O::VMadF32 &&
                                   i.family == F::VOP3 && i.destination.kind == K::VectorRegister;
-        if (!choices.waiting.empty() && !filtered_mad && i.op != O::SWaitcnt && i.op != O::SCbranchVccz) {
+        if (!choices.waiting.empty() && !delayed && !filtered_mad &&
+            i.op != O::SWaitcnt && i.op != O::SCbranchVccz) {
             require((i.op == O::SAndB64 || i.op == O::VCmpLtF32) && pred.pair(i.destination));
             for (const auto& word : choices.waiting) require((word.dst & ~1u) != physical(i.destination));
         }
@@ -994,10 +1003,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require(!loop && !outer && !row && choices.waiting.empty());
                 choices.filtered(i,coverage.keep,request,pred,sm,result,body,require);
             } else if (i.op == O::SBufferLoadDwordx4 && complement_pc &&
-                       pred.regions.size() == 1 && pred.regions.front().start == complement_pc &&
+                       (pred.regions.size() == 1 || (pc < vote_join && pred.regions.size() == 2 &&
+                        pred.regions.back().target == vote_join)) &&
+                       pred.regions.front().start == complement_pc &&
                        pred.activity() == PixelPredicates::Activity::unresolved) {
                 choices.retained(program,i,pred,sm,result,body,require);
-                retained_read = &i;
+                if (pred.regions.size() == 1) retained_read = &i;
             } else if (pixel_scalar_read(program,i,pred,sm,result,args,require)) pending = true;
             break;
         case O::SWaitcnt:

@@ -963,6 +963,72 @@ static void carried_intersection() {
         code[index] = word;
         reject(code,9);
     }
+    // Replace VCC with a literal, then overlap an independent multiply
+    // with a second covered x4. Keep one instruction between the joins.
+    auto nested_read = vote;
+    nested_read[35] += 7;
+    nested_read[44] += 6;
+    nested_read.erase(nested_read.begin()+45);
+    nested_read.insert(nested_read.begin()+45,{0xbeea03ff,0x40000000,0xf4280c00,0xfa000000,
+                                               0x1002006a,0xbf8cc07f,0x7e000230,0x7e020300});
+    for (unsigned width : {32u,64u}) for (unsigned n = 0; n < 4; ++n) {
+        PixelRequest request;
+        request.formats = 9;
+        request.wave_size = width;
+        nested_read[51] = 0x7e000230+n;
+        const auto stage = pixel_msl(RdnaInstructionDecoder{}.Decode(nested_read),request);
+        const auto name = "p188_" + std::to_string(n);
+        check(stage.reads.size() == 1 && stage.reads.front().offset == 28 &&
+              stage.source.contains(name + " = (p136) && (p156) ? b0[" + std::to_string(n) + "] : 0u;") &&
+              stage.source.contains("r204 = " + name + ";") &&
+              stage.source.contains("join208_0_176 = p156 ? r204 : r164;") &&
+              stage.source.contains("join224_0 = !p136 ? r220 : join208_0_176;"));
+        const uint32_t users[]{0x2000,16u<<16,2,0x4dfac};
+        std::array<uint32_t,8> words{11,22,33,44};
+        for (uint32_t bits : {0u,0x80000000u,0x3f800000u,0x7fc12345u}) {
+            words[6] = bits;
+            std::array<uint8_t,32> data{};
+            std::memcpy(data.data(),words.data(),data.size());
+            const ps5::gpu::Snapshot memory{0x2000,data};
+            const ps5::gpu::Snapshot short_range{0x2004,std::span(data).subspan(4)};
+            try { archive_graphics::bind(stage.reads,users,{&short_range,1}); check(false); }
+            catch (const ps5::gpu::Error& e) { check(std::string_view(e.reason) == "missing_range"); }
+            const auto bound = archive_graphics::bind(stage.reads,users,{&memory,1});
+            uint32_t payload, comparison;
+            std::memcpy(&payload,bound.at(0).data.data()+4*n,4);
+            std::memcpy(&comparison,bound.at(0).data.data()+24,4);
+            for (uint64_t mask : {0ull,14ull,0x5555555555555555ull,~0ull}) {
+                mask &= ~0ull >> (64-width);
+                const bool issue = mask && std::bit_cast<float>(bits) > 0.f;
+                for (unsigned lane = 0; lane < width; ++lane) {
+                    const bool live = mask & (1ull << lane);
+                    const bool local = live && comparison && comparison <= 0x7f800000u;
+                    check((live ? (local ? payload : 0) : 9) == (!live ? 9 : issue ? words[n] : 0));
+                }
+            }
+        }
+        code = nested_read;
+        code[49] = 0x10020030+n; // early consumer of each pending word
+        reject(code,9);
+    }
+    for (auto [index,word] : std::initializer_list<std::pair<unsigned,uint32_t>>{
+             {47,0xf4280c08}, {48,0xfa000014}, {48,0xfa000001}, // different descriptor, short, unaligned
+             {48,0x02000000}, {47,0xf4280200}, // dynamic offset, saved mask
+             {49,0xbeb00380}, {49,0xbeea0380}, {49,0xbf820001}, // scalar effects or branch
+             {50,0xbf8cc17f}, {50,0x1002006a}, {44,0xbf860005}, // partial, absent, wait at join
+             {52,0x7e020230}, {52,0x7e02026a}, {55,0x7e000230}}) { // escaped load or VCC
+        code = nested_read;
+        code[index] = word;
+        reject(code,9);
+    }
+    code = nested_read;
+    code.insert(code.begin()+57,0x7e000230); // after outer EXEC restoration
+    reject(code,9);
+    code = nested_read;
+    code[35] += 2;
+    code[44] += 2;
+    code.insert(code.begin()+50,{0xf4280c00,0xfa000000}); // overlapping pending x4
+    reject(code,9);
     // A literal may reuse VCC after the branch. Neither the previous
     // mask nor the conditional literal is available at the inner join.
     code = vote;
