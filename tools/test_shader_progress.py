@@ -368,6 +368,48 @@ def fixtures(probe, tmp):
         check_marker('graphics-field-' + str(index), bad,
                      dict(status='blocked', reason='unsupported_sync', word=0))
 
+    # Unlike graphics-delayed's unrelated register, this table supplies
+    # fold_indexed_compute's program pair, resources and all three axes.
+    compute = [(0x20c, 11), (0x20d, 0), (0x212, 1), (0x213, 0xb9c),
+               (0x207, 8), (0x208, 8), (0x209, 1)]
+
+    def delayed(name, regs=compute, users=image, before=(), gap=(), after=(), packet=plane,
+                tail=(), expected=None):
+        setup = list(before) + table[:-1] + [len(regs)] + users + list(gap)
+        prefix = setup + graphics_barrier(len(setup)) + list(after)
+        data = b''.join(struct.pack('<II', *pair) for pair in regs)
+        check_marker('delayed-' + name, prefix + packet + list(tail),
+                     expected or dict(status='blocked', reason='unsupported_dispatch', word=len(prefix)),
+                     [(0x8000, data)])
+
+    delayed('draw', tail=draw, expected=dict(status='reduced', draws=1))
+    delayed('repeat-checksum', regs=compute + [(0x228, 0), (0x22a, 2), (0x22a, 3)],
+            packet=[plane[0], 0x55555555, 3, 1, 0x41], expected=dict(status='reduced', draws=0))
+    for j, (reg, _) in enumerate(compute):
+        delayed('missing-' + str(j), regs=compute[:j] + compute[j+1:],
+                before=[0xc0017600, reg, 1])
+        delayed('duplicate-' + str(j), regs=compute + [(reg, 2)])
+    delayed('split', regs=compute[:1] + compute[2:] + compute[1:2])
+    delayed('null', regs=[(0x20c, 0)] + compute[1:])
+    delayed('count', regs=compute[:3] + [(0x213, 0xb98)] + compute[4:])
+    delayed('axis', regs=compute[:-1] + [(0x209, 0)])
+    delayed('origin', before=[0xc0017600, 0x204, 1])
+    delayed('unknown', regs=compute + [(0x220, 1)])
+    delayed('short', users=bank)
+    delayed('wide', users=[0xc0107600, 0x240] + list(range(16)))
+    delayed('base', users=[image[0], 0x241] + image[2:])
+    delayed('overwrite', gap=[0xc0017600, 0x240, 1])
+    delayed('replace', after=image)
+    delayed('interrupt', after=draw)
+    delayed('reused', after=plane)
+    delayed('threads', packet=plane[:-1] + [0x61])
+    delayed('overflow', packet=[plane[0], 0x55555556, 3, 1, 0x41])
+    delayed('table-write', before=release[:3] + [0x8000, 0] + release[5:])
+    alias = release[:3] + [0x3000, 0] + release[5:]
+    delayed('command-write', before=alias)
+    delayed('later-write', tail=alias,
+            expected=dict(status='blocked', reason='sync_label', word=len(run + barrier)))
+
     check_marker('pair', pair + both, dict(status='reduced', draws=0))
     check_marker('pair-draw', pair + both + draw, dict(status='reduced', draws=1))
     check_marker('pair-missing', pair + both, dict(status='blocked', reason='missing_range', word=0), [])
