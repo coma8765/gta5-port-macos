@@ -141,6 +141,67 @@ struct VertexVccRead {
             E::combine(E::shr,raw,{{{E::literal,14}}}),{{{E::literal,4095}}});
     }
 
+    // Track the executed prefix, not just the PC. Vector moves may consume
+    // intermediate results but cannot stand in for a missing scalar producer.
+    enum class FieldStep { initial, low, masked, compared, selected, shifted, consumed };
+
+    bool advance_field(const ShaderRecompiler::RdnaInstruction& i, const ScalarMemory& sm,
+                       FieldStep& step) const {
+        using namespace ShaderRecompiler;
+        using K = RdnaOperandKind;
+        using F = RdnaInstructionFamily;
+        using enum RdnaOpcode;
+        using enum FieldStep;
+        const auto& a = i.source0;
+        const auto& b = i.source1;
+        const auto& d = i.destination;
+        const auto pc = i.programCounter-start;
+        auto exact = [&](unsigned delta, RdnaOpcode op, F family, unsigned bits) {
+            return pc == delta && i.op == op && i.family == family && i.wordCount == 1 &&
+                   i.rawWords[0] == bits && i.sourceCount == 2;
+        };
+        switch (step) {
+        case initial:
+            if (!nested_field(i,sm)) return false;
+            if (d.kind == K::VccLo) step = low;
+            break;
+        case low:
+            // Same s4 as both extractions. The two VCC words are data.
+            if (!exact(68,SAndB32,F::SOP2,0x876b9f04u) || d.kind != K::VccHi ||
+                a.kind != K::ScalarRegister || a.reg != data ||
+                b.kind != K::IntegerInlineConstant || b.value != 31) return false;
+            step = masked;
+            break;
+        case masked:
+            if (!exact(72,SCmpEqU32,F::SOPC,0xbf066a80u) || a.kind != K::IntegerInlineConstant ||
+                a.value != 0 || b.kind != K::VccLo) return false;
+            step = compared;
+            break;
+        case compared:
+            // Capture bit 26 == 0 in s[0:1] before the shift replaces SCC and VCC_LO.
+            if (!exact(76,SCselectB64,F::SOP2,0x8580807eu) || d.kind != K::ScalarRegister ||
+                d.reg != 0 || a.kind != K::ExecLo || b.kind != K::IntegerInlineConstant || b.value != 0)
+                return false;
+            step = selected;
+            break;
+        case selected:
+            if (!exact(80,SLshlB32,F::SOP2,0x8f6a846bu) || d.kind != K::VccLo ||
+                a.kind != K::VccHi || b.kind != K::IntegerInlineConstant || b.value != 4) return false;
+            step = shifted;
+            break;
+        case shifted:
+            if (pc != 84 || i.op != VCndmaskB32 || i.family != F::VOP3 || i.wordCount != 2 ||
+                i.rawWords[0] != 0xd5010000u || i.rawWords[1] != 0x00020b08u || i.sourceCount != 3 ||
+                d.kind != K::VectorRegister || d.reg != 0 || a.kind != K::VectorRegister || a.reg != 8 ||
+                b.kind != K::VectorRegister || b.reg != 5 || i.source2.kind != K::ScalarRegister ||
+                i.source2.reg != 0) return false;
+            step = consumed;
+            break;
+        case consumed: return false;
+        }
+        return true;
+    }
+
     // Ordered x > +0 iff the unsigned bits lie in [1, +inf]. Outside
     // that interval at least one of these differences has bit 31 set.
     static ScalarOffset vccz(unsigned load, unsigned word = 0) {

@@ -315,6 +315,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         bool inverted_save{};
         VertexVccRead target_read{};
         std::optional<LaneMask> nested_pair{};
+        VertexVccRead::FieldStep field_step{};
         std::optional<VertexVccArms> paired{};
         std::optional<VertexVccReload> reload{};
         std::optional<GuardedQuad> quad{};
@@ -808,14 +809,14 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 if (pending) {
                     check(i.op == SWaitcnt && i.wordCount == 1 && i.rawWords[0] == 0xbf8cc07fu);
                     nested_wait = true;
-                } else if (i.op == SBfeU32) {
-                    check(read_arm.nested_field(i,sm));
+                } else if (i.op != SBranch && (i.op != VMovB32 || d.kind != K::VectorRegister)) {
+                    check(read_arm.advance_field(i,sm,arm.field_step));
                     nested_field = true;
                     // save() kills the predicate. Restore the incoming vote
                     // only on bypass and discard both halves at the join.
                     arm.clobbers_vcc |= d.kind == K::VccLo;
                     arm.clobbers_scc = true;
-                } else check(i.op == SBranch || (i.op == VMovB32 && d.kind == K::VectorRegister));
+                }
             }
             const bool target_compare = guards.size() == 1 && arm.target_read.compare(i,sm);
             const bool field_group = arm.fields && arm.fields->accepts(pc);
@@ -1392,6 +1393,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 save(base+1,{}); // Discard the extracted field before restoring the pair.
                 masks[base] = *g.nested_pair;
                 g.nested_pair.reset();
+                // The private EXEC-or-zero mask supplies no words on bypass.
+                if (g.field_step >= VertexVccRead::FieldStep::selected) {
+                    save(0,{});
+                    save(1,{});
+                }
             }
             // Restart from the incoming definitions. The ordinary join
             // now selects the alternate against the completed first arm.

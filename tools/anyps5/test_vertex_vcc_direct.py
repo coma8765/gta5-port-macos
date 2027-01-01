@@ -17,6 +17,12 @@ BASE = [0xf4000d0f, 0xfa000000, LOAD_WAIT]  # s[30:31]+0
 RAW = [0xf400010f, 0xfa000004, LOAD_WAIT]   # s[30:31]+4 into s4
 FIELD = [0x9385ff04, 0x000c000e]  # s5 = s4[25:14], unsigned
 LOW = [0x93eaff04, 0x0001001a]  # VCC_LO = s4[26], unsigned
+MASK = 0x876b9f04  # VCC_HI = s4 & 31
+COMPARE = 0xbf066a80  # 0 == VCC_LO
+CAPTURE = 0x8580807e  # s[0:1] = SCC ? EXEC : 0
+SHIFT = 0x8f6a846b  # VCC_LO = VCC_HI << 4
+CHOOSE = [0xd5010000, 0x20b08]  # v0 = s[0:1] ? v5 : v8
+GROUP = [*RAW, *FIELD, *LOW, MASK, COMPARE, CAPTURE, SHIFT, *CHOOSE]
 VOTES = [GT[0], 0x86860005, GT[0], 0x86868406, GT[0], 0x86868607]
 
 
@@ -179,6 +185,66 @@ static_assert(run(0x7fc00000u, 0x80000000u, 1, 3, 42));
             self.lower(BASE + nested(prefix + [mov(reg, 129)] + LOW), 'SMovB32')
         self.lower(BASE + nested(prefix, LOW), 'SBfeU32')
         self.lower(nested(prefix + LOW), 'SLoadDword')
+
+    def test_nested_field_group(self):
+        # Toggle the two field boundaries, bit 26 and the five low bits
+        # independently. Both bypasses must still see the original votes.
+        values = (0, 1, 31, 32, 1 << 14, 1 << 25, 1 << 26, 0xfbffffff, 0xffffffff)
+        alternate = [0x87ea047e, 0xbf860001, 0x7e0a0283]
+        for source, expected in ((107, lambda x: x & 31), (106, lambda x: (x & 31) << 4),
+                                 (5, lambda x: (x >> 14) & 4095),
+                                 (256, lambda x: 42 if x & (1 << 26) else 41)):
+            active = GROUP + [0x7e0a0200 | source]
+            cases = [(raw, expected(raw)) for raw in values]
+            self.check_nested_join(self.lower(BASE + nested(active, alternate)), 41, cases)
+        bypass = [0x7e0a0283, 0xbf860001, 0x7e0a0284]
+        self.check_nested_join(self.lower(BASE + nested(GROUP + [0x7e0a026b], bypass)), 3)
+        # Observe the shared AND lowering's SCC before the compare replaces it.
+        stage = self.lower(GROUP[:8] + [0x85068182, 0x7e0a026b, 0x7e100206])
+        self.assertRegex(stage, r'uint (r\d+) = b22\[0\] & 31u;\s+'
+                                r'uint r\d+ = \(\1 != 0u\) \? 2u : 1u;')
+
+    def test_nested_field_group_scope(self):
+        for active in (GROUP[:8], GROUP[:9], GROUP[:10], GROUP[:11], GROUP):
+            self.lower(BASE + nested(active))
+            self.lower(BASE + nested(active + vertex.SELECT), 'VCndmaskB32')
+            self.lower([0xbf068080] + BASE + nested(active) + [0xbf840001, 0x7e0a0283], 'SCbranchScc0')
+        for reg in (0, 1, 4, 5, 106, 107):
+            use = [0x7e0a0200 | reg]
+            self.lower(BASE + nested(GROUP, use), 'VMovB32')
+            self.lower(BASE + nested(GROUP) + use, 'VMovB32')
+        # Bypass retains the incoming VCC predicate, never the private s[0:1].
+        self.lower(BASE + nested(GROUP, vertex.SELECT))
+        self.lower(BASE + nested(GROUP, CHOOSE), 'VCndmaskB32')
+        for pair in (CHOOSE, vertex.SELECT):
+            self.lower(BASE + nested(GROUP) + pair, 'VCndmaskB32')
+        self.lower(BASE + nested(GROUP + [0xf408000e, 0xd4000000]), 'SLoadDwordx4')
+
+    def test_nested_field_group_rejections(self):
+        for index, changes, op in (
+                (7, (1, 0x100, 0x10000), 'SAndB32'),
+                (8, (1, 0x100), 'SCmpEqU32'),
+                (9, (0x20000, 0x100), 'SCselectB64'),
+                (10, (1, 0x100, 0x10000), 'SLshlB32'),
+                (11, (1,), 'VCndmaskB32'),
+                (12, (1, 1 << 9, 2 << 18), 'VCndmaskB32')):
+            for change in changes:
+                bad = GROUP.copy()
+                bad[index] ^= change
+                self.lower(BASE + nested(bad), op)
+        self.lower(BASE + nested(RAW[:2] + [MASK]), 'SAndB32')
+        self.lower(BASE + nested(GROUP[:7] + [0x876bff04, 31]), 'SAndB32')
+        # Same PC, missing producer. Neither an earlier SCC nor either
+        # half of the original predicate can stand in for a skipped step.
+        for index, op in ((7, 'SCmpEqU32'), (8, 'SCselectB64'),
+                          (9, 'SLshlB32'), (10, 'VCndmaskB32')):
+            bad = GROUP.copy()
+            bad[index] = 0x7e0a0281
+            self.lower(BASE + nested(bad), op)
+        self.lower(BASE + nested(RAW + FIELD + [0x7e0a0281, 0x7e100282, MASK]), 'SAndB32')
+        for reg in (0, 1, 4, 5, 106, 107):
+            self.lower(BASE + nested(GROUP[:10] + [mov(reg, 129)] + GROUP[10:]), 'SMovB32')
+        self.lower(nested(GROUP), 'SLoadDword')
 
     def test_nested_word_rejections(self):
         arm = nested(RAW)
