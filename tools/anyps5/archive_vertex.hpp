@@ -213,16 +213,17 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                              a.negate && b.negate;
         const bool fp_sdwa = log || (d.explicitSdwaDst && i.family == F::VOP2 &&
                                     (i.op == VMulF32 || i.op == VSubF32));
-        auto plain = [&](const Arg& x, bool extract = false, bool dest = false) {
+        const bool abs_gt = i.op == VCmpGtF32 && a.absolute;
+        auto plain = [&](const Arg& x, bool src0 = false, bool dest = false) {
             const bool fp = mad || fp_sdwa || ((extrema || select) && !dest);
-            check((!x.absolute || (!dest && (fp || rcp_abs))) &&
+            check((!x.absolute || (!dest && (fp || rcp_abs || (src0 && abs_gt)))) &&
                   (!x.negate || (!dest && (fp || move || neg_add))) &&
                   !x.negateHi && (!x.clamp || (dest && fp)) &&
                   (!x.omod || (dest && fp_sdwa && x.omod <= 3)) &&
                   !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext &&
-                  (x.sdwaSel == 6 || (extract && x.sdwaSel < 6)));
+                  (x.sdwaSel == 6 || (src0 && move && x.sdwaSel < 6)));
         };
-        plain(a,move);
+        plain(a,true);
         for (const auto& x : {b,c,i.source3}) plain(x);
         plain(d,false,true);
         if (d.explicitSdwaDst) {
@@ -429,6 +430,16 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             save(physical(d),std::to_string(value)+"u",scalar_result(sm,i));
             break;
         }
+        case SAddI32: case SMulI32: {
+            check(phase == body && i.family == F::SOP2);
+            // Use unsigned words for the low 32 bits, including signed overflow.
+            const auto x = read(a), y = read(b);
+            const auto value = emit(x + (i.op == SAddI32 ? " + " : " * ") + y);
+            save(physical(d),value,scalar_result(sm,i));
+            if (i.op == SAddI32)
+                scc = "(~(" + x + " ^ " + y + ") & (" + x + " ^ " + value + ") & 0x80000000u) != 0u";
+            break; // SMUL leaves SCC intact.
+        }
         case SSubI32:
             if (phase == body) {
                 check(i.family == F::SOP2);
@@ -527,10 +538,10 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             // SOPK immediates are already sign-extended by the decoder.
             save(physical(d), read(a), scalar_result(sm,i));
             break;
-        case SCmpEqU32: case SCmpLgU32:
+        case SCmpEqU32: case SCmpLgU32: case SCmpGtU32:
             check(phase == body && i.family == F::SOPC);
             comparison = scalar_result(sm,i);
-            scc = read(a) + (i.op == SCmpEqU32 ? " == " : " != ") + read(b);
+            scc = Compare::integer(i.op,read(a),read(b));
             break;
         case SCselectB32:
             check(phase == body && !scc.empty());
@@ -622,11 +633,33 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         case VCmpNeqF32: case VCmpGeF32: case VCmpLeF32: case VCmpLtF32: case VCmpGtF32: {
             check((phase == body || (phase == position && primitive_done)) && i.family == F::VOPC);
             if (i.op == VCmpNeqF32) {
-                // Only full-width SDWA inline/SGPR with implicit VCC is proven uniform here.
-                check(i.wordCount == 2 && (i.rawWords[0] & 511) == 249 &&
-                      (i.rawWords[1] & 0xffffff00u) == 0x86860000u &&
-                      a.kind == K::IntegerInlineConstant && b.kind == K::ScalarRegister &&
-                      d.kind == K::VccLo && i.opcodeId == 13);
+                check(i.wordCount == 2 && (i.rawWords[0] & 511) == 249 && i.opcodeId == 13 &&
+                      a.kind == K::IntegerInlineConstant);
+                const auto mod = i.rawWords[1];
+                if (mod & 0x8000u) {
+                    // Explicit nonzero SGPR pair. Validate both words in predicate().
+                    check((mod & 0xffff00ffu) == 0x86860080u && d.kind == K::ScalarRegister &&
+                          d.reg != 0 && b.kind == K::ScalarRegister);
+                } else {
+                    // VCC_LO may itself hold the input DWORD. Read it before
+                    // publishing the predicate, which invalidates both halves.
+                    check((mod & 0xffffff00u) == 0x86860000u && d.kind == K::VccLo &&
+                          (b.kind == K::ScalarRegister || (immediate(a,0) && b.kind == K::VccLo)));
+                }
+            } else if (abs_gt) {
+                // DWORD abs(src0) > 0. Only the vector form has a proven explicit pair.
+                check(i.opcodeId == 4 && i.sourceCount == 2 && i.wordCount == 2 &&
+                      (i.rawWords[0] & 511) == 249 &&
+                      b.kind == K::IntegerInlineConstant && immediate(b,0));
+                const auto mod = i.rawWords[1];
+                if (mod & 0x8000u) {
+                    check((mod & 0xffff0000u) == 0x86260000u && a.kind == K::VectorRegister &&
+                          d.kind == K::ScalarRegister);
+                } else {
+                    check(d.kind == K::VccLo &&
+                          (((mod & 0xffffff00u) == 0x86260000u && a.kind == K::VectorRegister) ||
+                           ((mod & 0xffffff00u) == 0x86a60000u && a.kind == K::ScalarRegister)));
+                }
             } else if ((i.rawWords[0] & 511) == 249) {
                 const auto mod = i.rawWords[1];
                 check((mod & 0x7f7f0000u) == 0x06060000u &&
@@ -636,7 +669,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const bool floating = i.opcodeId < 16;
             compare_float |= floating;
             const auto condition = floating ?
-                "rdna_compare(" + read(a) + ", " + read(b) + ", " + std::to_string(i.opcodeId) + "u)" :
+                "rdna_compare(" + fp_source_bits(a,read(a)) + ", " + read(b) + ", " +
+                    std::to_string(i.opcodeId) + "u)" :
                 Compare::integer(i.op,read(a),read(b));
             // Prove a result for every possible vertex, independently of
             // lane grouping. Keep normal operand validation above, even
@@ -656,7 +690,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             predicate(d, result);
             // Snapshot the comparison now. Its SGPR may be reused before
             // the branch. Only a direct, retired buffer DWORD qualifies.
-            if (i.op == VCmpNeqF32 && immediate(a,0) && guards.empty() &&
+            if (i.op == VCmpNeqF32 && d.kind == K::VccLo && b.kind == K::ScalarRegister &&
+                immediate(a,0) && guards.empty() &&
                 !state.memory.empty() && words[b.reg].empty() && !sm.direct(b.reg,1)) {
                 const auto src = sm.value(b.reg);
                 if (src.terms.size() == 1 && src.terms.front().op == ScalarOffset::loaded &&

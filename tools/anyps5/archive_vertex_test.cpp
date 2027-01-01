@@ -177,6 +177,11 @@ void conditional_scalar_read() {
         throw std::runtime_error("accepted unverified scalar path");
     };
     data[2] = 0;
+    // A retired buffer source feeding s20:21 cannot specialize a VCC branch.
+    auto explicit_pair = body;
+    explicit_pair[4] |= 0x9400u;
+    explicit_pair.insert(explicit_pair.begin(),0x7d840a83); // divergent VCC
+    reject_at(explicit_pair,7,draw);
     reject_at(body,7,{});
     reject_at(body,7,{0,users}); // user words alone cannot authorize a read
     const Snapshot overlap[]{memory[0],memory[0]};
@@ -390,6 +395,60 @@ int main() try {
     constexpr Word save = 0xbe982414, restore = 0xbefe0418, execz = 0xbf880000;
     constexpr Word load = 0xf4240000 | (4u << 6) | 6u, offset = 0xfa000000;
     constexpr Word wait = 0xbf8cc07f, move = 0xbe860305, consume = 0x7e0a0206;
+    // Compare a complete VCC high word, then reuse it before the SCC branch.
+    constexpr Word scalar_gt = 0xbf08806b, mov_id = 0x7e0a0308;
+    for (Word value : {0u,1u,0x7fffffffu,0x80000000u,~0u}) {
+        for (Word branch : {0xbf840001u,0xbf850001u}) {
+            const auto src = translate(guarded({0xbeeb03ff,value,scalar_gt,0xbeeb0380,branch,mov_id}));
+            const auto condition = std::to_string(value) + "u > 0u";
+            const auto fallthrough = branch == 0xbf840001u ? condition : "!(" + condition + ")";
+            if (!src.contains("(" + fallthrough + ") ? r0 : id"))
+                throw std::runtime_error("unsigned SCC branch mismatch");
+        }
+    }
+    constexpr Word select_word = 0x85068182; // s6 = SCC ? 2 : 1
+    if (!translate(guarded({load,offset,wait,0xbf088104,select_word})).contains("(b4[0] > 1u) ? 2u : 1u") ||
+        !translate(guarded({0xbf088081,empty,select_word})).contains("(0u == 1u) ? 2u : 1u"))
+        throw std::runtime_error("retired scalar or replaced SCC mismatch");
+    reject_at(guarded({load,offset,0xbf088104}),16);
+    reject_at(guarded({scalar_gt}),14);
+    reject_at(guarded({0xbeeb0381,0x7d840a83,scalar_gt}),16); // varying mask replaces both words
+    // Both operations alias their source. The untouched VCC half remains a word.
+    constexpr Word mul_lo = 0x936ac46a, add_hi = 0x816bc16b;
+    const auto product = translate(guarded({0xbeea03ff,0x80000001,0xbeeb0381,full,
+                                            mul_lo,select_word,scalar_gt}));
+    if (!product.contains("r0 = 2147483649u * 4294967292u;") ||
+        !product.contains("(0u == 0u) ? 2u : 1u"))
+        throw std::runtime_error("low product clobbered SCC");
+    const auto sum = translate(guarded({0xbeeb03ff,0x80000000,0xbeea0382,empty,
+                                        add_hi,mul_lo,select_word}));
+    if (!sum.contains("r0 = 2147483648u + 4294967295u;") ||
+        !sum.contains("r1 = 2u * 4294967292u;") ||
+        !sum.contains("((~(2147483648u ^ 4294967295u) & (2147483648u ^ r0) & 0x80000000u) != 0u) ? 2u : 1u"))
+        throw std::runtime_error("signed add overflow or VCC alias mismatch");
+    reject_at(guarded({0x7d840a83,mul_lo}),15);
+    reject_at(guarded({0x7d840a83,add_hi}),15);
+    for (Word write : {0x936a8182u,0x816b8182u})
+        reject_at(guarded({0x7d840b05,write,0xbf870001,mov_id}),16);
+    constexpr Word neq20 = 0x7c1a28f9, pair20 = 0x86869480, neq_vcc = 0x7c1ad4f9;
+    constexpr Word choose = 0xd5010005, inputs = 261u | (264u << 9);
+    for (Word bits : {0u,0x80000000u,0x7fc00000u,0xbf800000u,1u}) {
+        const auto expected = "(rdna_compare(0u, " + std::to_string(bits) + "u, 13u)) ? inst : id;";
+        for (Word dst : {20u,106u}) {
+            const auto src = translate(guarded({0xbe8003ff | (dst << 16),bits,
+                dst == 20 ? neq20 : neq_vcc,dst == 20 ? pair20 : 0x86860080u,
+                choose,inputs | (dst << 18)}));
+            if (!src.contains(expected)) throw std::runtime_error("lost pre-write comparison word");
+        }
+    }
+    for (Word half : {20u,21u})
+        reject_at(guarded({0xbe940381,neq20,pair20,0xbe800380 | (half << 16),
+                           choose,inputs | (20u << 18)}),18);
+    reject_at(guarded({0xbe940381,neq20,pair20,neq20,pair20}),17);
+    reject_at(guarded({0x7d840a83,neq_vcc,0x86860080}),15);
+    reject_at(guarded({0xbe940381,0x7d840a83,neq20,pair20,0xbf870001,mov_id}),18);
+    for (Word bit : {8u,17u,21u,23u,25u,28u,31u})
+        reject(guarded({0xbe940381,neq20,pair20}),16,1u << bit);
     auto arm = guarded({0xbe860381, full, select_exec, save, execz | 4,
                         load, offset, wait, move, restore, consume});
     auto taken = decode(arm);
