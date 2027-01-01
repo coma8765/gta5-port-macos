@@ -110,6 +110,7 @@ if(BUILD_TESTING)
                     pixel_filtered_quad pixel_filtered_binding pixel_sample_vote vertex_join_pair
                     vertex_count_arm vertex_direct_count vertex_scc_word_shape vertex_count_xy
                     vertex_scc_direct_quad vertex_entry_vote_pair
+                    vertex_scc_pointer_quad vertex_exec_two_joins vertex_exec_descriptor_980
                     pixel_saved_vote pixel_exec_wide_payload pixel_nested_exec_pair pixel_exec_descriptor_pair
                     pixel_single_exec_pair pixel_exec_quad_reload
                     pixel_cmpx_lt_restore pixel_guarded_move pixel_packed_abs
