@@ -1,6 +1,8 @@
 #pragma once
 
 #include "archive_pixel_guarded_read.hpp"
+#include "archive_pixel_exec_descriptor_84.hpp"
+#include "archive_pixel_exec_late_descriptor.hpp"
 #include "archive_pixel_exec_buffer_eight.hpp"
 #include "archive_pixel_direct_exec_word.hpp"
 #include "archive_pixel_exec_quad_632.hpp"
@@ -83,6 +85,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     PixelDirectExecWord direct_word;
     PixelExecQuad632 exec_quad;
     PixelNestedExecPair nested;
+    PixelExecDescriptor84 shared_sampler;
+    PixelExecLateDescriptor late_descriptor;
     PixelSingleExecPair single_pair;
     PixelMultiVoteWord multi_vote;
     PixelSiblingWord sibling_word;
@@ -183,6 +187,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     unsigned vote_join = 0;
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
+        if (i.family == F::MIMG) require(shared_sampler.permits_sample(pc));
         uniform_prefix = uniform_prefix && pred.preserves_uniformity(i);
         exec_spill.check(i,require);
         if (wqm_spill.live()) {
@@ -340,7 +345,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require(pc < r.target || (&r == &pred.regions.back() && pc == r.target &&
                         (i.op == O::SMovB64 || i.op == O::SAndn2B64)));
             }
-            require((masked_write || i.family != F::MUBUF) && i.family != F::EXP &&
+            require((masked_write || i.family != F::MUBUF || pc == late_descriptor.consumer) &&
+                    i.family != F::EXP &&
                     i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32);
             // No other control edge or scalar effect may change this mask.
             // SMEM still goes through the wave-activity check below.
@@ -1166,6 +1172,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             auto get = [&](unsigned r){ return inputs.get(r,require); };
             auto put = [&](unsigned r, auto x){ inputs.put(r,std::move(x),require); };
             if (i.op == O::ImageLoad) inputs.image_load(i,result,body,sm,get,put,require,pred.active_lanes());
+            else if (pc == late_descriptor.consumer)
+                late_descriptor.consume(i,inputs,result,body,sm,get,put,require,pred.active_lanes());
             else inputs.buffer_load(i,result,body,sm,get,put,require,pred.active_lanes());
             break;
         }
@@ -1226,6 +1234,13 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                        taken_quad.matches(program,i,pred,sm,result)) {
                 choices.covered(i,pred.regions.front().condition,nullptr,pred,sm,result,body,require);
                 comparison.reset();
+            } else if (!pending && !loop && !outer && !row && !mask_loop && choices.waiting.empty() &&
+                       inputs.issued == inputs.retired &&
+                       ((wqm && !coverage.empty && back_edges.empty() &&
+                         shared_sampler.issue(program,i,pred,sm,result,args,require)) ||
+                        late_descriptor.issue(program,i,pred,back_edges.empty() ? ~0u : back_edges.begin()->first,
+                                              sm,result,args,require))) {
+                pending = true;
             } else if (pixel_scalar_read(program,i,pred,sm,result,args,require)) {
                 eight.commit(pc,result.reads.back(),pred,body,require);
                 nested.commit(pc,result.reads.back(),pred,body,require);
