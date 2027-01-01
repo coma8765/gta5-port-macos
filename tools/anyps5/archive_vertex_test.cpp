@@ -855,7 +855,18 @@ int main() try {
     reject_at(guarded({0x7d840a83,0xbeeb0381,mul5,abs_vector_lo}),16); // high cannot restore low
     reject_at(guarded({0xbeeb0381,mul5,abs_vector_lo}),15); // high alone
     reject_at(guarded({0xbeea0381,0x7d840a83,mul5,clamp_lo}),16); // mask replaces word
-    reject_at(guarded({0xbeeb0381,mul5,clamp_lo ^ 1}),15); // unsupported high input
+    constexpr Word clamp_hi = 0x2686266b, load_hi = load_lo + (1u << 6);
+    // A scalar write owns just its DWORD, independently of the wave width.
+    const auto high = guarded({0x7d840a83,0x926b9787,0xbeea0380,mul5,clamp_hi,0x7e100305});
+    if (!translate(high).contains("saturate(as_type<float>(1065353216u) * abs(as_type<float>(id)))") ||
+        !translate(guarded({load_hi,offset,wait,mul5,clamp_hi})).contains(
+            "saturate(as_type<float>(b4[0]) * abs(as_type<float>(id)))"))
+        throw std::runtime_error("lost high VCC scalar product");
+    reject_at(guarded({0xbeea0381,mul5,clamp_hi}),15);
+    reject_at(guarded({0xbeeb0381,0x7d840a83,0xbeea0381,mul5,clamp_hi}),17);
+    reject_at(guarded({0xbeeb0381,load_hi,offset,mul5,clamp_hi}),17);
+    reject_at(guarded({load_hi,offset,wait | 0x100,mul5,clamp_hi}),17);
+    for (unsigned bit = 8; bit < 32; ++bit) reject(high,18,1u << bit);
     if (!translate(guarded({load,offset,wait,mul5,abs_scalar ^ 20u ^ 4u})).contains(
             "abs(as_type<float>(b4[0])) * as_type<float>(id)"))
         throw std::runtime_error("retired scalar absolute source missing");
@@ -1018,6 +1029,24 @@ int main() try {
         reject_at(guarded({0x7d840b05,op,0xbf870001,mov_id}),16);
     constexpr Word neq20 = 0x7c1a28f9, pair20 = 0x86869480, neq_vcc = 0x7c1ad4f9;
     constexpr Word choose = 0xd5010005, inputs = 261u | (264u << 9);
+    constexpr Word lt_vcc = 0x7c02d4f9, abs5 = 0x86260005, select_vcc = inputs | (106u << 18);
+    const auto less = guarded({load_lo,offset,wait,lt_vcc,abs5,choose,select_vcc});
+    if (!translate(less).contains("(rdna_compare((id & 0x7fffffffu), b4[0], 1u)) ? inst : id;"))
+        throw std::runtime_error("lost pre-write low word in absolute comparison");
+    reject_at(guarded({0xbeea0381,load_lo,offset,lt_vcc,abs5}),17);
+    reject_at(guarded({load_lo,offset,wait | 0x100,lt_vcc,abs5}),17);
+    reject_at(guarded({0xbeea0381,load_hi,offset,lt_vcc,abs5}),17); // pending pair destination
+    reject_at(guarded({0xbeea0381,0x7d840a83,0xbeeb0381,lt_vcc,abs5}),17);
+    reject_at(guarded({0xbeea0381,lt_vcc,abs5,lt_vcc,abs5}),17);
+    reject_at(guarded({0xbeea0381,lt_vcc,abs5,0xbf860001,mov_id}),17); // varying
+    for (Word half : {106u,107u}) {
+        reject_at(guarded({0xbeea0381,0xbeeb0381,lt_vcc,abs5,0x7e0a0200 | half}),18);
+        reject_at(guarded({0xbeea0381,lt_vcc,abs5,0xbe800380 | (half << 16),choose,select_vcc}),18);
+    }
+    for (unsigned bit = 8; bit < 32; ++bit)
+        if (bit != 21) reject(less,18,1u << bit); // plain comparison already supported
+    reject(less,18,5u ^ 30u);
+    reject(guarded({0xbeea0381,0xbeeb0381,lt_vcc,abs5}),16,1u << 9);
     // Save the incoming EXEC, restore it, then select the saved pair or
     // zero. Only a proven full mask can authorize the second arm's load.
     constexpr Word saved_select = 0x85948018, in_place = 0x85948014;
