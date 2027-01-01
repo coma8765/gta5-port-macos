@@ -66,6 +66,116 @@ static void resource_reads() {
         check(slot != stage.user_slot && slot != stage.reads[0].slot);
 }
 
+static void filtered_scalar_read() {
+    using namespace ps5::gpu;
+    constexpr Word wait = 0xbf8cc07f, reject_all = 0x85ea807e;
+    // Independent s40 load followed by two position-dependent masks on
+    // saved EXEC. Both empty edges skip the VCC load and its consumer.
+    const std::vector<Word> code{
+        0xf4200a00,0xfa0008f0,wait,
+        0xbe98047e,0xbefe0a7e,0x7e000280,
+        0x7d840480,0x8a986a18,0xbf84000d,0xbefe0a18,
+        0x7d840680,0x8a986a18,0xbf840009,0xbefe0a18,
+        0xf4201a80,0xfa0008e4,wait,0x7e00026a,0xbefe0418,
+        0xf800180f,0,0xbf810000,0xbefe0480,0xf8001c00,0,0xbf810000};
+    std::array<uint8_t,2304> data{};
+    Snapshot memory{0x2000,data};
+    const std::map<unsigned,Word> registers{
+        {0xa1c5,9},{0xa08f,15},{0xa08e,15},{0xa31c,(14u<<2) | (7u<<8)},
+        {0xa318,1},{0xa390,0},{0xa3b0,0},{0xa1b3,0x302},{0xa1b4,0x302},{0xa1b6,0},
+        {0x2c0b,4u<<1},{0x2c0c,0x2000},{0x2c0d,16u<<16},{0x2c0e,144},{0x2c0f,0x4dfac}};
+    auto get = [&](unsigned reg) -> std::optional<Word> {
+        if (registers.contains(reg)) return registers.at(reg);
+        return {};
+    };
+    auto request = draw_pixel_request(get,{});
+    request.resources(get,{&memory,1});
+    auto lower = [&](const auto& words) {
+        return pixel_msl(RdnaInstructionDecoder{}.Decode(words),request);
+    };
+    const auto stage = lower(code);
+    check(stage.reads.size() == 1 && stage.reads[0].offset == 2288);
+    check(stage.source.contains("p44 = p28 &&") &&
+          stage.source.contains("p44 ? b0[569] : 0u") &&
+          stage.source.contains("if (!p44) discard_fragment();"));
+    auto bind_stage = [&]{ return archive_graphics::bind(stage.reads,request.users,request.memory); };
+    check(bind_stage().front().data.size() == 2292);
+    auto invalid = [&](const auto& words) {
+        try { lower(words); }
+        catch (const std::runtime_error&) { return; }
+        catch (const Error&) { return; }
+        check(false);
+    };
+    auto stale = [&] {
+        invalid(code);
+        try { bind_stage(); check(false); }
+        catch (const Error&) {}
+    };
+    request.verified_draw = false;
+    invalid(code);
+    request.verified_draw = true;
+    request.users.pop_back();
+    stale();
+    request.users.push_back(0x4dfac);
+    request.memory = {};
+    stale();
+    memory.data = std::span(data).first(2279);
+    request.memory = {&memory,1};
+    stale();
+    memory.data = data;
+    request.users[2] = 142;
+    stale();
+    request.users[2] = 144;
+    request.users[0] += 16;
+    stale();
+    request.users[0] -= 16;
+    const Snapshot overlap[]{memory,{0x2000+2276,std::span(data).subspan(2276,4)}};
+    request.memory = overlap;
+    stale();
+    request.memory = {&memory,1};
+    auto exact = code;
+    exact[1] = 0xfa0008e4;
+    memory.data = std::span(data).first(2280);
+    check(lower(exact).reads.size() == 1);
+    memory.data = std::span(data).first(2279);
+    invalid(exact);
+    memory.data = data;
+    auto bad = code;
+    bad[8] += 2;
+    bad[12] += 2;
+    bad.insert(bad.begin()+16,{0xd5410004,256 | 256<<9 | 256<<18});
+    check(lower(bad).reads.size() == 1); // independent MAD before wait
+    bad[17] = 106 | 256<<9 | 256<<18;
+    invalid(bad); // MAD consumes pending VCC
+    bad = code;
+    request.users = {0x2000,16u<<16,144,0x4dfac,0x2000,16u<<16,144,0x4dfac};
+    bad[14] = 0xf4201a82; // different root with identical descriptor bytes
+    invalid(bad);
+    bad = code;
+    bad[1] = 0xfa00083c; // only 2112 bytes bound, even with a full snapshot
+    invalid(bad);
+    bad = code;
+    bad[16] |= 0x100; // pending at use
+    invalid(bad);
+    bad = code;
+    bad[14] = 0xf4200600; // overwrite filtered save
+    invalid(bad);
+    bad = code;
+    bad.insert(bad.begin()+3,0xbe810380); // clobber a descriptor word
+    invalid(bad);
+    bad = code;
+    bad.erase(bad.begin(),bad.begin()+3);
+    invalid(bad);
+    request.users.clear();
+    request.memory = {};
+    for (unsigned filter : {3u,7u}) {
+        auto empty = bad;
+        empty[filter] = reject_all;
+        const auto skipped = lower(empty);
+        check(skipped.reads.empty() && !skipped.source.contains("[[buffer("));
+    }
+}
+
 static void uniform_scalar_branches() {
     using namespace ps5::gpu;
     using Code = std::vector<Word>;
@@ -739,6 +849,7 @@ int main() {
     carried_intersection();
     pixel_pc();
     resource_reads();
+    filtered_scalar_read();
     uniform_scalar_branches();
     unsigned_scalar_skips();
     mixed_pixel_controls();

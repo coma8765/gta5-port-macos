@@ -697,6 +697,91 @@ void spill_descriptors() {
     }
 }
 
+void formatted_relative() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    Code code = fixture(20,3);
+    code.resize(14);
+    code.insert(code.end(), {
+        0x7e0e0308, // v7 = inst
+        0xe0002004,0x80020c05,0xbf8c3f70, // v12 = format_x(s8:11, id, +4), wait
+        0x341a1881,0x7e18050d, // v13 = v12 << 1, s12 = first active v13
+        0xbefc030c,0x7e148705, // M0 = s12, v10 = v[5 + M0]
+        0xf80008cf,0x0a0a0a0a,0xbf810000
+    });
+    std::array<Word,4> users{0x2000,8u << 16,3,0x14204};
+    std::array<Word,6> data{7,1,8,0x80000001,9,1};
+    const auto bytes = std::span(reinterpret_cast<const uint8_t*>(data.data()),sizeof(data));
+    const Snapshot memory[]{{0x2000,bytes},{0x2004,bytes.first(4)}};
+    VertexState draw{0,users,{memory,1},{},3};
+    auto run = [&] {
+        return vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code),draw).source;
+    };
+    auto invalid = [&] {
+        try { (void)run(); }
+        catch (const Error&) { return; }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted unproven formatted relative read");
+    };
+    if (!run().contains("uint r2 = r0;"))
+        throw std::runtime_error("shifted index did not select v7");
+    data[5] = 0;
+    invalid(); // last invocation disagrees
+    draw.vertex_count = 2;
+    if (!run().contains("uint r2 = r0;")) throw std::runtime_error("wrong draw range");
+    draw.vertex_count = 0;
+    invalid();
+    draw.vertex_count = 4;
+    invalid();
+    draw.vertex_count = 3;
+    for (Word value : {0u,2u,126u,0xffffffffu}) {
+        data[1] = data[3] = data[5] = value;
+        if (!value) {
+            if (!run().contains("uint r2 = id;")) throw std::runtime_error("wrong zero index");
+        } else invalid(); // v9 undefined, then beyond v255
+    }
+    data[1] = data[3] = data[5] = 1;
+    draw.memory = memory;
+    invalid(); // partial snapshot alias
+    const Snapshot short_view[]{{0x2000,bytes.first(23)}};
+    draw.memory = short_view;
+    invalid();
+    draw.memory = {memory,1};
+    draw.fixture = draw.memory;
+    invalid();
+    draw.fixture = {};
+    users[1] = 4u << 16;
+    invalid();
+    users[1] = 8u << 16;
+    draw.users = std::span(users).first(3);
+    invalid();
+    draw.users = users;
+    auto insert = [&](unsigned at, Word word) {
+        code.insert(code.begin()+at,word);
+        invalid();
+        code.erase(code.begin()+at);
+    };
+    insert(15,0x7e0a0308); // id overwritten
+    insert(15,0xbe880380); // descriptor clobbered
+    insert(18,0x7e180305); // stale load
+    insert(19,0x7e1a0305); // stale shift
+    insert(19,0xbf820001); // branch across first-lane read
+    insert(20,0xbe8c0380); // stale scalar
+    insert(21,0xbefc0380); // replaced M0
+    code[17] = 0xbf8c3f71; // pending formatted read
+    invalid();
+    code[17] = 0xbf8c3f70;
+    code[18] = 0x341a0a81; // shift id instead of load
+    invalid();
+    code[18] = 0x34181881; // in-place shift
+    code[19] = 0x7e18050c;
+    invalid();
+    code[18] = 0x341a1881;
+    code[19] = 0x7e12050d; // s9 aliases descriptor
+    code[20] = 0xbefc0309;
+    invalid();
+}
+
 void formatted_offsets() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -912,6 +997,7 @@ int main() try {
     scalar_sdwa_ashr();
     parameter_exports();
     volume_sample();
+    formatted_relative();
     formatted_offsets();
     scheduled_descriptor();
     descriptor_lifetimes();

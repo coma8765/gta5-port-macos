@@ -138,7 +138,7 @@ struct PixelCoverage {
     }
 
     void check_live(const ShaderRecompiler::RdnaInstruction& i, const PixelPredicates& pred,
-                    bool wqm, auto require) {
+                    bool wqm, bool verified_draw, auto require) {
         using namespace ShaderRecompiler;
         using O = RdnaOpcode;
         using F = RdnaInstructionFamily;
@@ -151,7 +151,8 @@ struct PixelCoverage {
             require(move || i.op == O::Exp || i.op == O::SEndpgm);
         }
         // A discarded wave might have skipped every resource access.
-        if (i.family == F::SMEM && !(second_quad_filter && wave == Activity::active &&
+        if (i.family == F::SMEM && !(second_quad_filter &&
+            (wave == Activity::active || (verified_draw && wave == Activity::unresolved)) &&
             wqm && pred.saved == pair && !pred.guarded() && i.op == O::SBufferLoadDword))
             throw std::runtime_error("unproven pixel scalar read path at byte " +
                                      std::to_string(i.programCounter));

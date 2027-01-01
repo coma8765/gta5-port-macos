@@ -14,6 +14,16 @@ struct PixelReadChoice {
     std::vector<Word> waiting;
     std::array<unsigned,32> required{};
 
+    static bool direct(const ShaderRecompiler::RdnaInstruction* i) {
+        using namespace ShaderRecompiler;
+        return i && i->op == RdnaOpcode::SBufferLoadDword && i->wordCount == 2 &&
+               i->unsupportedReason.empty() && i->family == RdnaInstructionFamily::SMEM &&
+               i->source0.kind == RdnaOperandKind::ScalarRegister &&
+               (i->destination.kind == RdnaOperandKind::ScalarRegister ||
+                i->destination.kind == RdnaOperandKind::VccLo) &&
+               i->dataDwordCount == 1 && (i->rawWords[1] >> 25) == 125;
+    }
+
     bool select(const ShaderRecompiler::RdnaProgram& program, unsigned pc,
                 const std::string& bit, PixelPredicates& pred, ScalarMemory& sm,
                 const PixelStageBuilder& stage, std::string& body, auto require) {
@@ -22,14 +32,6 @@ struct PixelReadChoice {
         const auto* a = FindInstructionAtProgramCounter(program,pc+4);
         const auto* jump = FindInstructionAtProgramCounter(program,pc+12);
         const auto* b = FindInstructionAtProgramCounter(program,pc+16);
-        auto direct = [](const RdnaInstruction* i) {
-            return i && i->op == O::SBufferLoadDword && i->wordCount == 2 &&
-                   i->unsupportedReason.empty() && i->family == RdnaInstructionFamily::SMEM &&
-                   i->source0.kind == RdnaOperandKind::ScalarRegister &&
-                   (i->destination.kind == RdnaOperandKind::ScalarRegister ||
-                    i->destination.kind == RdnaOperandKind::VccLo) &&
-                   i->dataDwordCount == 1 && (i->rawWords[1] >> 25) == 125;
-        };
         if (!direct(a) || !direct(b) || a->rawWords[0] != b->rawWords[0] ||
             !jump || jump->op != O::SBranch || jump->wordCount != 1 ||
             !jump->unsupportedReason.empty() || jump->branchTarget != pc+24 ||
@@ -57,6 +59,35 @@ struct PixelReadChoice {
                 std::to_string(b->memoryOffset/4) + "u];\n";
         waiting.push_back({dst,name});
         return true;
+    }
+
+    // Both terminal filters may reject every lane. Only reuse a prefix
+    // already required before either filter. A larger snapshot alone does
+    // not increase the bytes uploaded by bind(). The remaining path is
+    // lane-local, so discarded helpers need no value from this load.
+    void filtered(const ShaderRecompiler::RdnaInstruction& i, const std::string& keep,
+                  const PixelRequest& request, PixelPredicates& pred, ScalarMemory& sm,
+                  const PixelStageBuilder& stage, std::string& body, auto require) {
+        require(direct(&i) && sm.direct(i.source0.reg,4));
+        const unsigned dst = pred.physical(i.destination);
+        auto state = sm;
+        std::vector<Read> reads;
+        std::string args;
+        scalar_load(state,reads,args,i,dst);
+        const auto& word = reads.front();
+        const auto owner = std::ranges::find_if(stage.reads,[&](const Read& r) {
+            return r.prefix() && r.sgpr == word.sgpr && r.offset+r.bytes >= word.offset+4;
+        });
+        require(owner != stage.reads.end());
+        // Validate the existing binding now. The unchanged plan repeats
+        // these checks against the current descriptor on every rebind.
+        archive_graphics::bind(std::span(&*owner,1),request.users,request.memory);
+        pred.overwrite(dst,require);
+        sm.invalidate(dst);
+        const auto name = "p" + std::to_string(i.programCounter);
+        body += "    uint " + name + " = " + keep + " ? b" + std::to_string(owner->slot) +
+                "[" + std::to_string(word.offset/4) + "] : 0u;\n";
+        waiting.push_back({dst,name});
     }
 
     void validate(const PixelStageBuilder& stage, auto require) const {

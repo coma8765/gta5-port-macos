@@ -147,9 +147,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             pc += 4*i.wordCount;
             continue;
         }
-        // Until the common drain only independent mask writes and
-        // another checked choice may intervene. No arm can bypass it.
-        if (!choices.waiting.empty() && i.op != O::SWaitcnt && i.op != O::SCbranchVccz) {
+        // A filtered load can overlap lane-local MADs. Its destination is
+        // invalid in ScalarMemory until the drain, so read() rejects a RAW.
+        // Ordinary read choices still allow only mask writes or another choice.
+        const bool filtered_mad = coverage.second_quad_filter && i.op == O::VMadF32 &&
+                                  i.family == F::VOP3 && i.destination.kind == K::VectorRegister;
+        if (!choices.waiting.empty() && !filtered_mad && i.op != O::SWaitcnt && i.op != O::SCbranchVccz) {
             require((i.op == O::SAndB64 || i.op == O::VCmpLtF32) && pred.pair(i.destination));
             for (const auto& word : choices.waiting) require((word.dst & ~1u) != physical(i.destination));
         }
@@ -166,7 +169,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         while (pred.guarded() && pc == pred.regions.back().target &&
                (pred.regions.back().restore == pred.none || pred.regions.back().outer_restore))
             pred.join(pc,inputs,body,require);
-        coverage.check_live(i,pred,wqm,require);
+        coverage.check_live(i,pred,wqm,request.linked && request.verified_draw,require);
         if (write_pc == pc) {
             output->emit(i,inputs,body,require);
             pc += 8;
@@ -885,7 +888,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             if (pred.activity() == PixelPredicates::Activity::active && wqm &&
                 exec_spill.low != PixelExecSpill::none && dst <= saved && dst+i.dataDwordCount >= saved+2)
                 saved = pred.none;
-            if (pixel_scalar_read(i,pred,sm,result,args,require)) pending = true;
+            if (coverage.empty && coverage.wave == PixelPredicates::Activity::unresolved) {
+                require(!loop && !outer && !row && choices.waiting.empty());
+                choices.filtered(i,coverage.keep,request,pred,sm,result,body,require);
+            } else if (pixel_scalar_read(i,pred,sm,result,args,require)) pending = true;
             break;
         case O::SWaitcnt:
             if (!choices.waiting.empty() && !(i.rawWords[0] & 0x3f00u)) {
