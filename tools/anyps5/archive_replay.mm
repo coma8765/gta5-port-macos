@@ -75,7 +75,8 @@ static Pixels render_draw(const CommandEvent& draw, const WordBuffer& vertex,
     };
     const auto vertex_user = user_words(0x2c8c);
     auto vs = vertex_msl(RdnaInstructionDecoder{}.Decode(vertex.words),
-                         {.base = vertex.address, .users = vertex_user, .memory = memory});
+                         {.base = vertex.address, .users = vertex_user, .memory = memory,
+                          .vertex_count = draw.count});
     auto get = [&](unsigned reg){ return draw.get(reg); };
     auto request = pixel_request(get,vs.varyings,true);
     request.resources(get,memory);
