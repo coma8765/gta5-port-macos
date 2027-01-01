@@ -253,9 +253,12 @@ Elf app(uint32_t iterations, std::string_view mode) {
     constexpr uint64_t entry = 0x1100, init = 0x1200;
     Elf elf(0xfe10);
     elf.put(24, entry);
+    const bool search_guards = mode == "search-guards";
+    const bool search_proof = mode == "search-proof", search_effects = mode == "search-effects";
     const auto rx = scalar_mode(mode) ? 8192 : 4096; // checked RET requires executable lookahead
     elf.segment(1, 5, 0x1000, rx, rx);
-    elf.segment(1, 6, 0x4000, 4096, 4096);
+    const auto data_size = search_proof || search_effects ? 8192 : 4096;
+    elf.segment(1, 6, 0x4000, data_size, data_size);
     elf.segment(1, 4, 0x7000, 0x4000, 0x4000);
 
     uint32_t name = 1;
@@ -447,7 +450,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto qsort = sort ? import(++slots, "AEJdIVZTEmo") : 0;
     const auto kernel_clock = mode == "kernel-clock" ? import(++slots, "lLMT9vJAck0", true) : 0;
     const auto tail = mode == "search-tail" ? import(++slots, "Ovb2dSJOAuE") : 0;
-    const auto bsearch = mode == "search" || tail ? import(++slots, "NesIgTmfF0Q") : 0;
+    const auto bsearch = mode == "search" || search_proof || search_effects || search_guards || tail ? import(++slots, "NesIgTmfF0Q") : 0;
     elf.put(0x7804, slots + 1);
     if (core) tags.insert(tags.end(), {0x61000049, (0x40001ull << 32) + text("libScePosix")});
     if (dependencies) {
@@ -852,6 +855,89 @@ Elf app(uint32_t iterations, std::string_view mode) {
         emit({0x89,0xc7, 0x48,0x8b,0x35}); displacement(result + 8); // errno return and nanoseconds
         call(missing);
         emit({0xc3});
+        return elf;
+    }
+    if (search_guards) {
+        // Exact proof, but aliasing, short stride and an unbacked final
+        // record must all decline. Only the middle record is ever touched.
+        constexpr uint64_t key = 0x4120, compare = 0x1800;
+        elf.put(key, 5u);
+        elf.put(0x4ffc, 5u);
+        auto probe = [&](uint64_t k, uint64_t base, uint8_t n, uint8_t stride) {
+            emit({0x48,0x8d,0x3d}); displacement(k);
+            emit({0x48,0x8d,0x35}); displacement(base);
+            emit({0xba,n,0,0,0, 0xb9,stride,0,0,0, 0x4c,0x8d,0x05}); displacement(compare);
+            call(bsearch);
+            if (n) emit({0x48,0x39,0xf0}); // RAX == final RSI
+            else emit({0x48,0x85,0xc0});
+            emit({0x74,1,0xcc});
+        };
+        probe(key, key, 0, 4);
+        probe(key, key, 1, 4);
+        probe(key, 0x4ffc, 1, 2);
+        probe(key, 0x4ff8, 3, 4);
+        call(missing);
+        emit({0xc3});
+        pc = compare;
+        emit({0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3});
+        return elf;
+    }
+    if (search_proof || search_effects) {
+        // Stride seven, with the middle dword split across two pages.
+        constexpr uint64_t base = 0x5000 - 2 - 3 * 7, key = 0x4141, compare = 0x1800;
+        constexpr uint64_t count = 0x4160, expected = 0x4180;
+        unsigned index = 0;
+        for (auto v : {1u,2u,5u,5u,5u,9u,UINT32_MAX}) {
+            elf.put(base + index * 7, v);
+            elf.put(base + index * 7 + 4, uint8_t(index + 1));
+            ++index;
+        }
+        index = 0;
+        for (auto i : {0, 3,1,0, 3,5,6, 3, 3,5,4}) elf.put(expected + 4 * index++, 7 * i);
+        emit({0xe9}); displacement(0x1500);
+        pc = 0x1500;
+        emit({0x48,0x89,0xe3, 0x41,0xbc}); // save rsp, loop in r12d
+        elf.put(pc, iterations); pc += 4;
+        const auto repeat = pc;
+        emit({0x31,0xc0, 0x89,0x05}); displacement(count);
+        auto probe = [&](uint32_t value, uint8_t n, unsigned last, bool hit) {
+            emit({0xb8}); elf.put(pc, value); pc += 4;
+            emit({0x89,0x05}); displacement(key);
+            emit({0x48,0x8d,0x3d}); displacement(key);
+            emit({0x48,0x8d,0x35}); displacement(base);
+            emit({0xba,n,0,0,0, 0xb9,7,0,0,0, 0x4c,0x8d,0x05}); displacement(compare);
+            call(bsearch);
+            emit({0x48,0x39,0xdc,0x74,1,0xcc}); // rsp
+            emit({0x48,0x8d,0x15}); displacement(base + last * 7);
+            emit({0x48,0x39,0xd6,0x74,1,0xcc}); // final rsi
+            if (hit) emit({0x48,0x39,0xd0});
+            else emit({0x48,0x85,0xc0});
+            emit({0x74,1,0xcc});
+            emit({0x48,0x39,0x7c,0x24,0xe0,0x74,1,0xcc}); // saved key
+            emit({0x48,0x39,0x74,0x24,0xe8,0x74,1,0xcc}); // saved record
+            emit({0x48,0x83,0x7c,0x24,0xf0,0,0x74,1,0xcc});
+        };
+        probe(1, 1, 0, true);
+        probe(1, 7, 0, true);
+        probe(UINT32_MAX, 7, 6, true);
+        probe(5, 7, 3, true);
+        probe(6, 7, 4, false);
+        emit({0x8b,0x3d}); displacement(count);
+        emit({0x41,0xff,0xcc,0x0f,0x85}); displacement(repeat);
+        call(missing);
+        emit({0xc3});
+        pc = compare;
+        if (search_effects) {
+            // Check both guest pointers against an independent midpoint trace.
+            emit({0x48,0x8d,0x15}); displacement(key);
+            emit({0x48,0x39,0xd7,0x74,1,0xcc});
+            emit({0x8b,0x05}); displacement(count);
+            emit({0x48,0x8d,0x15}); displacement(expected);
+            emit({0x8b,0x04,0x82,0x48,0x8d,0x15}); displacement(base);
+            emit({0x48,0x01,0xd0,0x48,0x39,0xc6,0x74,1,0xcc});
+            emit({0xff,0x05}); displacement(count);
+        }
+        emit({0x8b,0x07,0x3b,0x06,0x0f,0x97,0xc0,0x1c,0,0x0f,0xbe,0xc0,0xc3});
         return elf;
     }
     if (bsearch) {
@@ -1549,7 +1635,8 @@ int main(int argc, char** argv) try {
     if (!mode.empty() && !scalar_mode(mode) && mode != "invalid" && mode != "worker" && mode != "preserved" && mode != "fault" && mode != "archive" &&
         mode != "indirect" && mode != "recycle" && mode != "address-wait" && mode != "tls" && mode != "dependencies" && mode != "heap-dependency" && mode != "reopen-dependency" && mode != "plugin" && !bundled && !lookup_mode(mode) && !libc_mode(mode) &&
         mode != "sort-hit" && mode != "sort-miss" && mode != "sort-mixed" &&
-        mode != "sort-proof" && mode != "sort-native" && mode != "sort-effects" && mode != "search" && mode != "search-tail" && mode != "kernel-clock" &&
+        mode != "sort-proof" && mode != "sort-native" && mode != "sort-effects" && mode != "search-proof" && mode != "search-effects" &&
+        mode != "search-guards" && mode != "search" && mode != "search-tail" && mode != "kernel-clock" &&
         mode != "core" && mode != "platform" && mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];

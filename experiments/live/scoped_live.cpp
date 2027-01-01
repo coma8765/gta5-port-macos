@@ -390,6 +390,8 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
     ScopedGrowth::install(engine, growth_stub);
     allow(growth_stop);
     ScopedBsearch searches;
+    const auto* search_option = std::getenv("PS5_EXPERIMENT_BSEARCH");
+    const bool specialize_search = search_option && std::string_view(search_option) == "1";
     constexpr auto search_stub = callbacks + 0x140;
     static_assert(search_stub > growth_stop + 1 && ScopedBsearch::stop(search_stub) + 1 < callbacks + page);
     ScopedBsearch::install(engine, search_stub);
@@ -1585,9 +1587,13 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
                     const bool search = nid == services::bsearch_nid;
                     CallbackStep step(search ? probe : nullptr, thread, Family::bsearch);
                     if (search && regs.rdx) {
-                        searches.begin(engine, thread, regs, progress.caller, context.worker.bottom,
-                                       context.worker.top, search_stub, plan.modules);
-                        step.finish(false);
+                        const bool isolated = thread == main_thread && !progress.workers_started;
+                        if (step.completed(searches.begin(engine, thread, regs, progress.caller,
+                                context.worker.bottom, context.worker.top, search_stub, plan.modules,
+                                specialize_search && isolated))) {
+                            session.waits.wake();
+                            complete_service();
+                        }
                         continue;
                     }
                     if (nid == ids[18] && lifetime.handling(regs.fs)) value = lifetime.begin(regs);

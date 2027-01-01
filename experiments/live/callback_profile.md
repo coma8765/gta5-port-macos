@@ -135,3 +135,21 @@ when scheduled. There was no duplicate comparator entry dispatch to remove.
 The [trampoline](https://github.com/coma8765/gta5-port-macos/issues/1583)
 and [general indirect lookup](https://github.com/coma8765/gta5-port-macos/issues/1575)
 remain separate work. Recheck these counts when either path changes.
+
+## Static bsearch experiment
+
+Set `PS5_EXPERIMENT_BSEARCH=1` to try synchronous searches before the
+first worker starts. This is off by default and independent of qsort.
+Only the admitted, spill-free ascending unsigned 32-bit leaf is eligible.
+The live checks cover R8, the trampoline, stack and both operand ranges.
+Other comparators and unsupported mappings use scheduled guest calls.
+
+Generate `search-proof` and `search-effects` with the same iteration count
+and prepare signed static workers as in the
+[benchmark guide](../../docs/benchmarking/README.md#time-the-prepared-worker).
+Each iteration issues five nonempty searches. With callback timing enabled,
+expect five native completions and zero invocations per eligible iteration
+or eleven guest invocations and returns on the checked path. Empty requests
+also count as native, so exclude them when counting proof hits. Compare
+complete scoped execution with callback timing disabled under the exclusive
+host lease, alternating the same prepared inputs.

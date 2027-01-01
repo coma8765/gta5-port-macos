@@ -415,10 +415,16 @@ void library_checks() {
     records[2].offset = 0;
     Dispatcher fallback(std::make_shared<Program>(mixed));
     using Status = CallbackProof::Status;
+    const CallbackTarget search{other, 4096, pc, Kind::bsearch};
     const CallbackTarget sort{other, 4096, pc, Kind::qsort};
     check(fallback.callback(memory, sort).status == Status::no_owner, "unadmitted proof");
     check(fallback.admit(memory) && !fallback.lookup(checked_base), "checked-only library");
     check(fallback.callback(memory, sort).unsigned_key == 2, "missing admitted proof");
+    check(fallback.callback(memory, search).unsigned_key == 2 &&
+          fallback.callback(memory, {other, 4096, pc+1, Kind::bsearch}).status == Status::absent &&
+          fallback.callback(memory, {other, 4095, pc, Kind::bsearch}).status == Status::wrong_image &&
+          fallback.callback(memory, {checked_base, 2, checked_base, Kind::bsearch}).status == Status::wrong_abi,
+          "bsearch proof mismatch");
     check(fallback.callback(memory, {other, 4096, pc+1, Kind::qsort}).status == Status::absent,
           "changed argument retained proof");
     check(fallback.callback(memory, {other, 4096, pc, Kind::atexit}).status == Status::wrong_abi,
@@ -441,6 +447,7 @@ void library_checks() {
         std::memcpy(session.extra, saved.data(), saved.size());
     };
     remap(1);
+    check(fallback.callback(memory, search).status == Status::stale, "stale bsearch proof");
     check(fallback.callback(memory, sort).status == Status::stale && fallback.current(memory) &&
           fallback.callback(memory, sort).unsigned_key == 2, "execute-only readmission");
     remap(6);

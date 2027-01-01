@@ -17,6 +17,11 @@ bool arm_owner_available();
 // A first-touch owner validates each new PC before publishing its leaf.
 bool arm_session_active(const Engine&);
 arm_native::CallbackProof native_callback(const Engine&, arm_native::CallbackTarget);
+// Paused, range-checked unsigned dword bsearch only. Consume the result
+// before the next guest dispatch, after committing the final bridge frame.
+std::optional<uint32_t> native_bsearch_flags(const Engine&, unsigned, const Registers&,
+                                             uint64_t stub, size_t stub_size, size_t body_size);
+void finish_native_bsearch(Engine&, unsigned, uint64_t last, uint32_t flags);
 // Paused and admitted automatic owner only. Returns guest FS by CPU slot
 // for comparison with the independently restored scheduler identities.
 std::vector<uint64_t> checkpoint_native(Engine&, ps5::checkpoint::Archive&);

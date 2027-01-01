@@ -227,6 +227,39 @@ def check(build, fixture, folder):
             assert boundary['retired_submissions'] == boundary['retired_releases'] == 0
         compare(worker, game)
 
+    # Every successful probe checks RAX, final RSI and the residual stack
+    # frame in guest code. The mutable leaf also checks the entire argument trace.
+    for mode in ('search-proof', 'search-effects', 'search-guards'):
+        game = folder / mode
+        subprocess.run([fixture, game, '3', mode], check=True)
+        worker, _ = prepare(game)
+        states = []
+        for enabled in ('0', '1'):
+            probe = dict(env, PS5_CALLBACK_TIMING='1', PS5_EXPERIMENT_BSEARCH=enabled)
+            p = subprocess.run([worker, game, '--execute-session', '--native-arm64', '--large-mappings',
+                                '--validate-runtime'], env=probe, capture_output=True, text=True, timeout=240)
+            assert p.returncode == 1 and json.loads(p.stdout)['reason'] == 'unresolved_call'
+            report, = [json.loads(line) for line in p.stderr.splitlines()
+                       if line.startswith('{"type":"runtime_validation"')]
+            line, = [s for s in p.stderr.splitlines() if s.startswith('CALLBACK_TOTAL phase=startup family=bsearch ')]
+            row = {k: int(v) for k, v in (field.split('=') for field in line.split()[3:])}
+            fast = mode == 'search-proof' and enabled == '1'
+            guards = mode == 'search-guards'
+            requests, native = (4, 1) if guards else (15, 15 if fast else 0)
+            calls = 3 if guards else 0 if fast else 33
+            assert (row['requests'], row['native'], row['completed']) == (requests, native, requests - native)
+            assert row['prepared'] == row['invocations'] == row['returns'] == calls
+            assert not any(row[k] for k in ('unmatched', 'cancelled', 'pending'))
+            if not guards:
+                assert report['current']['args'][0] == (11 if mode == 'search-effects' else 0)
+            assert report['event'] == requests + calls + 4
+            if mode == 'search-proof':
+                # Eliminated callbacks remove dispatches. Compare all service
+                # arguments, statuses and results independently of event IDs.
+                report = [dict(entry, event=None) for entry in [*report['history'], report['current']]]
+            states.append((json.loads(p.stdout), report))
+        assert states[0] == states[1], mode
+
     # Same signed worker, live registers and service history on both paths.
     # The effectful comparator records every ordered pair in guest memory.
     # Same RX and service site, different data. A countdown of four selects
