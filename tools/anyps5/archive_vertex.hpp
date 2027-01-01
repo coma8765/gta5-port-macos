@@ -835,10 +835,15 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             phase = allocated;
             break;
         case SBfmB32: {
-            check(phase == body && i.family == F::SOP2 && a.kind == K::IntegerInlineConstant &&
-                  b.kind == K::IntegerInlineConstant);
-            const uint32_t value = ((1u << (a.value & 31u)) - 1u) << (b.value & 31u);
-            save(physical(d),std::to_string(value)+"u",scalar_result(sm,i));
+            check(i.family == F::SOP2 && i.wordCount == 1 && i.sourceCount == 2 &&
+                  (phase == body || (parameters && d.kind == K::ScalarRegister)) &&
+                  a.kind == K::IntegerInlineConstant && b.kind == K::IntegerInlineConstant);
+            // BFM leaves SCC intact. Use the same literal for parameter data
+            // and scalar address provenance, retiring no pending reads.
+            auto mask = scalar_result(sm,i);
+            check(mask.terms.size() == 1 && mask.terms.front().op == ScalarOffset::literal);
+            const auto value = mask.terms.front().value;
+            save(physical(d),std::to_string(value)+"u",std::move(mask));
             break;
         }
         case SMaxI32: case SMinU32: {
