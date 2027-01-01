@@ -74,6 +74,24 @@ def run(probe):
     pixel('straddle', coords + sample + nested + image + [vm | 1, 0x7E000308, vm])
     pixel('skipped-vm', coords + sample + [0xBF820001, vm, 0x7E000308], 'VMovB32')
 
+    # s20 -> v4 -> VCC. Uniformity belongs to this exact converted value.
+    convert, test, init, replace = 0x7E081014, 0x7D0A0881, 0x7E000280, 0x7E000281
+    vote = [test, 0xBF860001, replace]
+    pixel('scalar-convert-vote', [init, convert, *vote], contains=['join'])
+    pixel('scalar-convert-nz', [init, convert, test, 0xBF870001, replace], contains=['join'])
+    pixel('scalar-convert-arm', [init, cmp, 0xBF840004, convert, *vote], contains=['join'])
+    pixel('overwritten-vote', [init, convert, 0x7E080302, *vote], 'SCbranchVccz')
+    pixel('varying-vote', [init, 0x7E081102, *vote], 'SCbranchVccz')
+    pixel('joined-vote', [init, convert, cmp, 0xBF840001, 0x7E080302, *vote], 'SCbranchVccz')
+    pixel('wqm-vote', [init, convert, 0xBE98047E, 0xBEFE0A7E, *vote, restore(24)], 'SCbranchVccz')
+    pixel('narrowed-vote', [init, compare(0xC2, 128, 2), save(12, VCC), convert,
+                            *vote, restore(12)], 'SCbranchVccz')
+
+    pixel('unsigned-vote', [init, 0x7E080C01, 0x7E0A0C02, 0x08080B04, *vote], contains=['join'])
+    pixel('varying-sub', [init, 0x7E080C01, 0x08080504, *vote], 'SCbranchVccz')
+    pixel('sdwa-vote', [init, 0x7E0802F9, 0x00960601, *vote], contains=['join'])
+    pixel('sdwa-preserve', [init, 0x7E080302, 0x7E0802F9, 0x00861001, *vote], 'SCbranchVccz')
+
     # A VM-only drain must neither reject nor release an outstanding
     # scalar read, even if the scalar wait is nested two levels deep.
     read = [0xF4080100, 0xFA000010]
@@ -297,6 +315,18 @@ def run(probe):
 
     pixel('broadcast', [0x7E0C0281, 0x7E120506, 0x7E000209], contains=['uint r8 = r0;'])
     pixel('broadcast-scalar', [0x7E0C0201, 0x7E120506, 0x7E000209], contains=['user_data[1]'])
+    first = [0x7E120504, 0x7E000209]
+    shifted = vop3(0xD7460004, 260, 129, 260)
+    pixel('converted-first', [convert, *first], contains=['uint r8 = r0;'])
+    pixel('shift-first', [init, convert, *shifted, cmp, 0xBF840002, *first],
+          contains=['uint r8 = (r4 << (1u & 31u)) + r4;', 'uint r28 = r8;', 'join'])
+    pixel('first-vcc-high', [0xF4241A86, 0xFA000000, LOAD_WAIT, 0x7E08106B, *shifted, *first],
+          contains=['uint r28 = r16;'])
+    pixel('early-vcc-high', [0xF4241A86, 0xFA000000, 0x7E08106B, *shifted, *first], 'VCvtI32F32')
+    pixel('first-after-skip', [convert, cmp, 0xBF840001, first[0], first[1]], 'VMovB32')
+    pixel('changed-lanes', [convert, 0xBE98047E, 0xBEFE0A7E, *first, restore(24)], 'VReadfirstlaneB32')
+    for operands in ((258, 129, 260), (260, 258, 260), (260, 129, 258)):
+        pixel('variable-shift', [convert, *vop3(0xD7460004, *operands), *first], 'VReadfirstlaneB32')
     pixel('varying', [0x7E120502], 'VReadfirstlaneB32')
     pixel('empty', [0x7E0C0281, save(12, 128), 0x7E120506], 'VReadfirstlaneB32')
     pixel('stale-broadcast', [0x7E0C0281, 0x7E0C0302, 0x7E120506], 'VReadfirstlaneB32')
