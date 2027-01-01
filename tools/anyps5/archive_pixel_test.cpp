@@ -643,6 +643,19 @@ static void multiple_samples() {
     reject(code,4);
 }
 
+static void floor_i32_mode() {
+    // Only the FP32 input denormal bit controls preservation for this conversion.
+    const uint32_t code[]{0x7e0202ff,0x807fffff,0x7e001b01,0xf800180f,0,0xbf810000};
+    const auto program = RdnaInstructionDecoder{}.Decode(code);
+    PixelRequest request;
+    request.formats = 9;
+    for (unsigned mode : {0u,0x10u,0x20u,0x30u,0xefu,0xffu}) {
+        request.float_mode = mode;
+        check(pixel_msl(program,request).source.contains(
+            mode & 0x10u ? "rdna_floor_i32(r0, true)" : "rdna_floor_i32(r0, false)"));
+    }
+}
+
 static void half_scale_floor() {
     // v5 is both a distinct source and, in the second run, the destination.
     uint32_t code[]{0x7e0a02ff,0,0x7e0048f9,0x0006c605,0xf800180f,0,0xbf810000};
@@ -2096,6 +2109,7 @@ int main() {
     scaled_arithmetic();
     doubled_mad();
     median_negation();
+    floor_i32_mode();
     half_scale_floor();
     float_forms();
     min3_negation();

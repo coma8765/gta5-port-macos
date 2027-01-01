@@ -182,19 +182,36 @@ constexpr uint r0 = id, r4 = inst;
            'VReadfirstlaneB32')
 
     out = pixel('floor', [0x7E001B00], contains=['rdna_floor_i32(r0, false)'])
-    vertex('floor', [0x7E0A1B05], contains=['rdna_floor_i32(id, false)'])
+    helper = re.search(r'inline uint rdna_floor_i32.*?\n}', out, re.S)[0]
+    vertex('floor', [0x7E0A1B05], contains=[helper, 'rdna_floor_i32(id, false)'])
     pixel('floor-scalar', [0x7E001A81], 'VCvtFlrI32F32')
     vertex('floor-missing', [0x7E0A1B1E], 'VCvtFlrI32F32')
-    helper = re.search(r'inline uint rdna_floor_i32.*?\n}', out, re.S)[0]
+    # Convert a distinct VGPR produced by a texture or formatted buffer read.
+    # VM(1) leaves the only result pending, even with a later full drain.
+    for stage, load, convert, operand in [
+            (pixel, [0x7E0802F0, 0x7E0A02F0, 0xF09C0108, 0x00400804], 0x7E001B08, 'as_type<uint>(texel16.x)'),
+            (vertex, [0xE0042000, 0x80021805], 0x7E0A1B18, 'word56_0')]:
+        stage('floor-ready', [*load, 0xBF8C3F70, convert], contains=[f'rdna_floor_i32({operand}, false)'])
+        for wait in ([], [0xBF8C3F71]):
+            stage('floor-pending', [*load, *wait, convert, 0xBF8C3F70], 'VCvtFlrI32F32')
+
     source += helper.replace('inline ', 'constexpr ') + '\n'
     for bits, expected in [
-            (0x80000000, 0), (0x80000001, 0), (0x80800000, -1), (0xBF000000, -1),
-            (0xBF800000, -1), (0xBF800001, -2), (0x3FFFFFFF, 1), (0x4EFFFFFF, 2147483520),
-            (0xCEFFFFFF, -2147483520), (0x4F000000, 2147483647), (0xCF000000, -2147483648),
+            (0x80000000, 0), (0x007FFFFF, 0), (0x80800000, -1), (0xBF000000, -1),
+            (0xBF7FFFFF, -1), (0xBF800000, -1), (0xBF800001, -2), (0x3FFFFFFF, 1),
+            (0x4EFFFFFF, 2147483520), (0xCEFFFFFF, -2147483520),
+            (0x4F000000, 2147483647), (0xCF000000, -2147483648),
+            (0x4F000001, 2147483647), (0xCF000001, -2147483648),
             (0x7F800000, 2147483647), (0xFF800000, -2147483648),
+            # The frontend selects the saturation endpoint by NaN sign.
+            (0x7F800001, 2147483647), (0xFF800001, -2147483648),
             (0x7FC00001, 2147483647), (0xFFC00001, -2147483648)]:
-        source += f'static_assert(rdna_floor_i32({bits}u, false) == {expected & 0xFFFFFFFF}u);\n'
-    source += 'static_assert(rdna_floor_i32(0x80000001u, true) == 0xffffffffu);\n'
+        for preserve in ('false', 'true'):
+            source += f'static_assert(rdna_floor_i32({bits}u, {preserve}) == {expected & 0xFFFFFFFF}u);\n'
+    # Only negative subnormals change their integer result when flushed.
+    for bits in (0x80000001, 0x807FFFFF):
+        source += f'static_assert(rdna_floor_i32({bits}u, false) == 0u);\n'
+        source += f'static_assert(rdna_floor_i32({bits}u, true) == 0xffffffffu);\n'
     subprocess.run(['clang++', '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'],
                    input=source, text=True, check=True)
 
