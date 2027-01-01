@@ -298,13 +298,38 @@ def fixtures(probe, tmp):
         check_marker(name, prefix + body,
                      dict(status='blocked', reason='unsupported_operation', word=len(prefix)))
 
-    # Two complete twelve-word user banks share one SH table. Only this
-    # pair requires a partial flush immediately before the cache event.
+    # Two complete twelve-word user banks share one SH table.
     first = [0xc00c7600, 0x240] + list(range(12))
     second = [0xc00c7600, 0x240] + list(range(12, 24))
     pair = table + first + grid + second + grid
     partial = [0xc0004600, 0x407]
     both = push + partial + flush + pop
+    # Each image flush requires both events. A subsequent full replacement
+    # can inherit the same table only across consecutive checked markers.
+    run = table + image + plane
+    repeat = image[:2] + list(range(14, 28)) + plane
+    check_marker('image-full', run + both, dict(status='reduced', draws=0))
+    check_marker('image-repeat', run + both + both + repeat + both + draw,
+                 dict(status='reduced', draws=1))
+    check_marker('image-resource', run + both, dict(status='blocked', reason='missing_range', word=0), [])
+    for name, before, after in [
+            ('order', run, push + event + partial + flush[2:] + pop),
+            ('unterminated', run, push[:-1] + [0x61626364] + both[len(push):]),
+            ('stale', run + draw, both), ('partial', run + both, marked),
+            ('unclosed', run + both + repeat, both[:-len(pop)])]:
+        check_marker('image-marker-' + name, before + after,
+                     dict(status='blocked', reason='unsupported_operation', word=len(before)))
+    for index in (0, *range(len(push), len(both))):
+        changed = both.copy()
+        changed[index] ^= 1
+        check_marker('image-field-' + str(index), run + changed,
+                     dict(status='blocked', reason='unsupported_operation', word=len(run)))
+    for name, between, tail in [('gap', draw + image, both), ('short', bank, both),
+                                ('missing', image, draw), ('stale', [], both)]:
+        before = run + both + between
+        check_marker('image-reuse-' + name, before + plane + tail,
+                     dict(status='blocked', reason='unsupported_dispatch', word=len(before)))
+
     check_marker('pair', pair + both, dict(status='reduced', draws=0))
     check_marker('pair-draw', pair + both + draw, dict(status='reduced', draws=1))
     check_marker('pair-missing', pair + both, dict(status='blocked', reason='missing_range', word=0), [])
