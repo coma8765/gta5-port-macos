@@ -224,8 +224,66 @@ static void check_masked_writes() {
     throw std::runtime_error("masked store authorized an active atomic");
 }
 
+static void check_pixel_counter() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    auto reject = [](auto operation) {
+        try { operation(); }
+        catch (const Error&) { return; }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted invalid counter draw");
+    };
+    SubmissionCapture capture{};
+    capture.origin = Origin::generated;
+    capture.fragment = {0x20000,{0,0}};
+    capture.resources.push_back({0x50002,{0,0,0,0}});
+    for (Address base : {0u,1u,0x20004u,0x50000u,0x50004u})
+        reject([&] { PixelCounter invalid(capture,base); });
+    reject([&] { PixelCounter invalid(capture,1ull << 48); });
+    capture.origin = Origin::live;
+    reject([&] { PixelCounter invalid(capture,0x70000); });
+    capture.origin = Origin::generated;
+    PixelCounter counter(capture,0x70000);
+    PixelRequest request;
+    request.linked = true;
+    request.formats = 9;
+    request.users = {0x70000,4 << 16,1,0x1014fac};
+    std::vector<Word> code{0x7e0002ff,0x01000000,0x7e080280,0xe0c86000,0x80000004,
+                           0xbf8c3f70,0xf800180f,0,0xbf810000};
+    auto translate = [&] { return pixel_msl(RdnaInstructionDecoder{}.Decode(code),request,&counter); };
+    const auto source = translate().source;
+    if (!source.contains("device atomic_uint* counter [[buffer(0)]]") ||
+        !source.contains("if (!simd_is_helper_thread()) old_count = atomic_fetch_add_explicit(counter, r0, memory_order_relaxed)") ||
+        !source.contains("uint4(old_count, old_count, old_count, old_count)"))
+        throw std::runtime_error("missing ordered counter return");
+    reject([&] { (void)pixel_msl(RdnaInstructionDecoder{}.Decode(code),request); });
+    auto invalid = [&](Word& word, Word replacement) {
+        const auto original = std::exchange(word,replacement);
+        reject(translate);
+        word = original;
+    };
+    invalid(request.users[0],0x70004);
+    invalid(request.users[1],8 << 16);
+    invalid(request.users[2],2);
+    invalid(request.users[3],0x4dfac);
+    invalid(code[2],0x7e080281); // nonzero record
+    invalid(code[2],0xbe8c2480); // EXEC change
+    invalid(code[3],0xe0c86004); // offset
+    invalid(code[4],0x80010004); // different SGPR binding
+    invalid(code[5],0xbf8c3f71); // vmcnt(1)
+    code[3] = 0xe0c82000;
+    code.erase(code.begin()+5);
+    const auto ignored = translate().source;
+    if (ignored.contains("old_count") || !ignored.contains("uint4(r0, r0, r0, r0)") ||
+        !ignored.contains("if (!simd_is_helper_thread()) atomic_fetch_add_explicit"))
+        throw std::runtime_error("counter clobbered the addend");
+    code.insert(code.begin()+5,{0xe0c82000,0x80000004});
+    reject(translate);
+}
+
 int main() {
     check_typed_offsets();
+    check_pixel_counter();
     check_pixel_writes();
     check_masked_writes();
     check_guarded_bindings();

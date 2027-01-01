@@ -36,17 +36,20 @@ def vertex(load_z=False, count_register=12):
     return words(*code, 0x7e1202f2, 0xf80008cf, 0x09080706, 0xbf810000)
 
 
-def run(exe, data, reject=None):
+def run(exe, data, reject=None, *, output=None):
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp) / "draw.ps5s"
         path.write_bytes(data)
-        result = subprocess.run([exe, path, "--probe-graphics"], capture_output=True)
+        args = output or ["--probe-graphics"]
+        result = subprocess.run([exe, path, *args], capture_output=True)
     if reject:
         assert result.returncode == 1 and not result.stdout and reject in result.stderr, result
         return
     if result.returncode == 77:
         sys.exit(77)
     assert result.returncode == 0, result.stderr
+    if output:
+        return struct.unpack("<I", result.stdout[:4])[0], list(struct.iter_unpack("<4I", result.stdout[4:]))
     return list(struct.iter_unpack("<4f", result.stdout))
 
 
@@ -77,7 +80,25 @@ def texture_draws(exe):
     run(exe, draw(data=texture[:-4]), b"missing_range")
 
 
+def counter_draws(exe):
+    # A normal float bit pattern for every nonzero count avoids subnormal
+    # flushing when the old values pass through the RGBA32Float attachment.
+    step = 0x01000000
+    output = ["--probe-graphics-counter", str(0x70000)]
+    for returns in (False, True):
+        ps = words(0x7e0002ff, step, 0x7e080280, 0xe0c86000 if returns else 0xe0c82000,
+                   0x80000004, 0xbf8c3f70, 0xf800180f, 0, 0xbf810000)
+        data = submission(vertex(), ps, bytes(32), mode=9, pixel_user=[0x70000, 4 << 16, 1, 0x1014fac])
+        run(exe, data, b"unproven writable buffer")
+        run(exe, data, b"counter_alias", output=[output[0], str(0x50000)])
+        count, pixels = run(exe, data, output=output)
+        covered = [p for i, p in enumerate(pixels) if i//8 > i%8]
+        assert count == 28 * step and len(covered) == 28
+        assert sorted(covered) == [(step * (n if returns else 1),)*4 for n in range(28)]
+
+
 def main(exe):
+    counter_draws(exe)
     texture_draws(exe)
     # Read the second float4, truncate two pairs to half, export compressed.
     ps = words(0xf4280100, 0xfa000010, 0xbf8cc07f, 0xd52f0002, 0xa04,
