@@ -10,9 +10,11 @@ namespace archive_graphics {
 inline unsigned pixel_lane_width(const PixelRequest& request,
                                  const ShaderRecompiler::RdnaProgram& program) {
     if (!request.verified_draw || !request.wave_size) return request.wave_size;
-    if (!request.base || request.base != request.wave_entry) return 0;
+    const auto entry = request.base ? request.base : request.width_only_entry;
+    if (!entry || entry != request.wave_entry || (request.base && request.width_only_entry)) return 0;
     try {
-        program_pc(request.base,program,0,request.memory,"pixel");
+        const auto pc = program_pc(entry,program,0,request.memory,"pixel");
+        if (request.width_only_entry && (pc.owner != entry || pc.size != program.code.size_bytes())) return 0;
     } catch (const std::runtime_error&) {
         return 0; // width-independent operations remain available
     }
