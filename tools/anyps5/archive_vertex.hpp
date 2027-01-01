@@ -208,8 +208,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         const bool neg_mac = i.family == F::VOP3 && i.op == VMacF32;
         if (neg_mac) {
             // The decoder takes the accumulator from VDST and ignores the SRC2 field.
-            check(i.wordCount == 2 && (i.opcodeId == 0x11f || i.opcodeId == 0x12b) &&
-                  a.kind == K::VectorRegister && b.kind == K::VectorRegister && a.negate != b.negate &&
+            const bool vector_mac = a.kind == K::VectorRegister &&
+                (i.opcodeId == 0x11f || i.opcodeId == 0x12b) && a.negate != b.negate;
+            const bool scalar_mac = a.kind == K::ScalarRegister && i.opcodeId == 0x11f &&
+                a.negate && !b.negate;
+            check(i.wordCount == 2 && (vector_mac || scalar_mac) && b.kind == K::VectorRegister &&
                   (i.rawWords[1] & 0xfffc0000u) == (a.negate ? 1u << 29 : 1u << 30));
         }
         const bool extrema = i.family == F::VOP3 && (i.op == VMin3F32 || i.op == VMax3F32);
@@ -255,12 +258,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 check(a.kind == K::VectorRegister && b.kind == K::VectorRegister &&
                       (i.rawWords[1] & 0xffffff00u) == 0x16160600u);
             } else if (i.op == VMulF32) {
-                // Full DWORD SGPR or VGPR times abs(VGPR), no other modifiers.
+                // Full DWORD absolute forms. read() requires a defined word even
+                // for VCC_LO: a lane predicate cannot supply scalar float bits.
                 const auto flags = i.rawWords[1] & 0xffffff00u;
                 check((flags & 0x6f6fbf00u) == 0x06060600u ||
-                      (b.kind == K::VectorRegister && b.absolute &&
-                       ((flags == 0x26860600u && a.kind == K::ScalarRegister) ||
-                        (flags == 0x26060600u && a.kind == K::VectorRegister))));
+                      (b.kind == K::VectorRegister &&
+                       ((flags == 0x06a60600u && a.kind == K::ScalarRegister && a.absolute) ||
+                        (flags == 0x26060600u && a.kind == K::VectorRegister && b.absolute) ||
+                        ((flags == 0x26860600u || flags == 0x26862600u) && b.absolute &&
+                         (a.kind == K::ScalarRegister || a.kind == K::VccLo)))));
             } else if (fp_sdwa) {
                 // Full DWORD sources and destination only, no ignored bits.
                 check(!d.sdwaDstUnused && !(i.rawWords[1] & (log ? 0xff400000u : 0x40400000u)));
