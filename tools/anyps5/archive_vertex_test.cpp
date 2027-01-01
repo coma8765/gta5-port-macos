@@ -426,6 +426,40 @@ int main() try {
     reject_at(guarded({add_shift,inputs_hi}),14);
     reject_at(guarded({0xbeeb0381,0x7d840a83,add_shift,inputs_hi}),16);
     reject_at(guarded({0xbe840381,load,offset,add_shift,inputs_hi ^ 107u ^ 4u}),17);
+    constexpr Word mac5 = 0xd51f0005, fmac5 = 0xd52b0005, vectors = 261u | (264u << 9);
+    for (Word neg : {1u << 29,1u << 30}) {
+        const std::string x = neg == (1u << 29) ? "-as_type<float>(id)" : "as_type<float>(id)";
+        const std::string y = neg == (1u << 30) ? "-as_type<float>(inst)" : "as_type<float>(inst)";
+        const auto mac = translate(guarded({mac5,vectors | neg}));
+        const auto fused = translate(guarded({fmac5,vectors | neg}));
+        if (!mac.contains("#pragma clang fp contract(off)") ||
+            !mac.contains("float p0 = " + x + " * " + y + ";") ||
+            !mac.contains("r0 = as_type<uint>(p0 + as_type<float>(id));") ||
+            !fused.contains("r0 = as_type<uint>(fma(" + x + ", " + y + ", as_type<float>(id)));") ||
+            !mac.contains("7u & r0") || !fused.contains("7u & r0"))
+            throw std::runtime_error("MAC rounding, negation or accumulator mismatch");
+    }
+    // -(1+2^-23)*(1-2^-23)+1 rounds to zero only with separate operations.
+    volatile float product32 = -0x1.000002p0f * 0x1.fffffcp-1f;
+    if (product32 + 1.0f != 0.0f || std::fma(-0x1.000002p0f,0x1.fffffcp-1f,1.0f) != 0x1p-46f)
+        throw std::runtime_error("binary32 cancellation mismatch");
+    for (Word acc : {0u,0x80000000u,0x7fc01234u}) {
+        const auto src = translate(guarded({0x7e0c02ff,acc,0xd51f0006,vectors | (1u << 29)}));
+        if (!src.contains("r0 = " + std::to_string(acc) + "u;") ||
+            !src.contains("r1 = as_type<uint>(p1 + as_type<float>(r0));"))
+            throw std::runtime_error("MAC lost original accumulator");
+    }
+    if (!translate(guarded({0xd51f0008,vectors | (1u << 30)})).contains("p0 + as_type<float>(inst)"))
+        throw std::runtime_error("MAC negated aliased accumulator");
+    const auto negated = guarded({mac5,vectors | (1u << 29)});
+    for (unsigned bit = 8; bit < 16; ++bit) reject(negated,14,1u << bit);
+    for (unsigned bit = 18; bit < 32; ++bit) reject(negated,15,1u << bit);
+    reject(negated,14,5u ^ 30u); // undefined accumulator
+    reject(negated,15,5u ^ 30u); // undefined first input
+    reject(negated,15,(8u ^ 30u) << 9);
+    reject(guarded({0xbe940381,mac5,20u | (264u << 9) | (1u << 29)}),16,0); // defined SGPR
+    reject(negated,15,261u ^ 128u); // inline input
+    reject(negated,15,(264u ^ 128u) << 9);
     constexpr Word max5 = 0x200a0af9, max_flags = 0x06862680;
     const auto clamped_max = guarded({max5,max_flags});
     const auto max_src = translate(clamped_max);

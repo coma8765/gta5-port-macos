@@ -52,6 +52,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     vgpr[8] = "inst";
     std::string params_msl = "uint id [[vertex_id]], uint inst [[instance_id]]";
     std::string msl;
+    bool separate_mac = false;
     std::string result;
     MetalStage stage;
     VectorMemory vm;
@@ -204,6 +205,13 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         }
         const auto &a = i.source0, &b = i.source1, &c = i.source2, &d = i.destination;
         const bool mad = i.family == F::VOP3 && (i.op == VMadF32 || i.op == VFmaF32);
+        const bool neg_mac = i.family == F::VOP3 && i.op == VMacF32;
+        if (neg_mac) {
+            // The decoder takes the accumulator from VDST and ignores the SRC2 field.
+            check(i.wordCount == 2 && (i.opcodeId == 0x11f || i.opcodeId == 0x12b) &&
+                  a.kind == K::VectorRegister && b.kind == K::VectorRegister && a.negate != b.negate &&
+                  (i.rawWords[1] & 0xfffc0000u) == (a.negate ? 1u << 29 : 1u << 30));
+        }
         const bool extrema = i.family == F::VOP3 && (i.op == VMin3F32 || i.op == VMax3F32);
         const bool select = i.family == F::VOP3 && i.op == VCndmaskB32;
         const bool move = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VMovB32;
@@ -220,7 +228,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         auto plain = [&](const Arg& x, bool src0 = false, bool dest = false) {
             const bool fp = mad || fp_sdwa || ((extrema || select) && !dest);
             check((!x.absolute || (!dest && (fp || rcp_abs || (src0 && abs_gt)))) &&
-                  (!x.negate || (!dest && (fp || move || neg_add))) &&
+                  (!x.negate || (!dest && (fp || move || neg_add || neg_mac))) &&
                   !x.negateHi && (!x.clamp || (dest && (fp || clamp_max))) &&
                   (!x.omod || (dest && fp_sdwa && x.omod <= 3)) &&
                   !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext &&
@@ -257,8 +265,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             const bool pair_out = i.op == VMadU64U32 || i.op == VAddcU32;
             const auto reserved = pair_out ? 0x8000u : mad ? 0x7800u :
                                   extrema ? 0xf800u : select ? 0xfc00u : 0xff00u;
-            check(!(i.rawWords[0] & reserved) &&
-                  !(i.rawWords[1] & (mad ? 0x18000000u : select ? 0x98000000u : 0xf8000000u)));
+            const auto modifiers = mad ? 0x18000000u : select || neg_mac ? 0x98000000u : 0xf8000000u;
+            check(!(i.rawWords[0] & reserved) && !(i.rawWords[1] & modifiers));
         }
         if (joined_restore && pc == joined_restore) {
             joined_restore = 0;
@@ -918,12 +926,13 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             } else if (i.family == F::VOP2 && (i.op == VSubF32 || i.op == VAddF32 || i.op == VMulF32)) {
                 const char* op = i.op == VSubF32 ? " - " : i.op == VAddF32 ? " + " : " * ";
                 expr = float_result(d,as_float(a) + op + as_float(b));
-            } else if (mad || (i.family == F::VOP2 && (i.op == VMacF32 || i.op == VMadmkF32 || i.op == VMadakF32))) {
+            } else if (mad || neg_mac || (i.family == F::VOP2 && (i.op == VMacF32 || i.op == VMadmkF32 || i.op == VMadakF32))) {
                 // The decoder shares MAC/MK/AK opcodes between separate and fused products.
                 const auto x = as_float(a), y = as_float(b), z = as_float(i.op == VMacF32 ? d : c);
-                if (i.op == VFmaF32 || (!mad && i.opcodeId >= 0x2b))
+                if (i.op == VFmaF32 || (!mad && (i.opcodeId & 255u) >= 0x2b))
                     expr = float_result(d,"fma(" + x + ", " + y + ", " + z + ")");
                 else {
+                    separate_mac |= neg_mac;
                     auto product = "p" + std::to_string(serial);
                     msl += "    float " + product + " = " + x + " * " + y + ";\n";
                     expr = float_result(d,product + " + " + z);
@@ -991,6 +1000,7 @@ inline uint vertex_extract64(uint lo, uint hi, uint field, bool upper) {
                   "};\nvertex ArchiveVertexOut ";
         result = "ArchiveVertexOut{" + result + attributes + "}";
     } else source += "vertex float4 ";
+    if (separate_mac) msl.insert(0, "    #pragma clang fp contract(off)\n");
     source += "archive_vertex(" + params_msl + ") {\n" + msl + "    return " + result + ";\n}\n";
     stage.source = std::move(source);
     stage.varyings = varying_masks;
