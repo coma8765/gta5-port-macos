@@ -11,6 +11,7 @@ namespace archive_graphics {
 struct PixelWqmSpill {
     using O = ShaderRecompiler::RdnaOpcode;
     using K = ShaderRecompiler::RdnaOperandKind;
+    using F = ShaderRecompiler::RdnaInstructionFamily;
     using Instruction = ShaderRecompiler::RdnaInstruction;
     static constexpr unsigned none = ~0u;
     struct Lanes {
@@ -21,7 +22,12 @@ struct PixelWqmSpill {
     unsigned pair = none;
     bool complete = false;
     unsigned orn_pair = none, vcc_pair = none;
-    std::optional<PixelPredicates::ExecCopy> filtered;
+    struct Filter {
+        PixelPredicates::ExecCopy copy;
+        unsigned source;
+        bool intersected{};
+    };
+    std::optional<Filter> filtered;
     bool recovering = false;
 
     const Lanes& next() const { return expanded.high != none ? expanded : original; }
@@ -85,6 +91,42 @@ struct PixelWqmSpill {
         }
     }
 
+    // Only the adjacent in-place AND defines this local copy. Both it
+    // and live EXEC started with the same whole-quad mask W. For the
+    // intact source M = VCC | ~W, both intersections are W & M, including
+    // helpers. Inactive bits of M cannot activate a lane or prove SCC.
+    void intersect(const Instruction& i, PixelPredicates& pred, auto require) {
+        require(filtered && !filtered->intersected && original.low != none && expanded.low != none &&
+                pair == none && pred.saved == pred.none && pred.copies.empty());
+        const auto src = filtered->source;
+        require(i.wordCount == 1 && i.sourceCount == 2 && i.dataDwordCount == 2 &&
+                i.source0.kind == K::ExecLo && i.source1.kind == K::ScalarRegister &&
+                i.source1.reg == src && i.rawWords[0] == (0x87fe007eu | (src << 8)));
+        const auto& active = pred.masks[filtered->copy.pair];
+        const auto mask = pred.mask(i.source1,require);
+        require(!active.bit.empty() && !active.uniform && !mask.uniform &&
+                !pred.masks[106].uniform && mask.bit == pred.masks[106].bit);
+        pred.scc.clear();
+        filtered->intersected = true;
+    }
+
+    // EXEC is a subset of VCC, so a taken VCCZ skips only lanes that
+    // cannot write. The converse need not hold: inactive VCC bits may
+    // force fallthrough with empty EXEC. Merge pure vector writes using
+    // the filtered lane bit, never a wave vote. The earlier EXECZ has
+    // already checked the exact local restore at this same target.
+    void branch(const Instruction& i, PixelPredicates& pred, const PixelInputs& inputs, auto require) const {
+        require(filtered && filtered->intersected && !pred.guarded() &&
+                i.op == O::SCbranchVccz && i.wordCount == 1 &&
+                (i.rawWords[0] & 0xffff8000u) == 0xbf860000u &&
+                i.branchTarget == i.programCounter+4+4*(i.rawWords[0] & 0xffffu) &&
+                i.branchTarget == filtered->copy.restore_pc &&
+                inputs.issued == inputs.retired &&
+                std::ranges::all_of(inputs.partial, [](unsigned n){ return !n; }));
+        const auto local = filtered->copy.pair;
+        pred.enter(pred.masks[local].bit,i.programCounter,i.branchTarget,local,inputs,require);
+    }
+
     // The lane handlers check the keys and pending writes. Keep the two
     // stores adjacent and the two reloads adjacent. Permit only operations
     // with known effects while the snapshot is live.
@@ -93,14 +135,31 @@ struct PixelWqmSpill {
         const auto previous_orn = std::exchange(orn_pair,none);
         const auto previous_vcc = std::exchange(vcc_pair,none);
         const auto& [high,low] = next();
+        if (pred.guarded()) {
+            require(filtered && filtered->intersected && pred.regions.size() == 1 &&
+                    pred.regions.back().restore == filtered->copy.pair &&
+                    pred.regions.back().target == filtered->copy.restore_pc);
+            if (i.programCounter != filtered->copy.restore_pc) {
+                // No scalar effects, cross-lane reads, waits or spill writes
+                // on the edge whose wave-wide execution is unknown.
+                require(i.op == O::VSubF32 && i.family == F::VOP2 && i.wordCount == 2 &&
+                        i.source0.kind == K::LiteralConstant && i.source1.kind == K::VectorRegister &&
+                        (i.rawWords[0] & 511u) == 255u && i.destination.kind == K::VectorRegister &&
+                        i.destination.reg != high/64);
+                return;
+            }
+        }
         if (filtered) {
+            if (i.op == O::SAndB64 && i.destination.kind == K::ExecLo) return;
+            if (i.op == O::SCbranchVccz) return;
             // The local restore can now narrow EXEC. Let the normal handler
             // check its exact pair and EXECZ target, but elide its effect
             // only if nothing can observe it before expanded EXEC returns.
             require(i.op == O::SMovB64 && i.destination.kind == K::ExecLo &&
-                    i.source0.kind == K::ScalarRegister && i.source0.reg == filtered->pair &&
-                    i.wordCount == 1 && i.rawWords[0] == (0xbefe0400u | filtered->pair));
-            pred.copies.push_back(*filtered);
+                    i.source0.kind == K::ScalarRegister && i.source0.reg == filtered->copy.pair &&
+                    i.wordCount == 1 && i.rawWords[0] == (0xbefe0400u | filtered->copy.pair));
+            // The guarded path already owns the restore through its region.
+            if (!pred.guarded()) pred.copies.push_back(filtered->copy);
             filtered.reset();
             recovering = true;
             return;
@@ -176,7 +235,7 @@ struct PixelWqmSpill {
                     !mask.uniform && !pred.masks[106].uniform && mask.bit == pred.masks[106].bit);
             // The ordinary AND snapshots both operands, checks both writes
             // and clears SCC. Keep the restore obligation separately.
-            filtered = pred.copies.back();
+            filtered = Filter{pred.copies.back(),previous_vcc};
             pred.copies.pop_back();
             pred.masks[local] = {"true",false};
             return;

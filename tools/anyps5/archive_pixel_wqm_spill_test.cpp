@@ -52,7 +52,8 @@ int main() {
             if (control.stop != ~0u) {
                 const auto where = "at byte " + std::to_string(4*control.stop);
                 const std::string_view message = e.what();
-                if (!message.ends_with(where) && !message.contains(where + " ")) throw;
+                if (!message.ends_with(where) && !message.contains(where + " "))
+                    throw std::runtime_error("expected " + where + ", got " + e.what());
             }
             return std::string{};
         }
@@ -230,6 +231,17 @@ int main() {
         code[36] = (10u<<18) | (129<<9) | 128; // select on the intersection
         return code;
     };
+    // Narrow EXEC with the same pair. Use v0's pre-branch value on
+    // inactive lanes and subtract from 4.0 on surviving lanes.
+    constexpr uint32_t narrow = 0x87fe047e, initial = 0x7e0002f2;
+    constexpr uint32_t subtract = 0x080000ff, four = 0x40800000;
+    auto guarded = [&](Code code) {
+        code[14] += 4;
+        code[18] = initial;
+        code[35] = code[36] = nop; // export the merged value
+        code.insert(code.begin()+24,{narrow,0xbf860002,subtract,four});
+        return code;
+    };
     regs[0xa1b3] = regs[0xa1b4] = 0x302; // position.x in v2
     for (bool varying : {false,true}) for (unsigned limit : {7u,8u}) {
         auto code = masked;
@@ -255,6 +267,31 @@ int main() {
         direct[36] = (10u<<18) | (129<<9) | 128;
         const auto active = translate(direct,0);
         check(!active.empty() && translate(intersect(transfer(code)),64) == active);
+
+        // Independent straight-line SAVEEXEC on the direct predicate.
+        // No lane storage, whole-quad mode, EXECZ or VCCZ. The generated
+        // lane result must agree for both scalar outcomes and mixed masks.
+        direct[18] = initial;
+        direct[24] = 0xbe8c240a; // save EXEC in s12:13 and apply s10:11
+        direct[26] = subtract;
+        direct[27] = four;
+        direct[28] = 0xbefe040c;
+        direct[35] = direct[36] = nop;
+        const auto merged = translate(direct,0);
+        check(merged.contains("join112_0 = p92 ? r104 : r72;"));
+        auto branch = guarded(intersect(transfer(code)));
+        check(translate(branch,64) == merged);
+        // VCC and the OR-NOT pair retain the selected bit after both
+        // restores. Neither half of either pair was scratch for the join.
+        direct.insert(direct.begin()+35,4,nop); // align the final select
+        direct[39] = branch[39] = 0xd5010000;
+        direct[40] = (4u<<18) | (129<<9) | 128;
+        const auto selected = translate(direct,0);
+        check(!selected.empty());
+        for (unsigned pair : {4u,106u}) {
+            branch[40] = (pair<<18) | (129<<9) | 128;
+            check(translate(branch,64) == selected);
+        }
     }
     check(translate(masked,0,{.stop=3}).empty());
     check(translate(masked,32,{.stop=3}).empty());
@@ -363,8 +400,10 @@ int main() {
     check(translate(changed,64,{.stop=23}).empty());
     changed = filtered;
     changed[14]++;
-    changed.insert(changed.begin()+24,0x87fe047e); // EXEC &= s4:5 remains unsupported
-    check(translate(changed,64,{.stop=24}).empty());
+    changed.insert(changed.begin()+24,narrow);
+    auto immediate = filtered;
+    immediate.insert(immediate.begin()+35,nop); // align the final select
+    check(translate(changed,64) == translate(immediate,64));
     for (unsigned reg : {4u,5u,106u,107u,10u,11u}) {
         auto code = filtered;
         code[14]++;
@@ -393,6 +432,102 @@ int main() {
         auto code = filtered;
         code.insert(code.begin()+35,op); // no surviving SCC or VCCZ decision
         check(translate(code,64,{.stop=35}).empty());
+    }
+
+    const auto arm = guarded(filtered);
+    check(translate(arm,0,{.stop=3}).empty());
+    check(translate(arm,32,{.stop=3}).empty());
+    check(translate(arm,64,{.stale=true,.stop=3}).empty());
+    check(translate(arm,64,{.missing=true,.stop=3}).empty());
+    // Put every save below lane 32. The direct EXEC spill itself still
+    // requires a verified wave64 binding.
+    changed = arm;
+    changed[4] = 0x10405;
+    changed[7] = 0x10604;
+    changed[35] = 0x10708;
+    changed[37] = 0x10508;
+    check(translate(changed,64) == translate(arm,64));
+    check(translate(changed,0,{.stop=8}).empty());
+    check(translate(changed,32,{.stop=8}).empty());
+    check(translate(changed,64,{.stale=true,.stop=8}).empty());
+    changed = arm;
+    changed[18] = nop;
+    changed.insert(changed.begin(),initial); // v0 predates helper expansion
+    check(translate(changed,64,{.stop=25}).empty());
+    changed = arm;
+    changed[26] |= 1u<<17; // v1 has no definition on the bypass
+    changed[42] = 0x01010101;
+    check(translate(changed,64,{.stop=41}).empty());
+    changed = arm;
+    changed[14] += 2;
+    changed[25] += 2;
+    changed.insert(changed.begin()+28,{0xbeea03ff,0x3f000000}); // VCC_LO literal on one edge
+    check(translate(changed,64,{.stop=28}).empty());
+    auto reject_arm = [&](unsigned word, uint32_t op, unsigned stop,
+                          std::source_location at = std::source_location::current()) {
+        auto code = arm;
+        code.at(word) = op;
+        check(translate(code,64,{.stop=stop}).empty(),at);
+    };
+    reject_arm(14,nop,25);        // no independent restore target
+    reject_arm(23,nop,24);        // no filtered local copy
+    reject_arm(24,0x87fe7e04,24); // swapped operands
+    reject_arm(24,0x87fe047f,24); // EXEC high alone
+    reject_arm(24,0x87fe057e,24); // high source word
+    reject_arm(24,0x87fe0a7e,24); // local copy instead of the OR-NOT pair
+    reject_arm(24,0x87fe6a7e,24); // VCC instead of its source
+    reject_arm(24,0x8afe047e,24); // complemented predicate
+    reject_arm(24,0x87ea047e,24); // VCC destination
+    reject_arm(25,narrow,25);     // repeated intersection
+    reject_arm(25,0xbf870002,25); // opposite branch
+    reject_arm(25,0xbf860003,25); // bypass local restore
+    reject_arm(25,0xbf860000,25); // enter the guarded write
+    reject_arm(25,0xbf86fffe,25); // return to the intersection
+    reject_arm(26,0x081000ff,26); // overwrite spill VGPR
+    reject_arm(26,0x080010ff,26); // read spill VGPR
+    changed = arm;
+    changed[26] = 0xbf8cc07f; // ambiguous wait
+    changed[27] = nop;
+    check(translate(changed,64,{.stop=26}).empty());
+    reject_arm(28,0xbefe0402,14); // expanded before local
+    reject_arm(30,0x14108,29);    // original lane before expanded
+    reject_arm(32,0x14308,31);    // mixed high word
+    reject_arm(33,0xbefe0406,33); // original restore too early
+    reject_arm(37,0x10308,36);    // stale expanded lane
+    reject_arm(38,0xbefe0402,38); // missing original restore
+    reject_arm(39,select,39);     // SCC cannot escape
+    reject_arm(39,0xbf860001,39); // VCC is not a wave vote
+
+    // Neither half may be replaced between mask consumers or on the
+    // uncertain fallthrough, even if the local result is already live.
+    for (unsigned reg : {4u,5u,10u,11u,106u,107u}) {
+        for (unsigned word : {24u,25u,28u}) {
+            auto code = arm;
+            code[14]++;
+            if (word == 28) code[25]++;
+            code.insert(code.begin()+word,0xbe800380u | (reg<<16));
+            check(translate(code,64,{.stop=word}).empty());
+        }
+    }
+    // An unrelated outstanding scalar read may cross the guard with
+    // no wait, but each affected word must drain before its first write.
+    changed = arm;
+    changed[14] += 2;
+    changed[39] = 0xbf8cc07f;
+    changed.insert(changed.begin()+20,{0xf4200300,0xfa000000}); // s12
+    check(!translate(changed,64).empty());
+    changed[41] = nop;
+    check(translate(changed,64,{.stop=43}).empty());
+    for (auto [reg,stop] : {std::pair{2u,32u},{3u,34u},{4u,24u},{5u,24u},
+                            {6u,37u},{7u,39u},{10u,8u},{11u,8u}}) {
+        auto code = arm;
+        const bool local = reg >= 10;
+        const unsigned load = local ? 3 : 20;
+        if (!local) code[14] += 3;
+        code.insert(code.begin()+load,{0xf4200000u | (reg<<6),0xfa000000,nop});
+        check(translate(code,64,{.stop=stop}).empty());
+        code[load+2] = 0xbf8cc07f;
+        check(!translate(code,64).empty());
     }
 
     // A valid VCC and a free destination alone are insufficient. Exercise

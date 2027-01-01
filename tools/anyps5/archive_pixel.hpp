@@ -196,7 +196,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         uniform_prefix = uniform_prefix && pred.preserves_uniformity(i);
         exec_spill.check(i,require);
         if (wqm_spill.live()) {
-            require(wqm && !pred.guarded() && pc >= skip_until);
+            require(wqm && pc >= skip_until);
             wqm_spill.check(i,pred,require);
         }
         if (entry_spill.high != entry_spill.none && entry_spill.low == entry_spill.none)
@@ -758,6 +758,11 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         case O::SNandB64: case O::SNorB64: case O::SXorB64: {
             require(i.family == F::SOP2);
             if (i.destination.kind == K::ExecLo) {
+                if (i.op == O::SAndB64 && wqm_spill.filtered) {
+                    require(clean_quad_entry && lane_width == 64);
+                    wqm_spill.intersect(i,pred,require);
+                    break;
+                }
                 if (i.op == O::SAndn2B64 && i.source0.kind == K::ExecLo && i.source1.kind == K::VccLo) {
                     require(wqm && saved != pred.none && !loop && !coverage.empty && i.wordCount == 1);
                     pred.filter(program,pc,i.source1,inputs,require);
@@ -1044,6 +1049,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         case O::SCbranchScc0: case O::SCbranchScc1: {
             require(i.family == F::SOPP && i.branchTarget > pc &&
                     FindInstructionAtProgramCounter(program,i.branchTarget));
+            if (wqm_spill.filtered) {
+                wqm_spill.branch(i,pred,inputs,require);
+                break;
+            }
             const bool vcc = i.op == O::SCbranchVccz || i.op == O::SCbranchVccnz;
             if (i.op == O::SCbranchVccz && !arm_vote.empty()) {
                 // EXECZ bypasses the entire arm when empty. Otherwise every
