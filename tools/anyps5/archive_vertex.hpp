@@ -37,7 +37,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     Value m0 = unknown;
     enum Phase { setup, allocated, prim_mask, exported, waited, body, position, finished };
     Phase phase = setup;
-    bool uses_extract64 = false, compare_float = false, turns = false;
+    bool uses_extract64 = false, compare_float = false, turns = false, median = false;
     bool primitive_done = false;
     std::array<std::string, 256> vgpr;
     // SSA names, never register numbers. A write automatically supersedes
@@ -778,6 +778,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 auto condition = (i.family == F::VOP3 ? mask(c) : masks[106]).condition;
                 check(!condition.empty());
                 expr = "(" + condition + ") ? " + fp_source_bits(b,read(b)) + " : " + fp_source_bits(a,read(a));
+            } else if (i.family == F::VOP3 && i.op == VMed3F32) {
+                // One literal, one SGPR and one VGPR in any order. The plain
+                // VOP3 checks above exclude source and result modifiers.
+                const std::array kinds{a.kind, b.kind, c.kind};
+                check(i.wordCount == 3 && std::ranges::contains(kinds,K::LiteralConstant) &&
+                      std::ranges::contains(kinds,K::ScalarRegister) &&
+                      std::ranges::contains(kinds,K::VectorRegister));
+                median = true;
+                expr = "med3_bits(" + read(a) + ", " + read(b) + ", " + read(c) + ")";
             } else if (extrema) {
                 // As in pixel lowering, apply ABS independently before the two comparisons.
                 const std::string fn = i.op == VMin3F32 ? "fmin" : "fmax";
@@ -830,6 +839,23 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     vm.buffers(stage,params_msl,msl,check);
     std::string source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (compare_float) source += Compare::float_msl;
+    // Match pixel median ordering, including -0 before +0 and the minimum
+    // of the numeric operands when a source is NaN.
+    if (median) source += R"(
+inline uint med3_key(uint x) {
+    return (x & 0x80000000u) ? ~x : x ^ 0x80000000u;
+}
+inline uint med3_bits(uint a, uint b, uint c) {
+    bool na = (a & 0x7fffffffu) > 0x7f800000u;
+    bool nb = (b & 0x7fffffffu) > 0x7f800000u;
+    bool nc = (c & 0x7fffffffu) > 0x7f800000u;
+    uint lo = nb || (!na && med3_key(a) < med3_key(b)) ? a : b;
+    if (na || nb || nc)
+        return nc || (!(na && nb) && med3_key(lo) < med3_key(c)) ? lo : c;
+    uint hi = lo == a ? b : a;
+    return med3_key(c) < med3_key(lo) ? lo : (med3_key(c) > med3_key(hi) ? hi : c);
+}
+)";
     if (turns) source += turns_msl;
     if (uses_extract64) source += R"(
 inline uint vertex_extract64(uint lo, uint hi, uint field, bool upper) {

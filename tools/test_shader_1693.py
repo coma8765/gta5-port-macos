@@ -1,11 +1,47 @@
 """Generated vertex source checks. Run with --probe PATH_TO_SHADER_PROBE."""
 import argparse
+from itertools import permutations
+import re
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
 
 from test_shader_1660 import LOAD_WAIT, PARAM, POSITION, mov, program, sop
+
+
+def check_median(inspect):
+    med = 0xD5570005  # Overwrite the source v5.
+    def sources(a, b, c):
+        return a | b << 9 | c << 18
+
+    for order in permutations((255, 8, 261)):
+        out = inspect([med, sources(*order), 0x40000000], users=(0xBF800000,))
+        names = {255: "1073741824u", 8: "3212836864u", 261: "id"}
+        assert "r0 = med3_bits(" + ", ".join(names[x] for x in order) + ");" in out
+
+    # Compile only the emitted integer helper as host C++ with fixed oracles.
+    helper = re.search(r"inline uint med3_key.*?inline uint med3_bits.*?\n}", out, re.S)
+    assert helper
+    code = "using uint = unsigned;\n" + helper[0].replace("inline uint", "constexpr uint")
+    neg, one, inf, nan = 0xBF800000, 0x3F800000, 0x7F800000, 0x7FC00001
+    for triple, expected in [
+        ((neg, 0, one), 0), ((neg, neg, one), neg),
+        ((neg, 0x80000000, 0), 0x80000000), ((0, 0x80000000, one), 0),
+        ((0xFF800000, one, inf), one), ((nan, neg, one), neg),
+        ((nan, nan, inf), inf), ((nan, nan, nan), nan),
+    ]:
+        for a, b, c in set(permutations(triple)):
+            code += f"\nstatic_assert(med3_bits({a}u, {b}u, {c}u) == {expected}u);"
+    subprocess.run(["c++", "-std=c++20", "-x", "c++", "-fsyntax-only", "-"],
+                   input=code, text=True, check=True)
+
+    src = sources(255, 8, 261)
+    inspect([med, src, 0], reject="missing vertex user register s8")
+    for op, args in [(med | 0x100, src), (med | 0x8000, src),
+                     (med, src | 1 << 27), (med, src | 1 << 29),
+                     (med, sources(255, 8, 262)), (med, sources(255, 261, 264))]:
+        inspect([op, args, 0], users=(0,), reject="VMed3F32")
 
 
 def main():
@@ -37,6 +73,7 @@ def main():
                 passed += 1
             return result
 
+        check_median(inspect)
         getpc = 0xBE801F00
         addc = sop(0x82000000, 1, 128, 1)
         select = sop(0x85000000, 2, 129, 128)
