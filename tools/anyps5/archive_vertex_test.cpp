@@ -1920,6 +1920,40 @@ int main() try {
         reject_at(guarded({0x7d840b05,op,0xbf870001,mov_id}),16);
     constexpr Word neq20 = 0x7c1a28f9, pair20 = 0x86869480, neq_vcc = 0x7c1ad4f9;
     constexpr Word choose = 0xd5010005, inputs = 261u | (264u << 9);
+    // Read the threshold before either word of s0:1 replaces it, or
+    // before a later move replaces the independent threshold in s2.
+    constexpr Word gt2 = 0x7c0804f9, pair0 = 0x86268005, literal2 = 0xbe8203ff;
+    for (Word src : {0u,1u,2u}) {
+        const Word gt = 0x7c0800f9 | (src << 9);
+        const auto result = translate(guarded({0xbe8003ff | (src << 16),0xbf800000,gt,pair0,
+                                               0xbe820380,choose,inputs}));
+        if (!result.contains("(rdna_compare((id & 0x7fffffffu), 3212836864u, 4u)) ? inst : id;"))
+            throw std::runtime_error("lost scalar threshold before predicate write");
+    }
+    constexpr Word load2 = 0xf4200000 | (2u << 6) | 6u;
+    const auto gt_load = guarded({load2,offset,wait,gt2,pair0,choose,inputs});
+    if (!translate(gt_load).contains("(rdna_compare((id & 0x7fffffffu), b4[0], 4u)) ? inst : id;"))
+        throw std::runtime_error("wrong retired comparison threshold");
+    reject_at(guarded({gt2,pair0}),14);
+    reject_at(guarded({literal2,0,load2,offset,gt2,pair0}),18);
+    reject_at(guarded({load2,offset,wait | 0x100,gt2,pair0}),17);
+    for (Word half : {0u,1u}) {
+        const Word write = 0xbe800381 | (half << 16);
+        const Word pending = 0xf4200006 | (half << 6);
+        reject_at(guarded({literal2,0,pending,offset,gt2,pair0}),18);
+        reject_at(guarded({write,literal2,0,gt2,pair0,0x7e0a0200 | half}),19);
+        reject_at(guarded({literal2,0,gt2,pair0,write,choose,inputs}),19);
+    }
+    // Copying to VCC cannot turn a lane result into a wave vote.
+    for (Word branch : {0xbf860001u,0xbf870001u})
+        reject_at(guarded({literal2,0,gt2,pair0,0xbeea0400,branch,mov_id}),19);
+    reject_at(guarded({literal2,0,full,0xbf840002,gt2,pair0}),18);
+    reject_at(guarded({literal2,0,gt2,pair0 ^ 0x8000}),16); // implicit VCC
+    reject_at(guarded({literal2,0,0xbe850381,gt2,pair0 | 0x800000}),17); // scalar src0
+    for (unsigned bit : {8u,17u,19u,20u,22u,25u,27u,28u,29u,30u,31u})
+        reject(gt_load,18,1u << bit);
+    reject(gt_load,17,(2u ^ 129u) << 9); // nonzero inline
+    reject_at(guarded({0xbeea0381,0x7c08d4f9,pair0}),15); // VCC_LO threshold
     constexpr Word lt_vcc = 0x7c02d4f9, abs5 = 0x86260005, select_vcc = inputs | (106u << 18);
     const auto less = guarded({load_lo,offset,wait,lt_vcc,abs5,choose,select_vcc});
     if (!translate(less).contains("(rdna_compare((id & 0x7fffffffu), b4[0], 1u)) ? inst : id;"))
