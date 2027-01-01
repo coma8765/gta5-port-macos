@@ -15,11 +15,83 @@ inline int check_vector_bindings() {
         catch (const Error& error) { check(error.reason == reason); return; }
         throw std::runtime_error("accepted invalid vector memory binding");
     };
-    auto translate = [](std::initializer_list<uint32_t> words) {
+    auto translate = [](const std::vector<Word>& words) {
         ShaderRecompiler::RdnaProgram program;
         ShaderRecompiler::DecodeRdnaProgram(std::span(words),program);
         return pixel_msl(program,PixelRequest{});
     };
+
+    auto invalid = [&](const auto& words, std::string_view reason = {}) {
+        try { translate(words); }
+        catch (const std::runtime_error& error) {
+            check(std::string_view(error.what()).contains(reason));
+            return;
+        }
+        check(false);
+    };
+
+    // Bias precedes paired U,V and still requires implicit derivatives.
+    const std::vector<Word> biased{
+        0xbefc030c,0xbe98047e,0xbefe0a7e,0x7e0a02f2,
+        0xc8180000,0xc81c0100,0xc8190001,0xc81d0101,
+        0xf0940108,0x00400205,0xbf8c3f70,0xbefe0418,
+        0xf800180f,0x02020202,0xbf810000};
+    const auto source = translate(biased).source;
+    check(source.contains("in.attr0.x") && source.find("in.attr0.x") < source.find("in.attr0.y") &&
+          source.find("in.attr0.y") < source.find("bias(as_type<float>(r12))") &&
+          source.contains("bias(as_type<float>(r12))") && !source.contains("level("));
+    auto bad = biased;
+    bad.erase(bad.begin()+11);
+    bad.erase(bad.begin()+1,bad.begin()+3);
+    invalid(bad,"implicit derivatives");
+    bad[6] = 0xf0900108; // explicit LOD consumes the third operand without WQM
+    check(translate(bad).source.contains("level(as_type<float>("));
+    bad = biased;
+    bad[3] = 0x7e0802f2; // missing bias
+    invalid(bad);
+    bad = biased;
+    bad[6] ^= 256; // mismatched P2
+    invalid(bad);
+
+    // XOR of the same defined mask removes no lanes. The terminal
+    // filter re-expands the saved coverage before sampling.
+    const std::vector<Word> filtered{
+        0xbefc030c,0xbe98047e,0xbefe0a7e,0x7d840480,0x89ea6a6a,
+        0x8a986a18,0xbf84000c,0xbefe0a18,
+        0xc8180000,0xc81c0100,0xc8190001,0xc81d0101,
+        0xf0800108,0x00400206,0xbf8c3f70,0xbefe0418,
+        0xf800180f,0x02020202,0xbf810000,
+        0xbefe0480,0xf8001c00,0,0xbf810000};
+    const auto live = translate(filtered);
+    check(live.samples.size() == 1 && live.source.contains("discard_fragment") &&
+          live.source.find("image0.sample") < live.source.find("discard_fragment") &&
+          !live.source.contains("level("));
+    bad = filtered;
+    bad[4] = 0x85ea807e; // reject all, even an invalid sampler is unreachable
+    bad[13] = 0x00000206;
+    const auto dead = translate(bad);
+    check(dead.samples.empty() && !dead.source.contains(".sample(") && dead.source.contains("discard_fragment"));
+    bad = filtered;
+    bad[4] = 0x7d840680; // lane-dependent rejection cannot justify eager binding
+    invalid(bad);
+    bad = filtered;
+    bad[14] |= 1; // sample still pending
+    invalid(bad);
+    bad = filtered;
+    bad[7] = 0xbefe0418; // plain restore supplies no helpers
+    invalid(bad);
+    bad = filtered;
+    bad[6] += 1;
+    bad.insert(bad.begin()+12,0xbe880380); // clobbered sampler word
+    invalid(bad,"sampler descriptor");
+
+    // A partial wait makes only the first result available.
+    auto two = filtered;
+    two[6] += 4;
+    two.insert(two.begin()+14,{0xf0800108,0x00400306,0xbf8c3f71,0x7e080302});
+    check(translate(two).source.contains("texel56"));
+    two[17] = 0x7e080303;
+    invalid(two);
 
     // 28 reserved arguments leave room for exactly two data buffers and
     // one shape array. No partially emitted arguments on overflow.

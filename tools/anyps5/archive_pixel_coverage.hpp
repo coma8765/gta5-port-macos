@@ -52,12 +52,12 @@ struct PixelCoverage {
             wave = Activity::unresolved;
     }
 
-    // Both empty edges have a checked disabled export. When no lane can
+    // Each empty edge has a checked disabled export. When no lane can
     // survive, skip the dead body but retain the exact restore and single
     // export for ABI validation. The combined keep bit discards every lane.
     unsigned live_start(const ShaderRecompiler::RdnaProgram& program, unsigned start) const {
         using namespace ShaderRecompiler;
-        if (!second_quad_filter || wave != Activity::inactive || empty - start < 16) return start;
+        if (wave != Activity::inactive || empty - start < 16) return start;
         const auto* restore = FindInstructionAtProgramCounter(program,empty-16);
         const auto* exp = FindInstructionAtProgramCounter(program,empty-12);
         if (restore && restore->rawWords[0] == (0xbefe0400u | pair) &&
@@ -156,7 +156,13 @@ struct PixelCoverage {
             wqm && pred.saved == pair && !pred.guarded() && i.op == O::SBufferLoadDword))
             throw std::runtime_error("unproven pixel scalar read path at byte " +
                                      std::to_string(i.programCounter));
-        require(i.programCounter < empty && i.family != F::MIMG && i.family != F::MUBUF &&
+        // Only a proven nonempty wave can require a new binding. The
+        // checked WQM restore retains all helpers when no lanes were
+        // removed. PixelInputs still checks descriptors, sources and VM waits.
+        const bool sample = wave == Activity::active && wqm && pred.saved == pair &&
+            !pred.guarded() && !restored && i.op == O::ImageSample &&
+            i.imageDimension == RdnaImageDimension::Dim2D;
+        require(i.programCounter < empty && (i.family != F::MIMG || sample) && i.family != F::MUBUF &&
                 i.family != F::MTBUF &&
                 i.op != O::SWqmB64 && i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32 &&
                 i.op != O::VReadfirstlaneB32 && !i.source0.dpp && !i.source0.dpp8);
