@@ -133,7 +133,9 @@ after a fresh launch. Keep title-specific expectations in the test.
 
 ## macOS CI downloads
 
-Successful [packaging jobs](.github/workflows/macos.yml) publish a CLI ZIP
-and a GUI ZIP. Keep the extracted `ps5_ui.app` next to its `runner` directory.
+The [macOS workflow](.github/disabled-workflows/macos.yml) is paused, so CI
+does not publish new CLI or GUI ZIPs. [Build locally](#build-and-test) or
+use an existing download. Keep the extracted `ps5_ui.app` next to its
+`runner` directory.
 Static compilation needs the local build tree and toolchain. The
 [packaged UI configuration](apps/macos/CMakeLists.txt) excludes static launch.

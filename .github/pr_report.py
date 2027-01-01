@@ -119,7 +119,7 @@ def coverage_table(head, base):
         if data and data.get('mismatch'):
             lines.append(f'{name} · LLVM reported mismatched function profiles. Counts are approximate. See llvm.log.')
         if data and data.get('native_excluded'):
-            lines.append(f"{name} · {data['native_excluded']} native-only tests unavailable for instrumentation on this VM. M1 results are separate.")
+            lines.append(f"{name} · {data['native_excluded']} native-only tests unavailable for instrumentation on this VM.")
         if data and data['ctest']:
             lines.append(f'**{name} coverage is partial.** Instrumented CTest returned {int(data["ctest"])}.')
     return lines
@@ -159,7 +159,9 @@ def render(jobs, baseline, env, now):
         if url and re.fullmatch(r'https://github.com/[\w./-]+', url):
             header.append(f'[{label}]({url})')
     note = 'Job deltas use successful master jobs with matching names and runner labels.' if baseline else 'No matching master job history for this revision.'
-    return '\n'.join([*header, '', *frames_table(read('FRAMES'), read('BASE_FRAMES')), '',
+    if env.get('FRAMES') or env.get('BASE_FRAMES'):
+        header.extend(['', *frames_table(read('FRAMES'), read('BASE_FRAMES'))])
+    return '\n'.join([*header, '',
                      *coverage_table(read('COVERAGE'), read('BASE_COVERAGE')), '',
                      '### Queue and execution', *table, '',
                      'Wait starts when GitHub creates the job, after dependencies. Active jobs show elapsed time. '
