@@ -28,7 +28,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 DEFAULT_PROBE = HERE.parent / "build-shaders/shader_probe"
 PIN = "7251c7a862859da6026950850db2287ae027ba14"
-STAGES = ("pixel", "primitive", "vertex", "compute")
+STAGES = ("pixel", "primitive", "vertex", "compute", "gs_front", "gs_back")
 CACHE = "globalshadercache-sf_ps5.bin"
 CHECKS = ("decode", "ir32", "ir64", "direct_msl", "metal")
 MAX_SHADER = 524288
@@ -166,7 +166,7 @@ def embedded(path, args):
     stream = io.BytesIO(result.stdout)
     while line := stream.readline(160):
         stage, layout, header, code, size = line.decode("ascii").split()
-        if (stage not in (*STAGES, "gs_front", "gs_back")
+        if (stage not in STAGES
                 or layout not in ("embedded_elf", "paired_tables", "inline_program")
                 or not 0 < int(size) <= MAX_SHADER or not header.isdigit() or not code.isdigit()):
             raise ValueError("Invalid embedded allocation descriptor")
@@ -439,7 +439,10 @@ def analyze(args, shaders):
         return
     if not args.probe.is_file() or not os.access(args.probe, os.X_OK):
         raise ValueError(NO_PROBE)
-    shaders = [s for s in shaders if not s.checks]  # Reduced draws were checked with their snapshot.
+    if getattr(args, "front_record", None):
+        geometry = load_module(HERE / "shader_analysis/geometry.py")
+        geometry.check_fronts(args, shaders, read_small, MAX_SHADER, parse_probe)
+    shaders = [s for s in shaders if not s.checks]  # Skip contexts already checked separately.
     for base in range(0, len(shaders), args.batch_size):
         part = shaders[base:base+args.batch_size]
         run_batch(part, args)
@@ -466,6 +469,9 @@ def write_report(root, args, shaders, sources, records, proofs):
                 *(s.values.get(c, "") for c in ("decode", "ir32", "ir64", "direct_msl",
                                                "user_words", "volume_textures"))) for s in shaders))
 
+    if getattr(args, "front_record", None):
+        write_csv(root, "geometry_fronts.csv", ("shader_id", "record_sha256", "executable_bytes",
+                  "handoff_pc_bytes"), ((s.id, *s.values["front"]) for s in shaders if "front" in s.values))
     compute_calls.report(root, shaders, write_csv)
     counted = set()
     totals, affected, record_totals = Counter(), Counter(), Counter()
@@ -579,6 +585,8 @@ def main(argv=None):
     parser.add_argument("--live-index", type=Path, help="Trusted prepared v2 index.json to compare with saved draw packs")
     parser.add_argument("--stage", choices=STAGES, help="Stage for explicitly supplied raw files")
     parser.add_argument("--inventory-only", action="store_true", help="Skip translation. Embedded inputs still require the helper")
+    parser.add_argument("--front-record", action="append", nargs=2, metavar=("SHA256", "FILE"),
+                        help="Verify an original relative front header plus allocation with --no-metal")
     parser.add_argument("--pixel-draws", action="store_true",
                         help="Also check each reduced draw in explicit PS5S inputs with --no-metal")
     parser.add_argument("--no-metal", action="store_true", help="Translate to MSL without compiling Metal functions")
@@ -587,6 +595,8 @@ def main(argv=None):
     parser.add_argument("--fail-on-findings", action="store_true", help="Exit 3 on shader failures in a complete run")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
+    if args.front_record and (not args.no_metal or args.inventory_only):
+        parser.error("--front-record requires --no-metal without --inventory-only")
     if args.pixel_draws and (not args.no_metal or args.inventory_only or args.live_index or
                              not any(p.suffix.lower() == ".ps5s" for p in args.inputs)):
         parser.error("--pixel-draws requires --no-metal and a PS5S input without inventory-only or live-index")
@@ -600,7 +610,7 @@ def main(argv=None):
             root = Path(temp).resolve()
             proofs = {}
             shaders, sources, records = discover(args, root, proofs)
-            if shaders:
+            if shaders or args.front_record:
                 analyze(args, shaders)
             stage = root / "report"
             stage.mkdir(mode=0o700)

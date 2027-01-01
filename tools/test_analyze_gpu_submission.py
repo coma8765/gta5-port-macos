@@ -202,6 +202,26 @@ class PacketTests(unittest.TestCase):
         r, _ = ag.analyze(encode(VALID[:-1]+[2]+GRID, [(VALID[1], table)]))
         self.assertEqual(r["dispatches"][0]["layout"]["status"], "buffer")
 
+    def test_contiguous_table_coverage(self):
+        addr = VALID[1]
+        # Ten pairs. The final write must override the first, even when
+        # descriptors are reversed and a register or value straddles them.
+        data = struct.pack("<20I", 0x213, 0x88, *range(16), 0x213, 0x90)
+        words = VALID[:-1] + [10] + GRID + PREFIX + DRAW
+        for cut in range(1, len(data)):
+            with self.subTest(cut=cut):
+                snapshots = [(addr+cut, data[cut:]+b"x"), (addr-1, b"x"+data[:cut])]
+                r, _ = ag.analyze(encode(words, snapshots), require_draw=True)
+                self.assertEqual(r["table_coverage"], {"covered": 1})
+                self.assertEqual(r["dispatches"][0]["layout"]["resource2"], 0x90)
+
+        snapshots = [(addr+i, data[i:i+1]) for i in reversed(range(len(data)))]
+        for header in (ag.CX, ag.SH, ag.UC):
+            r, _ = ag.analyze(encode([header]+words[1:], snapshots))
+            self.assertEqual(r["table_coverage"], {"covered": 1})
+            expected = "buffer" if header == ag.SH else "unknown"
+            self.assertEqual(r["dispatches"][0]["layout"]["status"], expected)
+
     def test_compute_evidence_gaps(self):
         control = [0xc0017600, 0x213, 0x88]
         child = [0xc0023f01, 0x12000, 0, 0x0f200004]
@@ -213,10 +233,16 @@ class PacketTests(unittest.TestCase):
         r = inspect(VALID + RESTORE[:14] + GRID)
         self.assertEqual(r["dispatches"][0]["layout"]["status"], "unknown")
         self.assertIn("unknown for 1 of 1", ag.report(r))
-        # Do not join adjacent allocations or use any prefix of a missing list.
+        # Neither a complete prefix nor bytes in another submission fill a gap.
+        addr = VALID[1]
         data = struct.pack("<II", 0x213, 0x88)
-        r, _ = ag.analyze(encode(VALID[:-1]+[2]+GRID, [(VALID[1], data), (VALID[1]+8, bytes(8))]))
-        self.assertEqual(r["dispatches"][0]["layout"]["status"], "unknown")
+        words = control + VALID[:-1] + [2] + GRID
+        for snapshots in ([(addr, data)], [(addr+8, data)],
+                          [(addr, data), (addr+9, data)], [(addr, data+data[:-1])]):
+            r, _ = ag.analyze(encode(words, snapshots))
+            self.assertEqual(r["table_coverage"], {"not_captured": 1})
+            layout = r["dispatches"][0]["layout"]
+            self.assertEqual((layout["status"], layout["last_gap"]), ("unknown", len(control)))
         with self.assertRaisesRegex(ValueError, "Overlap"):
             ag.analyze(encode(VALID+GRID, [(VALID[1], data), (VALID[1]+4, bytes(8))]))
 
@@ -230,7 +256,7 @@ class PacketTests(unittest.TestCase):
         # address. An over-budget capture cannot reach a later direct override.
         table = VALID[:-1]+[0x2000]
         w = ([ag.CX]+table[1:])*15 + table + GRID + [ag.UC]+table[1:] + direct + GRID
-        r, _ = ag.analyze(encode(w, [(VALID[1], data+bytes(65536-8))]))
+        r, _ = ag.analyze(encode(w, [(VALID[1], data[:3]), (VALID[1]+3, data[3:]+bytes(65536-8))]))
         self.assertEqual([g["layout"]["status"] for g in r["dispatches"]], ["buffer", "unknown"])
         self.assertNotIn("unsupported_indexed_compute_layout", codes(r))
 
@@ -288,6 +314,10 @@ class PacketTests(unittest.TestCase):
         self.assertIn("empty_table", codes(inspect(EMPTY)))
         self.assertFalse(codes(inspect([ag.CX] + EMPTY[1:])))
         self.assertIn("invalid_table", codes(inspect(VALID[:-1] + [0x4000])))
+        for addr in (VALID[1]+1, (1 << 48)-4):
+            words = [ag.SH, addr & 0xffffffff, addr >> 32, 0x80000000, 1]
+            r, _ = ag.analyze(encode(words, [(addr, bytes(3)), (addr+3, bytes(5))]))
+            self.assertEqual(r["table_coverage"], {"invalid": 1})
         r, _ = ag.analyze(encode(VALID, [(0x10000, bytes(8))]))
         self.assertEqual(r["table_coverage"]["covered"], 1)
 

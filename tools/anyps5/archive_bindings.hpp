@@ -24,11 +24,25 @@ struct LoweringError final : std::runtime_error {
 
 // The translator proves the operand order, lack of modifiers and uniform
 // execution. The saved result is the comparison itself, before branch polarity.
-enum class ScalarCompare { zero_neq_src, src_gt_zero };
+enum class ScalarCompare { zero_neq_src, src_gt_zero, u32_gt_zero, direct_u32_gt_zero };
+inline bool unsigned_count(ScalarCompare op) {
+    return op == ScalarCompare::u32_gt_zero || op == ScalarCompare::direct_u32_gt_zero;
+}
 struct ScalarPredicate {
     ScalarCompare op;
     unsigned word;
     bool expected;
+};
+
+// Only an intact PC pair can address literal data in its original allocation.
+struct ProgramPointer {
+    uint64_t address, owner, size;
+    bool operator==(const ProgramPointer&) const = default;
+
+    bool contains(uint64_t offset, uint64_t bytes) const {
+        return address >= owner && address-owner < size &&
+               offset < size-(address-owner) && bytes <= size-(address-owner)-offset;
+    }
 };
 
 // Offset and width are bytes. The root is a stage user-data register index.
@@ -45,6 +59,7 @@ struct Read {
     // bind, including when the skipped arm contributed no requests.
     std::optional<bool> expected_zero_f32{};
     std::optional<ScalarPredicate> predicate{};
+    std::optional<ProgramPointer> program{};
     bool prefix() const { return !raw && parent < 0 && !soffset; }
     bool zero_f32_source() const { return prefix() && bytes == 4; }
 };
@@ -58,12 +73,16 @@ inline bool scalar_zero_f32(uint32_t bits) { return (bits & 0x7fffffffu) == 0; }
 inline bool predicate_source(const Read& r, std::span<const Read> prior,
                              ScalarCompare op, unsigned word) {
     if (r.raw || r.soffset || r.parent_word || word >= r.bytes/4) return false;
+    if (op == ScalarCompare::direct_u32_gt_zero)
+        return r.parent == -1 && !r.program && r.bytes == 4 && !word && !(r.offset & 3);
     if (r.parent == -1)
         return op == ScalarCompare::src_gt_zero && r.bytes == 4;
     if (unsigned(r.parent) >= prior.size()) return false;
     const auto& parent = prior[r.parent];
     if (!parent.raw || parent.parent != -1 || parent.soffset || parent.bytes != 16 ||
         parent.sgpr != r.sgpr) return false;
+    if (op == ScalarCompare::u32_gt_zero)
+        return r.bytes == 4 && !word && !parent.program && !parent.parent_word;
     return (op == ScalarCompare::zero_neq_src && r.bytes == 16 && word == 3) ||
            (op == ScalarCompare::src_gt_zero && r.bytes == 4);
 }
@@ -82,6 +101,7 @@ struct DescriptorRef {
     // A synthesized four-word descriptor keeps immutable expressions over
     // this draw's user bank and earlier loads. Never alias mutable SGPRs.
     std::vector<ScalarOffset> computed{};
+    std::optional<ProgramPointer> program{};
     bool operator==(const DescriptorRef&) const = default;
 };
 
@@ -92,6 +112,8 @@ struct Sample {
     bool operator==(const Sample&) const = default;
 };
 
+enum class TypedFormat { none, float_x, float_xy, float_xyzw };
+
 struct IndexedBuffer {
     DescriptorRef descriptor;
     unsigned extent; // largest exclusive byte offset within a record
@@ -99,7 +121,7 @@ struct IndexedBuffer {
     unsigned slot{}, shape_slot{};
     unsigned formatted_offset{};
     ScalarOffset base_offset{};
-    bool typed_float_x{};
+    TypedFormat typed{};
 };
 
 struct MetalStage {
@@ -152,6 +174,7 @@ class ScalarMemory {
         bool pending{};
         std::string expression;
         ScalarOffset value{};
+        std::optional<ProgramPointer> program{};
     };
     // GFX10 SGPRs s0..s105 precede the VCC pair. An ordinary
     // descriptor or load may end at s105 but must not straddle VCC.
@@ -166,6 +189,7 @@ public:
     struct DataflowError : std::runtime_error {
         DataflowError() : std::runtime_error("unsupported scalar memory dataflow") {}
     };
+    struct SlotLimit : DataflowError {};
     explicit ScalarMemory(unsigned user_base) : first(user_base) { check(first == 0 || first == 8); }
     // The system SGPR following a full 32-word user bank is still a
     // valid interpolation input. It must never become direct user data.
@@ -235,9 +259,36 @@ public:
         }
         return out;
     }
+    DescriptorRef program_xy(unsigned base) const {
+        check(base <= general-4 && !(base & 3));
+        const auto pointer = regs[base].program;
+        check(pointer && regs[base+1].program == pointer && !(pointer->address & 3));
+        auto literal = [&](unsigned reg) {
+            const auto expr = value(reg);
+            check(expr.terms.size() == 1 && expr.terms.front().op == ScalarOffset::literal);
+            return expr.terms.front().value;
+        };
+        const auto bytes = literal(base+2), control = literal(base+3);
+        // RDNA 2 ISA §8.1.4: MTBUF supplies format and identity routing.
+        // Only this non-INVALID raw resource control is verified here.
+        check(bytes && !(bytes & 3) && pointer->contains(0,bytes) &&
+              bytes <= (uint64_t{1} << 48)-pointer->address && control == 0x10005004);
+        DescriptorRef out;
+        out.program = pointer;
+        for (auto word : {uint32_t(pointer->address),uint32_t(pointer->address >> 32),bytes,control})
+            out.computed.push_back({{{ScalarOffset::literal,word}}});
+        return out;
+    }
     void define(unsigned reg, ScalarOffset value) {
         check(reg < regs.size() && !regs[reg].pending);
         regs[reg] = {-2,0,false,{},std::move(value)};
+    }
+    void program_pair(unsigned reg, ProgramPointer pointer) {
+        check(reg < general && !(reg & 1));
+        for (unsigned n = 0; n < 2; ++n) {
+            invalidate(reg+n);
+            regs[reg+n].program = pointer;
+        }
     }
     void invalidate(unsigned reg) { define(reg,{}); }
     std::bitset<108> pending_words() const {
@@ -264,8 +315,16 @@ public:
     bool specialize_zero_f32(unsigned reg, std::span<Read> reads,
                              std::span<const uint32_t> users,
                              std::span<const ps5::gpu::Snapshot> memory) const;
+    // Optional pattern recognition must not demand a pending word or
+    // mistake a copied expression for the original SMEM destination.
+    std::optional<unsigned> retired_count_load(unsigned reg) const noexcept {
+        if (reg > general) return {};
+        const auto& src = regs[reg];
+        if (src.pending || src.load < 0 || src.word) return {};
+        return unsigned(src.load);
+    }
     bool supports_compare_f32(ScalarCompare op, unsigned reg, std::span<const Read> reads) const {
-        if (reg >= general) return false;
+        if (unsigned_count(op) || reg >= general) return false;
         const auto& src = regs[reg];
         return !src.pending && src.load >= 0 && unsigned(src.load) < reads.size() &&
                predicate_source(reads[src.load],reads.first(src.load),op,src.word);
@@ -275,7 +334,8 @@ public:
                                 std::span<const ps5::gpu::Snapshot> memory) const;
 
     void load(std::vector<Read>& reads, std::string& args, bool buffer, unsigned base,
-              unsigned dst, unsigned count, unsigned offset, unsigned soffset = 125) {
+              unsigned dst, unsigned count, unsigned offset, unsigned soffset = 125,
+              bool pair_tables = false) {
         ScalarOffset dynamic;
         if (soffset != 125) { // GFX10 null
             dynamic = value(soffset);
@@ -292,11 +352,18 @@ public:
               (dst <= general-count || (dst >= 106 && dst <= 108-count)) &&
               !(dst % std::min(count,4u)));
         for (unsigned j = 0; j < count; ++j) check(!regs[dst+j].pending);
-        const auto src = reference(base,width);
+        check(base <= regs.size()-width);
+        const auto program = regs[base].program;
+        if (program) {
+            check(!buffer && !dynamic && program == regs[base+1].program &&
+                  program->address % 4 == 0 && program->contains(offset,count*4));
+        }
+        const auto src = program ? DescriptorRef{-1,0} : reference(base,width);
         const bool root = src.load == -1;
         check(root || unsigned(src.load) < reads.size());
         Read request{root ? src.word : reads[src.load].sgpr, offset, count*4, !buffer,
                      src.load, root ? 0 : src.word};
+        request.program = program;
         request.soffset = std::move(dynamic);
         // Bind raw, register-offset and indirect requests as exact subspans. No preceding
         // table bytes or guest pointers are needed by the Metal function.
@@ -309,15 +376,33 @@ public:
             used[previous.slot] = true;
             if (previous.sgpr == request.sgpr && previous.parent == request.parent &&
                 previous.parent_word == request.parent_word && previous.raw == request.raw &&
-                previous.soffset == request.soffset &&
+                previous.soffset == request.soffset && previous.program == program &&
                 (prefix || (previous.offset == offset && previous.bytes == request.bytes))) {
                 request.slot = previous.slot;
                 reuse = true;
             }
         }
+        // On a vertex retry, share two adjacent immediate raw x4 reads
+        // through the same untouched user pointer. The second request
+        // must bind the entire 32-byte span in one snapshot. Its SGPRs
+        // still become ready only at their own wait.
+        unsigned first_word = 0;
+        if (pair_tables && !reuse && root && !buffer && count == 4 && !program &&
+            !request.soffset && offset >= 16 && !(offset & 15u)) {
+            for (const auto& prior : reads) {
+                if (!prior.raw || prior.parent != -1 || prior.program || prior.soffset ||
+                    prior.sgpr != request.sgpr || prior.bytes != 16 || prior.offset != offset-16) continue;
+                request.slot = prior.slot;
+                request.offset = prior.offset;
+                request.bytes = 32;
+                first_word = 4;
+                reuse = true;
+                break;
+            }
+        }
         if (!reuse && used[request.slot]) {
             request.slot = unsigned(std::ranges::find(used, false) - used.begin());
-            check(request.slot < used.size());
+            if (request.slot == used.size()) throw SlotLimit{};
         }
         const auto name = "b" + std::to_string(request.slot);
         if (!reuse) {
@@ -325,8 +410,8 @@ public:
             args += "const device uint* " + name + " [[buffer(" + std::to_string(request.slot) + ")]]";
         }
         for (unsigned j = 0; j < count; ++j)
-            regs[dst+j] = {int(reads.size()), j, true,
-                           name + "[" + std::to_string((prefix ? offset/4 : 0)+j) + "]"};
+            regs[dst+j] = {int(reads.size()), first_word+j, true,
+                           name + "[" + std::to_string((prefix ? offset/4 : first_word)+j) + "]"};
         reads.push_back(request);
     }
 };
@@ -341,7 +426,7 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
     std::array<Range,31> slots{};
     std::vector<std::span<const uint8_t>> resolved;
     for (const auto& r : reads) {
-        const auto& [slot, displacement, bytes, raw, parent, word, output, dynamic, expected, pred] = r;
+        const auto& [slot, displacement, bytes, raw, parent, word, output, dynamic, expected, pred, program] = r;
         if (pred && !predicate_source(r,reads.first(resolved.size()),pred->op,pred->word))
             throw Error{"invalid_scalar_predicate",slot};
         unsigned offset = displacement;
@@ -360,7 +445,17 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
             throw Error{"invalid_scalar_load_width", slot, 0, bytes, "resource"};
         std::array<Word,4> indirect{};
         std::span<const Word> source;
-        if (parent < 0) {
+        if (program) {
+            if (!raw || parent != -1 || word || dynamic || !program->contains(offset,bytes) ||
+                !std::ranges::any_of(memory,[&](const auto& m) {
+                    return m.address == program->owner && m.data.size() == program->size;
+                }))
+                throw Error{"invalid_program_read",slot};
+            resource_range(program->owner,program->size,memory);
+            indirect[0] = uint32_t(program->address);
+            indirect[1] = uint32_t(program->address >> 32);
+            source = indirect;
+        } else if (parent < 0) {
             if (word || slot+width > 32 || slot+width > user_data.size())
                 throw Error{"invalid_scalar_descriptor_slot", slot, 0, 0, "resource"};
             source = user_data.subspan(slot,width);
@@ -396,7 +491,9 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
         if (pred) {
             Word bits;
             std::memcpy(&bits,resolved.back().data()+pred->word*4,sizeof(bits));
-            if (compare_scalar_f32(pred->op,bits) != pred->expected)
+            const bool result = unsigned_count(pred->op)
+                ? bits != 0 : compare_scalar_f32(pred->op,bits);
+            if (result != pred->expected)
                 throw Error{"stale_scalar_predicate",slot};
         }
         if (expected) {
@@ -428,6 +525,44 @@ inline uint32_t resolve_word(const ScalarOffset& expr, std::span<const Read> rea
     }
     return expr.resolve(user,sources);
 }
+
+// A direct scalar pair can share its Metal slot with longer prefixes.
+// Keep the logical request index and the complete descriptor. The bound
+// word is always the high DWORD, independent of the uploaded prefix size.
+struct ScalarFloatSource {
+    unsigned load, root, slot, offset, bits, mode;
+    std::array<uint32_t,4> view;
+    bool operator==(const ScalarFloatSource&) const = default;
+
+    static bool direct_pair(const Read& r) {
+        return r.prefix() && r.parent == -1 && !r.parent_word && !r.program && r.bytes == 8 &&
+               !r.predicate && !r.expected_zero_f32 && !(r.offset & 3);
+    }
+    static bool supported(std::optional<unsigned> mode) {
+        return mode && *mode <= 255 && !(*mode & 3u); // binary32 round-to-nearest
+    }
+
+    // Check identity before following changed pointers or touching a
+    // resource from the previously selected path.
+    void validate(std::span<const Read> reads, std::span<const uint32_t> users,
+                  std::optional<unsigned> current) const {
+        using ps5::gpu::Error;
+        if (!supported(current) || *current != mode)
+            throw Error{"invalid_loop_float_mode",load};
+        if (load >= reads.size() || !direct_pair(reads[load]) ||
+            reads[load].sgpr != root || reads[load].slot != slot || reads[load].offset != offset)
+            throw Error{"invalid_loop_scalar_request",load};
+        if (root > 28 || root+4 > users.size() || !std::ranges::equal(view,users.subspan(root,4)))
+            throw Error{"stale_loop_descriptor",load};
+    }
+
+    void verify_word(std::span<const Read> reads, std::span<const Bound> buffers,
+                     std::span<const uint32_t> users) const {
+        const ScalarOffset high{{{ScalarOffset::loaded,load,1}}};
+        if (resolve_word(high,reads,buffers,users) != bits)
+            throw ps5::gpu::Error{"stale_loop_scalar",load};
+    }
+};
 
 inline bool ScalarMemory::specialize_compare_f32(ScalarCompare op, unsigned reg,
         std::span<Read> reads, std::span<const uint32_t> users,
@@ -493,22 +628,51 @@ inline std::array<uint32_t,N> descriptor(DescriptorRef ref, std::span<const Read
 inline ps5::gpu::BufferView indexed_view(const IndexedBuffer& request,
         const std::array<uint32_t,4>& words, std::span<const ps5::gpu::Snapshot> memory,
         std::span<const Read> reads = {}, std::span<const Bound> buffers = {},
-        std::span<const uint32_t> users = {}) {
+        std::span<const uint32_t> users = {}, unsigned vertex_count = 0) {
     using namespace ps5::gpu;
     const Address base = words[0] | (Address(words[1] & 65535) << 32);
     const Word stride = words[1] >> 16, count = words[2];
     if (!base || base % 4 || stride >= 0x4000 || stride % 4)
         throw Error{"invalid_indexed_buffer", 0, base, 0, "resource"};
-    // 32_UINT (X or XYZW selectors) or 32_32_32_32_FLOAT, linear,
-    // OOB_SELECT=0. Reject swizzles, other selector mappings and formats.
-    // An R32_FLOAT typed load supplies its own format. Only linear
-    // controls with the first component routed from X are admitted.
-    const bool float_x = request.typed_float_x && (words[3] == 0x16204 || words[3] == 0x16fac);
-    const bool scalar = float_x || words[3] == 0x14204 || words[3] == 0x1014fac;
-    const bool rgba = words[3] == 0x4dfac;
-    if ((!scalar && !rgba) || request.formatted_words > (scalar ? 1u : 4u) ||
-        (request.typed_float_x && (request.formatted_words || request.base_offset)))
-        throw Error{"unsupported_buffer_control", 3, base, 0, "resource"};
+    if (const auto& p = request.descriptor.program) {
+        // OOB_SELECT=1 checks only the index (zero here). Require a
+        // zero-based contiguous draw and prove id*8 + immediate + XY
+        // without wrapping either the byte offset or the guest address.
+        if (request.typed != TypedFormat::float_xy || request.formatted_words != 2 ||
+            request.base_offset || stride || words[3] != 0x10005004 ||
+            words != descriptor<4>(request.descriptor,reads,buffers,users))
+            throw Error{"unsupported_buffer_control",3,base,0,"resource"};
+        if (base != p->address || !p->contains(0,count) || count % 4 || !vertex_count ||
+            request.formatted_offset > 4095 || request.formatted_offset % 4 ||
+            request.extent != request.formatted_offset+8 ||
+            Address(vertex_count-1)*8 + request.extent > count ||
+            !std::ranges::any_of(memory,[&](const auto& m) {
+                return m.address == p->owner && m.data.size() == p->size;
+            }))
+            throw Error{"buffer_bounds",2,base,request.extent,"resource"};
+        resource_range(p->owner,p->size,memory);
+        return {base,0,count,resource_range(base,count,memory)};
+    }
+    // Keep typed views separate even when the same SGPRs are used for
+    // both MTBUF and MUBUF. Typed vectors require exact identity routing.
+    const auto control = words[3];
+    const bool scalar = control == 0x14204 || control == 0x1014fac;
+    const bool rgba = control == 0x4dfac;
+    const auto lanes = request.formatted_words;
+    const auto valid = [&] {
+        if (request.typed != TypedFormat::none && request.base_offset) return false;
+        switch (request.typed) {
+        case TypedFormat::none: return (scalar && lanes <= 1) || (rgba && lanes <= 4);
+        case TypedFormat::float_x:
+            // R32_FLOAT supplies its own format. Only X must route from X.
+            return !lanes && (scalar || rgba || control == 0x16204 || control == 0x16fac);
+        case TypedFormat::float_xy: return control == 0x40fac && lanes == 2;
+        case TypedFormat::float_xyzw: return rgba && lanes >= 2 && lanes <= 4;
+        }
+        return false;
+    };
+    if (!valid()) throw Error{"unsupported_buffer_control", 3, base, 0, "resource"};
+    const unsigned format_bytes = rgba ? 16u : control == 0x40fac ? 8u : 4u;
     const Address bytes = Address(stride)*count;
     // A formatted read may select only the first lanes of a full float4.
     // Prove that the entire format fits, including its immediate offset.
@@ -516,7 +680,7 @@ inline ps5::gpu::BufferView indexed_view(const IndexedBuffer& request,
     if (!count || !request.extent || request.extent % 4 || offset % 4 || offset > stride ||
         request.extent > stride-offset ||
         (request.formatted_words && (request.formatted_offset > stride-offset ||
-         (scalar ? 4u : 16u) > stride-offset-request.formatted_offset)) || bytes > UINT32_MAX)
+         format_bytes > stride-offset-request.formatted_offset)) || bytes > UINT32_MAX)
         throw Error{"buffer_bounds", 2, base, request.extent, "resource"};
     const auto contents = resource_range(base,bytes,memory);
     return {base+offset, stride, count, contents.subspan(offset)};

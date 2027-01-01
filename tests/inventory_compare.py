@@ -153,6 +153,14 @@ with tempfile.TemporaryDirectory() as scratch:
     control = startup()
     assert control["deferred_slots"] == 1 and control["startup_issues"] == 0
 
+    # A previously valid selection can disappear before the next inspection.
+    offline = source.rename(root / "offline")
+    startup("entry", "source_io", 1)
+    assert startup("entry", "source_io", 1, mappings=True)["mappings"] is None
+    assert risks(1) is None
+    offline.rename(source)
+    assert startup() == control
+
     def with_segments(raw, segments, bias, tls=None):
         # Move the program header table past the fixture so any appended
         # zero-fill PT_LOADs leave the file-backed segments intact.

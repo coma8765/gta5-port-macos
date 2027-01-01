@@ -169,12 +169,12 @@ static_assert(rdna_cube(0xff7fffffu, 0u, 0u, 3) == 0xff800000u);
 using uint = unsigned;
 template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
 """
-        def expect(program, result, declarations=""):
+        def expect(program, result, declarations="", loops=1):
             text = self.probe([*program, pixel.FULL, 0])
             body = re.search(r"    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),",
                              text, re.S)
             self.assertIsNotNone(body)
-            self.assertEqual(body[1].count("for (;;)"), 1)
+            self.assertEqual(body[1].count("for (;;)"), loops)
             return f"static_assert([] {{ {declarations}\n{body[1]}return {body[2]};}}() == {result}u);\n"
         inc, add = 0x810a810a, 0x4a000081
         for count in (0, 1, 5, 1200):
@@ -208,7 +208,11 @@ template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x)
 struct float2 { float x,y; };
 struct float4 { float x,y,z,w; };
 struct level { float lod; };
+struct uint2 { uint x,y; };
 struct Texture {
+    constexpr uint get_width() const { return 16; }
+    constexpr uint get_height() const { return 16; }
+    constexpr float4 read(uint2 p, uint) const { return {float(3*p.x + p.y), 0, 0, 0}; }
     constexpr float4 sample(int, float2 uv, level l) const { return {uv.y, uv.x, l.lod, 0}; }
 };
 constexpr Texture image0{};
@@ -224,6 +228,174 @@ constexpr int state0 = 0;
             bad = sampled.copy()
             bad[index] = word
             self.probe([*bad, pixel.FULL, 0], reject=stop)
+        # The row prefix converts x and reloads y from a fixed seed.
+        # Accumulate the integer load and level-zero sample independently.
+        grid = [0xf408060a, 0xfa000000, 0xbf8cc07f, pixel.MOV, 0x7e0202f4,
+                0xbf0a1a18, 0xbf840012, 0x7e080c18, 0xbe9c0319,
+                0xbf0a1b1c, 0xbf84000c, 0x7e0a0c1c, 0x7e040218, 0x7e06021c,
+                0x811c811c, 0xf0000108, 0x00000602, 0xf09c0108, 0x00820704,
+                0xbf8c3f70, 0x06000d00, 0x06020f01, 0xbf82fff2, 0x81188118, 0xbf82ffec]
+        grid_checks = controls.split("static_assert", 1)[0] + """
+constexpr bool operator<(uint2 a, uint2 b) { return a.x < b.x && a.y < b.y; }
+constexpr bool all(bool b) { return b; }
+struct Sample {
+    constexpr float4 sample(int, float2 uv, level l) const {
+        return {uv.x + 4*uv.y + l.lod, 0, 0, 0};
+    }
+};
+constexpr bool rdna_compare(uint a, uint b, uint op) {
+    return op == 4 && as_type<float>(a) > as_type<float>(b);
+}
+constexpr Sample image1{};
+constexpr int state1 = 0;
+"""
+        # Compare the independent accumulators into a replacement pair.
+        # On zero trips the initial values decide the vote.
+        vote = [*sdwa(4, 0, 1, 0x06060000, 6), 0xbeea0406, ZERO, 0xbf860001]
+        # A direct prefix is bound independently of the vote. Only the
+        # selected indices may be touched, even on either zero-trip edge.
+        grid_checks += """
+struct CheckedWords {
+    uint first, second;
+    constexpr uint operator[](uint index) const {
+        if (index != first && index != second) throw "skipped read";
+        return 100 + index;
+    }
+};
+"""
+        prefix = [0xf4200786, 0xfa000008, 0xbf8cc07f]
+        first = [0xbf860003, 0xf4200706, 0xfa000004, 0xbf820002, 0xf4200706, 0xfa000008]
+        second = [0xbf860003, 0xf4201a86, 0xfa00000c, 0xbf820002, 0xf4201a86, 0xfa000010]
+        extend = [0xf4200786, 0xfa000014, 0xbf8cc07f]
+        choose = [*grid, *prefix, *vote[:-1], *first, 0x87ea067e, *second]
+        drain = [0xbf8cc07f]
+        for x0, y0, x1, y1 in ((2, 0, 3, 1), (2, 1, 2, 5), (1, 3, 4, 3), (3, 2, 1, 0),
+                               (0, 0, 1, 1), (2, 1, 5, 6), (0xffffffff, 0, 1, 1)):
+            loads, samples = 1, 2
+            for x in range(x0, x1):
+                for y in range(y0, y1):
+                    loads += 3*x + y
+                    samples += x + 4*y
+            data = f"uint b20[] = {{{x0}u, {y0}u, {x1}u, {y1}u}};"
+            for suffix, value in (([], loads), ([0x7e000301], samples)):
+                bits, = struct.unpack('<I', struct.pack('<f', value))
+                grid_checks += expect(grid + suffix, bits, data, loops=2)
+            grid_checks += expect([*grid, *vote, 0x7e000281], int(loads > samples), data, loops=2)
+            grid_checks += expect([*grid, 0x7e000218], max(x0, x1), data, loops=2)
+            index = 1 if loads > samples else 2
+            checked = data + f" CheckedWords b12{{{index}, {index+2}}};"
+            for move, value in ((0x7e00021c, index), (0x7e00026a, index+2)):
+                grid_checks += expect([*choose, *drain, *extend, move], 100+value, checked, loops=2)
+        # Isolate wait failures with a sufficient prefix, then remove
+        # only the later range extension while retaining the full wait.
+        single = [*grid, *prefix, *vote[:-1], *first]
+        self.probe([*single, *drain, 0x7e00021c, pixel.FULL, 0])
+        # Saving EXEC alone does not narrow it. Keep its pair protected.
+        self.probe([0xbea0047e, *single, *drain, restore(32), 0x7e00021c, pixel.FULL, 0])
+        alias = first.copy()
+        alias[1] = alias[4] = 0xf4200806
+        self.probe([0xbea0047e, *grid, *prefix, *vote[:-1], *alias, *drain,
+                    restore(32), 0x7e00021c, pixel.FULL, 0], reject="at byte")
+        for suffix in ([], [0xbf8cc17f], [0x879c067e, *drain]):
+            self.probe([*single, *suffix, 0x7e00021c, pixel.FULL, 0], reject="at byte")
+        self.probe([*choose, *drain, 0x7e00021c, pixel.FULL, 0], reject="at byte")
+        self.probe([*grid, *vote[:-1], *first, *drain, 0x7e00021c, pixel.FULL, 0],
+                   reject="unproven pixel scalar read path")
+        self.probe([*grid, *prefix, *scalar(12, 0), *vote[:-1], *first, *drain,
+                    0x7e00021c, pixel.FULL, 0], reject="unproven pixel scalar read path")
+        for pos, word in ((1, 0xf4200746), (2, 0xfa000005), (3, 0xbf820001),
+                          (4, 0xf4200704), (5, 0xfa000010)):
+            bad = first.copy()
+            bad[pos] = word
+            self.probe([*grid, *prefix, *vote[:-1], *bad, *drain, 0x7e00021c,
+                        pixel.FULL, 0], reject="at byte")
+        # Identical raw descriptor loads still lead to distinct exact
+        # child spans. Neither arm authorizes binding the skipped child.
+        raw = [0xf4080706, 0xfa000000, *drain, 0xf420078e]
+        self.probe([*grid, *vote[:-1], 0xbf860006, *raw, 0xfa000004, 0xbf820005,
+                    *raw, 0xfa000008, *drain, 0x7e00021e, pixel.FULL, 0],
+                   reject="unproven pixel scalar read path")
+        subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
+                       input=grid_checks, text=True, check=True)
+        # A varying seed survives both empty paths and can change a vote
+        # even if every image coordinate remains uniform.
+        varying = grid.copy()
+        varying[3] = 0x7e000302  # position.x
+        self.probe([*varying, *vote, 0x7e000281, pixel.FULL, 0], reject="SCbranchVccz")
+        self.probe([*grid, *vote[:-1], 0xbeeb0380, vote[-1], ZERO, pixel.FULL, 0],
+                   reject="SCbranchVccz")
+        self.probe([*grid, *vote[:-1], 0xbf860002, 0xf4000300, 0xfa000000, pixel.FULL, 0],
+                   reject="unproven pixel scalar read path")
+        # Cross-scope skips, stale seed, changed outer counter, missing
+        # waits, overwritten image/sampler, implicit LOD and non-unit step.
+        for index, word in ((6, 0xbf840010), (10, 0xbf84000e), (8, 0xbe9c0318),
+                            (14, 0x81188118), (19, 0xbf8c3f71), (2, 0xbf800000),
+                            (19, 0x7e100280), (17, 0xf0800108),
+                            (23, 0x81188218), (22, 0xbf82fff1)):
+            bad = grid.copy()
+            bad[index] = word
+            self.probe([*bad, pixel.FULL, 0], reject="at byte")
+        # Use a descriptor word as the row counter without disturbing
+        # the coordinates or the two back edges.
+        for reg in (0, 8, 16):
+            bad = grid.copy()
+            bad[8] = 0xbe800319 | reg << 16
+            bad[9] = 0xbf0a1b00 | reg
+            bad[11] = 0x7e0a0c00 | reg
+            bad[13] = 0x7e060200 | reg
+            bad[14] = 0x81008100 | reg << 16 | reg
+            self.probe([*bad, pixel.FULL, 0], reject="at byte")
+        # A zero-trip path cannot initialize a load result for export.
+        self.probe([*grid, 0x7e000306, pixel.FULL, 0], reject="VMovB32")
+        # Both scalar arms run a finite post-test loop. Each iteration
+        # samples the old coordinate, advances it, then samples again.
+        # Overwrite the outer induction register after saving its value.
+        def arm(count, extra=()):
+            body = [0xbe9e0381, *extra,
+                    0xf09c0108, 0x00400804, 0x060a0af2,
+                    0xf09c0108, 0x00400904, 0xbf8c3f71, 0x06001100,
+                    0xbf8c3f70, 0x06001300, 0x81158115, 0xb3950000 | count]
+            return [0xbe950380, *body, 0xbf850000 | (-(len(body)+1) & 65535)]
+
+        def nested(left, right, trips, choice):
+            header = [*sdwa(13, 128, 20, 0x86860000), 0xbe9f031e,
+                      0xbf860001 + len(left), *left, 0xbf820000 + len(right),
+                      *right, 0x811e811f, 0xb39f0000 | (trips-1)]
+            return [ZERO, 0x7e080280, 0x7e0a0280, 0xbe9e0380, *scalar(20, choice << 30),
+                    *header, 0xbf850000 | (-(len(header)+1) & 65535)]
+
+        controls += """
+constexpr bool rdna_compare(uint a, uint b, uint op) { return op == 13 && a != b; }
+"""
+        for trips in (1, 3):
+            for choice in (0, 1):
+                total = coord = 0
+                for _ in range(trips):
+                    for _ in range(1 if choice else 3):
+                        total += coord
+                        coord += 1
+                        total += coord
+                expected, = struct.unpack('<I', struct.pack('<f', float(total)))
+                program = nested(arm(1), arm(3), trips, choice)
+                controls += expect(program, expected, loops=3)
+                coordinate, = struct.unpack('<I', struct.pack('<f', float(coord)))
+                controls += expect([*program, 0x7e000305], coordinate, loops=3)
+                controls += expect([*program, 0x7e00021f], trips-1, loops=3)
+        subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
+                       input=controls, text=True, check=True)
+        # Corrupt the saved counter, sampler, image or inner counter.
+        for extra in ([0xbe9f0380], [0xbe880380], [0xbe800380], [0xbe950380]):
+            self.probe([*nested(arm(1, extra), arm(3), 2, 1), pixel.FULL, 0], reject='at byte')
+        # Implicit derivatives, late waits, negative bound and a latch
+        # skipping the first instruction all fall outside the proof.
+        for index, word in ((2, 0xf0800108), (7, 0xbf8c3f72), (9, 0xbf8c3f71),
+                            (-2, 0xb395ffff), (-1, arm(1)[-1] + 1)):
+            bad = arm(1)
+            bad[index] = word
+            self.probe([*nested(bad, arm(3), 2, 1), pixel.FULL, 0], reject='at byte')
+        broken = nested(arm(1), arm(3), 2, 1)
+        broken[-2] = 0xb39fffff
+        self.probe([*broken, pixel.FULL, 0], reject='at byte')
         # A mask selected in an iteration is usable before the back edge.
         # It is deliberately unavailable after the last iteration.
         mask = [0xbe8a0380, ZERO, 0x876a830a, inc, 0xbf066a81, 0x858c807e,
@@ -522,6 +694,48 @@ static_assert([] {
         # A checked nonempty return does not authorize a second iteration.
         loop = [0xbf880005, cmp, orn, 0xbf880002, ZERO, 0xbf82fffa]
         self.probe([*begin, 0xbe8a047e, *loop, restore(10), *end], reject='at byte 24')
+
+    def test_whole_wave_vcc(self):
+        begin = [ZERO, 0xbe88047e, 0xbefe0a7e, *scalar(4, 0x40000000)]
+        end = [0x7e000281, restore(8), pixel.FULL, 0]
+        # float(s5) < 1.0 / as_float(s4) on every active lane. Save the
+        # result, overwrite VCC and replace it from the saved pair.
+        calc = [0x7e065404, 0x7e080a05, compare(1, 260, 3)]
+        replace = [0xbe86046a, 0xbeea0480, 0xbeea0406]
+        source = """#include <bit>
+using uint = unsigned;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+constexpr bool rdna_compare(uint a, uint b, uint op) {
+    return op == 1 && as_type<float>(a) < as_type<float>(b);
+}
+"""
+        for width in (32, 64):
+            regs = {**pixel.state(9), 0xa1b3: 0x302, 0xa1b4: 0x302,
+                    0xa1b6: 0x8000 if width == 32 else 0}
+            for value in (0xffffffff, 1):
+                prefix = [*begin, *scalar(5, value), *calc]
+                for branch in (0xbf860001, 0xbf870001):
+                    stage = self.probe([*prefix, *replace, branch, *end], regs)
+                    body = re.search(r'    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),',
+                                     stage, re.S)
+                    self.assertIsNotNone(body)
+                    expected = int((value == 0xffffffff) == (branch == 0xbf860001))
+                    source += f"static_assert([] {{\n{body[1]}return {body[2]};}}() == {expected}u);\n"
+
+            # position.x can vary across active lanes. A copied comparison
+            # cannot supply a vote. Nor can an incomplete replacement pair.
+            prefix = [*begin, *scalar(5, 1), *calc]
+            varying = compare(0xc5, 128, 2)
+            for tail in ([varying, *replace], [0xbeeb0380], [0x7e060302, calc[-1]],
+                         [0x7e065502, *calc[1:]], [0x7e080b02, calc[-1]]):
+                self.probe([*prefix, *tail, 0xbf860001, *end], regs, reject='SCbranchVccz')
+            # At the loop limit in #1979, the gate is ~EXEC. All active
+            # bits are zero even when an inactive bit keeps VCC nonempty.
+            gate = [scalar_compare(4, 131, 131), sop2(11, VCC, 126, 128),
+                    sop2(23, 6, VCC, 126), 0xbeea0406]
+            self.probe([*begin, *gate, 0xbf860001, *end], regs, reject='SCbranchVccz')
+        subprocess.run(['clang++', '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'],
+                       input=source, text=True, check=True)
 
     def test_wqm_execz(self):
         begin = [ZERO, 0xbe88047e, 0xbefe0a7e, 0xbe8a047e]

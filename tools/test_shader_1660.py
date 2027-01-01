@@ -69,6 +69,7 @@ def fixtures():
                   0xD5690008, 261 | 133 << 9, 0x10000000 | 5 << 17 | 8 << 9 | 242]
     good = {
         "control": program([]),
+        "xyz-param": program([], exports=POSITION + [0xF8000207, PARAM[1]]),
         "relocated": program(mask + shift + choose, temp=32, reverse=True, exports=POSITION + PARAM),
         "natural": program(mask + shift + choose, exports=POSITION + PARAM),
         "position-first": program(write, position_first=True),
@@ -122,7 +123,7 @@ def fixtures():
         "connectivity": program([0x7E000281], position_first=True),
         "stale-count": program([mov(17, 128)], position_first=True),
         "partial-position": program([], exports=[0xF80008C7, POSITION[1]]),
-        "partial-param": program([], exports=POSITION + [0xF8000207, PARAM[1]]),
+        "xz-param": program([], exports=POSITION + [0xF8000205, PARAM[1]]),
         "secondary-position": program([], exports=[0xF80000D4, POSITION[1]] + POSITION),
         "missing-position": program([], exports=[]),
         "wrong-request": program([]),
