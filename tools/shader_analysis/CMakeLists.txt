@@ -108,6 +108,9 @@ if(BUILD_TESTING)
   foreach(component bindings vertex pixel smem memory vertex_scc_word vertex_exec_literal_pair vertex_exec_pair vertex_vcc_indirect
                     buffer_writeback pixel_image_rebind pixel_exec_spill pixel_wqm_spill vertex_xy_select program_rebind relative
                     pixel_filtered_quad pixel_filtered_binding pixel_sample_vote vertex_join_pair
+                    pixel_exec_72 pixel_exec_descriptor_96 pixel_exec_early_quad
+                    pixel_exec_middle_descriptor pixel_exec_polarity pixel_exec_quad_112
+                    pixel_exec_short_quad pixel_exec_sparse_quad pixel_late_descriptor_eight pixel_late_exec_quad
                     pixel_high_lane_ownership pixel_lane_word_28 pixel_mask_pair_196 pixel_quad_opposite_vcc
                     pixel_scc_descriptor_mask pixel_scc_word_120 pixel_scc_word_mask pixel_taken_vote_word
                     vertex_count_arm vertex_direct_count vertex_scc_word_shape vertex_count_xy
