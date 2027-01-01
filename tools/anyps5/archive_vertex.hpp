@@ -6,6 +6,7 @@
 #include "archive_vertex_exec_wide.hpp"
 #include "archive_vertex_scc_wide.hpp"
 #include "archive_vertex_exec.hpp"
+#include "archive_vertex_exec_literal_pair.hpp"
 #include "archive_vertex_scc_pair.hpp"
 #include "archive_vertex_scc_word.hpp"
 #include "archive_vertex_exponent.hpp"
@@ -321,6 +322,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         bool clobbers_vcc{};
         unsigned alternate_end{}, alternate_start{};
         bool waiting_pair{};
+        std::optional<VertexExecLiteralPair> literal_pair{};
         std::optional<VertexSccPair> scc_pair{};
         std::optional<VertexExponent> exponent{};
         bool clobbers_scc{};
@@ -490,6 +492,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             check(!g.reload->waiting);
             for (unsigned j = 0; j < 4; ++j) save(g.reload->dst+j,{});
         }
+        if (g.literal_pair)
+            for (unsigned r : g.literal_pair->literals) save(r,{});
         if (g.clobbers_vcc) {
             save(106, {});
             save(107, {});
@@ -906,7 +910,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 else arm.scc_pair = VertexSccPair::prove(program,i,arm.target,sm,stage.reads,unconditional_reads,check);
                 guarded_pair = true;
             }
-            if (arm.waiting_pair && !pair_compare)
+            const bool pair_literal = arm.waiting_pair && arm.literal_pair && i.op == SMovB32;
+            if (arm.waiting_pair && !pair_compare && !pair_literal)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
             bool nested_field = false;
             bool nested_wait = !pending && !partition && !required_prefix &&
@@ -971,7 +976,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                   field_group || guarded_quad || quad_move || guarded_reload || local_save || local_product || local_increment ||
                   (i.op == SBranch && arm.alternate_end) ||
                   nested_raw || nested_wait || nested_field || nested_table ||
-                  pair_compare || private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
+                  pair_literal || pair_compare || private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
@@ -1836,9 +1841,20 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 const auto prior = std::ranges::find_if(stage.reads,[&](const Read& r) {
                     return r.prefix() && r.sgpr == a.reg-8;
                 });
-                check(prior != stage.reads.end() && (!guards.back().scc_pair ||
-                      prior->slot == guards.back().scc_pair->slot));
-                required_prefix = Prefix{prior->slot,unsigned(i.memoryOffset)+8,pc};
+                unsigned slot;
+                if (stage.reads.empty() && !guards.back().scc_pair) {
+                    auto& arm = guards.back();
+                    check(vm.issued == vm.retired && !arm.literal_pair);
+                    arm.literal_pair = VertexExecLiteralPair::prove(program,i,arm.restore,arm.target,check);
+                    // The first direct prefix takes its user slot. Keep the
+                    // normal obligation until the unconditional issue verifies it.
+                    slot = a.reg-8;
+                } else {
+                    check(prior != stage.reads.end() && (!guards.back().scc_pair ||
+                          prior->slot == guards.back().scc_pair->slot));
+                    slot = prior->slot;
+                }
+                required_prefix = Prefix{slot,unsigned(i.memoryOffset)+8,pc};
                 // No new request on the EXECZ bypass. Keep both halves
                 // undefined until the arm's own LGKM drain, then kill at join.
                 save(106,{});
