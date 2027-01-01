@@ -1,6 +1,9 @@
 """CPU controls for the direct x4 VCCZ alternate. Set PS5_TEST_SHADER_PROBE and PS5_TEST_CXX."""
+import os
 import re
 import struct
+import subprocess
+import tempfile
 import unittest
 
 import test_vertex_nlt as vertex
@@ -109,6 +112,32 @@ def third_vote(x):
     return [0x87ea047e, 0xbf860019, *arm, 0xbf820011, 0x87ea067e, 0xbf86000f, *fourth]
 
 
+# The pre-branch load snapshots s[0:3] and replaces v0, its own index.
+COUNT = [0xf4200106, 0xfa000000]
+COVER = [0xf428100c, 0xfa000060]
+XYZW = [0xe00c2000, 0x06000000]
+BFM = 0x92009788
+FIRST = [0x7e100c04, BFM, 0x7e0a0d05, VM_WAIT, 0x100802f9, 0x26862600]
+SECOND = [0xf4241a8c, 0xfa000050, 0x7e225508, 0x102400f9, 0x26862600,
+          0xd54a0010, 0x041202ff, 0x80000000, LOAD_WAIT, 0x1008d6f9, 0x8686066a,
+          0x10222305, 0xd54a0013, 0x044a00ff, 0x80000000, 0x7e204310, 0x7e245504,
+          0x7e224311, 0x7e264313, 0x7c0820f9, 0x06868280, 0x10242503, 0xd51f0005,
+          0x20022308, 0x7c0826f9, 0x06868080, 0x10262113, 0x7e104312, 0x7e0a0f05,
+          0x7c082680, 0xd5410004, 0x440e0908, 0x4c060a80, 0x7e080f04, 0xd76d0003,
+          0x040d8204, 0xd5690004, 0x00020804, 0x02060705, 0x4a060903]
+
+
+def exponent(active=FIRST, cover=COVER, count=COUNT, before=(), compare=0xbf088004,
+             gap=XYZW, branch=0xbf840000, suffix=(VM_WAIT,)):
+    return [*cover, *count, 0xf408000e, 0xfa000000, LOAD_WAIT, mov(6, 128),
+            0x7e000305, *before, compare, *gap, branch + len(active), *active, *suffix]
+
+
+XY_TAIL = [0xe0042000, 0x80020303, VM_WAIT, 0x081008f2, 0x080a06f2, 0xd5010004,
+           0x000a1104, 0xd5010003, 0x00020b03]
+COVER_XY = [0xe0042000, 0x80020905, VM_WAIT]
+
+
 def branch(target, skip=0, vote=0xbf860003):
     # Positive: set v5/v8 to 1/2 and jump over the entire alternate.
     return [vote, 0x7e0a0281, 0x7e100282, 0xbf820000 | (len(target)+skip), *target]
@@ -117,6 +146,104 @@ def branch(target, skip=0, vote=0xbf860003):
 class DirectVcc(unittest.TestCase):
     lower = vertex.VertexNlt.lower
     compile_join = vertex.VertexNlt.compile_join
+
+    def test_exponent_join(self):
+        # Read v3 only after the common drain. A second SCC0 tests the
+        # unchanged count vote after both the mask and vector predicates.
+        suffix = [VM_WAIT, 0x7e0a0303, 0xbf840001, 0x7e100285]
+        for reverse in (False, True):
+            rest = SECOND.copy()
+            if reverse:
+                rest[23], rest[31], rest[-1] = 0x40021111, 0x240e1104, 0x4a060704
+                rest[0] += 2
+            cover = [COVER[0] + 2, COVER[1]] if reverse else COVER
+            stage = self.lower(exponent(FIRST + rest, cover, suffix=suffix))
+            self.assertEqual(stage.count('2139095040u'), 2)
+            self.assertEqual(re.findall(r'\? b(?:16|20)\[(\d+)\]', stage), ['20', '21'])
+            self.assertIn('#pragma clang fp contract(off)', stage)
+            helper = re.search(r'inline uint rdna_order.*?inline bool rdna_compare.*?\n}', stage, re.S)
+            body = re.search(r'instance_id\]\].*?\) \{(.*?)return float4\(as_type<float>\((\w+)\), '
+                             r'as_type<float>\((\w+)\)', stage, re.S)
+            # Runtime IEEE arithmetic permits inactive reciprocal-of-zero.
+            # A null pair on bypass catches even a speculative word read.
+            code = """
+#include <bit>
+#include <cmath>
+using std::abs;
+using std::trunc;
+using uint = unsigned;
+template<class T, class U> T as_type(U x) { return std::bit_cast<T>(x); }
+float saturate(float x) { return x > 0 ? (x < 1 ? x : 1) : 0; }
+""" + helper[0] + """
+bool run(uint count, float x, float y, uint expected) {
+    struct uint2 { uint x, y; };
+    uint2 shapes[]{{4,7}};
+    uint id = 6, inst = 42, b4[]{count}, pair[22]{}, data0[28]{};
+    pair[20] = pair[21] = as_type<uint>(2.0f);
+    auto b16 = count ? pair : nullptr;
+    auto b20 = b16;
+    data0[24] = as_type<uint>(x);
+    data0[25] = as_type<uint>(y);
+    data0[27] = as_type<uint>(11.0f);
+    {
+""" + body[1] + f"return {body[2]} == expected && {body[3]} == (count ? 5u : inst);\n}}\n}}\n" + """
+int main() {
+    return !(run(0, 1, 1, as_type<uint>(11.0f)) && run(4, 1, 1, 14) &&
+             run(4, 1, -1, 13) && run(4, -1, 1, 13) && run(4, -1, -1, 14) &&
+             run(0x80000000u, 1, 1, 0x80000006u));
+}
+"""
+            with tempfile.TemporaryDirectory() as tmp:
+                exe = os.path.join(tmp, 'exponent')
+                subprocess.run([os.environ.get('PS5_TEST_CXX', 'c++'), '-std=c++20',
+                                '-x', 'c++', '-', '-o', exe], input=code, text=True, check=True)
+                subprocess.run([exe], check=True)
+
+    def test_exponent_counts(self):
+        for width, shift in ((8, 23), (40, 23), (8, 55), (40, 55), (0, 23), (32, 55),
+                             (64, 0), (31, 32), (1, 63), (8, 24)):
+            op = 0x92000000 | (128+shift) << 8 | (128+width)
+            bits = (((1 << (width & 31))-1) << (shift & 31)) & 0xffffffff
+            self.assertIn(f'= {bits}u;', self.lower([op, 0x7e0a0200]))
+            active = [FIRST[0], op, *FIRST[2:]]
+            if bits == 0x7f800000:
+                self.assertIn('2139095040u', self.lower(exponent(active)))
+            else:
+                self.lower(exponent(active), 'SBfmB32')
+
+    def test_exponent_rejections(self):
+        for change in (dict(compare=0xbf068004), dict(branch=0xbf850000),
+                       dict(before=[mov(4, 129)]), dict(count=[COUNT[0], COUNT[1]+4]),
+                       dict(gap=XYZW + [0xbf068080]), dict(gap=XYZW + [VM_WAIT]),
+                       dict(active=FIRST + [0x7e100281])):
+            self.lower(exponent(**change), 'SBfmB32')
+        for index, flip, op in ((0, 1 << 17, 'SBfmB32'), (1, 1 << 16, 'SBfmB32'),
+                                (2, 1, 'VCvtF32U32'), (3, 1, 'SWaitcnt'),
+                                (5, 1 << 29, 'VMulF32')):
+            bad = FIRST.copy()
+            bad[index] ^= flip
+            self.lower(exponent(bad), op)
+        self.lower(exponent(suffix=[0x7e0a0301, VM_WAIT]), 'VMovB32')
+        self.lower(exponent(suffix=[VM_WAIT, 0x7e0a0200]), 'VMovB32')
+        for reg in (0, 1, 2, 3, 106, 107):
+            self.lower(exponent(FIRST + SECOND, suffix=[VM_WAIT, 0x7e0a0200 | reg]), 'VMovB32')
+        for cover in ([], [0xf420100c, 0xfa000050], [COVER[0]+2, COVER[1]]):
+            self.lower(exponent(FIRST + SECOND, cover), 'SBufferLoadDwordx2')
+        for index, flip, op in ((1, 4, 'SBufferLoadDwordx2'), (4, 1, 'VMulF32'),
+                                (7, 1, 'VBfiB32'), (8, 0x100, 'SWaitcnt'),
+                                (20, 0x200, 'VCmpGtF32'), (31, 0x60001800, 'VMadF32'),
+                                (39, 0x507, 'VAddNcU32')):
+            bad = SECOND.copy()
+            bad[index] ^= flip
+            self.lower(exponent(FIRST + bad), op)
+
+    def test_exponent_binding(self):
+        body = FIRST + SECOND + XY_TAIL
+        rejected = self.lower(exponent(body), 'BufferLoadFormatXy')
+        self.assertIn('SCC XY requires unconditional formatted view', rejected)
+        self.lower(exponent(body, before=COVER_XY))
+        self.lower(exponent(body + [0xbf820001], before=COVER_XY,
+                            suffix=[VM_WAIT, 0x7e0a0281]), 'SBranch')
 
     def test_ordered_vote(self):
         for offset in (0, 1):

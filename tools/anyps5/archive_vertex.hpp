@@ -8,6 +8,7 @@
 #include "archive_vertex_exec.hpp"
 #include "archive_vertex_scc_pair.hpp"
 #include "archive_vertex_scc_word.hpp"
+#include "archive_vertex_exponent.hpp"
 #include "archive_vertex_vcc_read.hpp"
 #include "archive_vertex_vcc_arms.hpp"
 #include "archive_vertex_vcc_fields.hpp"
@@ -299,6 +300,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     std::string scc;
     ScalarOffset comparison;
     unsigned descriptor_select_pc = 0;
+    std::optional<unsigned> count_compare_pc;
     std::optional<unsigned> word_select_start;
     ProgramAdd relocation;
     // A conditional VCC pair may borrow an existing direct buffer slot
@@ -320,6 +322,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         unsigned alternate_end{}, alternate_start{};
         bool waiting_pair{};
         std::optional<VertexSccPair> scc_pair{};
+        std::optional<VertexExponent> exponent{};
         bool clobbers_scc{};
         bool local_exec{};
         bool inverted_save{};
@@ -504,7 +507,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             for (unsigned base : {g.target_read.descriptor,g.target_read.data})
                 for (unsigned n = base; n < base+4; ++n) save(n,{});
         }
-        if (g.scc_pair)
+        // The short arm only writes s0. The long arm replaces both
+        // descriptor pairs with predicates. Neither definition survives.
+        if (g.exponent) {
+            for (unsigned n = 0; n < (g.scc_pair ? 4u : 1u); ++n) save(n,{});
+        } else if (g.scc_pair)
             for (unsigned n = 0; n < 2*g.scc_pair->comparisons; ++n) save(n,{});
         if (g.clobbers_scc) scc.clear();
         guards.pop_back();
@@ -877,13 +884,26 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                        !pending && vm.issued == vm.retired && !partition && !required_prefix) {
                 guarded_reload = true;
             }
-            const bool pair_compare = arm.scc_pair && arm.scc_pair->compare(
+            const bool exponent_mask = i.op == SBfmB32 && guards.size() == 1 &&
+                arm.restore == no_restore && !arm.alternate_start && !arm.alternate_end &&
+                !partition && !pending && !required_prefix && !arm.scc_pair && !arm.exponent;
+            if (exponent_mask) {
+                check(pc >= 20 && count_compare_pc == pc-20 && arm.mask.condition == scc);
+                arm.exponent = VertexExponent::begin(program,i,arm.target,sm,vm,stage.reads,
+                                                     unconditional_reads,check);
+            } else if (arm.exponent) {
+                check(arm.exponent->accepts(i,sm,arm.waiting_pair));
+            }
+            const bool exponent_body = arm.exponent && pc < arm.exponent->start+180;
+            const bool pair_compare = !exponent_body && arm.scc_pair && arm.scc_pair->compare(
                 i,arm.waiting_pair,sm,stage.buffers,mandatory_xy,check);
             if (!arm.scc_pair && !partition && guards.size() == 1 && arm.restore == no_restore &&
                 !arm.alternate_start && !arm.alternate_end && !arm.paired && !arm.fields &&
                 !pending && !required_prefix && vm.issued == vm.retired &&
                 i.op == SBufferLoadDwordx2 && d.kind == K::VccLo) {
-                arm.scc_pair = VertexSccPair::prove(program,i,arm.target,sm,stage.reads,unconditional_reads,check);
+                if (exponent_body)
+                    arm.scc_pair = VertexSccPair{arm.exponent->pair_slot(i,sm,stage.reads,unconditional_reads,check)};
+                else arm.scc_pair = VertexSccPair::prove(program,i,arm.target,sm,stage.reads,unconditional_reads,check);
                 guarded_pair = true;
             }
             if (arm.waiting_pair && !pair_compare)
@@ -947,7 +967,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 arm.word = VertexSccWord::prove(program,i,arm.target,sm,stage.reads,unconditional_reads);
             const bool private_word = arm.word &&
                 (i.op == SBufferLoadDword || pc == arm.word->wait_pc+4);
-            check(private_word || field_group || guarded_quad || quad_move || guarded_reload || local_save || local_product || local_increment ||
+            check(private_word || exponent_mask || (exponent_body && i.op == VCmpGtF32) ||
+                  field_group || guarded_quad || quad_move || guarded_reload || local_save || local_product || local_increment ||
                   (i.op == SBranch && arm.alternate_end) ||
                   nested_raw || nested_wait || nested_field || nested_table ||
                   pair_compare || private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
@@ -1321,6 +1342,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             check(!word_select_start || comparison);
             scc = Compare::integer(i.op,read(a),read(b));
+            if (i.op == SCmpGtU32 && guards.empty() && !pending && vm.issued == vm.retired)
+                count_compare_pc = pc;
             if (!guards.empty() && guards.back().word && pc == guards.back().word->wait_pc+4) {
                 save(106,{});
                 guards.back().clobbers_scc = true;
