@@ -4,7 +4,7 @@
 #include "archive_pixel_scc.hpp"
 #include "archive_pixel_math.hpp"
 #include "archive_pixel_writeback.hpp"
-#include "archive_pixel_loop.hpp"
+#include "archive_pixel_mask_loop.hpp"
 #include "archive_pixel_coverage.hpp"
 #include "archive_sdwa.hpp"
 #include "archive_exec_compare.hpp"
@@ -126,6 +126,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     RelativeSource relative;
     const auto back_edges = PixelLoop::edges(program);
     std::optional<PixelLoop> loop, outer, row;
+    std::optional<PixelMaskLoop> mask_loop;
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
         uniform_prefix = uniform_prefix && pred.preserves_uniformity(i);
@@ -221,12 +222,18 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             row.reset();
             loop->begin(pred,inputs,sm,body,require);
         }
-        if (!loop && (!pred.guarded() || outer) && !joined_restore && inputs.issued == inputs.retired &&
+        if (!mask_loop && !loop && (!pred.guarded() || outer) && !joined_restore && inputs.issued == inputs.retired &&
             entry_spill.high == entry_spill.none && exec_spill.high == exec_spill.none) {
             const auto it = back_edges.find(pc);
             if (it != back_edges.end() && it->second) {
                 PixelLoop candidate;
-                if (candidate.match(program,pc,it->second,pred)) {
+                PixelMaskLoop masked;
+                if (!outer && !pred.guarded() && wqm && saved != pred.none && !coverage.empty &&
+                    !image_restore && choices.waiting.empty() && i.op == O::SCbranchExecz &&
+                    masked.match(program,pc,it->second,pred)) {
+                    mask_loop = std::move(masked);
+                    mask_loop->begin(pred,inputs,sm,body,require);
+                } else if (candidate.match(program,pc,it->second,pred)) {
                     loop = std::move(candidate);
                     loop->begin(pred,inputs,sm,body,require);
                 } else if (!outer) {
@@ -325,6 +332,16 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 (permute || plain(i.source0,mods || i.op == O::VLdexpF32 || select_mods || compare_mods,false,move_sdwa)) &&
                 plain(i.source1,mods || select_mods || compare_mods || med_abs) &&
                 plain(i.source2,mods) && plain(i.source3));
+        if (mask_loop && mask_loop->lower(i,pred,inputs,sm,body,read,require)) {
+            if (pc == mask_loop->work.latch) {
+                skip_until = pc+8; // the checked saved-set restore is part of the loop
+                mask_loop.reset();
+                uniform_values.clear();
+                comparison.reset();
+            }
+            pc += 4*i.wordCount;
+            continue;
+        }
         const auto dst = physical(i.destination);
         auto constant = [](const RdnaOperand& op) {
             return op.kind == K::LiteralConstant || op.kind == K::IntegerInlineConstant ||
@@ -1427,7 +1444,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     }
     require(choices.waiting.empty());
     choices.validate(result,require);
-    require(ended && !loop && !outer && !pred.guarded() && entry_spill.high == entry_spill.none);
+    require(ended && !mask_loop && !loop && !outer && !pred.guarded() && entry_spill.high == entry_spill.none);
     result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (pred.compare_float) result.source += Compare::float_msl;
     if (classify) result.source += Compare::class_msl;
