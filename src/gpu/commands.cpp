@@ -186,35 +186,47 @@ Word CommandEvent::require(Word absolute) const {
 }
 
 namespace {
-// Match the one-dimensional marked flush in scoped_indexed_plan.hpp.
-// inspect and the preceding reduction have already checked the SH table,
-// user bank and dispatch. Only the push and pop are metadata.
-bool marked_grid_flush(std::span<const Word> words, std::span<const Packet> packets, size_t i) {
-    if (i < 3 || packets.size() - i < 4) return false;
-    const auto& table = packets[i-3];
-    const auto& bank = packets[i-2];
-    const auto& grid = packets[i-1];
+// Return only the enclosed sync packets for the marked direct runs in
+// scoped_indexed_plan.hpp. Reduction already checked the table resource,
+// command aliases and 1D dispatches, and froze each grid's register state.
+std::span<const Packet> marked_grid_flush(std::span<const Word> words,
+                                         std::span<const Packet> packets, size_t i) {
+    if (i < 3) return {};
+    const bool paired = words[packets[i-2].offset] == 0xc00c7600;
+    const size_t prefix = paired ? 5 : 3;
+    if (i < prefix) return {};
+    const auto& table = packets[i-prefix];
     if (words[table.offset] != 0xc0036300 || !table.address ||
-        table.address > (Address{1} << 48) - table.pairs.size() * sizeof(Word) ||
-        words[bank.offset] != 0xc0087600 || bank.payload[0] != 0x240 ||
-        words[grid.offset] != 0xc0031500 || grid.payload[3] != 0x41)
-        return false;
+        table.address > (Address{1} << 48) - table.pairs.size() * sizeof(Word))
+        return {};
+    // The second launch inherits the SH table but replaces all twelve users.
+    for (size_t j = i-prefix+1; j < i; j += 2) {
+        const auto& bank = packets[j];
+        const auto& grid = packets[j+1];
+        if (words[bank.offset] != (paired ? 0xc00c7600 : 0xc0087600) || bank.payload[0] != 0x240 ||
+            words[grid.offset] != 0xc0031500 || grid.payload[3] != 0x41)
+            return {};
+    }
 
     // scoped_copy::append_marker zero-pads the terminated text to a word.
     bool terminated = false;
     for (Word word : packets[i].payload) {
-        if (terminated) return false;
+        if (terminated) return {};
         for (unsigned byte = 0; byte < 4; ++byte, word >>= 8) {
             if (!(word & 0xff)) terminated = true;
-            else if (terminated) return false;
+            else if (terminated) return {};
         }
     }
-    constexpr std::array<Word, 13> flush{
+    constexpr std::array<Word, 15> flush{
+        0xc0004600, 0x407,
         0xc0004600, 0x410,
         0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x380,
         0xc0017904, 0x342, 0xc2000000};
-    const auto tail = words.subspan(packets[i+1].offset);
-    return terminated && tail.size() >= flush.size() && std::ranges::equal(tail.first(flush.size()), flush);
+    const auto expected = std::span{flush}.subspan(paired ? 0 : 2);
+    const auto tail = words.subspan(packets[i].offset + 1 + packets[i].payload.size());
+    if (!terminated || tail.size() < expected.size() ||
+        !std::ranges::equal(tail.first(expected.size()), expected)) return {};
+    return packets.subspan(i+1, paired ? 3 : 2);
 }
 
 // Decode only the forms emitted by runtime/agc_{event,scratch,patch,acquire}.hpp.
@@ -401,12 +413,15 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         const auto& p = body[i];
         const auto header = input.words[p.offset];
         if (!frame && policy == FramePolicy::generic && !sync.active() &&
-            (header & 0xc000ffff) == 0xc000102c && marked_grid_flush(input.words, body, i)) {
-            const auto& event = body[i+1];
-            const auto& acquire = body[i+2];
-            ordered->emplace_back(decode_sync(event, input.words[event.offset], commands));
+            (header & 0xc000ffff) == 0xc000102c) {
+            const auto flush = marked_grid_flush(input.words, body, i);
+            if (flush.empty()) throw Error{"unsupported_operation", p.offset};
+            // Keep 0x407 local to the validated pair, outside generic sync decoding.
+            for (const auto& event : flush.first(flush.size()-1))
+                ordered->emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
+            const auto& acquire = flush.back();
             ordered->emplace_back(decode_generic_standalone(acquire, input.words[acquire.offset]));
-            i += 3;
+            i += flush.size() + 1;
             continue;
         }
         const auto packet = input.words.subspan(p.offset, 1 + p.payload.size());
