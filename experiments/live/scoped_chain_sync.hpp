@@ -167,7 +167,10 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
     std::vector<Draw> draws;
     const auto* middle = compute && compute->interleaved ? &*compute->interleaved : nullptr;
     size_t after_draws = 0, before_middle = 0;
-    while (!words.empty() && words.front() != 0xc004105c && words.front() != 0xc0001000 &&
+    // AnyPS5 7251c7a8 Pm4.cpp Validate and Execute, plain NOP.
+    // Only the zero-filled form emitted by scoped_nop can pad a REWIND.
+    auto plain_nop = [](uint32_t h) { return (h & 0xc000ffffu) == 0xc0001000u; };
+    while (!words.empty() && words.front() != 0xc004105c && !plain_nop(words.front()) &&
            words.front() != 0xc0005900) {
         if (middle && terminal.size() - words.size() == middle->first) {
             const auto at = middle->dispatch.offset;
@@ -212,7 +215,13 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
                 (chain.rewind && !compute && !result.sync.waits && (!effects.empty() || relay)));
     }
     if (chain.rewind) {
-        while (words.size() >= 2 && words[0] == 0xc0001000 && !words[1]) words = words.subspan(2);
+        while (words.size() > 6 && plain_nop(words.front())) {
+            const auto h = words.front();
+            const size_t n = h == 0xffff1000 ? 1 : 2 + ((h >> 16) & 0x3fff);
+            require(n <= words.size()-6 &&
+                    std::ranges::all_of(words.subspan(1,n-1),[](auto w) { return !w; }));
+            words = words.subspan(n);
+        }
         require(words.size() == 6 && words[0] == 0xc0005900 && !(words[1] & 0x7fffffffu) &&
                 words[2] == 0xc0023f00 && (words[5] & 0xcff00000u) == 0x0f300000u &&
                 chain.rewind == capture.commands.address + (capture.commands.words.size()-6)*4);

@@ -990,7 +990,51 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
     words[133]=0x52b;
     words[155]=0x82000000;
     append({0xc0027600,0x8c,5,6,0xc0012d00,3,2});
-    append({0xc0001000,0,0xc0005900,0,0xc0023f00,0,0,0x2f300000});
+    // Only plain padding may separate the final draw from the patchable tail.
+    auto padded=[&](std::initializer_list<uint32_t> padding, std::string_view error={}, uint32_t flags=0) {
+        auto packets=words;
+        packets.insert(packets.end(),padding);
+        packets.insert(packets.end(),{0xc0005900,flags,0xc0023f00,0,0,0x2f300000});
+        auto head=parent;
+        head.back()=0x2f300000|uint32_t(packets.size());
+        engine.write(child,{reinterpret_cast<const uint8_t*>(packets.data()),packets.size()*4});
+        if (error=="invalid_scoped_chain") return reject(head);
+        auto capture=submit(head);
+        const auto linked=resolve(capture);
+        check(linked.rewind==child+4*(words.size()+padding.size()) &&
+              !scoped_rewind_ready(engine,mappings,linked,capture));
+        if (error==unsupported) return check_failure(capture,linked);
+        store(labels+8,uint64_t{});
+        ScopedWriteSet writes(engine,mappings,capture,descriptor);
+        auto before=snapshot();
+        unsigned draws=0;
+        const auto frame=stage_scoped_chain(capture,linked,writes,[]{return tick+2;},
+            [&](auto,auto&,uint32_t,uint32_t) { ++draws; });
+        check(draws==2 && !frame.handle && frame.sync.releases==5 && snapshot()==before);
+        if (!error.empty()) {
+            store(linked.rewind-4,1u); // Padding is part of the command snapshot.
+            before=snapshot();
+            try { writes.commit(); throw std::logic_error("accepted_stale_padding"); }
+            catch (const std::runtime_error& e) { check(error==e.what() && snapshot()==before); }
+            return;
+        }
+        writes.commit();
+        engine.read(labels,bytes);
+        check(std::bit_cast<std::array<uint64_t,6>>(bytes)[1]==tick+2);
+    };
+    padded({0xffff1000});
+    padded({0xc0001000,0});
+    padded({0xc0011000,0,0});
+    padded({0xc0001000,0,0xc0021000,0,0,0});
+    padded({0xc0021000,0,0,0},"stale_scoped_commands");
+    padded({0xc0021000,0,0,1},unsupported);
+    padded({0xc0021001,0,0,0},unsupported);
+    padded({0xc0021024,0,0,0},unsupported);
+    padded({0xc0021018,5,1,0},unsupported);
+    padded({0xc0021000,0,0,0,0xc0012d00,3,2},unsupported);
+    padded({0xc0031000,0,0,0},"invalid_scoped_chain"); // Length consumes REWIND.
+    padded({0xc0021000,0,0,0},"invalid_scoped_chain",1);
+    append({0xc0021000,0,0,0,0xc0005900,0,0xc0023f00,0,0,0x2f300000});
     auto next_parent=parent;
     next_parent.back()=0x2f300000|uint32_t(words.size());
     auto pending=submit(next_parent);
