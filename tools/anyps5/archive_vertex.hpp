@@ -5,6 +5,7 @@
 #include "archive_exec_suffix.hpp"
 #include "archive_vertex_exec_wide.hpp"
 #include "archive_vertex_scc_wide.hpp"
+#include "archive_vertex_scc_direct_quad.hpp"
 #include "archive_vertex_count_arm.hpp"
 #include "archive_vertex_count_xy.hpp"
 #include "archive_vertex_exec.hpp"
@@ -18,6 +19,7 @@
 #include "archive_vertex_vcc_arms.hpp"
 #include "archive_vertex_join_descriptor.hpp"
 #include "archive_vertex_join_pair.hpp"
+#include "archive_vertex_entry_vote_pair.hpp"
 #include "archive_vertex_vcc_fields.hpp"
 #include "archive_vertex_counter_request.hpp"
 #include "archive_alu.hpp"
@@ -351,6 +353,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         std::optional<VertexVccArms> paired{};
         std::optional<VertexVccReload> reload{};
         std::optional<VertexExecWide> wide{};
+        std::optional<VertexSccDirectQuad> direct_quad{};
         std::optional<VertexSccWide> scc_wide{};
         std::optional<GuardedQuad> quad{};
         std::optional<VertexVccFields> fields{};
@@ -486,6 +489,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         }
         // A scalar definition from a skipped arm cannot replace an
         // earlier flag or either half of the VCC pair after the join.
+        if (g.direct_quad) {
+            check(g.direct_quad->retired);
+            g.direct_quad->discard(save);
+        }
         if (g.scc_wide) {
             check(!g.scc_wide->waiting);
             g.scc_wide->discard(save);
@@ -885,6 +892,23 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             guarded_pair = !partition && guards.size() == 1 && !arm.alternate_end && arm.target && !arm.restore_pc &&
                 arm.restore < 106 && arm.mask.extent == Extent::unknown &&
                 i.op == SBufferLoadDwordx2 && d.kind == K::VccLo;
+            if (arm.direct_quad) {
+                if (arm.direct_quad->advance(i,arm.mask.condition,save,emit,check)) {
+                    pc += 4*i.wordCount;
+                    continue;
+                }
+            } else if (i.op == SBufferLoadDwordx4 && phase == body && guards.size() == 1 &&
+                       arm.restore == no_restore && !arm.alternate_end && !arm.alternate_start &&
+                       !partition && !pending && !required_prefix && vm.issued == vm.retired &&
+                       !scc.empty() && arm.mask.condition == scc) {
+                arm.direct_quad = VertexSccDirectQuad::prove(wide_compare,i,arm.target,sm,
+                                                           stage.reads,unconditional_reads);
+                if (arm.direct_quad) {
+                    arm.direct_quad->discard(save);
+                    pc += 8;
+                    continue;
+                }
+            }
             if (arm.scc_wide) {
                 if (arm.scc_wide->advance(i,arm.mask.condition,save,emit,check)) {
                     pc += 4;
@@ -1030,7 +1054,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                   (i.op == SBranch && arm.alternate_end) ||
                   nested_raw || nested_wait || nested_field || nested_table ||
                   pair_literal || pair_compare || private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
-                  (i.op == SWaitcnt && !pending && guards.size() == 1) ||
+                  (i.op == SWaitcnt && (!pending || arm.waiting_pair) && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
                   i.op == SCbranchScc0 || i.op == SCbranchScc1 || i.op == SAndSaveexecB64 ||
                   (i.op == SMovB64 && d.kind == K::ExecLo) || d.kind == K::VectorRegister);
@@ -1685,6 +1709,14 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                     break;
                 }
             }
+            if (i.op == SCbranchVccz && guards.empty() && !pending && !partition &&
+                !required_prefix) {
+                if (auto active = VertexEntryVotePair{program}.vote(i,masks[106].gt_word,sm,
+                        stage.reads,unconditional_reads,state)) {
+                    if (!*active) skip_until = i.branchTarget;
+                    break;
+                }
+            }
             // With full EXEC the verified comparison sets every active bit
             // or none. Lower just the executed path, including its waits.
             if (i.op == SCbranchVccnz && guards.empty() && vcc_zero) {
@@ -1959,7 +1991,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 break;
             }
             if (guarded_pair) {
-                check(!pending && !required_prefix &&
+                if (pending)
+                    check(VertexEntryVotePair{program}.exec(
+                        i,guards.back().restore,guards.back().target,sm,vm,stage.reads,unconditional_reads));
+                check(!required_prefix &&
                       a.kind == K::ScalarRegister && sm.direct(a.reg,4) &&
                       i.wordCount == 2 && i.rawWords[0] == (0xf4241a80u | (a.reg >> 1)) &&
                       (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);

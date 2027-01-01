@@ -24,7 +24,7 @@ struct LoweringError final : std::runtime_error {
 
 // The translator proves the operand order, lack of modifiers and uniform
 // execution. The saved result is the comparison itself, before branch polarity.
-enum class ScalarCompare { zero_neq_src, src_gt_zero, u32_gt_zero, direct_u32_gt_zero };
+enum class ScalarCompare { zero_neq_src, src_gt_zero, u32_gt_zero, direct_u32_gt_zero, entry_pair_gt_zero };
 inline bool unsigned_count(ScalarCompare op) {
     return op == ScalarCompare::u32_gt_zero || op == ScalarCompare::direct_u32_gt_zero;
 }
@@ -32,6 +32,7 @@ struct ScalarPredicate {
     ScalarCompare op;
     unsigned word;
     bool expected;
+    std::array<uint32_t,4> entry{};
 };
 
 // Only an intact PC pair can address literal data in its original allocation.
@@ -73,6 +74,9 @@ inline bool scalar_zero_f32(uint32_t bits) { return (bits & 0x7fffffffu) == 0; }
 inline bool predicate_source(const Read& r, std::span<const Read> prior,
                              ScalarCompare op, unsigned word) {
     if (r.raw || r.soffset || r.parent_word || word >= r.bytes/4) return false;
+    if (op == ScalarCompare::entry_pair_gt_zero)
+        return r.parent == -1 && !word && !r.program && !r.expected_zero_f32 &&
+               (r.sgpr == 16 || r.sgpr == 20) && r.offset == 0x6e8 && r.bytes == 8;
     if (op == ScalarCompare::direct_u32_gt_zero)
         return r.parent == -1 && !r.program && r.bytes == 4 && !word && !(r.offset & 3);
     if (r.parent == -1)
@@ -89,7 +93,8 @@ inline bool predicate_source(const Read& r, std::span<const Read> prior,
 
 inline bool compare_scalar_f32(ScalarCompare op, uint32_t bits) {
     // Positive subnormals through +infinity, excluding NaNs and both zeros.
-    if (op == ScalarCompare::src_gt_zero) return bits > 0 && bits <= 0x7f800000u;
+    if (op == ScalarCompare::src_gt_zero || op == ScalarCompare::entry_pair_gt_zero)
+        return bits > 0 && bits <= 0x7f800000u;
     if (op == ScalarCompare::zero_neq_src) return !scalar_zero_f32(bits);
     throw ps5::gpu::Error{"invalid_scalar_predicate",0};
 }
@@ -459,6 +464,9 @@ inline std::vector<Bound> bind(std::span<const Read> reads,
             if (word || slot+width > 32 || slot+width > user_data.size())
                 throw Error{"invalid_scalar_descriptor_slot", slot, 0, 0, "resource"};
             source = user_data.subspan(slot,width);
+            if (pred && pred->op == ScalarCompare::entry_pair_gt_zero &&
+                !std::ranges::equal(source,pred->entry))
+                throw Error{"stale_scalar_predicate",slot};
         } else {
             if (unsigned(parent) >= resolved.size() || reads[parent].sgpr != slot ||
                 word > 16 || word+width > resolved[parent].size()/4)
