@@ -145,25 +145,31 @@ struct VectorMemory : ReadQueue {
     }
 
     // Vertex requests have no implicit derivatives. Accept only an explicit
-    // level or an encoded level-zero operation on a checked 2D view.
+    // level or encoded level zero. Volume samples require level zero and RGB.
     void vertex_sample(const ShaderRecompiler::RdnaInstruction& i, MetalStage& out,
                        std::string& body, ScalarMemory& sm, auto get, auto put, auto require) {
         using namespace ShaderRecompiler;
         const bool lod = i.imageSampleFlags == RdnaImageSampleFlagLod;
         const unsigned image = i.source1.reg, sampler = i.source2.reg;
-        require(i.family == RdnaInstructionFamily::MIMG && i.imageDimension == RdnaImageDimension::Dim2D &&
-                (lod || i.imageSampleFlags == RdnaImageSampleFlagLevelZero) &&
-                (i.rawWords[0] & ~0xf02u) == (lod ? 0xf0900008u : 0xf09c0008u) &&
+        const bool volume = i.imageDimension == RdnaImageDimension::Dim3D;
+        const bool zero = i.imageSampleFlags == RdnaImageSampleFlagLevelZero;
+        const bool planar = i.imageDimension == RdnaImageDimension::Dim2D;
+        require(i.family == RdnaInstructionFamily::MIMG &&
+                ((volume && zero && i.rawWords[0] == 0xf09c0710u && i.dataDwordCount == 3) ||
+                 (planar && (lod || zero) &&
+                  (i.rawWords[0] & ~0xf02u) == (lod ? 0xf0900008u : 0xf09c0008u))) &&
                 !(i.rawWords[1] >> 26) && i.imageDmask && i.destination.reg+i.dataDwordCount <= pending.size() &&
                 (image+8 <= sampler || sampler+4 <= image));
-        const auto slot = texture(out,{sm.reference(image,8),sm.composed(sampler,true)},require);
+        const auto slot = texture(out,{sm.reference(image,8),sm.composed(sampler,true),volume},require);
         auto arg = [&](unsigned n) {
-            return "as_type<float>(" + get(address(i,n,2+lod,require)) + ")";
+            return "as_type<float>(" + get(address(i,n,2+volume+lod,require)) + ")";
         };
-        const auto u = arg(0), v = arg(1), level = lod ? arg(2) : "0.0f";
+        const auto coords = std::string(volume ? "float3(" : "float2(") + arg(0) + ", " + arg(1) +
+                            (volume ? ", " + arg(2) : "") + ")";
+        const auto level = lod ? arg(2) : "0.0f";
         const auto value = "texel" + std::to_string(i.programCounter);
         body += "    float4 " + value + " = image" + slot + ".sample(state" + slot +
-                ", float2(" + u + ", " + v + "), level(" + level + "));\n";
+                ", " + coords + ", level(" + level + "));\n";
         issue(require);
         texel(i.destination.reg,i.imageDmask,value,put);
     }
