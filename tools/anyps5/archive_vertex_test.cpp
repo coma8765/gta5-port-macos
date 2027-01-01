@@ -398,6 +398,48 @@ int main() try {
     constexpr Word save = 0xbe982414, restore = 0xbefe0418, execz = 0xbf880000;
     constexpr Word load = 0xf4240000 | (4u << 6) | 6u, offset = 0xfa000000;
     constexpr Word wait = 0xbf8cc07f, move = 0xbe860305, consume = 0x7e0a0206;
+    // Snapshot v9 in POS0, then replace it for PARAM0. Both VCC words
+    // are complete scalars here, including the aliased OR destination.
+    constexpr Word lo = 0x876a8385, hi = 0x876bff86, combine = 0x886a6a6b;
+    auto after_position = [&](const Code& body) {
+        auto words = code;
+        words.insert(words.end()-1,body.begin(),body.end());
+        return words;
+    };
+    auto params = after_position({lo,hi,0x80000004,combine,0x7e12026a,0x7e0e026b,
+                                  0xf8000203,0x00000709});
+    auto output = translate(params);
+    const auto begin = output.find("uint r6 = ");
+    unsigned x,y,z,w;
+    int end = 0;
+    if (begin == std::string::npos ||
+        std::sscanf(output.c_str()+begin,"uint r6 = %uu & %uu; uint r7 = %uu & %uu; "
+                    "uint r8 = r7 | r6;%n",&x,&y,&z,&w,&end) != 4 || !end ||
+        ((z & w) | (x & y)) != 5 || (z & w) != 4 || !output.contains("r9 = r8;") ||
+        !output.contains("r10 = r7;") ||
+        !output.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+        !output.contains("), float4(as_type<float>(r9), as_type<float>(r10), 0.0f, 0.0f)"))
+        throw std::runtime_error("post-position scalar routing mismatch");
+    for (Word op : {lo,combine}) {
+        auto first = code;
+        std::rotate(first.begin()+7,first.begin()+12,first.end()-1);
+        std::rotate(first.end()-6,first.end()-2,first.end()-1);
+        first.insert(first.begin()+9,{lo,hi,4});
+        (void)translate(first);
+        first.insert(first.begin()+21,op);
+        reject_at(first,21); // position first, connectivity still owed
+        auto flags = translate(guarded({lo,hi,4,op,0x85068182}));
+        if (!flags.contains("(r2 != 0u) ? 2u : 1u"))
+            throw std::runtime_error("scalar logic SCC mismatch");
+    }
+    reject_at(after_position({0x8f048281}),23); // shift
+    reject_at(after_position({lo,combine}),24); // missing high word
+    reject_at(after_position({hi,4,combine}),25); // missing low word
+    reject_at(after_position({0x7d840a83,lo,combine}),25); // lane mask has no scalar high word
+    reject_at(after_position({load,offset,0x87068304,wait}),25); // pending source
+    reject_at(after_position({load,offset,0x88048381,wait}),25); // pending destination
+    (void)translate(after_position({load,offset,lo,wait,0x88046a04}));
+    reject_at(after_position({load,offset,lo}),27); // independent logic cannot retire a load
     // Overwrite v5 after reading its old value. Evaluate the emitted operands
     // on the host against fixed results, including wrap and masked counts.
     constexpr Word add_shift = 0xd7470005, rhs = 261u << 9;
@@ -582,6 +624,45 @@ int main() try {
         reject_at(guarded({0x7d840b05,op,0xbf870001,mov_id}),16);
     constexpr Word neq20 = 0x7c1a28f9, pair20 = 0x86869480, neq_vcc = 0x7c1ad4f9;
     constexpr Word choose = 0xd5010005, inputs = 261u | (264u << 9);
+    // Save the incoming EXEC, restore it, then select the saved pair or
+    // zero. Only a proven full mask can authorize the second arm's load.
+    constexpr Word saved_select = 0x85948018, in_place = 0x85948014;
+    for (Word cmp : {full,empty}) {
+        auto program = guarded({0xbe98247e,restore,cmp,0xbf800000,saved_select,
+                                save,execz | 3,load,offset,wait,restore});
+        if (decode(program).reads.size() != unsigned(cmp == full))
+            throw std::runtime_error("saved EXEC select lost SCC");
+    }
+    // Select a varying predicate in place. The scalar comparison and
+    // lane comparison must both survive subsequent SCC and VCC writes.
+    constexpr Word lane3 = 0x7d840a83, copy_mask = 0xbe94046a;
+    for (Word lhs : {0u,2u}) {
+        auto text = translate(guarded({lane3,copy_mask,0xbf088180 | lhs,0x7e000000,
+                                       in_place,empty,0xbeea0380,choose,inputs | (20u << 18)}));
+        const auto at = text.find("uint r0 = ");
+        unsigned x,y,lane;
+        int end = 0;
+        if (at == std::string::npos ||
+            std::sscanf(text.c_str()+at,"uint r0 = ((%uu > %uu) && (%uu == id)) ? inst : id;%n",
+                        &x,&y,&lane,&end) != 3 || !end)
+            throw std::runtime_error("incorrect pair predicate routing");
+        uint64_t active = 0;
+        for (unsigned id = 0; id < 64; ++id)
+            if (x > y && lane == id) active |= uint64_t{1} << id;
+        if (active != (lhs ? 8u : 0u)) throw std::runtime_error("wrong selected lanes");
+    }
+    for (Word half : {20u,21u}) {
+        const Word write = 0xbe800380 | (half << 16);
+        reject_at(guarded({lane3,copy_mask,full,write,in_place}),18);
+        reject_at(guarded({lane3,copy_mask,full,in_place,write,choose,inputs | (20u << 18)}),19);
+        reject_at(guarded({lane3,copy_mask,full,in_place,0x7e0a0200 | half}),18);
+    }
+    reject_at(guarded({lane3,copy_mask,in_place}),16); // no SCC
+    reject_at(guarded({full,in_place}),15); // unknown pair
+    reject_at(guarded({0xbe940381,0xbe950380,full,in_place}),17); // scalar words
+    reject_at(guarded({lane3,copy_mask,full,in_place | 0x100}),17); // inline one
+    reject_at(guarded({lane3,copy_mask,full,in_place | 1}),17); // odd source
+    reject_at(guarded({lane3,copy_mask,full,in_place,save,execz | 3,load,offset,wait,restore}),20);
     for (Word bits : {0u,0x80000000u,0x7fc00000u,0xbf800000u,1u}) {
         const auto expected = "(rdna_compare(0u, " + std::to_string(bits) + "u, 13u)) ? inst : id;";
         for (Word dst : {20u,106u}) {
