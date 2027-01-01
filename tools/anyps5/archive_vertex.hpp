@@ -200,11 +200,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         const bool select = i.family == F::VOP3 && i.op == VCndmaskB32;
         const bool move = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VMovB32;
         const bool log = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VLogF32;
+        const bool rcp_abs = d.explicitSdwaDst && i.family == F::VOP1 && i.op == VRcpF32;
         const bool fp_sdwa = log || (d.explicitSdwaDst && i.family == F::VOP2 &&
                                     (i.op == VMulF32 || i.op == VSubF32));
         auto plain = [&](const Arg& x, bool extract = false, bool dest = false) {
             const bool fp = mad || fp_sdwa || ((extrema || select) && !dest);
-            check((!x.absolute || (!dest && fp)) && (!x.negate || (!dest && (fp || move))) &&
+            check((!x.absolute || (!dest && (fp || rcp_abs))) && (!x.negate || (!dest && (fp || move))) &&
                   !x.negateHi && (!x.clamp || (dest && fp)) &&
                   (!x.omod || (dest && fp_sdwa && x.omod <= 3)) &&
                   !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext &&
@@ -216,7 +217,11 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         if (d.explicitSdwaDst) {
             check((i.rawWords[0] & 511) == 249 && i.wordCount == 2);
             if (move) check((i.rawWords[1] & 0xff68ff00u) == 0x00000600u);
-            else if (i.op == VMulF32) {
+            else if (rcp_abs) {
+                // DWORD abs(VGPR) to DWORD, without other modifiers or reserved bits.
+                check(a.kind == K::VectorRegister && a.absolute &&
+                      (i.rawWords[1] & 0xffffff00u) == 0x00260600u);
+            } else if (i.op == VMulF32) {
                 // Additional full-DWORD form: SGPR * abs(VGPR), no other modifiers.
                 const auto flags = i.rawWords[1] & 0xffffff00u;
                 check((flags & 0x6f6fbf00u) == 0x06060600u ||
@@ -588,9 +593,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             break;
         }
         case VCmpEqU32: case VCmpNeU32: case VCmpGtU32: case VCmpGeU32: case VCmpLtU32: case VCmpLeU32:
-        case VCmpGeF32: case VCmpLeF32: case VCmpLtF32: case VCmpGtF32: {
+        case VCmpNeqF32: case VCmpGeF32: case VCmpLeF32: case VCmpLtF32: case VCmpGtF32: {
             check((phase == body || (phase == position && primitive_done)) && i.family == F::VOPC);
-            if ((i.rawWords[0] & 511) == 249) {
+            if (i.op == VCmpNeqF32) {
+                // Only full-width SDWA inline/SGPR with implicit VCC is proven uniform here.
+                check(i.wordCount == 2 && (i.rawWords[0] & 511) == 249 &&
+                      (i.rawWords[1] & 0xffffff00u) == 0x86860000u &&
+                      a.kind == K::IntegerInlineConstant && b.kind == K::ScalarRegister &&
+                      d.kind == K::VccLo && i.opcodeId == 13);
+            } else if ((i.rawWords[0] & 511) == 249) {
                 const auto mod = i.rawWords[1];
                 check((mod & 0x7f7f0000u) == 0x06060000u &&
                       ((mod & 0x8000u) || !(mod & 0x7f00u)));
@@ -740,7 +751,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                      i.op == VTruncF32 || i.op == VCvtU32F32 || i.op == VCvtI32F32 || i.op == VSqrtF32 ||
                      i.op == VRsqF32 || i.op == VRndneF32 || i.op == VCeilF32)) {
                 const auto src = i.rawWords[0] & 511u;
-                check(src < 249 || src >= 255);
+                check(rcp_abs || src < 249 || src >= 255);
                 const auto x = as_float(a);
                 // AnyPS5 7251c7a emits the same default FDiv for both IR
                 // reciprocals. This value-only path has no exception flags.

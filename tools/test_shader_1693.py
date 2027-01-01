@@ -11,6 +11,86 @@ import tempfile
 from test_shader_1660 import LOAD_WAIT, PARAM, POSITION, bfe, mov, program, sop
 
 
+def check_reciprocal(inspect):
+    op, flags = 0x7E0A54F9, 0x00260600
+    out = inspect([op, flags | 5, 0x7E100305])  # v5 = rcp(abs(v5)), then copy to v8
+    expr = re.search(r"uint r0 = (.*?);", out)
+    assert expr and expr[1] == "as_type<uint>(1.0f / abs(as_type<float>(id)))"
+    assert "uint r1 = r0;" in out
+
+    # Execute the emitted expression as host C++ against fixed IEEE-754 results.
+    code = """
+#include <bit>
+#include <cmath>
+using uint = unsigned;
+using std::abs;
+template<class T, class U> T as_type(U x) { return std::bit_cast<T>(x); }
+uint reciprocal(uint id) { return """ + expr[1] + """; }
+int main() {
+    return !(reciprocal(0x3e800000u) == 0x40800000u &&
+             reciprocal(0xbf000000u) == 0x40000000u &&
+             reciprocal(0u) == 0x7f800000u && reciprocal(0x80000000u) == 0x7f800000u &&
+             reciprocal(0x7f800000u) == 0u && reciprocal(0xff800000u) == 0u &&
+             std::isnan(as_type<float>(reciprocal(0xffc12345u))));
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "reciprocal"
+        compiler = ["xcrun", "--sdk", "macosx", "c++"] if sys.platform == "darwin" else ["c++"]
+        subprocess.run([*compiler, "-std=c++20", "-x", "c++", "-", "-o", exe],
+                       input=code, text=True, check=True)
+        subprocess.run([exe], check=True)
+
+    assert "abs(as_type<float>(inst))" in inspect([op, flags | 8])
+    inspect([op, flags | 30], reject="VRcpF32")
+    # Partial destination, output scaling, negate, missing ABS, reserved bits, SGPR.
+    for bit in (9, 14, 20, 21, 22, 23, 24):
+        inspect([op, (flags ^ (1 << bit)) | 8], users=(1,), reject="VRcpF32")
+
+
+def check_neq(inspect):
+    op, flags = 0x7C1A00F9, 0x86860000
+    compare = [op | 8 << 9, flags | 128]  # inline zero != s8, implicit VCC
+    select = [0xD5010005, 261 | 264 << 9 | 106 << 18]
+    values = (0, 0x80000000, 0xBF800000, 0x3F800000, 0x7F800000, 0xFF800000, 0x7FC12345)
+    for bits in values:
+        # Changing s8 after comparison must not change the predicate. Select aliases v5.
+        out = inspect(compare + [mov(8, 129)] + select, users=(bits,))
+        assert f"(rdna_compare(0u, {bits}u, 13u)) ? inst : id;" in out
+
+    # Check the emitted bitwise implementation against Python float inequality.
+    helper = re.search(r"inline uint rdna_order.*?inline bool rdna_compare.*?\n}", out, re.S)
+    assert helper
+    code = "using uint = unsigned;\n" + helper[0].replace("inline ", "constexpr ")
+
+    def fp(bits):
+        return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+    for a in values:
+        for b in values:
+            expected = "true" if fp(a) != fp(b) else "false"
+            code += f"\nstatic_assert(rdna_compare({a}u, {b}u, 13u) == {expected});"
+    subprocess.run(["c++", "-std=c++20", "-x", "c++", "-fsyntax-only", "-"],
+                   input=code, text=True, check=True)
+
+    branch = [0xBF860001, 0x7E0A0280]
+    out = inspect(compare + branch, users=(1,))
+    assert "rdna_compare(0u, 1u, 13u)" in out
+    replacement = [op | 9 << 9, flags | 129]
+    out = inspect(compare + replacement + select, users=(2, 3))
+    assert "(rdna_compare(1u, 3u, 13u)) ? inst : id;" in out
+    inspect(compare + [0x7D840A83] + branch, users=(1,), reject="SCbranchVccz")
+    for n in (106, 107):
+        inspect(compare + [mov(n, 128)] + select, users=(1,), reject="VCndmaskB32")
+    inspect(compare, reject="missing vertex user register s8")
+    # Reject non-integer-inline sources, alternate destinations, partial selectors,
+    # extra modifiers and vector inputs even when the register is available.
+    invalid = [flags | 8, flags | 240]
+    invalid.extend(compare[1] ^ (1 << bit) for bit in (8, 15, 17, 21, 23, 25, 28, 31))
+    for mod in invalid:
+        inspect([compare[0], mod], users=(1,), reject="VCmpNeqF32")
+
+
 def check_median(inspect):
     med = 0xD5570005  # Overwrite the source v5.
     def sources(a, b, c):
@@ -154,6 +234,8 @@ def main():
             return result
 
         check_indexed_xy(inspect)
+        check_reciprocal(inspect)
+        check_neq(inspect)
         check_median(inspect)
         check_multiply(inspect)
         getpc = 0xBE801F00
