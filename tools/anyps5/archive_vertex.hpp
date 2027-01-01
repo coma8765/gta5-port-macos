@@ -412,8 +412,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         check(!reg(a).empty());
         return reg(a);
     };
-    auto as_float = [&](Arg a) {
-        auto x = "as_type<float>(" + read(a) + ")";
+    auto as_float = [&](Arg a, const std::string& source = {}) {
+        auto x = "as_type<float>(" + (source.empty() ? read(a) : source) + ")";
         if (a.absolute) x = "abs(" + x + ")";
         return a.negate ? "-" + x : x;
     };
@@ -683,6 +683,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                     return g.alternate_start && g.restore == no_restore && g.mask.uniform &&
                            g.target == guards.front().target;
                 });
+            if (nested_vote && guards.size() == 2 && i.rawWords[0] == 0x87ea047eu)
+                guards.back().transform.voted = true;
             if (local_vcc || nested_vote) {
                 guards.back().clobbers_vcc = true;
                 guards.back().clobbers_scc |= intersection;
@@ -895,6 +897,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 if (i.op == SWaitcnt) nested_wait = read_arm.nested_vm_wait(i,vm);
                 else {
                     check(vm.issued == vm.retired && read_arm.nested_word(i,sm));
+                    arm.transform.remember(sm,stage.reads,unconditional_reads,read_arm.test & ~vertex_direct_vcc);
                     arm.nested_pair = mask(d);
                     nested_raw = true;
                 }
@@ -912,6 +915,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 } else if (i.op == SLoadDwordx4) {
                     check(read_arm.begin_table(i,sm,arm.field_step));
                     nested_table = true;
+                } else if (arm.transform.normalize(i,read_arm.start)) {
+                    check(guards.size() == 2 && arm.alternate_end == guards.front().target &&
+                          arm.mask.uniform && guards.front().mask.uniform && vm.issued == vm.retired);
+                    arm.transform.bytes += 4*i.wordCount;
                 } else if (arm.transform.issued && (i.op == VMadF32 || i.op == VMacF32)) {
                     check(guards.size() == 2 && arm.alternate_end == guards.front().target &&
                           arm.mask.uniform && guards.front().mask.uniform && vm.issued == vm.retired &&
@@ -2049,8 +2056,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             check(phase == body || (phase == position && primitive_done));
             std::string expr;
             ScalarOffset selects_id;
+            std::string bypass_source;
+            if (guards.size() == 3 && a.kind == K::ScalarRegister && !pending && vm.issued == vm.retired)
+                bypass_source = guards[1].transform.bypass(i,guards.front().target_read.start,guards,no_restore);
             if (i.family == F::VOP1 && i.op == VMovB32)
-                expr = move ? sdwa_move(i,read,check) : read(a);
+                expr = !bypass_source.empty() ? bypass_source : move ? sdwa_move(i,read,check) : read(a);
             else if (i.op == VCvtFlrI32F32) {
                 floor_convert = true;
                 expr = floor_i32(i,false,read,check);
@@ -2185,10 +2195,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 expr = "as_type<uint>(" + as_float(b) + " - " + as_float(a) + ")";
             } else if (i.family == F::VOP2 && (i.op == VSubF32 || i.op == VAddF32 || i.op == VMulF32)) {
                 const char* op = i.op == VSubF32 ? " - " : i.op == VAddF32 ? " + " : " * ";
-                expr = float_result(d,as_float(a) + op + as_float(b));
+                expr = float_result(d,as_float(a,bypass_source) + op + as_float(b));
             } else if (mad || neg_mac || (i.family == F::VOP2 && (i.op == VMacF32 || i.op == VMadmkF32 || i.op == VMadakF32))) {
                 // The decoder shares MAC/MK/AK opcodes between separate and fused products.
-                const auto x = as_float(a), y = as_float(b), z = as_float(i.op == VMacF32 ? d : c);
+                const auto x = as_float(a,bypass_source), y = as_float(b), z = as_float(i.op == VMacF32 ? d : c);
                 if (i.op == VFmaF32 || (!mad && (i.opcodeId & 255u) >= 0x2b))
                     expr = float_result(d,"fma(" + x + ", " + y + ", " + z + ")");
                 else {

@@ -1,5 +1,6 @@
 """CPU controls for the direct x4 VCCZ alternate. Set PS5_TEST_SHADER_PROBE and PS5_TEST_CXX."""
 import re
+import struct
 import unittest
 
 import test_vertex_nlt as vertex
@@ -63,6 +64,51 @@ def transform(base):
             0x3e040000 | base, 0x3e140000 | (base+1), 0x3e180000 | (base+2)]
 
 
+def vector(reg, value):
+    return [0x7e0002ff | reg << 17, struct.unpack('<I', struct.pack('<f', value))[0]]
+
+
+def direction(base, swapped=False):
+    # Independent assembly of both squared lengths and cross product.
+    reverse = base == 32 and not swapped
+    x = 12 if reverse else 11
+
+    def scale(d, a, b):
+        if reverse:
+            a, b = b, a
+        return 0x10000100 | d << 17 | b << 9 | a
+
+    return [0x08020507 if swapped else 0x08020506, 0x08041506 if swapped else 0x08041507,
+            0x08001909, 0x10140301, 0x3e140502, 0x3e140100, 0x201414ff, 0x322bcc77, 0x7e145d0a,
+            scale(0, 10, 0), scale(2, 10, 2), scale(x, 10, 1), 0x10020103, 0x101c0504,
+            0x10220110 | x << 9, 0x7e0002f9 | (23-x) << 17, 0x00160600 | x,
+            0x7e1a02f9, 0x00160602, 0xd51f0001, 0x40022102, 0xd51f000e, 0x40020700 | x,
+            0xd51f0011, 0x40020900, 0x7e1e02f9, 0x00160600,
+            0x10000301, 0x3e002311, 0x3e001d0e, 0x200000ff, 0x322bcc77, 0x7e005d00,
+            scale(10, 0, 1), scale(x, 0, 17), scale(14, 0, 14)]
+
+
+def incoming(base, swapped=False):
+    # Retired x8 at +0, same descriptor as the two votes.
+    return (matrix(base) + [0xf42c000c, 0xfa000000, LOAD_WAIT] +
+            vector(7 if swapped else 6, 53) + vector(6 if swapped else 7, 62) +
+            vector(9, 72) + vector(3, 1) + vector(4, 0) + vector(16, 0) + vector(14, 0))
+
+
+def third_vote(x):
+    arm = [0x10002001, 0x10020802, 0x10040600, 0x7e140200, 0x7e000201 | x << 17,
+           0xd51f0000, 0x20020602, 0xd51f0001, 0x20022000, 0xd51f0002, 0x20020801,
+           0x7e1c0202, 0x10060100, 0x3e060301, 0x3e060502, 0x200606ff, 0x322bcc77, 0x7e065d03]
+    for n, d in enumerate((23-x, 13, 15)):
+        arm += [0x100000f9 | d << 17 | (n if x == 11 else 3) << 9,
+                0x16060603 if x == 11 else 0x06160600 | n]
+    fourth = [0x10000703, 0x7e1c0280, 0x3e000904, 0x200000ff, 0x322bcc77, 0x7e005d00,
+              0x101608f9 if x == 11 else 0x101800f9, 0x16060600 if x == 11 else 0x06160604,
+              0x10140700 if x == 11 else 0x10140103, 0x101e0110 | x << 9,
+              0x100000f9 | (23-x) << 17 | x << 9, 0x06160610, 0x101a1510, 0xd51f000f, 0x4002070a]
+    return [0x87ea047e, 0xbf860019, *arm, 0xbf820011, 0x87ea067e, 0xbf86000f, *fourth]
+
+
 def branch(target, skip=0, vote=0xbf860003):
     # Positive: set v5/v8 to 1/2 and jump over the entire alternate.
     return [vote, 0x7e0a0281, 0x7e100282, 0xbf820000 | (len(target)+skip), *target]
@@ -108,7 +154,7 @@ constexpr bool run(uint bits, uint x, uint y) {
         self.lower(PRIOR + GT + branch(QUAD + VOTES[:3] + [0x86868405]), 'VCmpGtF32')
 
     def check_nested_join(self, stage, fallback, cases=((31, 31),), upper=False,
-                          matrix=False, rounding=False, joined=False):
+                          matrix=False, rounding=False, joined=False, axis=None):
         helper = re.search(r'inline uint rdna_order.*?inline bool rdna_compare.*?\n}', stage, re.S)
         body = re.search(r'instance_id\]\].*?\) \{(.*?)return float4\(as_type<float>\((\w+)\), '
                          r'as_type<float>\((\w+)\)', stage, re.S)
@@ -118,6 +164,18 @@ constexpr bool run(uint bits, uint x, uint y) {
         if matrix:
             code += '#include <bit>\nusing std::bit_cast;\n'
             code += 'template<class T, class U> constexpr T as_type(U x) { return bit_cast<T>(x); }\n'
+        if axis:
+            # Exercise exact unit lengths and the positive floor in the
+            # generated C++ body, without depending on a GPU rsqrt.
+            code += """
+namespace fixture {
+constexpr float fmax(float a, float b) { return a > b ? a : b; }
+constexpr float rsqrt(float x) {
+    double y = 1;
+    for (int n = 0; n < 40; ++n) y = (y + x/y) / 2;
+    return float(1/y);
+}
+"""
         code += 'using uint = unsigned;\n'
         code += helpers.replace('inline ', 'constexpr ') + """
 constexpr bool run(uint outer, uint inner, uint next, uint x, uint y, uint raw = 31, uint last = 0) {
@@ -144,15 +202,81 @@ constexpr bool run(uint outer, uint inner, uint next, uint x, uint y, uint raw =
 """
             if rounding:
                 code += 'b12[8] = 0x3f800001u; xyz[4*id+2] = 0x3f7ffffeu; b12[12] = 0xbf800000u;'
+        if axis:
+            code += """
+    // Vary translation to produce a length-two Z difference or
+    // coincident points. Both use the same guarded XYZ allocation.
+    if (raw == 1 || raw == 2) b12[12] = as_type<uint>(11.0f);
+    if (raw == 1) b12[14] = as_type<uint>(10.0f);
+    b16[0] = as_type<uint>(2.0f);
+    b16[1] = as_type<uint>(3.0f);
+    b16[2] = as_type<uint>(4.0f);
+"""
         code += "\n{" + body[1] + f"return {body[2]} == x && {body[3]} == y;\n}}\n}}\n"
-        code += f"static_assert(run(1, 1, 1, {32 if joined else 1}, 2));\n"
-        code += f"static_assert(run(0x7fc00000u, 0x80000000u, 1, {32 if joined else 3}, 42));\n"
+        if axis:
+            # Outer skip, third vote, then fourth vote. No path reads data1.
+            code += f"static_assert(run(1, 1, 1, {fallback}, 2));\n"
+            code += f"static_assert(run(0, 0, 1, as_type<uint>({2 if axis == 10 else 4}.0f), 42));\n"
+            code += f"static_assert(run(0, 0, 0, as_type<uint>({1 if axis == 10 else 0}.0f), 42, 31, 1));\n"
+        else:
+            code += f"static_assert(run(1, 1, 1, {32 if joined else 1}, 2));\n"
+            code += f"static_assert(run(0x7fc00000u, 0x80000000u, 1, {32 if joined else 3}, 42));\n"
         code += f"static_assert(run(0, 0, 0, {fallback}, 42));"
         if upper:
             code += "\nstatic_assert(run(0, 0, 0, 4, 42, 0, 1));"
         for raw, expected in cases:
             code += f"\nstatic_assert(run(0, 1, 1, {expected}, 42, {raw}u));"
+        if axis:
+            code += "\n}"
         self.compile_join(code)
+
+    def test_direction_join(self):
+        for base, swapped in ((36, False), (32, False), (32, True)):
+            x = 12 if base == 32 and not swapped else 11
+            active = XYZ_ARM + XYZ + transform(base) + direction(base, swapped)
+            prior = incoming(base, swapped)
+            for dst, expected in ((10, 0), (14, 'as_type<uint>(-1.0f)')):
+                body = prior + nested(active, third_vote(x), vote_reg=64) + [0x7e0a0300 | dst]
+                stage = self.lower(body)
+                self.assertIn('#pragma clang fp contract(off)', stage)
+                self.assertNotIn('fma(', stage)
+                self.assertEqual(stage.count('rsqrt('), 4)
+                self.assertEqual(stage.count('[[buffer(16)]]'), 1)
+                # (53,62,72) - (52,62,72) is +X. Its normalized
+                # cross product with +Y has negative Z in v14.
+                cases = [(0, expected), (1, 'as_type<uint>(1.0f)' if dst == 10 else 0), (2, 0)]
+                self.check_nested_join(stage, 32 if dst == 10 else 0, cases, matrix=True, axis=dst)
+
+    def test_direction_rejections(self):
+        prior = incoming(36)
+        prefix = XYZ_ARM + XYZ + transform(36)
+        ops = direction(36)
+        for index, flip, op in ((0, 1, 'VSubF32'), (1, 1, 'VSubF32'), (2, 1 << 17, 'VSubF32'),
+                                (4, 1 << 17, 'VMacF32'), (7, 1, 'VMaxF32'), (8, 1, 'VRsqF32'),
+                                (9, 1, 'VMulF32'), (16, 1 << 20, 'VMacF32'),
+                                (20, 1 << 30, 'VMacF32'), (22, 1, 'VMacF32'),
+                                (29, 1 << 17, 'VMacF32'), (35, 1, 'VMulF32')):
+            bad = ops.copy()
+            bad[index] ^= flip
+            self.lower(prior + nested(prefix + bad, vote_reg=64), op)
+        self.lower(prior + nested(prefix[:-1] + ops, vote_reg=64), 'VSubF32')
+        self.lower(prior + nested(prefix + ops[:1] + [0x7e040280] + ops[1:], vote_reg=64), 'VSubF32')
+        self.lower(matrix(36) + nested(prefix + ops, vote_reg=64), 'VSubF32')
+        self.lower(prior + nested(prefix + ops + [ops[0]], vote_reg=64), 'VSubF32')
+
+    def test_direction_bypass_rejections(self):
+        prior = incoming(36)
+        active = XYZ_ARM + XYZ + transform(36) + direction(36)
+        alternate = third_vote(11)
+        for j in range(3):
+            self.lower(prior + [mov(j, 129)] + nested(active, alternate, vote_reg=64), 'VMulF32')
+        for index, change, op in ((2, 1, 'VMulF32'), (5, 1, 'VMovB32'), (8, 1, 'VMacF32')):
+            bad = alternate.copy()
+            bad[index] ^= change
+            self.lower(prior + nested(active, bad, vote_reg=64), op)
+        # A VCCZ on the old predicate does not establish the payload[2] vote.
+        self.lower(prior + nested(active, [0x7e140280] + alternate[1:], vote_reg=64), 'VMulF32')
+        self.lower(prior + nested(active, alternate, vote_reg=64) + [0x7e0a0201], 'VMovB32')
 
     def test_nested_transform(self):
         for base in (32, 36):
