@@ -74,10 +74,36 @@ def positive():
         yield f"uint-{x}", (*vector(1, x), 0x7E000F01), expected
     yield "uint-abs", (*vector(1, 0xbfc00000), 0x7E000EF9, 0x00260601), 1
     yield "mixed-mul", (*scalar(4, 0x40000000), *vector(1, 0xbfc00000), 0x10000204), 0xc0400000
+    # Alias the first input. Halve the entire sum after separate rounding.
+    mad, sources = vop3(0x141, 0, 256, 257, 258)
+    for x, y, z, expected in [
+        (0xbfc00000, 0x40000000, 0x3f000000, 0xbfa00000),  # (-1.5*2+.5)/2
+        (0x3f000000, 0x3f000000, 0x3f000000, 0x3ec00000),
+        (0x3f800001, 0x3f7ffffe, 0xbf800000, 0),
+    ]:
+        inputs = (*vector(0, x), *vector(1, y), *vector(2, z))
+        yield f"mad-half-{x}", (*inputs, mad, sources | 3 << 27), expected
+    med, sources = vop3(0x157, 0, 257, 258, 256)
+    for name, x, y, z, expected in [
+        ("negative", -2, -1, 1, 0), ("zero", -1, 0, 1, 0),
+        ("fraction", 2, .25, -1, .25), ("one", 1, 2, 0, 1),
+        ("above", 3, 2, -1, 1), ("nan", float("nan"), .75, .25, .25),
+        ("two-nan", float("nan"), 2, float("nan"), 1),
+        ("all-nan", float("nan"), float("nan"), float("nan"), 0),
+    ]:
+        a, b, c, bits = struct.unpack("<4I", struct.pack("<4f", x, y, z, expected))
+        inputs = (*vector(1, a), *vector(2, b), *vector(0, c))
+        yield f"med-clamp-{name}", (*inputs, med | 0x8000, sources), bits
+    yield "med-plain", (*vector(0, 0x40000000), *vop3(0x157, 0, 256, 256, 256)), 0x40000000
     # (1+2^-23)*(1-2^-23)-1 distinguishes two roundings from a fused operation.
     args = (*vector(4, 0x3f800001), *scalar(5, 0x3f7ffffe), *scalar(6, 0xbf800000))
     yield "mixed-mad", (*args, *vop3(0x141, 0, 260, 5, 6)), 0
     yield "mixed-fma", (*args, *vop3(0x14b, 0, 260, 5, 6)), 0xa8800000
+    for x, expected in [(0x3fa00000, 0xbf800000), (0xbfa00000, 0x40000000),
+                        (0x40000000, 0xc0000000), (0x3f000000, 0x80000000),
+                        (0, 0x80000000), (0x80000000, 0), (0x7fc01234, 0xffc01234),
+                        (0x7f800000, 0xff800000), (0xff800000, 0x7f800000)]:
+        yield f"ceil-neg-{x}", (*vector(1, x), 0x7E0044F9, 0x00160601), expected
     yield "fract-neg", (*vector(1, 0x3fa00000), 0x7E0040F9, 0x00160601), 0x3f400000
     yield "fract-limit", (*vector(1, 0xb1000000), 0x7E004101), 0x3f7fffff
     yield "fract-scale", (*vector(1, 0x3f400000), 0x7E0040F9, 0x00066601), 0x3f800000
@@ -112,6 +138,15 @@ def negative():
     yield "stale-lane", (*write(1), *vector(8, 0)), read(1)
     yield "stale-mask", (ZERO, 0x7C0600F0, 0x816B8181), (0x02020080,)
     yield "scc", (0x81048181,), (0xBE8503FD,)
+    for name, op, flags, mods in [
+        ("mad-double", 0x141, 0, 1), ("mad-quad", 0x141, 0, 2),
+        ("mad-half-clamp", 0x141, 0x8000, 3), ("mad-half-neg", 0x141, 0, 7),
+        ("mad-half-abs", 0x141, 0x100, 3), ("fma-half", 0x14b, 0, 3),
+        ("med-scale", 0x157, 0x8000, 3), ("med-neg", 0x157, 0x8000, 4),
+        ("med-abs", 0x157, 0x8100, 0),
+    ]:
+        word, sources = vop3(op, 0, 256, 256, 256)
+        yield name, (ZERO,), (word | flags, sources | mods << 27)
     yield "mov-clamp", (ZERO,), (0x7E0002F9, 0x00062600)
     yield "mov-scale", (ZERO,), (0x7E0002F9, 0x00064600)
     yield "mov-reserved", (ZERO,), (0x7E0002F9, 0x00460600)
@@ -119,6 +154,12 @@ def negative():
     yield "sub-neg", (ZERO,), (0x4C0000F9, 0x06160600)
     yield "mulhi-extra", (ZERO,), vop3(0x16a, 0, 256, 129, 130)
     yield "bfe-scale", (ZERO,), vop3(0x148, 0, 256, 129, 130 | 512)
+    for name, modifier in [("selector", 0x00170600), ("partial", 0x00160500),
+                           ("scale", 0x00164600), ("clamp", 0x00162600),
+                           ("preserve", 0x00161600), ("abs", 0x00360600),
+                           ("plain", 0x00060600), ("reserved", 0x01160600)]:
+        yield f"ceil-{name}", (ZERO,), (0x7E0044F9, modifier)
+    yield "ceil-undefined", (), (0x7E0044F9, 0x00160608)
     yield "fract-reserved", (ZERO,), (0x7E0040F9, 0x01060600)
     yield "uint-clamp", (ZERO,), (0x7E000EF9, 0x00062600)
     yield "after-export", (ZERO, *END[:2]), (0x7E000F00,)
@@ -127,7 +168,7 @@ def negative():
 def assertions(stages, path):
     """Write compile-time checks for the generated fixtures only."""
     # Constant-fold the actual emitted scalar expressions as C++23. The math
-    # references cover these finite inputs only. The fused test product and
+    # references cover these fixture inputs only. The fused test product and
     # sum are both exact in double. No claim about Metal device rounding.
     header = """#include <bit>
 namespace pixel_alu_fixture {
@@ -137,15 +178,25 @@ constexpr uint mulhi(uint x, uint y) { return (1ull * x * y) >> 32; }
 constexpr float abs(float x) { return x < 0 ? -x : x; }
 constexpr float fma(float x, float y, float z) { return float(double(x) * y + z); }
 constexpr bool isfinite(float x) { return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u; }
+constexpr float ceil(float x) {
+    if (!isfinite(x) || x == 0) return x;
+    if (x < 0 && x > -1) return -0.0f;
+    return int(x) + float(x > int(x));
+}
 constexpr float floor(float x) { return int(x) - float(x < int(x)); }
 constexpr float fmin(float x, float y) { return x < y ? x : y; }
-constexpr float saturate(float x) { return x < 0 ? 0 : fmin(x, 1); }
+constexpr float saturate(float x) { return x > 0 ? fmin(x, 1) : 0; }
 constexpr float rsqrt(float x) {
     double root = 1;
     for (int n = 0; n < 12; ++n) root = (root + x / root) * 0.5;
     return float(1 / root);
 }
 """
+    # Check the emitted median helper itself, including its NaN handling.
+    helper = re.search(r"inline uint med3_key.*?inline uint med3_bits.*?\n}", stages["med-plain"], re.S)
+    if not helper:
+        raise AssertionError("missing median helper")
+    header += helper[0].replace("inline uint", "constexpr uint") + "\n"
     for name, _, bits in positive():
         stage = stages[name]
         body = re.search(r"    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((r\d+),", stage, re.S)
@@ -182,6 +233,8 @@ def check(probe, output):
     errors = []
     for name, (_, pc) in cases.items():
         row = rows.get(name)
+        if name == "ceil-selector" and row and row[2:4] == ["decode", "failed"] and row[-1] == "VOP1 SDWA selector is invalid":
+            continue
         if name == "bfe-scale" and row and row[2:4] == ["decode", "failed"] and "VOP3 source modifiers" in row[-1]:
             continue
         if not row or row[2] != "direct_msl" or (row[3:5] != (["ok", ""] if pc is None else ["failed", str(pc)])):

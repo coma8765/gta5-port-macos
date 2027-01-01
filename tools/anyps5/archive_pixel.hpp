@@ -169,6 +169,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             continue;
         }
         const bool mad = i.op == O::VMadF32 || i.op == O::VFmaF32;
+        const bool half_mad = i.op == O::VMadF32 && i.family == F::VOP3 &&
+                              i.destination.omod == 3 && !(i.rawWords[0] & 0xff00u) &&
+                              (i.rawWords[1] >> 27) == 3;
+        const bool med3 = i.op == O::VMed3F32 && i.family == F::VOP3;
         const bool mac64 = i.op == O::VMacF32 && i.family == F::VOP3;
         const bool sdwa = i.destination.explicitSdwaDst;
         const bool move_sdwa = sdwa && i.op == O::VMovB32;
@@ -192,6 +196,11 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 // DWORD, no integer clamp, scale, sign extension or source modifiers.
                 require(i.family == F::VOP2 && (i.rawWords[1] & 0x7f7fff00u) == 0x06060600u);
                 break;
+            case O::VCeilF32:
+                // Negated DWORD VGPR, full write, no output modifiers.
+                require(i.family == F::VOP1 && (i.rawWords[1] & 0xffffff00u) == 0x00160600u &&
+                        i.source0.kind == K::VectorRegister && i.source0.negate);
+                break;
             case O::VCvtU32F32:
                 require(!(i.rawWords[1] & 0xe000u));
                 break;
@@ -213,7 +222,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             (i.rawWords[1] & 0xffff0000u) == 0xff080000u &&
             i.source0.kind == K::VectorRegister && i.source0.dpp;
         const bool select_mods = i.op == O::VCndmaskB32 && i.family == F::VOP3;
-        require(i.unsupportedReason.empty() && !i.clampResult && plain(i.destination,false,mods,move_sdwa,mac64) &&
+        require(i.unsupportedReason.empty() && !i.clampResult &&
+                plain(i.destination,false,mods || med3,move_sdwa,mac64 || half_mad) &&
                 (permute || plain(i.source0,mods || select_mods || compare_mods,false,move_sdwa)) &&
                 plain(i.source1,mods || select_mods || compare_mods) && plain(i.source2,mods) && plain(i.source3));
         const auto dst = physical(i.destination);
@@ -851,11 +861,15 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             }
             break;
         }
-        case O::VMed3F32:
-            require(i.family == F::VOP3 && !(i.rawWords[0] & 0xff00u) && !(i.rawWords[1] >> 27));
+        case O::VMed3F32: {
+            require(med3 && !(i.rawWords[0] & 0x7f00u) && !(i.rawWords[1] >> 27) &&
+                    i.destination.clamp == bool(i.rawWords[0] & 0x8000u));
             median = true;
-            emit_bits("med3_bits(" + read(i.source0) + ", " + read(i.source1) + ", " + read(i.source2) + ")");
+            const auto value = "med3_bits(" + read(i.source0) + ", " + read(i.source1) + ", " + read(i.source2) + ")";
+            if (i.destination.clamp) emit_float("as_type<float>(" + value + ")");
+            else emit_bits(value);
             break;
+        }
         case O::VMin3F32: case O::VMax3F32: {
             // VOP3 absolute-value bits are per source.
             require(i.family == F::VOP3 && !(i.rawWords[0] & 0xf800u) && !(i.rawWords[1] >> 27));
@@ -874,8 +888,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require(!(i.rawWords[0] & 0x7c00u) && !(i.rawWords[1] & 0x80000000u) &&
                         (unused == 0 || unused == 128));
             } else if (mad) {
-                // VOP3: allow ABS, NEG and CLAMP only, not OP_SEL or OMOD.
-                require(mods && !(i.rawWords[0] & 0x7800u) && !(i.rawWords[1] & 0x18000000u));
+                // Only plain MAD may halve the completed sum. Keep FMA and
+                // combinations with ABS, NEG or CLAMP on the unscaled path.
+                require(i.family == F::VOP3 && !(i.rawWords[0] & 0x7800u) &&
+                        (half_mad || !(i.rawWords[1] & 0x18000000u)));
             } else {
                 require(i.family == F::VOP2 && (sdwa || permute || src < 249 || src >= 255));
             }
