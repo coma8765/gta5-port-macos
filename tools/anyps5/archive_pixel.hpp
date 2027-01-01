@@ -700,16 +700,28 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             }
             break;
         }
+        case O::VCmpxLtF32: case O::VCmpxGtF32: case O::VCmpxNleF32:
         case O::VCmpxNltF32: {
-            require(!pred.guarded() && pred.copies.empty() && !loop && wqm && saved != pred.none && !coverage.empty &&
+            require(!loop && wqm && saved != pred.none && !coverage.empty &&
                     inputs.issued == inputs.retired && exec_spill.high == exec_spill.none &&
                     entry_spill.high == entry_spill.none);
-            image_restore = PixelCoverage::image_arm(program,i,saved,require);
+            unsigned pair = saved, target;
+            if (i.op == O::VCmpxNltF32) {
+                require(!pred.guarded() && pred.copies.empty());
+                target = image_restore = PixelCoverage::image_arm(program,i,saved,require);
+            } else {
+                require(pred.local_copy());
+                pair = pred.copies.back().pair;
+                target = PixelCoverage::comparison_arm(program,i,pair,require);
+                // Transfer protection of both words to the new region.
+                // Its join restores the incoming lanes without ending WQM.
+                pred.copies.pop_back();
+            }
             pred.compare_float = true;
             const auto bit = define("bool","rdna_compare(" + read(i.source0) + ", " +
-                                          read(i.source1) + ", 14u)");
-            pred.enter(bit,pc,image_restore,saved,inputs,require);
-            skip_until = pc+12; // the checked EXECZ is part of the arm
+                                          read(i.source1) + ", " + std::to_string(i.opcodeId & 15u) + "u)");
+            pred.enter(bit,pc,target,pair,inputs,require);
+            skip_until = pc+4*(i.wordCount+1); // includes the checked EXECZ
             break;
         }
         case O::VCmpClassF32:

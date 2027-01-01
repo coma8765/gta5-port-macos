@@ -285,6 +285,52 @@ static_assert(!(0.0f > -nan_input) && !(nan_input >= -nan_input));
                     for phase in ("ir32", "ir64"):
                         self.assertIn(f"\t{phase}\tok\t", result)
 
+    def test_cmpx_nested_restore(self):
+        source = """#include <bit>
+using uint = unsigned;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+struct Position { float x; };
+"""
+        # v0 is both an operand and the masked destination. An outer
+        # position predicate independently excludes the lane at x == 0.
+        begin = [0xbe98047e, 0xbefe0a7e, compare(0xc5, 128, 2), save(6, VCC), 0xbe8a047e]
+        end = [restore(10), restore(6), restore(24), pixel.FULL, 0]
+        for op, predicate in [(0x11, lambda a, b: a < b), (0x14, lambda a, b: a > b),
+                              (0x1c, lambda a, b: not a <= b)]:
+            for a, b in [(-1., 1.), (1., 1.), (1., -1.), (-0., 0.),
+                         (float('nan'), 1.), (1., float('nan'))]:
+                x, y = struct.unpack('<II', struct.pack('<ff', a, b))
+                if op == 0x1c:
+                    operands = [*vector(0, x), *scalar(4, y)]
+                    cmpx = [compare(op, 249, 4), 0x86060000]
+                else:
+                    operands = [*vector(0, x), *vector(1, y)]
+                    cmpx = [compare(op, 256, 1)]
+                stage = self.probe([*operands, *begin, *cmpx, 0xbf880001, 0x7e000281, *end])
+                if 'rdna_compare' not in source:
+                    helper = re.search(r'inline uint rdna_order.*?\n}\ninline bool rdna_compare.*?\n}', stage, re.S)
+                    source += helper[0].replace('inline', 'constexpr') + '\n'
+                body = re.search(r'    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),',
+                                 stage, re.S)
+                for active in (0, 1):
+                    expected = 1 if active and predicate(a, b) else x
+                    source += (f'static_assert([] {{ Position position{{{active}}};\n{body[1]}'
+                               f'return {body[2]} == {expected}u; }}());\n')
+        subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
+                       input=source, text=True, check=True)
+
+        cmpx = compare(0x11, 128, 0)
+        for arm, reason in [
+            ([cmpx, 0xbf880002, ZERO], 'VCmpxLtF32'),
+            ([cmpx, 0xbf880001, 0xbe8a0380], 'SMovB32'),
+            ([cmpx, 0xbf880001, 0xbe8b0380], 'SMovB32'),
+            ([cmpx, 0xbf880001, 0xbefe0a7e], 'SWqmB64'),
+            ([cmpx, 0xbf880002, 0xf4080000, 0xfa000020], 'unproven pixel scalar read'),
+            ([cmpx, 0xbf880002, 0xbf860001, ZERO], 'SCbranchVccz'),
+            ([cmpx, 0xbf880001, restore(10)], 'SMovB64'),
+        ]:
+            self.probe([ZERO, *begin, *arm, *end], reject=reason)
+
     def test_cmpx_image_restore(self):
         before = [0xbe98047e, 0xbefe0a7e, *vector(0, 0x40000000)]
         arm = [0x7c3de4f9, 0x86060002, 0xbf880004, 0x7e080280, 0x7e0a0280,

@@ -6,7 +6,27 @@ namespace archive_graphics {
 // For a pure live path, keep helper computations intact and apply the
 // per-fragment coverage bit only at the first export.
 struct PixelCoverage {
-    // V_CMPX writes EXEC directly. Admit only a complete lane-local
+    // Inside WQM the local copy saves the current arm, including any
+    // helpers. EXECZ must skip directly to its restore so no wave vote
+    // is needed. The ordinary guarded path validates every arm effect.
+    static unsigned comparison_arm(const ShaderRecompiler::RdnaProgram& program,
+                                   const ShaderRecompiler::RdnaInstruction& i, unsigned pair, auto require) {
+        using namespace ShaderRecompiler;
+        require(i.family == RdnaInstructionFamily::VOPC && i.destination.kind == RdnaOperandKind::ExecLo);
+        const auto src = i.rawWords[0] & 511u;
+        if (src == 249)
+            require(i.wordCount == 2 && (i.rawWords[1] & 0x7fffff00u) == 0x06060000u);
+        else require(i.wordCount == 1 && (src < 249 || src >= 256));
+        const auto next = i.programCounter + 4*i.wordCount;
+        const auto* branch = FindInstructionAtProgramCounter(program,next);
+        require(branch && branch->op == RdnaOpcode::SCbranchExecz && branch->wordCount == 1 &&
+                branch->unsupportedReason.empty() && branch->branchTarget > next+4);
+        const auto* restore = FindInstructionAtProgramCounter(program,branch->branchTarget);
+        require(restore && restore->rawWords[0] == (0xbefe0400u | pair));
+        return branch->branchTarget;
+    }
+
+    // A comparison consuming the original save requires a complete
     // image arm whose original coverage is restored before a full wait.
     static unsigned image_arm(const ShaderRecompiler::RdnaProgram& program,
                               const ShaderRecompiler::RdnaInstruction& i, unsigned saved, auto require) {
