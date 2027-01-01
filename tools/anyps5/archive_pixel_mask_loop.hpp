@@ -264,6 +264,15 @@ struct PixelMaskLoop {
                i.rawWords[0] == (0x7e005d00u | (r << 17) | r);
     }
 
+    static bool retained_lt(const Inst& i) {
+        const auto r = i.source1.reg;
+        return i.op == O::VCmpLtF32 && i.family == F::VOPC && i.wordCount == 1 &&
+               i.opcodeId == 1 && i.sourceCount == 2 && i.destination.kind == K::VccLo &&
+               i.source0.kind == K::IntegerInlineConstant && i.source0.value == 0 &&
+               i.source1.kind == K::VectorRegister && r < 256 &&
+               i.rawWords[0] == (0x7c020080u | (r << 9));
+    }
+
     // EXECZ may skip this entire arm. Only lane-local arithmetic, a
     // redundant drain and scalar scratch invalidated at the join are safe.
     static bool retained_effect(const Inst& i) {

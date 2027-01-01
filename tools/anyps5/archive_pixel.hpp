@@ -189,6 +189,14 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 const auto r = i.source0.reg;
                 require(retained_loops.empty() && PixelMaskLoop::retained_rsq(i) &&
                         retained_writes[r] && !inputs.regs[r].empty());
+            } else if (i.op == O::VCmpLtF32) {
+                // 0 < VGPR uses the latest full write under this exact EXEC.
+                // write_pair protects saved masks and records both VCC words
+                // for invalidation at the join, even if EXECZ skips the arm.
+                const auto r = i.source1.reg;
+                require(retained_loops.empty() && PixelMaskLoop::retained_lt(i) &&
+                        retained_writes[r] && !inputs.regs[r].empty() &&
+                        !pending && inputs.issued == inputs.retired);
             } else require(PixelMaskLoop::retained_effect(i));
         }
         if (pred.guarded()) pred.filter_join(pc,inputs,body,require);

@@ -895,6 +895,82 @@ static void carried_intersection() {
     reject_rsq([](auto& op){ op.destination.clamp = true; });
     reject_rsq([](auto& op){ op.source0.dpp = true; });
 
+    // SQRT remains live across the in-place RSQ. VCC belongs only to
+    // the selected lanes and must not change either VGPR join.
+    auto lt = rsq;
+    lt.insert(lt.begin()+32,0x7c020280); // 0 < v1
+    ++lt[26];
+    for (unsigned width : {32u,64u}) {
+        PixelRequest request;
+        request.formats = 9;
+        request.wave_size = width;
+        const auto source = pixel_msl(RdnaInstructionDecoder{}.Decode(lt),request).source;
+        check(source.contains("r120 = as_type<uint>(sqrt(as_type<float>(r112)));") &&
+              source.contains("bool p128 = rdna_compare(0u, r120, 1u);") &&
+              source.contains("join132_0_100 = p100 ? r124 : mask24v0;") &&
+              source.contains("join132_0 = mask24Kept ? join132_0_100 : mask24v0;"));
+
+        // Overwrite v0 twice. Compare the decoded condition-bit result
+        // with native ordered <, including an empty set and helper-only EXEC.
+        auto literal = retained;
+        literal.insert(literal.begin()+29,{0x7e0002ff,0,0x7c020080});
+        literal[26] += 3;
+        for (uint32_t bits : {0xbf800000u,0x3f800000u,0u,0x80000000u,
+                              0xff800000u,0x7f800000u,0x7fc01234u,0xffc01234u}) {
+            literal[30] = bits;
+            const auto program = RdnaInstructionDecoder{}.Decode(literal);
+            const auto* cmp = FindInstructionAtProgramCounter(program,124);
+            check(cmp && cmp->destination.kind == RdnaOperandKind::VccLo &&
+                  cmp->source0.value == 0 && cmp->source1.reg == 0);
+            const auto msl = pixel_msl(program,request).source;
+            check(msl.contains("uint r116 = " + std::to_string(bits) + "u;") &&
+                  msl.contains("bool p124 = rdna_compare(0u, r116, 1u);"));
+            const auto magnitude = bits & 0x7fffffffu;
+            const unsigned relation = magnitude > 0x7f800000u ? 8 : !magnitude ? 2 :
+                                      bits >> 31 ? 4 : 1;
+            for (unsigned active : {0u,2u,5u,15u}) {
+                uint64_t vcc = 0;
+                for (unsigned lane = 0; lane < width; ++lane)
+                    if ((active & (1ull << lane)) && (cmp->opcodeId & relation))
+                        vcc |= 1ull << lane;
+                check(vcc == (0.f < std::bit_cast<float>(bits) ? active : 0u));
+            }
+        }
+    }
+    for (auto word : {0x7c020480u,0x7c021080u,0x7c020281u,0x7c020300u,0x7c040280u}) {
+        code = lt;
+        code[32] = word; // position, undefined, nonzero, VGPR left, other condition
+        reject(code,9);
+    }
+    code = retained;
+    code[28] = 0x7c020080; // carried v0 alone does not cover helpers
+    reject(code,9);
+    code = lt;
+    code.insert(code.begin()+6,{0xf4200b00,0xfa000010});
+    reject(code,9);
+    code = lt;
+    code.insert(code.begin()+33,0x02000080); // conditional mask still unsupported here
+    ++code[26];
+    reject(code,9);
+    code = lt;
+    code.insert(code.begin()+34,0x02000080); // VCC cannot escape the WQM join
+    reject(code,9);
+    code.insert(code.begin()+34,0x7c020080); // fresh comparison after restore
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).source.contains("(p136) ?"));
+    auto reject_lt = [&](auto mutate) {
+        auto program = RdnaInstructionDecoder{}.Decode(lt);
+        auto& op = program.instructions.at(31);
+        check(op.op == RdnaOpcode::VCmpLtF32);
+        mutate(op);
+        try { pixel_msl(program,9); }
+        catch (const std::runtime_error&) { return; }
+        check(false);
+    };
+    reject_lt([](auto& op){ op.rawWords[0] ^= 512; });
+    reject_lt([](auto& op){ op.opcodeId = 2; });
+    reject_lt([](auto& op){ op.source1.negate = true; });
+    reject_lt([](auto& op){ op.destination = {RdnaOperandKind::ScalarRegister,0,0,10}; });
+
     // The retained comparison selects lanes with v0 == 4. Accumulate
     // one per inner trip and two per outer trip, including after CMP.
     auto pair = retained;
