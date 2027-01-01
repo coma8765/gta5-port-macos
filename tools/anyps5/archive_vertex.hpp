@@ -1628,7 +1628,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         if (!spills.empty()) check(vgpr[scratch].empty() && !vm.pending[scratch] && phase == body);
         // A descriptor select can be scheduled after independent vector
         // work. These instructions preserve SCC and both scalar operands.
-        const bool preserves_comparison = i.op == SNop ||
+        const bool preserves_comparison = i.op == SNop || neg_mac ||
             (i.family == F::VOP1 && (i.op == VCvtF32U32 || i.op == VCvtF32I32 ||
                                      i.op == VRcpF32 || i.op == VMovB32)) ||
             (i.family == F::VOP2 && (i.op == VMulF32 || i.op == VAddF32 || i.op == VSubF32 ||
