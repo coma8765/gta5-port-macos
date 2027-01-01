@@ -539,6 +539,52 @@ def fixtures(probe, tmp):
     for j in (1, 3, 5, 6, 7, 8, 9, 10, 11):
         post_draw('field-' + str(j), tail=paired[:j] + [paired[j] ^ 1] + paired[j+1:])
 
+    # A single unmarked twelve-user grid owns one partial flush and an
+    # ordinary global acquire. Neither a marked pair nor a buffer flush.
+    twelve = [0xc00c7600, 0x240] + list(range(12))
+    direct = compute[:3] + [(0x213, 12 << 1)] + compute[4:]
+    global_flush = partial + [0xc0065800, 0, 0xffffffff, 0xff, 0, 0, 25, 0x103c0]
+
+    def immediate(name, regs=direct, before=(), users=twelve, packet=plane,
+                  tail=global_flush, expected=None):
+        prefix = list(before) + table[:-1] + [len(regs)] + users
+        data = b''.join(struct.pack('<II', *pair) for pair in regs)
+        check_marker('twelve-' + name, prefix + packet + tail,
+                     expected or dict(status='blocked', reason='unsupported_dispatch', word=len(prefix)),
+                     [(0x8000, data)])
+
+    immediate('complete', expected=dict(status='reduced', draws=0))
+    immediate('ordered', before=setup, regs=direct + [(0x228, 0), (0x22a, 2), (0x22a, 3)],
+              packet=[plane[0], 0x55555555, 3, 1, 0x41], tail=global_flush + draw,
+              expected=dict(status='reduced', draws=2))
+    immediate('table-alias', before=release[:3] + [0x8000, 0] + release[5:])
+    immediate('command-alias', before=alias)
+    immediate('origin', before=[0xc0017600, 0x206, 1])
+    immediate('stale', before=[0xc0017600, 0x209, 1], regs=direct[:-1])
+    immediate('split', regs=direct[:1] + direct[2:] + direct[1:2])
+    immediate('count', regs=controls)
+    immediate('conflict', regs=direct + [(0x213, 14 << 1)])
+    immediate('axis', regs=direct[:-1] + [(0x209, 0)])
+    immediate('unknown', regs=direct + [(0x228, 1)])
+    immediate('short', users=[0xc00b7600] + twelve[1:-1])
+    immediate('wide', users=[0xc00d7600] + twelve[1:] + [12])
+    immediate('base', users=[twelve[0], 0x241] + twelve[2:])
+    immediate('interrupted', users=draw + twelve)
+    immediate('overwrite', users=twelve + [0xc0017600, 0x240, 1])
+    immediate('flags', packet=plane[:-1] + [0x61])
+    immediate('overflow', packet=[plane[0], 0x55555556, 3, 1, 0x41])
+    for j in (1, 2, 3):
+        immediate('zero-' + str(j), packet=plane[:j] + [0] + plane[j+1:])
+    immediate('depth', packet=plane[:3] + [2, 0x41])
+    immediate('missing', tail=[])
+    immediate('no-acquire', tail=partial)
+    immediate('reversed', tail=global_flush[2:] + partial)
+    immediate('gap', tail=partial + draw + global_flush[2:])
+    immediate('full', tail=paired)
+    immediate('buffer', tail=global_flush[:-1] + [0x103e0])
+    for j in (1, 3, 4, 5, 6, 7, 8, 9):
+        immediate('field-' + str(j), tail=global_flush[:j] + [global_flush[j] ^ 1] + global_flush[j+1:])
+
     prefix = [0xc0002f00, 1] + wait + [0xc0017a00, 0x20000243, 0x400] + indexed + indexed
     result = analyze('indexed', '--snapshot', submission(prefix + flip + irq, live=True))['snapshot']
     assert result['command_reduction'] == dict(status='blocked', reason='unsupported_operation', word=2)
