@@ -451,6 +451,17 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 // has added helpers. Snapshot VCC before any aliasing write.
                 require(pred.copies.empty() && !exports.seen && exec_spill.high == exec_spill.none &&
                         entry_spill.high == entry_spill.none);
+                if (coverage.arm_filter) {
+                    require(!loop);
+                    coverage.keep = define("bool","!(" + pred.active_lanes() + ")");
+                    pred.regions.back().discarded = true;
+                    // Keep the saved pair protected but opaque across the
+                    // join. SCC on the EXECZ bypass need not equal SCC1.
+                    masks[saved] = {};
+                    pred.scc.clear();
+                    skip_until = pc+8;
+                    break;
+                }
                 const auto rejected = pred.mask(i.source1,require);
                 coverage.keep = define("bool","!(" + rejected.bit + ")");
                 uniform_values.clear();

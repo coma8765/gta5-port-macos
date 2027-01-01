@@ -57,7 +57,7 @@ struct PixelCoverage {
 
     unsigned empty{}, pair = PixelPredicates::none;
     std::string keep;
-    bool restored{};
+    bool restored{}, arm_filter{};
 
     bool match(const ShaderRecompiler::RdnaProgram& program,
                const ShaderRecompiler::RdnaInstruction& i,
@@ -65,17 +65,29 @@ struct PixelCoverage {
         using namespace ShaderRecompiler;
         using O = RdnaOpcode;
         using K = RdnaOperandKind;
-        if (empty || i.op != O::SAndn2B64 || pred.guarded() || !pred.pair(i.destination) ||
-            !pred.pair(i.source1)) return false;
+        if (empty || i.op != O::SAndn2B64 || i.wordCount != 1 || !pred.pair(i.destination)) return false;
         const unsigned dst = pred.physical(i.destination);
         const bool saved = dst == pred.saved && pred.pair(i.source0) && pred.physical(i.source0) == dst;
         if (!saved && !(i.source0.kind == K::ExecLo && !wqm && pred.saved == pred.none)) return false;
         auto at = [&](unsigned pc) { return FindInstructionAtProgramCounter(program,pc); };
         const auto* branch = at(i.programCounter+4);
-        const auto* set = at(i.programCounter+8);
+        if (pred.guarded()) {
+            // One ordinary EXEC arm, with no added helpers. EXECZ can
+            // bypass this write only when every bit it removes is zero.
+            // Both paths must reach the checked restore. A deferred
+            // restore still subjects every intervening read to check_live.
+            const auto& arm = pred.regions.back();
+            const auto* join = at(arm.restore_pc ? arm.restore_pc : arm.target);
+            if (wqm || !saved || i.source1.kind != K::ExecLo || pred.regions.size() != 1 ||
+                arm.restore == pred.none || !join || arm.target < i.programCounter+8 ||
+                join->rawWords[0] != (0xbefe0400u | arm.restore)) return false;
+        } else {
+            const auto* set = at(i.programCounter+8);
+            if (!pred.pair(i.source1) || !set || !set->unsupportedReason.empty() ||
+                set->rawWords[0] != ((wqm ? 0xbefe0a00u : 0xbefe0400u) | dst)) return false;
+        }
         if (!branch || branch->op != O::SCbranchScc0 || branch->wordCount != 1 ||
-            !set || set->rawWords[0] != ((wqm ? 0xbefe0a00u : 0xbefe0400u) | dst) ||
-            !branch->unsupportedReason.empty() || !set->unsupportedReason.empty()) return false;
+            !branch->unsupportedReason.empty()) return false;
         const auto target = branch->branchTarget;
         if (target <= i.programCounter+12 || program.instructions.back().programCounter != target+12)
             return false;
@@ -89,6 +101,7 @@ struct PixelCoverage {
             exp->exportTarget >= 8 || exp->exportEnableMask || !exp->exportValidMask ||
             !exp->exportIsLast || exp->rawWords[1] || !end || end->rawWords[0] != 0xbf810000u)
             return false;
+        arm_filter = pred.guarded();
         empty = target;
         pair = dst;
         return true;
@@ -115,8 +128,16 @@ struct PixelCoverage {
                 i.family != F::MTBUF &&
                 i.op != O::SWqmB64 && i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32 &&
                 i.op != O::VReadfirstlaneB32 && !i.source0.dpp && !i.source0.dpp8);
+        // Leave EXEC unchanged until the ordinary arm join, then require
+        // the filtered outer restore. Keep the intervening work lane-local.
+        if (arm_filter && !restored) {
+            const bool vector = i.family == F::VOP1 || i.family == F::VOP2 || i.family == F::VOP3;
+            const bool restore = i.op == O::SMovB64 && (!pred.guarded() ||
+                                 i.programCounter == pred.regions.back().target);
+            require(restore || (vector && i.destination.kind == RdnaOperandKind::VectorRegister));
+        }
         if (i.op == O::SMovB64 && !pred.guarded()) {
-            require(wqm && i.rawWords[0] == (0xbefe0400u | pair));
+            require((wqm || arm_filter) && i.rawWords[0] == (0xbefe0400u | pair));
             restored = true;
         }
     }
