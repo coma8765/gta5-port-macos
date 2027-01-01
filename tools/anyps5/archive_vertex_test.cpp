@@ -395,6 +395,59 @@ void vcc_target_read() {
         reject(escaped,44,0); // neither mask reaches the common suffix
     }
 
+    // The outer fallthrough bypasses the payload. Otherwise Y, Z and W
+    // select successive arms, with the original id surviving all three zeros.
+    auto chain = pairs;
+    chain.erase(chain.begin()+38,chain.begin()+44);
+    chain.insert(chain.begin()+38,{
+        0xbf860002,0x7e0a0282,0xbf820007,
+        0x87ea347e,0xbf860002,0x7e0a0283,0xbf820003,
+        0x87ea367e,0xbf860001,0x7e0a0284});
+    chain[25] = 0xbf820016;
+    const auto nested = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(chain));
+    for (auto part : {"bool mask164 = (true) && (rdna_compare(b2[2], 0u, 4u));",
+                      "bool mask180 = (true) && (rdna_compare(b2[3], 0u, 4u));",
+                      "r4 = (mask180) ? r3 : id;", "r5 = (!(mask164)) ? r4 : r2;",
+                      "r6 = (!(rdna_compare(b2[1], 0u, 4u))) ? r5 : r1;",
+                      "r7 = (!(rdna_compare(b1[0], 0u, 4u))) ? r6 : r0;", "7u & r7"})
+        if (!nested.source.contains(part)) throw std::runtime_error(part);
+    test[0] = 1;
+    const auto bypass = archive_graphics::bind(nested.reads,users,std::span(memory).first(2));
+    if (bypass.size() != 3 || bypass.back().data.data() != bytes(test).data())
+        throw std::runtime_error("nested VCCZ required a skipped range");
+    test[0] = 0;
+    const auto active = archive_graphics::bind(nested.reads,users,memory);
+    if (active.back().data.data() != bytes(payload).data())
+        throw std::runtime_error("nested VCCZ lost active payload");
+
+    reject(chain,31,0x100); // outstanding scalar read
+    auto reject_edge = [&](unsigned index, Word change, unsigned where) {
+        auto bad = chain;
+        bad[index] ^= change;
+        try { (void)translate(bad); }
+        catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()).contains("at byte " + std::to_string(4*where) + " ")) return;
+            throw;
+        }
+        throw std::runtime_error("accepted unproven nested VCCZ edge");
+    };
+    reject_edge(33,0x00800030,38); // defined lane id cannot drive a wave decision
+    reject_edge(35,0xb400,41); // no predicate in the lower pair
+    reject_edge(37,0xb600,45); // no predicate in the upper pair
+    reject(chain,40,1); // divergent join
+    for (unsigned n : {41u,45u}) {
+        reject(chain,n,1u << 8); // odd source pair
+        reject(chain,n,2u << 8); // other private pair
+        reject(chain,n,1u << 16); // not VCC
+        reject(chain,n,126u ^ 52u); // no EXEC
+    }
+    // No conditional SCC, VCC or private predicate may reach the suffix.
+    for (Word consumer : {0x85068182u,0xbf860001u,0x87ea347eu,0x87ea367eu}) {
+        auto escaped = chain;
+        escaped.insert(escaped.begin()+48,{consumer,0x7e0a0281});
+        reject(escaped,48,0);
+    }
+
     memory[2].data = bytes(payload).first(15);
     missing(memory);
     test[0] = 1;
