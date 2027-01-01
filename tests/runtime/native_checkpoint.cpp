@@ -1,6 +1,8 @@
 // Generated owner with a checked FEX gap. No title or external image input.
 #include "checkpoint/archive.hpp"
 #include "cpu/native_session.hpp"
+#include "cpu/fex_memory.hpp"
+#include "cpu/gpu_lease.hpp"
 #include "cpu/native_threads.hpp"
 #include "services/scoped_map.hpp"
 #include "scoped_live.hpp"
@@ -29,6 +31,38 @@ void refuses(std::string_view reason, auto fn) {
     }
     throw std::runtime_error("missing_checkpoint_refusal");
 }
+constexpr uint64_t page = 16384, split = device + 4 * page;
+void allocation_checks() {
+    FexMemory memory;
+    auto rejects = [&](std::string_view cause, uint64_t size = page) {
+        auto region = memory.checkpoint_region(split, split + size, 6);
+        require(region.refusal && region.refusal == cause);
+    };
+    rejects("missing");
+    memory.map(split, 2 * page, 6);
+    rejects("partial", 3 * page);
+    {
+        auto lease = memory.shared_span(split, 1, false);
+        rejects("retained");
+    }
+    std::array ranges{GpuWriteRange{split, 4}};
+    memory.watch_gpu_reads(ranges);
+    rejects("read_watch");
+    memory.watch_gpu_reads({});
+    memory.fence_gpu_pages(ranges);
+    rejects("gpu_fence");
+    memory.release_gpu_pages();
+    memory.protect(split + page, page, 4);
+    rejects("grants", 2 * page);
+    auto part = memory.checkpoint_region(split + page, split + 2 * page, 4);
+    require(!part.refusal && part.start == split && part.end == split + 2 * page);
+    memory.unmap_data(split + page, page, []{});
+    rejects("extent");
+    memory.map_gpu_only(device, page);
+    require(memory.map_gpu_alias(device + page, device, page));
+    rejects("alias");
+}
+
 Registers seed(unsigned id) {
     return {.rip=code + 32 * id, .rsp=data + 8192, .fs=data + 4096 + id * 16,
             .rax=0xffffffff, .rdi=data, .r11=0xabc, .rdx=1, .rcx=rounds};
@@ -44,6 +78,13 @@ auto start() {
     return cpu;
 }
 auto finish(Engine& cpu) {
+    std::array<uint8_t,2> bytes{};
+    require(cpu.memory().read(split + page - 1, bytes) == CopyResult::ok &&
+            bytes == std::array<uint8_t,2>{19,23});
+    require(cpu.memory().write(split + page, bytes) == CopyResult::protected_access &&
+            cpu.memory().write(split, bytes) == CopyResult::ok);
+    require(!cpu.gpu_readable(split,1) && cpu.gpu_readable(split + page,1) &&
+            !cpu.gpu_writable(split + page,1) && !pin_gpu(cpu,split + page,1,false));
     auto run = [&](unsigned id) {
         const auto e = cpu.run(id,100000,Clock::now()+std::chrono::seconds(5));
         require(e.reason == Reason::service && !e.state.rcx && e.state.fs == seed(id).fs);
@@ -150,6 +191,17 @@ void sparse_limits(Engine& cpu, const std::string& good, const std::string& tria
         });
         std::filesystem::remove(trial);
     };
+    // A continuation cannot start an allocation, even in a valid envelope.
+    checkpoint::Archive(true).save(trial.c_str(), {}, [&](auto& ar) {
+        uint64_t count = 1, start = split, end = start + page;
+        unsigned flags = 6;
+        uint8_t gpu = 0, continuation = 2;
+        ar(header, count, start, end, flags, gpu, continuation);
+    });
+    refuses("checkpoint_native_backing", [&] {
+        checkpoint::Archive(true).load(trial.c_str(), {}, [&](auto& ar) { checkpoint_native(cpu, ar); });
+    });
+    std::filesystem::remove(trial);
     probe((4ull << 30) + 4096, "checkpoint_invalid");
     probe(12ull << 30, "checkpoint_invalid");
     probe((12ull << 30) + 4096, "checkpoint_mapping_range");
@@ -215,6 +267,7 @@ void options() {
 int main() try {
     mapping_budgets();
     options();
+    allocation_checks();
     auto root = (std::filesystem::temp_directory_path() / "native-checkpoint-XXXXXX").string();
     if (!mkdtemp(root.data())) throw std::runtime_error("mkdtemp");
     struct Cleanup { std::string path; ~Cleanup(){ std::filesystem::remove_all(path); } } cleanup{root};
@@ -277,6 +330,9 @@ int main() try {
     auto cold = [&](bool save) {
         auto cpu = start();
         require(cpu->create(seed(1)) == 1);
+        cpu->map(split, 2 * page, 6);
+        cpu->write(split + page - 1, std::array<uint8_t,2>{19,23});
+        cpu->protect_data(split + page, page, 4);
         cpu->map_gpu_only(device,16384);
         cpu->map(device+32768,16384,6);
         cpu->map_gpu_only(device+49152,16384);
@@ -293,6 +349,35 @@ int main() try {
         if (save) {
             checkpoint::Archive(true).save(path.c_str(),identity,[&](auto& ar){ state(*cpu,ar); });
             require(arm_native::host_id(*cpu,1)==host);
+            auto rejected = [&] {
+                refuses("checkpoint_native_allocation", [&] {
+                    checkpoint::Archive(true).save(path.c_str(),identity,[&](auto& ar){ state(*cpu,ar); });
+                });
+            };
+            bool retired{};
+            require(cpu->defer_gpu_writes(std::array{GpuWriteRange{device,4}}, [&]{ retired=true; }));
+            rejected();
+            require(!retired);
+            cpu->finish_gpu_writes();
+            require(retired);
+            const auto extra = split + 2 * page;
+            cpu->map(extra, 2 * page, 6);
+            cpu->unmap_data(extra + page, page);
+            rejected();
+            cpu->unmap_data(extra, page);
+            cpu->map_gpu_only(extra, page);
+            require(cpu->map_gpu_alias(extra + page, extra, page));
+            cpu->write(extra, std::array<uint8_t,1>{59});
+            rejected();
+            std::array<uint8_t,1> value{};
+            cpu->read(extra + page, value);
+            require(value.front() == 59);
+            require(cpu->unmap_gpu_aliases(std::array{extra,extra + page}, page));
+            cpu->map(extra, 2 * page, 6);
+            cpu->protect_gpu_only(extra, page);
+            rejected();
+            cpu->unmap_data(extra, page);
+            cpu->unmap_data(extra + page, page);
         }
         return finish(*cpu);
     };

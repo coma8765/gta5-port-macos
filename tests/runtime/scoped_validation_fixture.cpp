@@ -309,7 +309,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto tsc = clock ? import(5, "-2IRUCO--PM", true) : 0;
     const auto sleep = clock ? import(6, "1jfXLRVzisc", true) : 0;
     const bool reject = mode == "graphics-reject";
-    const bool graphics = mode == "graphics" || reject;
+    const bool split = mode == "graphics-split";
+    const bool graphics = mode == "graphics" || reject || split;
     const bool multi = mode == "agc-multi", agc_session = graphics || multi;
     const auto allocate = agc_session ? import(5, "B+vc2AO2Zrc", true) : 0;
     const auto reserve = agc_session ? import(6, "7oxv3PPCumo", true) : 0;
@@ -317,7 +318,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto agc_init = agc_session ? bind(8, "23LRUSvYu1M#E#C") : 0;
     const auto shader = graphics ? bind(9, "f3dg2CSgRKY#E#C") : 0;
     const auto submit = graphics ? bind(10, "UglJIZjGssM#F#D") : 0;
-    const bool continuation = reject || (graphics && iterations == 2);
+    const bool continuation = reject || split || (graphics && iterations == 2);
     const auto finish = continuation ? import(11, "onNY9Byn-W8", true) : 0;
     const bool core = mode == "core";
     const bool once_targets = mode == "once-targets";
@@ -334,6 +335,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const bool network = mode == "net-plugin", pathless = mode == "pathless-offline";
     auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u :
                  archive || clock || tls ? 6u : recycle || once_targets ? 5u : 4u;
+    const auto protect = split ? import(++slots, "vSMAm3cxYTY", true) : 0;
     std::array<uint64_t, 6> auxiliary{};
     if (multi) {
         slots = 8;
@@ -1263,7 +1265,7 @@ Elf app(uint32_t iterations, std::string_view mode) {
         // Add a separate data segment. The guest copies its own programs and
         // packet to one explicitly reserved, shared direct-memory page.
         elf.bytes.resize(0x10000);
-        elf.segment(1, 6, 0xc000, 0x4000, 0x4000);
+        elf.segment(1, 6, 0xc000, 0x4000, split ? 0x8000 : 0x4000);
         constexpr uint64_t packet = 0xc000, physical = 0xc010, output = 0xc018;
         constexpr uint64_t data = 0xd000, page = 0x4000, base = 0x4100000000;
         constexpr uint64_t fail = 0x1f00;
@@ -1284,6 +1286,12 @@ Elf app(uint32_t iterations, std::string_view mode) {
         auto edi = [&](uint32_t n) { emit({0xbf}); elf.put(pc,n); pc += 4; };
         auto esi = [&](uint32_t n) { emit({0xbe}); elf.put(pc,n); pc += 4; };
         auto arg = [&](uint64_t at) { emit({0x48,0x8d,0x3d}); displacement(at); };
+        if (split) {
+            // Keep packet storage writable and protect the adjacent BSS page.
+            arg(0x10000); esi(page);
+            emit({0xba,0x11,0,0,0});
+            checked_call(protect);
+        }
         edi(0); esi(multi ? 13 : 7);
         checked_call(agc_init);
         edi(page); esi(page);
@@ -1675,7 +1683,7 @@ int main(int argc, char** argv) try {
         mode != "sort-proof" && mode != "sort-native" && mode != "sort-effects" && mode != "search-proof" && mode != "search-effects" &&
         mode != "search-guards" && mode != "search" && mode != "search-tail" && mode != "kernel-clock" &&
         mode != "core" && mode != "once-targets" && mode != "platform" &&
-        mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+        mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "graphics-split" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();

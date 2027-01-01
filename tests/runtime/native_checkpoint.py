@@ -25,6 +25,9 @@ def owner(binary, lazy):
         admitted = [int(row.split()[2]) for row in offers.splitlines() if row.startswith('ARM_SCOPED_RET ')]
         assert admitted == [2, 2, 1, 0, 0, 0], offers
     rows = log.splitlines()
+    assert [row for row in rows if row.startswith('checkpoint_native_allocation')] == [
+        'checkpoint_native_allocation cause=gpu_fence', 'checkpoint_native_allocation cause=extent',
+        'checkpoint_native_allocation cause=alias', 'checkpoint_native_allocation cause=split_grants'], rows
     counts = [[int(n) for n in row.split()[2:]] for row in rows if row.startswith('ARM_OWNER ')]
     assert len(counts) == 3 and counts[0] == counts[1], result.stderr
     native, checked, gaps = counts[-1]
@@ -37,7 +40,7 @@ def owner(binary, lazy):
 def graphics(live, fixture, replay):
     with tempfile.TemporaryDirectory() as tmp:
         root, saved = Path(tmp) / 'graphics', Path(tmp) / 'state'
-        run([fixture, root, '2', 'graphics'], 0)
+        run([fixture, root, '2', 'graphics-split'], 0)
         script = Path(__file__).resolve().parents[2] / 'tools/arm_prebuild.py'
 
         def launch(*args, reason='unresolved_call'):
@@ -77,8 +80,10 @@ def graphics(live, fixture, replay):
         saved_run, log = launch('--native-checkpoint', '--checkpoint-save', saved,
                                 '--checkpoint-after-submission', '1')
         assert log.count('checkpoint_save_ms=') == 1 and saved.stat().st_mode & 0o077 == 0
+        print('split submission=1 save_ms=', log.split('checkpoint_save_ms=')[1].split()[0])
         restored, log = launch('--native-checkpoint', '--checkpoint-load', saved)
         assert log.count('checkpoint_load_ms=') == 1
+        print('split load_ms=', log.split('checkpoint_load_ms=')[1].split()[0])
         validation, = [json.loads(line) for line in log.splitlines()
                        if line.startswith('{"type":"runtime_validation"')]
         assert any(worker['origin'] == 'restored' and worker['dispatches'] > 0
