@@ -664,19 +664,28 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (w.size() != 4 || !w[0] || !w[1] || w[2] != 1 ||
                 (w[3] != 0x41 && w[3] != 0x61))
                 throw Error{"unsupported_dispatch", p.offset};
-            // scoped_indexed_plan allows this post-draw bank only with
-            // its own table and an immediate, unmarked full-range flush.
-            if (indexed_marker < i && i >= 2 && input.words[body[i-1].offset] == 0xc0097600 &&
-                body[i-1].payload[0] == 0x240 && w[3] == 0x41 && w[0] <= UINT32_MAX / w[1]) {
-                constexpr std::array<Word, 12> flush{
+            // Unmarked direct runs in scoped_indexed_plan own different
+            // flushes. Only the nine-user form requires a preceding draw.
+            if (!frame && policy == FramePolicy::generic && i >= 2 &&
+                w[3] == 0x41 && w[0] <= UINT32_MAX / w[1] && body[i-1].payload[0] == 0x240) {
+                constexpr std::array<Word, 12> full{
                     0xc0004600, 0x407, 0xc0004600, 0x410,
                     0xc0065800, 0x02007fc0, 0xfffffffe, 0xff, 1, 0, 0x19, 0x8000};
+                constexpr std::array<Word, 10> partial{
+                    0xc0004600, 0x407,
+                    0xc0065800, 0, 0xffffffff, 0xff, 0, 0, 0x19, 0x103c0};
+                const auto bank = input.words[body[i-1].offset];
                 const auto tail = input.words.subspan(p.offset + 5);
-                if (tail.size() >= flush.size() && std::ranges::equal(tail.first(flush.size()), flush) &&
-                    fresh_compute_table(input.words, body[i-2], 9, *current, releases) && owns_commands()) {
+                auto matches = [&](Word users, std::span<const Word> flush) {
+                    return tail.size() >= flush.size() && std::ranges::equal(tail.first(flush.size()), flush) &&
+                           fresh_compute_table(input.words, body[i-2], users, *current, releases) && owns_commands();
+                };
+                if ((bank == 0xc0097600 && indexed_marker < i && matches(9, full)) ||
+                    (bank == 0xc00c7600 && w[1] > 1 && matches(12, partial))) {
+                    const size_t packets = bank == 0xc0097600 ? 3 : 2;
                     emit({CommandKind::dispatch, p.offset, w[0], current, false, w[1], w[2]});
-                    record_flush(body.subspan(i+1, 3));
-                    i += 3;
+                    record_flush(body.subspan(i+1, packets));
+                    i += packets;
                     continue;
                 }
             }
