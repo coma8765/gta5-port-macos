@@ -400,6 +400,36 @@ class IndexedPack(unittest.TestCase):
             vertex(name, extract + [0x818404c0] + tail, error if name == "high" else None)
             vertex(name + "_short", extract + [0x818404bf] + tail, error)
 
+    def test_vertex_inverse_ballot(self):
+        subprocess.run([fixture, "--write-primitive", self.frame], check=True)
+        data = self.frame.read_bytes()
+        start = data.index(struct.pack("<II", 0x9384ff03, 0x80008))
+        stages = data.index(struct.pack("<II", 0x2d5, 0x02002000)) + 4
+        low, high = (0x8704ff03, 255), (0x9384ff03, 0x80008)
+        for wave in (32, 64):
+            def check(name, tail, error="unsupported_indexed_vertex_launch_state", field=low):
+                changed = bytearray(data)
+                struct.pack_into("<I", changed, stages, 0x02002000 | (0x400000 if wave == 32 else 0))
+                # Form s[6:7] from the count, then compare v0 with zero into s[12:13].
+                words = [*field, 0x818404c0, 0x908604c1, 0xd4c2000c, 0x02020080, *tail]
+                words += [0xbf800000]*(11-len(words))
+                struct.pack_into("<11I", changed, start, *words)
+                struct.pack_into("<I", changed, len(changed)-4, zlib.crc32(changed[:-4]))
+                self.frame.write_bytes(changed)
+                self.compile_pair(0, name + str(wave), error)
+
+            # s_andn2_b64 s[14:15],s[6:7],s[12:13] followed by a lane test.
+            inverse, restore = 0x8a8e0c06, 0xbefe040e
+            check("inverse", [inverse, restore], None)
+            # Intersect with a new ballot for v0 == 1 before testing EXEC.
+            check("remasked", [inverse, 0xd4c2000c, 0x02020081, 0x878e0c0e, restore], None)
+            check("unverified_remask", [inverse, 0x878e080e, restore])
+            check("primitive_inverse", [inverse, restore], field=high)
+            check("non_ballot", [0x8a8e0806, restore])
+            check("swapped_halves", [inverse, 0xbefe030f, 0xbeff030e])
+            # Even a valid EXEC use must not also export the raw low word.
+            check("escape", [inverse, restore, 0x7e04020e])
+
     def test_primitive_mask(self):
         subprocess.run([fixture, "--write-primitive", self.frame], check=True)
         data = self.frame.read_bytes()
