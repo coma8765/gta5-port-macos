@@ -243,6 +243,37 @@ def fixtures(probe, tmp):
         result = analyze('marker-' + name, '--snapshot', submission(words, extra=resources))
         assert result['snapshot']['command_reduction'] == expected, name
 
+    # A fresh fourteen-user image bank permits a two-dimensional group
+    # dispatch. Synchronization and subsequent draws still reduce separately.
+    image = [0xc00e7600, 0x240] + list(range(14))
+    prefix = table + image
+    plane = [0xc0031500, 7, 3, 1, 0x41]
+    for name, packet in [('unit', grid), ('threads', grid[:-1] + [0x61]),
+                         ('plane', plane), ('limit', [plane[0], 0x55555555, 3, 1, 0x41])]:
+        check_marker('image-' + name, prefix + packet + acquire + draw,
+                     dict(status='reduced', draws=1))
+    for name, setup, packet in [
+            ('no-table', image, plane), ('no-bank', table, plane),
+            ('short', table + bank, plane), ('stale', prefix + grid, plane),
+            ('wrong-base', table + [image[0], 0x241] + image[2:], plane),
+            ('zero-x', prefix, [plane[0], 0, 3, 1, 0x41]),
+            ('zero-y', prefix, [plane[0], 7, 0, 1, 0x41]),
+            ('zero-z', prefix, [plane[0], 7, 3, 0, 0x41]),
+            ('depth', prefix, [plane[0], 7, 3, 2, 0x41]),
+            ('overflow', prefix, [plane[0], 0x55555556, 3, 1, 0x41]),
+            ('flags', prefix, plane[:-1] + [0x43]),
+            ('threads', prefix, plane[:-1] + [0x61]),
+            ('length', prefix, [0xc0021500, 7, 3, 0x41])]:
+        check_marker('invalid-image-' + name, setup + packet,
+                     dict(status='blocked', reason='unsupported_dispatch', word=len(setup)))
+    check_marker('image-missing', prefix + plane, dict(status='blocked', reason='missing_range', word=0), [])
+    check_marker('image-truncated', prefix + plane[:-1],
+                 dict(status='blocked', reason='truncated_packet', word=len(prefix)))
+    check_marker('image-sync', prefix + plane + event + draw,
+                 dict(status='blocked', reason='sync_order', word=len(prefix + plane + event)))
+    check_marker('image-marker', prefix + plane + marked,
+                 dict(status='blocked', reason='unsupported_operation', word=len(prefix + plane)))
+
     check_marker('draw', launch + marked + draw, dict(status='reduced', draws=1))
     check_marker('short', launch + [0xc000102c, 0x747374] + flush + pop,
                  dict(status='reduced', draws=0))

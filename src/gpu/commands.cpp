@@ -186,6 +186,11 @@ Word CommandEvent::require(Word absolute) const {
 }
 
 namespace {
+bool direct_sh_table(std::span<const Word> words, const Packet& table) {
+    return words[table.offset] == 0xc0036300 && table.address &&
+           table.address <= (Address{1} << 48) - table.pairs.size() * sizeof(Word);
+}
+
 // Return only the enclosed sync packets for the marked direct runs in
 // scoped_indexed_plan.hpp. Reduction already checked the table resource,
 // command aliases and 1D dispatches, and froze each grid's register state.
@@ -196,9 +201,7 @@ std::span<const Packet> marked_grid_flush(std::span<const Word> words,
     const size_t prefix = paired ? 5 : 3;
     if (i < prefix) return {};
     const auto& table = packets[i-prefix];
-    if (words[table.offset] != 0xc0036300 || !table.address ||
-        table.address > (Address{1} << 48) - table.pairs.size() * sizeof(Word))
-        return {};
+    if (!direct_sh_table(words, table)) return {};
     // The second launch inherits the SH table but replaces all twelve users.
     for (size_t j = i-prefix+1; j < i; j += 2) {
         const auto& bank = packets[j];
@@ -496,10 +499,18 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         }
         case 0x15:
             // agc_compute_dispatch may also set USE_THREAD_DIMENSIONS.
-            if (w.size() != 4 || !w[0] || w[1] != 1 || w[2] != 1 ||
+            if (w.size() != 4 || !w[0] || !w[1] || w[2] != 1 ||
                 (w[3] != 0x41 && w[3] != 0x61))
                 throw Error{"unsupported_dispatch", p.offset};
-            emit({CommandKind::dispatch, p.offset, w[0], current, w[3] == 0x61});
+            // Match the fresh fourteen-user image launch in independent_direct_run.
+            // Keep the group extent representable in a Word without flattening it.
+            if (w[1] != 1 && (frame || policy != FramePolicy::generic || w[3] != 0x41 ||
+                              w[0] > UINT32_MAX / w[1] || i < 2 ||
+                              !direct_sh_table(input.words, body[i-2]) ||
+                              input.words[body[i-1].offset] != 0xc00e7600 ||
+                              body[i-1].payload[0] != 0x240))
+                throw Error{"unsupported_dispatch", p.offset};
+            emit({CommandKind::dispatch, p.offset, w[0], current, w[3] == 0x61, w[1], w[2]});
             break;
         default:
             if (!ordered) throw Error{"unsupported_operation", p.offset};
