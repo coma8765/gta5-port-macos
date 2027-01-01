@@ -1456,7 +1456,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 const bool xyz = i.op == BufferLoadFormatXyz && i.dataDwordCount == 3;
                 const bool xyzw = i.op == BufferLoadFormatXyzw && i.dataDwordCount == 4;
                 check(parameters && ((xy && (i.rawWords[1] >> 24) == 128) ||
-                      ((xy || xyz || xyzw) && i.source2.kind == K::ScalarRegister)));
+                      ((xy || xyz || xyzw) && i.source2.kind == K::ScalarRegister) ||
+                      ((xyz || xyzw) && i.source2.kind == K::VccHi)));
             } else
                 check(phase == body && (guards.empty() || (guards.size() == 1 && (formatted || paired_x))));
             const auto active = guards.empty() ? std::string{} : guards.front().mask.condition;
