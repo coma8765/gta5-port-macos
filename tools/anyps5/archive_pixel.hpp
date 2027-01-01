@@ -196,6 +196,13 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 // DWORD, no integer clamp, scale, sign extension or source modifiers.
                 require(i.family == F::VOP2 && (i.rawWords[1] & 0x7f7fff00u) == 0x06060600u);
                 break;
+            case O::VSqrtF32:
+                // Unmodified DWORD VGPR to DWORD VGPR. emit_float clamps the root.
+                require(i.family == F::VOP1 && (i.rawWords[1] & 0xffffff00u) == 0x00062600u &&
+                        i.source0.kind == K::VectorRegister && i.source0.reg == (i.rawWords[1] & 255u) &&
+                        !i.source0.negate && !i.source0.absolute && i.destination.clamp &&
+                        !i.destination.omod && i.destination.reg == ((i.rawWords[0] >> 17) & 255u));
+                break;
             case O::VCeilF32:
                 // Negated DWORD VGPR, full write, no output modifiers.
                 require(i.family == F::VOP1 && (i.rawWords[1] & 0xffffff00u) == 0x00160600u &&
@@ -394,7 +401,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             if (coverage.match(program,i,pred,wqm)) {
                 // The original EXEC copy describes coverage, even when WQM
                 // has added helpers. Snapshot VCC before any aliasing write.
-                require(!exports.seen && exec_spill.high == exec_spill.none &&
+                require(pred.copies.empty() && !exports.seen && exec_spill.high == exec_spill.none &&
                         entry_spill.high == entry_spill.none);
                 const auto rejected = pred.mask(i.source1,require);
                 coverage.keep = define("bool","!(" + rejected.bit + ")");
@@ -443,10 +450,24 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         case O::SMovB64:
             require(i.family == F::SOP1);
             if (i.source0.kind == K::ExecLo) {
-                require(!pred.guarded() && !wqm && saved == pred.none);
+                if (wqm) {
+                    require(saved != pred.none && !loop && !image_restore && !coverage.empty &&
+                            exec_spill.high == exec_spill.none && entry_spill.high == entry_spill.none);
+                    // Neither a lane predicate nor a wave-wide nonzero flag
+                    // follows from copying a potentially narrowed mask.
+                    pred.write_pair(i.destination,{},sm,require);
+                    pred.copies.push_back({dst,pred.regions.size()});
+                    break;
+                }
+                require(!pred.guarded() && saved == pred.none);
                 pred.write_pair(i.destination,{"true",true},sm,require);
                 saved = dst;
             } else if (i.destination.kind == K::ExecLo) {
+                if (pred.local_copy()) {
+                    require(i.rawWords[0] == (0xbefe0400u | pred.copies.back().pair));
+                    pred.copies.pop_back();
+                    break;
+                }
                 if (pred.guarded()) {
                     const auto& region = pred.regions.back();
                     require(region.restore != pred.none && i.rawWords[0] == (0xbefe0400u | region.restore));
@@ -526,6 +547,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             if (pred.guarded() && pred.regions.back().restore == pred.none &&
                 pred.regions.back().target == pc+4 && i.branchTarget > pc+4) {
                 if (pred.regions.back().condition == "true") {
+                    require(!pred.local_copy());
                     pred.regions.pop_back();
                     pred.forward(pc,i.branchTarget,require);
                     skip_until = i.branchTarget;
@@ -663,7 +685,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             break;
         }
         case O::VCmpxNltF32: {
-            require(!pred.guarded() && !loop && wqm && saved != pred.none && !coverage.empty &&
+            require(!pred.guarded() && pred.copies.empty() && !loop && wqm && saved != pred.none && !coverage.empty &&
                     inputs.issued == inputs.retired && exec_spill.high == exec_spill.none &&
                     entry_spill.high == entry_spill.none);
             image_restore = PixelCoverage::image_arm(program,i,saved,require);
@@ -770,6 +792,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     spills.erase(key);
                 } else if (saved != pred.none && i.source0.kind == K::ScalarRegister &&
                     (i.source0.reg & ~1u) == saved) {
+                    require(pred.copies.empty());
                     exec_spill.store(program,i,key,i.source0.reg,saved,require);
                     spills.erase(key);
                 } else {

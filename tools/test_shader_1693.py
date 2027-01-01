@@ -1,11 +1,89 @@
 """Generated vertex source checks. Run with --probe PATH_TO_SHADER_PROBE."""
 import argparse
+from itertools import permutations
+import re
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 
 from test_shader_1660 import LOAD_WAIT, PARAM, POSITION, mov, program, sop
+
+
+def check_median(inspect):
+    med = 0xD5570005  # Overwrite the source v5.
+    def sources(a, b, c):
+        return a | b << 9 | c << 18
+
+    for order in permutations((255, 8, 261)):
+        out = inspect([med, sources(*order), 0x40000000], users=(0xBF800000,))
+        names = {255: "1073741824u", 8: "3212836864u", 261: "id"}
+        assert "r0 = med3_bits(" + ", ".join(names[x] for x in order) + ");" in out
+
+    # Compile only the emitted integer helper as host C++ with fixed oracles.
+    helper = re.search(r"inline uint med3_key.*?inline uint med3_bits.*?\n}", out, re.S)
+    assert helper
+    code = "using uint = unsigned;\n" + helper[0].replace("inline uint", "constexpr uint")
+    neg, one, inf, nan = 0xBF800000, 0x3F800000, 0x7F800000, 0x7FC00001
+    for triple, expected in [
+        ((neg, 0, one), 0), ((neg, neg, one), neg),
+        ((neg, 0x80000000, 0), 0x80000000), ((0, 0x80000000, one), 0),
+        ((0xFF800000, one, inf), one), ((nan, neg, one), neg),
+        ((nan, nan, inf), inf), ((nan, nan, nan), nan),
+    ]:
+        for a, b, c in set(permutations(triple)):
+            code += f"\nstatic_assert(med3_bits({a}u, {b}u, {c}u) == {expected}u);"
+    subprocess.run(["c++", "-std=c++20", "-x", "c++", "-fsyntax-only", "-"],
+                   input=code, text=True, check=True)
+
+    src = sources(255, 8, 261)
+    inspect([med, src, 0], reject="missing vertex user register s8")
+    for op, args in [(med | 0x100, src), (med | 0x8000, src),
+                     (med, src | 1 << 27), (med, src | 1 << 29),
+                     (med, sources(255, 8, 262)), (med, sources(255, 261, 264))]:
+        inspect([op, args, 0], users=(0,), reject="VMed3F32")
+
+
+def check_multiply(inspect):
+    # s8 * abs(v5) -> v5. Check the emitted expression on the host.
+    mul, flags = 0x100A0AF9, 0x26860608
+    code = """
+#include <bit>
+#include <cmath>
+using uint = unsigned;
+using std::abs;
+template<class T, class U> T as_type(U x) { return std::bit_cast<T>(x); }
+int main() {
+"""
+    neg_zero, inf, nan = 0x80000000, 0x7F800000, 0x7FC00001
+    for scalar, vector, expected in [
+        (0xC0000000, 0xBFC00000, 0xC0400000), (0x40000000, 0x3FC00000, 0x40400000),
+        (0x40000000, neg_zero, 0), (neg_zero, 0xBF800000, neg_zero),
+        (0xC0000000, 0xFF800000, 0xFF800000), (inf, 0xBF800000, inf),
+        (nan, 0x3F800000, None), (0x40000000, nan, None), (0, inf, None),
+    ]:
+        out = inspect([mul, flags], users=(scalar,))
+        expr = re.search(r"uint r0 = (.*?);", out)[1]
+        assert expr == f"as_type<uint>(as_type<float>({scalar}u) * abs(as_type<float>(id)))"
+        check = "std::isnan(as_type<float>(r))" if expected is None else f"r == {expected}u"
+        code += f"{{ uint id = {vector}u, r = {expr}; if (!({check})) return 1; }}\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "multiply"
+        sdk = []
+        if sys.platform == "darwin":
+            path = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True)
+            sdk = ["-isysroot", path.strip()]
+        subprocess.run(["c++", *sdk, "-std=c++20", "-x", "c++", "-", "-o", exe],
+                       input=code + "}", text=True, check=True)
+        subprocess.run([exe], check=True)
+
+    inspect([mul, flags], reject="missing vertex user register s8")
+    inspect([0x100A0CF9, flags], users=(0,), reject="VMulF32")  # undefined v6
+    # Partial writes, unused policy, clamp, scaling, subwords, extension,
+    # extra signs/ABS, reserved bits and changes of register bank.
+    for bit in (9, 11, 13, 14, 15, 17, 19, 20, 21, 22, 23, 25, 27, 28, 30, 31):
+        inspect([mul, flags ^ (1 << bit)], users=(0,), reject="VMulF32")
 
 
 def main():
@@ -37,6 +115,8 @@ def main():
                 passed += 1
             return result
 
+        check_median(inspect)
+        check_multiply(inspect)
         getpc = 0xBE801F00
         addc = sop(0x82000000, 1, 128, 1)
         select = sop(0x85000000, 2, 129, 128)

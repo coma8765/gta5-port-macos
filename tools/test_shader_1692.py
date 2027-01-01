@@ -4,7 +4,7 @@ import struct
 import subprocess
 import unittest
 
-from test_shader_1662 import VCC, compare, restore, sdwa, select, sop2
+from test_shader_1662 import VCC, compare, restore, save, sdwa, select, sop2
 from test_shader_1666 import ZERO, read, scalar, vector, vop3, write
 import test_shader_1667 as pixel
 
@@ -379,6 +379,73 @@ struct Image {
                     [*write(1, 127), *write(0, 126), *read(0, 10), *read(0, 10)],
                     [*write(1, 127)], [*write(0, 126)]):
             self.probe([*bad, ZERO, pixel.FULL, 0], regs, reject="unsupported pixel")
+
+    def test_nested_exec_copies(self):
+        # The write after both local restores still sees the narrowed EXEC.
+        # Compare the emitted select against empty, mixed and full quads.
+        begin = [ZERO, 0xbe88047e, 0xbefe0a7e]
+        arm = [0xbeea047e, 0xbe8a047e, restore(10), restore(VCC), 0x7e000281]
+        code = [*begin, compare(0xc5, 128, 2), save(6, VCC), 0xbf880005,
+                *arm, restore(6), restore(8), pixel.FULL, 0]
+        stage = self.probe(code)
+        body = re.search(r'    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),',
+                         stage, re.S)
+        self.assertIsNotNone(body)
+        source = """#include <bit>
+using uint = unsigned;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+struct Position { float x; };
+constexpr uint lane(Position position) {
+""" + body[1] + 'return ' + body[2] + ';}\n'
+        source += """
+constexpr uint quad(float a, float b, float c, float d) {
+    return lane({a}) | lane({b}) << 1 | lane({c}) << 2 | lane({d}) << 3;
+}
+static_assert(quad(0,0,0,0) == 0);
+static_assert(quad(1,0,2,0) == 5);
+static_assert(quad(1,2,3,4) == 15);
+"""
+        subprocess.run(['clang++', '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'],
+                       input=source, text=True, check=True)
+
+        # An outer copy can span a complete inner region. A known empty
+        # EXEC skips the local save and its matching restore together.
+        empty = [*begin, 0xbe8a047e, save(6, 128), 0xbf880003, 0xbeea047e,
+                 0x7e000281, restore(VCC), restore(6), restore(10), restore(8), pixel.FULL, 0]
+        self.assertIn('uint4(r0, r0, r0, r0)', self.probe(empty))
+
+        # Only the original restore ends helper execution.
+        shuffle = [0x7e0002fa, 0xff08e400]
+        stage = self.probe([*begin, 0xbe8a047e, restore(10), *shuffle, restore(8), pixel.FULL, 0])
+        self.assertIn('quad_shuffle(r0,', stage)
+        self.probe([*begin, 0xbe8a047e, restore(10), restore(8), *shuffle, pixel.FULL, 0],
+                   reject='VMovB32')
+
+    def test_invalid_exec_copies(self):
+        copy = 0xbe8a047e
+        begin = [ZERO, 0xbe88047e, 0xbefe0a7e]
+        for words, op in (
+            ([copy, 0xbe8a0380, restore(10)], 'SMovB32'),
+            ([copy, 0xbe8b0380, restore(10)], 'SMovB32'),
+            ([copy, copy], 'SMovB64'),
+            ([0xbe88047e], 'SMovB64'),
+            ([copy, 0xbf850001, restore(10)], 'SMovB64'),
+            ([0xbf840001, copy, restore(10)], 'SMovB64'),
+            ([save(6, 126), copy, sop2(21, 126, 6, 126), restore(10), restore(6)], 'SAndn2B64'),
+            ([copy, 0xbeea047e, restore(10), restore(VCC)], 'SMovB64'),
+            ([copy, restore(10), restore(10)], 'SMovB64'),
+            ([copy], 'SMovB64'),
+            ([copy, *select(10), restore(10)], 'VCndmaskB32'),
+            ([copy, restore(10), *select(10)], 'VCndmaskB32'),
+            ([copy, save(6, 126), restore(10), restore(6)], 'SMovB64'),
+            ([save(6, 126), copy, restore(6), restore(10)], 'SMovB64'),
+            ([save(6, 126), copy, 0xbefe0a7e, restore(10), restore(6)], 'SWqmB64'),
+            ([compare(0xc5, 128, 2), save(6, VCC), 0xbf880001, copy,
+              restore(6), restore(10)], 'SMovB64'),
+        ):
+            with self.subTest(words=words):
+                result = self.probe([*begin, *words, restore(8), pixel.FULL, 0], reject=op)
+                self.assertRegex(result, rf'\tdirect_msl\tfailed\t[0-9]+\t{op}\t')
 
     def test_separated_exec(self):
         start = [0xbe84047e, *write(3, 5)]
