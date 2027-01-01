@@ -1,4 +1,5 @@
 #include "checkpoint/archive.hpp"
+#include "menu_probe.hpp"
 #include "scoped_video.hpp"
 #include "scoped_readback.hpp"
 #include "services/video_attribute.hpp"
@@ -759,10 +760,76 @@ int main() try {
     char path[] = "scoped-video-XXXXXX";
     const int fd = mkstemp(path);
     check(fd >= 0 && ::close(fd) == 0 && unlink(path) == 0);
-    checkpoint::Archive{}.save(path, {}, [&](auto& ar) { ar(video); });
+    services::ScopedPad pad, resumed_pad;
+    auto& memory = engine->memory();
+    check(!pad.dispatch(services::pad_init_nid, memory, {}));
+    check(pad.dispatch(services::pad_open_nid, memory, {.rdi = services::ScopedUser::initial_user}) == 1);
+    checkpoint::Archive{}.save(path, {}, [&](auto& ar) { ar(video, pad); });
     live::ScopedVideo restored;
-    checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(restored); });
+    checkpoint::Archive{}.load(path, {}, [&](auto& ar) { ar(restored, resumed_pad); });
     check(unlink(path) == 0);
+    restored.validate_checkpoint(*engine, mappings);
+    check(restored.retired_flips() == 5 && resumed_pad.connected(1));
+
+    // Compare a continuation and a restore. Turn the actual guest PadData
+    // into the next pixel so equal counts alone cannot satisfy the test.
+    auto run_menu = [&](live::ScopedVideo display, services::ScopedPad controller, bool resume) {
+        live::MenuProbe menu;
+        check(menu.parse("6,7,8"));
+        menu.start(controller, resume ? display.retired_flips() : 0);
+        if (resume) {
+            try {
+                menu.select(display.retired_surface_sequence(4), [] { check(false); });
+                throw std::logic_error("accepted archived scanout");
+            } catch (const std::runtime_error& e) {
+                check(std::string_view(e.what()) == "menu_probe_stale_surface" && !menu.fresh_surfaces);
+            }
+        }
+        const auto dir = root / (resume ? "restore" : "cold");
+        check(!setenv("PS5_SCOPED_READBACK_DIR", dir.c_str(), 1));
+        live::ScopedReadback output;
+        live::QueueCompletion queue{5};
+        auto poll = [&](std::string_view nid, uint32_t expected_buttons) {
+            auto result = controller.dispatch(nid, memory, {.rdi = 1, .rsi = buffer, .rdx = 1});
+            check(result == (nid == services::pad_read_nid ? 1u : 0u));
+            menu.observe_read(controller, 1, nid, result);
+            std::array<uint8_t, 4> data{};
+            engine->read(buffer, data);
+            check(std::bit_cast<uint32_t>(data) == expected_buttons);
+            return data;
+        };
+        std::array<std::string, 3> images;
+        for (unsigned i = 0; i < 3; ++i) {
+            constexpr std::string_view read = services::pad_read_nid, state = services::scoped_pad_nids[1];
+            const auto pixel = poll(i == 1 ? state : read, i == 1 ? 0x40 : i == 2 ? 0x4000 : 0);
+            poll(i == 1 ? read : state, 0);
+            const Frame frame{uint32_t(handle), 2 + i, 0};
+            const auto at = display.validate_render_wait(*engine, mappings, handle, frame.index);
+            const auto address = at + gpu::guest_surface_offset(gpu::rgba_tiles(at, 8, 8), 0, 0);
+            store(address, UINT32_MAX); // The previous run cannot supply this pixel.
+            display.complete_graphics(queue, frame, services::Counter::frequency(), [&] {
+                store(address, pixel);
+            });
+            check(menu.select(display.retired_surface_sequence(frame.index), [&] {
+                live::output_scoped_flip(*engine, display, handle, frame.index, output, false,
+                                         [](auto&&...) { check(false); });
+            }));
+            std::ifstream ppm(dir / ("flip-" + std::to_string(6 + i) + ".ppm"), std::ios::binary);
+            images[i].assign(std::istreambuf_iterator<char>(ppm), {});
+            check(images[i].size() == 11 + 8 * 8 * 3);
+            check(images[i].substr(11, 3) == std::string({char(pixel[2]), char(pixel[1]), char(pixel[0])}));
+        }
+        check(menu.complete() && menu.deliveries == 4 && menu.fresh_surfaces == 3);
+        std::ostringstream events;
+        menu.print_input(events);
+        return std::pair{images, events.str()};
+    };
+    check(std::filesystem::create_directory(root));
+    const auto continued = run_menu(video, pad, false);
+    check(continued == run_menu(restored, resumed_pad, true));
+    check(continued.first[0] != continued.first[1] && continued.first[1] != continued.first[2]);
+    unsetenv("PS5_SCOPED_READBACK_DIR");
+    std::filesystem::remove_all(root);
     // Construct a checksummed but invalid registration. Reject the count
     // before resizing the descriptor list or consuming any addresses.
     checkpoint::Archive{}.save(path, {}, [&](auto& ar) {

@@ -450,7 +450,9 @@ static int launch_live(int argc, char** argv, ps5::runtime::live_profile::Window
                 std::cerr << "usage: ps5_live IMAGE " << mode << " [--shader-library DIR [--shader-requests NEW_DIR [--shader-exporter DIR [--shader-store DIR]]]] [--stop-after-first-submission | --capture-command-root NEW_FILE | --skip-draw-flips N | --menu-probe-flips A,B,C] [--scoped-seconds 1..1800 (1..5400 with --menu-probe-flips)] [--guest-clock-divisor 1..32 (no checkpoints above 1)] [--native-arm64] [--validate-runtime] [--extended-mappings | --large-mappings (8 GiB, no checkpoints)] [--capture-submission FILE | --gpu-capture-dir NEW_DIR] "
                              "[--checkpoint-observe-from COUNT] [--native-checkpoint (--auto only, window requires load-only) "
                              "[--checkpoint-load FILE [--capture-next-submission NEW_FILE --step-events N]] [--checkpoint-save NEW_FILE (--checkpoint-after-init | "
-                             "--checkpoint-after-calls COUNT | --checkpoint-after-submission COUNT) [--stop-after-checkpoint]]]\n";
+                             "--checkpoint-after-calls COUNT | --checkpoint-after-submission COUNT) [--stop-after-checkpoint]]]\n"
+                             "Menu probes require three positive absolute flips A < B < C. With checkpoints use headless "
+                             "--auto --native-checkpoint --checkpoint-load FILE only, with A after the restored flip count.\n";
                 return 2;
             }
             if (options.native_checkpoint && !options.native_launch_allowed(automatic, window != nullptr))

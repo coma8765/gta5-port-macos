@@ -25,6 +25,12 @@ struct Checkpoints {
     const char* next_submission{};
     uint64_t step_events{};
 
+    bool valid_menu_probe() const {
+        if (!menu.enabled()) return true;
+        return !save && !observe && !capture && !gpu_directory && !until_submission &&
+               !skip_draw_flips && !next_submission && !step_events && !prepare_only &&
+               !stop_after_checkpoint && !save_triggers() && native_checkpoint == bool(load);
+    }
     bool valid_submission_step() const {
         if (!next_submission && !step_events) return true;
         return next_submission && step_events && load && native_checkpoint && !save && !observe &&
@@ -160,8 +166,8 @@ struct Checkpoints {
         if (!valid_seconds()) return false;
         if (skip_draw_flips && (menu.enabled() || until_submission || enabled() || capture ||
                                 gpu_directory || shader_library)) return false;
-        if (menu.enabled() && until_submission) return false;
-        if ((menu.enabled() || until_submission) && (enabled() || capture || gpu_directory)) return false;
+        if (!valid_menu_probe()) return false;
+        if (until_submission && (enabled() || capture || gpu_directory)) return false;
         // The archive does not cover the large direct-memory budget.
         if (large_mappings && (extended_mappings || enabled())) return false;
         // Native saves are one-shot, after a completed dispatcher iteration.
