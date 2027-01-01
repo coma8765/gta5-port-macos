@@ -312,10 +312,11 @@ struct AdjacentSetup {
     std::span<const Word> words;
     std::span<const Snapshot> memory;
     std::span<const Packet> packets;
-    std::set<Address> owners{};
+    IndexedDrawProof::Owners owners{};
     std::optional<size_t> wait_index{};
     std::map<Address, Word> reusable{};
-    bool drawn{};
+    Address mask{};
+    size_t draws{};
 
     void check_owner(const Packet& p) {
         const bool table = !p.pairs.empty();
@@ -325,7 +326,7 @@ struct AdjacentSetup {
         const auto it = std::ranges::find(memory, base, &Snapshot::address);
         if (!base || it == memory.end() || it->data.size() != bytes)
             throw Error{"unproven_setup_owner", p.offset};
-        if (!owners.insert(base).second) {
+        if (!owners.emplace(base, IndexedDrawProof::Owner::exclusive).second) {
             // A second setup can reread the same immutable table in the
             // same bank. Never reopen a timestamp, attachment or mask.
             auto previous = reusable.find(base);
@@ -364,8 +365,7 @@ struct AdjacentSetup {
     }
 
     bool launch(const SubmissionCapture& submission, const CommandEvent& draw) try {
-        // No forwarding of a modified display surface to a second draw.
-        if (drawn || !wait_index || !draw.is_reduced_draw()) return false;
+        if (draws == 2 || !wait_index || !draw.is_reduced_draw()) return false;
         const auto end = std::ranges::lower_bound(packets, draw.offset, {}, &Packet::offset);
         if (end == packets.end() || end->offset != draw.offset || end->opcode != 0x35) return false;
         const auto prefix = packets.first(end-packets.begin());
@@ -374,18 +374,23 @@ struct AdjacentSetup {
         IndexedDrawProof proof{submission, draw, memory, port, owners};
         proof.setup(prefix);
         proof.bindings();
-        const auto mask = proof.attachments(color);
+        const auto next_mask = proof.attachments(color, mask);
         // Both destinations have exact, disjoint snapshot owners. The
         // prefix check already excluded reserved writes and partial aliases.
-        for (auto base : {color, mask}) {
+        for (auto base : {color, next_mask}) {
             if (std::ranges::find(prior.resources, base, &Resource::address) != prior.resources.end())
                 return false;
         }
         owners = std::move(proof.used);
-        owners.insert(color);
-        for (const auto& p : prefix)
-            if (!p.pairs.empty()) reusable.emplace(p.address, p.opcode);
-        drawn = true;
+        if (!draws) {
+            owners.emplace(color, IndexedDrawProof::Owner::exclusive);
+            mask = next_mask;
+            for (const auto& p : prefix)
+                if (!p.pairs.empty()) reusable.emplace(p.address, p.opcode);
+        } else {
+            reusable.clear();
+        }
+        ++draws;
         return true;
     } catch (const Error&) {
         return false;

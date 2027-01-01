@@ -222,6 +222,88 @@ def indexed_history(run, start):
     # The second child can leave a different stage bound across retirement.
     attempt(child=[0xc0017600, 0x48, 1])
 
+    # Rebind the same programs and texture, with a different index buffer,
+    # base vertex, stream, metadata and both uniforms. The selected vertex
+    # interval now begins one stride into a four-record stream.
+    more = {**inputs, 0x8a004: raw(2, 0, 1), 0x8b028: bytes(120), 0x8c000: bytes(64),
+            0x8d010: raw(0x8b000, 40 << 16, 4, 0x5204), 0x8e000: inputs[0x87000],
+            0x8f000: bytes(16), 0x80300: raw(0x24a, 1)}
+    context = [0xc0039f00, 0x80000, 0, 0x80000000, len(cx)]
+    config = [0xc0036400, 0x80200, 0, 0x80000000, len(uc)]
+    offset = [0xc0036400, 0x80300, 0, 0x80000000, 1]
+    vs_users = vertex[:2] + [0x8c000] + vertex[3:6] + [0x8d000, 0, 0x8e000, 0]
+    ps_users = pixel[:-4] + [0x8f000] + pixel[-3:]
+    setup = index[:3] + [0x8a000] + index[4:]
+    updates = [context, table, config, vs_users, ps_users, offset,
+               setup[:2], setup[2:5], setup[5:7], setup[7:]]
+    prefix = sum(updates, [])
+    before_pixel = context + table + config + vs_users
+    second_at = end + len(prefix)
+    after = second_at + len(packet)
+
+    def second(words=prefix, data=more, draw=packet, want=None, **kwargs):
+        attempt(want or f'blocked\t{end+len(words)}\tunproven_launch_writes',
+                words + draw, data=data, **kwargs)
+
+    for i in range(len(updates)+1):
+        second(sum(updates[:i], []), draw=[], want='reduced\t1')
+    second(want='reduced\t2')
+    second(prefix[len(context):], want='reduced\t2')  # Retain the checked CX state.
+    second(draw=packet[:-1], want=f'blocked\t{second_at}\ttruncated_packet')
+    second(draw=packet * 2, want=f'blocked\t{after}\tunproven_launch_writes')
+    restore = [context[0], 0x80600, 0, context[3], 1]
+    restored = {**more, 0x80600: raw(0xc, 0)}
+    second(data=restored, draw=packet + restore, want='reduced\t2')
+    second(data=restored, draw=packet + restore + [0xc0022000, 0x1100, 0, 0],
+           want=f'blocked\t{after+len(restore)}\tunsupported_operation')
+    for i in range(1, len(updates)):
+        second(sum(updates[:i] + updates[i+1:], []))  # No stale setup from draw one.
+    # The missing final user word has the right value on draw one. A write
+    # after draw two cannot complete this draw's descriptor either.
+    partial = [ps_users[0] - (1 << 16)] + ps_users[1:-1]
+    second(before_pixel + partial + offset + setup, draw=packet + [0xc0017600, 0x1b, ps_users[-1]])
+    second(context + config + vs_users + ps_users + offset + setup, draw=packet + table)
+    second(prefix[:-1] + [0x441])
+    second(draw=[packet[0], 3, 6, 3, 0], want=f'blocked\t{second_at}\tinvalid_index_extent')
+    second(draw=packet[:-1] + [0x20])
+    for address in more.keys() - inputs.keys() - {0x80300}:
+        second(data={**more, address: more[address][:-1]})
+    for address, value in [(0x8a004, raw(0, 3, 1)), (0x8e000, bytes(16)),
+                           (0x8d010, raw(0x8b000, 40 << 16, 3, 0x5204)),
+                           (0x80300, raw(0x24a, 0xffffffff))]:
+        second(data={**more, address: value})
+    second(want='blocked\t0\tconflicting_mixed_history', shared={0x8f000: bytes([1])*16})
+
+    # A new SH table must resolve both whole registrations and decode the
+    # selected code again, even when draw one used a valid pixel program.
+    alternate = {**more, 0x91000: ps, 0x91100: header(0x91100, 0x91000, 8)}
+    for regs, valid in [({**sh, 8: 0x910}, True), ({**sh, 8: 0x920}, False),
+                        ({**sh, 9: 1}, False), ({k: v for k, v in sh.items() if k != 9}, False)]:
+        new_sh = [table[0], 0x80400, 0, table[3], len(regs)]
+        changed = context + new_sh + sum(updates[2:], [])
+        assets = {**alternate, 0x80400: raw(*(v for item in regs.items() for v in item))}
+        second(changed, assets, want='reduced\t2' if valid else None)
+        if valid:
+            second(changed, {**assets, 0x91000: ps[:40] + raw(0xf0200f10) + ps[44:]})
+            second(changed, {**assets, 0x91100: assets[0x91100][:-4] + raw(1)})
+
+    # A replacement mask with its own allocation is still a different
+    # destination. Neither previous plane is an input or a setup table.
+    for reg, value in [(0x31f, 0x1300), (0x31f, 0x1100), (0x318, 0x1200), (0x321, 0x1000),
+                       (0x398, 1), (0x201, 1), (0x8e, 0xff), (0x325, 1)]:
+        second(prefix + [context[0], 0x80500, 0, context[3], 1],
+               {**more, 0x80500: raw(reg, value), 0x130000: bytes(4096)})
+    for base in (0x110000, 0x120000):
+        second(draw=packet + [context[0], base, 0, context[3], len(inputs[base])//8],
+               want=f'blocked\t{after}\tunproven_setup_owner')
+        second(data={**more, 0x8d010: raw(base-40, 40 << 16, 4, 0x5204)})
+        second(before_pixel + ps_users[:2] + [base >> 8] + ps_users[3:] + offset + setup)
+    for base in (0x87000, 0x89000, 0x8e000, 0x23000):
+        second(before_pixel + ps_users[:-4] + [base] + ps_users[-3:] + offset + setup)
+    for base in (0x87000, 0x88000, 0x89000, 0x81000, 0x81100):
+        second([context[0], base, 0, context[3], len(inputs[base])//8] + prefix,
+               want=f'blocked\t{end}\tunproven_setup_owner')
+
 
 def fixtures(probe, tmp):
     def shader(name, body):

@@ -3,17 +3,24 @@
 #include "../../experiments/gpu/indexed_shader.hpp"
 #include "../../experiments/gpu/offline_display.hpp"
 #include "../../experiments/live/scoped_indexed_draw.hpp"
+#include <map>
 #include <set>
 
 namespace ps5::gpu::history {
 // The indexed display decoders prove the actual fetches and exports through
 // END. A program pair alone says nothing about stores or the mask plane.
 struct IndexedDrawProof {
+    // Only immutable program allocations and the sampled image can be
+    // shared, once per draw in exactly the same role. All other inputs,
+    // tables, timestamps and destinations stay reserved.
+    enum class Owner { exclusive, vertex_header, vertex_code, pixel_header, pixel_code, texture };
+    using Owners = std::map<Address, Owner>;
+
     const SubmissionCapture& submission; // Original registrations, without journal ranges.
     const CommandEvent& draw;
     std::span<const Snapshot> memory;
     const OfflineDisplay& port;
-    std::set<Address> used; // Starts with the setup tables and timestamp destinations.
+    Owners used;
     std::set<Word> fresh{};
 
     static void check(bool ok) {
@@ -22,9 +29,11 @@ struct IndexedDrawProof {
 
     // Every operand has its own complete owner. extend() already proved that
     // all snapshots are disjoint, including the journal's extra ranges.
-    auto claim(Address base, size_t bytes) {
+    auto claim(Address base, size_t bytes, Owner role = Owner::exclusive) {
         const auto it = std::ranges::find(memory, base, &Snapshot::address);
-        check(base && it != memory.end() && it->data.size() == bytes && used.insert(base).second);
+        check(base && it != memory.end() && it->data.size() == bytes);
+        const auto [owner, inserted] = used.emplace(base, role);
+        check(inserted || (role != Owner::exclusive && owner->second == role));
         for (size_t i = 0; i < port.addresses.size(); ++i)
             DisplayUse{port, port.start + Word(i)}.check_write(base, bytes, draw.offset);
         return it->data;
@@ -35,6 +44,14 @@ struct IndexedDrawProof {
     void setup(std::span<const Packet> packets) {
         bool instances = false, base = false, capacity = false;
         for (const auto& p : packets) {
+            if (p.opcode == 0x35) {
+                // CX may retain the waited attachment layout. Recheck its
+                // current values, but require new program pairs, user banks,
+                // topology and index setup after the preceding launch.
+                std::erase_if(fresh, [](Word reg) { return reg < 0xa000 || reg >= 0xa400; });
+                instances = base = capacity = false;
+                continue;
+            }
             if (p.opcode == 0x2f) instances = true;
             if (p.opcode == 0x26) base = true;
             if (p.opcode == 0x13) capacity = true;
@@ -73,8 +90,9 @@ struct IndexedDrawProof {
         const auto program = indexed::program(submission, {{reg, low}, {reg+1, high}}, primitive, draw.offset);
         check(program.entry == program.code.address && !(program.header.bytes.size() % 8) &&
               !(program.code.bytes.size() % 16) && program.code.bytes.size() <= 524288);
-        claim(program.header.address, program.header.bytes.size());
-        claim(program.entry, program.code.bytes.size());
+        claim(program.header.address, program.header.bytes.size(),
+              primitive ? Owner::vertex_header : Owner::pixel_header);
+        claim(program.entry, program.code.bytes.size(), primitive ? Owner::vertex_code : Owner::pixel_code);
         return indexed_words(program.instructions(), primitive ? "vertex" : "fragment");
     }
 
@@ -108,7 +126,7 @@ struct IndexedDrawProof {
         check(vertex.accepts_stream(attr.stream_id));
         check(indexed_unit_image(image) && get(0x2c14) == 0x92 && get(0x2c15) == 0xfff000 &&
               get(0x2c16) == 0x6500000 && !get(0x2c17));
-        claim(Address(image[0]) << 8, 256);
+        claim(Address(image[0]) << 8, 256, Owner::texture);
         const auto control = get(0x2c19);
         check(control >> 16 == 16 && get(0x2c1a) == 1 && get(0x2c1b) == 0x4dfac);
         const Address uniform = get(0x2c18) | (Address(control & 65535) << 32);
@@ -134,7 +152,7 @@ struct IndexedDrawProof {
     // The tiled display layout in scoped_indexed_draw.hpp uses FMASK at
     // the color base and an independent 4 KiB CMASK per 1024x512 region.
     // Reserve both full extents even for a scissored draw.
-    Address attachments(Address color) {
+    Address attachments(Address color, Address previous_mask) {
         auto c = [&](Word reg) { return get(0xa000+reg); };
         auto address = [&](Word lo, Word hi) {
             check(c(hi) <= 255);
@@ -158,7 +176,11 @@ struct IndexedDrawProof {
         const Address mask = address(0x31f,0x398);
         const size_t bytes = 4096ull * ((port.width+1023)/1024) * ((port.height+511)/512);
         check(!(mask % 4096));
-        claim(mask, bytes);
+        // The same wait fixes the color slot, dimensions and both extents.
+        // Continue writing the reserved planes without reading their old
+        // snapshots or making either available to another consumer.
+        if (previous_mask) check(mask == previous_mask);
+        else claim(mask, bytes);
         exclude_programs({mask, bytes});
         exclude_programs({color, port.allocation_size()});
         return mask;
