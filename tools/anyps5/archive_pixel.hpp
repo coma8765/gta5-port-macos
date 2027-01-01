@@ -577,6 +577,17 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         !pred.conditional[inputs.center+1]);
             inputs.interpolate(i,result,pred.guarded() ? 1+pred.regions.back().start : 0,require);
             break;
+        case O::ImageGetResinfo:
+            // The load binding proves only level zero. Check the reaching
+            // definition before VDATA can overwrite the level register.
+            require(!loop && !pred.narrowed());
+            inputs.get(i.source0.reg,require);
+            if (inputs.packed[i.source0.reg] != packed_zero)
+                inputs.unsupported(i,"unproven mip zero for image query");
+            inputs.image_dimensions(i,result,sm,[&](unsigned r, auto x) {
+                inputs.put(r,std::move(x),require);
+            },require);
+            break;
         case O::ImageLoad: case O::TbufferLoadFormatX:
         case O::BufferLoadDword: case O::BufferLoadDwordx2: case O::BufferLoadDwordx3:
         case O::BufferLoadDwordx4: case O::BufferLoadFormatX: case O::BufferLoadFormatXyzw: {

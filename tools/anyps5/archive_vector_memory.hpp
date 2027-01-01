@@ -96,6 +96,25 @@ struct VectorMemory : ReadQueue {
         }
     }
 
+    void image_dimensions(const ShaderRecompiler::RdnaInstruction& i, MetalStage& out,
+                          ScalarMemory& sm, auto put, auto require) {
+        using namespace ShaderRecompiler;
+        // Plain 2D GET_RESINFO, X/Y only. Use the samplerless load
+        // binding so resolve_image_load checks the actual single-level view.
+        require(i.family == RdnaInstructionFamily::MIMG && i.wordCount == 2 &&
+                i.imageDimension == RdnaImageDimension::Dim2D && i.imageAddressComponents == 1 &&
+                (i.rawWords[0] & ~0x300u) == 0xf0380008u && i.imageDmask &&
+                !(i.rawWords[1] >> 21) && i.destination.reg+i.dataDwordCount <= pending.size());
+        const auto image = "image" + texture(out,{sm.reference(i.source1.reg,8),{},false,true},require);
+        issue(require);
+        unsigned dst = i.destination.reg;
+        for (unsigned lane = 0; lane < 2; ++lane) {
+            if (!(i.imageDmask & (1u << lane))) continue;
+            put(dst,image + (lane ? ".get_height(0u)" : ".get_width(0u)"));
+            pending[dst++] = issued;
+        }
+    }
+
     void image_load(const ShaderRecompiler::RdnaInstruction& i, MetalStage& out,
                     std::string& body, ScalarMemory& sm, auto get, auto put, auto require,
                     const std::string& active = {}) {
