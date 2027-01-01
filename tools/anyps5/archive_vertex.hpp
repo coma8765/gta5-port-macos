@@ -307,7 +307,8 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     std::optional<Prefix> required_prefix;
     struct GuardedQuad {
         unsigned dst, slot, first_word, base;
-        std::optional<unsigned> literal_dst{};
+        std::optional<unsigned> literal_dst{}, inline_dst{};
+        unsigned literal_end{};
         bool waiting = true;
     };
     struct Guard {
@@ -477,8 +478,9 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         if (g.quad) {
             check(!g.quad->waiting);
             // A known skip never entered this arm. Otherwise the wave
-            // may have written the literal even for inactive lanes.
+            // may have written both scalars even for inactive lanes.
             if (g.quad->literal_dst) save(*g.quad->literal_dst,{});
+            if (g.quad->inline_dst) save(*g.quad->inline_dst,{});
             for (unsigned j = 0; j < 4; ++j) save(g.quad->dst+j,{});
         }
         if (g.reload) {
@@ -715,23 +717,36 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             auto& arm = guards.back();
             // EXECZ may bypass the entire arm. Only a retired, mandatory
             // descriptor can supply scalar words without a new request.
-            bool quad_literal = false;
+            bool quad_move = false;
             if (arm.inverted_save && arm.target && pc != arm.target) {
                 guarded_quad = i.op == SLoadDwordx4 && guards.size() == 1 && !arm.quad &&
                     !partition && !required_prefix && !pending && vm.issued == vm.retired;
                 if (arm.quad && i.op == SMovB32) {
                     auto& q = *arm.quad;
                     const unsigned dst = d.reg;
-                    check(q.waiting && !q.literal_dst && i.family == F::SOP1 &&
-                          i.wordCount == 2 && i.sourceCount == 1 && a.kind == K::LiteralConstant &&
+                    check(q.waiting && i.family == F::SOP1 && i.sourceCount == 1 &&
                           d.kind == K::ScalarRegister && dst < 106 &&
-                          i.rawWords[0] == (0xbe8003ffu | dst << 16) && i.rawWords[1] == a.value &&
                           (dst < q.dst || dst >= q.dst+4) && (dst & ~1u) != q.base &&
                           (dst & ~1u) != arm.restore && masks[dst & ~1u].condition.empty());
-                    q.literal_dst = dst;
-                    quad_literal = true;
+                    const unsigned mov = 0xbe800300u | dst << 16;
+                    if (!q.literal_dst) {
+                        check(i.wordCount == 2 && a.kind == K::LiteralConstant &&
+                              i.rawWords[0] == (mov | 0xffu) && i.rawWords[1] == a.value);
+                        q.literal_dst = dst;
+                        q.literal_end = pc + 8;
+                    } else {
+                        // Only the immediately following integer move can
+                        // define a second private word before retirement.
+                        const unsigned src = i.rawWords[0] & 0xffu;
+                        check(!q.inline_dst && pc == q.literal_end && dst != *q.literal_dst &&
+                              i.wordCount == 1 && i.rawWords[0] == (mov | src) &&
+                              a.kind == K::IntegerInlineConstant && src >= 128 && src <= 208 &&
+                              a.value == (src <= 192 ? src - 128u : 192u - src));
+                        q.inline_dst = dst;
+                    }
+                    quad_move = true;
                 }
-                check(guarded_quad || quad_literal || (arm.quad && i.op == SWaitcnt) ||
+                check(guarded_quad || quad_move || (arm.quad && i.op == SWaitcnt) ||
                       ((i.family == F::VOP1 || i.family == F::VOP2 || i.family == F::VOP3) &&
                        d.kind == K::VectorRegister));
             }
@@ -832,7 +847,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 if (i.op == SWaitcnt)
                     check(arm.quad->waiting && i.wordCount == 1 &&
                           (i.rawWords[0] == 0xbf8cc07fu || i.rawWords[0] == 0xbf8c0070u));
-                else check(quad_literal || pc == arm.target || (d.kind == K::VectorRegister &&
+                else check(quad_move || pc == arm.target || (d.kind == K::VectorRegister &&
                     (i.op == VMovB32 || i.op == VMulF32 || i.op == VMacF32 || mad)));
             }
             guarded_quad |= i.op == SBufferLoadDwordx4 && !scalar_arm && guards.size() == 1 &&
@@ -925,7 +940,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 arm.word = VertexSccWord::prove(program,i,arm.target,sm,stage.reads,unconditional_reads);
             const bool private_word = arm.word &&
                 (i.op == SBufferLoadDword || pc == arm.word->wait_pc+4);
-            check(private_word || field_group || guarded_quad || quad_literal || guarded_reload || local_save || local_product || local_increment ||
+            check(private_word || field_group || guarded_quad || quad_move || guarded_reload || local_save || local_product || local_increment ||
                   (i.op == SBranch && arm.alternate_end) ||
                   nested_raw || nested_wait || nested_field || nested_table ||
                   pair_compare || private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||

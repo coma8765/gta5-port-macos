@@ -4893,6 +4893,81 @@ int main() try {
         second_literal[21] += 2;
         second_literal.insert(second_literal.begin()+26,{literal2,0});
         reject_at(second_literal,26);
+        // Seed both words before EXECZ. Observe each independently in v5
+        // after the wait, or after the restore for a proven bypass.
+        constexpr Word inline3 = 0xbe830380, use3 = use2 + 1;
+        auto two_moves = guarded({prior,at,wait,0xbe820385,0xbe830387,lane3,copy_mask,invert,
+                                  execz | 7,reload,at,literal2,bits,inline3,wait,use3,restore});
+        for (auto [src,value] : std::initializer_list<std::pair<Word,Word>>{
+                {128,0},{129,1},{192,64},{193,0xffffffffu},{208,0xfffffff0u}}) {
+            for (Word consumer : {use2,use3}) {
+                auto code = two_moves;
+                code[27] = 0xbe830300 | src;
+                code[29] = consumer;
+                const auto expected = std::to_string(consumer == use2 ? bits : value) + "u;";
+                const auto mixed = decode(code);
+                if (mixed.reads.size() != 1 || !mixed.source.contains("uint r4 = " + expected) ||
+                    !mixed.source.contains("(!(3u == id)) ? r4 : id;"))
+                    throw std::runtime_error("wrong private scalar on mixed lanes");
+                code[19] = empty;
+                code[20] = select_exec;
+                const auto all_lanes = translate(code);
+                if (!all_lanes.contains("uint r4 = " + expected) ||
+                    !all_lanes.contains("(true) ? r4 : id;"))
+                    throw std::runtime_error("wrong private scalar on full EXEC");
+                code[19] = full;
+                code.insert(code.begin()+31,consumer);
+                const auto skipped = translate(code);
+                if (!skipped.contains(consumer == use2 ? "uint r0 = 5u;" : "uint r0 = 7u;"))
+                    throw std::runtime_error("bypassed move killed prior scalar");
+            }
+        }
+        auto conflict = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(two_moves);
+        for (auto& op : conflict.instructions)
+            if (op.rawWords[0] == inline3) op.source0.value = 1;
+        try {
+            (void)archive_graphics::vertex_msl(conflict);
+            throw std::runtime_error("accepted conflicting inline value");
+        } catch (const std::runtime_error& e) {
+            if (!std::string_view(e.what()).contains("at byte 108 ")) throw;
+        }
+        for (Word j = 0; j < 4; ++j) {
+            auto retired = two_moves;
+            retired[29] = use+j;
+            const auto result = decode(retired);
+            if (result.reads.size() != 1 || result.reads[0].offset != 32 ||
+                !result.source.contains("uint r4 = r" + std::to_string(j) + ";"))
+                throw std::runtime_error("scalar moves changed descriptor retirement");
+        }
+        for (Word dst : {2u,4u,5u,6u,7u,8u,9u,20u,21u,24u,25u,106u,107u}) {
+            auto bad = two_moves;
+            bad[27] = 0xbe800380 | (dst << 16);
+            reject_at(bad,27);
+        }
+        for (Word source : {2u,3u,4u,8u,240u}) {
+            auto bad = two_moves;
+            bad[27] = 0xbe830300 | source;
+            reject_at(bad,27);
+        }
+        for (Word consumer : {use2,use3,use,use+1,use+2,use+3}) {
+            auto escape = two_moves;
+            escape.insert(escape.begin()+31,consumer);
+            reject_at(escape,31);
+        }
+        for (Word extra : {set5,wait,inline3}) {
+            auto bad = two_moves;
+            bad[22]++;
+            bad.insert(bad.begin()+27,extra);
+            reject_at(bad,28);
+        }
+        for (Word bad_wait : {use,use+1,use+2,use+3,wait | 0x100}) {
+            auto bad = two_moves;
+            bad[28] = bad_wait;
+            reject_at(bad,28);
+        }
+        auto missing = two_moves;
+        missing[28] = set5;
+        reject_at(missing,30);
         auto active = replay;
         active[18] = empty;
         active[19] = select_exec;
