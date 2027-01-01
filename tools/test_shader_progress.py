@@ -11,7 +11,7 @@ import tempfile
 import zlib
 
 import shader_progress as progress
-from test_analyze_gpu_submission import scratch
+from test_analyze_gpu_submission import scratch as scratch_packets
 from test_analyze_shaders import raw, shader_header, snapshot
 from test_shader_1660 import mov, program, sop
 from test_shader_1663 import request
@@ -1209,7 +1209,7 @@ def fixtures(probe, tmp):
         independent = [0xc0002f00, 1, 0xc0017a00, 0x20000243, 0x400] + packet
         for event_id in (0x407, 0x410, 0x2e, 0x2c):
             independent += [0xc0004600, event_id]
-        return independent + scratch(0x3000 + 4 * (len(independent) + 1))
+        return independent + scratch_packets(0x3000 + 4 * (len(independent) + 1))
 
     independent = independent_draw(indexed)
     offset = independent_draw([0xc0012600, 0x9000, 0, 0xc0001300, 3, 0xc0033500, 3, 0, 3, 0])
