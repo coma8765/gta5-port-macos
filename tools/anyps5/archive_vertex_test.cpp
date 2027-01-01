@@ -2007,6 +2007,59 @@ void counter_loop() {
                 fails("stale_counter_program",[&]{ link.evaluate(altered); });
             }
         }
+        // Generated extent controls only. Keep an interior entry in the
+        // larger allocation and vary the header size independently.
+        for (Word extent : {1408u,3264u}) {
+            auto larger = capture;
+            auto& bytes = larger.resources[1].bytes;
+            if (extent == 3264) {
+                bytes.insert(bytes.begin(),256,0);
+                put(larger,0,39,0x201);
+                put(larger,4,1,0x201);
+                larger.resources[0].bytes.resize(400);
+                put(larger,0,16,400);
+            }
+            bytes.resize(extent);
+            put(larger,0,17,extent);
+            const auto linked = Link::bind(larger,packet);
+            const auto wave = linked.evaluate(larger);
+            if (wave.exec != 7 || wave.counter != 1 || wave.lanes[1].vgpr[64] != std::bit_cast<Word>(3.f))
+                throw std::runtime_error("wrong larger counter evaluation");
+            fails("missing_primitive_header",[&]{
+                fragment_resource::lookup(larger,fragment_resource::Binding{extent == 3264 ? 0x201u : 0x200u,0,packet},true);
+            });
+            auto reject = [&](std::string_view why, auto modify) {
+                auto bad = larger;
+                modify(bad);
+                fails(why,[&]{ Link::bind(bad,packet); });
+            };
+            reject("missing_primitive_header",[](auto& c){ c.resources.erase(c.resources.begin()); });
+            reject("missing_primitive_header",[&](auto& c){ put(c,0,22,1u<<16); });
+            reject("invalid_primitive_code",[](auto& c){ c.resources[1].bytes.resize(800); });
+            reject("invalid_primitive_code",[&](auto& c){ put(c,0,17,extent-4); });
+            reject("invalid_counter_registration",[](auto& c){ c.resources[0].bytes.pop_back(); });
+            reject("invalid_counter_registration",[&](auto& c){ put(c,0,8,0x30000+144); });
+            reject("invalid_counter_registration",[&](auto& c){ put(c,0,41,0x100); });
+            reject("invalid_counter_registration",[&](auto& c){ put(c,0,46,0xc8); });
+            reject("ambiguous_primitive_header",[&](auto& c){
+                auto duplicate = c.resources[0];
+                duplicate.address = 0x60000;
+                c.resources.push_back(duplicate);
+                put(c,9,2,0x60000+96);
+                put(c,9,8,0x60000+152);
+            });
+            reject("ambiguous_counter_resources",[&](auto& c){ put(c,0,46,0x8b); });
+            reject("mismatched_counter_resources",[&](auto& c){ put(c,4,5,flags^0x1000); });
+            auto stale = larger;
+            stale.resources[1].bytes.back() ^= 1;
+            fails("stale_counter_program",[&]{ linked.evaluate(stale); });
+            stale = larger;
+            mode(stale,flags^(1u<<21));
+            fails("stale_counter_program",[&]{ linked.evaluate(stale); });
+            stale = larger;
+            put(stale,8,257*12,std::bit_cast<Word>(4.f));
+            fails("stale_counter_draw",[&]{ linked.evaluate(stale); });
+        }
         const auto link = Link::bind(capture,packet);
         auto change = [&](std::string_view why, auto modify) {
             auto altered = capture;

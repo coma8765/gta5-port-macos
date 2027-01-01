@@ -2,6 +2,8 @@
 #include "archive_vertex.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "gpu/shader/fragment_resource.hpp"
+#include "gpu/buffer_view.hpp"
+#include "../../experiments/gpu/shader_preparation.hpp"
 
 namespace archive_graphics {
 // CPU only. Resolve the same automatic draw again on every evaluation.
@@ -41,6 +43,45 @@ private:
 
     VertexCounterLink(Program p, Request::Draw d) : program(std::move(p)), draw(std::move(d)) {}
 
+    // validate_capture has already excluded overlapping snapshots. Resolve
+    // one registration across both profiles before decoding any code.
+    static ps5::gpu::ShaderAllocation registration(const Capture& capture,
+                                                   ps5::gpu::fragment_resource::Binding binding) {
+        using namespace ps5::gpu;
+        namespace fr = fragment_resource;
+        using namespace program_detail;
+        const auto entry = binding.entry();
+        const Resource* header = nullptr;
+        Address base = 0, length = 0;
+        for (const auto& r : capture.resources) {
+            const auto size = r.bytes.size();
+            if (size < 96 || r.bytes[90] != uint8_t(fr::Stage::primitive) ||
+                read_field(r,0,4) != 0x34333231 || read_field(r,4,4) != 0x18) continue;
+            const auto code = read_field(r,16,8), bytes = read_field(r,68,4);
+            if (entry < code || entry-code >= bytes) continue;
+            if (header) throw Error{"ambiguous_primitive_header",binding.offset,entry};
+            if (bytes <= 800) {
+                if (!fr::match(r,binding,fr::Stage::primitive))
+                    throw Error{"missing_primitive_header",binding.offset,entry};
+            } else {
+                // ScopedShader permits backward nested relocations and an
+                // absent user section. Sections::indexed checks that layout
+                // only. No indexed fetch or vertex reuse is inferred here.
+                if (!r.address || r.address % 8 || size > 65536 || read_field(r,64,4) != size ||
+                    !code || code == r.address || code % 256 || bytes % 4 || bytes > max_submission_bytes ||
+                    !relocated_program(r,0xc8,binding.lo,binding.hi,Sections::indexed))
+                    throw Error{"invalid_counter_registration",binding.offset,entry};
+                check_resource_range(r.address,size);
+                check_resource_range(code,bytes);
+            }
+            header = &r;
+            base = code;
+            length = bytes;
+        }
+        if (!header) throw Error{"missing_primitive_header",binding.offset,entry};
+        return shader_allocation(capture,*header,base,length,entry,binding.offset,"invalid_primitive_code");
+    }
+
     template<class Consume>
     static auto resolve(const Capture& capture, size_t packet, const Program* prior, Consume consume) {
         using namespace ps5::gpu;
@@ -62,12 +103,8 @@ private:
         if ((stages & ~0x00400000u) != 0x02002000u)
             throw Error{"unsupported_counter_route",packet};
         const auto binding = fr::reduced_draw_binding(capture,*it,true);
-        const auto registered = fr::lookup(capture,binding,true);
-        // lookup requires exactly one profiled primitive registration,
-        // including its relocated sections, exact LO/HI and code extent.
-        const auto& header = *std::ranges::find_if(capture.resources,[&](const Resource& r) {
-            return fr::match(r,binding,fr::Stage::primitive).has_value();
-        });
+        const auto registered = registration(capture,binding);
+        const auto& header = registered.header;
         using program_detail::read_field;
         const auto table = read_field(header,32,8)-header.address;
         std::array<std::optional<Word>,2> resources;
@@ -82,7 +119,7 @@ private:
         }
         if (!resources[0] || !resources[1]) throw Error{"missing_counter_resources",packet};
         Program p{capture.origin,capture.queue_id,capture.sequence,capture.submit_pc,capture.commands.address,
-                  packet,stages,*resources[0],*resources[1],header,registered.resource,{}};
+                  packet,stages,*resources[0],*resources[1],header,registered.code,{}};
         const unsigned count = ((p.rsrc2 >> 1) & 31) | ((p.rsrc2 >> 22) & 32);
         if (!count || count > 32 || (p.rsrc2 >> 28)) throw Error{"invalid_counter_users",packet};
         for (unsigned j = 0; j < count; ++j) p.users.push_back(it->require(0x2c8c+j));
