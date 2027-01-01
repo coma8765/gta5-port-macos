@@ -1547,9 +1547,11 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 const auto& r = stage.reads[reload.payload.value_or(reload.descriptor)];
                 const auto active = "(" + guards.front().mask.condition + ") && (" +
                                     guards.back().mask.condition + ")";
-                for (unsigned j = 0; j < r.bytes/4; ++j)
+                // A wider backing read still retires only the two VCC words.
+                const unsigned count = reload.payload ? 2 : 4;
+                for (unsigned j = 0; j < count; ++j)
                     save((reload.payload ? 106 : reload.dst)+j,emit(active + " ? b" +
-                         std::to_string(r.slot) + "[" + std::to_string(j) + "] : 0u"));
+                         std::to_string(r.slot) + "[" + std::to_string(reload.payload_word+j) + "] : 0u"));
                 reload.waiting = false;
                 break;
             }

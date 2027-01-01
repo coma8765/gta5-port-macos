@@ -163,11 +163,12 @@ struct VertexVccArms {
     }
 };
 
-// A varying EXECZ can skip both reads. Borrow only exact, unconditional
+// A varying EXECZ can skip both reads. Borrow only existing unconditional
 // bindings, and never publish the temporary descriptor to ScalarMemory.
 struct VertexVccReload {
     unsigned pc, dst, descriptor;
     std::optional<unsigned> payload{};
+    unsigned payload_word{};
     bool waiting = true;
 
     static VertexVccReload begin(const ShaderRecompiler::RdnaProgram& program,
@@ -212,12 +213,16 @@ struct VertexVccReload {
                 (i.rawWords[1] & 0xfff00003u) == 0xfa000000u);
         for (unsigned n : unconditional) {
             const auto& r = reads[n];
-            if (!r.raw && r.parent == int(descriptor) && !r.parent_word && !r.soffset &&
-                r.offset == i.memoryOffset && r.bytes == 8) {
-                payload = n;
-                waiting = true;
-                return;
-            }
+            // An indirect slot starts at the prior read's byte offset. Neither
+            // the descriptor itself nor a disjoint read covers a buffer prefix.
+            if (r.raw || r.parent != int(descriptor) || r.parent_word || r.soffset ||
+                r.bytes < 8 || r.offset > i.memoryOffset) continue;
+            const unsigned delta = i.memoryOffset - r.offset;
+            if (delta > r.bytes-8 || (delta & 3)) continue;
+            payload = n;
+            payload_word = delta/4;
+            waiting = true;
+            return;
         }
         throw std::runtime_error("guarded VCC payload requires unconditional x2 coverage at byte " +
                                  std::to_string(i.programCounter));

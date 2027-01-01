@@ -116,7 +116,33 @@ class VertexNlt(unittest.TestCase):
         wrong[wrong.index(RESTORE)] += 2
         self.lower(wrong, 'SCbranchVccz|SCbranchExecz')
 
-    def check_join(self, stage):
+    def test_payload_subspan(self):
+        # Keep the same descriptor but vary the indirect slot's starting byte.
+        # Only the two requested words may be read, even at the upper boundary.
+        for opcode, first in [(0xf4281018, 0), (0xf4281018, 2),
+                              (0xf42c1018, 3), (0xf4301018, 14)]:
+            prior = PRIOR[:3] + [opcode, PAIR[1] - 4*first, LOAD_WAIT]
+            stage = self.lower(prior + paired(RAW + PAIR, replacements=(0x7e0a026a, 0x7e0a026b)))
+            self.assertEqual(stage.count('[[buffer('), self.lower(prior + paired()).count('[[buffer('))
+            self.assertEqual(re.findall(r'\? b0\[(\d+)\]', stage), [str(first), str(first+1)] * 2)
+            self.check_join(stage, first)
+
+    def test_uncovered_payload(self):
+        # A four-byte overlap at either end, a disjoint later range, and a
+        # descriptor without payload coverage must all fail at the pair.
+        for delta in (-16, -12, 4, 8, 64):
+            prior = PRIOR[:3] + [0xf4281018, PAIR[1]+delta, LOAD_WAIT]
+            self.lower(prior + paired(RAW + PAIR), 'SBufferLoadDwordx2')
+        # A different table entry supplies the right byte offsets.
+        other = [0xf4080e12, PRIOR[1]+16, LOAD_WAIT, 0xf428101c, PAIR[1], LOAD_WAIT]
+        self.lower(PRIOR[:3] + other + paired(RAW + PAIR), 'SBufferLoadDwordx2')
+        # A later matching access behind another EXECZ can also be skipped.
+        self.lower(PRIOR[:3] + paired(RAW + PAIR) + paired(RAW + PAIR), 'SBufferLoadDwordx2')
+        wide = PRIOR[:3] + [0xf4281018, PAIR[1]-8, LOAD_WAIT]
+        self.lower(wide + paired(RAW + PAIR[:-1]), 'VMovB32')
+        self.lower(wide + paired(RAW + PAIR, suffix=[0x7e0a026b]), 'VMovB32')
+
+    def check_join(self, stage, first=0):
         helper = re.search(r'inline uint rdna_order.*?inline bool rdna_compare.*?\n}', stage, re.S)
         body = re.search(r'    const uint2 shape0.*?return float4\(as_type<float>\((\w+)\)', stage, re.S)
         code = """#include <bit>
@@ -126,7 +152,10 @@ template<class T> constexpr T as_type(uint x) { return std::bit_cast<T>(x); }
 """ + helper[0].replace('inline ', 'constexpr ') + """
 constexpr uint run(uint gate, uint value) {
     uint b1[]{gate}, b2[]{gate}, data0[]{0, value}, inst = 42;
-    uint descriptor[4]{}, payload[]{42, 1};
+    uint descriptor[4]{}, payload[16]{};
+    constexpr uint first = """ + str(first) + """;
+    payload[first] = 42;
+    payload[first+1] = 1;
     // Constant evaluation rejects even one dereference on a skipped lane.
     bool skip = as_type<float>(value) < 0;
     auto b28 = skip ? nullptr : descriptor;
