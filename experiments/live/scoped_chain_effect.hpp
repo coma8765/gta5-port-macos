@@ -3,6 +3,7 @@
 #include "scoped_chain_raster.hpp"
 #include "scoped_sample_pixel.hpp"
 #include "scoped_bc3_sample.hpp"
+#include "scoped_vertex_reads.hpp"
 #include <vector>
 
 namespace ps5::runtime::live_profile {
@@ -48,9 +49,13 @@ inline void stage_chain_alpha(const std::map<uint32_t,uint32_t>& cx,
     std::vector<scoped_detail::ScopedEffectVertex> vertices(r.vertex_count);
     std::vector<scoped_detail::ColorAdjustment> adjustments(adjusted ? r.vertex_count : 0);
     const auto parameter = sampled ? scoped_detail::EffectParameter::uv : scoped_detail::EffectParameter::rgba;
-    for (uint32_t i=0; i<r.vertex_count; ++i)
-        vertices[i] = scoped_detail::run_effect_lane(vs,user,i%3,input,draw.ids[i],parameter,
-            adjusted ? &adjustments[i] : nullptr);
+    {
+        scoped_detail::VertexReads reads;
+        auto fetch = [&](uint64_t at,size_t bytes) { return reads.read(at,bytes,input); };
+        for (uint32_t i=0; i<r.vertex_count; ++i)
+            vertices[i] = scoped_detail::run_effect_lane(vs,user,i%3,fetch,draw.ids[i],parameter,
+                adjusted ? &adjustments[i] : nullptr);
+    }
     auto shape = [&](uint32_t i) {
         return ScopedChainTriangle{{vertices[i].position,vertices[i+1].position,vertices[i+2].position},
                                    0,draw.scissor,{r.x,r.y,r.width,r.height}};
