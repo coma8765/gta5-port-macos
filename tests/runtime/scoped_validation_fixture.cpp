@@ -320,7 +320,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const bool continuation = reject || (graphics && iterations == 2);
     const auto finish = continuation ? import(11, "onNY9Byn-W8", true) : 0;
     const bool core = mode == "core";
-    const auto once = core ? import(5, "DiGVep5yB5w") : 0;
+    const bool once_targets = mode == "once-targets";
+    const auto once = core || once_targets ? import(5, "DiGVep5yB5w") : 0;
     const auto exception = core ? import(6, "cfAXurvfl5o") : 0;
     const auto retain = core ? import(7, "PsrRUg671K0") : 0;
     const auto drop = core ? import(8, "MQFPAqQPt1s") : 0;
@@ -331,7 +332,8 @@ Elf app(uint32_t iterations, std::string_view mode) {
     const auto divide = core ? import(13, "802pFCwC9w0") : 0;
     const bool platform = mode == "platform", offline = mode == "offline", dialogs = mode == "dialogs";
     const bool network = mode == "net-plugin", pathless = mode == "pathless-offline";
-    auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u : archive || clock || tls ? 6u : recycle ? 5u : 4u;
+    auto slots = core ? 13u : continuation ? 11u : graphics ? 10u : plugins ? 7u :
+                 archive || clock || tls ? 6u : recycle || once_targets ? 5u : 4u;
     std::array<uint64_t, 6> auxiliary{};
     if (multi) {
         slots = 8;
@@ -1044,6 +1046,41 @@ Elf app(uint32_t iterations, std::string_view mode) {
         }
         return elf;
     }
+    if (once_targets) {
+        // Register the first RX body as an exit hook too. Registration must
+        // not run it or authorize a synchronous call under the once ABI.
+        constexpr uint64_t flag = 0x4100, log = flag + 4, first = 0x1800;
+        emit({0x48,0x8d,0x3d}); displacement(first);
+        call(on_exit);
+        emit({0x41,0xbc,3,0,0,0}); // three requests at one site
+        const auto repeat = pc;
+        emit({0x48,0x8d,0x3d}); displacement(flag);
+        emit({0x48,0x8d,0x35}); displacement(first);
+        emit({0x48,0x8d,0x15}); displacement(log);
+        // Select the retry body from the first callback's guest write.
+        emit({0x8b,0x02, 0x83,0xe0,1, 0xc1,0xe0,6, 0x48,0x01,0xc6});
+        call(once);
+        emit({0x3b,0x05}); displacement(flag); // result agrees with publication
+        emit({0x74,1,0xcc, 0x41,0xff,0xcc, 0x0f,0x85}); displacement(repeat);
+        emit({0x8b,0x3d}); displacement(flag);
+        emit({0x8b,0x35}); displacement(log);
+        call(missing);
+        for (uint8_t success : {0, 1}) {
+            pc = first + success * 64;
+            emit({0x48,0x09,0xd7, 0x74,1,0xcc}); // both outer arguments null
+            emit({0xc1,0x26,4, 0x83,0x0e,uint8_t(success+1)}); // append 1 or 2
+            // The fifth completed service lands inside the failed attempt.
+            // atexit(nullptr) must not register anything.
+            if (!success) {
+                emit({0x56}); // align the stack
+                call(on_exit);
+                emit({0x5e});
+            }
+            emit({0xb8,success,0,0,0, 0xc3});
+        }
+        return elf;
+    }
+
     if (core) {
         constexpr uint64_t flag = 0x4100, count = 0x4104, callback = 0x1800;
         emit({0xe9}); displacement(0x1500);
@@ -1637,7 +1674,8 @@ int main(int argc, char** argv) try {
         mode != "sort-hit" && mode != "sort-miss" && mode != "sort-mixed" &&
         mode != "sort-proof" && mode != "sort-native" && mode != "sort-effects" && mode != "search-proof" && mode != "search-effects" &&
         mode != "search-guards" && mode != "search" && mode != "search-tail" && mode != "kernel-clock" &&
-        mode != "core" && mode != "platform" && mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
+        mode != "core" && mode != "once-targets" && mode != "platform" &&
+        mode != "offline" && mode != "pathless-offline" && mode != "dialogs" && mode != "net-plugin" && mode != "clock" && mode != "timeout" && mode != "agc-multi" && mode != "graphics" && mode != "graphics-reject" && mode != "slices" && mode != "static" && mode != "fallback") return 2;
     uint32_t iterations{};
     std::string_view n = argv[2];
     const auto end = n.data() + n.size();
