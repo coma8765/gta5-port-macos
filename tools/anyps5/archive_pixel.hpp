@@ -725,7 +725,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     skip_until = pc+8;
                     break;
                 }
-                const auto rejected = pred.mask(i.source1,require);
+                auto rejected = pred.mask(i.source1,require);
                 if (coverage.scalar_filter) {
                     // SCbranchVccz already proved a uniform vote. Its snapshot
                     // survives the later VCC write. Bypassing leaves EXEC intact.
@@ -735,6 +735,18 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     pred.scc.clear();
                     skip_until = pc+8; // join both paths at the actual restore
                     break;
+                }
+                // A scalar VCC definition shared by every invocation can
+                // decide the first terminal WQM filter before any table
+                // reads are issued. bind() rechecks the defining read first.
+                if (wqm && !loop && !outer && !coverage.second_quad_filter &&
+                    !coverage.immediate_restore && !pending && inputs.issued == inputs.retired &&
+                    choices.waiting.empty() && !result.specialized() && comparison &&
+                    i.source1.kind == K::VccLo && rejected.uniform && rejected.bit == comparison->bit &&
+                    (coverage.bound_sample_pc = coverage.first_sample(program,pc+12)) != 0) {
+                    const bool discard = comparison->source.specialize_compare_f32(
+                        comparison->op,comparison->reg,result.reads,request.users,request.memory);
+                    rejected.bit = discard ? "true" : "false";
                 }
                 const auto survives = "!(" + rejected.bit + ")";
                 if (wqm && !loop && !outer) coverage.filter_wave(rejected);

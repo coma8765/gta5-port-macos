@@ -40,6 +40,23 @@ struct PixelCoverage {
     std::string keep;
     bool restored{}, arm_filter{}, scalar_filter{}, second_quad_filter{};
     bool guarded_compare{};
+    unsigned bound_sample_pc{};
+
+    // Limit scalar specialization to straight-line setup of an implicit
+    // sample. The live path still validates every instruction and wait.
+    unsigned first_sample(const ShaderRecompiler::RdnaProgram& program, unsigned start) const {
+        using O = ShaderRecompiler::RdnaOpcode;
+        for (const auto& op : program.instructions) {
+            if (op.programCounter < start) continue;
+            if (op.programCounter >= empty) break;
+            if (op.op == O::ImageSample && op.imageDimension == ShaderRecompiler::RdnaImageDimension::Dim2D)
+                return op.programCounter;
+            if (op.op != O::SLoadDwordx8 && op.op != O::SLoadDwordx4 && op.op != O::SWaitcnt &&
+                op.op != O::VInterpP1F32 && op.op != O::VInterpP2F32) break;
+        }
+        return 0;
+    }
+
     using Activity = PixelPredicates::Activity;
     Activity wave = Activity::unresolved;
 
@@ -203,9 +220,12 @@ struct PixelCoverage {
         if (!empty) return check_coordinates(i,wqm && !pred.guarded(),require);
         if (immediate_restore && !restored) require(i.programCounter == immediate_restore);
         // A discarded wave might have skipped every resource access.
-        if (i.family == F::SMEM && (restored || !(second_quad_filter &&
-            (wave == Activity::active || (verified_draw && wave == Activity::unresolved)) &&
-            wqm && pred.saved == pair && !pred.guarded() && i.op == O::SBufferLoadDword)))
+        const bool table = i.programCounter < bound_sample_pc && wave == Activity::active &&
+            (i.op == O::SLoadDwordx8 || i.op == O::SLoadDwordx4);
+        const bool scalar = second_quad_filter && i.op == O::SBufferLoadDword &&
+            (wave == Activity::active || (verified_draw && wave == Activity::unresolved));
+        if (i.family == F::SMEM && (restored || !wqm || pred.saved != pair || pred.guarded() ||
+                                    !(table || scalar)))
             throw std::runtime_error("unproven pixel scalar read path at byte " +
                                      std::to_string(i.programCounter));
         if (restored) {
