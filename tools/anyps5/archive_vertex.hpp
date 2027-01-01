@@ -310,7 +310,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
     std::optional<Prefix> required_prefix;
     struct GuardedQuad {
         unsigned dst, slot, first_word, base;
-        std::optional<unsigned> literal_dst{}, inline_dst{};
+        std::optional<unsigned> literal_dst{}, inline_dst{}, movk_dst{};
         unsigned literal_end{};
         bool waiting = true;
     };
@@ -483,9 +483,10 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         if (g.quad) {
             check(!g.quad->waiting);
             // A known skip never entered this arm. Otherwise the wave
-            // may have written both scalars even for inactive lanes.
+            // may have written private scalars even for inactive lanes.
             if (g.quad->literal_dst) save(*g.quad->literal_dst,{});
             if (g.quad->inline_dst) save(*g.quad->inline_dst,{});
+            if (g.quad->movk_dst) save(*g.quad->movk_dst,{});
             for (unsigned j = 0; j < 4; ++j) save(g.quad->dst+j,{});
         }
         if (g.reload) {
@@ -734,16 +735,28 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             if (arm.inverted_save && arm.target && pc != arm.target) {
                 guarded_quad = i.op == SLoadDwordx4 && guards.size() == 1 && !arm.quad &&
                     !partition && !required_prefix && !pending && vm.issued == vm.retired;
-                if (arm.quad && i.op == SMovB32) {
+                if (arm.quad && (i.op == SMovB32 || i.op == SMovkI32)) {
                     auto& q = *arm.quad;
                     const unsigned dst = d.reg;
-                    check(q.waiting && i.family == F::SOP1 && i.sourceCount == 1 &&
+                    check(q.waiting && i.sourceCount == 1 &&
                           d.kind == K::ScalarRegister && dst < 106 &&
                           (dst < q.dst || dst >= q.dst+4) && (dst & ~1u) != q.base &&
                           (dst & ~1u) != arm.restore && masks[dst & ~1u].condition.empty());
                     const unsigned mov = 0xbe800300u | dst << 16;
-                    if (!q.literal_dst) {
-                        check(i.wordCount == 2 && a.kind == K::LiteralConstant &&
+                    if (i.op == SMovkI32) {
+                        // Only a third, adjacent private definition. Check both
+                        // decoded forms of the signed immediate before saving it.
+                        const unsigned imm = i.rawWords[0] & 0xffffu;
+                        const int value = static_cast<int>(imm ^ 0x8000u) - 0x8000;
+                        check(q.inline_dst && !q.movk_dst && pc == q.literal_end + 4 &&
+                              dst != *q.literal_dst && dst != *q.inline_dst &&
+                              i.family == F::SOPK && i.opcodeId == 0 && i.wordCount == 1 &&
+                              i.rawWords[0] == (0xb0000000u | dst << 16 | imm) &&
+                              a.kind == K::IntegerInlineConstant && a.signedVal == value &&
+                              a.value == static_cast<unsigned>(value));
+                        q.movk_dst = dst;
+                    } else if (!q.literal_dst) {
+                        check(i.family == F::SOP1 && i.wordCount == 2 && a.kind == K::LiteralConstant &&
                               i.rawWords[0] == (mov | 0xffu) && i.rawWords[1] == a.value);
                         q.literal_dst = dst;
                         q.literal_end = pc + 8;
@@ -752,7 +765,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                         // define a second private word before retirement.
                         const unsigned src = i.rawWords[0] & 0xffu;
                         check(!q.inline_dst && pc == q.literal_end && dst != *q.literal_dst &&
-                              i.wordCount == 1 && i.rawWords[0] == (mov | src) &&
+                              i.family == F::SOP1 && i.wordCount == 1 && i.rawWords[0] == (mov | src) &&
                               a.kind == K::IntegerInlineConstant && src >= 128 && src <= 208 &&
                               a.value == (src <= 192 ? src - 128u : 192u - src));
                         q.inline_dst = dst;

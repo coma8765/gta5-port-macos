@@ -4968,6 +4968,88 @@ int main() try {
         auto missing = two_moves;
         missing[28] = set5;
         reject_at(missing,30);
+        // Seed s10 before the branch. The third move may replace it only
+        // inside the arm, independently of the preceding s2 and s3 writes.
+        constexpr Word movk = 0xb00a0000, use10 = 0x7e0a020a;
+        auto three = guarded({prior,at,wait,0xbe820385,0xbe830387,0xbe8a0389,
+                              lane3,copy_mask,invert,execz | 8,reload,at,literal2,bits,
+                              inline3,movk,wait,use10,restore});
+        for (auto [imm,value] : std::initializer_list<std::pair<Word,Word>>{
+                {0,0},{1,1},{0x7fff,32767},{0x8000,0xffff8000u},{0xffff,0xffffffffu}}) {
+            for (Word consumer : {use2,use3,use10}) {
+                auto code = three;
+                code[29] |= imm;
+                code[31] = consumer;
+                const Word written = consumer == use2 ? bits : consumer == use3 ? 0 : value;
+                const auto expected = "uint r4 = " + std::to_string(written) + "u;";
+                const auto mixed = decode(code);
+                if (mixed.reads.size() != 1 || !mixed.source.contains(expected) ||
+                    !mixed.source.contains("(!(3u == id)) ? r4 : id;"))
+                    throw std::runtime_error("wrong mixed EXEC scalar after movk");
+                code[20] = empty;
+                code[21] = select_exec;
+                const auto active = translate(code);
+                if (!active.contains(expected) || !active.contains("(true) ? r4 : id;"))
+                    throw std::runtime_error("wrong full EXEC scalar after movk");
+                code[20] = full;
+                code.insert(code.begin()+33,consumer);
+                const Word old = consumer == use2 ? 5 : consumer == use3 ? 7 : 9;
+                if (!translate(code).contains("uint r0 = " + std::to_string(old) + "u;"))
+                    throw std::runtime_error("skipped movk sequence changed scalar state");
+            }
+        }
+        for (unsigned change = 0; change < 7; ++change) {
+            auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(three);
+            for (auto& op : program.instructions) {
+                if (op.rawWords[0] != movk) continue;
+                switch (change) {
+                case 0: op.source0.value = 1; break;
+                case 1: op.source0.signedVal = -1; break;
+                case 2: op.rawWords[0] ^= 1u << 23; break;
+                case 3: op.destination.reg = 11; break;
+                case 4: op.wordCount = 2; break;
+                case 5: op.sourceCount = 0; break;
+                case 6: op.opcodeId = 1; break;
+                }
+            }
+            try {
+                (void)archive_graphics::vertex_msl(program);
+                throw std::runtime_error("accepted conflicting movk decode");
+            } catch (const std::runtime_error& e) {
+                if (!std::string_view(e.what()).contains("at byte 116 ")) throw;
+            }
+        }
+        for (Word dst : {2u,3u,4u,5u,6u,7u,8u,9u,20u,21u,24u,25u,106u,107u}) {
+            auto bad = three;
+            bad[29] = 0xb0000000 | (dst << 16);
+            reject_at(bad,29);
+        }
+        for (Word consumer : {use2,use3,use10,use,use+1,use+2,use+3}) {
+            auto escape = three;
+            escape.insert(escape.begin()+33,consumer);
+            reject_at(escape,33);
+        }
+        for (Word extra : {set5,wait,movk}) {
+            auto bad = three;
+            bad[23]++;
+            bad.insert(bad.begin()+29,extra);
+            reject_at(bad,30);
+        }
+        for (unsigned index : {26u,28u}) {
+            auto bad = three;
+            bad[index] = movk;
+            if (index == 26) bad[27] = set5;
+            reject_at(bad,index);
+        }
+        for (Word early : {use,use+1,use+2,use+3,wait | 0x100}) {
+            auto bad = three;
+            bad[30] = early;
+            reject_at(bad,30);
+        }
+        auto movk_no_wait = three;
+        movk_no_wait[30] = set5;
+        reject_at(movk_no_wait,32);
+        reject(three,32,2);
         auto active = replay;
         active[18] = empty;
         active[19] = select_exec;
