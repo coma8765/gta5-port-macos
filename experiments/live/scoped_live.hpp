@@ -37,6 +37,7 @@ struct Checkpoints {
     uint64_t step_events{};
 
     bool valid_menu_probe() const {
+        if (!menu.valid_schedule()) return false;
         if (!menu.enabled()) return true;
         return !save && !observe && !capture && !gpu_directory && !until_submission &&
                !skip_draw_flips && !next_submission && !step_events && !prepare_only &&
@@ -143,6 +144,8 @@ struct Checkpoints {
             else if (flag == "--shader-store" && !shader_store && !arg.starts_with("--")) shader_store = argv[i];
             else if (flag == "--menu-probe-flips") {
                 if (!menu.parse(arg)) return false;
+            } else if (flag == "--menu-probe-buttons") {
+                if (!menu.parse_buttons(arg)) return false;
             } else if (flag == "--checkpoint-save" && !save) save = argv[i];
             else if (flag == "--checkpoint-dir" && !rolling_dir && !arg.starts_with("--")) rolling_dir = argv[i];
             else if (flag == "--checkpoint-load" && !load) load = argv[i];

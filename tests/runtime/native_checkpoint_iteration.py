@@ -29,13 +29,15 @@ def main(source, build, placement):
                 'worker_calls', 'graphics_submission', 'mapped_bytes', 'command_words',
                 'shader_calls', 'agc_version')
 
-        def launch(mode, *, probe=False, reverse=False, reason='unresolved_call'):
+        def launch(mode, *, probe=False, reverse=False, custom=False, reason='unresolved_call'):
             args = {'warm': [], 'cold': [],
                     'save': ['--native-checkpoint', '--checkpoint-save', state,
                              *trigger],
                     'load': ['--native-checkpoint', '--checkpoint-load', state]}[mode]
             if probe:
                 menu = ['--menu-probe-flips', '1,2,3']
+                if custom:
+                    menu = ['--menu-probe-buttons', 'cross,down,up', '--menu-probe-flips', '1,2,3,4']
                 args = menu + args if reverse else args + menu
                 if reason == 'checkpoint_incompatible':
                     args += ['--scoped-seconds', '120']
@@ -84,8 +86,9 @@ def main(source, build, placement):
             stale.write_bytes(b'old')
             env['PS5_SCOPED_READBACK_DIR'] = str(directory)
             runs = []
-            for mode, reverse in [('cold', False), ('load', False), ('load', True)]:
-                record, stop, val = launch(mode, probe=True, reverse=reverse)
+            for mode, reverse, custom in [('cold', False, False), ('load', False, False), ('load', True, False),
+                                          ('cold', False, True), ('load', True, True)]:
+                record, stop, val = launch(mode, probe=True, reverse=reverse, custom=custom)
                 assert stop == evidence and val['current'] == full['current']
                 assert val['history'] == (suffix if mode == 'load' else full['history'])
                 if mode == 'load':

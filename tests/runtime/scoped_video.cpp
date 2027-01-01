@@ -773,9 +773,10 @@ int main() try {
 
     // Compare a continuation and a restore. Turn the actual guest PadData
     // into the next pixel so equal counts alone cannot satisfy the test.
-    auto run_menu = [&](live::ScopedVideo display, services::ScopedPad controller, bool resume) {
+    auto run_menu = [&](live::ScopedVideo display, services::ScopedPad controller, bool resume, bool custom) {
         live::MenuProbe menu;
-        check(menu.parse("6,7,8"));
+        if (custom) check(menu.parse_buttons("cross,down,up"));
+        check(menu.parse(custom ? "6,7,8,9" : "6,7,8") && menu.valid_schedule());
         menu.start(controller, resume ? display.retired_flips() : 0);
         if (resume) {
             try {
@@ -785,7 +786,8 @@ int main() try {
                 check(std::string_view(e.what()) == "menu_probe_stale_surface" && !menu.fresh_surfaces);
             }
         }
-        const auto dir = root / (resume ? "restore" : "cold");
+        auto dir = root / (resume ? "restore" : "cold");
+        if (custom) dir += "-custom";
         check(!setenv("PS5_SCOPED_READBACK_DIR", dir.c_str(), 1));
         live::ScopedReadback output;
         live::QueueCompletion queue{5};
@@ -798,12 +800,14 @@ int main() try {
             check(std::bit_cast<uint32_t>(data) == expected_buttons);
             return data;
         };
-        std::array<std::string, 3> images;
-        for (unsigned i = 0; i < 3; ++i) {
+        const std::vector<uint32_t> masks = custom ? std::vector<uint32_t>{0, 0x4000, 0x40, 0x10}
+                                                   : std::vector<uint32_t>{0, 0x40, 0x4000};
+        std::vector<std::string> images(masks.size());
+        for (unsigned i = 0; i < masks.size(); ++i) {
             constexpr std::string_view read = services::pad_read_nid, state = services::scoped_pad_nids[1];
-            const auto pixel = poll(i == 1 ? state : read, i == 1 ? 0x40 : i == 2 ? 0x4000 : 0);
+            const auto pixel = poll(i == 1 ? state : read, masks[i]);
             poll(i == 1 ? read : state, 0);
-            const Frame frame{uint32_t(handle), 2 + i, 0};
+            const Frame frame{uint32_t(handle), 2 + i % 3, 0};
             const auto at = display.validate_render_wait(*engine, mappings, handle, frame.index);
             const auto address = at + gpu::guest_surface_offset(gpu::rgba_tiles(at, 8, 8), 0, 0);
             store(address, UINT32_MAX); // The previous run cannot supply this pixel.
@@ -819,15 +823,18 @@ int main() try {
             check(images[i].size() == 11 + 8 * 8 * 3);
             check(images[i].substr(11, 3) == std::string({char(pixel[2]), char(pixel[1]), char(pixel[0])}));
         }
-        check(menu.complete() && menu.deliveries == 4 && menu.fresh_surfaces == 3);
+        check(menu.complete() && menu.deliveries == 2 * (masks.size() - 1) && menu.fresh_surfaces == masks.size());
         std::ostringstream events;
         menu.print_input(events);
         return std::pair{images, events.str()};
     };
     check(std::filesystem::create_directory(root));
-    const auto continued = run_menu(video, pad, false);
-    check(continued == run_menu(restored, resumed_pad, true));
-    check(continued.first[0] != continued.first[1] && continued.first[1] != continued.first[2]);
+    for (bool custom : {false, true}) {
+        const auto continued = run_menu(video, pad, false, custom);
+        check(continued == run_menu(restored, resumed_pad, true, custom));
+        const auto& images = continued.first;
+        for (size_t i = 1; i < images.size(); ++i) check(images[i - 1] != images[i]);
+    }
     unsetenv("PS5_SCOPED_READBACK_DIR");
     std::filesystem::remove_all(root);
     // Construct a checksummed but invalid registration. Reject the count

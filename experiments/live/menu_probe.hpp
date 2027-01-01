@@ -5,6 +5,7 @@
 
 #include <array>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <ostream>
 #include <stdexcept>
@@ -18,31 +19,69 @@ struct MenuProbe {
         uint32_t mask;
         std::string_view name;
     };
-    static constexpr std::array<Button, 2> script{{{0x40, "down"}, {0x4000, "cross"}}};
+    static constexpr unsigned max_buttons = 8;
+    static constexpr Button down{0x40, "down"}, cross{0x4000, "cross"};
 
-    std::array<uint64_t, 3> targets{};
+    std::array<Button, max_buttons> script{down, cross};
+    std::array<uint64_t, max_buttons + 1> targets{};
+    unsigned named_buttons{}, target_count{};
     uint64_t restored_flips{}, sequence{}, fresh_surfaces{};
-    std::array<uint64_t, 2 * script.size()> delivery_surfaces{};
+    std::array<uint64_t, 2 * max_buttons> delivery_surfaces{};
     uint64_t automatic_dispatches{}, automatic_flips{}, chain_dispatches{};
     unsigned captures{}, deliveries{};
 
-    bool enabled() const { return targets[0] != 0; }
-    bool complete() const { return captures == targets.size(); }
+    bool enabled() const { return target_count != 0; }
+    bool complete() const { return enabled() && captures == target_count; }
+
+    // Validate the pair after parsing so either option may come first.
+    bool valid_schedule() const {
+        if (!enabled()) return !named_buttons;
+        return target_count == (named_buttons ? named_buttons : 2) + 1;
+    }
+
+    template<class T, std::size_t N>
+    static bool parse_list(std::string_view arg, std::array<T, N>& list, unsigned& count,
+                           unsigned minimum, auto parse_item) {
+        if (count) return false;
+        std::array<T, N> parsed{};
+        unsigned size{};
+        for (;;) {
+            const auto comma = arg.find(',');
+            const auto item = arg.substr(0, comma);
+            if (size == N || item.empty() || !parse_item(item, parsed[size])) return false;
+            ++size;
+            if (comma == arg.npos) break;
+            arg.remove_prefix(comma + 1);
+        }
+        if (size < minimum) return false;
+        list = parsed;
+        count = size;
+        return true;
+    }
+
+    bool parse_buttons(std::string_view arg) {
+        return parse_list(arg, script, named_buttons, 1, [](std::string_view item, Button& value) {
+            constexpr Button choices[] = {{0x10, "up"}, {0x20, "right"}, down,
+                                          {0x80, "left"}, {0x2000, "circle"}, cross};
+            for (auto button : choices) {
+                if (item != button.name) continue;
+                value = button;
+                return true;
+            }
+            return false;
+        });
+    }
 
     bool parse(std::string_view arg) {
-        if (enabled()) return false;
         uint64_t previous{};
-        for (auto& value : targets) {
-            if (arg.empty() || arg.front() == '0') return false;
-            const auto end = arg.data() + arg.size();
-            auto [next, error] = std::from_chars(arg.data(), end, value);
-            if (error != std::errc{} || value <= previous) return false;
+        return parse_list(arg, targets, target_count, 2, [&](std::string_view item, uint64_t& value) {
+            if (item.front() == '0') return false;
+            const auto end = item.data() + item.size();
+            auto [next, error] = std::from_chars(item.data(), end, value);
+            if (error != std::errc{} || next != end || value <= previous) return false;
             previous = value;
-            if (next == end) return &value == &targets.back();
-            if (*next != ',') return false;
-            arg.remove_prefix(next + 1 - arg.data());
-        }
-        return false;
+            return true;
+        });
     }
 
     // Bind only after archive verification. A blank retirement also occupies
@@ -66,7 +105,7 @@ struct MenuProbe {
     }
 
     bool pending() const {
-        return captures <= script.size() && deliveries < captures * 2;
+        return captures < target_count && deliveries < captures * 2;
     }
 
     uint32_t buttons() const {
