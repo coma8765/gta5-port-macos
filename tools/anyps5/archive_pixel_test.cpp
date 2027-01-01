@@ -948,10 +948,104 @@ static void carried_intersection() {
     code = lt;
     code.insert(code.begin()+6,{0xf4200b00,0xfa000010});
     reject(code,9);
+    // Compare v0, overwrite it, then select in place. Read the saved
+    // comparison and the latest payload, including its sign and NaN bits.
+    auto select = retained;
+    select.erase(select.begin()+28);
+    select.insert(select.begin()+28,{0x7e0002ff,0,0x7c020080,0x7e0002ff,0,0x02000080});
+    select[26] += 5;
+    for (unsigned width : {32u,64u}) for (auto fallback : {0u,0xbf800000u})
+    for (auto test : {0x3f800000u,0xbf800000u,0x7fc01234u})
+    for (auto payload : {0x80000000u,0xffc01234u,0x12345678u}) {
+        select[29] = test;
+        select[32] = payload;
+        select[33] = fallback ? 0x020000f3 : 0x02000080;
+        const auto program = RdnaInstructionDecoder{}.Decode(select);
+        const auto* seed = FindInstructionAtProgramCounter(program,112);
+        const auto* cmp = FindInstructionAtProgramCounter(program,120);
+        const auto* write = FindInstructionAtProgramCounter(program,124);
+        const auto* op = FindInstructionAtProgramCounter(program,132);
+        check(seed && write && seed->source0.value == test && write->source0.value == payload);
+        check(cmp && op && cmp->source1.reg == 0 && op->source1.reg == 0 &&
+              op->destination.reg == 0 && op->source0.value == fallback);
+        PixelRequest request;
+        request.formats = 9;
+        request.wave_size = width;
+        const auto source = pixel_msl(program,request).source;
+        check(source.contains("bool p120 = rdna_compare(0u, r112, 1u);") &&
+              source.contains("uint r124 = " + std::to_string(payload) + "u;") &&
+              source.contains("uint r132 = (p120) ? r124 : " + std::to_string(fallback) + "u;") &&
+              source.contains("join136_0_100 = p100 ? r132 : mask24v0;") &&
+              source.contains("join136_0 = mask24Kept ? join136_0_100 : mask24v0;"));
+
+        // Reference EXEC includes a helper-only case and high wave64 lanes.
+        // Compare decoded bit selection against native ordered comparison.
+        for (uint64_t active : {0ull,2ull,0x5555555555555555ull,~0ull})
+        for (unsigned lane = 0; lane < width; ++lane) {
+            const bool match = (active >> lane) & 1;
+            const uint32_t old = match ? 4 : lane & 1 ? 7 : 0;
+            const auto bits = seed->source0.value;
+            const unsigned relation = (bits & 0x7fffffffu) > 0x7f800000u ? 8 : bits >> 31 ? 4 : 1;
+            const uint32_t mask = (cmp->opcodeId & relation) ? ~0u : 0;
+            const auto result = (write->source0.value & mask) | (op->source0.value & ~mask);
+            const auto inner = old == program.instructions.at(25).source0.value ? result : old;
+            const auto restored = old ? inner : old;
+            check(restored == (match ? (0.f < std::bit_cast<float>(test) ? payload : fallback) : old));
+        }
+    }
     code = lt;
-    code.insert(code.begin()+33,0x02000080); // conditional mask still unsupported here
-    ++code[26];
+    code.insert(code.begin()+33,{0x10000101,0x10020100,0x10000101,0x02020080,0x02000080,0x020202f3});
+    code[26] += 6;
+    const auto chain = pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).source;
+    check(chain.contains("r144 = (p128) ? r140 : 0u;") &&
+          chain.contains("r148 = (p128) ? r140 : 0u;") &&
+          chain.contains("r152 = (p128) ? r144 : 3212836864u;"));
+    for (auto word : {0x02000081u,0x020000f2u,0x02000100u,0x02000280u,0x02000480u}) {
+        code = select;
+        code[33] = word; // unproved inline, VGPR fallback, undefined or carried source
+        reject(code,9);
+    }
+    for (auto word : {0xbeea0380u,0xbeeb0380u}) {
+        code = select;
+        code.insert(code.begin()+33,word); // clobber either VCC half
+        ++code[26];
+        reject(code,9);
+    }
+    code = select;
+    code[30] = 0x7e000280; // no local predicate
     reject(code,9);
+    code = select;
+    code.insert(code.begin()+6,{0xf4200b00,0xfa000010});
+    reject(code,9);
+    code = select;
+    code[33] = 0x02060080;
+    code[37] = 0x03030303; // missing bypass definition for v3
+    reject(code,9);
+    code = select;
+    code.insert(code.begin()+35,0x02000080); // predicate escape after selection
+    reject(code,9);
+    auto reject_select = [&](auto mutate) {
+        auto conflict = RdnaInstructionDecoder{}.Decode(select);
+        auto& op = conflict.instructions.at(31);
+        check(op.op == RdnaOpcode::VCndmaskB32);
+        mutate(op);
+        try { pixel_msl(conflict,9); }
+        catch (const std::runtime_error&) { return; }
+        check(false);
+    };
+    reject_select([](auto& op){ op.rawWords[0] ^= 512; });
+    reject_select([](auto& op){ op.source0.value = 0; });
+    reject_select([](auto& op){ op.source1.negate = true; });
+    reject_select([](auto& op){ op.destination.clamp = true; });
+    reject_select([](auto& op){ op.sourceCount = 3; });
+    reject_select([](auto& op){ op.source2.kind = RdnaOperandKind::VccLo; });
+    reject_select([](auto& op){ op.destination2.kind = RdnaOperandKind::VccLo; });
+    reject_select([](auto& op){ op.source0.dpp = true; });
+    reject_select([](auto& op){ op.opcodeId = 2; });
+    code = select;
+    code.insert(code.begin()+33,0x7c020080); // fresh VCC replaces the first comparison
+    ++code[26];
+    check(pixel_msl(RdnaInstructionDecoder{}.Decode(code),9).source.contains("r136 = (p132) ? r124 :"));
     code = lt;
     code.insert(code.begin()+34,0x02000080); // VCC cannot escape the WQM join
     reject(code,9);

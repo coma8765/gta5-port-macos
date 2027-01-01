@@ -131,6 +131,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     std::optional<PixelMaskLoop> mask_loop;
     std::vector<PixelLoop> retained_loops;
     std::bitset<256> retained_writes;
+    std::string retained_vcc;
     unsigned retained_compare = 0, retained_reg = 0, retained_end = 0;
     for (const auto& i : program.instructions) try {
         opcode = static_cast<unsigned>(i.op);
@@ -178,6 +179,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                     PixelMaskLoop::retained_literals(program,retained_loops.back(),pred);
                     retained_loops.clear();
                     retained_writes.reset();
+                    retained_vcc.clear();
                 }
                 pc += 4;
                 continue;
@@ -195,6 +197,14 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 // for invalidation at the join, even if EXECZ skips the arm.
                 const auto r = i.source1.reg;
                 require(retained_loops.empty() && PixelMaskLoop::retained_lt(i) &&
+                        retained_writes[r] && !inputs.regs[r].empty() &&
+                        !pending && inputs.issued == inputs.retired);
+            } else if (i.op == O::VCndmaskB32) {
+                // A scalar write to either half invalidates the comparison.
+                // Read the latest full VGPR before emit_bits replaces any alias.
+                const auto r = i.source1.reg;
+                require(retained_loops.empty() && PixelMaskLoop::retained_select(i) &&
+                        !retained_vcc.empty() && masks[106].bit == retained_vcc &&
                         retained_writes[r] && !inputs.regs[r].empty() &&
                         !pending && inputs.issued == inputs.retired);
             } else require(PixelMaskLoop::retained_effect(i));
@@ -1087,6 +1097,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 auto& arm = pred.regions.back();
                 require(!arm.target && arm.restore != pred.none && arm.start+4 == pc);
                 retained_writes.reset();
+                retained_vcc.clear();
                 retained_end = comparison_arm(program,i,arm.restore,require);
                 arm.target = retained_end;
                 const auto bit = define("bool",arm.condition + " && (" +
@@ -1146,6 +1157,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 condition = "rdna_compare(" + a + ", " + b + ", " + std::to_string(i.opcodeId) + "u)";
             } else condition = Compare::integer(i.op,a,b);
             pred.write_pair(i.destination,{define("bool",condition),uniform},sm,require);
+            if (pc < retained_end) retained_vcc = masks[106].bit;
             if (dst == 106) comparison.reset();
             if (uniform && i.destination.kind == K::VccLo && !request.memory.empty() &&
                 !pred.guarded() && !loop && !coverage.empty && compare_mods &&
