@@ -317,6 +317,13 @@ inline ChainDrawRange reduce_chain_draw(ScopedChainState& state, ScopedQueueRegi
     // Compute bindings are captured independently. A graphics SH table
     // must not silently override a mask or resource control before dispatch.
     if (packets.before_compute) require(sh.lower_bound(0x200) == sh.end());
+    if (!words.empty() && words.front()==0xc0042700) {
+        validate_chain_direct(words,require);
+        require(instances==1 && uc.contains(0x242) && uc.at(0x242)==4 && !uc.at(0x24b));
+        ChainDrawRange range{0,words[4]};
+        append_chain_indices(range,indices,words,uc.at(0x24a),input,require);
+        return range;
+    }
     if (!words.empty() && chain_draw_length(words.front()) > 3) {
         const bool indexed = words.front()==0xc0032500 ||
             (words.front()==0xc0017904 && words.size()>=4 && words[3]==0xc0083800);

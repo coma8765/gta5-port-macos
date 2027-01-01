@@ -196,6 +196,7 @@ inline ScopedGraphicsResult stage_scoped_chain(const gpu::SubmissionCapture& cap
         const size_t length = chain_draw_length(words.front());
         require(words.size() >= length);
         if (length == 3) require(words[1] && words[2] == 2);
+        else if (length == 6) validate_chain_direct(words.first(length),require);
         else validate_chain_indirect(words.first(length),require);
         words = words.subspan(length);
         draws.push_back({effects.size(), start.first(start.size() - words.size())});

@@ -177,6 +177,64 @@ void test_chain_geometry(auto dispatch) {
     args[0]=0;
     check(!select().count);
 
+    // DRAW_INDEX_2 supplies its own window without rebinding INDEX_BASE
+    // or INDEX_BUFFER_SIZE. Only the six selected elements may be read.
+    std::array<W,6> direct{0xc0042700,9,lo(buffer),hi(buffer),6,0};
+    std::array<W,6> elements{0,2,1,3,5,4};
+    index.capacity=2;
+    ScopedChainState state;
+    state.uc[0x242]=4;
+    state.instances=1;
+    reads=0;
+    auto select_direct=[&](size_t length=6) {
+        ChainDrawPackets packets{std::span(direct).first(length),0,index,1};
+        return reduce_chain_draw(state,registers,packets,[&](uint64_t at,size_t n) {
+            ++reads;
+            const auto width=std::array{2u,4u,1u}.at(index.type-0x400);
+            check(at==buffer && n==width*elements.size());
+            std::vector<uint8_t> data(n);
+            for (size_t i=0;i<elements.size();++i)
+                std::memcpy(data.data()+i*width,&elements[i],width);
+            return data;
+        },valid);
+    };
+    for (W type:{0x400u,0x401u,0x402u}) {
+        index.type=type;
+        const auto range=select_direct();
+        check(range.count==6 && range.ids==std::vector<W>{1,3,2,4,6,5});
+        check(state.indices.base==index.base && state.indices.capacity==2 && state.indices.type==type);
+    }
+    state.indices.type=state.uc[0x243]=index.type=0;
+    reject(select_direct);
+    index.type=0x440;
+    reject(select_direct);
+    index.type=0x401;
+    reject([&]{select_direct(5);});
+    for (auto [field,value]:std::array<std::array<W,2>,5>{{
+            {0,0xc0042701},{1,5},{2,lo(buffer)+2},{3,0x10000},{5,0x20}}}) {
+        const auto saved=direct[field];
+        direct[field]=value;
+        reject(select_direct);
+        direct[field]=saved;
+    }
+    state.instances=2;
+    reject(select_direct);
+    state.instances=1;
+    state.uc[0x24b]=1;
+    reject(select_direct);
+    state.uc[0x24b]=0;
+    state.uc[0x242]=2;
+    reject(select_direct);
+    state.uc[0x242]=4;
+    check(reads==3);
+    index.type=0x400;
+    elements.back()=0x1234;
+    check(select_direct().ids.back()==0x1235);
+    index.type=0x401;
+    elements.back()=UINT32_MAX;
+    reject(select_direct);
+    check(reads==5);
+
     // Disabled draw-ID and SGPR destinations permit ordered concatenation
     // of complete triples even when the argument stride includes padding.
     std::array<W,16> multi{0xc0017904,0x342,0xc6000008,
@@ -570,14 +628,14 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
             0xc0017900,0x242,4,0xc0002f00,1,0xc0012d00,6,2,
             0xc004105c,5,1,1,0,0,
             0xc0064900,0x528,0x20010000,lo(labels+8),hi(labels+8),8,0,0};
-        store(child,packets);
-        const auto target=jump(child,packets.size());
         auto pixels=[&] {
             std::vector<uint8_t> data(surface.size);
             engine.read(surface.address,data);
             return data;
         };
-        auto render=[&] {
+        auto render=[&](const auto& stream) {
+            store(child,stream);
+            const auto target=jump(child,stream.size());
             table(shader,sh);
             auto capture=submit(std::array<W,7>{0xc0017900,0x24a,1,target[0],target[1],target[2],target[3]});
             check(scoped_queue_work(capture,false)==ScopedQueueWork::chain);
@@ -597,7 +655,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
         };
         store(labels,std::array<uint64_t,2>{});
         ++sh[8]; // unregistered pixel program after a staged release
-        try { render(); throw std::logic_error("accepted_unregistered_chain_program"); }
+        try { render(packets); throw std::logic_error("accepted_unregistered_chain_program"); }
         catch (const std::runtime_error& e) {
             check(e.what()==std::string_view("unverified_scoped_chain_shader"));
         }
@@ -608,8 +666,35 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
         };
         check(signals()==std::array<uint64_t,2>{} && pixels()==original);
         --sh[8];
-        render();
+        render(packets);
         check(signals()==std::array<uint64_t,2>{9,8} && pixels()==expected);
+
+        // Replace DRAW_INDEX_AUTO with SET_UCONFIG_REG_INDEX and DRAW_INDEX_2.
+        // The parent still contributes GE_INDX_OFFSET=1 to both faces.
+        constexpr auto indices=base+guest_page-12;
+        store(indices,std::array<uint16_t,6>{0,2,1,3,5,4});
+        std::array<W,46> indexed{};
+        auto next=std::copy_n(packets.begin(),23,indexed.begin());
+        next=std::ranges::copy(std::array<W,9>{0xc0017a00,0x20000243,0x400,
+            0xc0042700,9,lo(indices),hi(indices),6,0},next).out;
+        std::copy(packets.begin()+26,packets.end(),next);
+        engine.write(surface.address,original);
+        store(labels,std::array<uint64_t,2>{});
+        render(indexed);
+        check(signals()==std::array<uint64_t,2>{9,8} && pixels()==expected);
+        engine.write(surface.address,original);
+        store(labels,std::array<uint64_t,2>{});
+        auto reject_direct=[&](size_t field,W bad,std::string_view reason) {
+            auto invalid=indexed;
+            invalid[field]=bad;
+            try { render(invalid); throw std::logic_error("accepted_invalid_draw_index_2"); }
+            catch (const std::runtime_error& e) { if (e.what()!=reason) throw; }
+            check(signals()==std::array<uint64_t,2>{} && pixels()==original);
+        };
+        reject_direct(26,0xc0032700,"invalid_scoped_chain");
+        reject_direct(26,0xc0042701,"unsupported_scoped_submission");
+        reject_direct(22,2,"unsupported_scoped_chain_draw"); // after a staged release
+        reject_direct(28,lo(base+guest_page),"invalid_scoped_draw_input");
 
         // The same draw over a DCC clear must keep the packed alpha
         // outside the scissor and publish expanded metadata with color.
@@ -625,7 +710,7 @@ void test_scoped_chain(cpu::Engine& engine, const services::ScopedMap& mappings,
             engine.write(surface.address,original);
             engine.write(keys,std::vector<uint8_t>(4096,0x40));
             store(labels,std::array<uint64_t,2>{});
-            render();
+            render(packets);
         };
         rerun();
         auto cleared=expected;
