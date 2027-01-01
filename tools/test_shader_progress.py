@@ -564,7 +564,8 @@ def fixtures(probe, tmp):
             body = data[:12] + raw(queue, serial) + data[20:-4]
             return body + raw(zlib.crc32(body))
 
-        def check_history(target, want, first=prior, replace=None, ranges=bytes(16), stale=False, clocks=0):
+        def check_history(target, want, first=prior, replace=None, ranges=bytes(16), stale=False, clocks=0,
+                          displays=()):
             journal = 'PS5GPU 1\n'
             for i, (data, queue, serial) in enumerate([(first, 1, 1), (prior, 2, 1), (target, 1, 3)], 1):
                 path = history/str(i)
@@ -573,6 +574,8 @@ def fixtures(probe, tmp):
                 (path/'frame.ps5s').write_bytes(data)
                 (path/'ranges.bin').write_bytes(ranges)
                 journal += f'submit {i} {queue} {serial} {zlib.crc32(data[:-4])} {zlib.crc32(ranges)}\n'
+                if displays:
+                    journal += displays[i-1]
                 journal += 'clock 1\n' * (1 if i != 3 else clocks)
                 journal += f'retire {i}\n'
                 if i == 1:
@@ -691,6 +694,49 @@ def fixtures(probe, tmp):
 
         volume(tail, 'reduced\t0')
         volume(tail + [0xc0021018, 1, 0, 0], f'blocked\t{len(tail)+12}\tunsupported_operation')
+        # A nonzero slot range belongs to this submission. Both timestamps
+        # have separate exact owners, independent of the display allocation.
+        display = 'display_range 7 16 16 3 1 1048576 1 16 0\n'
+        wait = [0xc0021018, 7, 3, 0]
+        second = [0xc0064900, 0x06000528, 3 << 29, 0x18000, 0, 0, 0, 0]
+        wait_at = len(tail) + 12
+        missing = f'blocked\t{wait_at}\tunproven_rendering_wait'
+        bad_release = f'blocked\t{wait_at+4}\tinvalid_wait_release'
+        stopped = f'blocked\t{wait_at+12}\tunsupported_operation'
+
+        def interior(want, suffix=wait+second, displays=(display,)*3, **kwargs):
+            volume(tail + suffix, want, memory + [(0x18000, bytes(8))], clocks=2,
+                   displays=displays, **kwargs)
+
+        interior('reduced\t0')
+        interior('reduced\t0', displays=('', '', display))
+        volume(tail + wait, f'blocked\t{wait_at}\tunsupported_operation', displays=(display,)*3)
+        volume(tail + [0xc0011018, 7, 3], f'blocked\t{at+12}\tunsupported_dispatch', displays=(display,)*3)
+        interior(missing, displays=())
+        prior_stamp = stamp.copy()
+        prior_stamp[3] = 0x100000
+        interior(missing, first=submission(prior_stamp, resources=[(0x100000, bytes(8))]).read_bytes())
+        interior(missing, displays=(display, display, ''))
+        interior(missing, displays=(display, '', display))
+        interior(missing, displays=(display, display, display.replace('1048576', '1114112')))
+        interior(f'blocked\t{wait_at}\tactive_display_write',
+                 displays=(display.replace('1048576', '327680'),)*3)
+        interior('blocked\t0\tcapture_target_mismatch', stale=True)
+        interior('blocked\t0\tunproven_queue_history', first=submission(draw).read_bytes())
+        for index, value in [(1, 8), (2, 2), (2, 4), (3, 1)]:
+            changed = wait.copy()
+            changed[index] = value
+            interior(missing if index != 3 else f'blocked\t{wait_at}\tunsupported_operation', changed + second)
+        for index, value in [(1, 0x528), (3, 0x13000), (3, 0x14000), (3, 0x50000), (5, 1)]:
+            changed = second.copy()
+            changed[index] = value
+            interior(bad_release, wait + changed)
+        interior(bad_release, wait + wait + second)
+        for extra in [wait, draw, [0xc004105c, 7, 3, 1, 0, 0], [0xc0017600, 0x240, 0]]:
+            interior(stopped, wait + second + extra)
+        predicate = [0xc0022000, 0x31100, 0xb000, 0]
+        jump = [0xc0023f01, 0x19000, 0, 0x0f200000 | len(full)]
+        interior(f'blocked\t{wait_at+16}\tunsupported_operation', wait + second + predicate + jump)
         volume(tail, 'blocked\t0\tcapture_target_mismatch', stale=True)
         rejected = f'blocked\t{12+at}\tunsupported_dispatch'
         for pos, value in [(1, 0), (2, 1), (3, 1), (3, 0xffffffff), (4, 0x61),

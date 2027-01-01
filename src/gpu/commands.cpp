@@ -588,6 +588,20 @@ BufferRange volume_store(call_detail::Evidence& proof, const CommandEvent& launc
     return {plan.address, plan.footprint};
 }
 
+// Both timestamps bracketing an interior wait need separate exact owners.
+// Retain each write in the same ledger as the preceding grids and releases.
+void volume_timestamp(std::span<const Word> words, const Packet& release, call_detail::Evidence& proof) {
+    using call_detail::require;
+    const auto w = release.payload;
+    require(words[release.offset] == 0xc0064900 && w[0] == 0x06000528 && w[1] == 0x60000000 &&
+            !w[4] && !w[5] && !w[6]);
+    const BufferRange output{pointer(w.subspan(2)), 8};
+    require(output.address && !(output.address % 8));
+    proof.exact(output);
+    for (auto read : proof.inputs) require(!call_detail::overlaps(output, read));
+    proof.writes.push_back(output);
+}
+
 // The normal reducer already consumed the predicate reset, three complete
 // graphics barriers and both partial flushes. Match their exact positions
 // against the frozen launch events so no intervening writes can be hidden.
@@ -661,16 +675,9 @@ bool depth_volume_grid(Submission input, std::span<const Packet> body, size_t i,
     launch(16);
 
     // No consumer can use the pre-store snapshots beyond the release.
-    // Leave a display wait for the ordinary unsupported-operation path.
+    // A following wait requires a separate history proof.
     require(cursor == i+1 && (i+2 == body.size() || words[body[i+2].offset] == 0xc0021018));
-    const auto& release = body[cursor];
-    const auto w = release.payload;
-    require(words[release.offset] == 0xc0064900 && w[0] == 0x06000528 && w[1] == 0x60000000 &&
-            !w[4] && !w[5] && !w[6]);
-    const auto address = pointer(w.subspan(2));
-    require(address && !(address % 8));
-    proof.exact({address, 8});
-    output({address, 8});
+    volume_timestamp(words, body[cursor], proof);
     return true;
 } catch (const Error&) {
     return false;
@@ -930,7 +937,8 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                                                        std::vector<OrderedEvent>* ordered,
                                                        FrameCommands* frame, FramePolicy policy,
                                                        DrawSupport support,
-                                                       const std::function<void(std::span<const Word>)>& depth) try {
+                                                       const std::function<void(std::span<const Word>)>& depth,
+                                                       const WaitProof& wait) try {
     auto current = state;
     std::shared_ptr<RegisterFile> pending;
     std::vector<CommandEvent> events;
@@ -1010,6 +1018,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     // Bound child expansion to one call per submission, without recursion.
     bool called = false;
     DepthPrefix prefix;
+    size_t volume_wait = body.size();
     bool scratch_owned = false, command_alias = false;
     auto check_alias = [&](Address address, size_t bytes, size_t offset) {
         if (!overlaps_commands(address, bytes)) return;
@@ -1032,6 +1041,37 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     for (size_t i = 0; i < body.size(); ++i) {
         const auto& p = body[i];
         const auto header = input.words[p.offset];
+        if (i == volume_wait && wait) {
+            // depth_volume_grid proved the preceding timestamp allocation.
+            // Its ordinary sync event must still own that exact parent packet.
+            const auto* prior = std::get_if<SyncEvent>(&ordered->back());
+            auto& proof = prefix.proof;
+            if (!prior || prior->kind != SyncOp::standalone_release ||
+                prior->offset != body[i-1].offset || prior->address != proof.writes.back().address ||
+                header != 0xc0021018 || p.payload[2] || i+1 == body.size())
+                throw Error{"unsupported_operation", p.offset};
+
+            const auto& next = body[i+1];
+            try {
+                volume_timestamp(input.words, next, proof);
+            } catch (const Error&) {
+                throw Error{"invalid_wait_release", next.offset};
+            }
+            wait({p.offset, p.payload[0], p.payload[1]}, proof.writes);
+            ordered->emplace_back(decode_generic_standalone(next, input.words[next.offset]));
+
+            // No post-store snapshot reads. Only inspect the syntax of a
+            // predicate setup before reporting the still unsupported call.
+            i += 2;
+            if (i == body.size()) break;
+            if (input.words[body[i].offset] == 0xc0022000 && i+1 < body.size() &&
+                input.words[body[i+1].offset] == 0xc0023f01) {
+                DrawState local;
+                local.update(input.words.subspan(body[i].offset, 4), body[i].offset);
+                if (local.predicate) ++i;
+            }
+            throw Error{"unsupported_operation", body[i].offset};
+        }
         if (!frame && policy == FramePolicy::generic && !sync.active() && marker(i)) {
             if (!terminated_marker(p)) throw Error{"unsupported_operation", p.offset};
             if (i == indexed_marker) {
@@ -1148,6 +1188,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 CommandEvent grid{CommandKind::dispatch, p.offset, w[0], current, false, w[1], w[2]};
                 if (!depth_volume_grid(input, body, i, grid, *ordered, releases, prefix))
                     throw Error{"unsupported_dispatch", p.offset};
+                volume_wait = i + 2;
                 emit(grid);
                 continue;
             }

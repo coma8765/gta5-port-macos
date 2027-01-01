@@ -154,7 +154,31 @@ inline void extend(std::span<const uint8_t> data, SubmissionCapture& capture) {
     require(data.empty(), "trailing_capture_range");
 }
 
-inline void check_sync(const SubmissionCapture& capture, std::span<const Snapshot> memory, size_t clocks) {
+// This prefix accepts sync and blank packets only. Once registered, a
+// slot cannot silently change owners or double as synchronization storage.
+struct DisplayPrefix {
+    const OfflineDisplay* registration{};
+    bool continuous{true};
+    std::array<bool, video_slot_count> written{};
+
+    void observe(const Entry& entry) {
+        if (registration && entry.display != *registration) continuous = false;
+        if (entry.display) registration = &*entry.display;
+    }
+
+    void write(Address address, size_t bytes) {
+        if (!registration || !continuous) return;
+        const auto extent = registration->allocation_size();
+        for (size_t i = 0; i < registration->addresses.size(); ++i) {
+            const auto base = registration->addresses[i];
+            if (address < base ? base-address < bytes : address-base < extent)
+                written[registration->start+i] = true;
+        }
+    }
+};
+
+inline void check_sync(const SubmissionCapture& capture, std::span<const Snapshot> memory, size_t clocks,
+                       DisplayPrefix& display) {
     using enum offline::SyncStep::Kind;
     const auto& commands = capture.commands;
     Address scratch{};
@@ -163,12 +187,15 @@ inline void check_sync(const SubmissionCapture& capture, std::span<const Snapsho
         switch (step.kind) {
         case blank_flip:
             require(capture.queue_id == 1, "invalid_blank_queue");
+            if (!display.registration || display.registration->handle != step.value)
+                display.continuous = false;
             break;
         case nop:
             scratch = commands.address + (step.offset + 1) * sizeof(Word);
             capacity = (step.length - 1) * sizeof(Word);
             break;
         case dma:
+            display.write(step.address, 4);
             require(step.address >= scratch && step.address - scratch < capacity, "invalid_scratch_target");
             break;
         case wait:
@@ -178,6 +205,7 @@ inline void check_sync(const SubmissionCapture& capture, std::span<const Snapsho
         case release:
             if (step.mask != UINT32_MAX && step.address) {
                 resource_range(step.address, 8, memory);
+                display.write(step.address, 8);
                 samples += step.timestamp;
             }
             break;
@@ -197,7 +225,9 @@ public:
         using namespace history;
         const auto requested = decode_submission(target);
         require(requested.queue_id == 1, "invalid_graphics_queue");
+        DisplayPrefix display;
         for (const auto& entry : journal(directory)) {
+            display.observe(entry);
             require(entry.retired && !fs::is_symlink(entry.file.parent_path()), "invalid_capture_entry");
             auto bytes = read_file(entry.file, max_submission_bytes);
             require(submission_checksum(bytes) == entry.checksum, "capture_submission_checksum");
@@ -211,7 +241,7 @@ public:
             std::vector<Snapshot> memory;
             for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
             if (entry.queue != 1 || entry.serial != requested.sequence) {
-                check_sync(capture, memory, entry.clocks);
+                check_sync(capture, memory, entry.clocks, display);
                 continue;
             }
             require(bytes == target, "capture_target_mismatch");
@@ -235,6 +265,14 @@ public:
             reducer.reduce_impl(input, commands.address, &events, nullptr, FramePolicy::generic,
                                 DrawSupport::mixed, [&](std::span<const Word> child) {
                 require(offline_depth(capture, child, true).empty(), "unrepresented_depth_writes");
+            }, [&](RenderingWaitRequest request, std::span<const BufferRange> writes) {
+                // Never inherit a missing registration or assume scan-out completed.
+                if (!display.continuous || !entry.display || entry.display->handle != request.handle ||
+                    !entry.display->contains(request.index) || display.written[request.index])
+                    throw Error{"unproven_rendering_wait", request.offset};
+                DisplayUse slot{*entry.display, request.index};
+                slot.check_write(commands.address, commands.words.size()*sizeof(Word), request.offset);
+                for (auto range : writes) slot.check_write(range.address, range.bytes, request.offset);
             });
             return events;
         }
