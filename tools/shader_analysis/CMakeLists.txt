@@ -124,6 +124,9 @@ if(BUILD_TESTING)
                     pixel_post_sibling_word pixel_final_sample_join
                     pixel_exec_buffer_eight pixel_direct_exec_word pixel_direct_exec_112 pixel_quad_taken_scc
                     pixel_exec_quad_632 pixel_nested_compare_764
+                    pixel_vcc_descriptor_72 pixel_exec_sampler_396 pixel_exec_descriptor_272
+                    pixel_vcc_formatted_184 pixel_vcc_nested_204 pixel_vcc_parent_212
+                    pixel_sampler_after_reuse_408 pixel_exec_child_288
                     pixel_saved_vcc_word pixel_multi_vote_word pixel_multi_vote_xyz pixel_guarded_sample_152)
     set(test_target archive_${component}_test)
     add_executable(${test_target} "${direct}/${test_target}.cpp")

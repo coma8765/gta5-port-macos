@@ -1,6 +1,9 @@
 #pragma once
 
 #include "archive_pixel_guarded_read.hpp"
+#include "archive_pixel_exec_sampler_396.hpp"
+#include "archive_pixel_vcc_descriptor_72.hpp"
+#include "archive_pixel_vcc_parent_212.hpp"
 #include "archive_pixel_exec_descriptor_84.hpp"
 #include "archive_pixel_exec_late_descriptor.hpp"
 #include "archive_pixel_exec_buffer_eight.hpp"
@@ -61,6 +64,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     unsigned bit_branch = 0;
     uint32_t bit_mask = 0;
     ScalarOffset bit_source;
+    PixelVccDescriptor72 vcc_descriptor;
+    PixelVccParent212 vcc_parent;
     PixelQuadTakenScc taken_quad;
     std::string unsigned_bit;
     ScalarOffset unsigned_source;
@@ -294,6 +299,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         !pending && inputs.issued == inputs.retired);
             } else require(PixelMaskLoop::retained_effect(i));
         }
+        vcc_descriptor.check(program,i,pred,inputs,sm,require);
         if (pred.guarded()) pred.filter_join(pc,inputs,body,require);
         if (pred.guarded() && pred.regions.back().target == pc && pred.regions.back().restore_pc) {
             joined_restore = pred.regions.back().restore_pc;
@@ -345,7 +351,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 require(pc < r.target || (&r == &pred.regions.back() && pc == r.target &&
                         (i.op == O::SMovB64 || i.op == O::SAndn2B64)));
             }
-            require((masked_write || i.family != F::MUBUF || pc == late_descriptor.consumer) &&
+            require((masked_write || i.family != F::MUBUF || pc == late_descriptor.consumer ||
+                     vcc_descriptor.formatted.load(pc)) &&
                     i.family != F::EXP &&
                     i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32);
             // No other control edge or scalar effect may change this mask.
@@ -1241,7 +1248,16 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                         late_descriptor.issue(program,i,pred,back_edges.empty() ? ~0u : back_edges.begin()->first,
                                               sm,result,args,require))) {
                 pending = true;
+            } else if (!loop && !outer && !row && !mask_loop && !pending && !coverage.empty &&
+                       !vote_join && !retained_end && back_edges.empty() && choices.waiting.empty() &&
+                       inputs.issued == inputs.retired &&
+                       ((wqm && (vcc_descriptor.issue(program,i,pred,sm,result,args,require) ||
+                                 vcc_parent.issue(program,i,vcc_descriptor,pred,sm,result,args,require))) ||
+                        pixel_exec_sampler_396(program,i,pred,sm,result,require))) {
+                comparison.reset();
+                pending = true;
             } else if (pixel_scalar_read(program,i,pred,sm,result,args,require)) {
+                vcc_parent.commit(pc,result.reads.back(),pred,require);
                 eight.commit(pc,result.reads.back(),pred,body,require);
                 nested.commit(pc,result.reads.back(),pred,body,require);
                 direct_word.commit(pc,result.reads.back(),pred,require);
@@ -1256,13 +1272,17 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             }
             if (pending && !(i.rawWords[0] & 0x3f00u)) { // lgkmcnt(0)
                 if (pred.activity() != PixelPredicates::Activity::active) {
-                    // Apart from an isolated local reload, only a verified
-                    // EXEC complement can supply the other
-                    // path. Re-arm the same pending words at S_ANDN2. They
-                    // stay pending past restore unless both arms wait.
-                    require(pred.regions.size() == 1);
+                    // The VCC routes and local reloads drain only their own words.
+                    // For an EXEC complement, re-arm the pending words at S_ANDN2.
+                    // They stay pending past restore unless both arms wait.
+                    require(pred.regions.size() == 1 ||
+                            (vcc_parent.owner && vcc_descriptor.waiting.none() && pred.regions.size() == 2 &&
+                             pred.regions.back().local_reload != pred.none));
                     auto& arm = pred.regions.back();
-                    if (arm.local_reload != pred.none) {
+                    if (vcc_descriptor.waiting.any()) {
+                        require(vcc_descriptor.waiting == sm.pending_words());
+                        vcc_descriptor.waiting.reset();
+                    } else if (arm.local_reload != pred.none) {
                         const auto words = sm.pending_words();
                         require(words == (std::bitset<108>(15) << arm.local_reload));
                     } else if (!arm.alternate) {
@@ -1923,6 +1943,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     }
     require(choices.waiting.empty());
     require(!nested.owner && !direct_word.owner && !exec_quad.owner);
+    require(!vcc_descriptor.join && vcc_descriptor.waiting.none() && !vcc_parent.owner);
     require(!eight.owner && !eight.second);
     choices.validate(result,require);
     require(!wqm_spill.live());
