@@ -1837,6 +1837,40 @@ int main() try {
         }
         reject(valid,16,(5u ^ 30u) << 9);
     }
+    {
+        // v5 = (v5 + v8) * 2. Doubling both inputs first overflows.
+        constexpr Word add = 0x060a10f9, flags = 0x06064605;
+        const auto code = guarded({0x7e0a02ff,0x7f7fffff,0x7e1002ff,0xfeffffff,add,flags});
+        const auto src = translate(code);
+        unsigned x, y;
+        int end = 0;
+        const auto pos = src.find("uint r0 = ");
+        if (pos == std::string::npos ||
+            std::sscanf(src.c_str()+pos,"uint r0 = %uu; uint r1 = %uu; "
+                        "uint r2 = as_type<uint>((as_type<float>(r0) + as_type<float>(r1)) * 2.0f);%n",
+                        &x,&y,&end) != 2 || !end || !src.contains("7u & r2"))
+            throw std::runtime_error("incorrect scaled add order or overlap");
+        const float sum = std::bit_cast<float>(x) + std::bit_cast<float>(y);
+        if (std::bit_cast<Word>(std::ldexp(sum,1)) != 0x7f7fffffu)
+            throw std::runtime_error("incorrect scaled add result");
+
+        for (unsigned bit = 8; bit < 32; ++bit)
+            if (bit != 14) reject(code,19,1u << bit);
+        reject(code,19,3u << 14); // scale by four
+        reject(code,19,0x10100000u); // both negated, still scaled
+        if (!translate(guarded({add,flags ^ (1u << 14)})).contains(
+                "as_type<uint>(as_type<float>(id) + as_type<float>(inst));"))
+            throw std::runtime_error("changed unscaled add");
+        reject_at(guarded({add,flags ^ 5u ^ 30u}),14);
+        reject_at(guarded({add ^ ((8u ^ 30u) << 9),flags}),14);
+        // A pending load must invalidate the old input even when it was defined.
+        constexpr Word add9 = add ^ ((5u ^ 9u) << 17); // independent destination
+        for (Word reg : {5u,8u}) {
+            const Word args = 0x80030005u | (reg << 8);
+            (void)translate(guarded({0xe0002000,args,0xbf8c3f70,add9,flags}));
+            reject_at(guarded({0xe0002000,args,add9,flags,0xbf8c3f70}),16);
+        }
+    }
     constexpr Word max5 = 0x200a0af9, max_flags = 0x06862680;
     const auto clamped_max = guarded({max5,max_flags});
     const auto max_src = translate(clamped_max);

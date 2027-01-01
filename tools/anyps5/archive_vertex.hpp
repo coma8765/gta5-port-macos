@@ -423,6 +423,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                                b.kind == K::VectorRegister && (i.rawWords[1] & 0xffffff00u) == 0x06862600u;
         const bool neg_add = d.explicitSdwaDst && i.family == F::VOP2 && i.op == VAddF32 &&
                              a.negate && b.negate;
+        const bool scaled_add = d.explicitSdwaDst && i.family == F::VOP2 && i.op == VAddF32 &&
+                                d.omod == 1 && a.kind == K::VectorRegister && b.kind == K::VectorRegister &&
+                                (i.rawWords[1] & 0xffffff00u) == 0x06064600u;
         const bool fp_sdwa = log || (d.explicitSdwaDst && i.family == F::VOP2 &&
                                     (i.op == VMulF32 || i.op == VSubF32));
         const bool abs_gt = i.op == VCmpGtF32 && a.absolute;
@@ -432,7 +435,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             check((!x.absolute || (!dest && (fp || rcp_abs || (src0 && (abs_gt || abs_lt))))) &&
                   (!x.negate || (!dest && (fp || move || neg_add || neg_mac || (src0 && neg_exp)))) &&
                   !x.negateHi && (!x.clamp || (dest && (fp || clamp_max))) &&
-                  (!x.omod || (dest && fp_sdwa && x.omod <= 3)) &&
+                  (!x.omod || (dest && (scaled_add || (fp_sdwa && x.omod <= 3)))) &&
                   !x.opSel && !x.opSelHi && !x.dpp && !x.dpp8 && !x.sdwaSext &&
                   (x.sdwaSel == 6 || (src0 && move && x.sdwaSel < 6)));
         };
@@ -471,7 +474,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             } else if (fp_sdwa) {
                 // Full DWORD sources and destination only, no ignored bits.
                 check(!d.sdwaDstUnused && !(i.rawWords[1] & (log ? 0xff400000u : 0x40400000u)));
-            } else check(clamp_max || (i.family == F::VOP2 && (i.rawWords[1] & 0x7f7fff00u) == 0x06060600u));
+            } else check(scaled_add || clamp_max || (i.family == F::VOP2 && (i.rawWords[1] & 0x7f7fff00u) == 0x06060600u));
         }
         // Reject reserved modifier combinations ignored by the decoder too.
         if (i.family == F::VOP3) {
