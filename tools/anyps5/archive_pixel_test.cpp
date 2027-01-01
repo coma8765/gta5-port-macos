@@ -998,7 +998,87 @@ static void pixel_exports() {
     fails(partial,alpha,"missing pixel destination format");
 }
 
+static void draw_lane_width() {
+    using Word = uint32_t;
+    using Code = std::vector<Word>;
+    std::map<unsigned,Word> regs{
+        {0xa1c5,9},{0xa08f,15},{0xa08e,15},{0xa31c,(14u<<2) | (7u<<8)},
+        {0xa318,1},{0xa390,0},{0xa3b0,0},{0xa1b3,0},{0xa1b4,0},{0xa1b6,0},
+        {0x2c08,16},{0x2c09,0}};
+    auto get = [&](unsigned reg) -> std::optional<Word> {
+        if (regs.contains(reg)) return regs.at(reg);
+        return {};
+    };
+    auto accepts = [](const PixelRequest& request, const Code& code) {
+        const auto program = RdnaInstructionDecoder{}.Decode(code);
+        try { pixel_msl(program,request); }
+        catch (const std::runtime_error&) { return false; }
+        return true;
+    };
+    // EXEC_HI and EXEC_LO in v8 lanes 1 and 0, restored through s10:11.
+    const Code pair{0xd7610008,0x1027f,0x7e000280,0xd7610008,0x1007e,
+                    0xd760000a,0x10108,0xd760000b,0x10308,0xbefe040a,0xf800180f,0,0xbf810000};
+    auto lane = [](unsigned n) -> Code {
+        return {0xd7610008,0x10081+(n<<9),0xd7600006,0x10108+(n<<9),
+                0x7e000206,0xf800180f,0,0xbf810000};
+    };
+    auto draw = draw_pixel_request(get,{});
+    constexpr uint64_t entry = 0x1000;
+    const ps5::gpu::Snapshot memory[]{{entry,
+        {reinterpret_cast<const uint8_t*>(pair.data()),pair.size()*sizeof(Word)}}};
+    draw.resources(get,memory);
+    const auto program = RdnaInstructionDecoder{}.Decode(pair);
+    check(!pixel_lane_width(draw,program)); // no verified registration
+    draw.base = entry+256;
+    check(!pixel_lane_width(draw,program));
+    draw.base = entry;
+    check(pixel_lane_width(draw,program) == 64 && accepts(draw,pair));
+    check(!pixel_lane_width(draw,RdnaInstructionDecoder{}.Decode(lane(32))));
+    for (auto [reg,value] : {std::pair{0xa1b6u,0x8000u},{0x2c08u,17u},{0x2c09u,1u}}) {
+        const auto old = regs.at(reg);
+        regs[reg] = value;
+        for (bool missing : {false,true}) {
+            if (missing) regs.erase(reg);
+            auto stale = draw;
+            stale.resources(get,memory);
+            stale.base = entry;
+            check(!stale.wave_size && !accepts(stale,pair) && !accepts(stale,lane(32)));
+            check(accepts(stale,lane(31)));
+        }
+        regs[reg] = old;
+    }
+    for (unsigned width : {0u,32u,64u}) {
+        if (width) regs[0xa1b6] = width == 32 ? 0x8000 : 0;
+        else regs.erase(0xa1b6);
+        auto request = width ? draw_pixel_request(get,{}) : pixel_request(get,{});
+        auto bind_code = [&](const Code& code) {
+            const ps5::gpu::Snapshot snapshot{entry,
+                {reinterpret_cast<const uint8_t*>(code.data()),code.size()*sizeof(Word)}};
+            auto bound = request;
+            bound.resources(get,{&snapshot,1});
+            bound.base = entry;
+            check(pixel_lane_width(bound,RdnaInstructionDecoder{}.Decode(code)) == width);
+            return accepts(bound,code);
+        };
+        check(bind_code(pair) == (width == 64));
+        for (unsigned n : {0u,31u,32u,63u})
+            check(bind_code(lane(n)) == (n < 32 || width == 64));
+    }
+    const auto fixture = pixel_request(get,{});
+    check(accepts(fixture,pair));
+    for (auto [index,word] : {std::pair{1,0x1027eu}, // low without high
+            {2,0x7e100280u}, // full write to v8
+            {4,0x10281u}, // overwrite the high lane
+            {7,0xd760000du}, // mismatched SGPR pair
+            {8,0x10508u}}) { // wrong high lane
+        auto bad = pair;
+        bad[index] = word;
+        check(!accepts(fixture,bad));
+    }
+}
+
 int main() {
+    draw_lane_width();
     pixel_exports();
     carried_intersection();
     pixel_pc();
