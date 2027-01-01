@@ -1,11 +1,13 @@
 #pragma once
 #include "archive_sample_view.hpp"
 #include "archive_pixel.hpp"
+#include "archive_pixel_coverage_test.hpp"
 
 namespace archive_graphics {
 // Generated allocations only. Check the requests emitted by the translator
 // against the actual archive binder and an independent nearest-texel oracle.
 inline int check_vector_bindings() {
+    check_pixel_coverage();
     using namespace ps5::gpu;
     auto check = [](bool ok) {
         if (!ok) throw std::runtime_error("incorrect vector memory fixture");
