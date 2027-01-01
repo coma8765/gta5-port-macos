@@ -2,11 +2,12 @@
 #include "archive_bindings.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
 #include <bit>
-#include <optional>
+#include <vector>
 
 namespace archive_graphics {
-// Both graphics stages use VM_CNT. Partial waits establish issue order
-// within a class only. After mixing classes require a full drain.
+// RDNA 2 ISA, section on S_WAITCNT (p. 37). MIMG reads retire against
+// VM_CNT in issue order, even if individual VGPR writes arrive earlier.
+// Require a full drain across different instruction families.
 struct ReadQueue {
     enum class Kind { sample, image, buffer, mixed };
     Kind kind{};
@@ -22,7 +23,8 @@ struct ReadQueue {
     void issue(Kind next, auto require) {
         require(issued-retired < 63);
         if (issued == retired) kind = next;
-        else if (kind != next) kind = Kind::mixed;
+        else if (kind != next && (kind == Kind::buffer || next == Kind::buffer))
+            kind = Kind::mixed;
         ++issued;
     }
 };
@@ -30,15 +32,18 @@ struct ReadQueue {
 struct VectorMemory : ReadQueue {
     // A forward skip may bypass both issues and waits. Before rejoining,
     // drain any local reads and retain the skipped path's outstanding reads.
-    std::optional<ReadQueue> skipped;
-    void guard(bool guarded, auto require) {
-        if (guarded) {
-            if (!skipped) skipped = static_cast<const ReadQueue&>(*this);
-        } else if (skipped) {
-            require(issued == skipped->issued || issued == retired);
-            static_cast<ReadQueue&>(*this) = *skipped;
-            skipped.reset();
+    std::vector<ReadQueue> skipped;
+    void guard(size_t depth, auto require) {
+        require(depth <= 32);
+        while (skipped.size() > depth) {
+            const auto& before = skipped.back();
+            // Local issues must finish before selecting their results.
+            // A wait inside the arm cannot retire the skipped path.
+            require(issued == before.issued || issued == retired);
+            static_cast<ReadQueue&>(*this) = before;
+            skipped.pop_back();
         }
+        while (skipped.size() < depth) skipped.push_back(*this);
     }
 
     [[noreturn]] static void unsupported(const ShaderRecompiler::RdnaInstruction& i, const char* reason) {

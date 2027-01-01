@@ -96,7 +96,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         while (pred.guarded() && pc == pred.regions.back().target &&
                pred.regions.back().restore == pred.none)
             pred.join(pc,inputs,body,require);
-        inputs.guard(pred.guarded(),require);
+        inputs.guard(pred.regions.size(),require);
         if (pred.guarded()) {
             for (const auto& r : pred.regions) {
                 if (!r.target) continue;
@@ -106,8 +106,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require((i.family != F::MIMG || (pred.regions.size() == 1 && i.op == O::ImageSampleLzO)) &&
                     i.family != F::MUBUF && i.family != F::VINTRP && i.family != F::EXP &&
                     i.op != O::VWritelaneB32 && i.op != O::VReadlaneB32 && i.op != O::SWqmB64);
-            if (i.op == O::SWaitcnt) require(pred.regions.size() == 1 &&
-                (!pending || pred.activity() == PixelPredicates::Activity::active));
+            if (i.op == O::SWaitcnt && pending && !(i.rawWords[0] & 0x3f00u))
+                require(pred.activity() == PixelPredicates::Activity::active);
         }
         const bool mad = i.op == O::VMadF32 || i.op == O::VFmaF32;
         const bool mac64 = i.op == O::VMacF32 && i.family == F::VOP3;

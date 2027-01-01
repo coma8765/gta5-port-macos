@@ -52,6 +52,36 @@ def run(probe):
     pixel('sampler', sampler + tex, contains=['image0.sample(state0'])
     pixel('missing-sampler-word', sampler[:-1] + tex, 'ImageSample')
 
+    # MIMG loads and samples share an issue-ordered counter. Each
+    # destination remains pending until its own issue has retired.
+    coords = [0x7E0802F0, 0x7E0A02F0]
+    sample = [0xF09C0108, 0x00400804]
+    image = [0xF0000108, 0x00000904]
+    for first, second, a, b in ((sample, image, 8, 9), (image, sample, 9, 8)):
+        copy_a, copy_b = 0x7E000300 | a, 0x7E000300 | b
+        seq = coords + first + second
+        pixel('mimg-partial', seq + [vm | 1, copy_a, vm, copy_b])
+        pixel('mimg-full', seq + [vm, copy_b, copy_a])
+        pixel('mimg-newest', seq + [vm | 1, copy_b, vm], 'VMovB32')
+        pixel('mimg-early', seq + [copy_a, vm], 'VMovB32')
+    pixel('repeat', coords + sample + [image[0], 0x00000804, vm], 'ImageLoad')
+    # Branching around a VM wait never publishes the retired queue at
+    # the join. Nesting a second skip must preserve the outer pending set.
+    cmp = 0xBF060180
+    nested = [cmp, 0xBF840003, cmp, 0xBF840001, vm]
+    pixel('nested-wait', coords + sample + nested + [vm, 0x7E000308])
+    pixel('nested-early', coords + sample + nested + [0x7E000308, vm], 'VMovB32')
+    pixel('straddle', coords + sample + nested + image + [vm | 1, 0x7E000308, vm])
+    pixel('skipped-vm', coords + sample + [0xBF820001, vm, 0x7E000308], 'VMovB32')
+
+    # A VM-only drain must neither reject nor release an outstanding
+    # scalar read, even if the scalar wait is nested two levels deep.
+    read = [0xF4080100, 0xFA000010]
+    pixel('nested-lgkm', read + nested + [LOAD_WAIT, 0x7E000204])
+    pixel('nested-lgkm-pending', read + nested + [0x7E000204], 'VMovB32')
+    pixel('nested-lgkm-conditional', read + nested[:-1] + [LOAD_WAIT, 0x7E000204], 'SWaitcnt')
+    pixel('nested-skipped', coords + sample + [0xBF068180, *nested[1:], 0x7E000308], 'VMovB32')
+
     # Shared image binding with three coordinates, including NSA padding.
     xyz_regs = [0x7E080280, 0x7E0A0281, 0x7E0C0281]
     check(probe, 'volume', [*xyz_regs, 0xF0000510, 4, vm, 0xF800180F, 0x01000100, 0xBF810000],

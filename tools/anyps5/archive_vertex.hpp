@@ -199,7 +199,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         // particular, do not speculate scalar memory across an EXECZ skip.
         while (!guards.empty() && guards.back().restore == no_restore && guards.back().target == pc)
             join();
-        vm.guard(!guards.empty(),check);
+        vm.guard(guards.size(),check);
         if (!guards.empty()) {
             for (const auto& g : guards)
                 check(!g.target || pc < g.target || (&g == &guards.back() && pc == g.target &&
