@@ -1,5 +1,6 @@
 """PS5_TEST_SHADER_PROBE=/path/to/probe python3 -B tools/test_shader_1692.py"""
 import re
+import struct
 import subprocess
 import unittest
 
@@ -136,6 +137,31 @@ template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x)
                        input=source, text=True, check=True)
         for change in (0x810a800a, 0x810a820a, 0xbe8a0380):
             self.probe([*pre[:-2], change, pre[-1], pixel.FULL, 0], reject="SBranch")
+        # The reference sampler returns the coordinate. The loop samples
+        # odd coordinates up to a shifted immutable limit. Their sum is n².
+        sampled = [0xf4001a8c, 0xfa000000, 0xbf8cc07f, 0x9014816a, 0xbe950380, ZERO, 0x7e080280,
+                   0xbf0a1415, 0xbf840008, 0x976a8115, 0x81158115, 0x7e0a0c6a, 0xf09c0108,
+                   0x00400804, 0xbf8c3f70, 0x06001100, 0xbf82fff6]
+        controls = source.split("static_assert", 1)[0] + """
+struct float2 { float x,y; };
+struct float4 { float x,y,z,w; };
+struct level { float lod; };
+struct Texture {
+    constexpr float4 sample(int, float2 uv, level l) const { return {uv.y, uv.x, l.lod, 0}; }
+};
+constexpr Texture image0{};
+constexpr int state0 = 0;
+"""
+        for size in (0, 1, 2, 7, 18):
+            expected, = struct.unpack('<I', struct.pack('<f', float((size // 2)**2)))
+            controls += expect(sampled, expected, f"uint b24[] = {{{size}u}};")
+        subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
+                       input=controls, text=True, check=True)
+        for index, word, stop in ((9, 0x97148115, 'SBranch'), (12, 0xf0800108, 'ImageSample'),
+                                  (14, 0xbf8c3f71, 'VAddF32')):
+            bad = sampled.copy()
+            bad[index] = word
+            self.probe([*bad, pixel.FULL, 0], reject=stop)
         # A mask selected in an iteration is usable before the back edge.
         # It is deliberately unavailable after the last iteration.
         mask = [0xbe8a0380, ZERO, 0x876a830a, inc, 0xbf066a81, 0x858c807e,
@@ -150,6 +176,48 @@ template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x)
                    reject="SCbranchScc0")
         self.probe([*bounded[:5], 0xbf8c3f70, *bounded[6:], pixel.FULL, 0],
                    reject="SCmpLtU32")
+
+    def test_cmpx_image_restore(self):
+        before = [0xbe98047e, 0xbefe0a7e, *vector(0, 0x40000000)]
+        arm = [0x7c3de4f9, 0x86060002, 0xbf880004, 0x7e080280, 0x7e0a0280,
+               0xf0000108, 0x00000004, restore(24), 0xbf8c3f70]
+        def fixture(bits, instructions):
+            return [*before, *vector(2, bits), *instructions, pixel.FULL, 0]
+
+        # A generated one-texel source tracks whether the access happens.
+        source = """#include <bit>
+using uint = unsigned;
+template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x); }
+struct uint2 { uint x,y; };
+constexpr bool operator<(uint2 a, uint2 b) { return a.x<b.x && a.y<b.y; }
+constexpr bool all(bool a) { return a; }
+struct float4 { float x,y,z,w; };
+struct Image {
+    uint reads{};
+    constexpr uint get_width() { return 1; }
+    constexpr uint get_height() { return 1; }
+    constexpr float4 read(uint2, uint) { ++reads; return {4.0f,0,0,0}; }
+};
+"""
+        for n, bits in enumerate((0x3f000000, 0x3f800000, 0x40000000, 0x7fc00000)):
+            stage = self.probe(fixture(bits, arm))
+            if not n:
+                compare = re.search(r'inline uint rdna_order.*?\n}\ninline bool rdna_compare.*?\n}', stage, re.S)
+                self.assertIsNotNone(compare)
+                source += compare[0].replace('inline', 'constexpr') + '\n'
+            body = re.search(r'    ArchivePixelOut out;\n(.*?)    out\.color0 = as_type<float4>\(uint4\((\w+),',
+                             stage, re.S)
+            self.assertIsNotNone(body)
+            expected = 0x40800000 if n else 0x40000000
+            source += (f'static_assert([] {{ Image image0;\n{body[1]}return image0.reads == {int(n>0)}u'
+                       f' && {body[2]} == {expected}u;}}());\n')
+        subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
+                       input=source, text=True, check=True)
+        for index, word in [(1, 0x86060030), (2, 0xbf880003), (3, 0xbe990380), (4, 0xbf800000),
+                            (7, restore(26)), (8, 0xbf8c3f71), (8, 0xbf800000)]:
+            bad = arm.copy()
+            bad[index] = word
+            self.probe(fixture(0, bad), reject='VCmpxNltF32')
 
     def test_layout(self):
         for address, center, z in ((0x702, 0, 4), (0x703, 2, 6), (0x72a, 5, 9)):

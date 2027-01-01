@@ -60,11 +60,14 @@ struct PixelLoop {
             case O::VMovB32: case O::VMulF32: case O::VAddF32: case O::VMadF32:
             case O::VMacF32: case O::VFmaF32: case O::VExpF32: case O::VSqrtF32:
             case O::VCvtF32I32: case O::VCvtF32U32: case O::VLshrrevB32: case O::VAddNcU32:
-            case O::VCndmaskB32: case O::ImageLoad: {
+            case O::VCndmaskB32: case O::ImageLoad:
+            case O::ImageSample: case O::ImageSampleLz: {
                 if (i.destination.kind != K::VectorRegister || i.source0.dpp || i.source0.dpp8)
                     return false;
                 if (i.op == O::ImageLoad && !post) return false;
-                const unsigned count = i.op == O::ImageLoad ? i.dataDwordCount : 1u;
+                const bool sample = i.op == O::ImageSample || i.op == O::ImageSampleLz;
+                if (sample && (post || !exit_test)) return false;
+                const unsigned count = i.op == O::ImageLoad || sample ? i.dataDwordCount : 1u;
                 if (!count || i.destination.reg+count > writes.size()) return false;
                 for (unsigned n = 0; n < count; ++n) writes.set(i.destination.reg+n);
                 break;
@@ -72,8 +75,18 @@ struct PixelLoop {
             case O::SWaitcnt:
                 // No scalar loads inside. A prior load can be drained only
                 // in the unconditional prefix, before an exit test.
-                if (exit_test) return false;
+                if (exit_test && i.rawWords[0] != 0xbf8c3f70u) return false;
                 break;
+            case O::SLshl1AddU32: {
+                // Per-iteration coordinate derived only from the current
+                // induction value. It cannot change the bound or survive exit.
+                const auto reg = scalar(i.destination);
+                if (!exit_test || step || reg == none || scratch[reg] ||
+                    scalar(i.source0) != scalar(test->source0) ||
+                    i.source1.kind != K::IntegerInlineConstant) return false;
+                scratch.set(reg);
+                break;
+            }
             case O::SMovB32:
                 if (post && scalar(i.destination) != none &&
                     (i.source0.kind == K::LiteralConstant || i.source0.kind == K::IntegerInlineConstant)) {
@@ -131,7 +144,7 @@ struct PixelLoop {
             if (limit.value > 0x7fffu) return false;
         } else {
             // Unsigned c < bound with ++c only on the taken path never
-            // wraps, even for UINT_MAX. The bound must be an intact load.
+            // wraps, even for UINT_MAX. Check the immutable source at exit_test.
             limit_reg = scalar(limit);
             if (post || test->op != O::SCmpLtU32 || limit_reg == none ||
                 limit_reg == counter || scratch[limit_reg]) return false;
@@ -194,7 +207,10 @@ struct PixelLoop {
             require(!pred.scc.empty());
             if (limit_reg != none) {
                 const auto limit = sm.value(limit_reg);
-                require(limit.terms.size() == 1 && limit.terms.front().op == ScalarOffset::loaded);
+                const auto& terms = limit.terms;
+                const bool shifted = terms.size() == 3 && terms[1].op == ScalarOffset::literal &&
+                                     terms[1].value < 32 && terms[2].op == ScalarOffset::shr;
+                require((terms.size() == 1 || shifted) && terms[0].op == ScalarOffset::loaded);
             }
             body += "        if (!(" + pred.scc + ")) {\n";
             transfer(inputs,body,true,require);
