@@ -1,5 +1,6 @@
 """Exercise locally generated ARM64 owners and a checked refusal with no game files."""
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 import hashlib
 import json
 import os
@@ -227,15 +228,20 @@ def check(build, fixture, folder):
             assert boundary['retired_submissions'] == boundary['retired_releases'] == 0
         compare(worker, game)
 
+    # Each switch must leave the other family and lifecycle calls alone.
+    def callback_modes():
+        for proofs, search in product('01', repeat=2):
+            yield proofs, search, dict(env, PS5_CALLBACK_TIMING='1',
+                                       PS5_EXPERIMENT_CALLBACK_PROOFS=proofs,
+                                       PS5_EXPERIMENT_BSEARCH=search)
+
     # Matching RX entry, changed target on failure, then an already-set flag.
     # Neither comparator experiment grants a shortcut to a lifecycle callback.
     game = folder / 'once-targets'
     subprocess.run([fixture, game, '1', game.name], check=True)
     worker, _ = prepare(game)
     states = []
-    for enabled in ('0', '1'):
-        probe = dict(env, PS5_CALLBACK_TIMING='1', PS5_EXPERIMENT_CALLBACK_PROOFS=enabled,
-                     PS5_EXPERIMENT_BSEARCH=enabled)
+    for _, _, probe in callback_modes():
         p = subprocess.run([worker, game, '--execute-session', '--native-arm64', '--validate-runtime'],
                            env=probe, capture_output=True, text=True, timeout=240)
         assert p.returncode == 1 and json.loads(p.stdout)['reason'] == 'unresolved_call'
@@ -255,7 +261,7 @@ def check(build, fixture, folder):
         assert (row['requests'], row['native'], row['invocations'], row['returns']) == (3, 1, 2, 2)
         assert not any(row[k] for k in ('unmatched', 'cancelled', 'pending'))
         states.append((json.loads(p.stdout), report))
-    assert states[0] == states[1]
+    assert all(state == states[0] for state in states[1:])
 
     # A nested service completes before the owner returns. A checkpoint
     # here would lose the pending flag and its host-side continuation.
@@ -272,8 +278,7 @@ def check(build, fixture, folder):
         subprocess.run([fixture, game, '3', mode], check=True)
         worker, _ = prepare(game)
         states = []
-        for enabled in ('0', '1'):
-            probe = dict(env, PS5_CALLBACK_TIMING='1', PS5_EXPERIMENT_BSEARCH=enabled)
+        for _, enabled, probe in callback_modes():
             p = subprocess.run([worker, game, '--execute-session', '--native-arm64', '--large-mappings',
                                 '--validate-runtime'], env=probe, capture_output=True, text=True, timeout=240)
             assert p.returncode == 1 and json.loads(p.stdout)['reason'] == 'unresolved_call'
@@ -296,7 +301,7 @@ def check(build, fixture, folder):
                 # arguments, statuses and results independently of event IDs.
                 report = [dict(entry, event=None) for entry in [*report['history'], report['current']]]
             states.append((json.loads(p.stdout), report))
-        assert states[0] == states[1], mode
+        assert all(state == states[0] for state in states[1:]), mode
 
     # Same signed worker, live registers and service history on both paths.
     # The effectful comparator records every ordered pair in guest memory.
@@ -310,8 +315,7 @@ def check(build, fixture, folder):
         subprocess.run([fixture, game, str(count), mode], check=True)
         worker, _ = prepare(game)
         states = []
-        for enabled in ('0', '1'):
-            probe = dict(env, PS5_CALLBACK_TIMING='1', PS5_EXPERIMENT_CALLBACK_PROOFS=enabled)
+        for enabled, _, probe in callback_modes():
             p = subprocess.run([worker, game, '--execute-session', '--native-arm64', '--large-mappings',
                                 '--validate-runtime'], env=probe, capture_output=True, text=True, timeout=240)
             assert p.returncode == 1 and json.loads(p.stdout)['reason'] == 'unresolved_call'
@@ -346,7 +350,7 @@ def check(build, fixture, folder):
                 assert int(owner['entries']) == entries + dispatch[mode]
                 assert int(owner['native_charges']) == charges + 13 * dispatch[mode]
                 assert report['worker_lifecycle'][0]['dispatches'] == 4 + 6 * count
-        assert states[0] == states[1]
+        assert all(state == states[0] for state in states[1:])
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, other = pool.map(prepare, [a, a])
