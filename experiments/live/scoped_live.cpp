@@ -371,7 +371,7 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
     ScopedCallbacks initial;
     uint64_t init_trap{};
     for (const auto& [pc, binding] : startup.targets) {
-        allow(pc);
+        allowed.insert({pc, pc + 1}, binding);
         if (binding->deferred || binding->required.module != "libc.prx") continue;
         const auto nid = std::string_view(binding->symbol).substr(0, 11);
         if (early_heap && nid == "bzQExy189ZI") continue;
@@ -1087,11 +1087,10 @@ void execute(cpu::Engine& engine, const loader::Plan& plan, PreparedStartup& sta
               engine.memory().read(regs.rsp, bytes) == cpu::CopyResult::ok, "invalid_scoped_stack");
         progress.caller = std::bit_cast<uint64_t>(bytes);
         auto* plugin = plugins.caller(thread, regs, progress.caller);
-        const auto& targets = plugin ? plugin->targets : startup.targets;
         auto& registry = plugin ? *plugin->registry : base_registry;
-        const auto found = targets.find(pc);
-        check(found != targets.end(), "invalid_scoped_call");
-        const auto& target = *found->second;
+        const auto* found = allowed.scoped(pc, startup.targets, plugin ? &plugin->targets : nullptr);
+        check(found, "invalid_scoped_call");
+        const auto& target = *found;
         progress.nid = target.symbol.substr(0, 11);
         const auto module = target.required.module ? std::string_view(*target.required.module) : std::string_view{};
         if (validation) validation->lifecycle.service(thread, progress.calls);
