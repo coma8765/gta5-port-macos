@@ -35,6 +35,8 @@ struct VertexState {
     // Opt in only for a linked, zero-based contiguous draw. Retranslate
     // whenever its invocation bounds, user bank or immutable bytes change.
     unsigned vertex_count{};
+    // Optional prior whole-draw evidence. Rechecked against this invocation.
+    const VertexCounterRequest::Draw* counter_draw{};
 };
 
 // Match a single straight-line producer and consumer. Normal lowering
@@ -641,9 +643,12 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 check(pos >= prefix && !pending && guards.front().clobbers_vcc);
                 const auto loop = VertexCounterLoop::prove(ops.subspan(pos-prefix),arm.restore,arm.target,
                                                            sm,vm,arm.before,byte_counts,check);
-                if (byte_counts.at(arm.before[loop.bound]) == 0) {
-                    // An unconditional AND with zero proves empty EXEC for
-                    // every lane. Discard the speculative index ALU. The
+                const bool empty = byte_counts.at(arm.before[loop.bound]) == 0;
+                auto request = empty ? std::nullopt :
+                    VertexCounterRequest::match(ops.first(pos),loop,stage,sm,arm.before,pc);
+                if (empty || (request && request->bypass(state,state.counter_draw,guards))) {
+                    // A zero mask or rechecked draw proves no iteration
+                    // runs. Discard the speculative index ALU. The
                     // local increment never published SCC and no VM work
                     // (including waits) has been issued on the real queue.
                     vgpr = arm.before;
@@ -654,8 +659,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
                 }
                 // A direct SGPR tuple is not evidence that its view exists
                 // on a wave which skips every iteration. Never add a binding.
-                if (auto request = VertexCounterRequest::match(ops.first(pos),loop,stage,sm,arm.before,pc))
-                    throw *request;
+                if (request) throw *request;
                 for (auto base : loop.descriptors)
                     if (std::ranges::none_of(stage.buffers,[&](const IndexedBuffer& view) {
                         return view.descriptor == DescriptorRef{-1,base-8} && !view.base_offset &&
