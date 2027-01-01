@@ -114,7 +114,7 @@ if(BUILD_TESTING)
                     buffer_writeback pixel_image_rebind pixel_exec_spill vertex_xy_select program_rebind relative
                     pixel_filtered_quad pixel_filtered_binding vertex_join_pair
                     vertex_count_arm vertex_direct_count vertex_scc_word_shape vertex_count_xy
-                    pixel_saved_vote pixel_exec_wide_payload)
+                    pixel_saved_vote pixel_exec_wide_payload pixel_nested_exec_pair pixel_exec_descriptor_pair)
     set(test_target archive_${component}_test)
     add_executable(${test_target} "${direct}/${test_target}.cpp")
     target_include_directories(${test_target} PRIVATE "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include")
