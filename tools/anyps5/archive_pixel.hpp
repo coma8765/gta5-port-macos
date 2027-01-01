@@ -2,6 +2,7 @@
 
 #include "archive_pixel_guarded_read.hpp"
 #include "archive_pixel_nested_exec_pair.hpp"
+#include "archive_pixel_single_exec_pair.hpp"
 #include "archive_pixel_scc.hpp"
 #include "archive_pixel_saved_vote.hpp"
 #include "archive_pixel_math.hpp"
@@ -53,6 +54,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     PixelPredicates pred;
     PixelReadChoice choices;
     PixelNestedExecPair nested;
+    PixelSingleExecPair single_pair;
     // Defer binding until VCCZ actually consumes this definition. SGPRs
     // can be recycled in between, so retain their compare-time provenance.
     struct UniformCompare {
@@ -189,7 +191,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         // Ordinary read choices still allow only mask writes or another choice.
         const bool filtered_mad = coverage.second_quad_filter && i.op == O::VMadF32 &&
                                   i.family == F::VOP3 && i.destination.kind == K::VectorRegister;
-        if (!choices.waiting.empty() && !delayed && !filtered_mad &&
+        if (!choices.waiting.empty() && !delayed && !filtered_mad && pc >= single_pair.drain &&
             i.op != O::SWaitcnt && i.op != O::SCbranchVccz) {
             require((i.op == O::SAndB64 || i.op == O::VCmpLtF32) && pred.pair(i.destination));
             for (const auto& word : choices.waiting) require((word.dst & ~1u) != physical(i.destination));
@@ -1088,6 +1090,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 if (pred.regions.size() == 1) retained_read = &i;
             } else if (!pending && !loop && !outer && !row && !mask_loop && choices.waiting.empty() &&
                        nested.issue(program,i,pred,sm,choices,body,require)) {
+                comparison.reset();
+            } else if (!loop && !outer && !row && !mask_loop && !pending && !coverage.empty &&
+                       !vote_join && !retained_end && back_edges.empty() &&
+                       single_pair.issue(program,i,pred,sm,result,choices,body,require)) {
                 comparison.reset();
             } else if (pixel_scalar_read(program,i,pred,sm,result,args,require)) {
                 nested.commit(pc,result.reads.back(),pred,body,require);
