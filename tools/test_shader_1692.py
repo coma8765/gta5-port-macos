@@ -65,6 +65,29 @@ template<class T, class U> constexpr T as_type(U x) { return std::bit_cast<T>(x)
         subprocess.run(["clang++", "-std=c++23", "-x", "c++", "-fsyntax-only", "-"],
                        input=source, text=True, check=True)
 
+    def test_turns(self):
+        stage = self.probe([*vector(1, 0x3e800000), 0x7e006b01, 0x7e046d01, pixel.FULL, 0])
+        self.assertIn("rdna_turn(r0, false)", stage)
+        self.assertIn("rdna_turn(r0, true)", stage)
+        helper = re.search(r'inline uint rdna_turn\(.*?\n\}', stage, re.S)
+        self.assertIsNotNone(helper)
+        # A quarter turn must reach sinpi / cospi as a signed half.
+        source = """#include <bit>
+using uint = unsigned;
+template<class T, class U> constexpr T as_type(U v) { return std::bit_cast<T>(v); }
+constexpr float sinpi(float v) { return v == 0.5f ? 1 : v == -0.5f ? -1 : throw 1; }
+constexpr float cospi(float v) { return v == 0.5f || v == -0.5f ? 0 : throw 1; }
+""" + helper[0].replace('inline ', 'constexpr ') + '\n'
+        for bits, sine, cosine in ((0, 0, 0x3f800000), (0x80000000, 0x80000000, 0x3f800000),
+                                   (0x3e800000, 0x3f800000, 0), (0xbe800000, 0xbf800000, 0),
+                                   (0x7f7fffff, 0, 0x3f800000), (0xff7fffff, 0, 0x3f800000),
+                                   (0x4b000000, 0, 0x3f800000), (0x7f800000, 0xffc00000, 0xffc00000),
+                                   (0xff800000, 0xffc00000, 0xffc00000), (0x7f800001, 0x7fc00001, 0x7fc00001)):
+            source += f'static_assert(rdna_turn({bits}u, false) == {sine}u);\n'
+            source += f'static_assert(rdna_turn({bits}u, true) == {cosine}u);\n'
+        subprocess.run(['clang++', '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'],
+                       input=source, text=True, check=True)
+
     def test_class_f32(self):
         prefix = [*vector(1, 0x7f800001), *scalar(4, 0x1f8)]
         suffix = [*select(VCC), pixel.FULL, 0]

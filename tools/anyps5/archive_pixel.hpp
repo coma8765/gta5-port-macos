@@ -45,7 +45,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     auto uniform_source = [&](const RdnaOperand& op, const std::string& value) {
         return op.kind != K::VectorRegister || uniform_values.contains(value);
     };
-    bool cube = false, unpack = false, classify = false;
+    bool cube = false, unpack = false, classify = false, turns = false;
     bool wqm = false, quad = false, median = false;
     std::string args, body;
     bool pending = false, norm = false, ended = false, pack = false;
@@ -601,9 +601,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require(i.family == F::VOP1 && (sdwa || src < 249 || src >= 255));
             const auto x = fp(i.source0);
             switch (i.op) {
-            // RDNA trigonometric input is measured in turns.
-            case O::VSinF32: emit_float("sinpi(2.0f * " + x + ")"); break;
-            case O::VCosF32: emit_float("cospi(2.0f * " + x + ")"); break;
+            case O::VSinF32: case O::VCosF32:
+                turns = true;
+                emit_bits("rdna_turn(" + read(i.source0) + (i.op == O::VCosF32 ? ", true)" : ", false)"));
+                break;
             case O::VFloorF32: emit_float("floor(" + x + ")"); break;
             case O::VRndneF32: emit_float("rint(" + x + ")"); break;
             case O::VTruncF32: emit_float("trunc(" + x + ")"); break;
@@ -1003,6 +1004,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
     result.source = "#include <metal_stdlib>\nusing namespace metal;\n";
     if (pred.compare_float) result.source += Compare::float_msl;
     if (classify) result.source += Compare::class_msl;
+    if (turns) result.source += turns_msl;
     if (unpack) result.source += half_input_msl;
     if (cube) result.source += cube_msl;
     // Order numeric bit patterns with -0 below +0. Like the pinned

@@ -129,6 +129,25 @@ def run(probe):
     pixel('damage', [*arm, 0xBF880001, 0x7E000281, mov(13, 129), *suffix], 'SCbranchExecz')
     pixel('nested-common', [*arm, save(14, VCC), 0xBF880001, 0x7E000281,
                             mov(22, 129), restore(14), restore(12)])
+    # A guarded literal or comparison replaces VCC inside this arm.
+    # At the join neither the old nor the new definition is reliable.
+    private_word = [mov(106, 255), 0x3E800000]
+    literal_arm = [0xBF068180, 0xBF840003, *private_word, 0x7E0A026A]
+    vertex('literal-guard', literal_arm, contains=['1048576000u', '? r'])
+    vertex('literal-guard-stale', [*literal_arm, 0x7E0A026A], 'VMovB32')
+    vertex('literal-guard-pair', [mov(107, 128), *literal_arm, 0x7E0A026B], 'VMovB32')
+    vertex('literal-guard-replaced', [*literal_arm, mov(106, 129), 0x7E0A026A], contains=['= 1u;'])
+    vertex('conditional-cmp', [0xBF068180, 0xBF840001, compare(0xC2, 128, 5), *select(VCC)],
+           'VCndmaskB32')
+    vertex('literal-guard-nested', [0xBF068180, 0xBF840004, *literal_arm[1:]], 'SMovB32')
+    vertex('literal-guard-masked', [compare(0xC2, 128, 5), save(24, VCC), *private_word], 'SMovB32')
+    vertex('literal-guard-descriptor', [0xBF068180, 0xBF840002, mov(16, 255), 0], 'SMovB32')
+    for op, ins, sign in ((0x7E0A6B05, 'VSinF32', 'false'), (0x7E0A6D05, 'VCosF32', 'true')):
+        vertex('turn', [op], contains=[f'rdna_turn(id, {sign})'])
+        vertex('turn-unready', [*xy, op], ins)
+        vertex('turn-missing', [op + 4], ins)
+        vertex('turn-sdwa', [(op & ~511) | 249, 0x00060605], ins)
+
     primitive_arm = [compare(0xC2, 128, 5), save(24, VCC), 0xBF880001, 0x7E0A0308]
     vertex('vertex-common', [*primitive_arm, *load[:2], restore(24), LOAD_WAIT, 0x7E0A020C],
            contains=['b0[0]', '? r'])
