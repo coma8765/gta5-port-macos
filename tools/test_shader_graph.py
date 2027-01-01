@@ -77,6 +77,20 @@ def run(probe):
     # A VM-only drain must neither reject nor release an outstanding
     # scalar read, even if the scalar wait is nested two levels deep.
     read = [0xF4080100, 0xFA000010]
+    # The sample can be skipped by an inner branch. Its only immediate
+    # successor is a jump to a full wait, shared with the outer alternate.
+    edge = [*coords, 0x7E100280, cmp, 0xBF840005, cmp, 0xBF840002, *sample]
+    other = [image[0], 0x00000804, vm]
+    arms = edge + [0xBF820003, *other]
+    pixel('edge-drain', arms + [vm, 0x7E000308], contains=['join', 'image0.sample'])
+    pixel('edge-partial', arms + [vm | 1, vm, 0x7E000308], 'SBranch')
+    pixel('edge-consume', arms + [0x7E000308, vm], 'SBranch')
+    pixel('edge-bypass', edge + [0xBF820004, *other, vm, 0x7E000308], 'SBranch')
+    pixel('edge-missing', edge + [0xBF82007F, *other, vm, 0x7E000308], decode_error='branch target')
+    pixel('edge-incoming', coords + image + arms + [vm, 0x7E000309])
+    pixel('edge-other-pending', coords + image + edge + [0xBF820001, 0x7E000309, vm], 'VMovB32')
+    scalar = [0xF4080400, 0xFA000010]
+    pixel('edge-scalar-pending', scalar + arms + [vm, 0x7E000210], 'VMovB32')
     pixel('nested-lgkm', read + nested + [LOAD_WAIT, 0x7E000204])
     pixel('nested-lgkm-pending', read + nested + [0x7E000204], 'VMovB32')
     pixel('nested-lgkm-conditional', read + nested[:-1] + [LOAD_WAIT, 0x7E000204], 'SWaitcnt')
