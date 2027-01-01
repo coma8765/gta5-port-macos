@@ -313,6 +313,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         bool clobbers_scc{};
         bool local_exec{};
         VertexVccRead target_read{};
+        std::optional<LaneMask> nested_pair{};
         std::optional<VertexVccArms> paired{};
         std::optional<VertexVccReload> reload{};
         std::optional<GuardedQuad> quad{};
@@ -615,6 +616,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
         vm.guard(guards.size(),check);
         bool guarded_reload = false, guarded_pair = false, target_read = false, paired = false, paired_x = false;
         bool guarded_quad = false, local_save = false;
+        bool nested_raw = false;
         bool local_product = false, local_increment = false;
         if (!guards.empty()) {
             for (const auto& g : guards)
@@ -784,10 +786,27 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             if (arm.waiting_pair)
                 check(d.kind == K::VectorRegister || i.rawWords[0] == 0xbf8cc07fu);
+            bool nested_wait = false;
+            if (guards.size() == 2 && arm.alternate_end == guards.front().target &&
+                arm.mask.uniform && guards.front().mask.uniform && !pending &&
+                (i.op == SLoadDword || i.op == SWaitcnt) && read_arm.nested(program,pc)) {
+                if (i.op == SWaitcnt) nested_wait = read_arm.nested_vm_wait(i,vm);
+                else {
+                    check(vm.issued == vm.retired && read_arm.nested_word(i,sm));
+                    arm.nested_pair = mask(d);
+                    nested_raw = true;
+                }
+            } else if (arm.nested_pair) {
+                if (pending) {
+                    check(i.op == SWaitcnt && i.wordCount == 1 && i.rawWords[0] == 0xbf8cc07fu);
+                    nested_wait = true;
+                } else check(i.op == SBranch || (i.op == VMovB32 && d.kind == K::VectorRegister));
+            }
             const bool target_compare = guards.size() == 1 && arm.target_read.compare(i,sm);
             const bool field_group = arm.fields && arm.fields->accepts(pc);
             check(field_group || guarded_quad || guarded_reload || local_save || local_product || local_increment ||
                   (i.op == SBranch && arm.alternate_end) ||
+                  nested_raw || nested_wait ||
                   private_compare || target_read || target_compare || guarded_pair || paired || scalar_arm || local_vcc || nested_vote ||
                   (i.op == SWaitcnt && !pending && guards.size() == 1) ||
                   i.op == SCbranchExecz || i.op == SCbranchVccz || i.op == SCbranchVccnz ||
@@ -1336,6 +1355,13 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             auto& g = guards.back();
             check(g.alternate_end && pc+4 == g.target && i.branchTarget == g.alternate_end);
             vm.alternate(guards.size(),check);
+            if (g.nested_pair) {
+                // The skipped load must leave the payload[2] vote intact.
+                const unsigned base = guards.front().target_read.data;
+                save(base,{});
+                masks[base] = *g.nested_pair;
+                g.nested_pair.reset();
+            }
             // Restart from the incoming definitions. The ordinary join
             // now selects the alternate against the completed first arm.
             vgpr.swap(g.before);
@@ -1651,6 +1677,7 @@ inline std::optional<MetalStage> lower_vertex_msl(const ShaderRecompiler::RdnaPr
             }
             if (guards.empty()) unconditional_reads.push_back(stage.reads.size()-1);
             if (paired) guards.back().paired->record(stage.reads.back(),physical(d),i.dataDwordCount);
+            if (nested_raw) guards.front().target_read.select_word(stage.reads,unconditional_reads,check);
             if (target_read) guards.back().target_read.validate(stage.reads,check);
             const auto& r = stage.reads.back();
             if (required_prefix && guards.empty() && r.prefix() &&
