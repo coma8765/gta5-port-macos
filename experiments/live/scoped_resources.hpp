@@ -619,6 +619,23 @@ class Snapshotter {
                         continue;
                     }
                 }
+                // Only a declared indirect image can use both immutable
+                // snapshots. A direct DCC sample still needs its ordered owner.
+                if (indexed_inputs && indexed && independent_vm && bank==0xc && pixel &&
+                    declared==&pixel->extended && declared->direct_images[i] && &words!=&state.sh &&
+                    d[3]==0x91b00fac && (d[1]&~0xc00000ffu)==(50u<<20)) {
+                    const auto image=image_words();
+                    if (!image) throw gpu::Error{"invalid_indexed_extended_bank",draw};
+                    const auto layout=gpu::dcc_sampled_layout(*image);
+                    for (const auto& plane:{layout.color,layout.keys}) {
+                        const auto [base,bytes]=plane;
+                        if (bytes>read_limit)
+                            throw gpu::Error{"indexed_sample_budget",draw,base,bytes,"resource"};
+                        if (mappings.gpu_readable(engine,base,bytes)) fetch(base,bytes);
+                        else missing(base,bytes);
+                    }
+                    continue;
+                }
                 // Capture only declared pixel inputs. Unknown controls
                 // continue through the ordinary descriptor checks below.
                 if (indexed_inputs && indexed && bank==0xc && declared && declared->direct_images[i] &&

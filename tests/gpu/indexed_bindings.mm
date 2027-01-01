@@ -726,6 +726,50 @@ void check(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
         for (size_t i=0;i<pixels.size();i+=4)
             if (pixels[i]!=255 || std::abs(int(pixels[i+1])-55)>1 || pixels[i+2]!=255 || pixels[i+3]!=255)
                 throw std::runtime_error("wrong indexed array layer or sRGB channels");
+        {
+            Fixture ext;
+            ext.layered_lookup();
+            auto& ps=ext.draw.fragment;
+            const Words packed{0x200,50u<<20,0,0x91b00fac,0,0x700000,0x6b0000,5};
+            for (auto& r:ext.capture.resources) {
+                if (r.address==0x4000) {
+                    auto set=[&](size_t i,Word value) {std::memcpy(r.bytes.data()+4*i,&value,4);};
+                    set(42,20);
+                    set(53,44|(0x8028u<<16));
+                }
+                if (r.address==0xc000) {
+                    r.bytes.resize(80);
+                    std::memcpy(r.bytes.data()+48,packed.data(),32);
+                }
+            }
+            std::ranges::copy(packed,ps.bindings[1].guest_descriptor.begin()+8);
+            for (Word i=16;i<24;++i) ext.bindings.sh[12+i]=0;
+            std::memset(ps.push_constants.data()+64,0,32);
+            ext.add(0x20000,Words(65536/4,1023u<<10));
+            ext.add(0x50000,Words(4096/4,0xffffffffu));
+            auto render=[&] {
+                return replay_bound_indexed_batch(queue,target,initial,lookup,vs,
+                    indexed_binding_inputs(ext,ext.draw,IndexedBindingScope::independent));
+            };
+            auto expect=[&](unsigned green) {
+                const auto out=render();
+                if (out.size()!=pixels.size()) throw std::runtime_error("short extended DCC output");
+                for (size_t i=0;i<out.size();i+=4)
+                    if (out[i]!=0 || out[i+1]!=green || out[i+2]!=255 || out[i+3]!=255)
+                        throw std::runtime_error("wrong extended DCC sample");
+            };
+            expect(255);
+            for (auto at:{0xc000,0x20000,0x50000}) {
+                ext.memory.stale_padding=at;
+                reject("changed_indexed_binding",render);
+            }
+            ext.memory.stale_padding=0;
+            auto& meta=ext.capture.resources.back().bytes;
+            meta.back()=0;
+            reject("mixed_dcc_keys",render);
+            std::ranges::fill(meta,0);
+            expect(0);
+        }
         array[@"metal_index"]=@4;
         reject("indexed_pair_slot_collision",execute);
         array[@"metal_index"]=@7;

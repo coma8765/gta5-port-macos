@@ -3202,12 +3202,14 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
                 const auto& [view,bytes,encoding] = ordered->images[i];
                 using Encoding = IndexedOrderedSamples::Image::Encoding;
                 const bool rg = view.format==TiledPixelFormat::rg16_float;
+                const bool packed = encoding==Encoding::rgb10a2_tiled;
                 const auto format = rg ? MTLPixelFormatRG16Float :
+                    packed ? MTLPixelFormatRGB10A2Unorm :
                     encoding==Encoding::r8 ? MTLPixelFormatR8Unorm :
                     encoding==Encoding::bgra_srgb ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm;
                 auto texture = metal::color_texture(device,format,view.width,view.height,MTLTextureUsageShaderRead);
                 std::vector<uint8_t> linear;
-                if (rg) {
+                if (rg || packed) {
                     linear.resize(size_t(view.row_bytes())*view.height);
                     realtime_detail::unpack_attachment(view,bytes,linear);
                 }
@@ -3215,7 +3217,7 @@ void with_indexed_bindings(id<MTLCommandQueue> queue, IndexedBatchItem item, NSD
                     if (!texture || bytes.size()!=size_t(view.width)*view.height) fail("indexed_sample_upload");
                     [texture replaceRegion:MTLRegionMake2D(0,0,view.width,view.height) mipmapLevel:0
                                  withBytes:bytes.data() bytesPerRow:view.width];
-                } else if (!metal::upload_color8(texture,0,rg ? linear : bytes,view.row_bytes()))
+                } else if (!metal::upload_color8(texture,0,(rg || packed) ? linear : bytes,view.row_bytes()))
                     fail("indexed_sample_upload");
                 textures.at(i)=texture;
             }

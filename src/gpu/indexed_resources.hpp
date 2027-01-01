@@ -63,7 +63,7 @@ struct IndexedOrderedSamples {
     struct Image {
         TiledSurface view;
         std::vector<uint8_t> bytes;
-        enum class Encoding { color, r8, bgra_srgb } encoding{};
+        enum class Encoding { color, r8, bgra_srgb, rgb10a2_tiled } encoding{};
     };
     std::optional<IndexedArrayUse> layered;
     std::vector<Image> images;
@@ -358,6 +358,13 @@ class Resolver {
                         auto bytes = in.read_rg16(slot,t);
                         require(bytes.size()==view.size,"indexed_sample_mismatch");
                         samples.images.push_back({view,std::move(bytes)});
+                    } else if (slot>=32 && t[3]==0x91b00fac && (t[1]&~0xc00000ffu)==(50u<<20)) {
+                        const auto layout=dcc_sampled_layout(t);
+                        auto pixels=read(layout.color.address,layout.color.bytes);
+                        const auto keys=read(layout.keys.address,layout.keys.bytes);
+                        materialize_dcc_sample(layout,pixels,keys);
+                        samples.images.push_back({rgba_tiles(layout.color.address,layout.width,layout.height),
+                            std::move(pixels),IndexedOrderedSamples::Image::Encoding::rgb10a2_tiled});
                     } else if (t[3]==0x90500204 && layered && !image->image_samplers[i]) {
                         const auto draw=in.draw.packet_word_offset;
                         const auto view=indexed_standard_input(t,draw);
