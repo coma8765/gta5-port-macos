@@ -29,6 +29,46 @@ struct VertexState {
     std::span<const ps5::gpu::Snapshot> fixture{}; // arithmetic-only --vertex-inspect
 };
 
+// Preserve a scalar equality through independent lane restores up to the
+// descriptor select. The first restored word feeds a vector multiply. Neither
+// the restores nor the explicit predicate may replace that word, the compared
+// input or any descriptor component. Normal lowering still validates each op.
+inline unsigned spill_descriptor_select(std::span<const ShaderRecompiler::RdnaInstruction> ops) {
+    using namespace ShaderRecompiler;
+    using K = RdnaOperandKind;
+    using F = RdnaInstructionFamily;
+    using enum RdnaOpcode;
+    if (ops.size() < 9) return 0;
+    const auto& eq = ops[0];
+    const auto& cmp = ops[3];
+    const auto& move = ops[5];
+    const auto& mul = ops[6];
+    const auto& pick = ops[7];
+    const auto& load = ops[8];
+    if (eq.op != SCmpEqU32 || eq.source0.kind != K::ScalarRegister ||
+        eq.source1.kind != K::IntegerInlineConstant || eq.source1.value ||
+        load.op != BufferLoadFormatXyzw || load.source2.kind != K::VccHi) return 0;
+    const unsigned base = load.source1.reg, factor = ops[1].destination.reg;
+    auto independent = [&](const auto& op, unsigned count) {
+        const unsigned r = op.destination.reg;
+        return op.destination.kind == K::ScalarRegister &&
+               (eq.source0.reg < r || eq.source0.reg >= r+count) &&
+               (r+count <= base || r >= base+4) &&
+               (&op == &ops[1] || factor < r || factor >= r+count);
+    };
+    for (unsigned n : {1u,2u,4u})
+        if (ops[n].op != VReadlaneB32 || !independent(ops[n],1)) return 0;
+    if (cmp.op != VCmpGtF32 || !independent(cmp,2) ||
+        move.op != VMovB32 || move.family != F::VOP1 ||
+        mul.op != VMulLoU32 || mul.family != F::VOP3 ||
+        mul.source0.kind != K::ScalarRegister || mul.source0.reg != factor ||
+        mul.source1.kind != K::VectorRegister ||
+        pick.op != SCselectB32 || pick.destination.kind != K::ScalarRegister ||
+        pick.destination.reg != base+3 || pick.source0.kind != K::ScalarRegister ||
+        pick.source0.reg != base+3 || pick.source1.kind != K::VccLo) return 0;
+    return pick.programCounter;
+}
+
 // Nonlegacy NGG Vertex ABI, no embedded fetch offsets. The pixel stage
 // must consume only components supplied in the varying masks.
 // The draw must provide the original topology and vertex indices.
@@ -78,6 +118,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     std::array<std::string, 108> words{};
     std::string scc;
     ScalarOffset comparison;
+    unsigned spill_select_pc = 0;
     ProgramAdd relocation;
     // A conditional VCC pair may borrow an existing direct buffer slot
     // only if an unconditional read also binds the entire required prefix.
@@ -399,17 +440,29 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             check(i.family == F::SOP2 && (phase == body ||
                   (parameters && vcc_field_valid && i.wordCount == 1 &&
                    d.kind == K::VccLo && a.kind == K::ScalarRegister && b.kind == K::VccLo)));
-            const auto src = pair(a), dst = pair(d);
+            const auto src = pair(a);
+            const auto dst = physical(d);
+            using E = ScalarOffset;
+            const auto z = b.kind == K::IntegerInlineConstant || b.kind == K::LiteralConstant ?
+                E{{{E::literal,b.value}}} : sm.value(physical(b));
+            if (dst == 102) {
+                // Only extend the body extraction destination, never mask pairs.
+                // A retired DWORD supplies a two-bit index into four 16-bit
+                // slots. The 12-bit field ends at most at bit 59.
+                check(phase == body && i.wordCount == 1 && a.kind == K::ScalarRegister && b.kind == K::ScalarRegister);
+                const auto& t = z.terms;
+                check(t.size() == 9 && t[0].op == E::loaded && t[1].op == E::literal &&
+                      t[1].value <= 30 && t[2].op == E::shr && t[3] == E::Term{E::literal,3} &&
+                      t[4].op == E::bit_and && t[5] == E::Term{E::literal,4} && t[6].op == E::shl &&
+                      t[7] == E::Term{E::literal,12u << 16} && t[8].op == E::add);
+            } else pair(d);
             // Snapshot all three source words before an overlapping SGPR/VCC write.
             const auto low = word(src), high = word(src+1), field = read(b);
             uses_extract64 = true;
             const auto args = low + ", " + high + ", " + field;
             const auto lo = emit("vertex_extract64(" + args + ", false)");
             const auto hi = emit("vertex_extract64(" + args + ", true)");
-            using E = ScalarOffset;
             const auto x = sm.value(src), y = sm.value(src+1);
-            const auto z = b.kind == K::IntegerInlineConstant || b.kind == K::LiteralConstant ?
-                E{{{E::literal,b.value}}} : sm.value(physical(b));
             save(dst, lo, E::three(E::extract_lo,x,y,z));
             save(dst+1, hi, E::three(E::extract_hi,x,y,z));
             scc = "(" + lo + " | " + hi + ") != 0u";
@@ -639,6 +692,8 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                   (parameters && i.op == SCmpEqU32 && a.kind == K::IntegerInlineConstant &&
                    b.kind == K::VccLo)));
             comparison = scalar_result(sm,i);
+            spill_select_pc = comparison && !spills.empty() ?
+                spill_descriptor_select(std::span(program.instructions).subspan(&i - program.instructions.data())) : 0;
             scc = Compare::integer(i.op,read(a),read(b));
             break;
         case SCselectB32:
@@ -1181,7 +1236,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                                      i.op == VAddNcU32)) || select ||
             (i.family == F::VOP3 && (i.op == VMed3F32 || i.op == VMadF32 || i.op == VLshlAddU32)) ||
             (i.family == F::MUBUF && (i.op == BufferLoadFormatXyz || i.op == BufferLoadFormatXyzw));
-        if (i.op != SCmpEqU32 && i.op != SCmpLgU32 && !preserves_comparison)
+        if (i.op != SCmpEqU32 && i.op != SCmpLgU32 && !preserves_comparison && pc >= spill_select_pc)
             comparison = {};
         pc += i.wordCount * 4;
     } catch (const ScalarMemory::DataflowError&) {

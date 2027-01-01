@@ -506,6 +506,127 @@ void scheduled_descriptor() {
     reject_descriptor(mixed,136);
 }
 
+void spill_descriptors() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    for (bool extract : {false,true}) {
+        auto code = fixture(20,3);
+        code.resize(14);
+        code.insert(code.end(), {
+            0xf40c0304,0xfa000000,0xbf8cc07f, // s12:19 from s8:9
+            0x93ebff10,0x80005,               // VCC high = byte offset from s16
+        });
+        if (extract) {
+            code.insert(code.end(), {
+                0xbe8403ff,0x01230fac,0xbe8503ff,0x0fac0456,
+                0x93a8ff12,0x20005,            // s40 = bits 5:6 of s18
+                0x98a8ff28,0xc0000,           // field = 12:16*index
+                0x94e62804,                   // s102:103 = extract(s4:5, s40)
+                0x886aff66,0x4d000,           // rebuild control from low half
+                0x7e140267,                   // consume upper half too
+                0xbf068011,                   // s17 == 0
+            });
+        } else {
+            code.insert(code.end(), {
+                0xbeea03ff,0x4dfac,
+                0xd7610019,0x10212,0xd7610019,0x10413,0xd7610019,0x10610,
+                0xbe920380,                   // reuse s18 after spilling it
+                0xbf068011,
+                0xd7600028,0x10319,0xd7600029,0x10519,
+                0x7c0900f9,0x86869810,        // independent predicate s24:25
+                0xd760002a,0x10719,
+                0x7e32020e,                   // scratch is now free
+                0xd569001a,0x20a28,           // restored s40 * id
+            });
+        }
+        const auto pick = unsigned(code.size());
+        code.insert(code.end(), {
+            0x850f6a0f,0xe00c2004,0x6b030c05,0xbf8c3f70,
+            0xf80008cf,0x0f0e0d0c,0xbf810000
+        });
+        auto stage = vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code));
+        if (stage.buffers.size() != 1 || stage.buffers.front().formatted_words != 4 ||
+            !stage.source.contains("id < shape0.y ? data0[id * shape0.x + 4u] : 0u") ||
+            !stage.source.contains(extract ? ", true);" : "b0[6] * id;"))
+            throw std::runtime_error("lost scalar source or formatted bounds");
+        const auto& request = stage.buffers.front();
+        std::array<Word,2> users{0x1000,0};
+        std::array<Word,8> table{0x2000,28u << 16,2,0,8u << 5,1};
+        uint8_t data[56]{};
+        const Snapshot memory[]{{0x1000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}},
+                                {0x2000,data}};
+        auto view = [&](Word control) {
+            auto bound = archive_graphics::bind(stage.reads,users,memory);
+            auto desc = descriptor<4>(request.descriptor,stage.reads,bound,users);
+            if (desc != std::array<Word,4>{table[0],table[1],table[2],control})
+                throw std::runtime_error("wrong selected descriptor");
+            return indexed_view(request,desc,memory,stage.reads,bound,users);
+        };
+        auto invalid = [&](Word control) {
+            try { (void)view(control); }
+            catch (const Error&) { return; }
+            throw std::runtime_error("accepted invalid spill descriptor");
+        };
+        for (Word index : {0u,1u,2u,3u}) {
+            table[6] = index << 5;
+            if (extract && (index == 1 || index == 2)) invalid(index == 1 ? 0x4d123 : 0x4d456);
+            else if (view(0x4dfac).address != 0x2008) throw std::runtime_error("wrong offset");
+        }
+        table[5] = 0;
+        invalid(0); // select the loaded control
+        table[3] = 0x4dfac;
+        table[4] = 0;
+        if (view(0x4dfac).address != 0x2000) throw std::runtime_error("stale offset");
+        for (Word offset : {1u,12u}) {
+            table[4] = offset << 5;
+            invalid(0x4dfac);
+        }
+        table[4] = 0;
+        table[2] = 3;
+        invalid(0x4dfac); // snapshot has only two records
+        auto reject_at = [&](Code bad, unsigned index, Word change, unsigned stop) {
+            bad.at(index) ^= change;
+            try { (void)translate(bad); }
+            catch (const std::runtime_error& e) {
+                if ((std::string(e.what()) + " ").contains("at byte " + std::to_string(4*stop) + " ")) return;
+                throw;
+            }
+            throw std::runtime_error("accepted invalid descriptor schedule at " + std::to_string(index));
+        };
+        reject_at(code,16,0x100,17); // pending offset source
+        reject_at(code,17,1u << 16,pick+1); // VCC high undefined
+        reject_at(code,pick+2,2u << 16,pick+1); // incomplete descriptor
+        reject_at(code,pick+3,1,pick+4); // vector load outstanding
+        if (extract) {
+            reject_at(code,27,1u << 16,27); // odd destination
+            reject_at(code,27,14u << 16,27); // s104:105
+            reject_at(code,27,1,27); // odd source
+            reject_at(code,27,4,27); // undefined s0:1
+            reject_at(code,24,1u << 16,27); // three-bit index
+            reject_at(code,26,16,27); // field can cross bit 63
+            auto stale = code;
+            stale.insert(stale.begin()+27,0xbea80380);
+            reject_at(stale,27,0,28); // field overwritten
+            for (Word reg : {4u,5u,40u,102u,103u}) {
+                auto pending = code;
+                pending.insert(pending.begin()+27,{0xf4000004u | (reg << 6),0xfa000000});
+                pending.insert(pending.begin()+30,0xbf8cc07f);
+                reject_at(pending,29,0,29);
+            }
+        } else {
+            reject_at(code,pick-8,8u << 9,pick-9); // unsaved slot
+            reject_at(code,pick-9,1,pick+1); // replace restored factor
+            reject_at(code,pick-9,41u ^ 13u,pick+1); // replace descriptor stride
+            reject_at(code,pick-9,41u ^ 17u,pick+1); // replace comparison input
+            reject_at(code,pick-1,1,pick+1); // multiply uses another reload
+            reject_at(code,pick-6,8u << 8,pick+1); // predicate overwrites s17
+            reject_at(code,pick-3,code[pick-3] ^ 0x87128310u,pick+1); // SCC overwritten
+            for (Word change : {4u,12u}) // no extension to XYZ or X
+                reject_at(code,pick+1,change << 16,pick+1);
+        }
+    }
+}
+
 void formatted_offsets() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -632,6 +753,7 @@ int main() try {
     formatted_offsets();
     scheduled_descriptor();
     indexed_descriptor_select();
+    spill_descriptors();
     {
         auto code = fixture(20,3);
         code.resize(14);
