@@ -1811,6 +1811,40 @@ int main() try {
     reject_at(guarded({lane3,copy_mask,full,in_place | 0x100}),17); // inline one
     reject_at(guarded({lane3,copy_mask,full,in_place | 1}),17); // odd source
     reject_at(guarded({lane3,copy_mask,full,in_place,save,execz | 3,load,offset,wait,restore}),20);
+    // Explicit SDWA destination. Replacing VCC_LO before the select must
+    // not change the saved predicate. VCC_HI need never be defined.
+    constexpr Word select20 = inputs | (20u << 18);
+    for (Word bits : {0u,0x80000000u,1u,0xbf800000u,0x7f800000u,0xff800000u,
+                      0x7fc00000u,0xff800001u}) {
+        const auto src = translate(guarded({0xbeea03ff,bits,neq_vcc,pair20,
+                                            0xbeea0380,choose,select20}));
+        const auto expected = "(rdna_compare(0u, " + std::to_string(bits) + "u, 13u)) ? inst : id;";
+        if (!src.contains(expected) ||
+            archive_graphics::scalar_zero_f32(bits) != (std::bit_cast<float>(bits) == 0.0f))
+            throw std::runtime_error("wrong saved VCC low inequality");
+    }
+    const auto retired_neq = guarded({load_lo,offset,wait,neq_vcc,pair20,choose,select20});
+    if (!translate(retired_neq).contains("(rdna_compare(0u, b4[0], 13u)) ? inst : id;"))
+        throw std::runtime_error("lost retired VCC low word");
+    reject_at(guarded({neq_vcc,pair20}),14);
+    reject_at(guarded({0xbeea0381,load_lo,offset,neq_vcc,pair20}),17);
+    reject_at(guarded({load_lo,offset,wait | 0x100,neq_vcc,pair20}),17);
+    reject_at(guarded({0xbeea0381,0x7d840a83,neq_vcc,pair20}),16);
+    reject_at(guarded({0xbeea0381,neq_vcc,pair20,choose,select_vcc}),17);
+    for (Word half : {20u,21u}) {
+        const Word issue = 0xf4200000 | (half << 6) | 6u;
+        reject_at(guarded({0xbeea0381,issue,offset,neq_vcc,pair20}),17);
+        reject_at(guarded({0xbeea0381,neq_vcc,pair20,0xbe800380 | (half << 16),
+                           choose,select20}),18);
+        reject_at(guarded({0xbeea0381,0xbe800381 | (half << 16),neq_vcc,pair20,
+                           0x7e0a0200 | half}),18);
+    }
+    for (Word dst : {0u,21u,102u})
+        reject_at(guarded({0xbeea0381,neq_vcc,0x86868080u | (dst << 8)}),15);
+    for (unsigned bit = 16; bit < 32; ++bit) reject(retired_neq,18,1u << bit);
+    reject(retired_neq,18,1u); // nonzero inline operand
+    reject(retired_neq,18,1u << 15); // implicit with nonzero destination field
+    reject_at(guarded({0xbeeb0381,neq_vcc | (1u << 9),pair20}),15);
     for (Word bits : {0u,0x80000000u,0x7fc00000u,0xbf800000u,1u}) {
         const auto expected = "(rdna_compare(0u, " + std::to_string(bits) + "u, 13u)) ? inst : id;";
         for (Word dst : {20u,106u}) {

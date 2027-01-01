@@ -920,16 +920,17 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             if (i.op == VCmpNeqF32) {
                 check(i.wordCount == 2 && (i.rawWords[0] & 511) == 249 && i.opcodeId == 13 &&
                       a.kind == K::IntegerInlineConstant);
+                // Both destinations accept the same DWORD sources. Read VCC_LO
+                // as a word before predicate() publishes either destination pair.
+                check(i.sourceCount == 2 && (b.kind == K::ScalarRegister ||
+                      (immediate(a,0) && b.kind == K::VccLo)));
                 const auto mod = i.rawWords[1];
                 if (mod & 0x8000u) {
                     // Explicit nonzero SGPR pair. Validate both words in predicate().
                     check((mod & 0xffff00ffu) == 0x86860080u && d.kind == K::ScalarRegister &&
-                          d.reg != 0 && b.kind == K::ScalarRegister);
+                          d.reg != 0);
                 } else {
-                    // VCC_LO may itself hold the input DWORD. Read it before
-                    // publishing the predicate, which invalidates both halves.
-                    check((mod & 0xffffff00u) == 0x86860000u && d.kind == K::VccLo &&
-                          (b.kind == K::ScalarRegister || (immediate(a,0) && b.kind == K::VccLo)));
+                    check((mod & 0xffffff00u) == 0x86860000u && d.kind == K::VccLo);
                 }
             } else if (abs_lt) {
                 // Implicit VCC = abs(VGPR) < VCC_LO. Snapshot the old DWORD
