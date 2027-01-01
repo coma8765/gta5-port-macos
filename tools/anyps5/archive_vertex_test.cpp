@@ -2391,16 +2391,16 @@ int main() try {
     }
     // s15 selects the descriptor control, s18 supplies the byte offset.
     // Replace both after issue. VADDR aliases Y and the old POS0/PARAM0 X.
-    for (Word width : {2u,4u}) {
+    for (Word width : {2u,3u,4u}) {
         using namespace archive_graphics;
         using namespace ps5::gpu;
-        const Word op = width == 2 ? xy : 0xe00c2004;
+        const Word op = width == 2 ? xy : width == 3 ? 0xe0082004 : 0xe00c2004;
         const Word operands = 0x12030809;
         auto program = fixture(20,7);
         program.insert(program.end()-1,{
             0xf40c0304,offset,wait,0x886a8010,0xbf068011,select15,
             0xf8000203,0x0709,op,operands,0x880f8080,0x88128080,vmwait,
-            width == 2 ? 0xf8000213u : 0xf800021fu,0x0b0a0908
+            0xf8000210u | ((1u << width)-1),0x0b0a0908
         });
         const auto stage = decode(program);
         const auto& req = stage.buffers.at(0);
@@ -2451,6 +2451,50 @@ int main() try {
             table[6] = 4;
             table[3+choice] = 0x14204;
             invalid();
+        }
+        if (width == 3) {
+            if (!stage.source.contains("as_type<float>(word124_1), as_type<float>(word124_2), 0.0f)") ||
+                stage.source.contains("word124_3"))
+                throw std::runtime_error("wrong XYZ export width or order");
+            // Select s18 or VCC_LO using s19, independently of the
+            // descriptor choice in s17. Both selections survive reuse.
+            auto selected = program;
+            selected.insert(selected.begin()+31,{init_lo,4,0xbf068013,0x85126a12});
+            selected[35] = 0xe0082000; // IDXEN, no immediate displacement
+            const auto offsets = decode(selected);
+            const auto& request = offsets.buffers.at(0);
+            for (Word control : {0u,1u}) for (Word choice : {0u,1u}) {
+                table[5] = control;
+                table[3+control] = 0x4dfac;
+                table[4-control] = 0x14204;
+                table[6] = 0;
+                table[7] = choice;
+                const Snapshot memory[]{{0x1000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}},
+                                        {0x2000,data}};
+                auto bound = archive_graphics::bind(offsets.reads,users,memory);
+                auto desc = descriptor<4>(request.descriptor,offsets.reads,bound,users);
+                auto result = indexed_view(request,desc,memory,offsets.reads,bound,users);
+                if (request.extent != 12 || result.address != 0x2000+4*choice ||
+                    result.bytes[24+8] != (choice ? 14 : 13))
+                    throw std::runtime_error("wrong selected XYZ offset or Z word");
+            }
+            auto stale = selected;
+            stale.insert(stale.begin()+35,{lo,equal_lo,0x8592807e}); // mask replaces s18:19
+            reject_at(stale,38);
+            auto first = position_first();
+            first.insert(first.begin()+18,{op,0x08030809,vmwait});
+            reject_at(first,18);
+            reject(program,31,0x2000); // missing IDXEN
+            reject(program,31,1); // unaligned immediate
+            reject(program,32,1u << 23); // TFE
+            auto early = program;
+            early[35] = 0xbf8cff0f;
+            reject_at(early,36); // export wait leaves XYZ outstanding
+            early.erase(early.begin()+35);
+            reject_at(early,35);
+            auto alias = program;
+            alias.insert(alias.begin()+33,{op,0x12030b0a}); // pending Z as index
+            reject_at(alias,33);
         }
         // Snapshot PARAM1 before using the selected mask to overwrite Y.
         constexpr Word exp_wait = 0xbf8cff0f;
