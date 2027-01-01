@@ -13,6 +13,19 @@ namespace archive_graphics {
 // identity only. Never read, mutate or borrow a captured allocation.
 class PixelWriteback {
     const uint64_t address;
+
+    // Keep padding in the image output range. Snapshot storage may be
+    // replaced between requests, so compare guest byte intervals.
+    unsigned extent() const { return kind == OutputKind::image ? 256 : 4; }
+
+    void disjoint(ps5::gpu::Address start, size_t size) const {
+        using namespace ps5::gpu;
+        if (!size) return;
+        if (size-1 > UINT64_MAX-start)
+            throw Error{"range_overflow",0,start,size,"resource"};
+        if (start <= address ? address-start < size : start-address < extent())
+            throw Error{"output_alias",0,address};
+    }
 public:
     const OutputKind kind;
     uint32_t value = 0;
@@ -20,15 +33,9 @@ public:
     PixelWriteback(const ps5::gpu::SubmissionCapture& capture, uint64_t base, OutputKind output)
         : address(base), kind(output) {
         using namespace ps5::gpu;
-        // Reserve the entire linear image row, including its padding.
-        const unsigned bytes = kind == OutputKind::image ? 256 : 4;
-        if (capture.origin != Origin::generated || !base || base % bytes)
+        if (capture.origin != Origin::generated || !base || base % extent())
             throw Error{"invalid_output_address",0,base};
-        check_resource_range(base,bytes);
-        auto disjoint = [&](Address start, size_t size) {
-            if (size && start < base+bytes && (start >= base || base-start < size))
-                throw Error{"output_alias",0,base};
-        };
+        check_resource_range(base,extent());
         for (const auto* b : {&capture.commands,&capture.vertex,&capture.fragment})
             disjoint(b->address,b->words.size()*4);
         for (const auto& r : capture.resources) disjoint(r.address,r.bytes.size());
@@ -37,7 +44,9 @@ public:
     // One immutable descriptor, one write, no other memory, EXEC changes,
     // discards or control edges. Completion orders host readback.
     unsigned validate(const ShaderRecompiler::RdnaProgram& program,
-                      std::span<const uint32_t> users) const {
+                      std::span<const uint32_t> users,
+                      std::span<const ps5::gpu::Snapshot> memory) const {
+        for (const auto& r : memory) disjoint(r.address,r.data.size());
         using enum ShaderRecompiler::RdnaOpcode;
         using K = ShaderRecompiler::RdnaOperandKind;
         std::optional<unsigned> write;
