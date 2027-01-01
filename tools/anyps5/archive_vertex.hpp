@@ -817,7 +817,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 expr = float_result(d,i.op == VFractF32 ? fract_f32(x) :
                                     i.op == VExpF32 ? "exp2(" + x + ")" : "log2(" + x + ")");
             }
-            else if (i.family == F::VOP1 && (i.op == VRcpF32 || i.op == VRcpIflagF32 ||
+            else if (i.family == F::VOP1 && i.op == VFloorF32) {
+                check(i.wordCount == 1 && i.sourceCount == 1 &&
+                      (a.kind == K::ScalarRegister || a.kind == K::VccLo ||
+                       a.kind == K::VccHi || a.kind == K::VectorRegister));
+                expr = "as_type<uint>(floor(" + as_float(a) + "))";
+            } else if (i.family == F::VOP1 && (i.op == VRcpF32 || i.op == VRcpIflagF32 ||
                      i.op == VTruncF32 || i.op == VCvtU32F32 || i.op == VCvtI32F32 || i.op == VSqrtF32 ||
                      i.op == VRsqF32 || i.op == VRndneF32 || i.op == VCeilF32)) {
                 const auto src = i.rawWords[0] & 511u;
@@ -839,7 +844,12 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 expr = "as_type<uint>(float(" + read(a) + "))";
             else if (i.family == F::VOP1 && i.op == VCvtF32I32)
                 expr = "as_type<uint>(float(as_type<int>(" + read(a) + ")))";
-            else if (i.family == F::VOP3 && i.op == VLshlAddU32)
+            else if (i.family == F::VOP3 && i.op == VAddLshlU32) {
+                check(i.wordCount == 2 && i.sourceCount == 3 &&
+                      (a.kind == K::ScalarRegister || a.kind == K::VccLo || a.kind == K::VccHi) &&
+                      b.kind == K::VectorRegister && c.kind == K::IntegerInlineConstant);
+                expr = "(" + read(a) + " + " + read(b) + ") << (" + read(c) + " & 31u)";
+            } else if (i.family == F::VOP3 && i.op == VLshlAddU32)
                 expr = "(" + read(a) + " << (" + read(b) + " & 31u)) + " + read(c);
             else if (i.family == F::VOP2 && i.op == VAndB32)
                 expr = read(a) + " & " + read(b);
