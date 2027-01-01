@@ -1074,7 +1074,7 @@ int main() try {
     reject_at(after_position({load,offset,lo}),27); // independent logic cannot retire a load
     constexpr Word load_lo = 0xf4200000 | (106u << 6) | 6u;
     constexpr Word init_lo = 0x886aff80, equal_lo = 0xbf066a80, add_lo = 0x98eaff6a;
-    // The scalar CSELECT observes the shared SCC expressions only in the body.
+    // Observe the shift-add carry and VCC equality in the body.
     struct CarryCase { Word input, addend, result; bool equal, carry; };
     for (auto t : {CarryCase{0,7,7,true,false},
                    CarryCase{0x10000001,3,19,false,true}, // shift alone
@@ -1166,9 +1166,63 @@ int main() try {
     reject_at(after_position({load,offset,lo,equal_lo,exec4,wait}),27);
     (void)translate(after_position({load,offset,wait,lo,equal_lo,exec4}));
 
+    // Both predecessor paths select the original descriptor control on
+    // equality, otherwise the old VCC low. Reuse both inputs before XY.
+    constexpr Word eq4 = 0xbf068004, select15 = 0x850f6a0f;
+    for (bool pair : {false,true}) {
+        Code ops{0xf4080304,offset,wait,0x9384ff0e,1u << 16,init_lo,0x1234};
+        if (pair)
+            ops.insert(ops.end(),{0x93eaff6a,2u << 16,add_lo,12u << 16,0x94ea6a0c});
+        else
+            ops.insert(ops.end(),{equal_lo,0x8586807e});
+        ops.insert(ops.end(),{eq4,select15,seed,0,lo,0x7e12020f,0xf8000203,0x0709,
+                              xy,args,vmwait});
+        auto program = fixture(20,7);
+        program.insert(program.end()-1,ops.begin(),ops.end());
+        const auto stage = decode(program);
+        const auto& text = stage.source;
+        const std::string selected = pair ? "r13" : "r8";
+        if (!text.contains(selected + " = (r6 == 0u) ? b0[3] : " + (pair ? "r11;" : "r7;")) ||
+            !text.contains(" = " + selected + ";") ||
+            !text.contains("ArchiveVertexOut{float4(as_type<float>(r5), as_type<float>(r3)") ||
+            !text.contains(pair ? "), float4(as_type<float>(r16)," : "), float4(as_type<float>(r11),"))
+            throw std::runtime_error("wrong scalar-first select or exports");
+        for (Word count : {2u,3u}) {
+            std::array<Word,4> table{0x2345,20u << 16,count,0x4dfac};
+            std::array<Word,2> users{0x1000,0};
+            const ps5::gpu::Snapshot memory[]{{0x1000,{reinterpret_cast<const uint8_t*>(table.data()),sizeof(table)}}};
+            auto bound = archive_graphics::bind(stage.reads,users,memory);
+            auto actual = archive_graphics::descriptor<4>(stage.buffers.at(0).descriptor,stage.reads,bound,users);
+            if (count == 3) table[3] = pair ? 0x345 : 0x1234;
+            if (actual != table) throw std::runtime_error("wrong scalar-first descriptor");
+        }
+    }
+    constexpr Word select5 = 0x85056a05, seed5 = 0x8805ff80;
+    reject_at(after_position({eq4,select5}),23); // undefined scalar
+    reject_at(after_position({seed,1,eq4 | 0x100,select5}),25); // nonzero inline
+    reject_at(after_position({seed,1,eq4 | 0x10000,select5}),25); // inequality
+    reject_at(after_position({seed,1,lo,equal_lo,exec4,eq4,select5}),28); // mask
+    reject_at(after_position({seed,1,load,offset,eq4,select5,wait}),27); // pending replacement
+    (void)translate(after_position({seed,1,load,offset,wait,lo,eq4,select5}));
+    reject_at(after_position({lo,equal_lo,exec4,seed,1,eq4,select5}),29); // s5 was a mask half
+    reject_at(after_position({seed,1,seed5,2,load_lo,offset,eq4,select5,wait}),30);
+    reject_at(after_position({seed,1,lo,eq4,select5}),27); // missing old s5
+    reject_at(after_position({seed,1,seed5,2,eq4,select5}),28); // missing VCC
+    reject_at(after_position({lo,equal_lo,select5}),25); // different comparison
+    for (Word op : {lo,eq4,exec4,select5 ^ 0x100u,select5 ^ 0x10000u,0xbf800000u})
+        reject_at(after_position({seed,1,seed5,2,lo,eq4,op,select5}),29);
+    reject_at(after_position({seed,1,seed5,2,lo,eq4,select5,select5}),30);
+    reject_at(guarded({seed,1,full,select_exec,save,execz | 1u,eq4,restore}),20);
+    {
+        auto first = position_first();
+        first.insert(first.begin()+9,{seed,1});
+        first.insert(first.begin()+20,eq4);
+        reject_at(first,20); // connectivity still owed
+    }
+
     // The two-bit index selects one of four origins. Both helper calls
     // must use the old field, including when the low result replaces it.
-    constexpr Word seed5 = 0x8805ff80, index_lo = 0x93eaff6a, extract4 = 0x94ea6a04;
+    constexpr Word index_lo = 0x93eaff6a, extract4 = 0x94ea6a04;
     constexpr Word two_bits = 2u << 16;
     auto pair_code = [&](Word index, Word control) {
         return Code{seed,0x89abcdef,seed5,0x76543210,init_lo,index,index_lo,two_bits,
