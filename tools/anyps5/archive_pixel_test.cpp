@@ -845,7 +845,111 @@ static void carried_intersection() {
     }
 }
 
+static void pixel_exports() {
+    constexpr uint32_t mov = 0x7e0002f2, zero = 0x7e020280, end = 0xbf810000;
+    constexpr unsigned rgba = (14 << 2) | (7 << 8), rg = (5 << 2) | (7 << 8);
+    auto draw = [](unsigned mode, unsigned slot, unsigned shader, unsigned target, unsigned info) {
+        const std::map<unsigned,unsigned> regs{
+            {0xa1c5,mode},{0xa08f,shader << (4*slot)},{0xa08e,target << (4*slot)},
+            {0xa31c+15*slot,info},{0xa318+15*slot,1},{0xa390+slot,0},{0xa3b0+slot,0},
+            {0xa1b3,0},{0xa1b4,0},{0xa1b6,0}};
+        return draw_pixel_request([&](unsigned reg) -> std::optional<unsigned> {
+            if (regs.contains(reg)) return regs.at(reg);
+            return {};
+        },{});
+    };
+    auto lower = [](const auto& words, const PixelRequest& request = {}) {
+        return pixel_msl(RdnaInstructionDecoder{}.Decode(words),request);
+    };
+    auto fails = [&](const auto& words, const PixelRequest& request, std::string_view why) {
+        try { lower(words,request); }
+        catch (const std::runtime_error& e) {
+            check(std::string_view(e.what()).contains(why));
+            return;
+        }
+        throw std::runtime_error("unexpected pixel export");
+    };
+
+    // MRTZ consumes the first VM flag but no SPI color nibble. Capture
+    // depth before overwriting v0 with the reaching half conversion.
+    uint32_t depth[]{mov,0xf8001081,0xffffff00,0x5e000100,0xf8000c0f,0,end};
+    auto stage = lower(depth);
+    check(stage.formats == 4 && stage.write_mask == 15 &&
+          stage.source.contains("float depth [[depth(any)]]") &&
+          stage.source.contains("out.depth = as_type<float>(r0);") &&
+          stage.source.contains("out.color0 = float4(float2(as_type<half2>(r12)") &&
+          stage.source.find("out.depth =") < stage.source.find("uint r12 ="));
+    const auto half = draw(4,0,15,15,rgba);
+    fails(depth,half,"render state for depth");
+    for (auto exp : {0xf8001083u,0xf8001481u,0xf8001881u,0xf8000081u,0xf8001890u}) {
+        depth[1] = exp;
+        fails(depth,{},"at byte 4");
+    }
+    depth[1] = 0xf8001081;
+    depth[2] = 7;
+    fails(depth,{},"undefined v7");
+    depth[2] = 0;
+    depth[4] |= 0x1000;
+    fails(depth,{},"flags");
+    const uint32_t repeat[]{mov,0xf8001081,0,0xf8000081,0,0xf800080f,0,end};
+    fails(repeat,{},"target or mask at byte 12");
+    const uint32_t depth_store[]{mov,0xf8001081,0,0xe0102000,0x80020404,0xf800080f,0,end};
+    fails(depth_store,{},"at byte 12");
+
+    const uint32_t ambiguous[]{zero,0xf8001c0f,0x101,end};
+    const auto norm = draw(5,0,15,15,12 << 2);
+    fails(ambiguous,{},"packed export");
+    check(lower(ambiguous,half).source.contains("as_type<half2>"));
+    check(lower(ambiguous,norm).source.contains("as_type<ushort2>"));
+    const uint32_t typed[]{mov,0x5e000100,zero,0xf8001c0f,0x100,end};
+    check(lower(typed).formats == 4);
+    PixelRequest layout;
+    layout.linked = true;
+    layout.formats = 4;
+    check(lower(typed,layout).formats == 4);
+    layout.verified_draw = true;
+    fails(typed,layout,"missing pixel render state");
+    layout.verified_draw = false;
+    layout.formats.reset();
+    fails(typed,layout,"missing pixel render state");
+    fails(depth,layout,"render state for depth");
+    PixelRequest orphan;
+    orphan.color_info[0] = rgba;
+    fails(typed,orphan,"missing pixel render state");
+    fails(typed,norm,"packing/format mismatch");
+    const uint32_t store[]{zero,0xf8001c0f,0x101,0xe0102000,0x80020404,end};
+    fails(store,half,"at byte 12");
+
+    // The second source is G or A. Alternate RG16 stores A in lane Y
+    // of physical slot 3 even though the shader exports to MRT0.
+    const uint32_t partial[]{mov,zero,0xf8001803,0xffff0100,end};
+    fails(partial,{},"partial export");
+    stage = lower(partial,draw(2,0,3,3,rg));
+    check(stage.write_mask == 3 && stage.source.contains("uint4(r0, r4, 0u, 0u)"));
+    auto alpha = draw(3,3,9,8,rg | (1 << 11));
+    stage = lower(partial,alpha);
+    check(stage.formats == 3 && stage.write_mask == 0x2000 &&
+          stage.source.contains("color3 [[color(3)]]") &&
+          stage.source.contains("uint4(r0, 0u, 0u, r4)).xwzw;"));
+    const uint32_t red[]{mov,0xf8001801,0xffffff00,end};
+    check(lower(red,draw(1,0,1,1,4 << 2 | 7 << 8)).write_mask == 1);
+    fails(partial,draw(1,0,1,1,rgba),"channel mask");
+    fails(partial,draw(3,3,9,8,rg),"destination channels");
+    fails(partial,draw(3,3,3,3,rg),"masks disagree");
+    fails(partial,draw(3,3,9,0,rgba),"disabled pixel export");
+    fails(partial,draw(3,3,9,8,rg | (2 << 11)),"destination format");
+    for (auto field : {&PixelRequest::formats,&PixelRequest::shader_mask,&PixelRequest::target_mask}) {
+        auto incomplete = half;
+        (incomplete.*field).reset();
+        fails(typed,incomplete,"missing pixel render state");
+    }
+    alpha.color_info[0] = alpha.color_info[3];
+    alpha.color_info[3].reset();
+    fails(partial,alpha,"missing pixel destination format");
+}
+
 int main() {
+    pixel_exports();
     carried_intersection();
     pixel_pc();
     resource_reads();

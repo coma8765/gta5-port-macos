@@ -98,11 +98,42 @@ struct PixelReadChoice {
     }
 };
 
-// Record a symbolic request only after proving the wave reaches this load.
+// An unresolved EXECZ may skip the reload. Only the live arm may consume
+// it, and the exact immutable span must already be bound. An isolated
+// drain cannot retire any pre-branch work on the skipped edge.
+inline bool pixel_local_reload(const ShaderRecompiler::RdnaProgram& program,
+                               const ShaderRecompiler::RdnaInstruction& i,
+                               const PixelPredicates& pred, const ScalarMemory& sm,
+                               const PixelStageBuilder& stage) {
+    using O = ShaderRecompiler::RdnaOpcode;
+    using K = ShaderRecompiler::RdnaOperandKind;
+    if (pred.regions.size() != 1 || i.op != O::SLoadDwordx4 || i.wordCount != 2 ||
+        i.dataDwordCount != 4 || i.source0.kind != K::ScalarRegister ||
+        i.destination.kind != K::ScalarRegister || (i.rawWords[1] >> 25) != 125 ||
+        !sm.direct(i.source0.reg,2) || sm.pending_words().any()) return false;
+
+    const auto& arm = pred.regions.back();
+    const auto* save = FindInstructionAtProgramCounter(program,arm.start);
+    const auto* restore = FindInstructionAtProgramCounter(program,arm.target);
+    const auto* wait = FindInstructionAtProgramCounter(program,i.programCounter+8);
+    if (arm.local_reload != pred.none || arm.restore == pred.none || arm.alternate ||
+        !save || save->op != O::SAndSaveexecB64 || !restore ||
+        restore->rawWords[0] != (0xbefe0400u | arm.restore) ||
+        !wait || wait->programCounter >= arm.target || wait->op != O::SWaitcnt ||
+        wait->rawWords[0] != 0xbf8cc07fu) return false;
+
+    return std::ranges::any_of(stage.reads,[&](const Read& r) {
+        return r.raw && r.parent == -1 && !r.program && !r.soffset &&
+               r.sgpr == i.source0.reg && r.bytes == 16 && r.offset == i.memoryOffset;
+    });
+}
+
+// Record a symbolic request for a proven path or an already required slot.
 // ScalarMemory checks the entire descriptor definition and pending words.
 // bind() resolves the resulting parent chain against this draw's user bank
 // and snapshots. No descriptor bytes are cached across requests.
-inline bool pixel_scalar_read(const ShaderRecompiler::RdnaInstruction& i,
+inline bool pixel_scalar_read(const ShaderRecompiler::RdnaProgram& program,
+                              const ShaderRecompiler::RdnaInstruction& i,
                               PixelPredicates& pred, ScalarMemory& sm,
                               PixelStageBuilder& stage, std::string& args, auto require) {
     using K = ShaderRecompiler::RdnaOperandKind;
@@ -110,6 +141,10 @@ inline bool pixel_scalar_read(const ShaderRecompiler::RdnaInstruction& i,
     switch (pred.activity()) {
     case Activity::inactive: return false;
     case Activity::unresolved:
+        if (pixel_local_reload(program,i,pred,sm,stage)) {
+            pred.regions.back().local_reload = i.destination.reg;
+            break; // scalar_load validates the encoding and reuses the existing slot
+        }
         throw std::runtime_error("unproven pixel scalar read path at byte " +
                                  std::to_string(i.programCounter));
     case Activity::active: break;
