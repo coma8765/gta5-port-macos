@@ -37,11 +37,27 @@ struct Evidence {
         for (auto write : writes) require(!overlaps(write, range));
     }
 
+    void separate(BufferRange range) const {
+        for (auto read : inputs) require(!overlaps(read, range));
+    }
+
+    void record_write(BufferRange range) {
+        stable(range);
+        separate(range);
+        writes.push_back(range);
+    }
+
     auto exact(BufferRange range) const {
         stable(range);
         const auto it = std::ranges::find(memory, range.address, &Snapshot::address);
         require(it != memory.end() && it->data.size() == range.bytes);
         return it->data;
+    }
+
+    auto read_exact(BufferRange range) {
+        const auto bytes = exact(range);
+        inputs.push_back(range);
+        return bytes;
     }
 
     // Match one relocated compute registration. Decode only a bounded

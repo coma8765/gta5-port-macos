@@ -95,6 +95,16 @@ int main() {
     limit.words[17] += 256*256;
     limit.words[26]++;
     limit.reject();
+    // A timestamp release cannot replace the second launch of the
+    // leading form. This reducer has no journal or validated depth child.
+    auto detached = base;
+    detached.words.resize(28);
+    detached.words.insert(detached.words.end(), {
+        0xc0064900, 0x06000528, 3u << 29, 0xa000, 0, 0, 0, 0});
+    detached.reject();
+    detached.words.insert(detached.words.end(), {0xc0021018, 1, 0, 0});
+    detached.reject();
+
     auto missing = base;
     missing.words[4] = 7;
     missing.reject();

@@ -564,27 +564,34 @@ def fixtures(probe, tmp):
             body = data[:12] + raw(queue, serial) + data[20:-4]
             return body + raw(zlib.crc32(body))
 
-        def check_history(target, want, first=prior, replace=None, ranges=bytes(16), stale=False):
+        def check_history(target, want, first=prior, replace=None, ranges=bytes(16), stale=False, clocks=0,
+                          displays=(), following=None, alter=None):
             journal = 'PS5GPU 1\n'
-            for i, (data, queue, serial) in enumerate([(first, 1, 1), (prior, 2, 1), (target, 1, 3)], 1):
+            records = [(first, 1, 1, 1), (prior, 2, 1, 1), (target, 1, 3, clocks)]
+            if following:
+                records.append((following, 1, 5, 2))
+            for i, (data, queue, serial, samples) in enumerate(records, 1):
                 path = history/str(i)
                 path.mkdir(exist_ok=True)
                 data = position(data, queue, serial)
                 (path/'frame.ps5s').write_bytes(data)
                 (path/'ranges.bin').write_bytes(ranges)
                 journal += f'submit {i} {queue} {serial} {zlib.crc32(data[:-4])} {zlib.crc32(ranges)}\n'
-                if i != 3:
-                    journal += 'clock 1\n'
+                if displays:
+                    journal += displays[i-1]
+                journal += 'clock 1\n' * samples
                 journal += f'retire {i}\n'
-                if i == 1:
-                    journal += 'suspend 1 2\n'
+                if i == 1 or (i == 3 and following):
+                    journal += f'suspend 1 {serial+1}\n'
             if replace:
                 assert replace[0] in journal
                 journal = journal.replace(*replace, 1)
-            journal += f'end 3 {zlib.crc32(journal.encode())}\n'
+            journal += f'end {len(records)} {zlib.crc32(journal.encode())}\n'
             (history/'stream.ps5gpu').write_text(journal)
+            if alter:
+                alter(history/'3')
             result = subprocess.check_output([probe, '--no-metal', '--steps-submission', '--history', history],
-                                             input=position(prior, 1, 3) if stale else data)
+                                             input=position(prior, 1, serial) if stale else data)
             assert result.decode().strip() == want, (result, want)
 
         target = depth_target()
@@ -619,6 +626,426 @@ def fixtures(probe, tmp):
                 ('retire 3\n', '', 'unretired_submission'),
                 ('retire 3', 'clock 2\nretire 3', 'target_clock_mismatch')]:
             check_history(target, 'blocked\t0\t' + reason, replace=(old, new))
+
+        # Assemble the synthetic XYZ store from tests/runtime/generated_volume.hpp.
+        # Each lane loads four bytes and writes one RGBA texel.
+        def volume_program():
+            wait = 0xbf8cc07f
+
+            def load(width, dst, offset):
+                return [0xf4200006 | width << 18 | dst << 6, 125 << 25 | offset, wait]
+
+            def mul(dst, scalar, lane):
+                return [0xd5690000 | dst, scalar | (256 + lane) << 9]
+
+            code = [0xbfa00003, 0xd7460001, 0x04050611, 0xd7460003, 0x04010610,
+                    *load(2, 20, 32), 0xbf0a1612, 0x7d880215, 0x7d8806f9, 0x06869014,
+                    0x8594807e, 0x87ea146a, 0x87ea6a10, 0xbeea246a, 0xbf880022,
+                    *load(1, 106, 0), *mul(0, 106, 1), *mul(2, 107, 3), *load(0, 106, 8),
+                    0x936a126a, *load(2, 20, 16), 0x4a080614, 0xd76d0000, 0x0402046a,
+                    0x4a0a0215, 0x4a0c2cf9, 0x86860612]
+            code.extend(0x4a000080 | lane << 17 | lane for lane in range(1, 4))
+            for lane in range(4):
+                code.extend([0xe0002000, 0x80020000 | lane << 8 | lane])
+            return raw(*code, 0xbf8c3f70, 0xf0200f10, 4, 0xbf810000)
+
+        def registration(base, code):
+            record = shader_header(0, 0x20c)
+            struct.pack_into('<Q', record, 16, base + 256)
+            struct.pack_into('<Q', record, 32, base + 96)
+            struct.pack_into('<I', record, 68, len(code))
+            struct.pack_into('<I', record, 100, (base + 256) >> 8)
+            return [(base, record), (base + 256, code)]
+
+        image = raw(0xd7460000, 0x0401060c, 0xf4201a84, 0xfa000000, 0xbf8cc07f,
+                    0x7e06026a, 0xd7460001, 0x0405060d, 0x7e04020e, 0xf0200128,
+                    0x300, 0xbf810000) + bytes(16)
+        memory = tables + registration(0x10000, image) + registration(0x11000, volume_program())
+        memory += [(0x12000, bytes(4)), (0x13000, bytes(8)), (0x14000, raw(1, 0))]
+        tail = graphics_barrier(12) + [0xc0039f00, 0x14000, 0, 0x80000000, 1]
+
+        def setup(slot, volume):
+            regs = raw(0x20c, 0x111 if volume else 0x101, 0x20d, 0,
+                       0x212, 0x402c00c1 if volume else 0x402c0080, 0x213, 0xba0 if volume else 0xb98,
+                       0x207, 8, 0x208, 8, 0x209, 1, 0x228, 0)
+            memory.append((slot, regs))
+            tail.extend([0xc0036300, slot, 0, 0x80000000, 8])
+
+        one = [0xc0031500, 1, 1, 1, 0x41]
+        for j in range(2):
+            if j:
+                tail += graphics_barrier(12 + len(tail))
+            setup(0x15000 + 256*j, False)
+            tail += [0xc00c7600, 0x240, 0x200 + 256*j, 5 << 20, 0, 0xd1800204, 0, 0, 0, 0,
+                     0x12000, 16 << 16, 1, 0x4dfac] + one
+            tail += [0xc0004600, 0x407, 0xc0065800, 0, 0xffffffff, 255, 0, 0, 25, 0x103c0]
+
+        for side, dst, source, cb in [(1, 0x40000, 0x60000, 0x16000), (16, 0x50000, 0x70000, 0x16100)]:
+            setup(cb + 0x1000, True)
+            last = side - 1
+            memory += [(dst, bytes(65536)), (source, bytes(4*side**3)),
+                       (cb, raw(4*side, 4, 4*side**2, 0, 0, 0, 0, 0, side, side, side, 0))]
+            tail += [0xc0107600, 0x240, dst >> 8, 60 << 20 | (last & 3) << 30,
+                     last >> 2 | last << 14, 0xa1b00fac if side == 1 else 0xa0000fac, last, 0, 0, 0,
+                     source, 1 << 16, 4*side**3, 0x5004, cb, 16 << 16, 3, 0x4dfac]
+            if side == 1:
+                tail += graphics_barrier(12 + len(tail)) + one
+        at = len(tail)
+        tail += [0xc0031500, 2, 2, 16, 0x41, 0xc0064900, 0x06000528, 3 << 29, 0x13000, 0, 0, 0, 0]
+
+        def volume(words, want, assets=memory, clocks=1, before=(), **kwargs):
+            if before:
+                # Rebuild the three in-command scratch labels at their new offsets.
+                for j in range(len(tail)):
+                    if words[j:j+8] == barrier[:8]:
+                        words[j:j+len(barrier)] = graphics_barrier(len(before) + 12 + j)
+            data = call(full, before=before, after=words, resources=assets,
+                        expected=f'blocked\t{len(before)+4}\tunproven_depth_shader_state')
+            check_history(data, want, clocks=clocks, **kwargs)
+
+        volume(tail, 'reduced\t0')
+        volume(tail + [0xc0021018, 1, 0, 0], f'blocked\t{len(tail)+12}\tunsupported_operation')
+        # A nonzero slot range belongs to this submission. Both timestamps
+        # have separate exact owners, independent of the display allocation.
+        display = 'display_range 7 16 16 3 1 1048576 1 16 0\n'
+        wait = [0xc0021018, 7, 3, 0]
+        second = [0xc0064900, 0x06000528, 3 << 29, 0x18000, 0, 0, 0, 0]
+        wait_at = len(tail) + 12
+        missing = f'blocked\t{wait_at}\tunproven_rendering_wait'
+        bad_release = f'blocked\t{wait_at+4}\tinvalid_wait_release'
+        stopped = f'blocked\t{wait_at+12}\tunsupported_operation'
+
+        def interior(want, suffix=wait+second, displays=(display,)*3, **kwargs):
+            volume(tail + suffix, want, memory + [(0x18000, bytes(8))], clocks=2,
+                   displays=displays, **kwargs)
+
+        interior('reduced\t0')
+        interior('reduced\t0', displays=('', '', display))
+        volume(tail + wait, f'blocked\t{wait_at}\tunsupported_operation', displays=(display,)*3)
+        volume(tail + [0xc0011018, 7, 3], f'blocked\t{at+12}\tunsupported_dispatch', displays=(display,)*3)
+        interior(missing, displays=())
+        prior_stamp = stamp.copy()
+        prior_stamp[3] = 0x100000
+        interior(missing, first=submission(prior_stamp, resources=[(0x100000, bytes(8))]).read_bytes())
+        interior(missing, displays=(display, display, ''))
+        interior(missing, displays=(display, '', display))
+        interior(missing, displays=(display, display, display.replace('1048576', '1114112')))
+        interior(f'blocked\t{wait_at}\tactive_display_write',
+                 displays=(display.replace('1048576', '327680'),)*3)
+        interior('blocked\t0\tcapture_target_mismatch', stale=True)
+        interior('blocked\t0\tunproven_queue_history', first=submission(draw).read_bytes())
+        for index, value in [(1, 8), (2, 2), (2, 4), (3, 1)]:
+            changed = wait.copy()
+            changed[index] = value
+            interior(missing if index != 3 else f'blocked\t{wait_at}\tunsupported_operation', changed + second)
+        for index, value in [(1, 0x528), (3, 0x13000), (3, 0x14000), (3, 0x50000), (5, 1)]:
+            changed = second.copy()
+            changed[index] = value
+            interior(bad_release, wait + changed)
+        interior(bad_release, wait + wait + second)
+        for extra in [wait, draw, [0xc004105c, 7, 3, 1, 0, 0], [0xc0017600, 0x240, 0]]:
+            interior(stopped, wait + second + extra)
+        predicate = [0xc0022000, 0x31100, 0xb000, 0]
+        jump = [0xc0023f01, 0x19000, 0, 0x0f200000 | len(full)]
+        interior(f'blocked\t{wait_at+16}\tunsupported_operation', wait + second + predicate + jump)
+
+        # A second call may follow only the checked wait and its timestamp.
+        # Derive the parent positions from the assembled packets, independent
+        # of how many words the taken child contains.
+        enable = [0xc0022000, 0x31100, 0x1a000, 0]
+        disable = [0xc0022000, 0x1100, 0, 0]
+        call_at = wait_at + len(wait + second + enable)
+        return_at = call_at + len(jump + disable)
+        blocked = f'blocked\t{call_at}\tunsupported_operation'
+        returned = f'blocked\t{return_at}\tunsupported_operation'
+
+        def repeat(want, child=full, value=1 << 32, after=(), change=None, clocks=2,
+                   displays=(display,)*3, **kwargs):
+            words = enable + jump[:-1] + [0x0f200000 | len(child)] + disable
+            assets = dict(memory)
+            assets.update({0x18000: bytes(8), 0x19000: raw(*child), 0x1a000: struct.pack('<Q', value)})
+            if change:
+                change(words, assets)
+            volume(tail + wait + second + words + list(after), want, list(assets.items()),
+                   clocks=clocks, displays=displays, **kwargs)
+
+        repeat('reduced\t0')
+        repeat('reduced\t0', push_cx + bind + pop_cx)
+        repeat(blocked, inner)  # Its one-pair CX table aliases a larger depth table.
+        repeat(returned, after=[0xc004105c, 7, 3, 1, 0, 0])
+        repeat(returned, after=enable + [jump[0], 0x1c000, *jump[2:]] + disable)
+        repeat(returned, after=[0xc0017600, 0x240, 0])
+        # A skipped child needs its own exact extent, but never reads a
+        # table. Changing only the upper predicate word makes it required.
+        unbound = [0xc0036300, 0x1b000, 0, 0x80000000, 1]
+        repeat('reduced\t0', unbound, value=0)
+        repeat(blocked, unbound)
+        repeat(returned, unbound, value=0, after=wait)
+        repeat(blocked, change=lambda p, m: p.__delitem__(slice(8, 12)))
+        for pos, bit in [(5, 2), (7, 1), (7, 1 << 20), (9, 1), (10, 16), (11, 1)]:
+            repeat(blocked, value=0, change=lambda p, m: p.__setitem__(pos, p[pos] ^ bit))
+        for address in (0x19000, 0x1a000):
+            repeat(blocked, value=0, change=lambda p, m: m.pop(address))
+            for delta in (-1, 1):
+                repeat(blocked, value=0, change=lambda p, m: m.__setitem__(
+                    address, bytes(len(m[address]) + delta)))
+        for child in (bind[:-1], push_cx, pop_cx, push_cx + push_cx + pop_cx + pop_cx,
+                      [0xc0023f01, 0x19000, 0, 0x0f200004], enable + jump + disable,
+                      [0xc0023f00, 0xc000, 0, 0x0f200004], stamp, one, draw, [0xc000ff00, 0]):
+            repeat(blocked, child)
+        repeat(f'blocked\t{call_at}\tincomplete_depth_pass', full[:-3])
+        repeat(f'blocked\t{call_at}\ttrailing_depth_packet', full + draw)
+        repeat('blocked\t0\tcapture_target_mismatch', stale=True)
+
+        # The image stores each write one byte. An overlap in the middle
+        # of the IB or table invalidates the entire pre-execution owner.
+        def move(index, dest):
+            def change(words, assets):
+                data = assets.pop(words[index])
+                words[index] = dest
+                if dest not in assets:
+                    assets[dest] = data
+            return change
+
+        for address in (0x13000, 0x18000, 0x20000, 0x30000, 0x40000, 0x50000):
+            repeat(blocked, value=0, change=move(2, address))
+        repeat('reduced\t0', change=lambda p, m: p.__setitem__(2, 0xb000))  # Unchanged first predicate.
+        repeat(blocked, value=0, change=move(5, 0x1fffc))
+        repeat(blocked, bind, change=move(5, 0x2fffc))
+        for address in (0xb000, 0x13000, 0x18000, 0x1a000, 0x19000):
+            repeat(blocked, [unbound[0], address, *unbound[2:]])
+        table_child = [unbound[0], 0x2fffc, *unbound[2:]]
+        repeat(blocked, table_child, change=lambda p, m: m.update({0x2fffc: raw(8, 1)}))
+        repeat('reduced\t0', unbound, change=lambda p, m: m.update({0x1b000: raw(8, 1)}))
+        for size in (7, 9):
+            repeat(blocked, unbound, change=lambda p, m: m.update({0x1b000: bytes(size)}))
+
+        # A generic standalone release can precede the first call. Only
+        # its known qword form with a distinct, exact owner is admissible.
+        label = [0xc0064900, 0x528, 2 << 29, 0x1c000, 0, 1, 0, 0]
+        released = f'blocked\t{call_at+len(label)}\tunsupported_operation'
+        repeat('reduced\t0', before=label, change=lambda p, m: m.update({0x1c000: bytes(8)}))
+        repeat(released, before=label, change=lambda p, m: m.update({0x1c000: bytes(16)}))
+        repeat(released, before=label[:2] + [1 << 29] + label[3:],
+               change=lambda p, m: m.update({0x1c000: bytes(8)}))
+        repeat(released, value=0, before=label[:3] + [0x1a000] + label[4:])
+
+        # The first dispatch's write must survive both the depth return
+        # and the later grids. Give it its own table and a one-byte output.
+        initial = [0xc0036300, 0x1d000, 0, 0x80000000, 8,
+                   0xc00c7600, 0x240, 0x800, 5 << 20, 0, 0xd1800204, 0, 0, 0, 0,
+                   0x12000, 16 << 16, 1, 0x4dfac] + one
+
+        def initial_store(words, assets):
+            assets[0x1d000] = assets[0x15000]
+            move(2, 0x80000)(words, assets)
+
+        repeat(f'blocked\t{call_at+len(initial)}\tunsupported_operation', value=0,
+               before=initial, change=initial_store)
+        repeat('reduced\t0', value=0, before=initial[:7] + [0x900] + initial[8:], change=initial_store)
+        for address in (0x19008, 0x1a000, 0xe000):
+            previous = stamp[:3] + [address] + stamp[4:]
+            prior_write = submission(previous, resources=[(address, bytes(8))]).read_bytes()
+            repeat(f'blocked\t{call_at}\tstale_call_history', first=prior_write)
+        scratch = submission(stamp + graphics_barrier(len(stamp)), resources=[(0x4000, bytes(8))])
+        repeat(f'blocked\t{call_at}\tstale_call_history', first=scratch.read_bytes())
+
+        # One flip matches the earlier wait. Its argument is opaque, including
+        # the high word. Both scratch labels are local to their physical NOP.
+        request = [0xc004105c, 7, 3, 1, 0x89abcdef, 0x12345678]
+        first_at = return_at + len(request)
+        last_at = first_at + len(barrier)
+        close_at = last_at + len(barrier)
+        first = graphics_barrier(first_at, gcr=0x103e0)
+        last = graphics_barrier(last_at, gcr=0x1c3e1)
+        close = [0xc0064900, 0x06000528, 3 << 29, 0x1c000, 0, 0, 0, 0]
+        interrupt = [0xc0064900, 0x06000528, 0x42000000, 0x1d000, 0, 0, 0, 0]
+        ending = request + first + last + close + interrupt
+
+        def finish(want, suffix=ending, change=None, clocks=3, **kwargs):
+            def attach(words, assets):
+                # A qword allocation overlaps the one-byte image store. Its
+                # size alone would otherwise qualify it as a release target.
+                assets.update({0x100000: bytes(16*16*4), 0x1c000: bytes(8), 0x1d000: bytes(8),
+                               0x20000: bytes(8), 0x1e004: bytes(8)})
+                if change:
+                    change(words, assets)
+            repeat(want, after=suffix, change=attach, clocks=clocks, **kwargs)
+
+        finish('reduced\t0')
+        finish('reduced\t0', child=unbound, value=0)
+        finish('reduced\t0', request[:4] + [0, 0] + ending[len(request):])
+        pair_display = ('display_range 7 16 16 3 2 1048576 1114112 1 16 0\n',)*3
+        finish('reduced\t0', displays=pair_display)
+        finish(returned, request[:2] + [4] + ending[3:], displays=pair_display)
+        # The other registered slot cannot double as a synchronization label.
+        finish(f'blocked\t{close_at+len(close)}\tactive_display_write',
+               ending[:-5] + [0x110000] + interrupt[4:], displays=pair_display,
+               change=lambda p, m: m.update({0x110000: bytes(8)}))
+        finish(blocked, child=unbound)
+        finish(blocked, change=lambda p, m: p.__setitem__(9, 0))
+        finish(missing, displays=())
+        finish(missing, displays=(display, '', display))
+        finish('blocked\t0\tcapture_target_mismatch', stale=True)
+        finish('blocked\t0\ttarget_clock_mismatch', clocks=2)
+        finish(returned, wait + ending)
+        for pos, value in [(0, 0xc004105d), (1, 8), (2, 4), (2, 0xffffffff), (3, 2)]:
+            changed = ending.copy()
+            changed[pos] = value
+            finish(returned, changed)
+        for size in [0, 1023, 1025]:
+            finish(returned, change=lambda p, m: m.update({0x100000: bytes(size)}) if size else m.pop(0x100000))
+        # Even an exact surface extent cannot also supply a predicate.
+        def slot_predicate(words, assets):
+            assets[0x100000] = assets.pop(0x1a000)
+            words[2] = 0x100000
+        finish(returned, change=slot_predicate, displays=('display_range 7 2 1 3 1 1048576 1 2 0\n',)*3)
+
+        def invalid_sync(at):
+            return f'blocked\t{at}\tunsupported_sync'
+
+        for extra in [wait, request, draw, enable, [0xc0017600, 0x240, 0]]:
+            finish(invalid_sync(first_at), request + extra + ending[len(request):])
+            finish(f'blocked\t{return_at+len(ending)}\tunsupported_operation', ending + extra)
+        # Derive every packet boundary independently from the generated
+        # stream. Every proper prefix after the flip must remain incomplete.
+        cursor = len(request)
+        while cursor < len(ending):
+            at_word = return_at + cursor
+            finish(f'blocked\t{at_word}\tincomplete_sync', ending[:cursor],
+                   clocks=2 + int(at_word > close_at))
+            cursor += 2 + ((ending[cursor] >> 16) & 0x3fff)
+        assert cursor == len(ending)
+        for start in [first_at, last_at]:
+            for packet, field in [(0, 1), (2, 1), (4, 1), (6, 1), (8, 1), (18, 4), (25, 5),
+                                  (33, 3), (37, 5), (44, 2), (47, 7)]:
+                changed = ending.copy()
+                changed[start-return_at+packet+field] ^= 1
+                finish(invalid_sync(start+packet), changed)
+        # All label references agree, but they belong to a different NOP.
+        stolen = graphics_barrier(last_at, first[22], 0x1c3e1)
+        finish(invalid_sync(last_at+18), request + first + stolen + close + interrupt)
+        for at_word in (close_at, close_at+len(close)):
+            for pos, value in [(1, 0x528), (3, 0xb000), (3, 0xc000), (3, 0x13000), (3, 0x18000),
+                               (3, 0x19000), (3, 0x1a000), (3, 0x1e004),
+                               (3, 0x14000), (3, 0x20000), (3, 0x50000), (3, 0x100000),
+                               (5, 1), (6, 1), (7, 1)]:
+                changed = ending.copy()
+                changed[at_word-return_at+pos] = value
+                finish(invalid_sync(at_word), changed)
+        finish(invalid_sync(close_at), request + first + last + interrupt + close)
+        finish(invalid_sync(close_at+len(close)), ending[:-5] + [0x1c000] + interrupt[4:])
+        for address, start in [(0x1c000, close_at), (0x1d000, close_at+len(close))]:
+            finish(invalid_sync(start), change=lambda p, m: m.update({address: bytes(16)}))
+            finish(f'blocked\t{start}\tmissing_range', change=lambda p, m: m.pop(address))
+
+        # Reuse the complete mixed submission as history for one subsequent
+        # graphics configuration. Its command storage and two timestamps are new.
+        # The exact immutable CX allocation can be shared across retirement.
+        users = [0xc0107600, 0x240] + list(range(16))
+        leading = close[:3] + [0x21000] + close[4:]
+        restore = [0xc0039f00, 0x14000, 0, 0x80000000, 1]
+        trailing = close[:3] + [0x22000] + close[4:]
+        next_setup = users + leading + restore + trailing
+        owners = {0x21000: bytes(8), 0x22000: bytes(8), 0x14000: raw(1, 0)}
+        boundary = f'blocked\t{len(next_setup)}\tunsupported_operation'
+
+        def successor(words, assets=owners, base=0x90000):
+            data = bytearray(submission(words, resources=list(assets.items())).read_bytes())
+            struct.pack_into('<Q', data, 32, base)
+            return position(data, 1, 5)
+
+        next_wait = successor(next_setup + wait)
+        detached = subprocess.check_output([probe, '--no-metal', '--steps-submission'], input=next_wait)
+        assert detached.decode().strip() == boundary
+
+        def history_after_flip(want, following=next_wait, registration=display, **kwargs):
+            finish(want, following=following, displays=(display,)*3 + (registration,), **kwargs)
+
+        history_after_flip('reduced\t0', successor(next_setup))
+        history_after_flip(boundary)
+        history_after_flip(boundary, child=unbound, value=0)
+        history_after_flip(blocked, child=unbound)
+        history_after_flip('blocked\t0\tcapture_target_mismatch', stale=True)
+        history_after_flip('blocked\t0\ttarget_clock_mismatch', clocks=2)
+        history_after_flip('blocked\t0\tstale_display_registration', registration='')
+        history_after_flip('blocked\t0\tstale_display_registration',
+                           registration=display.replace('1048576', '1114112'))
+        history_after_flip(f'blocked\t{close_at+len(close)}\tincomplete_sync',
+                           suffix=ending[:-len(interrupt)])
+        history_after_flip('blocked\t0\tunproven_queue_history', suffix=(), clocks=2)
+        history_after_flip(f'blocked\t{12+len(barrier)}\tunproven_queue_history',
+                           change=lambda p, m: m.update({0x14000: raw(1, 0, 2, 0)}))
+        for old, new, reason in [
+                ('retire 3\n', '', 'suspend_before_retirement'),
+                ('suspend 1 4\n', '', 'queue_sequence_gap'),
+                ('retire 4\n', '', 'unretired_submission'),
+                ('submit 3 1 3 ', 'submit 3 2 2 ', 'queue_sequence_gap')]:
+            history_after_flip('blocked\t0\t' + reason, replace=(old, new))
+        for name, reason in [('frame.ps5s', 'capture_submission_checksum'),
+                             ('ranges.bin', 'capture_resource_checksum')]:
+            def truncate(path):
+                file = path/name
+                file.write_bytes(file.read_bytes()[:-1])
+            history_after_flip('blocked\t0\t' + reason, alter=truncate)
+        # Cross the boundary with both partial and complete aliases of
+        # scratch, timestamps, image and volume stores, and the active slot.
+        for address in (first[22], 0x13004, 0x18000, 0x1c004, 0x1d000, 0x1fffc,
+                        0x30000, 0x4fffc, 0x5fffc, 0x100000):
+            history_after_flip('blocked\t0\tstale_mixed_history',
+                               successor(next_setup, {**owners, address: bytes(8)}))
+        history_after_flip('blocked\t0\tstale_mixed_history', successor(next_setup, base=0x50000))
+        history_after_flip('blocked\t0\tstale_call_history', successor(next_setup, {**owners, 0x4004: bytes(8)}))
+        history_after_flip('blocked\t0\tconflicting_mixed_history',
+                           successor(next_setup, {**owners, 0x14000: raw(2, 0)}))
+        history_after_flip('blocked\t0\tconflicting_mixed_history',
+                           successor(next_setup, {**owners, 0xe004: bytes(4)}))
+        history_after_flip(f'blocked\t{len(users)}\tunproven_setup_owner',
+                           successor(next_setup, {**owners, 0x21000: bytes(16)}))
+        history_after_flip(f'blocked\t{len(users)}\tunproven_setup_release',
+                           successor(users + [leading[0], 0x528] + leading[2:] + restore + trailing))
+        history_after_flip(f'blocked\t{len(next_setup)-len(trailing)}\tunproven_setup_owner',
+                           successor(users + leading + restore + leading))
+        for address, reason in [(0x14000, 'unproven_setup_owner'), (0xb000, 'unproven_setup_release')]:
+            alias = users + leading + restore + trailing[:3] + [address] + trailing[4:]
+            history_after_flip(f'blocked\t{len(users+leading+restore)}\t' + reason,
+                               successor(alias, {**owners, address: raw(1, 0)}))
+        other = users + leading[:3] + [0x110000] + leading[4:] + restore + trailing
+        finish(f'blocked\t{len(users)}\tactive_display_write', displays=pair_display + pair_display[:1],
+               following=successor(other, {**owners, 0x110000: bytes(8)}))
+        history_after_flip('blocked\t0\tunsupported_operation', successor(draw + next_setup))
+        history_after_flip(boundary)
+
+        volume(tail, 'blocked\t0\tcapture_target_mismatch', stale=True)
+        rejected = f'blocked\t{12+at}\tunsupported_dispatch'
+        for pos, value in [(1, 0), (2, 1), (3, 1), (3, 0xffffffff), (4, 0x61),
+                           (-27, 2), (-17, 0x241), (-16, 0x400), (-6, 4), (6, 0x528), (8, 0xb000)]:
+            bad = tail.copy()
+            bad[at+pos] = value
+            volume(bad, rejected)
+        # Even a byte-identical table cannot stand in for a fresh allocation.
+        shared = tail.copy()
+        shared[at-22] = 0x17000
+        volume(shared, rejected)
+        volume(tail[:at+5], rejected, clocks=0)
+        volume(tail + draw, rejected)
+        volume(tail, 'blocked\t0\ttarget_clock_mismatch', clocks=0)
+        volume(tail, 'blocked\t0\tunproven_queue_history', first=submission(draw).read_bytes())
+        # The scratch barrier starts immediately before the singleton grid.
+        broken = tail.copy()
+        barrier_at = at - 23 - len(one) - len(barrier)
+        broken[barrier_at+22] ^= 8
+        volume(broken, f'blocked\t{12+barrier_at}\tunsupported_sync')
+        # Matching dimensions cannot prove the terminal store, source pitch,
+        # or a required register inherited from the singleton dispatch.
+        for addr, offset in [(0x11100, -4), (0x16100, 8), (0x17100, 12*4)]:
+            changed = dict(memory)
+            data = bytearray(changed[addr])
+            data[offset] ^= 1
+            changed[addr] = data
+            volume(tail, rejected, list(changed.items()))
+        for addr in (0x11100, 0x16100, 0x70000, 0x50000):
+            volume(tail, rejected, [(a, b) for a, b in memory if a != addr])
 
     history_controls()
 

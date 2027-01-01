@@ -180,8 +180,11 @@ inline constexpr bool generic_draw_range(Word count, Word first) {
 
 // One instance per ordered queue. Accept only writes in the consumer's
 // supported layout when a filter is supplied. Failed reductions commit nothing.
+struct BufferRange;
 class CommandReducer {
     friend class OfflineHistory;
+    using WaitProof = std::function<void(RenderingWaitRequest, std::span<const BufferRange>)>;
+    using FlipProof = std::function<BufferRange(FlipRequest)>;
 
     bool (*allowed)(Word);
     std::shared_ptr<const RegisterFile> state;
@@ -189,7 +192,9 @@ class CommandReducer {
                                           FrameCommands* frame = nullptr,
                                           FramePolicy policy = FramePolicy::profiled,
                                           DrawSupport support = DrawSupport::automatic,
-                                          const std::function<void(std::span<const Word>)>& depth = {});
+                                          const std::function<void(std::span<const Word>)>& depth = {},
+                                          const WaitProof& wait = {},
+                                          const FlipProof& flip = {});
 public:
     explicit CommandReducer(bool (*filter)(Word) = nullptr) : allowed(filter) {}
     std::vector<CommandEvent> reduce(Submission input);

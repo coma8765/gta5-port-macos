@@ -414,35 +414,19 @@ bool direct_run_flush(std::span<const Word> words, std::span<const Packet> packe
     return count == 1 || !overlaps(packets[start], packets[end-3]);
 }
 
+struct DepthPrefix {
+    size_t call{};
+    std::vector<Snapshot> available;
+    call_detail::Evidence proof{};
+};
+
 // The parent reducer has validated the sync stream. Its scratch writes
 // stay inside the command buffer. Account for every external effect before
 // sampling either allocation. Earlier draws have no proven write set here.
-std::vector<Word> verified_child(Submission input, Address commands, std::span<const Packet> body,
-                                 size_t i, std::span<const OrderedEvent> events,
-                                 const std::set<Address>& releases) {
+void verify_call_prefix(Submission input, Address commands, std::span<const Packet> body,
+                        size_t i, std::span<const OrderedEvent> events,
+                        const std::set<Address>& releases, call_detail::Evidence& proof) {
     using call_detail::require;
-    using namespace ps5::runtime::live_profile;
-    require(i && i+1 < body.size() && input.words[body[i-1].offset] == 0xc0022000 &&
-            input.words[body[i+1].offset] == 0xc0022000 && releases.size() <= max_submission_resources &&
-            body[i].payload.size() == 3 && input.snapshots.size() <= max_submission_resources);
-    const auto jump = scoped_predicated_jump(input.words.subspan(body[i-1].offset, 12));
-    require(jump.count <= max_submission_words);
-    // Do not search another IB for registration headers or scalar data.
-    // Exclude whole owners, including a target embedded in a larger range.
-    std::vector<Snapshot> available;
-    for (auto r : input.snapshots) {
-        const auto reserved = [&](const Packet& packet) {
-            if (packet.opcode != 0x3f || packet.payload.size() != 3) return false;
-            const BufferRange target{pointer(packet.payload), (packet.payload[2] & 0xfffffu) * sizeof(Word)};
-            return call_detail::overlaps(target, {r.address, r.data.size()});
-        };
-        if (!std::ranges::any_of(body.subspan(i+1), reserved)) available.push_back(r);
-    }
-    call_detail::Evidence proof{available, {jump.child, jump.count * sizeof(Word)},
-                                {jump.predicate, 8}, {}, {}};
-    const auto child = proof.exact(proof.child);
-    const auto predicate = proof.exact(proof.predicate);
-    require(!call_detail::overlaps(proof.child, proof.predicate));
     for (auto address : releases) proof.writes.push_back({address, 8});
     for (const auto& item : events) {
         const auto* launch = std::get_if<CommandEvent>(&item);
@@ -460,16 +444,14 @@ std::vector<Word> verified_child(Submission input, Address commands, std::span<c
         require(fresh_compute_table(input.words, table, users, *launch->state, releases));
         proof.exact({table.address, table.pairs.size() * sizeof(Word)});
         const auto output = proof.store(*launch, bank.payload.subspan(1));
-        proof.stable(output);
-        for (auto read : proof.inputs) require(!call_detail::overlaps(output, read));
-        proof.writes.push_back(output);
+        proof.record_write(output);
     }
-    proof.stable({commands, input.words.size_bytes()});
+    proof.protect({commands, input.words.size_bytes()});
     for (const auto& packet : body) {
         if (packet.pairs.empty()) continue;
         const BufferRange table{packet.address, packet.pairs.size() * sizeof(Word)};
         require(!call_detail::overlaps(proof.child, table) && !call_detail::overlaps(proof.predicate, table));
-        proof.stable(table);
+        proof.protect(table);
     }
     // A later pixel association must not consume a stale allocation.
     if (std::ranges::any_of(body.subspan(i+1), [](const Packet& p) {
@@ -477,8 +459,66 @@ std::vector<Word> verified_child(Submission input, Address commands, std::span<c
         })) {
         for (auto r : input.snapshots) proof.stable({r.address, r.data.size()});
     }
-    proof.stable(proof.child);
-    proof.stable(proof.predicate);
+}
+
+// Scratch writes are confined to the protected parent. The only other
+// synchronization writers allowed before a second call are fully owned
+// qword labels. A generic release may have a different or unknown extent.
+void verify_call_releases(std::span<const OrderedEvent> events, const call_detail::Evidence& proof) {
+    using call_detail::require;
+    std::set<Address> seen;
+    for (const auto& item : events) {
+        const auto* event = std::get_if<SyncEvent>(&item);
+        if (!event || event->kind != SyncOp::standalone_release) continue;
+        const auto& w = event->standalone_words;
+        require((w[0] & ~0x06000000u) == 0x528 && !w[6] &&
+                (w[1] == 0x40000000 || (w[1] == 0x60000000 && !w[4] && !w[5])) &&
+                event->address && seen.insert(event->address).second);
+        const auto it = std::ranges::find(proof.memory, event->address, &Snapshot::address);
+        require(it != proof.memory.end() && it->data.size() == 8);
+    }
+}
+
+std::vector<Word> verified_child(Submission input, Address commands, std::span<const Packet> body,
+                                 size_t i, std::span<const OrderedEvent> events,
+                                 const std::set<Address>& releases, DepthPrefix& prefix) {
+    using call_detail::require;
+    using namespace ps5::runtime::live_profile;
+    require(i && i+1 < body.size() && input.words[body[i-1].offset] == 0xc0022000 &&
+            input.words[body[i+1].offset] == 0xc0022000 && releases.size() <= max_submission_resources &&
+            body[i].payload.size() == 3 && input.snapshots.size() <= max_submission_resources);
+    const auto jump = scoped_predicated_jump(input.words.subspan(body[i-1].offset, 12));
+    require(jump.count <= max_submission_words);
+    // Never use another IB as registration, scalar or table evidence.
+    // Rebuild only the visible owners, retaining every prior read and write.
+    auto& available = prefix.available;
+    available.clear();
+    for (auto r : input.snapshots) {
+        const auto reserved = [&](const Packet& packet) {
+            if (packet.offset == body[i].offset || packet.opcode != 0x3f || packet.payload.size() != 3)
+                return false;
+            const BufferRange target{pointer(packet.payload), (packet.payload[2] & 0xfffffu) * sizeof(Word)};
+            return call_detail::overlaps(target, {r.address, r.data.size()});
+        };
+        if (!std::ranges::any_of(body, reserved)) available.push_back(r);
+    }
+    auto& proof = prefix.proof;
+    const auto prior_predicate = proof.predicate;
+    proof.memory = available;
+    proof.child = {jump.child, jump.count * sizeof(Word)};
+    proof.predicate = {jump.predicate, 8};
+    require(!call_detail::overlaps(proof.child, proof.predicate));
+    if (prefix.call) {
+        verify_call_releases(events, proof);
+        proof.separate(proof.child);
+        // The same unchanged predicate may be sampled again. Neither
+        // predicate may double as a register table.
+        if (proof.predicate.address != prior_predicate.address) proof.separate(proof.predicate);
+    } else {
+        verify_call_prefix(input, commands, body, i, events, releases, proof);
+    }
+    const auto child = proof.read_exact(proof.child);
+    const auto predicate = proof.read_exact(proof.predicate);
     if (std::ranges::all_of(predicate, [](auto byte) { return byte == 0; })) return {};
     std::vector<Word> words(jump.count);
     std::memcpy(words.data(), child.data(), proof.child.bytes);
@@ -490,8 +530,9 @@ std::vector<Word> verified_child(Submission input, Address commands, std::span<c
         if (p.opcode != 0x63 && p.opcode != 0x64 && p.opcode != 0x9f) continue;
         require(p.payload.size() == 4 && p.payload[3] && p.payload[3] <= 0x3fff);
         const BufferRange table{pointer(p.payload), p.payload[3] * 8ull};
-        require(!call_detail::overlaps(proof.child, table) && !call_detail::overlaps(proof.predicate, table));
-        proof.exact(table);
+        require(!call_detail::overlaps(proof.child, table) && !call_detail::overlaps(proof.predicate, table) &&
+                !call_detail::overlaps(prior_predicate, table));
+        proof.read_exact(table);
     }
     return words;
 }
@@ -499,10 +540,10 @@ std::vector<Word> verified_child(Submission input, Address commands, std::span<c
 // Only changes representable at the parent boundary may escape the call.
 // ApplyContextState saves and clears CX alone. A balanced pop discards
 // those local writes, leaving SH, UC and instance changes in effect.
-void return_from_child(std::span<const Word> words, std::span<const Snapshot> memory,
+bool return_from_child(std::span<const Word> words, std::span<const Snapshot> memory,
                        RegisterFile& state, auto write, const auto& depth) {
     using call_detail::require;
-    bool pushed = false, depth_event = false;
+    bool pushed = false, depth_event = false, validated = false;
     for (const auto& p : inspect({words, memory})) {
         const auto header = words[p.offset];
         const auto w = p.payload;
@@ -518,6 +559,7 @@ void return_from_child(std::span<const Word> words, std::span<const Snapshot> me
             if (!depth || state.get(sh + 8) || state.get(sh + 9))
                 throw Error{"unproven_depth_shader_state", p.offset};
             depth(words);
+            validated = true;
             depth_event = false;
         } else if (header == 0xc0011068) {
             require(pushed && !depth_event && w[0] == 2 && !w[1]);
@@ -541,6 +583,133 @@ void return_from_child(std::span<const Word> words, std::span<const Snapshot> me
         }
     }
     require(!pushed);
+    return validated;
+}
+
+// Verify a complete bounded store, independently of the dispatch geometry.
+// program() checks registration and ownership, then read through S_ENDPGM
+// from that same allocation. Only the declared scalar loads are consumed.
+BufferRange volume_store(call_detail::Evidence& proof, const CommandEvent& launch,
+                         std::span<const Word> u, Word side) {
+    using call_detail::require;
+    using namespace ps5::runtime::live_profile;
+    require(launch.require(sh+0x212) == 0x402c00c1 && launch.require(sh+0x213) == 0xba0 &&
+            launch.require(sh+0x207) == 8 && launch.require(sh+0x208) == 8 && launch.require(sh+0x209) == 1 &&
+            launch.count == (side+7)/8 && launch.dispatch_y == (side+7)/8 && launch.dispatch_z == side);
+    proof.program(launch);
+    const Address entry = (Address(launch.require(sh+0x20d)) << 40) | (Address(launch.require(sh+0x20c)) << 8);
+    std::array<Word, scoped_extra_words> code{};
+    std::memcpy(code.data(), resource_range(entry, sizeof(code), proof.memory).data(), sizeof(code));
+    require(decode_scoped_extra(code) == ScopedExtraKernel::volume);
+
+    const Float4Buffer cb(u.subspan(12), 3);
+    const BufferRange constants{cb.address(), cb.size_bytes()};
+    auto input = [&](BufferRange range) {
+        proof.separate(range);
+        return proof.read_exact(range);
+    };
+    const auto bytes = input(constants);
+    std::array<Word, 12> values{};
+    std::memcpy(values.data(), bytes.data(), 3*sizeof(Word));
+    std::memcpy(values.data()+4, bytes.data()+16, 8*sizeof(Word));
+    require(values[8] == side && values[9] == side && values[10] == side);
+    const auto source = scoped_volume_bytes(u.subspan(8,4), std::span(values).first(3),
+                                            std::span(values).subspan(8,3));
+    require(u[10] == source.bytes);
+    const auto plan = encode_volume(u, values, input(source));
+    return {plan.address, plan.footprint};
+}
+
+// The timestamps bracketing a wait and both closing releases need distinct
+// qword owners. Keep these writes with the preceding grids and releases.
+void owned_release(std::span<const Word> words, const Packet& release, call_detail::Evidence& proof,
+                   Word control = 0x60000000) {
+    using call_detail::require;
+    const auto w = release.payload;
+    require(words[release.offset] == 0xc0064900 && w[0] == 0x06000528 && w[1] == control &&
+            !w[4] && !w[5] && !w[6]);
+    const BufferRange output{pointer(w.subspan(2)), 8};
+    require(output.address && !(output.address % 8));
+    proof.exact(output);
+    proof.record_write(output);
+}
+
+// The normal reducer already consumed the predicate reset, three complete
+// graphics barriers and both partial flushes. Match their exact positions
+// against the frozen launch events so no intervening writes can be hidden.
+bool depth_volume_grid(Submission input, std::span<const Packet> body, size_t i,
+                       const CommandEvent& grid, std::span<const OrderedEvent> events,
+                       const std::set<Address>& releases, DepthPrefix& prefix) try {
+    using call_detail::require;
+    auto& proof = prefix.proof;
+    const auto words = input.words;
+    size_t cursor = prefix.call + 2;
+    require(i + 1 < body.size());
+    auto take = [&](Word header) -> const Packet& {
+        require(cursor <= i && words[body[cursor].offset] == header);
+        return body[cursor++];
+    };
+    auto barrier = [&] {
+        // A partial flush starts with the same event but lacks the second.
+        require(take(0xc0004600).payload[0] == 0x407 && take(0xc0004600).payload[0] == 0x410);
+        cursor += graphics_barrier_packets - 2;
+    };
+    auto launch = [&](Word side) {
+        const Word users = side ? 16 : 12;
+        const auto& table = take(0xc0036300);
+        const auto& bank = take(users == 12 ? 0xc00c7600 : 0xc0107600);
+        require(bank.payload[0] == 0x240);
+        if (side == 1) barrier();
+        const auto& packet = take(0xc0031500);
+        require(packet.payload[3] == 0x41);
+        const CommandEvent* event = &grid;
+        if (packet.offset != grid.offset) {
+            const auto it = std::ranges::find_if(events, [&](const OrderedEvent& item) {
+                const auto* e = std::get_if<CommandEvent>(&item);
+                return e && e->offset == packet.offset;
+            });
+            require(it != events.end());
+            event = &std::get<CommandEvent>(*it);
+        }
+        require(event->kind == CommandKind::dispatch && event->state &&
+                fresh_compute_table(words, table, users, *event->state, releases));
+        const BufferRange owner{table.address, table.pairs.size()*sizeof(Word)};
+        proof.exact(owner);
+        // verified_child protected every parent and taken-child table.
+        // Only this packet may refer to the allocation as a table.
+        require(std::ranges::count_if(proof.inputs, [&](BufferRange read) {
+            return call_detail::overlaps(owner, read);
+        }) == 1);
+        const auto u = bank.payload.subspan(1);
+        if (side) {
+            const auto target = volume_store(proof, *event, u, side);
+            proof.exact(target);
+            proof.record_write(target);
+        } else {
+            proof.record_write(proof.store(*event, u));
+            const auto tail = words.subspan(take(0xc0004600).offset);
+            require(tail.size() >= partial_flush.size() &&
+                    std::ranges::equal(tail.first(partial_flush.size()), partial_flush));
+            ++cursor;
+        }
+    };
+    barrier();
+    take(0xc0039f00);
+    launch(0);
+    barrier();
+    launch(0);
+    launch(1);
+    launch(16);
+
+    // No consumer can use the pre-store snapshots beyond the release.
+    // A following wait requires a separate history proof.
+    require(cursor == i+1 && (i+2 == body.size() || words[body[i+2].offset] == 0xc0021018));
+    owned_release(words, body[cursor], proof);
+    return true;
+} catch (const Error&) {
+    return false;
+} catch (const std::runtime_error&) {
+    return false;
 }
 
 bool terminated_marker(const Packet& p) {
@@ -687,23 +856,20 @@ bool record_marked_barrier(std::span<const Word> words, Address commands,
 // decode_scoped_graphics_sync. No restores, external labels or range grants.
 // Validate the entire envelope before recording even the first event.
 bool record_graphics_barrier(std::span<const Word> words, Address commands,
-                             std::span<const Packet> packets, std::vector<OrderedEvent>& ordered) {
-    constexpr std::array<Word, 8> events{
-        0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x2e, 0xc0004600, 0x2c};
+                             std::span<const Packet> packets, std::vector<OrderedEvent>& ordered,
+                             Word flip_gcr = 0) {
+    if (!commands) return false;
     const auto at = packets.front().offset;
     const auto tail = words.subspan(at);
-    if (!commands || tail.size() < events.size() + 47 ||
-        !std::ranges::equal(tail.first(events.size()), events)) return false;
-
-    const auto nop = at + events.size();
+    const auto nop = at + 8;
     const Address label = (commands + nop * 4 + 11) & ~Address{7};
     const Word lo = Word(label), hi = Word(label >> 32);
-    // Only the two graphics GCRs from decode_scoped_graphics_sync.
-    // Keep the original acquire intact for record_scratch.
-    const auto payload = words.subspan(nop, 47);
-    const Word gcr = payload.back();
-    if (gcr != 0x103c0 && gcr != 0x103e0) return false;
-    const std::array<Word, 47> scratch{
+    // Ordinary barriers retain their two graphics GCRs. After a checked
+    // flip each barrier has a single, position-specific cache operation.
+    if (!flip_gcr && (tail.size() < 55 || (tail[54] != 0x103c0 && tail[54] != 0x103e0))) return false;
+    const Word gcr = flip_gcr ? flip_gcr : tail[54];
+    const std::array<Word, 55> expected{
+        0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x2e, 0xc0004600, 0x2c,
         0xc0081000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0xc0055000, 0xc0000000, 0, 0, lo, hi, 4,
         0xc0064900, 0x06000514, 0x20000000, lo, hi, 1, 0, 0,
@@ -711,12 +877,45 @@ bool record_graphics_barrier(std::span<const Word> words, Address commands,
         0xc0053c00, 0x06000013, lo, hi, 1, UINT32_MAX, 0x19,
         0xc0017904, 0x342, 0xc8000000,
         0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, gcr};
-    if (!std::ranges::equal(payload, scratch)) return false;
+    const auto mismatch = std::ranges::mismatch(expected, tail);
+    if (mismatch.in1 != expected.end()) {
+        if (!flip_gcr) return false;
+        if (mismatch.in2 == tail.end()) throw Error{"incomplete_sync", words.size()};
+        const auto offset = at + (mismatch.in2 - tail.begin());
+        const auto next = std::ranges::upper_bound(packets, offset, {}, &Packet::offset);
+        throw Error{"unsupported_sync", next[-1].offset};
+    }
 
     for (const auto& event : packets.first(4))
         ordered.emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
     record_scratch(packets.subspan(4, 7), label, ordered);
     return true;
+}
+
+// The two barriers each own one aligned scratch label inside the protected
+// parent. Only the final timestamp and interrupt may write external memory.
+void record_flip_sync(std::span<const Word> words, Address commands, std::span<const Packet> packets,
+                      call_detail::Evidence& proof, std::vector<OrderedEvent>& ordered) {
+    for (Word gcr : {0x103e0u, 0x1c3e1u}) {
+        if (packets.empty()) throw Error{"incomplete_sync", words.size()};
+        if (!record_graphics_barrier(words, commands, packets, ordered, gcr))
+            throw Error{"unsupported_sync", packets.front().offset};
+        packets = packets.subspan(graphics_barrier_packets);
+    }
+    for (Word control : {0x60000000u, 0x42000000u}) {
+        if (packets.empty()) throw Error{"incomplete_sync", words.size()};
+        const auto& release = packets.front();
+        try {
+            owned_release(words, release, proof, control);
+        } catch (const Error&) {
+            throw Error{"unsupported_sync", release.offset};
+        }
+        auto event = decode_generic_standalone(release, words[release.offset]);
+        event.bytes = 8;
+        ordered.emplace_back(event);
+        packets = packets.subspan(1);
+    }
+    if (!packets.empty()) throw Error{"unsupported_operation", packets.front().offset};
 }
 
 SyncEvent decode_sync(const Packet& p, Word header, Address commands) {
@@ -795,7 +994,8 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                                                        std::vector<OrderedEvent>* ordered,
                                                        FrameCommands* frame, FramePolicy policy,
                                                        DrawSupport support,
-                                                       const std::function<void(std::span<const Word>)>& depth) try {
+                                                       const std::function<void(std::span<const Word>)>& depth,
+                                                       const WaitProof& wait, const FlipProof& flip) try {
     auto current = state;
     std::shared_ptr<RegisterFile> pending;
     std::vector<CommandEvent> events;
@@ -872,8 +1072,11 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     size_t indexed_marker = body.size(), delayed_grid = body.size();
     size_t prelaunch_event = body.size(), validated_cache = body.size();
     std::set<Address> releases;
-    // Bound child expansion to one call per submission, without recursion.
+    // Only a journal-proven wait can authorize one more call, at one
+    // precise parent packet. Neither child may call another buffer.
     bool called = false;
+    DepthPrefix prefix;
+    size_t volume_wait = body.size(), second_call = body.size();
     bool scratch_owned = false, command_alias = false;
     auto check_alias = [&](Address address, size_t bytes, size_t offset) {
         if (!overlaps_commands(address, bytes)) return;
@@ -896,6 +1099,52 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     for (size_t i = 0; i < body.size(); ++i) {
         const auto& p = body[i];
         const auto header = input.words[p.offset];
+        // Only the checked return and reset can reach this terminal flip.
+        // Reserve its entire allocation against both child and parent reads,
+        // prior stores and every trailing release. No display data is sampled.
+        if (i == second_call + 2) {
+            if (!flip || header != 0xc004105c) throw Error{"unsupported_operation", p.offset};
+            const auto w = p.payload;
+            const auto slot = flip({p.offset, w[0], w[1], w[2], pointer(w.subspan(3))});
+            auto& proof = prefix.proof;
+            try {
+                proof.separate(slot);
+                proof.read_exact(slot);
+            } catch (const Error&) {
+                throw Error{"unsupported_operation", p.offset};
+            }
+            record_flip_sync(input.words, commands, body.subspan(i+1), proof, *ordered);
+            break;
+        }
+        if (i == volume_wait && wait) {
+            // depth_volume_grid proved the preceding timestamp allocation.
+            // Its ordinary sync event must still own that exact parent packet.
+            const auto* prior = std::get_if<SyncEvent>(&ordered->back());
+            auto& proof = prefix.proof;
+            if (!prior || prior->kind != SyncOp::standalone_release ||
+                prior->offset != body[i-1].offset || prior->address != proof.writes.back().address ||
+                header != 0xc0021018 || p.payload[2] || i+1 == body.size())
+                throw Error{"unsupported_operation", p.offset};
+
+            const auto& next = body[i+1];
+            try {
+                owned_release(input.words, next, proof);
+            } catch (const Error&) {
+                throw Error{"invalid_wait_release", next.offset};
+            }
+            wait({p.offset, p.payload[0], p.payload[1]}, proof.writes);
+            ordered->emplace_back(decode_generic_standalone(next, input.words[next.offset]));
+
+            // Leave both SET_PREDICATION packets to the normal state
+            // reducer. verified_child checks the complete triplet.
+            ++i;
+            if (i+1 == body.size()) break;
+            if (i+2 >= body.size() || input.words[body[i+1].offset] != 0xc0022000 ||
+                input.words[body[i+2].offset] != 0xc0023f01)
+                throw Error{"unsupported_operation", body[i+1].offset};
+            second_call = i+2;
+            continue;
+        }
         if (!frame && policy == FramePolicy::generic && !sync.active() && marker(i)) {
             if (!terminated_marker(p)) throw Error{"unsupported_operation", p.offset};
             if (i == indexed_marker) {
@@ -927,10 +1176,11 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (reg == uc + 0x243) pending->draw.type = value;
         };
         if (!frame && mixed && policy == FramePolicy::generic && header == 0xc0023f01 &&
-            !sync.active() && !called && owns_commands()) {
+            !sync.active() && (!called || i == second_call) && owns_commands()) {
             try {
-                const auto child = verified_child(input, commands, body, i, *ordered, releases);
-                if (!child.empty()) return_from_child(child, input.snapshots, writable(), write, depth);
+                const auto child = verified_child(input, commands, body, i, *ordered, releases, prefix);
+                if (!child.empty() && return_from_child(child, input.snapshots, writable(), write, depth))
+                    prefix.call = i;
                 called = true;
                 continue;
             } catch (const std::runtime_error&) {
@@ -1003,6 +1253,18 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             break;
         }
         case 0x15:
+            // Check even a flattened grid before the ordinary 1D fallback.
+            if (prefix.call && (input.words[body[i-1].offset] == 0xc0107600 ||
+                                (current && current->get(sh+0x213) == 0xba0 &&
+                                 i+1 < body.size() && input.words[body[i+1].offset] == 0xc0064900))) {
+                if (w.size() != 4 || !owns_commands()) throw Error{"unsupported_dispatch", p.offset};
+                CommandEvent grid{CommandKind::dispatch, p.offset, w[0], current, false, w[1], w[2]};
+                if (!depth_volume_grid(input, body, i, grid, *ordered, releases, prefix))
+                    throw Error{"unsupported_dispatch", p.offset};
+                volume_wait = i + 2;
+                emit(grid);
+                continue;
+            }
             if (!frame && policy == FramePolicy::generic && w.size() == 4 && w[2] > 1 &&
                 current && leading_volume_grid(input.words, body, i, *current, releases) && owns_commands()) {
                 emit({CommandKind::dispatch, p.offset, w[0], current, false, w[1], w[2]});
