@@ -408,6 +408,23 @@ int main() try {
     reject_at(guarded({load,offset,0xbf088104}),16);
     reject_at(guarded({scalar_gt}),14);
     reject_at(guarded({0xbeeb0381,0x7d840a83,scalar_gt}),16); // varying mask replaces both words
+    // Both operations alias their source. The untouched VCC half remains a word.
+    constexpr Word mul_lo = 0x936ac46a, add_hi = 0x816bc16b;
+    const auto product = translate(guarded({0xbeea03ff,0x80000001,0xbeeb0381,full,
+                                            mul_lo,select_word,scalar_gt}));
+    if (!product.contains("r0 = 2147483649u * 4294967292u;") ||
+        !product.contains("(0u == 0u) ? 2u : 1u"))
+        throw std::runtime_error("low product clobbered SCC");
+    const auto sum = translate(guarded({0xbeeb03ff,0x80000000,0xbeea0382,empty,
+                                        add_hi,mul_lo,select_word}));
+    if (!sum.contains("r0 = 2147483648u + 4294967295u;") ||
+        !sum.contains("r1 = 2u * 4294967292u;") ||
+        !sum.contains("((~(2147483648u ^ 4294967295u) & (2147483648u ^ r0) & 0x80000000u) != 0u) ? 2u : 1u"))
+        throw std::runtime_error("signed add overflow or VCC alias mismatch");
+    reject_at(guarded({0x7d840a83,mul_lo}),15);
+    reject_at(guarded({0x7d840a83,add_hi}),15);
+    for (Word write : {0x936a8182u,0x816b8182u})
+        reject_at(guarded({0x7d840b05,write,0xbf870001,mov_id}),16);
     auto arm = guarded({0xbe860381, full, select_exec, save, execz | 4,
                         load, offset, wait, move, restore, consume});
     auto taken = decode(arm);

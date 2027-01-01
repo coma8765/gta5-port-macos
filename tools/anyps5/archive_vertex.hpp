@@ -429,6 +429,16 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             save(physical(d),std::to_string(value)+"u",scalar_result(sm,i));
             break;
         }
+        case SAddI32: case SMulI32: {
+            check(phase == body && i.family == F::SOP2);
+            // Use unsigned words for the low 32 bits, including signed overflow.
+            const auto x = read(a), y = read(b);
+            const auto value = emit(x + (i.op == SAddI32 ? " + " : " * ") + y);
+            save(physical(d),value,scalar_result(sm,i));
+            if (i.op == SAddI32)
+                scc = "(~(" + x + " ^ " + y + ") & (" + x + " ^ " + value + ") & 0x80000000u) != 0u";
+            break; // SMUL leaves SCC intact.
+        }
         case SSubI32:
             if (phase == body) {
                 check(i.family == F::SOP2);
