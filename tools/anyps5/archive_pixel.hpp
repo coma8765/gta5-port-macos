@@ -192,6 +192,11 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 // DWORD, no integer clamp, scale, sign extension or source modifiers.
                 require(i.family == F::VOP2 && (i.rawWords[1] & 0x7f7fff00u) == 0x06060600u);
                 break;
+            case O::VCeilF32:
+                // Negated DWORD VGPR, full write, no output modifiers.
+                require(i.family == F::VOP1 && (i.rawWords[1] & 0xffffff00u) == 0x00160600u &&
+                        i.source0.kind == K::VectorRegister && i.source0.negate);
+                break;
             case O::VCvtU32F32:
                 require(!(i.rawWords[1] & 0xe000u));
                 break;
