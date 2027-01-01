@@ -191,6 +191,19 @@ bool direct_sh_table(std::span<const Word> words, const Packet& table) {
            table.address <= (Address{1} << 48) - table.pairs.size() * sizeof(Word);
 }
 
+bool terminated_marker(const Packet& p) {
+    // scoped_copy::append_marker zero-pads the terminated text to a word.
+    bool terminated = false;
+    for (Word word : p.payload) {
+        if (terminated) return false;
+        for (unsigned byte = 0; byte < 4; ++byte, word >>= 8) {
+            if (!(word & 0xff)) terminated = true;
+            else if (terminated) return false;
+        }
+    }
+    return terminated;
+}
+
 // Return only the enclosed sync packets for the marked direct runs in
 // scoped_indexed_plan.hpp. Reduction already checked the table resource,
 // command aliases and dispatches, and froze each grid's register state.
@@ -215,15 +228,6 @@ std::span<const Packet> marked_grid_flush(std::span<const Word> words,
         partial = paired;
     }
 
-    // scoped_copy::append_marker zero-pads the terminated text to a word.
-    bool terminated = false;
-    for (Word word : packets[i].payload) {
-        if (terminated) return {};
-        for (unsigned byte = 0; byte < 4; ++byte, word >>= 8) {
-            if (!(word & 0xff)) terminated = true;
-            else if (terminated) return {};
-        }
-    }
     constexpr std::array<Word, 15> flush{
         0xc0004600, 0x407,
         0xc0004600, 0x410,
@@ -231,7 +235,7 @@ std::span<const Packet> marked_grid_flush(std::span<const Word> words,
         0xc0017904, 0x342, 0xc2000000};
     const auto expected = std::span{flush}.subspan(partial ? 0 : 2);
     const auto tail = words.subspan(packets[i].offset + 1 + packets[i].payload.size());
-    if (!terminated || tail.size() < expected.size() ||
+    if (tail.size() < expected.size() ||
         !std::ranges::equal(tail.first(expected.size()), expected)) return {};
     return packets.subspan(i+1, partial ? 3 : 2);
 }
@@ -279,6 +283,52 @@ SyncEvent decode_generic_standalone(const Packet& p, Word header) {
     throw Error{"unsupported_sync", p.offset};
 }
 
+// Both graphics barriers have the same ordered scratch effects. Keep
+// original packet offsets and cache controls, including both WRITE_DATA acquires.
+void record_scratch(std::span<const Packet> packets, Address label, std::vector<OrderedEvent>& ordered) {
+    ordered.emplace_back(SyncEvent{SyncOp::nop, packets[0].offset, label, 32});
+    SyncEvent clear{SyncOp::write_data, packets[1].offset, label, 4};
+    // Immediate DMA is journaled as a symbolic dword write, never executed.
+    std::ranges::copy(packets[1].payload, clear.standalone_words.begin());
+    ordered.emplace_back(clear);
+    ordered.emplace_back(SyncEvent{SyncOp::release_mem, packets[2].offset, label, 4, 1, 0, packets[2].payload[0]});
+    ordered.emplace_back(SyncEvent{SyncOp::wait_begin, packets[3].offset, label, 4});
+    ordered.emplace_back(SyncEvent{SyncOp::wait_reg_mem, packets[4].offset, label, 4, 1, UINT32_MAX});
+    ordered.emplace_back(SyncEvent{SyncOp::wait_end, packets[5].offset});
+    for (const auto& acquire : packets.subspan(6))
+        ordered.emplace_back(decode_generic_standalone(acquire, 0xc0065800));
+}
+
+// The zero-initialized subset of indexed_write_label. Require ownership
+// by this physical NOP even if every address in a forged sequence agrees.
+bool record_marked_barrier(std::span<const Word> words, Address commands,
+                           std::span<const Packet> packets, std::vector<OrderedEvent>& ordered) {
+    if (!commands || packets.size() < 12) return false;
+    const auto at = packets.front().offset;
+    const auto nop = at + 6;
+    const Address label = (commands + nop * 4 + 11) & ~Address{7};
+    const Word lo = Word(label), hi = Word(label >> 32);
+    const Word blocks = ((lo & 255) + 32 + 255) / 256;
+    const auto gcr = packets[10].payload.back();
+    if (gcr != 0x300 && gcr != 0x320) return false;
+    const std::array<Word, 62> envelope{
+        0xc0004600, 0x407, 0xc0004600, 0x410, 0xc0004600, 0x2e,
+        0xc0081000, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xc0033700, 0x100200, lo, hi, 0,
+        0xc0064900, 0x52d, 0x20010000, lo, hi, 1, 0, 0,
+        0xc0027904, 0x342, 0xc8010000 | hi, lo,
+        0xc0053c00, 0x13, lo, hi, 1, UINT32_MAX, 0x19,
+        0xc0017904, 0x342, 0xc8000000,
+        0xc0065800, 0x80000000, blocks, 0, Word(label >> 8), Word(label >> 40), 0x19, 0x9000,
+        0xc0065800, 0x7fc0, 0xfffffffe, 0xff, 1, 0, 0x19, gcr,
+        0xc0017904, 0x342, 0xc2000000};
+    if (!std::ranges::starts_with(words.subspan(at), envelope)) return false;
+    for (const auto& event : packets.first(3))
+        ordered.emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
+    record_scratch(packets.subspan(3, 8), label, ordered);
+    return true;
+}
+
 // The contiguous, zero-initialized subset of indexed_barrier and
 // decode_scoped_graphics_sync. No restores, external labels or range grants.
 // Validate the entire envelope before recording even the first event.
@@ -306,17 +356,7 @@ bool record_graphics_barrier(std::span<const Word> words, Address commands,
 
     for (const auto& event : packets.first(4))
         ordered.emplace_back(SyncEvent{SyncOp::event_write, event.offset, 0, 0, event.payload[0]});
-    ordered.emplace_back(SyncEvent{SyncOp::nop, nop, label, 32});
-    // Journal the immediate DMA as its single dword write. Keep the DMA
-    // payload and original offsets. This never enters the WRITE_DATA executor.
-    SyncEvent clear{SyncOp::write_data, packets[5].offset, label, 4};
-    std::ranges::copy(packets[5].payload, clear.standalone_words.begin());
-    ordered.emplace_back(clear);
-    ordered.emplace_back(SyncEvent{SyncOp::release_mem, packets[6].offset, label, 4, 1, 0, scratch[18]});
-    ordered.emplace_back(SyncEvent{SyncOp::wait_begin, packets[7].offset, label, 4});
-    ordered.emplace_back(SyncEvent{SyncOp::wait_reg_mem, packets[8].offset, label, 4, 1, UINT32_MAX});
-    ordered.emplace_back(SyncEvent{SyncOp::wait_end, packets[9].offset});
-    ordered.emplace_back(decode_generic_standalone(packets[10], scratch[39]));
+    record_scratch(packets.subspan(4, 7), label, ordered);
     return true;
 }
 
@@ -463,10 +503,34 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     auto marker = [&](size_t i) {
         return i < body.size() && (input.words[body[i].offset] & 0xc000ffff) == 0xc000102c;
     };
+    // A marked scratch write requires command ownership throughout the
+    // submission. Index reads and standalone releases can also alias it.
+    auto overlaps_commands = [&](Address address, size_t bytes) {
+        return bytes && (address < commands ? commands - address < bytes
+                                             : address - commands < input.words.size_bytes());
+    };
+    size_t indexed_marker = body.size();
+    bool marked_write = false, command_alias = false;
+    auto check_alias = [&](Address address, size_t bytes, size_t offset) {
+        if (!overlaps_commands(address, bytes)) return;
+        if (marked_write) throw Error{"sync_label", offset, address, bytes};
+        command_alias = true;
+    };
     for (size_t i = 0; i < body.size(); ++i) {
         const auto& p = body[i];
         const auto header = input.words[p.offset];
         if (!frame && policy == FramePolicy::generic && !sync.active() && marker(i)) {
+            if (!terminated_marker(p)) throw Error{"unsupported_operation", p.offset};
+            if (i == indexed_marker) {
+                if (!marked_write && std::ranges::any_of(input.snapshots, [&](const Snapshot& r) {
+                        return overlaps_commands(r.address, r.data.size());
+                    })) command_alias = true;
+                if (command_alias || !record_marked_barrier(input.words, commands, body.subspan(i+1), *ordered))
+                    throw Error{"unsupported_operation", p.offset};
+                marked_write = true;
+                i += 12; // Three events, eight scratch packets and the marker pop.
+                continue;
+            }
             const auto flush = marked_grid_flush(input.words, body, i, i == image_marker);
             if (flush.empty()) throw Error{"unsupported_operation", p.offset};
             // Keep 0x407 local to validated runs, outside generic sync decoding.
@@ -488,9 +552,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             throw Error{"unsupported_operation", p.offset};
         // Indirect tables are read from the pre-execution snapshots. A table
         // aliasing the mutable command buffer could see a stale scratch label.
-        if (ordered && !p.pairs.empty() &&
-            (p.address < commands ? commands - p.address < p.pairs.size() * sizeof(Word)
-                                  : p.address - commands < input.words.size_bytes()))
+        if (ordered && overlaps_commands(p.address, p.pairs.size() * sizeof(Word)))
             throw Error{"sync_table_alias", p.offset, p.address, p.pairs.size() * sizeof(Word)};
         auto draw_state = current ? current->draw : DrawState{};
         const bool updated = mixed && draw_state.update(packet, p.offset);
@@ -547,6 +609,11 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                 if (!range || (!ordered && draw.count != 3) || operands.initiator != 2 || operands.instances != 1)
                     throw Error{"unsupported_draw", p.offset};
             }
+            if (!frame && policy == FramePolicy::generic && !operands.automatic) {
+                check_alias(operands.address, operands.bytes, p.offset);
+                if (!operands.predicated && !operands.initiator && !(draw_state.type & 0xc0))
+                    indexed_marker = i+1;
+            }
             draw.reduced_offset = draw.offset;
             draw.reduced_state = current;
             emit(draw);
@@ -574,7 +641,10 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (!ordered) throw Error{"unsupported_operation", p.offset};
             if (policy == FramePolicy::generic && !sync.active() &&
                 (header == 0xc0065800u || header == 0xc0064900u)) {
-                ordered->emplace_back(decode_generic_standalone(p, header));
+                const auto event = decode_generic_standalone(p, header);
+                if (!frame && event.kind == SyncOp::standalone_release && event.address)
+                    check_alias(event.address, 8, p.offset);
+                ordered->emplace_back(event);
                 continue;
             }
             if (!frame && policy == FramePolicy::generic && !sync.active() &&

@@ -403,6 +403,58 @@ def fixtures(probe, tmp):
     flip = [0xc004105c, 1, 0, 1, 0, 0]
     irq = [0xc0064900, 0x528, 0x42000000, 0x8000, 0, 0, 0, 0]
     indexed = [0xc0042700, 3, 0x9000, 0, 3, 0]
+    # Construct the label from the first aligned payload dword. The last
+    # byte of the reserved region independently determines the page count.
+    setup = [0xc0017a00, 0x20000243, 0x400] + indexed
+
+    def write_barrier(at, target=None, gcr=0x300):
+        events = [0xc0004600, 0x407] + event + [0xc0004600, 46]
+        first = 0x3000 + 4 * (at + len(push + events) + 1)
+        label = target if target is not None else first + (-first % 8)
+        page = label // 256
+        pages = (label + 31) // 256 - page + 1
+        return (push + events + [0xc0081000] + [0] * 9 +
+                [0xc0033700, 0x100200, label, 0, 0,
+                 0xc0064900, 0x52d, 0x20010000, label, 0, 1, 0, 0,
+                 0xc0027904, 0x342, 0xc8010000, label,
+                 0xc0053c00, 0x13, label, 0, 1, 0xffffffff, 25,
+                 0xc0017904, 0x342, 0xc8000000,
+                 0xc0065800, 0x80000000, pages, 0, page, 0, 25, 0x9000] +
+                flush[2:-1] + [gcr] + pop)
+
+    scratch = write_barrier(len(setup))
+    check_marker('write', setup + scratch + draw, dict(status='reduced', draws=2))
+    crossing = draw * 13 + setup
+    wide = write_barrier(len(crossing), gcr=0x320)
+    assert wide[-17] == 2 and scratch[-17] == 1
+    check_marker('write-crossing', crossing + wide, dict(status='reduced', draws=14))
+    check_marker('write-missing', setup + scratch + missing,
+                 dict(status='blocked', reason='missing_range', word=len(setup + scratch)), [])
+    check_marker('write-truncated', setup + scratch[:-1],
+                 dict(status='blocked', reason='truncated_packet', word=len(setup + scratch) - 3))
+
+    def reject_write(name, before, body):
+        check_marker('write-' + name, before + body,
+                     dict(status='blocked', reason='unsupported_operation', word=len(before)))
+
+    for name, before in [('orphan', []), ('auto', draw), ('stale', setup + table),
+                         ('index-alias', setup[:5] + [0x3050] + setup[6:])]:
+        reject_write(name, before, write_barrier(len(before)))
+    alias_release = [0xc0064900, 0x52d, 0x20010000, 0x3070, 0, 1, 0, 0]
+    reject_write('release-alias', alias_release + setup, write_barrier(len(alias_release + setup)))
+    for name, bad in [('external', write_barrier(len(setup), 0x8000)),
+                      ('wrong-nop', write_barrier(len(setup), 0x3058)),
+                      ('order', push + event + scratch[3:5] + scratch[7:]),
+                      ('no-pop', scratch[:-3]), ('no-global', scratch[:-11] + pop),
+                      ('no-range', scratch[:-19] + scratch[-11:])]:
+        reject_write(name, setup, bad)
+    for index in (1, 2, 4, 6, 8, 10, 11, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31,
+                  33, 34, 35, 37, 38, 39, 40, 41, 42, 44, 45, 47, 48, 49, 50, 51, 52,
+                  53, 55, 56, 57, 58, 59, 60, 61, 63, 64):
+        bad = scratch.copy()
+        bad[index] ^= {1: 0x61, 2: 0x01000000}.get(index, 1)
+        reject_write(str(index), setup, bad)
+
     prefix = [0xc0002f00, 1] + wait + [0xc0017a00, 0x20000243, 0x400] + indexed + indexed
     result = analyze('indexed', '--snapshot', submission(prefix + flip + irq, live=True))['snapshot']
     assert result['command_reduction'] == dict(status='blocked', reason='unsupported_operation', word=2)
