@@ -469,7 +469,16 @@ def main():
             assert ("float p0 =" in out) == (op < 0x2B)
         out = inspect([0xD5410005, 261 | 264 << 9 | 261 << 18 | 5 << 29])
         assert "-as_type<float>(id) * as_type<float>(inst)" in out and "+ -as_type<float>(id)" in out
-        inspect([0xD5410005, 261 | 264 << 9 | 261 << 18 | 1 << 27], reject="VMadF32")
+        # All three operands are VGPRs. Round the product before adding,
+        # then double the result even when the output aliases an input.
+        mad = 261 | 264 << 9 | 261 << 18
+        out = inspect([0xD5410005, mad | 1 << 27])
+        assert "#pragma clang fp contract(off)" in out
+        assert "float p0 = as_type<float>(id) * as_type<float>(inst);" in out
+        assert "uint r0 = as_type<uint>((p0 + as_type<float>(id)) * 2.0f);" in out
+        for mode in (2, 3):
+            inspect([0xD5410005, mad | mode << 27], reject="VMadF32")
+        inspect([0xD5410005, mad | 1 << 27 | 1 << 29], reject="VMadF32")
         product = [0xD5766A05, 261 | 264 << 9 | 128 << 18]
         out = inspect(product + [0xD5010008, 261 | 262 << 9 | 106 << 18])
         assert "id * inst" in out and "mulhi(id, inst)" in out and "(false) ? r1 : r0" in out
