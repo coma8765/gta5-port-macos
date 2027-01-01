@@ -184,8 +184,29 @@ struct PixelExports {
         auto fail = [&](const char* why) {
             throw std::runtime_error(std::string(why) + " at byte " + std::to_string(i.programCounter));
         };
-        if (index >= 8 || !mask || (seen & (1u << index))) fail("invalid pixel export target or mask");
+        if (index > 8 || !mask || (mask & ~15u) || (seen & (1u << index)))
+            fail("invalid pixel export target or mask");
         if (i.exportValidMask != (seen == 0) || done) fail("invalid pixel export flags");
+        // A format alone is also used by standalone translation tests.
+        // Never fall back to inference once destination state is supplied.
+        const bool destination = request.linked || request.verified_draw ||
+            request.shader_mask || request.target_mask ||
+            std::ranges::any_of(request.color_info, [](auto v){ return v.has_value(); });
+        if (index == 8) {
+            // MRTZ.X is a raw float depth value. Inspect only a leading
+            // depth export followed by color. A bound draw would also
+            // need DB export enables and the viewport depth clamp range.
+            if (seen || i.exportIsLast || i.exportIsCompressed || mask != 1)
+                fail("invalid pixel depth export target or mask");
+            if (destination || request.formats)
+                fail("missing pixel render state for depth export");
+            fields += "    float depth [[depth(any)]];\n";
+            body += "    out.depth = as_type<float>(" + read(i.source0) + ");\n";
+            seen |= 1u << index;
+            return;
+        }
+        if (destination && (!request.formats || !request.shader_mask || !request.target_mask))
+            fail("missing pixel render state");
         seen |= 1u << index;
         done = i.exportIsLast;
 
@@ -219,8 +240,9 @@ struct PixelExports {
             unsigned ordinal = 0;
             for (slot = 0; slot < 8; ++slot)
                 if (((*request.shader_mask >> (4*slot)) & 15) && ordinal++ == index) break;
-            if (slot == 8 || !request.target_mask) fail("invalid pixel export routing");
+            if (slot == 8) fail("invalid pixel export routing");
             const unsigned enabled = ((*request.shader_mask & *request.target_mask) >> (4*slot)) & 15;
+            if (request.verified_draw && !enabled) fail("disabled pixel export target");
             if (request.verified_draw && (enabled & ~writes))
                 fail("pixel export and enabled masks disagree");
             writes &= enabled;
