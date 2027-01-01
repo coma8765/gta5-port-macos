@@ -33,8 +33,14 @@ flowchart TD
 
 The diagram follows completed work. One buffer can mix draws, transfers
 and synchronization. Packet order determines which writes a later draw sees.
-When the runtime can prove a [conditional draw](../../experiments/live/scoped_child_draw.hpp#L54-L64)
-has no effect, it can skip shader execution.
+For a [conditional draw](../../experiments/live/scoped_child_draw.hpp),
+the queue checks the predicate and the inputs that earlier writes could
+invalidate. An [independent indexed pass](../../experiments/live/scoped_indexed_child.hpp)
+can take one call that resets and restores context, disables pixel and
+attachment effects, and runs a zero-input primitive with only register
+operations and raster exports. The reducer applies the surviving shader,
+user configuration and instance writes to later draws. The live executor
+checks the registered primitive and its bytes before publication.
 
 ## How the session chooses an executor
 

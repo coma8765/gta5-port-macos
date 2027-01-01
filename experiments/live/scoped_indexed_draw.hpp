@@ -13,6 +13,7 @@
 #include "gpu/shader/program_sections.hpp"
 #include "gpu/tiled.hpp"
 #include "scoped_indirect.hpp"
+#include "scoped_indexed_child.hpp"
 #include "scoped_indexed_plan.hpp"
 
 #include <algorithm>
@@ -208,6 +209,7 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
     gpu::DrawState index_state{.instances = 0}; // Unknown until NUM_INSTANCES.
     size_t indices_left = gpu::generic_vertex_budget, pairs_left = gpu::max_submission_bytes / 8;
     bool waited = false, flipped = false, child = false;
+    bool taken = false;
     size_t delayed = SIZE_MAX;
     scoped_detail::IndexedRestores restores;
     for (size_t i = empty_context_prefix(words); i < words.size();) {
@@ -293,7 +295,19 @@ inline std::vector<ScopedIndexedDraw> reduce_draws(
             require(!child && !flipped && words.size() - i >= 12);
             require(handle ? !draws.empty() : passes != nullptr);
             const auto jump = scoped_predicated_jump(words.subspan(i, 12));
-            require(load<A>(fetch(jump.predicate, 8), 0) == 0);
+            if (load<A>(fetch(jump.predicate, 8), 0)) {
+                require(!taken && passes && !staged.empty() && !mixed && !handle);
+                require(sh.contains(8) == sh.contains(9));
+                for (W reg : {0x48u,0x88u,0x108u,0x148u})
+                    require(!sh.contains(reg) && !sh.contains(reg+1));
+                const auto delta = scoped_detail::indexed_child(capture,jump);
+                for (auto [reg,value] : delta.shader) sh[reg] = value;
+                for (auto [reg,value] : delta.user_config) uc[reg] = value;
+                require(delta.instances <= indices_left / 3);
+                indices_left -= 3ull * delta.instances;
+                index_state.instances = delta.instances;
+                taken = true;
+            }
             n = 12;
             // Only the display call restricts the remaining stream to a flip.
             child = handle != 0;

@@ -908,6 +908,120 @@ int main() try {
               ordered.draws == std::vector<size_t>{first,second} &&
               ordered.dispatches == std::vector<size_t>{grid} &&
               ordered.sync.waits == 3 && ordered.sync.acquires == 4 && ordered.sync.releases == 4);
+        // A true conditional call between independent draws. The child
+        // pushes cleared CX, emits a zero-input primitive and restores CX.
+        // Its SH, UC and instance writes survive the pop.
+        {
+            using W = uint32_t;
+            const auto saved = input;
+            constexpr W body = base+0x8000, regs = body+0x200, control = regs+0x100;
+            constexpr W header = body+0x400, code = header+0x100;
+            std::vector<W> program{0xbf900009,0xf8000941,0,0xbf8cff0f,
+                                   0x7e000280,0xf80008cf,0,0xbf810000};
+            std::vector<W> h(52);
+            h[0]=0x34333231; h[1]=0x18; h[2]=header+128; h[4]=code; h[8]=header+96;
+            h[16]=h.size()*4; h[17]=program.size()*4; h[22]=2u<<16; h[23]=4;
+            h[24]=0xc8; h[25]=code>>8; h[26]=0xc9; h[28]=0x8a; h[29]=1;
+            h[30]=0x8b; h[31]=0x30000; h[32]=header+184; h[43]=11;
+            std::fill_n(h.begin()+46,6,UINT32_MAX);
+            add(header,h);
+            add(code,program);
+            add(regs,{0,0x60,0x200,0x70,0x202,0xcc0000,0x10,3,0x2f8,0,
+                      0x12,1,0x13,2,0x14,1,0x15,2,0x1a,0,0x1b,0,0x1c,0,0x1d,0,0x203,0});
+            add(control,{0xc8,code>>8,0xc9,0,0x8a,1,0x8b,0x30000,0x80,42});
+            std::vector<W> child{0xc0031068,3,0,0,0,0xc0001000,0,0xc0004600,0x2c,
+                                 0xc0039f00,regs,0,0x80000000,14,
+                                 0xc0036300,control,0,0x80000000,5,
+                                 0xc0017900,0x242,17,0xc0017900,0x24a,5,
+                                 0xc0002f00,2,0xc0012d00,3,2,0xc0011068,2,0};
+            add(body,child);
+            input.resources.front().bytes.back() = 1; // upper half of the u64 predicate
+            stream.resize(stream.size()-8);
+            const auto at = stream.size();
+            stream.insert(stream.end(), {0xc0022000,0x31100,pred,0,0xc0023f01,body,0,
+                0x0f200000u|W(child.size()),0xc0022000,0x1100,0,0});
+            barrier();
+            stream.insert(stream.end(), {0xc0017a00,0x10000242,4});
+            const auto third = stream.size();
+            stream.insert(stream.end(), {0xc0033500,3,0,3,0});
+            barrier();
+            stream.insert(stream.end(), {0xc0064900,0x528,0x40000000,label,0,31,0,0});
+            check(scoped_feedback_offsets(input)==std::pair<size_t,size_t>{0,0});
+            const auto plan = plan_scoped_indexed(input);
+            check(plan.draws==std::vector<size_t>{first,second,third} && plan.dispatches==ordered.dispatches);
+            auto reduce = [&](const auto& frame) {
+                std::vector<IndexedPassBindings> passes;
+                indexed_detail::Bank final;
+                scoped_indexed_draws(frame,0,0,0,0,0,&final,plan.dispatches,nullptr,&passes);
+                check(passes.size()==3 && passes[1].cx==passes[2].cx && passes[1].index.instances==1 &&
+                      passes[1].sh.at(8)==passes[2].sh.at(8) && passes[2].sh==final);
+                return passes.back();
+            };
+            const auto last = reduce(input);
+            check(last.uc.at(0x24a)==5 && last.index.instances==2 && last.sh.at(0x80)==42 &&
+                  last.sh.at(0xc8)==code>>8);
+            const auto next = IndexedRasterQueue::initial().pending(input);
+            auto successor = input;
+            ++successor.sequence;
+            check(next.inherited(successor).at(0x203)==0x10);
+            auto patch = [&](auto& frame, W address, size_t i, W value) {
+                auto r=std::ranges::find(frame.resources,address,&gpu::Resource::address);
+                check(r!=frame.resources.end() && (i+1)*4<=r->bytes.size());
+                std::memcpy(r->bytes.data()+i*4,&value,4);
+            };
+            auto invalid = [&](W addr,size_t i,W value) {
+                auto bad = input;
+                patch(bad,addr,i,value);
+                reject(bad);
+            };
+            invalid(body,31,3); // missing pop
+            invalid(body,26,UINT32_MAX); // exceeds vertex budget
+            invalid(body,28,0); // zero vertices
+            invalid(regs,3,0x72); // depth enabled
+            invalid(regs,5,0xcc0010); // color enabled
+            invalid(regs,15,3); // out-of-place depth expand
+            invalid(regs,27,0x40); // pixel kill
+            invalid(control,2,0x8a); // incomplete primitive
+            invalid(control,8,0x240); // compute write
+            invalid(control,7,0x30002); // nonempty bank
+            invalid(code,0,0xbf900001); // unrelated send message
+            invalid(code,4,0xe0702000); // buffer store
+            invalid(code,4,0xbf820000); // branch
+            invalid(code,7,0xbf800000); // no END
+            auto bad = input;
+            patch(bad,regs,26,0x8f);
+            patch(bad,regs,27,1);
+            reject(bad);
+            bad = input;
+            bad.commands.words[at+7]--;
+            reject(bad);
+            bad = input;
+            bad.commands.words[bad.commands.words.size()-5]=pred;
+            reject(bad);
+            bad = input;
+            patch(bad,regs,26,0x2dc);
+            patch(bad,regs,27,1);
+            reject(bad);
+            bad = input;
+            bad.resources.front().bytes.resize(16);
+            reject(bad);
+            bad = input;
+            patch(bad,base+0x5500,2,0x80);
+            patch(bad,base+0x5400,6,0x80);
+            bool partial = false;
+            try { (void)reduce(bad); }
+            catch (const std::runtime_error& e) {
+                partial = std::string_view(e.what()) == "unsupported_scoped_indexed_draw";
+            }
+            check(partial);
+            auto skipped = input;
+            skipped.resources.front().bytes.back()=0;
+            patch(skipped,code,4,0xe0702000);
+            check(plan_scoped_indexed(skipped).draws==plan.draws);
+            const auto untouched = reduce(skipped);
+            check(untouched.index.instances==1 && !untouched.sh.contains(0x80));
+            input = saved;
+        }
         {
             auto tail = input;
             auto& words = tail.commands.words;

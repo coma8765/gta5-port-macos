@@ -7,6 +7,7 @@
 #include "scoped_graphics_plan.hpp"
 #include "scoped_graphics_sync.hpp"
 #include "scoped_indirect.hpp"
+#include "scoped_indexed_child.hpp"
 #include "scoped_scissors.hpp"
 #include "scoped_resources.hpp"
 #include "gpu/buffer_view.hpp"
@@ -120,7 +121,7 @@ public:
     // Work::initial only. Use the same paused capture and empty journal as
     // stage_scoped_graphics. Install the result only after that executor and
     // journal.commit() succeed. The proof covers one taken call and any
-    // skipped calls. Ordinary indexed work has no such proof.
+    // skipped calls. Independent indexed draws use their own proof below.
     [[nodiscard]] IndexedRasterQueue pending_initial(const gpu::SubmissionCapture& capture,
                                                      ScopedWriteSet& journal) const {
         inherited(capture);
@@ -254,11 +255,13 @@ private:
         }
         auto next = *this;
         next.serial = capture.sequence;
+        bool indexed = false, taken = false;
         scoped_detail::IndexedRestores restores;
         for (size_t i = 0; i < packets.size(); ++i) {
             const auto& p = packets[i];
             const auto at = start + p.offset;
             const auto header = words[at];
+            if (header == 0xc0033500 || header == 0xc0042700) indexed = true;
             auto require = [&](bool ok) {
                 if (!ok) throw gpu::Error{"unsupported_indexed_raster_history",at};
             };
@@ -295,7 +298,7 @@ private:
                 require(count <= tail.size());
                 try {
                     if (header == 0xc0022000) {
-                        // Only skip a child with an immutable false predicate.
+                        // A taken child must return the entire CX bank unchanged.
                         const auto jump = scoped_predicated_jump(tail.first(count));
                         if (inventory) {
                             require(inventory->operands().contains({jump.predicate,8,IndexedOperand::Source::mapping}));
@@ -303,7 +306,11 @@ private:
                             require(it != memory.end() && it->data.size() == 8);
                         }
                         const auto predicate = gpu::resource_range(jump.predicate,8,memory);
-                        require(std::ranges::all_of(predicate,[](auto byte) { return !byte; }));
+                        if (std::ranges::any_of(predicate,[](auto byte) { return byte != 0; })) {
+                            require(indexed && !taken);
+                            (void)scoped_detail::indexed_child(capture,jump,inventory);
+                            taken = true;
+                        }
                     } else {
                         // Validate the whole scratch barrier as one unit.
                         const auto base = inventory && inventory->chain() ? inventory->chain()->address(at,count) :
