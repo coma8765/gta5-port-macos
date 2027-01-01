@@ -118,5 +118,88 @@ int main() {
     auto bad = flip;
     bad[18] = 0x7e00026a;
     reject(bad,72);
+
+    // #2439, byte 1188. Isolate the VCC_LO word in a supported EXEC arm.
+    // Both skips must reach the owner. A quad at +2592 ends 220 bytes short.
+    constexpr Word offset = 0xfa000000, root = 24 / 2;
+    Code boundary{
+        0xf4200a00 | root,offset + 2540,wait,0x7e000280,0x7e020280,
+        0x7d840480,0xbea2246a,0xbf880004,
+        lo | root,offset + 2824,wait,0x7e00026a,
+        0x8afe7e22,0xbf880001,0x7e000281,0xbefe0422,
+        0xf4280a00 | root,offset + 2592,wait,0xf800180f,0x01000100,0xbf810000};
+    reject(boundary,32);
+    boundary[17] = offset + 2808; // one word short
+    reject(boundary,32);
+    boundary[17] = offset + 2812;
+    const auto exact = lower(boundary);
+    check(exact.reads.size() == 2 && exact.reads.front().slot == exact.reads.back().slot &&
+          exact.reads.back().prefix() && exact.reads.back().sgpr == 24 &&
+          exact.reads.back().offset + exact.reads.back().bytes == 2828 &&
+          exact.source.contains("[706] : 0u;"));
+    Word descriptors[28]{};
+    descriptors[24] = 0x4000;
+    descriptors[25] = 16u << 16;
+    descriptors[26] = 177;
+    descriptors[27] = 0x4dfac;
+    uint8_t prefix[2828]{};
+    auto bind_prefix = [&](unsigned count) {
+        Snapshot memory[]{{0x4000,{prefix,count}}};
+        return archive_graphics::bind(exact.reads,descriptors,memory);
+    };
+    check(bind_prefix(2828).front().data.size() == 2828);
+    try { bind_prefix(2827); check(false); }
+    catch (const Error& e) { check(std::string_view(e.reason) == "missing_range"); }
+
+    auto bypass = boundary;
+    bypass[13] = 0xbf880004;
+    bypass.insert(bypass.begin()+15,{0xf4280a00 | root,offset + 2812,wait});
+    bypass[20] = offset + 2592; // exact quad only on the complementary path
+    reject(bypass,32);
+    auto undrained = boundary;
+    undrained[10] = wait | 0x100;
+    reject(undrained,32);
+    auto different = boundary;
+    different[16] = 0xf4280a00; // s0 cannot establish s24 ownership
+    reject(different,32);
+    auto prior = boundary;
+    prior[17] = offset + 2592;
+    prior[1] = offset + 2824;
+    check(lower(prior).reads.size() == 2);
+    prior.insert(prior.begin(),{0xf4200a00,offset + 2824,wait});
+    prior[4] = offset + 2540; // only a different prior root reaches 2828
+    reject(prior,44);
+
+    // Reproduce the #2439 control flow at the original byte positions.
+    // Fill unrelated arithmetic with independent moves. Both nested skips
+    // land on the VCC restore at 864, leaving the outer mask in effect.
+    constexpr Word move = 0x7e0202f2;
+    Code flow(4016 / 4,move);
+    auto put = [&](unsigned pc, std::initializer_list<Word> words) {
+        std::copy(words.begin(),words.end(),flow.begin()+pc/4);
+    };
+    put(0,{0xf4200a00 | root,offset + 2540,wait,0x7e000280});
+    put(584,{0x7d840480,0xbea2246a,0xbf880357});
+    put(628,{0x7c020300,0xf4280000 | root,offset + 2560,
+             0x020000ff,0x3f800000,wait,0x7e000200,0x7e480201,0xbe90046a});
+    put(728,{0xbeea2410,0xbf880020,0x7e000202});
+    put(744,{0xbe8303ff,0xbf000000});
+    put(764,{0x7c224803,0xbf880017,0x7e000301});
+    put(864,{0xbefe046a});
+    put(1196,{0x06000300,0x06020301,wait});
+    flow.insert(flow.end(),{0xbefe0422,0xf4280000 | root,offset + 2592,wait,
+                            0xf800180f,0x01000100,0xbf810000});
+    const auto control = lower(flow);
+    check(control.reads.size() == 2 && control.reads.back().sgpr == 24 &&
+          control.reads.back().offset + control.reads.back().bytes == 2608 &&
+          control.source.contains("rdna_compare(3204448256u, r656, 1u)") &&
+          control.source.contains("join864_0_764") && control.source.contains("join864_0_728"));
+
+    put(1188,{lo | root,offset + 2824});
+    put(1208,{0x7e0a0c6a});
+    try { lower(flow); check(false); }
+    catch (const std::runtime_error& e) {
+        if (std::string_view(e.what()) != "unproven pixel scalar read path at byte 1188") throw;
+    }
     return 0;
 }

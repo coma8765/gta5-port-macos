@@ -113,6 +113,9 @@ if(BUILD_TESTING)
                     pixel_exec_short_quad pixel_exec_sparse_quad pixel_late_descriptor_eight pixel_late_exec_quad
                     pixel_high_lane_ownership pixel_lane_word_28 pixel_mask_pair_196 pixel_quad_opposite_vcc
                     pixel_scc_descriptor_mask pixel_scc_word_120 pixel_scc_word_mask pixel_taken_vote_word
+                    pixel_after_exec_inputs pixel_exec_indirect_pair pixel_exec_s40_quad pixel_exec_word_184
+                    pixel_filtered_word pixel_indexed_filter pixel_mad_entry pixel_reloaded_exec_word
+                    pixel_single_scc_quad vertex_scc_raw_word
                     vertex_count_arm vertex_direct_count vertex_scc_word_shape vertex_count_xy
                     vertex_scc_direct_quad vertex_entry_vote_pair
                     vertex_scc_pointer_quad vertex_exec_two_joins vertex_exec_descriptor_980
