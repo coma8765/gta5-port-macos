@@ -123,6 +123,8 @@ inline void lower_vertex_ballots(std::vector<uint32_t>& words) {
         out.insert(out.end(), {(5u << 16) | OpLogicalAnd, boolean, low[2], left, right});
         remember(low[2], high[2], low[2]);
     };
+    struct Vote { size_t start; Id header, predicate, skip; };
+    std::vector<Vote> votes;
     Id block{};
     for (size_t i = 0; i < code.size();) {
         const auto* a = code.data()+i;
@@ -154,10 +156,10 @@ inline void lower_vertex_ballots(std::vector<uint32_t>& words) {
                         match(i+4, OpINotEqual, 5) && a[4][3] == a[3][2] && literal(a[4][4], 0) &&
                         match(i+5, OpLogicalNot, 4) && a[5][3] == a[4][2] &&
                         references[a[3][2]] == 2 && references[a[4][2]] == 2 && references[a[5][2]] == 2 &&
-                        match(i+6, OpSelectionMerge, 3) &&
-                        masked_vertex_selection(module.subspan(a[6].data()-module.data()), block,
-                                                a[-2][3], a[5][2], helpers));
+                        match(i+6, OpSelectionMerge, 3));
                 copy(a[4], a[0][4]);
+                // The next instruction is the four-word skip inversion.
+                votes.push_back({out.size()+4, block, a[-2][3], a[5][2]});
                 i += 5;
             } else {
                 remember(a[1][2], a[2][2], a[0][4]);
@@ -187,6 +189,20 @@ inline void lower_vertex_ballots(std::vector<uint32_t>& words) {
         }
     }
     for (auto [id, count] : accounted) require(count > 1 && references[id] == count);
+    if (!votes.empty()) {
+        const VertexVoteFacts facts(out);
+        struct Region { size_t end; Id active; };
+        std::vector<Region> regions;
+        for (const auto& v : votes) {
+            while (!regions.empty() && v.start >= regions.back().end) regions.pop_back();
+            const bool uniform = !regions.empty() && facts.uniform_inside(v.predicate, regions.back().active);
+            size_t length{};
+            require(masked_vertex_selection(Inst(out).subspan(v.start), v.header, v.predicate,
+                                            v.skip, helpers, facts, uniform, length));
+            require(regions.empty() || v.start + length < regions.back().end);
+            regions.push_back({v.start + length, v.predicate});
+        }
+    }
     words.swap(out);
 }
 }

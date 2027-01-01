@@ -152,6 +152,65 @@ def main(translator, assembler):
     check("mask_escape", combined.replace("%f %value", "%f %loC"))
     check("mixed_op", combined.replace("OpBitwiseAnd %u %hiA", "OpBitwiseOr %u %hiA"))
 
+    # A mixed wave can run the inner body for an inactive invocation. Its
+    # result is safe only if every outer exit still selects the bypass.
+    inner = re.sub(r"%(inverse|again|votes|a|b_hi|both|any|skip|merge|body|active|result|entry)\b",
+                   r"%inner_\1", GATE).replace("%inner_entry", "%body").replace("%selfP", "%subset")
+    inner = inner.replace("%inner_active = OpSelect %u %subset %one %zero",
+                          "%inner_active = OpIAdd %u %one %one")
+    nested = GATE.replace("%active = OpSelect %u %selfP %one %zero", """
+%varying = OpIEqual %b %idx %one
+%subset = OpLogicalAnd %b %selfP %true
+""" + inner + """
+%active = OpSelect %u %selfP %inner_result %zero""").replace("%active %body", "%active %inner_merge")
+    check("nested_active", module(nested), True)
+    check("nested_varying", module(nested.replace("%selfP %true", "%selfP %varying")))
+    check("nested_escape", module(nested.replace("%selfP %inner_result", "%true %inner_result")))
+    check("nested_write", module(nested.replace("%inner_active =",
+          "%temp = OpCompositeConstruct %v4 %z %z %z %w\nOpStore %position %temp\n%inner_active =")))
+    # A draw-wide bound controls both arms. Either all active lanes
+    # read the same immutable element or all select the fallback.
+    bounded = module(nested).replace("OpDecorate %index", """OpDecorate %arr ArrayStride 4
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %storage DescriptorSet 0
+OpDecorate %storage Binding 0
+OpDecorate %index""").replace("%index = OpVariable", """%arr = OpTypeRuntimeArray %u
+%block = OpTypeStruct %arr
+%buf = OpTypePointer StorageBuffer %block
+%word_ptr = OpTypePointer StorageBuffer %u
+%storage = OpVariable %buf StorageBuffer
+%index = OpVariable""").replace("%subset = OpLogicalAnd %b %selfP %true", """
+%len = OpArrayLength %u %storage 0
+%in_range = OpULessThan %b %zero %len
+OpSelectionMerge %end None
+OpBranchConditional %in_range %read %empty
+%read = OpLabel
+%ptr = OpAccessChain %word_ptr %storage %zero %zero
+%scalar = OpLoad %u %ptr
+OpBranch %end
+%empty = OpLabel
+OpBranch %end
+%end = OpLabel
+%bound = OpPhi %u %scalar %read %zero %empty
+%enabled = OpSGreaterThan %b %bound %zero
+%subset = OpLogicalAnd %b %selfP %enabled""")
+    bounded = bounded.replace("%zero %body %inner_active", "%zero %end %inner_active")
+    check("nested_bound", bounded, True)
+    check("varying_index", bounded.replace("%storage %zero %zero", "%storage %zero %idx"))
+    check("varying_branch", bounded.replace("%in_range %read", "%varying %read"))
+    check("varying_phi", bounded.replace("%zero %empty", "%idx %empty"))
+    check("modified_buffer", bounded.replace("%vote =", """%out_ptr = OpAccessChain %word_ptr %storage %zero %zero
+OpStore %out_ptr %idx
+%vote ="""))
+    # The same fallback must survive both arms of an inner selection.
+    chain = GATE.replace("%active = OpSelect %u %selfP %one %zero", """
+%sub = OpLogicalAnd %b %selfP %p
+%base = OpSelect %u %selfP %one %zero
+%active = OpSelect %u %sub %scope %base""")
+    check("narrowed", module(chain), True)
+    check("narrowed_leak", module(chain.replace("%sub %scope %base", "%sub %scope %one")))
+
     leaf = gated.replace("%main = OpFunction", """%four = OpConstant %u 4
 %helper_type = OpTypeFunction %u
 %main = OpFunction""").replace("%active = OpSelect %u %selfP %one", """%read = OpFunctionCall %u %helper
@@ -173,6 +232,38 @@ OpBranch %head
 OpReturnValue %i
 OpFunctionEnd
 """
+    sample = gated.replace("OpDecorate %index", """OpDecorate %tex DescriptorSet 0
+OpDecorate %tex Binding 3
+OpDecorate %samp DescriptorSet 0
+OpDecorate %samp Binding 57
+OpDecorate %index""").replace("%main = OpFunction", """%v2 = OpTypeVector %f 2
+%uv = OpConstantComposite %v2 %z %z
+%image = OpTypeImage %f 2D 0 0 0 1 Unknown
+%sampler = OpTypeSampler
+%sampled = OpTypeSampledImage %image
+%ip = OpTypePointer UniformConstant %image
+%sp = OpTypePointer UniformConstant %sampler
+%tex = OpVariable %ip UniformConstant
+%samp = OpVariable %sp UniformConstant
+%reader = OpTypeFunction %f
+%main = OpFunction""").replace("%active = OpSelect %u %selfP %one", """
+%fetched = OpFunctionCall %f %sample
+%div = OpFDiv %f %fetched %w
+%pos_test = OpFOrdGreaterThan %b %div %z
+%choice = OpSelect %u %pos_test %scope %one
+%active = OpSelect %u %selfP %choice""") + """
+%sample = OpFunction %f None %reader
+%sample_entry = OpLabel
+%texture = OpLoad %image %tex
+%filter = OpLoad %sampler %samp
+%pair = OpSampledImage %sampled %texture %filter
+%rgba = OpImageSampleExplicitLod %v4 %pair %uv Lod %z
+%channel = OpCompositeExtract %f %rgba 0
+OpReturnValue %channel
+OpFunctionEnd
+"""
+    check("explicit_sample", sample, True)
+    check("sample_grad", sample.replace("Lod %z", "Grad %uv %uv"))
     check("bounded_leaf", leaf, True)
     check("no_progress", leaf.replace("%i %one", "%i %zero"))
     check("wrong_condition", leaf.replace("%more %work", "%true %work"))
