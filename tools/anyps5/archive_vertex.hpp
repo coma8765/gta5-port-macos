@@ -37,7 +37,7 @@ struct VertexState {
 // still checks readiness, operand modifiers and every relative target.
 inline std::optional<uint32_t> formatted_lane_index(
         std::span<const ShaderRecompiler::RdnaInstruction> ops, VertexState state,
-        ScalarMemory& sm) {
+        ScalarMemory& sm, const MetalStage& stage, const ScalarOffset& selects_id) {
     using namespace ShaderRecompiler;
     using enum RdnaOpcode;
     using K = RdnaOperandKind;
@@ -54,26 +54,40 @@ inline std::optional<uint32_t> formatted_lane_index(
         return {};
     const auto& move = ops[loop ? 5 : 4];
     const unsigned base = load.source1.reg;
+    const unsigned scalar = load.rawWords[1] >> 24;
     if (load.op != BufferLoadFormatX || load.dataDwordCount != 1 ||
         (load.rawWords[0] & 0xfffff003u) != 0xe0002000u ||
-        (load.rawWords[1] >> 24) != 128 || !sm.direct(base,4) ||
-        load.destination.reg == load.source0.reg || ops[1].op != SWaitcnt ||
+        ops[1].op != SWaitcnt ||
         shift.op != VLshlrevB32 || shift.family != RdnaInstructionFamily::VOP2 ||
         shift.wordCount != 1 || shift.source0.kind != K::IntegerInlineConstant ||
         shift.source0.value >= 32 || shift.source1.kind != K::VectorRegister ||
         shift.source1.reg != load.destination.reg || shift.destination.reg == load.source0.reg ||
         shift.destination.reg == load.destination.reg ||
         lane.op != VReadfirstlaneB32 || lane.source0.reg != shift.destination.reg ||
-        (lane.destination.reg >= base && lane.destination.reg < base+4) ||
         move.op != SMovB32 || move.destination.kind != K::M0 ||
         move.source0.kind != K::ScalarRegister || move.source0.reg != lane.destination.reg ||
         ops[loop ? 6 : 5].op != VMovrelsB32) return {};
 
+    // Keep the original direct-ID form separate. Only the checked
+    // selected-ID loop needs an in-place load and a reused descriptor.
+    if (selects_id) {
+        if (!loop || load.source2.kind != K::ScalarRegister) return {};
+    } else if (scalar != 128 || !sm.direct(base,4) || load.destination.reg == load.source0.reg ||
+               (lane.destination.reg >= base && lane.destination.reg < base+4)) return {};
+
     const unsigned offset = load.memoryOffset;
-    IndexedBuffer request{sm.reference(base,4),offset+4,1};
-    request.formatted_offset = offset;
-    const auto words = descriptor<4>(request.descriptor,{},{},state.users);
-    const auto view = indexed_view(request,words,state.memory);
+    // Match the emitted binding at issue, before the lane read can
+    // overwrite a descriptor word. The view already includes SOFFSET.
+    const auto source = sm.composed(base);
+    const auto bias = scalar == 128 ? ScalarOffset{} : sm.defined_value(scalar);
+    const auto request = std::ranges::find_if(stage.buffers,[&](const IndexedBuffer& b) {
+        return b.descriptor == source && b.base_offset == bias && b.typed == TypedFormat::none;
+    });
+    if (request == stage.buffers.end()) return {};
+    const auto bound = archive_graphics::bind(stage.reads,state.users,state.memory);
+    if (selects_id && !resolve_word(selects_id,stage.reads,bound,state.users)) return {};
+    const auto words = descriptor<4>(request->descriptor,stage.reads,bound,state.users);
+    const auto view = indexed_view(*request,words,state.memory,stage.reads,bound,state.users);
     if (state.vertex_count > view.records) return {};
     // Equality is required after unsigned DWORD truncation. No particular
     // invocation is guaranteed to be the first active lane.
@@ -195,6 +209,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
     // SSA names, never register numbers. A write automatically supersedes
     // the proof even if a VGPR is reused for a varying value.
     std::unordered_set<std::string> broadcasts;
+    std::unordered_map<std::string,ScalarOffset> selected_ids;
     // One scratch VGPR, with a single consumer per saved lane. Leave the
     // ordinary VGPR undefined until a later whole-register definition.
     struct Spill { std::string word; ScalarOffset offset; };
@@ -216,6 +231,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         bool uniform = false;
         Extent extent = Extent::unknown;
         bool saved_exec = false;
+        ScalarOffset exec_if{}; // captured comparison for SCC ? EXEC : 0
     };
     const LaneMask vertex_exec{"true", true, Extent::full};
     const LaneMask empty_exec{"false", true, Extent::empty};
@@ -865,7 +881,9 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 predicate(d, active ? source : empty_exec);
             } else if (from_pair) {
                 predicate(d, {"(" + scc + ") && (" + source.condition + ")",source.uniform});
-            } else predicate(d, {positive ? scc : "!(" + scc + ")",true});
+            } else if (positive)
+                predicate(d, {scc,true,Extent::unknown,false,comparison});
+            else predicate(d, {"!(" + scc + ")",true});
             break;
         }
         case SOrB64: case SAndB64: case SAndn2B64: {
@@ -1198,11 +1216,15 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
             if (i.op == ImageLoad) vm.image_load(i,stage,msl,sm,get,put,check);
             else if (i.op == ImageSample) vm.vertex_sample(i,stage,msl,sm,get,put,check);
             else {
+                // VDATA can replace VADDR. Keep the same pre-write SSA
+                // operand that buffer_load uses for its bounds check.
+                const auto address = state.vertex_count && i.op == BufferLoadFormatX && guards.empty()
+                    ? get(a.reg) : std::string{};
                 vm.buffer_load(i,stage,msl,sm,get,put,check,active);
-                if (state.vertex_count && i.op == BufferLoadFormatX && guards.empty() &&
-                    vgpr[a.reg] == "id") {
+                if (address == "id" || selected_ids.contains(address)) {
                     const auto ops = std::span(program.instructions).subspan(&i - program.instructions.data());
-                    lane_index = formatted_lane_index(ops,state,sm);
+                    lane_index = formatted_lane_index(ops,state,sm,stage,
+                        address == "id" ? ScalarOffset{} : selected_ids.at(address));
                     if (lane_index) lane_pc = ops[3].programCounter;
                 }
             }
@@ -1281,6 +1303,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
         default: {
             check(phase == body || (phase == position && primitive_done));
             std::string expr;
+            ScalarOffset selects_id;
             if (i.family == F::VOP1 && i.op == VMovB32)
                 expr = move ? sdwa_move(i,read,check) : read(a);
             else if (i.op == VCvtFlrI32F32) {
@@ -1375,9 +1398,17 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 expr = "(" + read(a) + " >> (" + read(b) + " & 31u)) & ((1u << (" +
                        read(c) + " & 31u)) - 1u)";
             else if ((i.family == F::VOP2 || i.family == F::VOP3) && i.op == VCndmaskB32) {
-                auto condition = (i.family == F::VOP3 ? mask(c) : masks[106]).condition;
+                const auto choice = i.family == F::VOP3 ? mask(c) : masks[106];
+                const auto& condition = choice.condition;
                 check(!condition.empty());
-                expr = "(" + condition + ") ? " + fp_source_bits(b,read(b)) + " : " + fp_source_bits(a,read(a));
+                const auto x = read(a), y = read(b);
+                // Only the true arm has a known invocation range. Preserve
+                // its predicate by SSA name across later SGPR/VGPR reuse.
+                if (state.vertex_count && guards.empty() && select && i.wordCount == 2 &&
+                    !(i.rawWords[0] & 0xff00u) && !(i.rawWords[1] >> 27) &&
+                    x == "inst" && y == "id")
+                    selects_id = choice.exec_if;
+                expr = "(" + condition + ") ? " + fp_source_bits(b,y) + " : " + fp_source_bits(a,x);
             } else if (i.family == F::VOP3 && i.op == VMed3F32) {
                 // One literal, one SGPR and one VGPR in any order. The plain
                 // VOP3 checks above exclude source and result modifiers.
@@ -1425,6 +1456,7 @@ inline MetalStage vertex_msl(const ShaderRecompiler::RdnaProgram& program, Verte
                 i.op == VLshlrevB32 && immediate(a,3) && read(b) == "id";
             auto& dst = reg(d);
             dst = emit(expr);
+            if (selects_id) selected_ids.emplace(dst,std::move(selects_id));
             if (vertex_bytes) vm.vertex_bytes.insert(dst);
             if (uniform_move) broadcasts.insert(dst);
         }

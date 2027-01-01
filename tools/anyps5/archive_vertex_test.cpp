@@ -843,6 +843,88 @@ void formatted_relative_loop() {
     reject(31,0xbefe041a); // restore exhausted mask
 }
 
+void selected_relative_loop() {
+    using namespace archive_graphics;
+    using namespace ps5::gpu;
+    Code code = fixture(20,3);
+    code.resize(14);
+    code.insert(code.end(), {
+        0xbe98047e,0xbe9a047e, // original and remaining EXEC
+        0xf40c0304,0xfa000000,0xbf8cc07f, // s12:19 from s8:9
+        0x93eaff10,0x0001001a,0xbf066a80, // bit 26 of s16 == 0
+        0x7e0c0308,0x8594807e, // v6 = inst, s20:21 = SCC ? EXEC : 0
+        0xd5010008,264u | (261u << 9) | (20u << 18), // v8 = mask ? id : inst
+        0x7e0e0305, // v7 = id
+        0x9391ff10,0x000c000e, // s17 = scalar byte offset
+        0xbf068012,0x850f130f, // s15 = s18 == 0 ? s15 : s19
+        0xe0002004,0x11030808,0xbf8c3f70, // overwrite address with load
+        0x34141081, // v10 = v8 << 1
+        0x7e1a050a,0x7da4140d, // s13 reuses descriptor after issue
+        0xbefc030d,0x7e108704,0x7e128705,
+        0x8a9a7e1a,0xbefe041a,0xbf85fff8,0xbefe0418,
+        0xf80008cf,0x09080908,0xbf810000
+    });
+    std::array<Word,2> users{0x1000,0};
+    std::array<Word,8> table{0x2000,12u << 16,3,0x14204,4u << 14,0,0,0};
+    std::array<Word,9> data{0,0,1,0,1,0x80000001,1,0,1};
+    auto bytes = [](const auto& a) {
+        return std::span(reinterpret_cast<const uint8_t*>(a.data()),sizeof(a));
+    };
+    const Snapshot memory[]{{0x1000,bytes(table)},{0x2000,bytes(data)},{0x2008,bytes(data).first(4)}};
+    VertexState draw{0,users,{memory,2},{},3};
+    auto run = [&] {
+        return vertex_msl(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code),draw);
+    };
+    auto invalid = [&] {
+        try { (void)run(); }
+        catch (const Error&) { return; }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("accepted unproven selected relative loop");
+    };
+    const auto stage = run();
+    if (stage.buffers.size() != 1 || stage.buffers[0].descriptor.computed.size() != 4 ||
+        !stage.buffers[0].base_offset || !stage.source.contains(" ? id : inst;") ||
+        !stage.source.contains(" * shape0.x + 1u]") ||
+        !stage.source.contains(" = r1;") || !stage.source.contains(" = r3;"))
+        throw std::runtime_error("wrong selected relative loop");
+    data.back() = 0;
+    invalid();
+    draw.vertex_count = 2;
+    (void)run();
+    draw.vertex_count = 3;
+    data.back() = 1;
+    draw.memory = memory;
+    invalid();
+    draw.memory = {memory,2};
+    auto reject = [&](Word& word, Word replacement) {
+        const auto original = word;
+        word = replacement;
+        invalid();
+        word = original;
+    };
+    reject(table[4],table[4] | (1u << 26)); // instance range unknown
+    reject(table[4],0); // wrong record contents without scalar offset
+    reject(table[4],2u << 14); // misaligned
+    reject(table[4],8u << 14); // crosses stride with immediate
+    reject(table[2],2); // last invocation out of bounds
+    reject(table[6],1); // selects invalid alternate control
+    reject(table[3],0x4dfac); // full format does not fit
+    reject(code[18],0xbf800000); // pending scalar table
+    reject(code[23],0x85947e80); // reversed EXEC choice
+    reject(code[24],0xd5010108); // absolute source modifier
+    reject(code[25],261u | (264u << 9) | (20u << 18)); // reversed index arms
+    code.insert(code.begin()+26,0x7e100308); // address overwritten with inst
+    invalid();
+    code.erase(code.begin()+26);
+    reject(code[33],0xbf8c3f71); // pending vector load
+    // An earlier request with the same descriptor and a different offset
+    // must not be used to specialize this read.
+    code.insert(code.begin()+31,{0xe0002004,0x80030b05,0xbf8c3f70});
+    (void)run();
+    data.back() = 0;
+    invalid();
+}
+
 void formatted_offsets() {
     using namespace archive_graphics;
     using namespace ps5::gpu;
@@ -1060,6 +1142,7 @@ int main() try {
     volume_sample();
     formatted_relative();
     formatted_relative_loop();
+    selected_relative_loop();
     formatted_offsets();
     scheduled_descriptor();
     descriptor_lifetimes();
