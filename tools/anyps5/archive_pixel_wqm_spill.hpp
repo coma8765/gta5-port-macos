@@ -40,6 +40,7 @@ struct PixelWqmSpill {
     struct Cycle {
         PixelLoop work;
         unsigned key{}, gate{}, selected{}, match{};
+        std::bitset<64> payload; // fixed scalar lanes read before the nested split
         std::string kept;
     };
     std::optional<Cycle> cycle;
@@ -148,6 +149,7 @@ struct PixelWqmSpill {
     }
 
     bool counter_store(unsigned pc) const { return cycle && pc+24 == cycle->work.latch; }
+    bool retained_arm(unsigned pc) const { return cycle && pc > cycle->work.latch+4; }
 
     void reload(const Instruction& i, unsigned key, PixelPredicates& pred, auto require) {
         check_read(i,key,require);
@@ -240,20 +242,27 @@ struct PixelWqmSpill {
         filtered->reload = Reload::ready;
     }
 
+    unsigned scalar_key(const Instruction& i, auto require) const {
+        require(i.source0.kind == K::VectorRegister && i.source0.reg == expanded.high/64 &&
+                i.source1.kind == K::IntegerInlineConstant && i.source1.value < 64);
+        const auto key = i.source0.reg*64 + i.source1.value;
+        require(!contains(key));
+        check_read(i,key,require);
+        return key;
+    }
+
     void read_scalar(const Instruction& i, const PixelPredicates::Region& arm, auto require) {
         const auto source = filtered->source;
         // The source pair has served both intersections. Replace its
         // low word only, using a fixed scalar spill in the same VGPR.
         // The ordinary lane handler verifies the reaching key and
         // pending writes. This transfer also ignores EXEC.
-        require(arm.written[106] && i.destination.reg == source &&
-                i.source0.kind == K::VectorRegister &&
-                i.source0.reg == expanded.high/64 && i.source1.kind == K::IntegerInlineConstant &&
-                i.source1.value < 64);
-        const auto key = i.source0.reg*64 + i.source1.value;
-        require(!contains(key));
-        if (cycle) require((key == cycle->key) == (filtered->selected != none));
-        check_read(i,key,require);
+        require(arm.written[106] && i.destination.reg == source);
+        const auto key = scalar_key(i,require);
+        if (cycle) {
+            require((key == cycle->key) == (filtered->selected != none));
+            if (key != cycle->key) cycle->payload.set(key%64);
+        }
         if (arm.written[source]) {
             // Each replacement needs a use of the preceding definition.
             require(filtered->reload == Reload::consumed);
@@ -362,6 +371,38 @@ struct PixelWqmSpill {
                 i.destination.reg != expanded.high/64);
     }
 
+    static bool literal_binary(const Instruction& i) {
+        return i.family == F::VOP2 && i.wordCount == 2 && i.sourceCount == 2 &&
+               i.source0.kind == K::LiteralConstant && i.source1.kind == K::VectorRegister &&
+               (i.rawWords[0] & 511u) == 255u;
+    }
+
+    // Full, lane-local operations with no scalar or mask dependency.
+    // Both guarded regions use the ordinary ALU for operand readiness,
+    // source snapshots (including aliases) and the actual computation.
+    static bool vector_math(const Instruction& i) {
+        const bool binary = i.family == F::VOP2 && i.wordCount == 1 && i.sourceCount == 2 &&
+            i.source1.kind == K::VectorRegister;
+        const bool vectors = binary && i.source0.kind == K::VectorRegister;
+        switch (i.op) {
+        case O::VSubF32: case O::VMulF32: return vectors;
+        case O::VMinF32: return vectors || literal_binary(i);
+        case O::VMaxF32:
+            return vectors || (binary && i.source0.kind == K::IntegerInlineConstant && !i.source0.value);
+        case O::VMadF32:
+            return i.family == F::VOP3 && i.wordCount == 2 && !(i.rawWords[0] & 0xff00u) &&
+                   !(i.rawWords[1] >> 27) && i.source0.kind == K::VectorRegister &&
+                   i.source1.kind == K::VectorRegister && i.source2.kind == K::VectorRegister;
+        case O::VMadmkF32:
+            return i.family == F::VOP2 && i.wordCount == 2 && i.opcodeId == 0x20 &&
+                   i.source0.kind == K::VectorRegister && i.source1.kind == K::LiteralConstant &&
+                   i.source2.kind == K::VectorRegister;
+        case O::VSqrtF32:
+            return i.family == F::VOP1 && i.wordCount == 1 && i.source0.kind == K::VectorRegister;
+        default: return false;
+        }
+    }
+
     // The VCCZ decision precedes any scratch writes. Even an empty EXEC
     // can reach these scalar instructions. Translate the fallthrough with
     // its own definitions and let join() forget every written word. The
@@ -411,19 +452,15 @@ struct PixelWqmSpill {
             return;
         }
         require(i.destination.kind == K::VectorRegister && i.destination.reg != expanded.high/64);
-        const bool literal = i.family == F::VOP2 && i.wordCount == 2 &&
-            i.source0.kind == K::LiteralConstant && i.source1.kind == K::VectorRegister &&
-            (i.rawWords[0] & 511u) == 255u;
-        if (i.op == O::VSubF32 && literal) return;
+        if (i.op == O::VSubF32 && literal_binary(i)) return;
         // From here on, accept only full lane-local writes. The shared
         // ALU handlers validate modifiers and read operands before put().
         require(arm.written[106] && arm.written[source]);
+        if (vector_math(i)) return;
         const bool binary = i.family == F::VOP2 && i.wordCount == 1 && i.sourceCount == 2 &&
             i.source1.kind == K::VectorRegister;
-        const bool vectors = binary && i.source0.kind == K::VectorRegister;
         switch (i.op) {
         case O::VSubF32: case O::VSubrevF32:
-            if (i.op == O::VSubF32 && vectors) return;
             require(binary && i.source0.kind == K::ScalarRegister && i.source0.reg < 106);
             if (!arm.written[i.source0.reg]) return; // unchanged scalar
             // Only the checked READLANE above can define this low word.
@@ -434,32 +471,14 @@ struct PixelWqmSpill {
                     !pred.literals[source].empty() && i.source1.reg != expanded.high/64);
             filtered->reload = Reload::consumed;
             return;
-        case O::VMulF32: require(vectors); return;
         case O::VMacF32:
             // Only the unmodified, non-fused VOP2 form. The shared MAC
             // reads both factors and the old destination before put(),
             // including when a factor aliases the accumulator.
-            require(vectors && i.opcodeId == 0x1f);
-            return;
-        case O::VMinF32: require(literal || vectors); return;
-        case O::VMaxF32:
-            require(vectors || (binary && i.source0.kind == K::IntegerInlineConstant && !i.source0.value));
-            return;
-        case O::VMadF32:
-            require(i.family == F::VOP3 && i.wordCount == 2 && !(i.rawWords[0] & 0xff00u) &&
-                    !(i.rawWords[1] >> 27) && i.source0.kind == K::VectorRegister &&
-                    i.source1.kind == K::VectorRegister && i.source2.kind == K::VectorRegister);
-            return;
-        case O::VMadmkF32:
-            require(i.family == F::VOP2 && i.wordCount == 2 && i.opcodeId == 0x20 &&
-                    i.source0.kind == K::VectorRegister && i.source1.kind == K::LiteralConstant &&
-                    i.source2.kind == K::VectorRegister);
-            return;
-        case O::VSqrtF32:
-            require(i.family == F::VOP1 && i.wordCount == 1 && i.source0.kind == K::VectorRegister);
+            require(binary && i.source0.kind == K::VectorRegister && i.opcodeId == 0x1f);
             return;
         case O::VAddF32:
-            if (literal) return;
+            if (literal_binary(i)) return;
             // Only the checked S_MOV above can define VCC_LO in this arm.
             // Reads leave that definition intact. Each replacement goes
             // through save() again and the join forgets the last one.
@@ -485,7 +504,7 @@ struct PixelWqmSpill {
         auto& c = *cycle;
         auto& work = c.work;
         const unsigned pc = i.programCounter;
-        if (pc > work.latch+4) return retained(program,i,pred,inputs,require);
+        if (retained_arm(pc)) return retained(program,i,pred,inputs,require);
         if (pc == work.latch+4) return false; // ordinary local EXEC restore
         auto leave = [&](const std::string& condition, bool keep) {
             body += "        if (" + condition + ") {\n";
@@ -604,16 +623,45 @@ struct PixelWqmSpill {
             }
             return false;
         }
-        require(i.family == F::VOP2 && i.sourceCount == 2 && i.source1.kind == K::VectorRegister &&
-                i.destination.kind == K::VectorRegister && i.destination.reg != expanded.high/64);
+        const auto scratch = c.work.counter;
+        if (i.op == O::VReadlaneB32) {
+            // Only the counter lane could change on a returning trip.
+            // Re-read an invariant payload via the normal spill map even
+            // when its source lane is inactive. Reuse the dead SGPR as
+            // scratch. join() forgets that definition at the EXECZ target.
+            const auto key = scalar_key(i,require);
+            require(key != c.key && c.payload[key%64] && i.destination.reg == scratch &&
+                    !arm.written[scratch] && pred.literals[scratch].empty() &&
+                    pred.masks[scratch].bit.empty() && pred.scc.empty() &&
+                    arm.written[106] && arm.written[107]);
+            return false;
+        }
+        require(i.destination.kind == K::VectorRegister && i.destination.reg != expanded.high/64);
+        const bool reloaded = arm.written[scratch];
+        if (reloaded) {
+            // Require a complete bypass value for each retained result.
+            // EXECZ skips the read and all these writes as a unit.
+            require(!pred.literals[scratch].empty() && !arm.written[scratch+1] &&
+                    i.destination.reg < arm.before.size() && !arm.before[i.destination.reg].empty());
+            if (vector_math(i)) return false;
+        }
+        require(i.family == F::VOP2 && i.sourceCount == 2 && i.source1.kind == K::VectorRegister);
         if (i.op == O::VSubF32) {
-            require((i.wordCount == 2 && i.source0.kind == K::LiteralConstant && (i.rawWords[0] & 511u) == 255u) ||
+            require(literal_binary(i) ||
                     (i.wordCount == 1 && i.source0.kind == K::ScalarRegister &&
-                     i.source0.reg < 106 && !arm.written[i.source0.reg]));
+                     i.source0.reg < 106 && (!arm.written[i.source0.reg] || i.source0.reg == scratch)));
             return false;
         }
         require(i.op == O::VAddF32);
         if (i.wordCount == 1 && i.source0.kind == K::FloatInlineConstant) return false;
+        if (reloaded && literal_binary(i)) return false;
+        if (reloaded && i.source0.kind == K::VccHi) {
+            // A separate literal, never the high bits of a ballot.
+            require(arm.written[107] && !pred.literals[107].empty() &&
+                    i.wordCount == 2 && i.destination.explicitSdwaDst &&
+                    (i.rawWords[0] & 511u) == 249u && i.rawWords[1] == 0x3686066bu);
+            return false;
+        }
         require(arm.written[106] && arm.written[107] && !pred.literals[106].empty() &&
                 i.wordCount == 2 && i.destination.explicitSdwaDst && i.source0.kind == K::VccLo &&
                 (i.rawWords[0] & 511u) == 249u && (i.rawWords[1] & ~0x10000000u) == 0x2686066au);
@@ -629,7 +677,7 @@ struct PixelWqmSpill {
         const auto previous_orn = std::exchange(orn_pair,none);
         const auto previous_vcc = std::exchange(vcc_pair,none);
         const auto& [high,low] = next();
-        if (cycle && i.programCounter > cycle->work.latch+4) {
+        if (retained_arm(i.programCounter)) {
             if (pred.guarded() && pred.regions.back().target == i.programCounter) {
                 // Join before the checked, EXEC-independent expanded reload.
                 cycle.reset();

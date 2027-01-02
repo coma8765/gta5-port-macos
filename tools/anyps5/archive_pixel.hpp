@@ -356,7 +356,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                      vcc_descriptor.formatted.load(pc)) &&
                     i.family != F::EXP &&
                     (i.op != O::VWritelaneB32 || wqm_spill.counter_store(pc)) &&
-                    (i.op != O::VReadlaneB32 || wqm_spill.filtered));
+                    (i.op != O::VReadlaneB32 || wqm_spill.filtered || wqm_spill.retained_arm(pc)));
             // No other control edge or scalar effect may change this mask.
             // SMEM still goes through the wave-activity check below.
             const auto end = pred.regions.back().filter_restore;

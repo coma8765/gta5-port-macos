@@ -8,7 +8,7 @@ using namespace ShaderRecompiler;
 // Execute the generated control's mask and lane effects as a wave, then
 // independently project each fragment through the three emitted exits.
 // Vary the two comparison ballots independently of the input coverage.
-static void check_counted_waves(const RdnaProgram& program, auto check) {
+static void check_counted_waves(const RdnaProgram& program, unsigned word, auto check) {
     auto at = [&](unsigned word) -> const RdnaInstruction& {
         const auto* i = FindInstructionAtProgramCounter(program,4*word);
         check(i != nullptr);
@@ -17,16 +17,26 @@ static void check_counted_waves(const RdnaProgram& program, auto check) {
     const auto bound = at(32).source1.value;
     const auto lane = at(75).source1.value;
     check(lane < 64 && at(29).source1.value == lane && at(68).source1.value == lane);
+    const auto join = at(84).branchTarget/4;
+    check(join == 100 && at(97).destination.reg == at(99).source0.reg);
+    constexpr float payload[]{7.0f,-8.0f,0.5f,23.0f};
     constexpr uint64_t all = ~uint64_t{};
     constexpr uint64_t masks[]{0,1,2,1ull<<63,0x5555555555555555ull,0xfedcba9876543210ull,all};
     bool inactive_write = false, helper_only = false, empty_bypass = false, empty_fallthrough = false;
+    bool full = false, mixed = false, empty = false, helpers = false, inactive_read = false, early = false;
     for (auto coverage : masks) for (auto first : masks) for (auto second : masks) {
         uint64_t quad = 0;
         for (unsigned q = 0; q < 64; q += 4)
             if (coverage & (15ull<<q)) quad |= 15ull<<q;
         auto exec = quad, saved = quad;
         std::array<unsigned,64> spill{}, marker{}, updates{};
+        spill[at(6).source1.value] = coverage >> 32;
+        spill[at(9).source1.value] = coverage;
+        spill[at(11).source1.value] = quad >> 32;
+        spill[at(13).source1.value] = quad;
         spill[lane] = at(15).source0.value;
+        for (unsigned n : {17u,19u,21u,23u})
+            spill[at(n).source1.value] = std::bit_cast<unsigned>(payload[at(n).source0.reg-32]);
         while (exec) {
             const auto n = spill[at(29).source1.value];
             check(n <= bound);
@@ -49,6 +59,21 @@ static void check_counted_waves(const RdnaProgram& program, auto check) {
             saved &= ~lt;
             for (unsigned r = 0; r < 64; ++r) if (exec & (1ull<<r)) marker[r] = at(80).source0.value;
         }
+        // Execute the local restore and CMPX as a wave. A single surviving
+        // helper is sufficient to run the scalar read, regardless of the
+        // activity of the lane holding its payload.
+        exec = saved;
+        for (unsigned r = 0; r < 64; ++r)
+            if (marker[r] != at(83).source0.value) exec &= ~(1ull<<r);
+        const auto source = at(97).source1.value;
+        float scratch = 0;
+        if (exec) {
+            scratch = std::bit_cast<float>(spill[source]);
+            inactive_read |= !(exec & (1ull<<source));
+            helpers |= !(exec & coverage);
+            full |= exec == all;
+            mixed |= exec != quad;
+        } else empty |= quad != 0;
         unsigned last = 0;
         for (unsigned r = 0; r < 64; ++r) {
             const auto bit = 1ull<<r;
@@ -62,11 +87,25 @@ static void check_counted_waves(const RdnaProgram& program, auto check) {
             }
             check(updates[r] == increments && marker[r] == tag);
             check(bool(saved & bit) == kept && kept == (tag == at(83).source0.value));
+            early |= kept && increments < spill[lane];
+            const float before = float(r + increments);
+            const float after = (exec & bit) ? scratch - before : before;
+            check(after == (kept ? payload[word] - before : before));
             last = std::max(last,increments);
         }
         check(spill[lane] == last);
+        // Both pairs reload even on the empty branch. Recover their words
+        // from the actual spill lanes, including the two high halves.
+        auto restore = [&](unsigned low) {
+            check(at(low).destination.reg == at(low+4).source0.reg &&
+                  at(low+2).destination.reg == at(low).destination.reg+1);
+            return spill[at(low).source1.value] |
+                   (uint64_t(spill[at(low+2).source1.value]) << 32);
+        };
+        check(restore(join) == quad && restore(join+5) == coverage);
     }
     check(inactive_write && helper_only && empty_bypass && empty_fallthrough);
+    check(full && mixed && empty && helpers && inactive_read && early);
 }
 
 int main() {
@@ -1199,11 +1238,24 @@ int main() {
     highest[24] -= 1u<<9;
     highest[58] -= 1u<<9;
     check(translate(highest,64) == loop_source);
-    for (unsigned bound : {1u,3u,64u}) {
-        auto generated = counted(bound,62);
-        check(translate(generated,64).contains("as_type<int>(spill112) < as_type<int>(" +
-                                             std::to_string(bound) + "u)"));
-        check_counted_waves(RdnaInstructionDecoder{}.Decode(generated),check);
+    // The scratch SGPR and its original x4 source have both been reused.
+    // Each retained read must still select the word spilled before the x16.
+    auto retained = [&](Code code, unsigned word, const Code& math = {}) {
+        Code tail{0xd7600004,0x10108u | (lanes[word]<<9)};
+        tail.insert(tail.end(),math.begin(),math.end());
+        tail.push_back(0x08000004); // v0 = s4 - v0
+        code[84] += tail.size();
+        code.insert(code.begin()+97,tail.begin(),tail.end());
+        return code;
+    };
+    for (unsigned bound : {1u,3u,64u}) for (unsigned word = 0; word < 4; ++word) {
+        const auto generated = retained(counted(bound,62),word);
+        const auto result = translate(generated,64);
+        check(result.contains("as_type<int>(spill112) < as_type<int>(" + std::to_string(bound) + "u)"));
+        check(result.contains("r396 = as_type<uint>(as_type<float>(b0[" + std::to_string(16+word) +
+                              "]) - as_type<float>(r384))"));
+        check(result.contains("join400_0 = spill112Kept ? r396 : spill112v0;"));
+        check_counted_waves(RdnaInstructionDecoder{}.Decode(generated),word,check);
     }
     check(translate(cycle,32,{.stop=6}).empty() && translate(cycle,0,{.stop=6}).empty());
     check(translate(cycle,64,{.missing=true,.stop=6}).empty());
@@ -1254,10 +1306,83 @@ int main() {
     check(translate(after_loop,64,{.stop=108}).empty()); // no wave counter after the join
     after_loop[109] = 0x10b08;
     check(!translate(after_loop,64).empty()); // independent lane survives the same write
-    auto next_reload = cycle;
-    next_reload[84] += 2;
-    next_reload.insert(next_reload.begin()+97,{0xd7600004,0x10b08});
-    check(translate(next_reload,64,{.stop=97}).empty()); // conditional read in retained arm
+    // Overlapping destinations, a separate high VCC literal and a scalar
+    // consumer delayed until after all the lane-local arithmetic.
+    const Code math{
+        0x10020100,0xd5410001,257u | (256u<<9) | (256u<<18), // 99: multiply, MAD
+        0x7e026701,0x060202ff,four,                          // 102: sqrt, literal add
+        0x20000300,0x1e0000ff,four,                          // 105: max, min
+        0x060200f9,0x3686066b,                               // 108: VCC_HI - abs(v0)
+        0x20020280,0x40000101,half,                          // 110: clamp low, MADMK
+        0x08000300,0x1e000300};                              // 113: subtract, min
+    const auto suffix = retained(cycle,2,math);
+    const auto result = translate(suffix,64);
+    check(result.contains("r400 = as_type<uint>(as_type<float>(r396) * as_type<float>(r384) + as_type<float>(r384))"));
+    check(result.contains("r408 = as_type<uint>(sqrt(as_type<float>(r400)))"));
+    check(result.contains("r432 = as_type<uint>(as_type<float>(1056964608u) + -abs(as_type<float>(r424)))"));
+    check(result.contains("r444 = as_type<uint>(as_type<float>(r440) * as_type<float>(1056964608u) + as_type<float>(r424))"));
+    check(result.contains("r460 = as_type<uint>(as_type<float>(b0[18]) - as_type<float>(r456))"));
+    check(result.contains("join464_0 = spill112Kept ? r460 : spill112v0;"));
+    check(result.contains("join464_1 = spill112Kept ? r440 : spill112v1;"));
+    check(result.contains("as_type<float>(b0[0]) - as_type<float>(join464_0)"));
+    // Exchange two complete lane assignments, including their earlier
+    // reads. The generated source depends on payload identity alone.
+    auto swapped = suffix;
+    for (unsigned n : {18u,22u,45u,55u,98u}) swapped[n] ^= (lanes[0]^lanes[2])<<9;
+    check(translate(swapped,64) == result);
+    for (unsigned width : {0u,32u}) check(translate(suffix,width,{.stop=6}).empty());
+    check(translate(suffix,64,{.missing=true,.stop=6}).empty());
+    check(translate(suffix,64,{.stale=true,.stop=6}).empty());
+    // The unconditional expanded reload may reuse the conditional SGPR.
+    // Both words must be reconstructed on either edge.
+    auto reuse_scratch = suffix;
+    reuse_scratch[116] = 0xd7600004;
+    reuse_scratch[118] = 0xd7600005;
+    reuse_scratch[120] = 0xbefe0404;
+    check(translate(reuse_scratch,64) == result);
+    auto reject_retained = [&](unsigned word, uint32_t value, unsigned stop,
+                               std::source_location at = std::source_location::current()) {
+        auto bad = suffix;
+        bad.at(word) = value;
+        check(translate(bad,64,{.stop=stop}).empty(),at);
+    };
+    reject_retained(55,suffix[45],97); // stored but never established in the filtered arm
+    reject_retained(84,cycle[84],84);  // branch to the conditional read
+    reject_retained(84,suffix[84]+2,84); // skip expanded low
+    reject_retained(88,low,88); // high VCC literal absent
+    for (unsigned reg : {5u,10u,11u,32u,106u,107u})
+        reject_retained(97,0xd7600000u | reg,97);
+    for (unsigned lane : {0u,1u,32u,33u,4u,6u,64u})
+        reject_retained(98,0x10108u | (lane<<9),97); // masks, counter, absent, out of range
+    reject_retained(98,0x908,97); // dynamic lane
+    reject_retained(98,suffix[98]+1,97); // wrong VGPR
+    for (uint32_t op : {0xd7600004u,0xd7610008u,low,0xbeeb03ffu}) {
+        auto bad = suffix;
+        bad[84] += 2;
+        bad.insert(bad.begin()+99,{op,op == 0xd7610008u ? 0x14604u : suffix[45]});
+        check(translate(bad,64,{.stop=99}).empty()); // replace payload or either literal
+    }
+    for (unsigned bit : {9u,13u,14u,17u,20u,25u,28u,29u})
+        reject_retained(109,suffix[109] ^ (1u<<bit),108);
+    reject_retained(99,0x10100100,99); // overwrite all spill lanes
+    reject_retained(99,0x10020108,99); // mixed spill VGPR as a vector
+    reject_retained(99,0x10020106,99); // absent factor
+    reject_retained(101,suffix[101] | (1u<<29),100); // negated MAD
+    reject_retained(103,0x060c02ff,103); // literal add without a bypass definition
+    reject_retained(109,0x36860604,108); // reload in place of VCC_HI
+    reject_retained(115,0x08000005,115); // no scalar high word
+    reject_retained(117,0x14108,84);    // original before expanded
+    reject_retained(119,0x14308,118);   // cross-pair high word
+    reject_retained(120,0xbefe0404,120); // scratch instead of the expanded pair
+    reject_retained(124,0x10308,123);   // expanded instead of original high
+    reject_retained(125,0xbefe0402,125); // wrong original restore
+    for (unsigned r : {4u,5u,106u,107u}) reject_retained(127,0x7e000200u | r,127);
+    reject_retained(127,select,127); // no SCC or wave counter after the join
+    for (unsigned bit : {8u,15u}) {
+        auto modified = suffix;
+        modified[97] ^= 1u<<bit;
+        check(translate(modified,64).empty());
+    }
 
     // Empty EXEC can still fall through when ~W supplies inactive bits.
     // At the join neither the old pair nor the replacement low word is
