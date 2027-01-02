@@ -9,7 +9,7 @@ using namespace ShaderRecompiler;
 // Execute the generated control's mask and lane effects as a wave, then
 // independently project each fragment through the three emitted exits.
 // Vary the two comparison ballots independently of the input coverage.
-static void check_counted_waves(const RdnaProgram& program, unsigned word, auto check) {
+static void check_counted_waves(const RdnaProgram& program, unsigned word, auto check, auto reference) {
     auto at = [&](unsigned word) -> const RdnaInstruction& {
         const auto* i = FindInstructionAtProgramCounter(program,4*word);
         check(i != nullptr);
@@ -19,9 +19,9 @@ static void check_counted_waves(const RdnaProgram& program, unsigned word, auto 
     const auto lane = at(75).source1.value;
     check(lane < 64 && at(29).source1.value == lane && at(68).source1.value == lane);
     const auto join = at(84).branchTarget/4;
-    check((join == 100 || join == 109) && at(97).destination.reg == at(join-1).source0.reg);
+    check(at(97).destination.reg == at(join-1).source0.reg);
     // Execute the generated arithmetic on a retained lane. Only v0 is
-    // supplied on entry. Reading either temporary too early must fail.
+    // supplied on entry. Reading a temporary too early must fail.
     auto execute = [&](float input, float scratch) {
         std::array<std::optional<float>,8> v;
         v[0] = input;
@@ -50,14 +50,19 @@ static void check_counted_waves(const RdnaProgram& program, unsigned word, auto 
             case RdnaOpcode::VSubF32: dst = x-y; break;
             case RdnaOpcode::VMaxF32: dst = std::max(x,y); break;
             case RdnaOpcode::VMulF32: dst = x*y; break;
-            case RdnaOpcode::VMadmkF32: dst = x*y + read(op.source2); break;
+            case RdnaOpcode::VMadmkF32: {
+                check(op.opcodeId == 0x20);
+                volatile float product = x*y; // round before adding, even with host contraction
+                dst = product + read(op.source2);
+                break;
+            }
             default: throw std::runtime_error("unexpected retained arithmetic");
             }
             pc += op.wordCount;
         }
         return v[0].value();
     };
-    constexpr float payload[]{7.0f,-8.0f,0.5f,23.0f};
+    constexpr float payload[]{7.0f,-8.0f,0.5f,0.0f};
     constexpr uint64_t all = ~uint64_t{};
     constexpr uint64_t masks[]{0,1,2,1ull<<63,0x5555555555555555ull,0xfedcba9876543210ull,all};
     bool inactive_write = false, helper_only = false, empty_bypass = false, empty_fallthrough = false;
@@ -131,9 +136,7 @@ static void check_counted_waves(const RdnaProgram& program, unsigned word, auto 
             const float before = float(r + increments);
             const float input = (int((r+increments)%17)-8) / 8.0f;
             const float after = (exec & bit) ? execute(input,scratch.value()) : before;
-            const float weight = std::max(0.0f,0.5f-std::abs(input+0.5f));
-            const float expected = join == 100 ? payload[word]-input : payload[word]+2*weight*weight;
-            check(after == (kept ? expected : before));
+            check(after == (kept ? reference(input,payload[word]) : before));
             last = std::max(last,increments);
         }
         check(spill[lane] == last);
@@ -1298,7 +1301,8 @@ int main() {
         check(result.contains("r396 = as_type<uint>(as_type<float>(b0[" + std::to_string(16+word) +
                               "]) - as_type<float>(r384))"));
         check(result.contains("join400_0 = spill112Kept ? r396 : spill112v0;"));
-        check_counted_waves(RdnaInstructionDecoder{}.Decode(generated),word,check);
+        check_counted_waves(RdnaInstructionDecoder{}.Decode(generated),word,check,
+                            [](float input, float scalar) { return scalar-input; });
     }
     check(translate(cycle,32,{.stop=6}).empty() && translate(cycle,0,{.stop=6}).empty());
     check(translate(cycle,64,{.missing=true,.stop=6}).empty());
@@ -1453,7 +1457,10 @@ int main() {
                             "]) - as_type<float>(r428))"));
         check(text.contains("join436_0 = spill112Kept ? r432 : spill112v0;"));
         check(!text.contains("join436_5") && !text.contains("join436_6"));
-        check_counted_waves(RdnaInstructionDecoder{}.Decode(code),word,check);
+        check_counted_waves(RdnaInstructionDecoder{}.Decode(code),word,check,[](float input, float scalar) {
+            const float weight = std::max(0.0f,0.5f-std::abs(input+0.5f));
+            return scalar+2*weight*weight;
+        });
     }
     const auto temps = retained(cycle,2,temporaries);
     for (unsigned width : {0u,32u}) check(translate(temps,width,{.stop=6}).empty());
@@ -1476,7 +1483,10 @@ int main() {
     reject_temp(103,0xbf880005,103); // bypass a definition inside the arm
     reject_temp(104,0xbefe040a,104); // restore EXEC before the consumer
     reject_temp(105,0x580a0106,105); // fused form
-    reject_temp(105,0x400a0100,105); // factor has a bypass value
+    auto same_source = temps;
+    same_source[105] = 0x400a0100; // both operands use the retained v0
+    check(translate(same_source,64).contains(
+        "r420 = as_type<uint>(as_type<float>(r384) * as_type<float>(1073741824u) + as_type<float>(r384))"));
     reject_temp(105,0x400a0105,105); // undefined factor aliases destination
     reject_temp(105,0x400a0b06,105); // undefined addend aliases destination
     reject_temp(105,0x400a1106,105); // spill as addend
@@ -1508,7 +1518,9 @@ int main() {
     pending[9] = 0xbf8c3f70;
     check(translate(pending,64).contains("join456_5 = spill132Kept ? r440 : "));
     pending[8] = 0x0004060c; // v6 now has a bypass value instead
-    check(translate(pending,64,{.stop=110}).empty());
+    const auto ready = translate(pending,64);
+    check(ready.contains("join456_6 = spill132Kept ? r436 : ") && !ready.contains("join456_5"));
+    check(ready.contains("r440 = as_type<uint>(as_type<float>(r436) * as_type<float>(1073741824u) + as_type<float>(r404))"));
     for (unsigned r : {5u,6u}) {
         const auto move = 0x7e000300u | r;
         auto bad = temps;
@@ -1518,6 +1530,89 @@ int main() {
         auto replaced = temps;
         replaced.insert(replaced.begin()+120,{initial | (r<<17),move});
         check(translate(replaced,64).contains("r484 = r480;")); // unconditional replacement
+    }
+
+    // Both v0 and v1 have loop values on the bypass. Read their latest
+    // retained definitions into a fresh v5, then consume it before EXECZ
+    // rejoins. At input zero, fusion would leave a nonzero residual.
+    const Code versioned{
+        0x060200ff,0xbf800000, // 99: v1 = -1 + v0
+        0x060000ff,0x3f800001, // 101: v0 = (1 + 2^-23) + v0
+        0x400a0300,0x3f7ffffe, // 103: v5 = v0 * (1 - 2^-23) + v1
+        0x06000aff,0};         // 105: v0 = 0 + v5
+    const auto versions = retained(cycle,3,versioned);
+    const auto formula = "r412 = as_type<uint>(as_type<float>(r404) * as_type<float>(1065353214u) + as_type<float>(r396))";
+    const auto text = translate(versions,64);
+    check(text.contains("#pragma clang fp contract(off)") && text.contains(formula));
+    check(text.contains("r420 = as_type<uint>(as_type<float>(0u) + as_type<float>(r412))"));
+    check(text.contains("join432_0 = spill112Kept ? r428 : spill112v0;"));
+    check(text.contains("join432_1 = spill112Kept ? r396 : spill112v1;"));
+    check(!text.contains("join432_5"));
+    bool distinguished = false;
+    check_counted_waves(RdnaInstructionDecoder{}.Decode(versions),3,check,[&](float input, float scalar) {
+        constexpr float delta = 0x1p-23f;
+        const float factor = (1+delta)+input, addend = input-1;
+        const float product = float(double(factor)*(1-delta));
+        const float rounded = product+addend;
+        if (input == 0) {
+            check(rounded == 0 && std::fma(factor,1-delta,addend) == -0x1p-46f);
+            distinguished = true;
+        }
+        return scalar-rounded;
+    });
+    check(distinguished);
+    for (unsigned dst : {0u,1u}) {
+        auto alias = versions;
+        alias[103] = 0x40000300u | (dst<<17);
+        alias[105] = 0x060000ffu | (dst<<9);
+        const auto overlap = translate(alias,64);
+        check(overlap.contains(formula));
+        check(overlap.contains("r420 = as_type<uint>(as_type<float>(0u) + as_type<float>(r412))"));
+    }
+    auto reject_version = [&](unsigned word, uint32_t value, unsigned stop,
+                              std::source_location at = std::source_location::current()) {
+        auto bad = versions;
+        bad.at(word) = value;
+        check(translate(bad,64,{.stop=stop}).empty(),at);
+    };
+    reject_version(48,nop,48);             // guarded load never retired
+    reject_version(84,versions[84]-1,84);  // EXECZ targets the last use
+    reject_version(99,0x060000ff,103);     // v1 has only its old definition
+    reject_version(103,0x400a0307,103);    // unchanged loop factor
+    reject_version(103,0x400a0f00,103);    // unchanged loop addend
+    reject_version(103,0x400a0305,103);    // missing factor aliases v5
+    reject_version(103,0x400a0b00,103);    // missing addend aliases v5
+    reject_version(103,0x400a0308,103);    // spilled masks as factor
+    reject_version(103,0x400a1100,103);    // spilled masks as addend
+    reject_version(103,0x40100300,103);    // clobber the mask VGPR
+    reject_version(103,0x580a0300,103);    // fused encoding
+    reject_version(103,0x400a0204,103);    // scalar reload as factor
+    for (unsigned writer : {99u,101u}) {
+        auto bad = versions;
+        bad[writer] = (bad[writer] & ~255u) | 249u;
+        bad[writer+1] = 0x3686146b; // partial SDWA destination
+        check(translate(bad,64,{.stop=writer}).empty());
+
+        // Move just this definition to v7. Even a fresh operand must
+        // not conflict with a separately tracked scalar in that VGPR.
+        auto conflict = versions;
+        conflict[writer] = 0x060e00ff;
+        conflict[103] = writer == 99 ? 0x400a0f00 : 0x400a0307;
+        check(translate(conflict,64).contains(formula));
+        conflict.insert(conflict.begin()+25,{0xd7610007,0x10c80});
+        check(translate(conflict,64,{.stop=105}).empty());
+    }
+    auto early_restore = versions;
+    early_restore[105] = 0xbefe040a;
+    early_restore[106] = nop;
+    check(translate(early_restore,64,{.stop=105}).empty());
+    reject_version(110,0xd7600005,110);    // mismatched high half
+    reject_version(112,0xbefe0406,112);    // wrong expanded restore
+    reject_version(117,0xbefe0402,117);    // wrong original restore
+    for (unsigned use : {113u,118u}) {
+        auto leak = versions;
+        leak.insert(leak.begin()+use,0x7e000305); // v5 after either restore
+        check(translate(leak,64,{.stop=use}).empty());
     }
 
     // Empty EXEC can still fall through when ~W supplies inactive bits.
