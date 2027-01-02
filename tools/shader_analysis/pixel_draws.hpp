@@ -81,6 +81,11 @@ struct Draw {
                 throw std::runtime_error("unproven primitive varying masks");
             }
         }
+        return linked_request(masks);
+    }
+
+    archive_graphics::PixelRequest linked_request(const std::array<unsigned,32>& masks) const {
+        auto get = [&](Word reg) { return event.get(reg); };
         auto result = archive_graphics::draw_pixel_request(get,masks);
         result.resources(get,memory);
         if (auto index = program(0x2c08,'p')) {
@@ -121,3 +126,64 @@ inline void analyze(std::string_view stages, auto emit) {
     if (!count) throw std::runtime_error("no reduced pixel draws");
 }
 }
+
+#ifdef CHECK_SHADER_GOLDEN
+#include "runtime/selected_executable.hpp"
+namespace pixel_draws {
+// A generated fixture has a smaller proof than a live indexed pass. Only
+// direct, single-assignment register writes and one terminal triangle are
+// permitted. No earlier shader or command can modify the borrowed snapshots.
+inline void fixture(const std::array<std::string_view,2>& digests,
+                    const std::array<Address,2>& entries, size_t word, unsigned wave, auto run) {
+    std::vector<uint8_t> bytes(max_submission_bytes + 1);
+    std::cin.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
+    bytes.resize(std::cin.gcount());
+    const auto capture = decode_submission(bytes);
+    std::vector<Snapshot> memory;
+    for (const auto& r : capture.resources) memory.push_back({r.address,r.bytes});
+    const shader_steps::OfflineCommands input(capture.commands,memory);
+    const auto packets = inspect(input.body);
+    auto require = [](bool ok) {
+        if (!ok) throw std::runtime_error("conflicting draw state");
+    };
+    require(!input.start && !packets.empty() && packets.back().offset == word &&
+            packets.back().opcode == 0x2d);
+    automatic::registration::Bank sh;
+    std::set<std::pair<Word,Word>> written;
+    for (const auto& p : packets) {
+        if (p.offset == word) break;
+        require(p.opcode == 0x69 || p.opcode == 0x76 || p.opcode == 0x79);
+        for (size_t i = 1; i < p.payload.size(); ++i) {
+            const Word reg = p.payload[0] + i - 1;
+            require(written.emplace(p.opcode,reg).second);
+            if (p.opcode == 0x76) sh.emplace(reg,p.payload[i]);
+        }
+    }
+    const auto events = input.reduce_pixel_draws();
+    require(events.size() == 1);
+    const auto* event = std::get_if<CommandEvent>(&events.front());
+    require(event && event->is_reduced_draw() && event->offset == word && event->count == 3 &&
+            !event->first_vertex() && event->operands().instances == 1 &&
+            !event->operands().predicated && event->operands().initiator == 2 &&
+            automatic::fresh(packets,*event) &&
+            event->require(0xc242) == Word(PrimitiveTopology::triangle_list));
+    std::string stages(memory.size(),'-');
+    Draw draw{capture,stages,*event,memory,packets,word};
+    std::array<size_t,2> indices{};
+    for (unsigned n = 0; n < 2; ++n) {
+        const auto allocation = automatic::registration::program(capture,sh,n == 0,word);
+        const auto& code = allocation.code;
+        const size_t index = &code - capture.resources.data();
+        require(allocation.entry == entries[n] && allocation.entry == code.address && stages.at(index) == '-' &&
+                ps5::runtime::source_sha256(code.bytes) == digests[n]);
+        stages[index] = n ? 'p' : 'v';
+        require(draw.program(n ? 0x2c08 : 0x2cc8,stages[index]) == index);
+        draw.entries[n] = allocation.entry;
+        indices[n] = index;
+    }
+    const auto control = event->require(0xa1b6);
+    require(wave == ((control & 0x8000) ? 32 : 64));
+    run(draw,indices);
+}
+}
+#endif

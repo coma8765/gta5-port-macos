@@ -1,5 +1,5 @@
 #pragma once
-#include "archive_bindings.hpp"
+#include "archive_sample_view.hpp"
 #include "runtime/selected_executable.hpp"
 #include <sstream>
 
@@ -49,8 +49,21 @@ struct Interface {
     }
 };
 
+// Views borrow the same immutable submission throughout synchronous readback.
+struct Inputs {
+    std::vector<archive_graphics::Bound> scalar;
+    std::vector<ps5::gpu::BufferView> indexed;
+    std::vector<archive_graphics::SampleView> images;
+    std::span<const uint32_t> prefix;
+};
+
+struct Pair {
+    const archive_graphics::MetalStage& vertex;
+    Inputs vertex_inputs, pixel_inputs;
+};
+
 #ifdef CHECK_METAL
 // Empty only if there is no device. All other errors fail the Metal phase.
-std::string draw(const archive_graphics::MetalStage&, const Interface&, bool pixel);
+std::string draw(const archive_graphics::MetalStage&, const Interface&, bool pixel, const Pair* pair = nullptr);
 #endif
 } // namespace golden

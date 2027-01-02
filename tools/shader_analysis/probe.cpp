@@ -377,7 +377,15 @@ namespace geometry { std::vector<uint32_t> link(uint32_t& user_words); }
 #include "compute_calls_test.hpp"
 #endif
 
+#ifdef CHECK_SHADER_GOLDEN
+#include "draw.hpp"
+#endif
+
 int main(int argc,char** argv) {
+#ifdef CHECK_SHADER_GOLDEN
+    if (argc == 9 && (std::string_view(argv[1]) == "--metal" || std::string_view(argv[1]) == "--no-metal") &&
+        std::string_view(argv[2]) == "--golden-draw") return golden::run_draw(argv,clean);
+#endif
     if (argc == 5 && std::string_view(argv[1]) == "--no-metal" &&
         std::string_view(argv[2]) == "--steps-submission" && std::string_view(argv[3]) == "--history") {
         using namespace ps5::gpu;

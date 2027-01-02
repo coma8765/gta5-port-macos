@@ -81,3 +81,55 @@ Review each changed row and update the coverage counts and independent
 controls when the supported set changes. Rerun all three checks with the
 same image. Keep game binaries, translated source, private captures and
 logs outside Git. Only the manifest and test code belong in the repository.
+
+## Verified graphics draws
+
+After the [standalone build](../../TESTING.md#golden-shader-regression-tests), run
+
+```sh
+AW="$AW" ctest --test-dir build-shaders --no-tests=error -V \
+  -R '^gpu[.]golden[.]aw[.]graphics$'
+```
+
+The [fixture](../../tests/gpu/golden/graphics.py) pairs the accepted
+primitive and constant pixel programs from the local image. Its register
+writes, relocated headers, descriptors and data are generated in memory.
+This establishes a controlled draw. It makes no claim about a matching
+game submission, presentation or additional isolated shader coverage.
+
+The [loader](../../tools/shader_analysis/pixel_draws.hpp) admits a single
+zero-based triangle after direct register writes. It checks the draw word,
+both complete program digests and entries, and the pixel wave width.
+The [host pass](../../tests/gpu/golden/draw.hpp) translates the primitive,
+links its varying masks to the pixel request and resolves scalar, indexed
+and sampled ranges against the same snapshots. The Metal pass repeats
+validation before encoding. The target is a private 2×2 RGBA8 texture.
+Four pixel centers lie inside the triangle. The red, green and alpha
+inputs are 1/4, 1/2 and 1/8. Blue retains the clear value because the
+target mask disables it. Rounding to UNORM8 gives (64, 128, 255, 32)
+at each center.
+
+A missing image setting skips the case. Missing or conflicting context,
+translation rejection, binding failure and Metal errors fail separately.
+A missing device skips after host validation. A mismatch identifies the
+pixel and channel. The test changes the binding, stage association,
+entry, width, draw word and one expected byte independently. A separate
+primitive control requires the POS1 translation rejection at byte 100
+when the consumer is unverified.
+
+### Adding a graphics case
+
+Add a factory beside `masked_constant(programs)` and include its result
+in `expectations` in `verify`. Look up both allocations by stage and full
+manifest digest. Supply a frozen `DrawCase` with a unique fixture name,
+both digests, draw word, pixel width, PS5S bytes, 16 independently derived
+expected bytes, the primitive and pixel entry pair, and the stage under
+test (default `pixel`). Identical keys must agree on the full case.
+Coverage counts distinct stage and digest pairs across fixtures.
+
+Use `case.run(probe, False)` for host validation and `case.run(probe, True)`
+for synchronous readback. Preserve the original evidence for cases that
+depend on a recorded draw. A width-only observation cannot establish
+resource ownership. Extend the validator and renderer for other packet
+shapes or targets before claiming coverage. Keep captures, binaries and
+generated submissions local.

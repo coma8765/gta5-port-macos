@@ -69,6 +69,10 @@ if(BUILD_TESTING)
     set_tests_properties(gpu.golden.aw.metal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
 
+  # Verified graphics draw fixtures run host checks before requesting a device.
+  add_test(NAME gpu.golden.aw.graphics COMMAND ${golden_check} --graphics)
+  set_tests_properties(gpu.golden.aw.graphics PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
   target_compile_definitions(shader_probe PRIVATE CHECK_COMPUTE_FIXTURE=1)
   add_test(NAME gpu.geometry_front COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/front_boundary/test_boundary.py" "$<TARGET_FILE:shader_probe>")

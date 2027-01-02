@@ -108,11 +108,57 @@ static void pixel_inputs(id<MTLDevice> device, id<MTLRenderCommandEncoder> encod
     }
 }
 
-std::string draw(const MetalStage& stage, const Interface& layout, bool pixel) {
+static void upload(id<MTLDevice> device, id<MTLRenderCommandEncoder> encoder,
+                   const MetalStage& stage, const Inputs& inputs, bool vertex) {
+    auto buffer = [&](unsigned slot, std::span<const uint8_t> bytes) {
+        auto data = [device newBufferWithBytes:bytes.data() length:bytes.size()
+                                       options:MTLResourceStorageModeShared];
+        require(data != nil, "create draw buffer");
+        if (vertex) [encoder setVertexBuffer:data offset:0 atIndex:slot];
+        else [encoder setFragmentBuffer:data offset:0 atIndex:slot];
+    };
+    for (const auto& b : inputs.scalar) buffer(b.slot,b.data);
+    if (!inputs.prefix.empty())
+        [encoder setFragmentBytes:inputs.prefix.data() length:inputs.prefix.size_bytes() atIndex:stage.user_slot];
+    if (!inputs.indexed.empty()) {
+        const auto shapes = archive_graphics::indexed_shapes(inputs.indexed);
+        buffer(stage.buffers.front().shape_slot,
+               {reinterpret_cast<const uint8_t*>(shapes.data()),shapes.size()*sizeof(uint32_t)});
+        for (size_t i = 0; i < inputs.indexed.size(); ++i)
+            buffer(stage.buffers[i].slot,inputs.indexed[i].bytes);
+    }
+    for (size_t i = 0; i < inputs.images.size(); ++i) {
+        const auto& sample = inputs.images[i];
+        const auto& view = sample.image;
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                      width:view.width height:view.height mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        if (stage.samples[i].volume) {
+            desc.textureType = MTLTextureType3D;
+            desc.depth = sample.depth;
+        }
+        auto texture = [device newTextureWithDescriptor:desc];
+        require(texture != nil, "create draw texture");
+        [texture replaceRegion:MTLRegionMake3D(0,0,0,view.width,view.height,sample.depth) mipmapLevel:0 slice:0
+                     withBytes:view.bytes.data() bytesPerRow:view.row_bytes bytesPerImage:sample.slice_bytes()];
+        if (vertex) [encoder setVertexTexture:texture atIndex:i];
+        else [encoder setFragmentTexture:texture atIndex:i];
+        if (stage.samples[i].load) continue;
+        auto settings = [MTLSamplerDescriptor new];
+        settings.sAddressMode = settings.tAddressMode = settings.rAddressMode = MTLSamplerAddressModeClampToEdge;
+        auto sampler = [device newSamplerStateWithDescriptor:settings];
+        require(sampler != nil, "create draw sampler");
+        if (vertex) [encoder setVertexSamplerState:sampler atIndex:i];
+        else [encoder setFragmentSamplerState:sampler atIndex:i];
+    }
+}
+
+std::string draw(const MetalStage& stage, const Interface& layout, bool pixel, const Pair* pair) {
     @autoreleasepool {
         static auto device = MTLCreateSystemDefaultDevice();
         if (!device) return {};
-        std::string source = stage.source + (pixel ? cover : record);
+        std::string source = stage.source + (pair ? "" : pixel ? cover : record);
         auto options = [MTLCompileOptions new];
         if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
         else {
@@ -126,7 +172,13 @@ std::string draw(const MetalStage& stage, const Interface& layout, bool pixel) {
                                            options:options error:&error];
         require(library != nil, "compile Metal", error);
         auto desc = [MTLRenderPipelineDescriptor new];
-        desc.vertexFunction = [library newFunctionWithName:pixel ? @"golden_cover" : @"archive_vertex"];
+        auto vertexLibrary = library;
+        if (pair) {
+            auto text = [NSString stringWithUTF8String:pair->vertex.source.c_str()];
+            vertexLibrary = [device newLibraryWithSource:text options:options error:&error];
+            require(vertexLibrary != nil, "compile primitive", error);
+        }
+        desc.vertexFunction = [vertexLibrary newFunctionWithName:pixel && !pair ? @"golden_cover" : @"archive_vertex"];
         desc.fragmentFunction = [library newFunctionWithName:pixel ? @"archive_pixel" : @"golden_record"];
         require(desc.vertexFunction && desc.fragmentFunction, "missing shader entry point");
         const auto format = layout.formats;
@@ -158,7 +210,10 @@ std::string draw(const MetalStage& stage, const Interface& layout, bool pixel) {
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         require(encoder != nil, "create render encoder");
         [encoder setRenderPipelineState:pipeline];
-        if (pixel) pixel_inputs(device, encoder, stage, format);
+        if (pair) {
+            upload(device,encoder,pair->vertex,pair->vertex_inputs,true);
+            upload(device,encoder,stage,pair->pixel_inputs,false);
+        } else if (pixel) pixel_inputs(device, encoder, stage, format);
         else vertex_inputs(encoder, stage);
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [encoder endEncoding];
