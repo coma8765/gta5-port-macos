@@ -20,7 +20,7 @@ shader = 0x123400010000
 texture, first, second = 0x40000, 0x50000, 0x60000
 program = pack(0xf0800f08, 0x00400200, 0xbf8c3f70, 0x100404f0, 0x100606f0,
                0x100808f0, 0xf800180f, 0x05040302, 0xbf810000)
-if len(sys.argv) >= 3 and Path(sys.argv[2]).read_bytes() != program:
+if sys.argv[1] != "--publications" and len(sys.argv) >= 3 and Path(sys.argv[2]).read_bytes() != program:
     raise RuntimeError("pixel.s assembly mismatch")
 
 
@@ -413,6 +413,38 @@ def test_submission_chain(root, six, rectangle):
         rows = b"".join(b"\0" + expected[i:i+256] for i in range(0, len(expected), 256))
         if png[37:41] != b"IDAT" or zlib.decompress(png[41:]) != rows:
             raise RuntimeError(("unexpected submission pixels", index))
+
+
+def test_publications(executable):
+    # The first pass halves the left half only. The second samples either
+    # that acquired version or the original texture with identical programs.
+    options = dict(vertex=vertex_program, counts=(6, 6), records=6,
+                   payload=vertices(rectangle=True))
+    producer = (bytes((120, 64, 32, 255))*32 + bytes((16, 64, 160, 255))*32)*64
+    consumer = (bytes((60, 32, 16, 255))*32 + bytes((8, 32, 80, 255))*32)*64
+
+    def check(expected, error=None, **changes):
+        result = subprocess.run([executable], input=capture(**options, **changes),
+                                capture_output=True, timeout=10)
+        if result.returncode == 77 and not error:
+            sys.exit(77)
+        if result.returncode != int(bool(error)) or result.stdout != expected or (
+                error and result.stderr.strip() != error):
+            raise RuntimeError(("pixel publications", changes, result.returncode,
+                                len(result.stdout), result.stderr))
+
+    # A late invalid sampler or stage entry must fail before the first write.
+    check(b"", b"missing_register", views=[])
+    check(b"", b"unsupported_sampler", rebind=(0xc0017600, 0x14, 0))
+    check(b"", b"invalid_vertex_entry", rebind=(0xc0017600, 0x48, 0))
+    for source, pixels in ((first, consumer), (texture, bytes((120, 64, 32, 255))*4096)):
+        expected = struct.pack("<Q", first) + producer + (struct.pack("<Q", second) + pixels)*2
+        check(expected, second_source=source)
+
+
+if sys.argv[1] == "--publications":
+    test_publications(sys.argv[2])
+    sys.exit(0)
 
 
 with tempfile.TemporaryDirectory() as directory:

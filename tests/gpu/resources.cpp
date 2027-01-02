@@ -75,6 +75,10 @@ int main() try {
     const auto previous = frame;
     if (int rc = reference.render(state, alternate, clear, control)) return rc;
     if (int rc = renderer.render(state, alternate, clear, frame)) return rc;
+    // Independent coverage and sample checks for the opposite triangle.
+    // The opaque white bottom-right texel is halved before blending.
+    if (!exact(4,4,{20,40,60,255}) || !exact(28,8,{25,80,35,255}) ||
+        !exact(8,28,{65,30,35,255}) || !exact(28,28,{128,128,128,255})) return 1;
     if (frame != control || frame == previous || renderer.translations() != 2 ||
         renderer.pipelines() != 3) return 1;
     auto compiled = renderer.compile_ms();
