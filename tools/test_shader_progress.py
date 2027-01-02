@@ -540,6 +540,132 @@ def indexed_history(run, start, graphics_barrier, successor):
            queue_restore(change=lambda p, m: p.__setitem__(-13, 0xa8000)))
     replay(blocked(len(banks)+24), first, queue_restore(1, change=lambda p, m: p.extend(packet)), last)
 
+    # A different queue publishes two clocks and a zero, with no graphics
+    # register writes. Use independent serials, storage and cache policies.
+    def releases(n=0, queue=41, clocks=2, base=None, label=None, change=None):
+        start = 0xb0000 + n*0x1000
+        labels = [label if label is not None else start, start+16, start+32]
+        words = []
+        assets = {addr: raw(17, 23) for addr in labels}
+        for addr, policy, kind in zip(labels, (0, 1, 2), (3, 3, 2)):
+            words += [0xc0064900, 0x528 | (policy << 25), kind << 29, addr, 0, 0, 0, 0]
+        if change:
+            change(words, assets)
+        return successor(words, assets, base or start+128), queue, n+1, clocks
+
+    def across(want, sync, *later, **kwargs):
+        replay(want, first, middle, last, sync, *later, **kwargs)
+
+    sync, again = releases(), releases(1)
+    fourth, fifth, sixth = (queue_restore(i) for i in range(3, 6))
+    across(zero, sync, fourth)
+    across(zero, sync, fourth, fifth, taken=False, modify=None)
+    across(zero, sync, fourth, fifth, again, sixth)
+    # Move only the first synchronization buffer away from the mixed
+    # parent. Its last qword stays reserved even after both flips.
+    early = successor([0xc0064900, 0x528, 3 << 29, 0x4000, 0, 0, 0, 0], {0x4000: bytes(8)}, 0xb3000)
+    across('blocked\t0\tstale_graphics_history', releases(label=0xb3018), fourth, first=early)
+    across(zero, releases(label=0xb3020), fourth, first=early)
+    across('blocked\t0\tmissing_queue_prefix', again, fourth)
+    across('blocked\t0\tqueue_sequence_gap', sync, fourth, sync, fifth)
+    across('blocked\t0\tqueue_sequence_gap', sync, fourth, replace=('suspend 1 12\n', ''))
+    across('blocked\t0\tinvalid_capture_order', sync, fourth, replace=('retire 8\n', ''))
+    across('blocked\t0\tcapture_position_mismatch', sync, fourth, replace=('submit 8 41 ', 'submit 8 42 '))
+    across('blocked\t0\tstale_display_registration', sync, fourth, omit_display=8)
+    across('blocked\t0\tcapture_submission_checksum', sync, fourth,
+           alter=lambda d: (d.parent/'8'/'frame.ps5s').write_bytes(again[0]))
+    across('blocked\t0\tmissing_capture_file', sync, fourth,
+           alter=lambda d: (d.parent/'8'/'ranges.bin').unlink())
+    for queue in (32, 90):
+        across('blocked\t0\tunproven_queue_history', releases(queue=queue), fourth)
+    for clocks in (1, 3):
+        across('blocked\t0\ttarget_clock_mismatch', releases(clocks=clocks), fourth)
+    across('blocked\t0\tunproven_setup_owner', releases(label=0, clocks=1), fourth)
+    across('blocked\t0\tunproven_setup_owner', releases(label=0xb0004), fourth)
+    across(blocked(0), (fourth[0], 41, 1, 2), fourth)
+    across(blocked(24), releases(change=lambda p, m: p.extend(packet)), fourth)
+    across('blocked\t16\tincomplete_sync', releases(change=lambda p, m: p.__delitem__(slice(16, None))), fourth)
+    for pos, value in [(1, 0x52d), (2, 0x62000000), (13, 1), (15, 1), (18, 0x42000000), (22, 1)]:
+        across(blocked(pos//8*8), releases(change=lambda p, m: p.__setitem__(pos, value)), fourth)
+    across(blocked(8), releases(change=lambda p, m: p.__setitem__(slice(8, 24), p[16:]+p[8:16])), fourth)
+    across('blocked\t0\tmissing_range', releases(change=lambda p, m: m.pop(0xb0000)), fourth)
+    across('blocked\t0\tmissing_range',
+           releases(change=lambda p, m: m.update({0xb0000: bytes(4), 0xb0004: bytes(4)})), fourth)
+    across('blocked\t8\tunproven_setup_owner', releases(change=lambda p, m: m.update({0xb0010: bytes(9)})), fourth)
+    across('blocked\t0\tunproven_setup_owner', releases(change=lambda p, m: m.update({0xb0040: bytes(8)})), fourth)
+    across('blocked\t16\tstale_graphics_history', releases(change=lambda p, m: p.__setitem__(19, 0xb0000)), fourth)
+    for addr in (0x3008, 0x1c000, 0x80108, 0x92000, 0x95000, 0xa0008, 0xa8210, 0x120ff8):
+        across('blocked\t0\tstale_graphics_history', releases(label=addr), fourth)
+    for addr in (0x100008, 0x11fff8):
+        across('blocked\t0\tactive_display_write', releases(label=addr), fourth)
+    across('blocked\t0\tstale_call_history', releases(label=0x4000), fourth)
+    across('blocked\t0\tstale_graphics_history', releases(base=0xa7ffc), fourth)
+    across('blocked\t0\tstale_graphics_history', sync, queue_restore(3, base=0xb0024))
+    for addr in (0xb0000, 0xb0010, 0xb0020, 0xb00d8):
+        across(stale, sync, queue_restore(3, first=addr))
+    across('blocked\t0\tstale_graphics_history', sync, fourth, releases(1, label=0xb0010), fifth)
+    across('blocked\t0\tstale_graphics_history', sync, fourth, releases(1, base=0xa8300), fifth)
+
+    # Two fresh timestamps surround a CX table. Neither queue retirement
+    # nor an unchanged snapshot establishes availability of a flipped slot.
+    table_at = len(banks) + 8
+    wait_at = table_at + 5 + 8
+    wait = [0xc0021018, 7, 3, 0]
+
+    def next_setup(want, table=0xc1000, suffix=wait, change=None, clocks=2,
+                   surfaces=None, later=(), **kwargs):
+        words = banks + [0xc0064900, 0x528, 3 << 29, 0xc2000, 0, 0, 0, 0,
+                         0xc0039f00, table, 0, 0x80000000, 2,
+                         0xc0064900, 0x528, 3 << 29, 0xc2010, 0, 0, 0, 0] + suffix
+        assets = {0xc2000: bytes(8), 0xc2010: bytes(8), table: raw(1, 0, 2, 3)}
+        assets.update({0x100000: bytes(65536)} if surfaces is None else surfaces)
+        if change:
+            change(words, assets)
+        target = (successor(words, assets, 0xc0000), 1, 17, clocks)
+        across(want, sync, fourth, fifth, again, target, *later, **kwargs)
+
+    # The same two intervening queues permit a fresh restore. Neither
+    # outstanding flip has a scan-out completion, even with a full snapshot.
+    across(zero, sync, fourth, fifth, again, sixth, extra_slot=True)
+    pending = f'blocked\t{wait_at}\tunproven_rendering_wait'
+    missing = f'blocked\t{wait_at}\tunproven_wait_surface'
+    next_setup(pending)
+    next_setup(pending, surfaces={0x100000: bytes([1])*65536})
+    next_setup(pending, suffix=[wait[0], 7, 4, 0], surfaces={0x110000: bytes(65536)})
+    # Check the port before looking for a surface on the wrong registration.
+    next_setup(pending, suffix=[wait[0], 8, 3, 0], surfaces={})
+    next_setup(pending, suffix=[wait[0], 7, 0xffffffff, 0])
+    # Neither a later flip packet nor a valid subsequent submission can
+    # complete an earlier wait retroactively.
+    next_setup(pending, suffix=wait + request)
+    next_setup(pending, later=(queue_restore(6),))
+    next_setup('blocked\t0\tstale_display_registration', omit_display=11)
+    next_setup('blocked\t0\tqueue_sequence_gap', replace=('suspend 1 16\n', ''))
+    for surfaces in ({}, {0x110000: bytes(65536)}, {0x100000: bytes(65535)},
+                     {0x100000: bytes(65532), 0x10fffc: bytes(4)}):
+        next_setup(missing, surfaces=surfaces)
+    # A code declaration can alias the surface even when its own header
+    # has distinct storage. Check the far end and the disjoint boundary.
+    for address, want in [(0x10ff00, missing), (0xffe00, pending)]:
+        next_setup(want, change=lambda p, m: m.update({0xc3000: header(0xc3000, address, 8, 512)}))
+    # An unused third slot is outside the supported post-flip grammar.
+    next_setup(blocked(wait_at), suffix=[wait[0], 7, 5, 0], surfaces={0x130000: bytes(65536)},
+               extra_slot=True)
+    next_setup(f'blocked\t{wait_at}\tincomplete_sync', suffix=[])
+    next_setup(blocked(wait_at), suffix=packet)
+    next_setup(blocked(wait_at), suffix=wait[:-1] + [1])
+    next_setup(blocked(wait_at-8), change=lambda p, m: p.__setitem__(wait_at-6, 2 << 29), clocks=1)
+    next_setup(f'blocked\t{table_at}\tunsupported_register',
+               change=lambda p, m: m.update({0xc1000: raw(1, 0, 0x400, 1)}))
+    next_setup(f'blocked\t{table_at}\tunproven_setup_owner',
+               change=lambda p, m: m.update({0xc1000: bytes(8), 0xc1008: bytes(8)}))
+    for addr in (0x88000, 0xb0000, 0xb1010, 0xa8408):
+        next_setup(f'blocked\t{table_at}\tstale_graphics_history', table=addr)
+    next_setup(f'blocked\t{table_at}\tunproven_setup_owner',
+               change=lambda p, m: m.update({0xc3000: header(0xc3000, 0xc1008, 8)}))
+    next_setup(f'blocked\t{wait_at-8}\tstale_graphics_history',
+               change=lambda p, m: p.__setitem__(wait_at-5, 0xc2000))
+
 
 def fixtures(probe, tmp):
     def shader(name, body):

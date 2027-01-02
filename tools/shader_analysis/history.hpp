@@ -4,6 +4,7 @@
 #include "../../experiments/gpu/offline_depth.hpp"
 #include "../../experiments/live/scoped_graphics_user.hpp"
 #include "runtime/agc_release.hpp"
+#include "services/extra_driver.hpp"
 #include "history_indexed.hpp"
 #include <charconv>
 #include <fstream>
@@ -164,6 +165,7 @@ struct DisplayPrefix {
     bool continuous{true};
     std::array<bool, video_slot_count> written{};
     std::set<Address> written_words;
+    std::vector<BufferRange> sync_commands;
 
     void observe(const Entry& entry) {
         if (registration && entry.display != *registration) continuous = false;
@@ -196,6 +198,18 @@ struct DisplayPrefix {
     void check_slots(BufferRange range, size_t at) const {
         for (size_t i = 0; i < registration->addresses.size(); ++i)
             DisplayUse{*registration, registration->start + Word(i)}.check_write(range.address, range.bytes, at);
+    }
+
+    // A complete pre-submit snapshot identifies storage, never availability.
+    BufferRange wait_surface(const Packet& p, std::span<const Snapshot> memory) const {
+        const auto slot = p.payload[1];
+        if (p.payload[0] != registration->handle || !registration->contains(slot) || written[slot])
+            throw Error{"unproven_rendering_wait", p.offset};
+        const BufferRange surface{registration->address(slot), registration->allocation_size()};
+        const auto it = std::ranges::find(memory, surface.address, &Snapshot::address);
+        if (it == memory.end() || it->data.size() != surface.bytes)
+            throw Error{"unproven_wait_surface", p.offset};
+        return surface;
     }
 };
 
@@ -235,6 +249,7 @@ inline void check_sync(const SubmissionCapture& capture, std::span<const Snapsho
         }
     }
     require(samples == clocks, "capture_clock_mismatch");
+    display.sync_commands.push_back({commands.address, commands.words.size()*sizeof(Word)});
 }
 
 // Every packet after the flip must have its own sync event in parent order.
@@ -381,14 +396,9 @@ struct AdjacentSetup {
             i+1 == packets.size())
             throw Error{"unsupported_operation", p.offset};
 
-        const auto& port = *display.registration;
-        const auto handle = p.payload[0], slot = p.payload[1];
-        if (handle != port.handle || handle != prior.last_flip.handle || !port.contains(slot) ||
-            slot == prior.last_flip.buffer || display.written[slot])
+        if (p.payload[0] != prior.last_flip.handle || p.payload[1] == prior.last_flip.buffer)
             throw Error{"unproven_rendering_wait", p.offset};
-        const auto surface = std::ranges::find(memory, port.address(slot), &Snapshot::address);
-        if (surface == memory.end() || surface->data.size() != port.allocation_size())
-            throw Error{"unproven_wait_surface", p.offset};
+        display.wait_surface(p, memory);
         wait_index = i;
     }
 
@@ -499,14 +509,17 @@ struct AdjacentSetup {
 // Subsequent user-data restores need no reads from any of these owners.
 struct RetiredGraphics {
     std::map<Address, Address> occupied;
+    std::array<Word, 2> flipped_slots;
 
     RetiredGraphics(const MixedPrefix& mixed, const AdjacentSetup& setup, Address commands) {
         require(setup.flipped && setup.draws == 2 && setup.mask, "unproven_queue_history");
+        flipped_slots = {mixed.last_flip.buffer, setup.flipped->buffer};
         auto keep = [&](BufferRange range) {
             check_resource_range(range.address, range.bytes);
             auto& end = occupied[range.address];
             end = std::max(end, range.address + range.bytes);
         };
+        for (auto range : setup.display.sync_commands) keep(range);
         for (auto range : mixed.reserved) keep(range);
         for (const auto& r : mixed.resources) keep({r.address, r.bytes.size()});
         keep({commands, setup.words.size_bytes()});
@@ -541,37 +554,77 @@ struct RetiredGraphics {
             throw Error{"stale_graphics_history", at};
         occupied.emplace_hint(it, range.address, end);
     }
+};
 
-    // Restore only bounded user banks, followed by two timestamps and
-    // an immediate qword. No launch, program change or display transition.
-    void restore(const DisplayPrefix& display, Submission input, Address commands,
-                 std::span<const Packet> packets) {
-        require(display.continuous && display.registration, "stale_display_registration");
-        claim(display, {commands, input.words.size_bytes()}, 0);
-        constexpr Word banks[]{0x240, 0xc, 0x8c};
-        constexpr Word controls[]{0x60000000, 0x60000000, 0x40000000};
-        for (size_t i = 0; i < packets.size(); ++i) {
-            const auto& p = packets[i];
-            const auto words = input.words.subspan(p.offset, p.payload.size()+1);
-            if (i < std::size(banks)) {
-                if (!runtime::live_profile::scoped_queue_user_write(words) || p.payload[0] != banks[i])
-                    throw Error{"unsupported_operation", p.offset};
-                continue;
-            }
-            const size_t index = i - std::size(banks);
-            const auto w = p.payload;
-            if (index >= std::size(controls) || words.size() != 8 ||
-                !runtime::release::inline_release(words.data()) || w[1] != controls[index] || w[4] || w[5])
+// Both queues can publish two timestamps and an immediate qword. Only
+// graphics can restore user banks or read a context table. Reserve every
+// write across queues without making its pre-write snapshot readable again.
+struct RetiredSetup {
+    RetiredGraphics& prior;
+    const DisplayPrefix& display;
+    Submission input;
+    std::span<const Packet> packets;
+    std::span<const BufferRange> programs;
+    bool graphics;
+    bool context{};
+    static constexpr Word banks[]{0x240, 0xc, 0x8c};
+    static constexpr size_t tail_size = 3;
+
+    size_t bank_count() const { return graphics ? std::size(banks) : 0; }
+
+    void claim(BufferRange range, size_t at) {
+        if (!range.address || !IndexedDrawProof::outside_programs(programs, range))
+            throw Error{"unproven_setup_owner", at};
+        prior.claim(display, range, at);
+    }
+
+    void owner(Address address, size_t bytes, size_t at) {
+        const auto it = std::ranges::find(input.snapshots, address, &Snapshot::address);
+        if (it == input.snapshots.end() || it->data.size() != bytes)
+            throw Error{"unproven_setup_owner", at};
+        claim({address, bytes}, at);
+    }
+
+    void check(size_t i) {
+        const auto& p = packets[i];
+        const auto words = input.words.subspan(p.offset, p.payload.size()+1);
+        const auto w = p.payload;
+        if (i < bank_count()) {
+            if (!runtime::live_profile::scoped_queue_user_write(words) || w[0] != banks[i])
                 throw Error{"unsupported_operation", p.offset};
-            const Address address = w[2] | (Address(w[3]) << 32);
-            const auto owner = std::ranges::find(input.snapshots, address, &Snapshot::address);
-            if (!address || address % 8 || owner == input.snapshots.end() || owner->data.size() != 8)
-                throw Error{"unproven_setup_owner", p.offset};
-            claim(display, {address, 8}, p.offset);
+            return;
         }
-        if (packets.size() != std::size(banks) + std::size(controls))
+        const size_t index = i - bank_count();
+        if (graphics && index == 1 && words.front() == 0xc0039f00) {
+            // A CX restore between timestamps begins another graphics
+            // setup. The reducer checks every register before the wait.
+            context = true;
+            return owner(p.address, p.pairs.size()*sizeof(Word), p.offset);
+        }
+        if (context && index == tail_size && words.front() == 0xc0021018 && !w[2]) {
+            const auto surface = display.wait_surface(p, input.snapshots);
+            if (!IndexedDrawProof::outside_programs(programs, surface))
+                throw Error{"unproven_wait_surface", p.offset};
+            // PS5GPU v1 records registrations and queue retirements, but no
+            // scan-out completion for either flip on this registration before
+            // the wait. A second flip or a timestamp cannot release the first.
+            if (std::ranges::find(prior.flipped_slots, w[1]) != prior.flipped_slots.end())
+                throw Error{"unproven_rendering_wait", p.offset};
+            throw Error{"unsupported_operation", p.offset};
+        }
+        const Word control = index == 2 && !context ? 2u << 29 : 3u << 29;
+        if (index >= tail_size || words.size() != 8 || !runtime::release::inline_release(words.data()) ||
+            w[1] != control || w[4] || w[5])
+            throw Error{"unsupported_operation", p.offset};
+        const Address address = w[2] | (Address(w[3]) << 32);
+        if (address % 8) throw Error{"unproven_setup_owner", p.offset};
+        owner(address, 8, p.offset);
+    }
+
+    void finish(std::span<const OrderedEvent> events) const {
+        if (context || packets.size() != bank_count() + tail_size || events.size() != tail_size)
             throw Error{"incomplete_sync", input.words.size()};
-        require(input.snapshots.size() == std::size(controls), "unproven_setup_owner");
+        require(input.snapshots.size() == tail_size, "unproven_setup_owner");
     }
 };
 } // namespace history
@@ -605,10 +658,15 @@ public:
             require(checksum(ranges) == entry.ranges, "capture_resource_checksum");
             const bool prior = !matches(entry);
             if (!prior) require(bytes == target, "capture_target_mismatch");
-            if (mixed || retired) require(entry.queue == 1, "unproven_queue_history");
+            if (mixed) require(entry.queue == 1, "unproven_queue_history");
+            // Captured queue IDs add one to the driver's zero-based index.
+            if (retired && entry.queue != 1)
+                require(entry.queue > services::compute_queue_begin && entry.queue <= services::compute_queue_end,
+                        "unproven_queue_history");
             // Resolve the indexed draw against its own original frame.
             // Supplementary ranges provide storage, never registrations.
             const auto frame = mixed ? capture : SubmissionCapture{};
+            const auto programs = retired ? IndexedDrawProof::declarations(capture) : std::vector<BufferRange>{};
             extend(ranges, capture);
             std::vector<Snapshot> memory;
             for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
@@ -653,13 +711,22 @@ public:
                 }
             }
             require(clocks == entry.clocks, "target_clock_mismatch");
+            std::vector<OrderedEvent> events;
             if (retired) {
-                retired->restore(display, input, commands.address, packets);
-                auto events = reducer.reduce_generic_ordered(input, commands.address);
+                require(display.continuous && display.registration, "stale_display_registration");
+                for (auto range : programs) check_resource_range(range.address, range.bytes);
+                RetiredSetup setup{*retired, display, input, packets, programs, entry.queue == 1};
+                setup.claim({commands.address, input.words.size_bytes()}, 0);
+                // A release-only queue can neither read nor change graphics
+                // registers. Both queues use the original packet boundaries.
+                CommandReducer releases;
+                (setup.graphics ? reducer : releases).reduce_impl(
+                    input, commands.address, &events, nullptr, FramePolicy::generic, DrawSupport::mixed,
+                    {}, {}, {}, {[&](size_t index, auto) { setup.check(index); }, {}, {}});
+                setup.finish(events);
                 if (!prior) return events;
                 continue;
             }
-            std::vector<OrderedEvent> events;
             if (mixed) {
                 AdjacentSetup setup{*mixed, display, input.words, memory, packets,
                                     IndexedDrawProof::declarations(frame)};
