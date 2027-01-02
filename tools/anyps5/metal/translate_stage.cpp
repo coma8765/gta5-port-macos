@@ -94,13 +94,13 @@ std::string identifier(std::string name, const char* fallback) {
 }
 
 void translate(const char* source, std::string_view stage, const char* msl_path, const char* abi_path, bool inline_precise, bool scalar_regions) {
-    const bool indexed = stage == "indexed-vertex";
+    const bool indexed = stage == "indexed-vertex" || stage == "lowered-indexed-vertex";
     const bool vertex = indexed || stage == "vertex";
     if (!vertex && stage != "fragment") throw std::runtime_error("unsupported_stage");
     const auto model = vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
     const auto entry = vertex ? "vertex_main" : "fragment_main";
     auto words = read_words(source);
-    if (indexed) bridge::lower_vertex_ballots(words);
+    if (stage == "indexed-vertex") bridge::lower_vertex_ballots(words);
     CompilerMSL compiler(std::move(words));
     const auto entries = compiler.get_entry_points_and_stages();
     if (entries.size() != 1 || entries[0].execution_model != model || entries[0].name != "main")
@@ -233,6 +233,17 @@ void translate(const char* source, std::string_view stage, const char* msl_path,
 int main(int argc, char** argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "--revision") {
         std::cout << revision << '\n';
+        return 0;
+    }
+    // Let the packer validate and fingerprint the exact input to Cross.
+    // Keep the one-shot indexed-vertex mode for standalone diagnostics.
+    if (argc == 4 && std::string_view(argv[1]) == "--lower-indexed") {
+        auto words = read_words(argv[2]);
+        bridge::lower_vertex_ballots(words);
+        std::ofstream output(argv[3], std::ios::binary);
+        output.write(reinterpret_cast<const char*>(words.data()), words.size() * sizeof(words[0]));
+        output.close();
+        if (!output) throw std::runtime_error("cannot_write_lowered_spirv");
         return 0;
     }
     const bool inline_precise = argc >= 6 && std::string_view(argv[5]) == "--inline-precise";

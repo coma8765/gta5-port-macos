@@ -3,8 +3,7 @@
 #include "indexed_vertex_launch.hpp"
 #include "../../experiments/live/scoped_indexed_context_wire.hpp"
 #include "../../experiments/live/scoped_indexed_compute.hpp"
-#include "Optimization/ResourceProgram.hpp"
-#include "Optimization/RequestMemoryView.hpp"
+#include "stage_compiler.hpp"
 #include <charconv>
 #include <type_traits>
 
@@ -441,7 +440,7 @@ std::vector<std::uint64_t> stage_key(const RecompileRequest& request) {
 }
 
 struct StageExport {
-    std::optional<RecompileResult> result;
+    std::shared_ptr<const RecompileResult> result;
     std::string module;
     std::string error;
     std::string request_sha256;
@@ -537,9 +536,7 @@ int run_frame(const char* path, const std::filesystem::path& directory) {
                 std::fprintf(stderr, "ordered_frame_compile packet_word_offset=%zu stage=%.*s\n",
                              draw.offset, int(stage.size()), stage.data());
             try {
-                record.result = Recompile(request);
-                if (record.result->poisonedSrtReads || record.result->imageTableFaults)
-                    throw std::runtime_error("compiler_reported_unresolved_descriptor_reads");
+                record.result = guest_shader::compile_stage(request);
             } catch (const std::exception& e) {
                 record.result.reset();
                 const std::string_view text(e.what());
@@ -609,7 +606,7 @@ int run_frame(const char* path, const std::filesystem::path& directory) {
             const auto* vs = export_stage(manifest, "vertex", vs_request, *draw);
             manifest << R"(,"fragment":)";
             const auto* ps = export_stage(manifest, "fragment", ps_request, *draw);
-            paired = vs->result.has_value() && ps->result.has_value();
+            paired = vs->result && ps->result;
             pairs += paired;
             if (paired) {
                 const auto identity = capture_hash + vs->request_sha256 + ps->request_sha256;
@@ -660,15 +657,7 @@ int run_frame(const char* path, const std::filesystem::path& directory) {
 auto compile_indexed(const RecompileRequest& request) {
     if (request.shader.stage == ShaderStage::Vertex)
         check_vertex_launch(request);
-    RequestMemoryView bounded(request.context.memory);
-    const auto runtime = bounded.MakeRuntime(request.context.userData, request.shader.codeAddress);
-    if (!runtime.readMemory || !runtime.accessible)
-        throw std::runtime_error("bounded_runtime_callbacks_missing");
-    const auto resources = CaptureResources(request, runtime);
-    if (!resources) throw std::runtime_error("indexed_capture_failed");
-    auto result = Recompile(request, *resources);
-    if (!result || result->poisonedSrtReads || result->imageTableFaults)
-        throw std::runtime_error("compiler_reported_unresolved_descriptor_reads");
+    auto result = guest_shader::compile_stage(request, guest_shader::Capture::bounded);
     if (request.shader.stage == ShaderStage::Vertex) {
         // FoldDrawOffsets must not change the already proved fetch interval.
         for (auto sgpr : {result->vertexOffsetSgpr, result->instanceOffsetSgpr}) {
@@ -735,8 +724,16 @@ int run_indexed(const char* path, std::string_view selector, const std::filesyst
         return passes[ordinal];
     }();
     indexed_request::with_requests(capture, pass, [&](const auto& vs, const auto& ps, auto vertices) {
-        const auto vertex = compile_indexed(vs);
-        const auto fragment = compile_indexed(ps);
+        const auto compile = [&](const char* stage, const auto& request) {
+            try {
+                return compile_indexed(request);
+            } catch (const std::exception& error) {
+                throw std::runtime_error(std::string(stage) + " packet_word_offset=" +
+                    std::to_string(pass.draw) + " " + error.what());
+            }
+        };
+        const auto vertex = compile("vertex", vs);
+        const auto fragment = compile("fragment", ps);
         const auto hash = sha256(std::as_bytes(std::span{bytes}));
         const IndexedSelection draw{pass, vertices, capture.commands.address, ordinal};
         if (!std::filesystem::create_directory(directory))
@@ -787,8 +784,10 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
         std::printf("mode=vertex_metadata_only stage=vertex request_ready=1 linked_programs=%zu wave=%u first_user_sgpr=%u vertex_resources=%u descriptor_ranges=%zu selected_ranges=%zu selected_bytes=%zu memory_regions=%zu compile_invoked=0\n", programs.linked.size(), context.waveSize, context.userDataBaseRegister, vertex.info.resourcesNum, vertex.descriptor_ranges, vertex.selected_ranges, vertex.selected_bytes, memory.size());
         return 0;
     }
+    const char* compiling = "vertex";
     try {
-        const auto result = Recompile(request);
+        const auto compiled = guest_shader::compile_stage(request);
+        const auto& result = *compiled;
         const auto capture_hash = metadata || pair_dir ? sha256(std::as_bytes(std::span{bytes})) : std::string{};
         if (pair_dir != nullptr) {
             namespace fs = std::filesystem;
@@ -798,7 +797,9 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
             const auto fragment_spv = (dir / "fragment.spv").string();
             const auto fragment_json = (dir / "fragment.json").string();
             if (fs::exists(dir)) throw std::runtime_error("pair_output_directory_exists");
-            const auto pixel_result = Recompile(fragment_request(programs, *first, memory));
+            compiling = "fragment";
+            const auto pixel = guest_shader::compile_stage(fragment_request(programs, *first, memory));
+            const auto& pixel_result = *pixel;
             if (!fs::create_directory(dir)) throw std::runtime_error("cannot_create_pair_output_directory");
             write_module(vertex_spv.c_str(), result);
             write_metadata(vertex_json.c_str(), result, *first, capture, capture_hash, programs.linked[0].binary);
@@ -814,8 +815,9 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
     } catch (const std::exception& error) {
         std::string_view text(error.what());
         const auto category = text.find("memory") != std::string_view::npos || text.find("read") != std::string_view::npos ? "memory" : text.find("unsupported") != std::string_view::npos ? "unsupported" : text.find("SPIR") != std::string_view::npos ? "spirv" : "compiler";
-        std::fprintf(stderr, "vertex_compile_error=%s\n", error.what());
-        std::printf("mode=vertex_compile stage=vertex compile_success=0 reason=%s\n", category);
+        std::fprintf(stderr, "%s_compile_error=%s packet_word_offset=%zu\n", compiling, error.what(), first->offset);
+        std::printf("mode=%s stage=%s compile_success=0 reason=%s\n",
+                    pair_dir ? "pair" : "vertex_compile", compiling, category);
         return 3;
     }
     return 0;
