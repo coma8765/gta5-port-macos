@@ -4,20 +4,20 @@ Run this diagnostic outside the live renderer. It reads local inputs, uses the e
 
 ## Build and run
 
-Use a recent Apple silicon Mac, Xcode with a C++23 compiler and Metal, CMake 3.22+, Python 3.9+ and a trusted local checkout of [AnyPS5 at the project revision](https://github.com/boykopovar/AnyPS5/tree/7251c7a862859da6026950850db2287ae027ba14). Set `ANYPS5_ROOT` to that checkout, `AW` to a local application image and `PRIVATE` to a private directory outside the repository. This standalone build uses the frontend sources directly and requires no game or emulator build.
+Use a recent Apple silicon Mac, Xcode with a C++23 compiler and Metal, CMake 3.22+, Python 3.9+ and a trusted local checkout of [AnyPS5 at the project revision](https://github.com/boykopovar/AnyPS5/tree/7251c7a862859da6026950850db2287ae027ba14). Set `ANYPS5_ROOT` to that checkout, `APP_IMAGE` to a local application image and `PRIVATE` to a private directory outside the repository. This standalone build uses the frontend sources directly and requires no game or emulator build.
 
 ```sh
 cmake -S tools/shader_analysis -B build-shaders -DCMAKE_BUILD_TYPE=Release \
   -DANYPS5_ROOT="$ANYPS5_ROOT"
 cmake --build build-shaders --parallel 3
 ctest --test-dir build-shaders --output-on-failure
-python3 -B tools/analyze_shaders.py "$AW" --out "$PRIVATE/static"
+python3 -B tools/analyze_shaders.py "$APP_IMAGE" --out "$PRIVATE/static"
 ```
 
 For a separate comparison with a trusted prepared v2 index whose capture, export and pack directories are intact, set `INDEX` to its `index.json`. Each source must pin a pack digest. The index names absolute directories, so use only your own trusted inputs.
 
 ```sh
-python3 -B tools/analyze_shaders.py "$AW" --live-index "$INDEX" --out "$PRIVATE/with-index"
+python3 -B tools/analyze_shaders.py "$APP_IMAGE" --live-index "$INDEX" --out "$PRIVATE/with-index"
 ```
 
 Use `--probe FILE` for a custom helper build and `--no-metal` to stop after direct translation. `--inventory-only` skips compilation. Extraction from an executable or image still requires the native reader. Use a new output directory for each run.
@@ -49,7 +49,7 @@ The raw pixel probe reports the inferred export format. A proven packed pair can
 
 For generated tests, `shader_probe --no-metal --pixel-inspect - pixel-generated.bin` prints each `sample SLOT IMAGE_SGPR SAMPLER_SGPR` before the write mask and generated source. A dash marks an absent or indirect descriptor. The batch protocol omits these details. Keep output from private inputs local.
 
-The probe provides standalone shader diagnostics. The [Animal Well goldens](../docs/testing/SHADER_GOLDENS.md) use captured draw state, the live RDNA → SPIR-V → MSL → Metal compiler and ordered offscreen replay. Run them from the top-level build.
+The probe provides standalone shader diagnostics. The [shader goldens](../docs/testing/SHADER_GOLDENS.md) use captured draw state, the live RDNA → SPIR-V → MSL → Metal compiler and ordered offscreen replay. Run them from the top-level build.
 
 For generated primitive fixtures, `shader_probe --no-metal --vertex-inspect STATE primitive-generated.bin` prints varying locations, masks and source. Use `-` for missing state. Otherwise supply a little-endian 64-bit program base (zero means unknown) followed by up to 32 little-endian 32-bit user words starting at s8. This is a single-fixture diagnostic. Ordinary raw allocations supply neither value. A computed address does not authorize a memory read. Run `python3 -B tools/test_shader_1693.py --probe build-shaders/shader_probe` to check relocation, shifts, arithmetic and exports without Metal.
 

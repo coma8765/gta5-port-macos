@@ -1,0 +1,23 @@
+{
+  "stage": "vertex",
+  "rdna": "1717ddd01785464a0e77b6735bfa1d07a5e27a2bac7a6acaa97c83fd93b21a86",
+  "variants": {
+    "base": {
+      "spirv": "76f7a78fdd57501ee259882291ad754add8a75d2b6e838077cfdbe252e78b924",
+      "msl": "caa665264ea6f205fe3f8234f5e386179195c569e97fe7980f1973f5f97a84b4",
+      "bindings": "f45510a9399b0ac570d80d33cc95bc464520fcc7b511d122d39927bcbb6da883"
+    },
+    "lowered-8ddb2ef69287": {
+      "spirv": "76f7a78fdd57501ee259882291ad754add8a75d2b6e838077cfdbe252e78b924",
+      "lowered_spirv": "8ddb2ef69287c41053de721d5ebfc7740c19ebc1c63a22c0837ee617d03dceec",
+      "msl": "1e7b3af7cf14eda6cbe38308fe8fa698d8c2059740bead2b66b6764a9906d68a",
+      "bindings": "acce44c095e20134ded7b7ceba31923f11e69c292b7b6b4129d633ae296db8e2"
+    },
+    "lowered-d7c4c3c222d2": {
+      "spirv": "76f7a78fdd57501ee259882291ad754add8a75d2b6e838077cfdbe252e78b924",
+      "lowered_spirv": "d7c4c3c222d20a2397223df54428ad060f4816978ddaddf5e23b68b9c32f3519",
+      "msl": "65ef38a86d2834e8951b1673bc78b945b2f67f90941b229b202d8dc565420665",
+      "bindings": "e884bd0130455a368880057fd8e36c5003ae44062a9167358a79730bb9ae6de3"
+    }
+  }
+}

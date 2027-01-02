@@ -1,54 +1,120 @@
-"""Exercise the public AW manifests and failure paths without game data or Metal."""
+"""Exercise shader file discovery and comparisons without captures or a device."""
 
-from collections import Counter
 from copy import deepcopy
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 
+from cases import HERE, load_cases, select
 import check
 
 
-class AnimalWell(unittest.TestCase):
-    def setUp(self):
-        self.frames, self.variants = check.baseline()
+class ShaderGoldens(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = load_cases()
 
     def test_coverage(self):
-        self.assertEqual({k: v["draws"] for k, v in self.frames.items()},
-                         {"1": 94, "41": 95, "6511": 95, "7711": 6, "7713": 10})
-        all_stages = set.union(*self.variants.values())
-        full = set.union(*(self.variants[k] for k in check.FULL))
-        self.assertEqual(len(all_stages), 36)
-        self.assertEqual(len({v[1] for v in full}), 29)
-        self.assertEqual(Counter(stage for stage, _ in {v[:2] for v in all_stages}),
-                         {"vertex": 1, "fragment": 33})
-        for seq, variants in self.variants.items():
-            self.assertEqual({v[0] for v in variants}, {"vertex", "fragment"})
-            if seq in check.FULL:
-                self.assertGreater(len(set(self.frames[seq]["targets"].values())), 1)
+        # Keep the initial coverage floor while allowing new files to be added independently.
+        full = select(self.cases, projected=False)
+        projected = select(self.cases, projected=True)
+        variants = {v for case in self.cases for v in case.variants}
+        self.assertGreaterEqual(len(variants), 36)
+        self.assertGreaterEqual(len({v.shader for v in variants}), 34)
+        self.assertGreaterEqual(len({v.shader for case in full for v in case.variants}), 29)
+        self.assertGreaterEqual(sum(case.draws for case in full), 284)
+        self.assertGreaterEqual(sum(case.draws for case in projected), 16)
+        self.assertGreaterEqual(sum(len(case.readback["targets"]) for case in full), 60)
+
+    def test_focus_keeps_the_entire_capture(self):
+        full = select(self.cases, projected=False)
+        for shader in {v.shader for case in full for v in case.variants}:
+            selected = select(self.cases, False, shader)
+            self.assertEqual(selected, [case for case in full if shader in {v.shader for v in case.variants}])
+        with self.assertRaisesRegex(ValueError, "no Metal captures"):
+            select(self.cases, False, "absent")
+
+    def test_same_sequence_in_independent_captures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case = self.cases[0]
+            other = case._replace(inputs={**case.inputs, "frame.ps5s": check.sha(b"another capture")})
+            self.assertEqual(case.source(root), other.source(root))
+            (root / case.key).mkdir()
+            (root / other.key).mkdir()
+            self.assertNotEqual(case.source(root), other.source(root))
+
+    def test_manifest_rejects_invalid_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in ("frames", "shaders"):
+                shutil.copytree(HERE / name, directory / name)
+            case = select(self.cases, False)[0]
+            path = directory / "frames" / (case.key + ".json")
+            data = json.loads(path.read_bytes())
+            refs = data["variants"]
+            for reason, overrides in [
+                ("duplicate references", dict(variants=refs + refs[:1])),
+                ("unknown variants", dict(variants=refs + ["unknown/base"])),
+                ("missing stage", dict(variants=[r for r in refs if r.startswith("vertex-")])),
+                ("invalid replay inputs", dict(inputs={**data["inputs"], "../stale": check.sha(b"")})),
+                ("invalid Metal expectations", dict(readback={**data["readback"], "width": 0})),
+            ]:
+                path.write_text(json.dumps({**data, **overrides}))
+                with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                    load_cases(directory)
+            path.write_text(json.dumps(data))
+            name, tag = refs[0].split("/")
+            shader = directory / "shaders" / (name + ".json")
+            doc = json.loads(shader.read_bytes())
+            doc["variants"]["extra"] = dict(doc["variants"][tag])
+            shader.write_text(json.dumps(doc))
+            with self.assertRaisesRegex(ValueError, "duplicate variant"):
+                load_cases(directory)
+            doc["variants"]["extra"]["bindings"] = check.sha(b"other binding")
+            shader.write_text(json.dumps(doc))
+            with self.assertRaisesRegex(ValueError, "unreferenced variants"):
+                load_cases(directory)
+            # A new variant can be referenced without changing a central registry.
+            data["variants"].append(name + "/extra")
+            path.write_text(json.dumps(data))
+            extended = next(c for c in load_cases(directory) if c.key == case.key)
+            self.assertEqual(len(extended.variants), len(case.variants) + 1)
+
+    def test_output_dimensions_come_from_the_capture(self):
+        data = bytes(range(24))
+        expected = dict(width=3, height=2, rgba=check.sha(data))
+        flip = dict(width=3, height=2, row_bytes=12)
+        check.check_rgba(flip, data, expected)
+        for change, pixels in [({"width": 2, "height": 3}, data), ({"row_bytes": 16}, data),
+                               ({}, data[::-1]), ({}, data[:-1])]:
+            with self.assertRaisesRegex(ValueError, "final RGBA"):
+                check.check_rgba({**flip, **change}, pixels, expected)
 
     def test_only_pinned_inputs_are_staged(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)
-            spec = {"inputs": {"frame.ps5s": check.sha(b"input")}}
+            inputs = {"frame.ps5s": check.sha(b"input")}
             (source / "frame.ps5s").write_bytes(b"input")
             (source / "pack").mkdir()
             (source / "export").mkdir()
             (source / check.PROOF).write_bytes(b"old")
             dest = source / "request"
-            check.stage_inputs(source, dest, spec)
+            check.stage_inputs(source, dest, inputs)
             self.assertEqual(list(dest.iterdir()), [dest / "frame.ps5s"])
             (source / "frame.ps5s").write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "input mismatch"):
-                check.stage_inputs(source, source / "next", spec)
+                check.stage_inputs(source, source / "next", inputs)
 
     def test_draw_contract(self):
         # Use manifest digests to exercise the comparison independently of the compiler.
-        variants = self.variants["1"]
-        vertex = next(v for v in variants if v[0] == "vertex")
-        fragment = next(v for v in variants if v[0] == "fragment" and v[3])
-        expected = {vertex, fragment}
+        case = next(c for c in self.cases if any(v.stage == "fragment" and v.lowered_spirv
+                                                 for v in c.variants))
+        variants = case.variants
+        vertex = next(v for v in variants if v.stage == "vertex")
+        fragment = next(v for v in variants if v.stage == "fragment" and v.lowered_spirv)
         draw = dict(ordinal=1, status="translated", packet_word_offset=7, first_vertex=0, vertex_count=3)
         rdna = {}
         row = [7, 0, 3]
@@ -60,11 +126,12 @@ class AnimalWell(unittest.TestCase):
             if lowered:
                 draw[stage]["translated_spirv_sha256"] = lowered
             row.extend((*key, reflection))
-        spec = {"draws": 1, "order": check.sha(json.dumps([row], separators=(",", ":")).encode())}
+        spec = case._replace(draws=1, variants=frozenset((vertex, fragment)),
+                             order=check.sha(json.dumps([row], separators=(",", ":")).encode()))
         pack = dict(draw_count=1, translated_pairs=1, draws=[draw])
-        self.assertEqual(check.check_draws(pack, rdna, spec, expected), {7})
+        self.assertEqual(check.check_draws(pack, rdna, spec), {7})
         with self.assertRaisesRegex(ValueError, "rdna mismatch"):
-            check.check_draws(pack, {**rdna, 1: "0"*64}, spec, expected)
+            check.check_draws(pack, {**rdna, 1: "0"*64}, spec)
         for field, reason in (("module_sha256", "spirv mismatch"),
                               ("translated_spirv_sha256", "lowered_spirv mismatch"),
                               ("msl_sha256", "msl mismatch"), ("abi_sha256", "bindings mismatch"),
@@ -72,14 +139,14 @@ class AnimalWell(unittest.TestCase):
             changed = deepcopy(pack)
             changed["draws"][0]["fragment"][field] = "0"*64
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, reason):
-                check.check_draws(changed, rdna, spec, expected)
+                check.check_draws(changed, rdna, spec)
         with self.assertRaisesRegex(ValueError, "untranslated"):
-            check.check_draws(dict(pack, translated_pairs=0), rdna, spec, expected)
+            check.check_draws(dict(pack, translated_pairs=0), rdna, spec)
         with self.assertRaisesRegex(ValueError, "missing stage"):
-            check.check_draws(pack, rdna, spec, variants)
+            check.check_draws(pack, rdna, spec._replace(variants=variants))
         draw["packet_word_offset"] += 1
         with self.assertRaisesRegex(ValueError, "draw context"):
-            check.check_draws(pack, rdna, spec, expected)
+            check.check_draws(pack, rdna, spec)
 
     def test_readback_contract(self):
         with tempfile.TemporaryDirectory() as tmp:

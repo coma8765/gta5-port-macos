@@ -1,0 +1,18 @@
+{
+  "sequence": 7713,
+  "inputs": {
+    "frame.ps5s": "a0d6fa1cba98223d11078ad140072461c49ff7abfb411f05b2d77ce8c5f5057e"
+  },
+  "draws": 10,
+  "order": "c9e8542b30760adc3b0b651c33aed2ecc3edb6fc681fee09b439a731a5ad3547",
+  "variants": [
+    "fragment-268cb6dd8d39/lowered-68d167a627af",
+    "fragment-4ffd244fb642/base",
+    "fragment-8aaa3a622413/base",
+    "fragment-8d0929d2bbb7/base",
+    "fragment-d9d6435db8db/base",
+    "fragment-eec8bcda4ca7/base",
+    "vertex-1717ddd01785/base",
+    "vertex-1717ddd01785/lowered-8ddb2ef69287"
+  ]
+}

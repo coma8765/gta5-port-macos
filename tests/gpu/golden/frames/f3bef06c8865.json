@@ -1,0 +1,17 @@
+{
+  "sequence": 7711,
+  "inputs": {
+    "frame.ps5s": "f3bef06c8865b5a2a97e9e13f23e1f2d920a589dc58d805962597d865133e7a0"
+  },
+  "draws": 6,
+  "order": "cb564689026fcfdc7108d6b200080d2d1b563f975dcd68f8de91343a067152c3",
+  "variants": [
+    "fragment-0148f2e7f1ad/base",
+    "fragment-4ffd244fb642/base",
+    "fragment-6db1767dacc4/base",
+    "fragment-9fffd80c367d/base",
+    "fragment-bca2c7680d7b/base",
+    "fragment-d10eedd67338/base",
+    "vertex-1717ddd01785/base"
+  ]
+}
