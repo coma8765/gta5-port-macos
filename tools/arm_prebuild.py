@@ -4,7 +4,6 @@ from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import contextlib
 from dataclasses import dataclass
-import fcntl
 import gc
 import hashlib
 import json
@@ -19,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import arm_admission
 
 ROOT = Path(__file__).resolve().parents[1]
 CODESIGN = '/usr/bin/codesign'
@@ -48,8 +49,12 @@ def capture(command, cwd, *, data=None):
     # A compiler can outlive a cancelled helper. Keep the project lease
     # until its final audited child has exited.
     lease = os.environ.get('PS5_COLD_LEASE')
+    job = arm_admission.current.get()
+    descriptors = (int(lease),) if lease else ()
+    if job:
+        descriptors += (job.stream.fileno(),)
     return subprocess.run(command, cwd=cwd, input=data, stdin=subprocess.DEVNULL if data is None else None,
-                          pass_fds=(int(lease),) if lease else (),
+                          pass_fds=descriptors,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
@@ -517,13 +522,18 @@ def available_memory():
     return 0
 
 
+COMPILER_OVERHEAD = 512 << 20
+
+
+def compiler_cost(size):
+    return COMPILER_OVERHEAD + 32 * size
+
+
 def next_batch(sizes, cpus, available, pending, active):
     # Reserve half the snapshot for the host. Charge 512 MiB per compiler
     # plus 32x generated text. A unit over budget must still run on its own.
-    overhead = 512 << 20
-
     def weight(i):
-        return overhead + 32 * sizes[i]
+        return compiler_cost(sizes[i])
 
     free = available // 2 - sum(weight(i) for i in active)
     batch = []
@@ -535,12 +545,12 @@ def next_batch(sizes, cpus, available, pending, active):
             continue
         batch.append(i)
         free -= cost
-        if free < overhead:
+        if free < COMPILER_OVERHEAD:
             break
     return batch
 
 
-def compile_headers(headers, compile_unit, result):
+def header_sizes(headers):
     shared = headers[0].with_name('shared.hpp').stat().st_size
     sizes = [path.stat().st_size + shared for path in headers]
     # The combined owner includes each image's declarations and descriptor.
@@ -551,8 +561,20 @@ def compile_headers(headers, compile_unit, result):
     for i, path in enumerate(headers[1:], 1):
         if path.parent in directories:
             sizes[i] += path.with_name('shared.hpp').stat().st_size
+    return sizes
+
+
+def compile_headers(headers, compile_unit, result):
+    sizes = header_sizes(headers)
     cpus = os.cpu_count() or 1
     available = available_memory()
+    job = arm_admission.current.get()
+    if job:
+        # Bound every possible refill, including shared and library headers.
+        # Keep the exclusive generation ticket for a full or unknown budget.
+        cost = sum(map(compiler_cost, sizes))
+        if len(sizes) < cpus and cost < available // 2:
+            job.enter(len(sizes), cost, cpus, available // 2)
     groups, active = [], {}
     # Only promote a unit if its text alone exceeds one CPU's share of
     # the queue. Sorting every unit by size clusters large allocations.
@@ -564,7 +586,8 @@ def compile_headers(headers, compile_unit, result):
     pending = dict.fromkeys(order)
     peak = 0
     times = [None] * len(headers)
-    with ThreadPoolExecutor(max_workers=cpus) as pool:
+    with ThreadPoolExecutor(max_workers=cpus, initializer=arm_admission.current.set,
+                            initargs=(job,)) as pool:
         # Refill individual slots as soon as the compiler releases its memory.
         while pending or active:
             batch = next_batch(sizes, cpus, available, pending, active.values())
@@ -716,16 +739,19 @@ def prepare(build, source, result, *, audit=None, display_label=None):
             key = hashlib.sha256(renderer).hexdigest()
         result['identity_ms'] = elapsed(start)
         slot = directory / key
-        with open(directory / (key + '.lock'), 'a', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with arm_admission.lock_file(directory / (key + '.lock'), private, create=True) as lock:
+            arm_admission.acquire(lock, time.monotonic() + arm_admission.WAIT_SECONDS)
+            result['admission_ms'] = 0
             start = time.monotonic_ns()
             result['cache_hit'] = valid(slot, key)
             result['verify_ms'] = elapsed(start)
             if audit and result['cache_hit'] != (audit.phase == 'warm'):
                 raise Failure('unexpected_cache_state')
             if not result['cache_hit']:
-                worker = compile_worker(build, args, rx, base, entry, stage, result,
-                                        seeds=seeds, frames=frames, libraries=libraries, audit=audit, renderer=renderer)
+                with arm_admission.reserve(private, result):
+                    worker = compile_worker(build, args, rx, base, entry, stage, result,
+                                            seeds=seeds, frames=frames, libraries=libraries,
+                                            audit=audit, renderer=renderer)
                 if fingerprint(build, recipe(build), renderer=bool(display_label)) != identity:
                     raise Failure('static_build_changed')
                 publish = stage / 'publish'
@@ -844,6 +870,8 @@ def main():
             os.execv(worker, [str(worker), str(source), *(opts.launch or ['--auto'])])
         print(worker)
         return 0
+    except arm_admission.AdmissionTimeout:
+        reason = 'static_admission_timeout'
     except KeyboardInterrupt:
         reason = 'cancelled'
     except Failure as exc:

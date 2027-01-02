@@ -1,0 +1,239 @@
+"""Independent helpers, private test locks and pipe barriers. No toolchain."""
+import multiprocessing
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+import arm_admission as admission
+import arm_prebuild as prebuild
+
+
+def helper(pipe, root, build, payload, capacity):
+    os.umask(0o077)
+    os.environ.pop('PS5_COLD_LEASE', None)
+    admission.root = lambda: root / 'locks'
+    prebuild.available_memory = lambda: capacity
+    os.cpu_count = lambda: 12
+    prebuild.recipe = lambda build: ()
+    prebuild.fingerprint = lambda *args, **kwargs: 'fixed'
+    prebuild.read_libraries = lambda *args: []
+    prebuild.read_seeds = lambda *args, **kwargs: ([], {})
+
+    def barrier(event):
+        pipe.send(event)
+        if not pipe.poll(10):
+            raise TimeoutError(event)
+        if pipe.recv() == 'fail':
+            raise prebuild.Failure('cancelled')
+
+    admission.pause = lambda deadline: barrier('waiting')
+
+    def run(command, cwd, reason):
+        if reason == 'static_signature_failed':
+            assert command[1:3] == ['--verify', '--strict']
+            pipe.send('verify')
+            return
+        assert reason == 'static_image_failed'
+        command[2].write_bytes(payload)
+        for path in command[4:9:2]:
+            path.touch()
+        return b'0 0'
+
+    def compile_worker(build, args, rx, base, entry, stage, result, **kwargs):
+        barrier('generate')
+        header = stage / 'program.hpp'
+        header.write_bytes(payload)
+        (stage / 'shared.hpp').touch()
+
+        def unit(path):
+            assert admission.current.get() is not None
+            barrier('compile')
+            return 0
+
+        if payload == b'full':
+            # Virtual sizes only. Stop at the scheduler boundary.
+            sizes = [16 << 20] * 12
+            prebuild.header_sizes = lambda headers: sizes
+
+            def batch(*args):
+                assert len(original(*args)) == 8
+                barrier('eight')
+                raise prebuild.Failure('stopped')
+
+            original = prebuild.next_batch
+            prebuild.next_batch = batch
+            prebuild.compile_headers([header] * 12, unit, result)
+        prebuild.compile_headers([header], unit, result)
+        worker = stage / 'ps5_live'
+        worker.write_bytes(payload)
+        worker.chmod(0o700)
+        return worker
+
+    prebuild.run = run
+    prebuild.compile_worker = compile_worker
+    result = {}
+    try:
+        prebuild.prepare(root / build, payload, result)
+        pipe.send('hit' if result['cache_hit'] else 'published')
+    except prebuild.Failure as exc:
+        pipe.send(str(exc))
+
+
+class Admission(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for build in ('a', 'b', 'c'):
+            (self.root / build).mkdir()
+        location = patch.object(admission, 'root', return_value=self.root / 'locks')
+        location.start()
+        self.addCleanup(location.stop)
+
+    def start(self, build='a', payload=b'x', capacity=16 << 30):
+        ctx = multiprocessing.get_context('spawn')
+        pipe, child = ctx.Pipe()
+        process = ctx.Process(target=helper, args=(child, self.root, build, payload, capacity))
+        process.start()
+        child.close()
+
+        def cleanup():
+            pipe.close()
+            process.join(2)
+            if process.is_alive():
+                process.kill()
+                process.join()
+                self.fail('helper stuck')
+            self.assertEqual(process.exitcode, 0)
+
+        self.addCleanup(cleanup)
+        return pipe
+
+    def expect(self, pipe, event, reply=None):
+        if reply:
+            pipe.send(reply)
+        self.assertTrue(pipe.poll(10), event)
+        self.assertEqual(pipe.recv(), event)
+
+    def finish(self, pipe):
+        self.expect(pipe, 'compile', 'go')
+        self.expect(pipe, 'published', 'go')
+
+    def test_same_key_rechecks_publication_and_hit_bypasses_queue(self):
+        first = self.start()
+        self.expect(first, 'generate')
+        same = self.start()
+        self.expect(same, 'waiting')
+        self.finish(first)
+        other = self.start('b')
+        self.expect(other, 'generate')
+        self.expect(same, 'verify', 'go')
+        self.expect(same, 'hit')
+        self.finish(other)
+
+    def test_distinct_keys_and_roots_share_small_compiles(self):
+        for build, payload in [('a', b'y'), ('b', b'z')]:
+            with self.subTest(build=build):
+                first = self.start('a', payload)
+                self.expect(first, 'generate')
+                second = self.start(build, b'w' if build == 'a' else payload)
+                self.expect(second, 'waiting')
+                self.expect(first, 'waiting', 'go')
+                self.expect(second, 'generate', 'go')
+                self.expect(second, 'compile', 'go')
+                self.expect(first, 'compile', 'go')
+                for pipe in (first, second):
+                    self.expect(pipe, 'published', 'go')
+
+    def test_unknown_and_oversized_stay_exclusive(self):
+        for capacity in (0, 1 << 30):
+            first = self.start('a', str(capacity).encode(), capacity)
+            self.expect(first, 'generate')
+            second = self.start('b', str(capacity).encode())
+            self.expect(second, 'waiting')
+            self.expect(first, 'compile', 'go')
+            self.expect(second, 'waiting', 'go')
+            self.expect(first, 'published', 'go')
+            self.expect(second, 'generate', 'go')
+            self.finish(second)
+
+    def test_full_queue_cannot_double_spend(self):
+        first = self.start('a', b'full')
+        self.expect(first, 'generate')
+        self.expect(first, 'eight', 'go')
+        second = self.start('b', b'full')
+        self.expect(second, 'waiting')
+        later = self.start('c')
+        self.expect(later, 'waiting')
+        self.expect(first, 'stopped', 'go')
+        self.expect(later, 'waiting', 'go')
+        self.expect(second, 'generate', 'go')
+        self.expect(second, 'eight', 'go')
+        self.expect(second, 'stopped', 'go')
+        self.expect(later, 'generate', 'go')
+        self.finish(later)
+
+    def test_smaller_snapshot_limits_combined_reservations(self):
+        first = self.start(capacity=1536 << 20)
+        self.expect(first, 'generate')
+        second = self.start('b')
+        self.expect(second, 'waiting')
+        self.expect(first, 'waiting', 'go')
+        self.expect(second, 'generate', 'go')
+        self.expect(second, 'waiting', 'go')
+        self.expect(first, 'compile', 'go')
+        self.expect(first, 'published', 'go')
+        self.expect(second, 'compile', 'go')
+        self.expect(second, 'published', 'go')
+
+    def test_cancelled_waiter_and_failed_owner(self):
+        first = self.start()
+        self.expect(first, 'generate')
+        second = self.start('b')
+        self.expect(second, 'waiting')
+        self.expect(second, 'cancelled', 'fail')
+        self.expect(first, 'cancelled', 'fail')
+        retry = self.start()
+        self.expect(retry, 'generate')
+        self.finish(retry)
+
+    def test_child_retains_ticket_and_audit_descriptor(self):
+        with tempfile.TemporaryFile(dir=self.root) as audit, patch.dict(
+                os.environ, PS5_COLD_LEASE=str(audit.fileno())):
+            with admission.reserve(prebuild.private, dict(admission_ms=0)):
+                with patch.object(subprocess, 'run') as run:
+                    prebuild.capture(['stub'], self.root)
+                fds = run.call_args.kwargs['pass_fds']
+                self.assertEqual(fds, (audit.fileno(), admission.current.get().stream.fileno()))
+                child = subprocess.Popen([sys.executable, '-B', '-c', 'input()'],
+                                         stdin=subprocess.PIPE, pass_fds=fds)
+            try:
+                peer = self.start()
+                self.expect(peer, 'waiting')
+            finally:
+                child.communicate(b'\n', timeout=10)
+            self.assertEqual(child.returncode, 0)
+            self.expect(peer, 'generate', 'go')
+            self.finish(peer)
+
+    def test_cpu_limit_counts_earlier_waiters(self):
+        first = admission.Ticket(1, 2, 1, 3, 100)
+        self.assertTrue(admission.Ticket(2, 1, 1, 12, 100).fits([first]))
+        self.assertFalse(admission.Ticket(2, 2, 1, 12, 100).fits([first]))
+
+    def test_unsafe_directory_and_timeout(self):
+        admission.root().symlink_to(self.root / 'c')
+        with self.assertRaises(prebuild.Failure):
+            with admission.reserve(prebuild.private, dict(admission_ms=0)):
+                self.fail('unsafe directory')
+        with self.assertRaises(TimeoutError):
+            admission.pause(0)
+
+
+if __name__ == '__main__':
+    unittest.main()
