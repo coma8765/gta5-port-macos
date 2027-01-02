@@ -73,6 +73,18 @@ if(NOT ARCHIVE_SPIRV_ONLY)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     set(INDEXED_TRANSLATE_STAGE "" CACHE FILEPATH "Native translate_stage for indexed export tests")
     set(INDEXED_SPIRV_VAL "" CACHE FILEPATH "spirv-val for indexed export tests")
+    find_path(COMPUTE_STAGE_INCLUDE stage_compiler.hpp HINTS "${CMAKE_CURRENT_SOURCE_DIR}")
+    if(COMPUTE_STAGE_INCLUDE AND INDEXED_SPIRV_VAL)
+      add_executable(compute_stage_test ../shader_analysis/compute_dispatch_test.cpp)
+      target_include_directories(compute_stage_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${COMPUTE_STAGE_INCLUDE}" $<TARGET_PROPERTY:first_draw,INCLUDE_DIRECTORIES>)
+      target_compile_features(compute_stage_test PRIVATE cxx_std_23)
+      target_compile_definitions(compute_stage_test PRIVATE ANYPS5_ENABLE_SPIRV_TOOLS=0 CHECK_COMPUTE_STAGE=1)
+      target_link_libraries(compute_stage_test PRIVATE $<TARGET_PROPERTY:first_draw,LINK_LIBRARIES>)
+      add_test(NAME compute.stage COMMAND Python3::Interpreter -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/../shader_analysis/test_compute_dispatch.py"
+        $<TARGET_FILE:compute_stage_test> "${INDEXED_SPIRV_VAL}")
+    endif()
     set(export_tools)
     if(INDEXED_TRANSLATE_STAGE AND INDEXED_SPIRV_VAL)
       list(APPEND export_tools "${INDEXED_TRANSLATE_STAGE}" "${INDEXED_SPIRV_VAL}")
