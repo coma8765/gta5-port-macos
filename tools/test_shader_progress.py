@@ -122,7 +122,7 @@ def arithmetic():
                    input='\n'.join(source), text=True, check=True)
 
 
-def indexed_history(run, start, graphics_barrier):
+def indexed_history(run, start, graphics_barrier, successor):
     # Generated from tests/gpu/indexed_vertex.s (V# 1) and interpolation.s
     # (M0 in S16). The selected three indices start one element past base.
     vs = raw(0x93ebff03, 0x80008, 0x8f6a8c6b, 0x8700ff03, 0xff, 0x887c6a00,
@@ -450,6 +450,95 @@ def indexed_history(run, start, graphics_barrier):
     guarded(f'blocked\t{close_at}\tunsupported_sync', shared={0x95000: bytes(8)}, suffix=ending, samples=4)
     guarded(f'blocked\t{close_at+8}\tunsupported_sync', suffix=ending[:-5] + [0x95000] + ending[-4:], samples=4)
     guarded('blocked\t0\ttarget_clock_mismatch', suffix=ending)
+
+    # Retire both graphics submissions before restoring queue user data.
+    # Deliberately vary bank widths and use distinct nonzero label owners.
+    banks = [0xc0027600, 0x240, 8, 7, 0xc0017600, 0xc, 6, 0xc0037600, 0x8c, 5, 4, 3]
+
+    def queue_restore(n=0, bank=banks, first=None, base=None, change=None, clocks=2):
+        labels = [0xa8000 + 0x100*n + 8*i for i in range(3)]
+        if first is not None:
+            labels[0] = first
+        words = bank.copy()
+        assets = {addr: bytes(8) for addr in labels}
+        for addr, kind in zip(labels, (3, 3, 2)):
+            words += [0xc0064900, 0x06000528, kind << 29, addr, 0, 0, 0, 0]
+        if change:
+            change(words, assets)
+        return successor(words, assets, base or 0xa0000 + n*0x1000), 1, 7+n*2, clocks
+
+    def replay(want, *records, taken=True, modify=supply, **kwargs):
+        guarded(want, child, int(taken), modify, ending, 4, restores=records, **kwargs)
+
+    zero = 'reduced\t0'
+    first, middle, last = (queue_restore(i) for i in range(3))
+    replay(zero, first)
+    replay(zero, first, middle, taken=False, modify=None)
+    replay(zero, first, middle, last)
+    replay(rejected, first, modify=None)
+    replay(f'blocked\t{end-len(packet)}\tunproven_launch_writes', first, child=[0xc0017600, 0x48, 1])
+    replay(f'blocked\t{second_at}\tunproven_launch_writes', first,
+           modify=lambda p, m: m.update({0x8a004: raw(0, 3, 1)}))
+    guarded('blocked\t0\tunproven_queue_history', restores=(first,))  # No indexed flip.
+    guarded(f'blocked\t{close_at+8}\tincomplete_sync', suffix=ending[:-8], samples=4, restores=(first,))
+    replay('blocked\t0\tcapture_target_mismatch', first, stale=True)
+    replay('blocked\t0\tqueue_sequence_gap', first, last)
+    replay('blocked\t0\tqueue_sequence_gap', first, replace=('suspend 1 6\n', ''))
+    replay('blocked\t0\tsuspend_before_retirement', first, replace=('retire 4\n', ''))
+    replay('blocked\t0\tunproven_queue_history', (first[0], 2, 2, 2), first)
+    for index in (4, 5, 6):
+        replay('blocked\t0\tstale_display_registration', first, middle, omit_display=index)
+        replay('blocked\t0\ttarget_clock_mismatch', first, middle,
+               replace=(f'retire {index}\n', f'clock 1\nretire {index}\n'))
+
+    # The target carries no shader registrations. Extra journal ranges may
+    # hold storage but cannot substitute for a missing indexed header.
+    extra = struct.pack('<QQQQ', 1, 0, 0x81100, len(inputs[0x81100])) + inputs[0x81100]
+    replay(f'blocked\t{end-len(packet)}\tunproven_launch_writes', first,
+           modify=lambda p, m: m.pop(0x81100), following_ranges=extra)
+    replay('blocked\t0\tcapture_resource_checksum', first,
+           alter=lambda d: (d.parent/'4'/'ranges.bin').write_bytes(extra))
+    replay('blocked\t0\tcapture_submission_checksum', first,
+           alter=lambda d: (d.parent/'4'/'frame.ps5s').write_bytes(first[0]))
+
+    # No reads or label reuse through either parent, either child, a plane,
+    # an unsnapshotted store, a table, a prior label or a program declaration.
+    stale = f'blocked\t{len(banks)}\tstale_graphics_history'
+    for addr in (0xb000, 0x14000, 0x19000, 0x1d000, 0x30000, 0x5fff8, 0x23000, 0x80100,
+                 0x81008, 0x82100, 0x8b028, 0x90008, 0x92000, 0x93000, 0x94000,
+                 0x95000, 0x96000, 0x120ff8):
+        replay(stale, queue_restore(first=addr))
+    replay(stale, queue_restore(first=0xa7078), modify=conflict(0xa7000))
+    replay(stale, queue_restore(first=0xa7078), shared={0x97000: header(0x97000, 0xa7000, 8)})
+    replay(f'blocked\t{after}\tunproven_setup_owner', first, modify=conflict(0x80600))
+    replay('blocked\t0\tstale_mixed_history', first, shared={0x97000: header(0x97000, 0x120100, 8)})
+    replay('blocked\t0\tconflicting_mixed_history', first, shared={0x97000: header(0x97000, 0x1d000, 8)})
+    replay('blocked\t0\tstale_mixed_history', first, modify=conflict(0x1d000))
+    replay('blocked\t0\tunproven_setup_owner', first, modify=conflict(0x90000))
+    replay('blocked\t0\tactive_display_write', first, modify=conflict(0x130000), extra_slot=True)
+    replay(stale, first, queue_restore(1, first=0xa8008), last)
+    replay(stale, first, middle, queue_restore(2, first=0xa0008))
+    replay('blocked\t0\tstale_graphics_history', first, queue_restore(1, base=0xa8008))
+    replay('blocked\t0\tstale_graphics_history', queue_restore(base=0x7fffc))
+    replay(f'blocked\t{len(banks)}\tstale_call_history', queue_restore(first=0x4000))
+    for addr in (0x100008, 0x11fff8, 0x130008):
+        replay(f'blocked\t{len(banks)}\tactive_display_write', queue_restore(first=addr), extra_slot=True)
+    replay(zero, queue_restore(first=0x121000))  # First byte beyond the mask.
+    replay(blocked(0), queue_restore(bank=[0xc0027600, 0x24f] + banks[2:]))
+    replay(blocked(4), queue_restore(bank=banks[:4] + [0xc0017600, 8, 1] + banks[7:]))
+    replay(blocked(7), queue_restore(bank=banks[:7] + packet), middle)
+    replay(blocked(len(banks)), queue_restore(change=lambda p, m: p.__setitem__(-23, 0x52d)))
+    replay(blocked(len(banks)+16), queue_restore(change=lambda p, m: p.__setitem__(-6, 0x42000000)))
+    replay(f'blocked\t{len(banks)+16}\tincomplete_sync',
+           queue_restore(change=lambda p, m: p.__delitem__(slice(-8, None))), middle)
+    replay(f'blocked\t{len(banks)}\tmissing_range',
+           queue_restore(change=lambda p, m: m.update({0xa8000: bytes(4), 0xa8004: bytes(4)})))
+    replay(f'blocked\t{len(banks)}\tmissing_range', queue_restore(change=lambda p, m: m.pop(0xa8000)))
+    replay(f'blocked\t{len(banks)+16}\tunproven_setup_owner',
+           queue_restore(change=lambda p, m: m.update({0xa8010: bytes(16)})))
+    replay(f'blocked\t{len(banks)+8}\tstale_graphics_history',
+           queue_restore(change=lambda p, m: p.__setitem__(-13, 0xa8000)))
+    replay(blocked(len(banks)+24), first, queue_restore(1, change=lambda p, m: p.extend(packet)), last)
 
 
 def fixtures(probe, tmp):
@@ -895,23 +984,26 @@ def fixtures(probe, tmp):
             return body + raw(zlib.crc32(body))
 
         def check_history(target, want, first=prior, replace=None, ranges=bytes(16), stale=False, clocks=0,
-                          displays=(), following=None, following_clocks=2, alter=None):
+                          displays=(), following=None, following_clocks=2, alter=None,
+                          restores=(), omit_display=None, following_ranges=None):
             journal = 'PS5GPU 1\n'
             records = [(first, 1, 1, 1), (prior, 2, 1, 1), (target, 1, 3, clocks)]
             if following:
                 records.append((following, 1, 5, following_clocks))
+                records.extend(restores)
             for i, (data, queue, serial, samples) in enumerate(records, 1):
                 path = history/str(i)
                 path.mkdir(exist_ok=True)
                 data = position(data, queue, serial)
                 (path/'frame.ps5s').write_bytes(data)
-                (path/'ranges.bin').write_bytes(ranges)
-                journal += f'submit {i} {queue} {serial} {zlib.crc32(data[:-4])} {zlib.crc32(ranges)}\n'
-                if displays:
+                extra = following_ranges if i == 4 and following_ranges is not None else ranges
+                (path/'ranges.bin').write_bytes(extra)
+                journal += f'submit {i} {queue} {serial} {zlib.crc32(data[:-4])} {zlib.crc32(extra)}\n'
+                if displays and i != omit_display:
                     journal += displays[i-1]
                 journal += 'clock 1\n' * samples
                 journal += f'retire {i}\n'
-                if i == 1 or (i == 3 and following):
+                if queue == 1 and i < len(records):
                     journal += f'suspend 1 {serial+1}\n'
             if replace:
                 assert replace[0] in journal
@@ -1431,14 +1523,15 @@ def fixtures(probe, tmp):
         many = push_cx + [0xc0002f00, 1 << 24] + pop_cx
         adjacent(f'blocked\t{restored_at}\tunsupported_draw', after=sync + draw, child=many)
 
-        def tiled_draw(want, words, resources, shared=None, samples=3, extra_slot=False, **kwargs):
+        def tiled_draw(want, words, resources, shared=None, samples=3, extra_slot=False, restores=(), **kwargs):
             slots = '3 1048576 1114112 1245184' if extra_slot else '2 1048576 1114112'
             tiled = f'display_range 7 16 16 3 {slots} 0 0 0\n'
             data = successor(next_setup + other_wait + after_wait + sync + words, {**next_memory, **resources})
-            finish(want, following=data, following_clocks=samples, displays=(tiled,)*4,
+            finish(want, following=data, following_clocks=samples, displays=(tiled,)*(4+len(restores)),
+                   restores=restores,
                    change=lambda p, m: m.update({0x100000: bytes(65536), **(shared or {})}), **kwargs)
 
-        indexed_history(tiled_draw, restored_at, graphics_barrier)
+        indexed_history(tiled_draw, restored_at, graphics_barrier, successor)
 
         volume(tail, 'blocked\t0\tcapture_target_mismatch', stale=True)
         rejected = f'blocked\t{12+at}\tunsupported_dispatch'
