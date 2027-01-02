@@ -198,7 +198,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         exec_spill.check(i,require);
         if (wqm_spill.live()) {
             require(wqm && pc >= skip_until);
-            wqm_spill.check(i,pred,require);
+            wqm_spill.check(i,pred,sm,pending,require);
         }
         if (entry_spill.high != entry_spill.none && entry_spill.low == entry_spill.none)
             require(!wqm && !pred.guarded() && i.op != O::SWqmB64 && i.op != O::SAndSaveexecB64 &&
@@ -1299,6 +1299,13 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             }
             break;
         case O::SWaitcnt:
+            if (wqm_spill.filtered || wqm_spill.bypass.any()) {
+                require(pending && choices.waiting.empty() && inputs.issued == inputs.retired &&
+                        std::ranges::all_of(inputs.pending, [](unsigned n){ return !n; }));
+                wqm_spill.wait(i,pred,sm,result.reads,require);
+                pending = false;
+                break;
+            }
             if (!choices.waiting.empty() && !(i.rawWords[0] & 0x3f00u)) {
                 for (const auto& word : choices.waiting) literals[word.dst] = word.name;
                 choices.waiting.clear();
