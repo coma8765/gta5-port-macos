@@ -26,6 +26,13 @@ def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
 
+def entry_digest(identity, inputs, artifacts):
+    # Bind each output to its role and siblings. Individual file hashes
+    # alone survive copying an entire output record from another stage.
+    hashes = {name: item["sha256"] for name, item in artifacts.items()}
+    return digest(encode([identity, inputs, hashes]))
+
+
 def private_directory(path):
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = path.lstat()
@@ -120,8 +127,13 @@ class ArtifactCache:
             if entry["identity"] != self.directory.name:
                 raise ValueError("metal_cache_identity_mismatch")
             saved = entry["artifacts"]
-            if entry["inputs"] != inputs or not isinstance(saved, dict) or saved.keys() != outputs.keys():
+            if (encode(entry["inputs"]) != encode(inputs) or not isinstance(saved, dict)
+                    or saved.keys() != outputs.keys()):
                 raise ValueError("metal_cache_input_mismatch")
+            # Older entries have only per-file checksums.
+            if ("entry_sha256" in entry and
+                    entry["entry_sha256"] != entry_digest(self.directory.name, inputs, saved)):
+                raise ValueError("metal_cache_entry_mismatch")
             artifacts = {}
             for name, item in saved.items():
                 data = b64decode(item["bytes"], validate=True)
@@ -151,7 +163,10 @@ class ArtifactCache:
         with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
             temporary = Path(file.name)
             try:
-                file.write(encode({"identity": self.directory.name, "inputs": inputs, "artifacts": artifacts}))
+                file.write(encode({
+                    "identity": self.directory.name, "inputs": inputs, "artifacts": artifacts,
+                    "entry_sha256": entry_digest(self.directory.name, inputs, artifacts),
+                }))
                 file.flush()
                 os.replace(temporary, directory / self.path(inputs).name)
             finally:

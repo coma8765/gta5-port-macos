@@ -72,7 +72,9 @@ struct Session {
             if (store.restore(cache, input, draw)) {
                 ++restored;
             } else {
-                const auto dir = root / ("request-" + std::to_string(worker.pairs.size()));
+                size_t next = worker.pairs.size();
+                while (fs::exists(root / ("request-" + std::to_string(next)))) ++next;
+                const auto dir = root / ("request-" + std::to_string(next));
                 const auto digest = worker.write_pack(input, dir);
                 gpu::VerifiedShaderPacks packs(fixture::toolchain);
                 const auto pack = packs.restore(dir, digest);
@@ -108,23 +110,36 @@ void restart(char* executable, const fs::path& root) {
     check(current != expected);
     session.counts("mutable", 2, 1, 1, 0, 1);
 
+    // An independent input at the very same sequence needs only a new PS.
+    changed = input;
+    fixture::resource(changed, fixture::fragment).bytes.back() ^= 1;
+    auto second = session.run(changed);
+    check(second != expected);
+    session.counts("new-fragment", 3, 2, 2, 0, 1);
+
     // Exec resets all cache, pack, pipeline and simulated compiler state.
     auto directory = root.string();
     char mode[] = "--restore";
-    char* args[]{executable, mode, directory.data(), expected.data(), current.data(), nullptr};
+    char* args[]{executable, mode, directory.data(), expected.data(), current.data(), second.data(), nullptr};
     pid_t pid;
     check(posix_spawn(&pid, executable, nullptr, nullptr, args, *_NSGetEnviron()) == 0);
     int status{};
     check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
-    // An independent input at the very same sequence needs only a new PS.
-    changed = input;
-    fixture::resource(changed, fixture::fragment).bytes.back() ^= 1;
-    check(session.run(changed) != expected);
-    session.counts("new-fragment", 3, 2, 2, 0, 1);
+    // Corruption of the second library must leave the first pair usable.
+    fixture::save(root / "request-1/pack/pair.metallib", "partial");
+    Session repair(root);
+    check(repair.run(input) == expected);
+    repair.counts("unaffected", 0, 0, 1, 1, 0);
+    check(repair.run(changed) == second);
+    check(contents(root / "request-1/pack/pair.metallib") == "partial");
+    repair.counts("repair", 2, 1, 2, 1, 0);
+    Session repaired(root);
+    check(repaired.run(input) == expected && repaired.run(changed) == second);
+    repaired.counts("repaired", 0, 0, 2, 2, 0);
 }
 
-void warm(const fs::path& root, const char* expected, const char* current) {
+void warm(const fs::path& root, const char* expected, const char* current, const char* second) {
     Session session(root);
     auto input = fixture::capture();
     check(session.run(input) == expected);
@@ -133,6 +148,10 @@ void warm(const fs::path& root, const char* expected, const char* current) {
     ++input.sequence;
     check(session.run(input) == current);
     session.counts("warm-mutable", 0, 0, 1, 1, 1);
+    input = fixture::capture();
+    fixture::resource(input, fixture::fragment).bytes.back() ^= 1;
+    check(session.run(input) == second);
+    session.counts("warm-second", 0, 0, 2, 2, 1);
 }
 
 void test_publication(const fs::path& root) {
@@ -203,6 +222,20 @@ void test_publication(const fs::path& root) {
     fixture::save(library, "partial");
     miss(store, "ordered_pack_library_hash_mismatch");
     fixture::save(library, original);
+    const auto module = dir / "export/fragment.spv";
+    const auto code = contents(module);
+    auto damaged = code;
+    damaged.back() ^= 1;
+    fixture::save(module, damaged);
+    miss(store, "compiled_module_hash_mismatch");
+    fixture::save(module, code);
+    const auto reflection = dir / "export/vertex.json";
+    const auto metadata = contents(reflection);
+    fixture::save(reflection, metadata + " ");
+    miss(store, "ordered_pack_stage_identity_mismatch");
+    fixture::save(reflection, metadata);
+    check(contents(marker) == record && contents(pin) == host);
+
     // Stale alias sources cannot be resurrected through a resident source.
     const auto moved = fixture::capture(9, 0x23000);
     const auto moved_draw = fixture::draw(moved);
@@ -530,8 +563,8 @@ void roundtrip(const fs::path& dir, const fs::path& root) {
 }
 
 int main(int argc, char** argv) try {
-    if (argc == 5 && std::string_view(argv[1]) == "--restore") {
-        warm(argv[2], argv[3], argv[4]);
+    if (argc == 6 && std::string_view(argv[1]) == "--restore") {
+        warm(argv[2], argv[3], argv[4], argv[5]);
         return 0;
     }
     gpu::RealtimeShaderCacheEntries entries;
