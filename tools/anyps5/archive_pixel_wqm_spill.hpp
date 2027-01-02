@@ -22,11 +22,13 @@ struct PixelWqmSpill {
     unsigned pair = none;
     bool complete = false;
     unsigned orn_pair = none, vcc_pair = none;
+    enum class Reload { before_wait, ready, consumed };
     struct Filter {
         PixelPredicates::ExecCopy copy;
         unsigned source;
         bool intersected{};
         bool can_replace_literal{}; // Reject clobbering an unread definition.
+        Reload reload = Reload::before_wait;
     };
     std::optional<Filter> filtered;
     bool recovering = false;
@@ -158,6 +160,7 @@ struct PixelWqmSpill {
             require(ref.load == int(reads.size()-1) && ref.word == offset);
         }
         bypass = words;
+        filtered->reload = Reload::ready;
     }
 
     // The VCCZ decision precedes any scratch writes. Even an empty EXEC
@@ -190,13 +193,18 @@ struct PixelWqmSpill {
             // low word only, using a fixed scalar spill in the same VGPR.
             // The ordinary lane handler verifies the reaching key and
             // pending writes. This transfer also ignores EXEC.
-            require(arm.written[106] && !arm.written[source] && i.destination.reg == source &&
+            require(arm.written[106] && i.destination.reg == source &&
                     i.source0.kind == K::VectorRegister &&
                     i.source0.reg == expanded.high/64 && i.source1.kind == K::IntegerInlineConstant &&
                     i.source1.value < 64);
             const auto key = i.source0.reg*64 + i.source1.value;
             require(!contains(key));
             check_read(i,key,require);
+            if (arm.written[source]) {
+                // Each replacement needs a use of the preceding definition.
+                require(filtered->reload == Reload::consumed);
+                filtered->reload = Reload::ready;
+            }
             return;
         }
         require(i.destination.kind == K::VectorRegister && i.destination.reg != expanded.high/64);
@@ -212,11 +220,16 @@ struct PixelWqmSpill {
         const bool vectors = binary && i.source0.kind == K::VectorRegister;
         switch (i.op) {
         case O::VSubF32: case O::VSubrevF32:
-            // A scalar operand must reach the arm unchanged. The ordinary
-            // scalar read still checks its definition and wait state.
-            require((i.op == O::VSubF32 && vectors) ||
-                    (binary && i.source0.kind == K::ScalarRegister && i.source0.reg < 106 &&
-                     !arm.written[i.source0.reg]));
+            if (i.op == O::VSubF32 && vectors) return;
+            require(binary && i.source0.kind == K::ScalarRegister && i.source0.reg < 106);
+            if (!arm.written[i.source0.reg]) return; // unchanged scalar
+            // Only the checked READLANE above can define this low word.
+            // Use it on the waited fallthrough with the current vector
+            // definition. The local join forgets the conditional word.
+            require(i.source0.reg == source && filtered->reload != Reload::before_wait &&
+                    !arm.written[source+1] && pred.masks[source].bit.empty() &&
+                    !pred.literals[source].empty() && i.source1.reg != expanded.high/64);
+            filtered->reload = Reload::consumed;
             return;
         case O::VMulF32: require(vectors); return;
         case O::VMacF32:
