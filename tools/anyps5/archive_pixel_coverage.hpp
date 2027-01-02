@@ -40,7 +40,7 @@ struct PixelCoverage {
     unsigned exact_start{}, immediate_restore{};
     std::string keep;
     bool restored{}, arm_filter{}, scalar_filter{}, second_quad_filter{};
-    bool guarded_compare{}, packed_filter{};
+    bool guarded_compare{}, packed_filter{}, depth_only{};
     unsigned bound_sample_pc{};
 
     // Limit scalar specialization to straight-line setup of an implicit
@@ -174,6 +174,36 @@ struct PixelCoverage {
             end && end->rawWords[0] == 0xbf810000u;
     }
 
+    // Exact entry EXEC is C. The preceding comparison reads its operands
+    // before replacing VCC with R. S_ANDN2 then writes C & ~R to VCC and
+    // sets SCC iff that pair is nonzero. The checked restore installs the
+    // pair immediately before MRTZ.X. On SCC0 disabled_exit exports nothing.
+    static bool terminal_depth(const ShaderRecompiler::RdnaProgram& program,
+                               const ShaderRecompiler::RdnaInstruction& mask,
+                               const ShaderRecompiler::RdnaInstruction& live) {
+        using namespace ShaderRecompiler;
+        using O = RdnaOpcode;
+        using K = RdnaOperandKind;
+        using F = RdnaInstructionFamily;
+        const auto* end = FindInstructionAtProgramCounter(program,live.programCounter+8);
+        if (mask.rawWords[0] != 0x8aea6a7eu || live.op != O::Exp || live.wordCount != 2 ||
+            live.rawWords[0] != 0xf8001881u || live.source0.kind != K::VectorRegister ||
+            live.rawWords[1] != live.source0.reg || !live.unsupportedReason.empty() ||
+            !end || end->rawWords[0] != 0xbf810000u) return false;
+        // No other entry to either tail, helper expansion or EXEC change.
+        // Ordinary lowering checks all prefix operands and memory reads.
+        for (const auto& op : program.instructions) {
+            if (op.programCounter >= mask.programCounter-4) break;
+            if (op.op == O::SInstPrefetch || op.op == O::SWaitcnt || op.op == O::SNop ||
+                op.op == O::SMovB32 || op.family == F::SMEM) continue;
+            if (op.family == F::SOP2 && op.destination.kind != K::ExecLo) continue;
+            if ((op.family == F::VOP1 || op.family == F::VOP2 || op.family == F::VOP3) &&
+                op.destination.kind == K::VectorRegister) continue;
+            return false;
+        }
+        return true;
+    }
+
     // VCC holds the protected pre-WQM coverage C. CMPX writes only EXEC,
     // selecting R from the expanded quad. EXECZ restores C unchanged.
     // Otherwise VCC becomes C & ~R, so SCC0 disables export exactly when
@@ -298,8 +328,10 @@ struct PixelCoverage {
         const bool null_exit = bypass && live && live->op == O::Exp && live->wordCount == 2 &&
             live->rawWords[0] == 0xf8001890u && !live->rawWords[1] && target == i.programCounter+24 &&
             exp && exp->rawWords[0] == live->rawWords[0];
-        // A disabled MRTZ exit is valid only with the matching leading
-        // depth export on the live path, still checked by PixelExports.
+        // Distinguish the exact depth-only tail from leading depth plus
+        // color. Neither form grants permission to bind a depth attachment.
+        depth_only = !empty && !wqm && !pred.guarded() && fresh && target == i.programCounter+24 &&
+            exp->rawWords[0] == 0xf8001880u && live && terminal_depth(program,i,*live);
         const auto* depth = target >= 20 ? at(target-20) : nullptr;
         const bool depth_exit = exp && exp->rawWords[0] == 0xf8001880u && depth &&
             depth->op == O::Exp && depth->rawWords[0] == 0xf8001081u &&
@@ -307,7 +339,8 @@ struct PixelCoverage {
             std::ranges::none_of(program.instructions, [&](const auto& op) {
                 return op.branchTarget > depth->programCounter && op.branchTarget < target;
             });
-        if (!null_exit && !depth_exit && ((exp->rawWords[0] & ~0x470u) != 0xf8001800u || exp->exportTarget >= 8))
+        if (!null_exit && !depth_exit && !depth_only &&
+            ((exp->rawWords[0] & ~0x470u) != 0xf8001800u || exp->exportTarget >= 8))
             return false;
         immediate_restore = immediate ? i.programCounter+8 : 0;
         exact_start = !empty && !wqm && !pred.guarded() ? i.programCounter+12 : 0;

@@ -107,7 +107,7 @@ if(BUILD_TESTING)
   endforeach()
   foreach(component bindings vertex pixel smem memory vertex_scc_word vertex_exec_literal_pair vertex_exec_pair vertex_vcc_indirect
                     buffer_writeback pixel_image_rebind pixel_exec_spill pixel_wqm_spill vertex_xy_select program_rebind relative
-                    pixel_filtered_quad pixel_filtered_binding pixel_packed_coverage pixel_terminal_compare
+                    pixel_filtered_quad pixel_filtered_binding pixel_packed_coverage pixel_terminal_compare pixel_terminal_depth
                     pixel_sample_vote vertex_join_pair
                     pixel_exec_72 pixel_exec_descriptor_96 pixel_exec_early_quad
                     pixel_exec_middle_descriptor pixel_exec_polarity pixel_exec_quad_112
