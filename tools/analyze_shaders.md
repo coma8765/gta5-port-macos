@@ -178,9 +178,18 @@ releases without reading the old color contents.
 Once both submissions retire, the probe retains their occupied ranges.
 It can then check graphics submissions that restore the three user-data
 banks and issue two timestamps and one immediate release. The command
-buffer and all three releases need fresh storage. An intervening submission
-on another queue still reports `unproven_queue_history`. The standalone
-indexed plan remains a separate check.
+buffer and all three releases need fresh storage. An intervening compute
+submission can issue the same three releases without graphics register
+writes. The probe checks its queue sequence, retirement, clock count and
+storage against the reservations from both queues. It keeps the graphics
+registers separate.
+
+The next graphics setup can include a context restore between timestamps.
+The probe checks the table and its owner before the rendering wait.
+Neither a release nor queue retirement proves that the display has finished
+using a flipped surface. Without that evidence, reuse stops at
+`unproven_rendering_wait`. The standalone indexed plan remains a separate
+check.
 
 The number after `reduced` counts parent draws. A result of zero can include
 a checked child draw. A later stop or a complete reduction is evidence of
