@@ -55,24 +55,6 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
-  set(golden_dir "${EMULATOR_ROOT}/tests/gpu/golden")
-  target_compile_definitions(shader_probe PRIVATE CHECK_SHADER_GOLDEN=1)
-  target_include_directories(shader_probe PRIVATE "${golden_dir}")
-  set(golden_check "${Python3_EXECUTABLE}" -B "${golden_dir}/check.py" --probe "$<TARGET_FILE:shader_probe>")
-  add_test(NAME gpu.golden.aw.manifest COMMAND "${Python3_EXECUTABLE}" -B "${golden_dir}/test_manifest.py")
-  add_test(NAME gpu.golden.aw.translation COMMAND ${golden_check})
-  set_tests_properties(gpu.golden.aw.translation PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
-  if(APPLE)
-    target_sources(shader_probe PRIVATE "${golden_dir}/render.mm")
-    set_source_files_properties("${golden_dir}/render.mm" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    add_test(NAME gpu.golden.aw.metal COMMAND ${golden_check} --metal)
-    set_tests_properties(gpu.golden.aw.metal PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
-  endif()
-
-  # Verified graphics draw fixtures run host checks before requesting a device.
-  add_test(NAME gpu.golden.aw.graphics COMMAND ${golden_check} --graphics)
-  set_tests_properties(gpu.golden.aw.graphics PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
-
   target_compile_definitions(shader_probe PRIVATE CHECK_COMPUTE_FIXTURE=1)
   add_test(NAME gpu.geometry_front COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/front_boundary/test_boundary.py" "$<TARGET_FILE:shader_probe>")

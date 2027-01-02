@@ -45,25 +45,3 @@ def contexts(data, resources, rows, args, shader_type, parse_probe, first):
         raise ValueError("Missing pixel draw results")
     parse_probe(output, [s for s, *_ in batch])
     return batch, ("unmatched pixel program at draw word " + missing[0] if missing else "")
-
-
-def golden_draw(probe, data, word, wave, primitive, pixel, entries, *, metal):
-    """Run one immutable, generated PS5S draw. Only a missing device returns None."""
-    if not data or wave not in (32, 64) or not 0 <= word < 65536:
-        raise ValueError("context: absent or invalid draw")
-    if any(not re.fullmatch("[0-9a-f]{64}", key) for key in (primitive, pixel)):
-        raise ValueError("context: invalid stage digest")
-    if len(entries) != 2 or any(not 0 < entry < 1 << 48 or entry % 256 for entry in entries):
-        raise ValueError("context: invalid entry pair")
-    command = [probe, "--metal" if metal else "--no-metal", "--golden-draw",
-               str(word), str(wave), primitive, pixel, *map(str, entries)]
-    result = subprocess.run(command, input=data, capture_output=True, timeout=30)
-    if result.returncode:
-        raise ValueError(result.stderr.decode(errors="replace").strip() or "draw probe failed")
-    if not metal and result.stdout == b"verified\n":
-        return True
-    if metal and result.stdout == b"unavailable\n":
-        return None
-    if metal and re.fullmatch(b"[0-9a-f]{32}\n", result.stdout):
-        return bytes.fromhex(result.stdout.decode())
-    raise ValueError("invalid draw probe result")

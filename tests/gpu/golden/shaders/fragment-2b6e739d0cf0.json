@@ -1,0 +1,11 @@
+{
+  "stage": "fragment",
+  "rdna": "2b6e739d0cf0f7415d119937123975c838fefb82f49a8ca263185e9bf126efbe",
+  "variants": {
+    "base": {
+      "spirv": "342b9afddbd2c7af826e242ccbe846735fc0b9321c2464081dee700ca3773ba3",
+      "msl": "3cd5bd044dc1edc4b8abbb7b8d1ab1138ba7f8c4f2039b5f67db8a3b893cce2b",
+      "bindings": "6bad07da174c51a570e9b0002ac61bb263522d7e7aabebba99be3c2285d2c7c1"
+    }
+  }
+}

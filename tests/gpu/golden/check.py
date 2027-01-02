@@ -1,181 +1,163 @@
-"""Compare every embedded shader in a local Animal Well 01.000.011 image."""
+"""Verify captured RDNA → SPIR-V → MSL → Metal programs and their ordered output."""
+
 import argparse
-from collections import Counter
-import csv
-import hashlib
+import json
 import os
 from pathlib import Path
-import re
+import shutil
 import subprocess
 import sys
 import tempfile
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[2] / "tools"))
-import analyze_shaders as analyzer
-
-COLUMNS = ("stage", "sha256", "records", "instructions", "ir32", "ir64",
-           "msl", "bindings", "rgba8", "rejection")
-STAGES = {"pixel": 59, "primitive": 2, "compute": 41}
-# Pin the input set separately from translator output, including duplicate registrations.
-INVENTORY = "a235dc1fe10f14eeaa244a295f751b57a005fe15476c58cf4bddfbaa7544653b"
+from cases import STAGES, Variant, load_cases, select
+from export_shader_projection import LiveExporter, PROOF
+from frame_manifest import capture_segments, require, sha
 
 
-def inventory(rows):
-    entries = sorted(f"{stage} {digest} {refs}\n" for stage, digest, refs in rows)
-    if hashlib.sha256("".join(entries).encode()).hexdigest() != INVENTORY:
-        raise ValueError("wrong AW inventory: expected 108 records from 01.000.011")
+def stage_inputs(source, dest, inputs):
+    # Ignore any retained export, pack, proof, cache or readback in the capture tree.
+    dest.mkdir(parents=True)
+    for name, expected in inputs.items():
+        data = (source / name).read_bytes()
+        require(sha(data) == expected, f"{dest.name} {name} input mismatch")
+        (dest / name).write_bytes(data)
+    if "registration.json" in inputs:
+        require((source / "ready").read_bytes() == b"1\n", f"{dest.name} incomplete request")
+        (dest / "ready").write_bytes(b"1\n")
 
 
-def validate(rows):
-    if Counter(r["stage"] for r in rows) != STAGES:
-        raise ValueError(f"expected unique shader counts {STAGES}")
-    inventory((r["stage"], r["sha256"], r["records"]) for r in rows)
+def check_draws(pack, rdna, case):
+    require(pack["draw_count"] == pack["translated_pairs"] == len(pack["draws"]) ==
+            case.draws, "missing or untranslated draws")
+    stream, seen = [], set()
+    for ordinal, draw in enumerate(pack["draws"], start=1):
+        require(draw["ordinal"] == ordinal and draw["status"] == "translated",
+                f"draw {ordinal} out of order or untranslated")
+        row = [draw["packet_word_offset"], draw["first_vertex"], draw["vertex_count"]]
+        for stage in STAGES:
+            item = draw[stage]
+            label = f"draw {ordinal} {stage}"
+            require(item["status"] == "translated" and item["guest_entry"] in rdna,
+                    f"{label} missing translation or RDNA")
+            variant = Variant(stage, rdna[item["guest_entry"]], item["module_sha256"],
+                              item.get("translated_spirv_sha256", ""), item["msl_sha256"],
+                              item["abi_sha256"])
+            if variant not in case.variants:
+                for n, field in enumerate(Variant._fields, start=1):
+                    if not any(key[:n] == variant[:n] for key in case.variants):
+                        raise ValueError(f"{label} {variant.shader} {field} mismatch ({variant[n - 1]})")
+            seen.add(variant)
+            row.extend((*variant, item["reflection_sha256"]))
+        stream.append(row)
+    require(seen == case.variants, "missing stage variants")
+    require(sha(json.dumps(stream, separators=(",", ":")).encode("ascii")) == case.order,
+            "draw context, reflection or order mismatch")
+    return {row[0] for row in stream}
+
+
+def check_targets(directory, resources, targets, packets):
     seen = set()
-    for r in rows:
-        key = r["stage"], r["sha256"]
-        if key in seen or None in r or None in r.values() or int(r["instructions"]) < 1:
-            raise ValueError(f"duplicate or malformed row for {key}")
+    for i, record in enumerate(resources):
+        if record["writer"] != "draw":
+            continue
+        packet = record["writer_packet_word_offset"]
+        key = str(packet)
+        require(key not in seen and key in targets and packet in packets,
+                f"unexpected or repeated draw writer {packet}")
+        require(record["file"] == f"resource-{i}.bin", "wrong readback file")
+        data = (directory / record["file"]).read_bytes()
+        require(len(data) == record["bytes"] and sha(data) == record["sha256"] == targets[key],
+                f"draw writer {packet} readback mismatch")
         seen.add(key)
-        for field in ("sha256", "ir32", "ir64"):
-            if not re.fullmatch("[0-9a-f]{64}", r[field]):
-                raise ValueError(f"{key}: invalid {field}")
-        if r["stage"] == "compute" or r["rejection"]:
-            if any(r[f] for f in ("msl", "bindings", "rgba8")) or (r["stage"] == "compute" and r["rejection"]):
-                raise ValueError(f"{key}: conflicting expectations")
-        elif not (re.fullmatch("[0-9a-f]{64}", r["msl"]) and
-                  re.fullmatch("[0-9a-f]{64}", r["bindings"]) and
-                  re.fullmatch("[0-9a-f]{32}", r["rgba8"])):
-            raise ValueError(f"{key}: expected source and binding hashes and four RGBA pixels")
+    require(seen == targets.keys(), f"missing draw readbacks {sorted(targets.keys() - seen)}")
 
 
-def read_manifest(path):
-    with path.open(newline="") as stream:
-        reader = csv.DictReader(stream)
-        if reader.fieldnames != list(COLUMNS):
-            raise ValueError("unexpected golden header")
-        rows = list(reader)
-    validate(rows)
-    return rows
+def replay(renderer, frame, case, packets):
+    directory = frame / "completion"
+    manifest = frame / "export/frame.json"
+    command = [renderer, "--submission", frame / "frame.ps5s", "--ordered-frame", manifest,
+               "--registration", frame / "registration.json", "--metal-pack", frame / "pack/pack.json",
+               "--completion-dir", directory]
+    if (frame / PROOF).exists():
+        command.extend(("--storage-proof", frame / PROOF))
+    result = subprocess.run(command, stdout=subprocess.PIPE, timeout=60)
+    if result.returncode == 77:
+        print("SKIP Metal device unavailable")
+        sys.exit(77)
+    result.check_returncode()
+    receipt = json.loads((directory / "completion.json").read_bytes())
+    require(receipt["status"] == "gpu_completed" and receipt["sequence"] == int(frame.name) and
+            receipt["capture_sha256"] == case.inputs["frame.ps5s"] and
+            receipt["registration_sha256"] == case.inputs["registration.json"] and
+            receipt["manifest_sha256"] == sha(manifest.read_bytes()), "wrong GPU completion")
+    check_rgba(receipt["flip"], result.stdout, case.readback)
+    check_targets(directory, receipt["resources"], case.readback["targets"], packets)
 
 
-def measure(s, metal):
-    for phase in ("decode", "ir32", "ir64"):
-        if s.checks[phase] != "ok":
-            raise ValueError(f"{s.id} {phase} failed: {s.errors}")
-    values = s.values
-    row = dict(stage=s.stage, sha256=s.digest, records=str(s.refs), instructions=values["decode"],
-               ir32=values["ir32"], ir64=values["ir64"], msl="", bindings="", rgba8="", rejection="")
-    if s.stage == "compute":
-        if s.checks["direct_msl"] != "not_applicable" or s.checks["metal"] != "not_applicable":
-            raise ValueError(f"{s.id}: unexpected compute backend status")
-    elif s.checks["direct_msl"] == "failed":
-        # A known rejection is an exact regression boundary, never a successful draw.
-        error, = s.errors
-        row["rejection"] = f"{error[5]} {error[-1]}".strip()
-    elif s.checks["direct_msl"] == "ok":
-        row["msl"], row["bindings"] = values["direct_msl"].split()
-        if metal and s.checks["metal"] == "ok":
-            row["rgba8"] = values["metal"]
-        elif metal and s.checks["metal"] != "unavailable":
-            raise ValueError(f"{s.id}: Metal {s.checks['metal']} {s.errors}")
-    else:
-        raise ValueError(f"{s.id}: missing direct translation result")
-    return row
+def check_rgba(flip, data, expected):
+    width, height = expected["width"], expected["height"]
+    require((flip["width"], flip["height"], flip["row_bytes"]) == (width, height, width * 4)
+            and len(data) == width * height * 4 and sha(data) == expected["rgba"],
+            "final RGBA readback mismatch")
 
 
-def compare(expected, actual, metal):
-    lookup = {(r["stage"], r["sha256"]): r for r in expected}
-    differences = []
-    for row in actual:
-        key = row["stage"], row["sha256"]
-        ref = lookup.pop(key)
-        for field in COLUMNS:
-            if field == "rgba8" and not metal:
-                continue
-            got, want = row[field], ref[field]
-            if got == want:
-                continue
-            prefix = f"{key[0]} {key[1][:12]} {field}"
-            if field == "rgba8" and len(got) == len(want) == 32:
-                pairs = zip(bytes.fromhex(got), bytes.fromhex(want))
-                i, (a, b) = next((i, pair) for i, pair in enumerate(pairs) if pair[0] != pair[1])
-                differences.append(f"{prefix} ({i // 4 % 2},{i // 8}) {'RGBA'[i % 4]} expected {b}, got {a}")
-            else:
-                differences.append(f"{prefix} expected {want!r}, got {got!r}")
-    if lookup or differences:
-        raise ValueError(f"{len(lookup)} missing shaders, {len(differences)} mismatches\n" +
-                         "\n".join(differences[:15]))
+def new_exporter(root, tools):
+    work, scratch = root / "exporter", root / "scratch"
+    work.mkdir()
+    scratch.mkdir()
+    # Share only executables. The live exporter starts with an empty artifact cache.
+    names = ["compiler-x86-build", "metal-build", "spirv-tools-build"]
+    if not os.environ.get("METAL_BIN_DIR"):
+        names.append("apple-toolchain")
+    for name in names:
+        (work / name).symlink_to((tools / name).resolve(strict=True), target_is_directory=True)
+    return LiveExporter(work, scratch)
+
+
+def run_case(compiler, source, case, renderer):
+    parent = compiler.work.parent
+    frame = (parent / "projected" if case.projected else parent) / str(case.sequence)
+    print(f"Capture {case.key}, sequence {case.sequence}", flush=True)
+    stage_inputs(case.source(source), frame, case.inputs)
+    compiler.build(frame, projected=case.projected)
+    pack = json.loads((frame / "pack/pack.json").read_bytes())
+    require(pack["sequence"] == case.sequence and
+            pack["capture_sha256"] == case.inputs["frame.ps5s"], "wrong Metal pack")
+    _, segments = capture_segments((frame / "frame.ps5s").read_bytes())
+    rdna = {entry: sha(data) for entry, data in segments[3:]}
+    require(len(rdna) == len(segments) - 3, "ambiguous capture address")
+    packets = check_draws(pack, rdna, case)
+    print(f"{case.draws} draw pairs compiled and linked", flush=True)
+    if not case.projected:
+        replay(renderer, frame, case, packets)
+        print(f"Metal matched final RGBA and {len(case.readback['targets'])} draw readbacks")
+    # Release only the temporary request. Other captures can reuse this sequence.
+    shutil.rmtree(frame)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--probe", type=Path, required=True)
-    parser.add_argument("--image", type=Path, default=os.environ.get("AW") or None)
-    parser.add_argument("--manifest", type=Path, default=HERE / "aw.csv")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--graphics", action="store_true", help="check verified offscreen draws")
-    mode.add_argument("--metal", action="store_true")
-    mode.add_argument("--candidate", type=Path, help="write a new review CSV after complete Metal execution")
+    parser.add_argument("--tools", type=Path, required=True)
+    parser.add_argument("--captures", type=Path, default=os.environ.get("SHADER_CAPTURES") or None)
+    parser.add_argument("--shader", help="Only run complete requests using this shader file stem")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--projected", action="store_true")
+    mode.add_argument("--renderer", type=Path)
     args = parser.parse_args()
-    if not args.candidate:
-        expected = read_manifest(args.manifest)
-    if not args.image:
-        if args.candidate:
-            raise ValueError("--candidate requires AW or --image")
-        print("Set AW to the local 01.000.011 image or eboot.bin to run the AW goldens")
+    cases = select(load_cases(), args.projected, args.shader)
+    if args.captures is None:
+        print("SKIP set SHADER_CAPTURES to the private shader request directory")
         return 77
-    if not args.image.is_file() or (args.image.name != "eboot.bin" and args.image.suffix.lower() != ".ffpfsc"):
-        raise ValueError("AW must name an existing .ffpfsc file or eboot.bin")
-    metal = args.metal or bool(args.candidate)
-    with tempfile.TemporaryDirectory() as folder:
-        # Reuse the analyzer's deduplication, native executable reader and phase validation.
-        options = argparse.Namespace(inputs=[args.image], stage=None, inventory_only=False,
-                                     probe=args.probe, timeout=30)
-        shaders, sources, _ = analyzer.discover(options, Path(folder), {})
-        if len(sources) != 1 or sources[0][3] != "ok":
-            raise ValueError("embedded shader extraction failed")
-        inventory((s.stage, s.digest, s.refs) for s in shaders)
-        if args.graphics:
-            import graphics
-            programs = {(s.stage, s.digest): s.path.read_bytes() for s in shaders if s.stage != "compute"}
-            return graphics.verify(args.probe, programs)
-
-        def run(device):
-            command = [args.probe, "--metal" if device else "--no-metal", "--golden"]
-            output = subprocess.check_output(command + [s.path for s in shaders], text=True, timeout=90)
-            analyzer.parse_probe(output, shaders)
-            return [measure(s, device) for s in shaders]
-
-        # Check the interface before binding the fixed inputs to a changed program.
-        if args.metal:
-            compare(expected, run(False), False)
-        actual = run(metal)
-
-    draws = sum(bool(r["rgba8"]) for r in actual)
-    accepted = sum(bool(r["msl"]) for r in actual)
-    if metal and draws != accepted:
-        if draws or args.candidate:
-            raise ValueError(f"incomplete Metal results: {draws} of {accepted}")
-        compare(expected, actual, False)
-        print("Metal unavailable, translation checked but execution skipped")
-        return 77
-    if args.candidate:
-        validate(actual)
-        with args.candidate.open("x", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=COLUMNS, lineterminator="\n")
-            writer.writeheader()
-            writer.writerows(sorted(actual, key=lambda r: (r["stage"], r["sha256"])))
-    else:
-        compare(expected, actual, metal)
-    rejected = sum(bool(r["rejection"]) for r in actual)
-    print(f"{len(actual)} shaders checked at both wave widths, {accepted} direct translations, "
-          f"{rejected} direct rejections, {STAGES['compute']} compute IR only, {draws} Metal draws")
+    with tempfile.TemporaryDirectory(prefix="shader-golden-") as tmp:
+        compiler = new_exporter(Path(tmp).resolve(), args.tools)
+        for case in cases:
+            run_case(compiler, args.captures, case, args.renderer)
     return 0
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     try:
         sys.exit(main())
-    except (KeyError, ValueError, OSError, csv.Error, subprocess.SubprocessError) as error:
-        sys.exit(f"AW goldens: {error}")
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        sys.exit(f"Shader golden failed: {exc}")

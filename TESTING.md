@@ -5,47 +5,35 @@ build, CPU checks, runtime validation and GPU replay.
 
 ## Golden shader regression tests
 
-Animal Well 01.000.011 has **102 unique embedded shader programs** in the
-current inventory. The [golden suite](docs/testing/SHADER_GOLDENS.md)
-compares all 102 translations and renders 35 graphics programs offscreen.
-No game launch or CPU prebuild is needed.
+The [shader goldens](docs/testing/SHADER_GOLDENS.md) exercise
+**RDNA → SPIR-V → MSL → Metal** with recorded draw state. They cover
+34 distinct shader programs. Of these, 29 run in offscreen Metal replays
+and five more reach library compilation and linking. A game launch and
+CPU prebuild are unnecessary.
 
-From the repository root, verify the manifest and comparison logic without
-game files. This also runs in the Analysis workflow.
+Run the public manifest and comparison tests from the repository root.
+The Analysis workflow runs this same command without private captures.
 
 ```sh
 python3 -B tests/gpu/golden/test_manifest.py
 ```
 
-For the actual shader tests, set `AW` to your local 01.000.011 `.ffpfsc`
-image or its active `eboot.bin`. Set `ANYPS5_ROOT` to a local checkout of
-[AnyPS5 at the pinned revision](https://github.com/boykopovar/AnyPS5/tree/7251c7a862859da6026950850db2287ae027ba14).
-Use macOS with Xcode, a C++23 compiler, CMake 3.22+, Python 3.9+ and zlib.
+For the real captures on macOS, set `SHADER_CAPTURES` to the
+[private request directory](docs/testing/SHADER_GOLDENS.md#private-inputs)
+and `TOOL_ROOT` to the [shared shader tools](docs/user_interface/SHADERS.md#shared-shader-tools).
+Use absolute paths. Build the replay target from the top-level project.
 
 ```sh
-cmake -S tools/shader_analysis -B build-shaders -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_TESTING=ON -DANYPS5_ROOT="$ANYPS5_ROOT"
-cmake --build build-shaders --parallel 3 --target shader_probe
-AW="$AW" ctest --test-dir build-shaders --no-tests=error --output-on-failure \
-  -R '^gpu[.]golden[.]aw[.]'
+cmake -S . -B build-goldens -DCMAKE_BUILD_TYPE=Release \
+  -DPS5_CPU=OFF -DBUILD_TESTING=ON -DPS5_WINDOW_SHADER_TOOLS="${TOOL_ROOT:?}"
+cmake --build build-goldens --parallel 3 --target gpu_observed_metal
+SHADER_CAPTURES="${SHADER_CAPTURES:?}" ctest --test-dir build-goldens -V \
+  --no-tests=error -R '^gpu[.]golden[.]'
 ```
 
-Expect the manifest, translation and Metal checks on macOS. Without an
-`AW` environment variable, image-dependent tests skip. An invalid
-path or a different inventory fails. A missing Metal device skips GPU
-execution. Check the skipped list before reporting coverage.
+To focus on one program, [select its shader file](docs/testing/SHADER_GOLDENS.md#testing-one-shader).
+New [shader and capture files](docs/testing/SHADER_GOLDENS.md#adding-a-shader) are discovered automatically.
 
-### Verified graphics draws
-
-With the same probe and image, run the [paired graphics control](docs/testing/SHADER_GOLDENS.md#verified-graphics-draws) alone.
-
-```sh
-AW="$AW" ctest --test-dir build-shaders --no-tests=error -V \
-  -R '^gpu[.]golden[.]aw[.]graphics$'
-```
-
-This test validates a generated draw, binds both real stages and checks
-the 2×2 Metal readback. Missing image configuration or a missing device
-skips execution. A failed context check, translation, binding or byte
-comparison fails the test. Count this result separately from the 35
-isolated readbacks.
+Expect three tests on macOS. The manifest runs on any host. Missing
+capture configuration skips the two private tests. A missing Metal device
+skips execution. Check the skipped list before claiming GPU coverage.

@@ -1,135 +1,113 @@
-# Animal Well shader goldens
+# Shader goldens
 
-Use the [focused commands](../../TESTING.md#golden-shader-regression-tests)
-after changing the RDNA decoder, IR translator, descriptor mapping or
-Metal output. The tests use the standalone
-[shader analyzer](../../tools/analyze_shaders.md) and run without starting
-the emulator.
+The [runner](../../tests/gpu/golden/check.py) rebuilds captured shader
+requests through **RDNA → SPIR-V → MSL → Metal** using the
+[live exporter](../../tools/anyps5/export_shader_projection.py).
+Full captures also run through [ordered Metal replay](../../experiments/gpu/observed_probe.cpp).
+See [TESTING.md](../../TESTING.md#golden-shader-regression-tests) for build commands.
 
-## What is covered
+## One file per program
 
-The [manifest](../../tests/gpu/golden/aw.csv) contains one row for each
-distinct program found in the active executable of Animal Well 01.000.011.
-The [runner](../../tests/gpu/golden/check.py) reads the local game through
-the existing content reader. It identifies allocations by stage and full
-SHA-256 digest. The 108 registrations include six duplicates. Identity
-and registration counts must match before translation starts.
+The [loader](../../tests/gpu/golden/cases.py) discovers two sets of JSON
+files. Each capture references its shaders. Multiple captures can share a
+shader without modifying it.
 
-| Stage | Wave32 and wave64 IR | Direct Metal and readback | Exact direct rejections |
-| --- | ---: | ---: | ---: |
-| Pixel | 59 | 34 | 25 |
-| Primitive | 2 | 1 | 1 |
-| Compute | 41 | — | — |
-| **Total** | **102** | **35** | **26** |
+- [shaders/](../../tests/gpu/golden/shaders) contains one file per stage
+  and RDNA program. The filename is `<stage>-<first 12 hex digits of the RDNA SHA-256>.json`.
+  Each file pins the full RDNA digest and the SPIR-V, optional lowered
+  SPIR-V, MSL and binding ABI digests for each translation variant.
+  See the [fragment example](../../tests/gpu/golden/shaders/fragment-00950ab3fc25.json)
+  and [vertex example with three variants](../../tests/gpu/golden/shaders/vertex-1717ddd01785.json).
+- [frames/](../../tests/gpu/golden/frames) contains one file per request,
+  named with the first 12 hex digits of the `frame.ps5s` SHA-256.
+  A frame identifies each variant by `<shader filename without .json>/<variant name>`.
+  A [projected request](../../tests/gpu/golden/frames/a0d6fa1cba98.json)
+  contains the sequence, input digest, draw count, order digest and variant
+  references. A [full request](../../tests/gpu/golden/frames/dff29c6f4ad9.json)
+  adds registration and resource digests, image dimensions, a final RGBA
+  digest and draw-written resource digests keyed by writer packet offset.
 
-The inventory covers recognized embedded programs in this executable.
-Runtime-generated shaders and other versions can differ. The offline
-translator has no direct compute backend. The 41 compute rows verify IR
-generation only. No compute dispatch or output buffer is verified.
+Only full digests are used for byte comparisons. The loader rejects duplicate
+variants, missing references, unused variants and incomplete stage pairs.
+The tests discover new files without a separate registration list.
 
-## Read the three results
+## Private inputs
 
-- **`gpu.golden.aw.manifest`** runs without game files. It checks the
-  complete inventory, the manifest schema and coverage counts. It
-  independently derives expected colors for eight controls, including a
-  volume sample, signed and unsigned exports, a masked write and vertex
-  interpolation. It also checks that changing one expected result fails.
-- **`gpu.golden.aw.translation`** decodes the actual local programs,
-  checks instruction counts and compares SHA-256 digests of the pinned
-  frontend's `ProgramToString` output at both wave widths. The frontend uses
-  the analyzer's default stage inputs. A successful direct translation
-  also checks the Metal source digest and a
-  [separate digest of the bindings](../../tests/gpu/golden/golden.hpp).
-  This catches changed descriptor roots even when the source is identical.
-  For a rejected graphics program, the first rejection must match exactly.
-  A different rejection or newly successful translation requires review.
-- **`gpu.golden.aw.metal`** repeats translation and compiles the fresh
-  output on a Metal device. The [renderer](../../tests/gpu/golden/render.mm)
-  draws each accepted program into a 2×2 target and compares all 16 readback
-  bytes in row order. Pixel stages receive a covering triangle, fixed scalar
-  data and distinct texture bytes. The primitive stage receives vertex
-  buffers and a fragment function that records the interpolated attributes.
-  A mismatch reports the shader digest prefix, pixel, channel and values.
+Set `SHADER_CAPTURES` to an absolute directory outside Git. Store each
+request in a subdirectory named after the frame file without `.json`.
+The runner also accepts an original request tree with full requests in
+`<sequence>/` and projections in `projected/<sequence>/`. The digest directory
+takes precedence, so independent captures can reuse the same sequence.
 
-The output bytes are regression references for these controlled inputs.
-A matching row does not verify the original game's draw state or confirm
-correct presentation. See [GPU replay](GPU_REPLAY.md) and
-[Metal diagnostics](METAL.md) for those checks. A known rejection records
-where translation stopped. It cannot establish rendering support.
+Every request needs `frame.ps5s`. Full requests also need `registration.json`,
+the original `ready` marker containing `1` and a newline, and all
+`linear-sampled-*.rgba` files listed by the frame. The executable alone
+lacks the draw state and resource contents. Changed or missing inputs in a
+configured directory fail the test.
 
-## Review a change
+Use the [shared shader tools layout](../user_interface/SHADERS.md#shared-shader-tools).
+Rebuild `compiler-x86-build/first_draw` and `metal-build/translate_stage`
+from the checkout under test when changing the compiler. Follow the
+[pinned AnyPS5](../../tools/anyps5/README.md) and
+[SPIRV-Cross](../../tools/anyps5/metal/compile-modules.md) setup guides.
+Install the SPIR-V tools and Apple Metal toolchain. If the Metal tools are
+installed elsewhere, export `METAL_BIN_DIR` with their absolute directory.
 
-For detailed output, run the focused tests with `ctest -V`. Locate the
-reported digest prefix in `aw.csv`. Check the first affected stage and
-review the changed operations before updating a reference. A change in
-formatting alone can affect an IR or source digest. For a newly accepted
-program, verify the input layout and the resulting pixels on a Mac.
+## Testing one shader
 
-To produce a separate candidate for review, first rebuild the probe with
-testing enabled. From the repository root, choose a **new** file in the
-ignored build directory.
+Pass the shader filename without `.json` to `--shader`. The filter runs
+every matching capture in the selected mode and keeps **all** its draws,
+bindings and readbacks. A filter with no matching captures fails.
 
 ```sh
-python3 -B tests/gpu/golden/check.py --probe build-shaders/shader_probe \
-  --image "$AW" --candidate build-shaders/aw-candidate.csv
-diff -u tests/gpu/golden/aw.csv build-shaders/aw-candidate.csv
+export SHADER_CAPTURES
+python3 -B tests/gpu/golden/check.py --tools "$TOOL_ROOT" \
+  --shader fragment-268cb6dd8d39 --projected
+python3 -B tests/gpu/golden/check.py --tools "$TOOL_ROOT" \
+  --shader fragment-00950ab3fc25 \
+  --renderer build-goldens/experiments/gpu/gpu_observed_metal
 ```
 
-The candidate command requires Metal for every direct success and refuses
-to overwrite an existing file. Normal tests never rewrite the baseline.
-Review each changed row and update the coverage counts and independent
-controls when the supported set changes. Rerun all three checks with the
-same image. Keep game binaries, translated source, private captures and
-logs outside Git. Only the manifest and test code belong in the repository.
+## Adding a shader
 
-## Verified graphics draws
+1. Establish a reference with a known-good compiler and a recorded request.
+   Reuse the existing program file if its stage and RDNA digest match.
+   Put additional translation variants in that file. A variant name is a
+   stable label within its program, such as `base` or `lowered-8ddb2ef69287`.
+2. Add the frame file with the exact input digests and variant references.
+   The order digest is SHA-256 over compact JSON in draw order. Each row
+   contains the packet word offset, first vertex and vertex count, followed
+   by the vertex and fragment [variant fields](../../tests/gpu/golden/cases.py)
+   and each stage's reflection digest. Use an empty string for absent lowered
+   SPIR-V in the order digest. The shader file omits that field.
+3. For full submissions, verify the GPU completion, hash the final RGBA bytes
+   and record every draw-written resource by its last writer. Exclude fill-only
+   resources. Keep the underlying inputs, compiled products and readbacks private.
+4. Run the public manifest tests, the focused check above and the
+   [complete suite](../../TESTING.md#golden-shader-regression-tests).
+   Review the first changed compiler stage and downstream outputs before
+   accepting reference changes. The tests never update expected results.
 
-After the [standalone build](../../TESTING.md#golden-shader-regression-tests), run
+## What the checks prove
 
-```sh
-AW="$AW" ctest --test-dir build-shaders --no-tests=error -V \
-  -R '^gpu[.]golden[.]aw[.]graphics$'
-```
+| CTest name | Current verified coverage |
+| --- | --- |
+| `gpu.golden.manifest` | File discovery, input isolation and rejection of invalid references, changed stages, draw order and readback bytes |
+| `gpu.golden.translation` | 16 projected draw pairs compiled and linked across two requests, with no GPU execution |
+| `gpu.golden.metal` | 284 ordered draws executed across three full submissions, three RGBA buffers and 60 draw-written resources compared |
 
-The [fixture](../../tests/gpu/golden/graphics.py) pairs the accepted
-primitive and constant pixel programs from the local image. Its register
-writes, relocated headers, descriptors and data are generated in memory.
-This establishes a controlled draw. It makes no claim about a matching
-game submission, presentation or additional isolated shader coverage.
+Each private test starts with an empty artifact cache. It copies only pinned
+inputs and the ready marker. The exporter rebuilds SPIR-V, translates through
+SPIRV-Cross, compiles and links Metal libraries and regenerates any storage
+proof. Only work produced in the same invocation can be reused.
 
-The [loader](../../tools/shader_analysis/pixel_draws.hpp) admits a single
-zero-based triangle after direct register writes. It checks the draw word,
-both complete program digests and entries, and the pixel wave width.
-The [host pass](../../tests/gpu/golden/draw.hpp) translates the primitive,
-links its varying masks to the pixel request and resolves scalar, indexed
-and sampled ranges against the same snapshots. The Metal pass repeats
-validation before encoding. The target is a private 2×2 RGBA8 texture.
-Four pixel centers lie inside the triangle. The red, green and alpha
-inputs are 1/4, 1/2 and 1/8. Blue retains the clear value because the
-target mask disables it. Rounding to UNORM8 gives (64, 128, 255, 32)
-at each center.
+Replay checks the GPU receipt against the input capture, registration and
+fresh frame manifest. It hashes the returned bytes independently. The three
+initial final images are opaque black, so the suite also checks textures
+with varying pixels. These are offscreen checks with no presentation or
+gameplay verification.
 
-A missing image setting skips the case. Missing or conflicting context,
-translation rejection, binding failure and Metal errors fail separately.
-A missing device skips after host validation. A mismatch identifies the
-pixel and channel. The test changes the binding, stage association,
-entry, width, draw word and one expected byte independently. A separate
-primitive control requires the POS1 translation rejection at byte 100
-when the consumer is unverified.
-
-### Adding a graphics case
-
-Add a factory beside `masked_constant(programs)` and include its result
-in `expectations` in `verify`. Look up both allocations by stage and full
-manifest digest. Supply a frozen `DrawCase` with a unique fixture name,
-both digests, draw word, pixel width, PS5S bytes, 16 independently derived
-expected bytes, the primitive and pixel entry pair, and the stage under
-test (default `pixel`). Identical keys must agree on the full case.
-Coverage counts distinct stage and digest pairs across fixtures.
-
-Use `case.run(probe, False)` for host validation and `case.run(probe, True)`
-for synchronous readback. Preserve the original evidence for cases that
-depend on a recorded draw. A width-only observation cannot establish
-resource ownership. Extend the validator and renderer for other packet
-shapes or targets before claiming coverage. Keep captures, binaries and
-generated submissions local.
+The initial references used retained output from a separate run and a replay
+of its saved libraries at `7d6389bf`. Fresh compilation reproduced all
+36 variants of 34 distinct programs. Of those programs, 29 were exercised
+in full Metal replays and five more reached library linking.
