@@ -2,6 +2,8 @@
 #include "../../experiments/gpu/capture_stream.hpp"
 #include "../../experiments/gpu/offline_sync.hpp"
 #include "../../experiments/gpu/offline_depth.hpp"
+#include "../../experiments/live/scoped_graphics_user.hpp"
+#include "runtime/agc_release.hpp"
 #include "history_indexed.hpp"
 #include <charconv>
 #include <fstream>
@@ -255,8 +257,8 @@ inline void check_flip_events(const DisplayPrefix& display, std::span<const Pack
     }
 }
 
-// One retired depth/volume submission, immediately before the requested
-// graphics submission. A suspension consumes a serial, not a submission.
+// One retired depth/volume submission, immediately before the indexed
+// submission. A suspension consumes a serial, not a submission.
 // Keep whole extents, including stores with no snapshot of their destination.
 struct MixedPrefix {
     std::vector<BufferRange> reserved;
@@ -267,9 +269,21 @@ struct MixedPrefix {
         // All scratch writes are inside the protected parent. The wait proof
         // supplied the preceding stores and labels, the flip the final two.
         reserved.push_back({capture.commands.address, capture.commands.words.size()*sizeof(Word)});
+        const auto programs = IndexedDrawProof::declarations(capture);
         for (auto range : reserved) {
+            require(IndexedDrawProof::outside_programs(programs, range), "conflicting_mixed_history");
             display.check_slots(range, flip.offset);
             display.check_fresh(range.address, range.bytes, flip.offset);
+        }
+        // A declaration may extend beyond the available snapshot. Only
+        // exact immutable owners can be compared byte for byte below.
+        for (auto range : programs) {
+            check_resource_range(range.address, range.bytes);
+            display.check_slots(range, flip.offset);
+            display.check_fresh(range.address, range.bytes, flip.offset);
+            const auto it = std::ranges::find(capture.resources, range.address, &Resource::address);
+            if (it == capture.resources.end() || it->bytes.size() != range.bytes)
+                reserved.push_back(range);
         }
         // No other registered slot may double as a table or shader input.
         // Retirement of the queue entry says nothing about scan-out.
@@ -283,7 +297,7 @@ struct MixedPrefix {
     }
 
     void check_inputs(const DisplayPrefix& display, const WordBuffer& commands,
-                      std::span<const Snapshot> memory) const {
+                      std::span<const Snapshot> memory, std::span<const BufferRange> programs) const {
         require(display.continuous && display.registration, "stale_display_registration");
         // extend() bounded every range to the 48-bit guest address space.
         auto fresh = [&](Address address, size_t bytes, std::span<const uint8_t> shared = {}) {
@@ -300,7 +314,17 @@ struct MixedPrefix {
         const size_t size = commands.words.size()*sizeof(Word);
         fresh(commands.address, size);
         display.check_slots({commands.address, size}, 0);
+        require(IndexedDrawProof::outside_programs(programs, {commands.address, size}), "unproven_setup_owner");
         for (const auto& r : memory) fresh(r.address, r.data.size(), r.data);
+        // No bytes are available to prove sharing for a declaration
+        // without an exact snapshot. Check its full extent separately.
+        for (auto range : programs) {
+            const auto it = std::ranges::find(memory, range.address, &Snapshot::address);
+            if (it != memory.end() && it->data.size() == range.bytes) continue;
+            check_resource_range(range.address, range.bytes);
+            display.check_slots(range, 0);
+            fresh(range.address, range.bytes);
+        }
     }
 };
 
@@ -312,8 +336,11 @@ struct AdjacentSetup {
     std::span<const Word> words;
     std::span<const Snapshot> memory;
     std::span<const Packet> packets;
+    std::vector<BufferRange> programs;
     IndexedDrawProof::Owners owners{};
     std::optional<size_t> wait_index{};
+    std::optional<size_t> call{};
+    std::optional<FlipRequest> flipped{};
     std::map<Address, Word> reusable{};
     Address mask{};
     size_t draws{};
@@ -324,7 +351,8 @@ struct AdjacentSetup {
         const Address base = table ? p.address : w[2] | (Address(w[3]) << 32);
         const size_t bytes = table ? p.pairs.size()*sizeof(Word) : 8;
         const auto it = std::ranges::find(memory, base, &Snapshot::address);
-        if (!base || it == memory.end() || it->data.size() != bytes)
+        if (!base || it == memory.end() || it->data.size() != bytes ||
+            !IndexedDrawProof::outside_programs(programs, {base, bytes}))
             throw Error{"unproven_setup_owner", p.offset};
         if (!owners.emplace(base, IndexedDrawProof::Owner::exclusive).second) {
             // A second setup can reread the same immutable table in the
@@ -371,7 +399,7 @@ struct AdjacentSetup {
         const auto prefix = packets.first(end-packets.begin());
         const auto& port = *display.registration;
         const auto color = port.address(packets[*wait_index].payload[1]);
-        IndexedDrawProof proof{submission, draw, memory, port, owners};
+        IndexedDrawProof proof{submission, draw, memory, port, programs, owners};
         proof.setup(prefix);
         proof.bindings();
         const auto next_mask = proof.attachments(color, mask);
@@ -398,10 +426,39 @@ struct AdjacentSetup {
         return false;
     }
 
+    // extend and check_inputs excluded partial aliases, prior writes and
+    // command scratch. Every draw operand, setup table and timestamp has
+    // an exact owner, so removing its base excludes the entire allocation.
+    // Do not reinterpret a shared allocation from the retired submission.
+    bool call_input(Snapshot r) const {
+        if (!call || owners.contains(r.address) ||
+            std::ranges::find(prior.resources, r.address, &Resource::address) != prior.resources.end() ||
+            !IndexedDrawProof::outside_programs(programs, {r.address, r.data.size()})) return false;
+        const auto& port = *display.registration;
+        return std::ranges::none_of(port.addresses, [&](Address base) {
+            return r.address < base ? base-r.address < r.data.size() : r.address-base < port.allocation_size();
+        });
+    }
+
+    BufferRange flip(FlipRequest request) {
+        const auto wait = packets[*wait_index].payload;
+        if (request.handle != wait[0] || request.buffer != wait[1] || request.mode != 1)
+            throw Error{"unsupported_operation", request.offset};
+        flipped = request;
+        const auto& port = *display.registration;
+        return {port.address(request.buffer), port.allocation_size()};
+    }
+
     void check(size_t i, std::span<const OrderedEvent> events) {
         const auto& p = packets[i];
         const auto header = words[p.offset];
-        if (!wait_index) {
+        if (call) {
+            // The shared call decoder verifies the complete triplet,
+            // including the reset. Only the matching flip may follow it.
+            if ((i == *call && header == 0xc0023f01) ||
+                (i == *call+1 && header == 0xc0022000) ||
+                (i == *call+2 && header == 0xc004105c)) return;
+        } else if (!wait_index) {
             if (header == 0xc0021018) return wait(i, events);
             if (header == 0xc0107600 && p.payload[0] == 0x240) return;
             if (header == 0xc0039f00 || header == 0xc0064900) return check_owner(p);
@@ -413,6 +470,12 @@ struct AdjacentSetup {
             // rejects it. Its only writes are inside the protected parent.
             if (header == 0xc0004600 && p.payload[0] == 0x407) return;
         } else {
+            if (draws == 2 && header == 0xc0022000 && p.payload[0] == 0x31100 &&
+                packets[i-2].opcode == 0x35 && packets[i-1].opcode == 0x9f &&
+                i+1 < packets.size() && words[packets[i+1].offset] == 0xc0023f01) {
+                call = i+1;
+                return;
+            }
             // Only register and index setup can follow the barrier. UC
             // queue control tags are not ordinary register writes.
             if (!p.pairs.empty()) {
@@ -430,6 +493,87 @@ struct AdjacentSetup {
         throw Error{"unsupported_operation", p.offset};
     }
 };
+
+// After both flips there is no proof of scan-out or of refreshed storage.
+// Drop the bytes, but retain the complete union of the two submissions.
+// Subsequent user-data restores need no reads from any of these owners.
+struct RetiredGraphics {
+    std::map<Address, Address> occupied;
+
+    RetiredGraphics(const MixedPrefix& mixed, const AdjacentSetup& setup, Address commands) {
+        require(setup.flipped && setup.draws == 2 && setup.mask, "unproven_queue_history");
+        auto keep = [&](BufferRange range) {
+            check_resource_range(range.address, range.bytes);
+            auto& end = occupied[range.address];
+            end = std::max(end, range.address + range.bytes);
+        };
+        for (auto range : mixed.reserved) keep(range);
+        for (const auto& r : mixed.resources) keep({r.address, r.bytes.size()});
+        keep({commands, setup.words.size_bytes()});
+        for (auto range : setup.programs) keep(range);
+        // Both draw planes, all tables, predicates, children and external
+        // releases have exact snapshot owners. Scratch is inside the parent.
+        const auto color = setup.display.registration->address(setup.flipped->buffer);
+        for (auto r : setup.memory) {
+            if (r.address != color)
+                setup.display.check_slots({r.address, r.data.size()}, setup.flipped->offset);
+            keep({r.address, r.data.size()});
+        }
+        // Store extents can include smaller snapshots. Merge overlaps so
+        // a later lookup cannot miss the tail of a longer allocation.
+        for (auto it = occupied.begin(); it != occupied.end(); ) {
+            auto next = std::next(it);
+            if (next != occupied.end() && next->first < it->second) {
+                it->second = std::max(it->second, next->second);
+                occupied.erase(next);
+            } else it = next;
+        }
+    }
+
+    void claim(const DisplayPrefix& display, BufferRange range, size_t at) {
+        // extend() checked the 48-bit limit and within-submission aliases.
+        display.check_slots(range, at);
+        display.check_fresh(range.address, range.bytes, at);
+        auto it = occupied.lower_bound(range.address);
+        const auto end = range.address + range.bytes;
+        if ((it != occupied.end() && it->first < end) ||
+            (it != occupied.begin() && std::prev(it)->second > range.address))
+            throw Error{"stale_graphics_history", at};
+        occupied.emplace_hint(it, range.address, end);
+    }
+
+    // Restore only bounded user banks, followed by two timestamps and
+    // an immediate qword. No launch, program change or display transition.
+    void restore(const DisplayPrefix& display, Submission input, Address commands,
+                 std::span<const Packet> packets) {
+        require(display.continuous && display.registration, "stale_display_registration");
+        claim(display, {commands, input.words.size_bytes()}, 0);
+        constexpr Word banks[]{0x240, 0xc, 0x8c};
+        constexpr Word controls[]{0x60000000, 0x60000000, 0x40000000};
+        for (size_t i = 0; i < packets.size(); ++i) {
+            const auto& p = packets[i];
+            const auto words = input.words.subspan(p.offset, p.payload.size()+1);
+            if (i < std::size(banks)) {
+                if (!runtime::live_profile::scoped_queue_user_write(words) || p.payload[0] != banks[i])
+                    throw Error{"unsupported_operation", p.offset};
+                continue;
+            }
+            const size_t index = i - std::size(banks);
+            const auto w = p.payload;
+            if (index >= std::size(controls) || words.size() != 8 ||
+                !runtime::release::inline_release(words.data()) || w[1] != controls[index] || w[4] || w[5])
+                throw Error{"unsupported_operation", p.offset};
+            const Address address = w[2] | (Address(w[3]) << 32);
+            const auto owner = std::ranges::find(input.snapshots, address, &Snapshot::address);
+            if (!address || address % 8 || owner == input.snapshots.end() || owner->data.size() != 8)
+                throw Error{"unproven_setup_owner", p.offset};
+            claim(display, {address, 8}, p.offset);
+        }
+        if (packets.size() != std::size(banks) + std::size(controls))
+            throw Error{"incomplete_sync", input.words.size()};
+        require(input.snapshots.size() == std::size(controls), "unproven_setup_owner");
+    }
+};
 } // namespace history
 
 // Keep the proof local to one fresh reducer. No reusable permission or
@@ -445,6 +589,7 @@ public:
         auto matches = [&](const Entry& e) { return e.queue == 1 && e.serial == requested.sequence; };
         CommandReducer reducer;
         std::optional<MixedPrefix> mixed;
+        std::optional<RetiredGraphics> retired;
         DisplayPrefix display;
         for (size_t i = 0; i < entries.size(); ++i) {
             const auto& entry = entries[i];
@@ -458,21 +603,26 @@ public:
             require(capture.vertex.words.empty() && capture.fragment.words.empty(), "unproven_shader_inputs");
             auto ranges = read_file(entry.file.parent_path() / "ranges.bin", range_limit);
             require(checksum(ranges) == entry.ranges, "capture_resource_checksum");
+            const bool prior = !matches(entry);
+            if (!prior) require(bytes == target, "capture_target_mismatch");
+            if (mixed || retired) require(entry.queue == 1, "unproven_queue_history");
+            // Resolve the indexed draw against its own original frame.
+            // Supplementary ranges provide storage, never registrations.
+            const auto frame = mixed ? capture : SubmissionCapture{};
             extend(ranges, capture);
             std::vector<Snapshot> memory;
             for (const auto& r : capture.resources) memory.push_back({r.address, r.bytes});
-            const bool prior = !matches(entry);
-            if (prior) {
+            const bool prefix = prior && !mixed && !retired;
+            if (prefix) {
                 try {
                     check_sync(capture, memory, entry.clocks, display);
                     continue;
                 } catch (const offline::SyncDecodeError&) {
                     // The sync decoder consumes the whole buffer before
                     // check_sync records any effects. Never retry a bad owner.
-                    if (entry.queue != 1 || i+1 == entries.size() || !matches(entries[i+1])) throw;
-                    mixed.emplace();
+                    if (entry.queue != 1 || i+1 == entries.size() || entries[i+1].queue != 1) throw;
                 }
-            } else require(bytes == target, "capture_target_mismatch");
+            }
             const auto& commands = capture.commands;
             Submission input{commands.words, memory};
             size_t clocks = 0;
@@ -481,7 +631,7 @@ public:
                 // Only the checked child supplies UC tables in this prefix.
                 // A parent UC table could hide a queue control tag. Do not
                 // inherit a table assembled across distinct allocations.
-                if (prior && !p.pairs.empty()) {
+                if (prefix && !p.pairs.empty()) {
                     const auto owner = std::ranges::find(memory, p.address, &Snapshot::address);
                     if (p.opcode == 0x64 || !p.address || owner == memory.end() ||
                         owner->data.size() != p.pairs.size()*sizeof(Word))
@@ -503,17 +653,36 @@ public:
                 }
             }
             require(clocks == entry.clocks, "target_clock_mismatch");
-            std::vector<OrderedEvent> events;
-            if (!prior && mixed) {
-                mixed->check_inputs(display, commands, memory);
-                AdjacentSetup setup{*mixed, display, input.words, memory, packets};
-                reducer.reduce_impl(input, commands.address, &events, nullptr, FramePolicy::generic,
-                                    DrawSupport::mixed, {}, {}, {}, {
-                    [&](size_t index, auto preceding) { setup.check(index, preceding); },
-                    [&](const CommandEvent& draw) { return setup.launch(requested, draw); }
-                });
-                return events;
+            if (retired) {
+                retired->restore(display, input, commands.address, packets);
+                auto events = reducer.reduce_generic_ordered(input, commands.address);
+                if (!prior) return events;
+                continue;
             }
+            std::vector<OrderedEvent> events;
+            if (mixed) {
+                AdjacentSetup setup{*mixed, display, input.words, memory, packets,
+                                    IndexedDrawProof::declarations(frame)};
+                mixed->check_inputs(display, commands, memory, setup.programs);
+                size_t sync_start{};
+                reducer.reduce_impl(input, commands.address, &events, nullptr, FramePolicy::generic,
+                                    DrawSupport::mixed, {}, {}, [&](FlipRequest request) {
+                    sync_start = events.size();
+                    return setup.flip(request);
+                }, {
+                    [&](size_t index, auto preceding) { setup.check(index, preceding); },
+                    [&](const CommandEvent& draw) { return setup.launch(frame, draw); },
+                    [&](Snapshot r) { return setup.call_input(r); }
+                });
+                if (setup.flipped)
+                    check_flip_events(display, packets, std::span(events).subspan(sync_start),
+                                      setup.flipped->offset, nullptr);
+                if (!prior) return events;
+                retired.emplace(*mixed, setup, commands.address);
+                mixed.reset();
+                continue;
+            }
+            if (prior) mixed.emplace();
             std::optional<RenderingWaitRequest> waited;
             std::optional<FlipRequest> flipped;
             size_t sync_start{};
