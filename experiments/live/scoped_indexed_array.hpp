@@ -1,6 +1,7 @@
 #pragma once
 
 #include "checkpoint/archive.hpp"
+#include "services/scoped_map.hpp"
 #include "gpu/indexed_standard_input.hpp"
 #include "gpu/indexed_bgra.hpp"
 #include <map>
@@ -10,6 +11,25 @@ namespace ps5::runtime::live_profile {
 // Only the paused independent capture records these. The diagnostic PS5S
 // is intentionally insufficient to replay a borrowed image on its own.
 using gpu::IndexedArrayUse;
+
+// A streamed Standard64KB array may occupy several ordinary mappings.
+// The reader consumes complete tiles. A boundary inside a tile, a gap,
+// an alias or a different reservation cannot supply a second owner.
+inline bool split_array_readable(const cpu::Engine& engine, const services::ScopedMap& mappings,
+                                 const services::ScopedVm* vm, uint64_t address, size_t bytes) {
+    constexpr size_t tile=65536;
+    if (!address || address%tile || !bytes || bytes%tile || bytes>gpu::indexed_array_limit ||
+        !vm || !vm->contains(address,bytes) || !mappings.covers_virtual(address,bytes))
+        return false;
+    for (const auto& m : mappings.query_mappings()) {
+        const auto lo=std::max(address,m.address), hi=std::min(address+bytes,m.address+m.size);
+        if (lo>=hi) continue;
+        if (lo%tile || hi%tile || !m.ordinary() || m.alias_group || !(m.protection&0x10) ||
+            !engine.gpu_readable(lo,hi-lo))
+            return false;
+    }
+    return true;
+}
 
 // Pin whole padded planes for the lifetime of the journal, but keep only a
 // tile in scratch. Re-read at publication so the same storage that supplied

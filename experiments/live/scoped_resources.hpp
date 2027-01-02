@@ -631,7 +631,9 @@ class Snapshotter {
                     // consumer for a complete, mapped direct array. Other
                     // captures still need a self-contained snapshot.
                     if (borrow_images && &words==&state.sh && (*image)[3]==0xd0900fac) {
-                        if (!mappings.gpu_readable(engine,base,bytes))
+                        if (!mappings.gpu_readable(engine,base,bytes) &&
+                            (mappings.owns_virtual(base,bytes) ||
+                             !split_array_readable(engine,mappings,independent_vm,base,bytes)))
                             throw gpu::Error{"unreadable_indexed_array",draw,base,bytes,"resource"};
                         result.arrays.push_back({draw,i,*image});
                         continue;
