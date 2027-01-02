@@ -693,6 +693,9 @@ if(PS5_FEXCORE)
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_resume.py")
             add_test(NAME cpu.native_static_schedule COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_compile_schedule.py")
+            add_test(NAME cpu.native_static_admission COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/cpu/test_arm_admission.py")
+            set_tests_properties(cpu.native_static_admission PROPERTIES TIMEOUT 60)
             add_test(NAME cpu.native_graph_plan COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/cpu/test_native_graph.py")
             add_test(NAME cpu.native_graph_prefix COMMAND "${Python3_EXECUTABLE}" -B

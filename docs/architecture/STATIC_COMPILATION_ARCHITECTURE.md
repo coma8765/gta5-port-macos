@@ -129,7 +129,37 @@ A hit skips generation, compilation, linking and signing. Extraction,
 verification, CPU qualification, admission and guest startup still take
 time. A changed build or input can cause a miss at the same source path.
 
-On a miss the helper builds in a private temporary directory. It checks
+On a miss the helper keeps the per-key lock and joins a
+[per-user queue](../../tools/arm_admission.py) across build roots.
+The ticket keeps its original position through signing. A later generator
+cannot take the place of an earlier job when it starts compiling.
+
+Generation normally runs alone. One later helper can overlap a live small
+compilation if both have identical build and extracted input identities
+before the display label is added. The private ticket holds a digest for
+that comparison. The queue checks whether two copies of the earlier
+reservation fit both CPU and half-memory budgets. Each reservation charges
+all generated compiler inputs plus the Darwin peak RSS of the helper and
+its largest completed child. This is an estimate. The second helper checks
+its own generated headers and fresh capacity before compiling. Unknown
+capacity, full queues, oversized units and audited preparations require
+exclusive access. Different build fingerprints prevent sharing even when
+the source is the same. For example, separately created link objects can
+have identical bytes, relative paths and timestamps but different inodes.
+
+The helper passes its locked file descriptor to child commands alongside
+any audit lease. The last close releases the reservation. The next queue
+scan removes abandoned tickets. A waiter times out after one hour without
+observed progress. Admission, generation, completed compiler batches,
+assembly units and linking mark the private lock files. Waiters compare
+modification stamps for change and use a monotonic clock for elapsed time.
+The queue tracks only its oldest blocker and relays progress to callers
+waiting for the same key. Later arrivals and polling cannot extend a
+stalled owner's wait. A single stage without a completion for an hour
+can still time out its waiters. The [process tests](../../tests/cpu/test_arm_admission.py)
+use private locks and simulated capacity.
+
+The helper builds in a private temporary directory. It checks
 the build fingerprint again and publishes `ps5_live` and `manifest.json`
 in `BUILD/.arm-static/<key>/`. The temporary extracted files and generated
 units are discarded. Treat this directory and the toolchain as trusted
@@ -245,7 +275,7 @@ compare compiler changes separately from timed worker preparation.
    `std::span` representation with the same compiler, headers and flags as
    the owner. An unknown layout stops preparation before signing.
 
-   The [Clang job queue](../../tools/arm_prebuild.py#L518-L580) estimates
+   The [Clang job queue](../../tools/arm_prebuild.py#L525-L612) estimates
    512 MiB plus 32 times the generated source bytes per job and budgets
    half of available memory. A unit larger than the budget can run alone.
    With more units than CPUs, the scheduler can bring forward units
@@ -432,7 +462,7 @@ PS5_ARM_LAUNCH_TIMING=1 python3 -B tools/arm_prebuild.py \
 | Signal | What it confirms |
 | --- | --- |
 | [`ARM_STATIC`][library-rule] | Per-image counts of decoded and lowered sites. The inventory records deliberate checked exits by mnemonic separately from `unsupported`. A site can execute many times or never run. |
-| [`ARM_PREBUILD`][main] | `cache_hit` and preparation timings. `emit_ms` includes discovery and generation. Parallel unit times overlap. `total_ms` ends before worker execution. |
+| [`ARM_PREBUILD`][main] | `cache_hit` and preparation timings. `emit_ms` includes discovery and generation. `key_wait_ms` measures acquisition of the per-key publication lock, including on hits. `admission_ms` measures per-user queue operations and waits across both phases, with zero on hits. The second phase overlaps `compile_ms`. Parallel unit times overlap. `total_ms` ends before worker execution. |
 | [`ARM_STATIC_OWNER admitted=1`][require] | A linked ARM64 program passed admission. The same marker can appear for a pretrained program. Use the preparation record to identify a static build. |
 | [`ARM_OWNER` and `ARM_NATIVE`][counters] | At profiling boundaries, compare changes in cumulative owner runs and fallback requests with native charges and checked retirement. `ARM_NATIVE` starts with the sequence, probes, entries and native charges. The adapter can also run generated code. |
 | [`ARM_CHECKED_SUMMARY`][summary] | At [worker teardown][teardown] with detailed timing and at least one owner run, check `owners`, `native_charges`, `requests` and `checked_retired`. A fallback request need not retire any checked instructions. |
@@ -447,24 +477,24 @@ An Automatic session may never reach a profiling report. Setting
 [ci]: ../../.github/static-build.sh#L7-L20
 [local]: ../../apps/macos/CMakeLists.txt#L23-L34
 [unbound]: ../../src/cpu/static_unbound.hpp#L1-L8
-[main]: ../../tools/arm_prebuild.py#L731-L838
+[main]: ../../tools/arm_prebuild.py#L786-L899
 [inspect]: ../../apps/macos/SourceSession.mm#L47-L64
 [standby]: ../../apps/macos/Runner.mm#L74-L99
 [request]: ../../apps/macos/Runner.mm#L150-L172
 [pin]: ../../src/runtime/selected_executable.hpp#L41-L56
-[extract-error]: ../../tools/arm_prebuild.py#L55-L59
+[extract-error]: ../../tools/arm_prebuild.py#L61-L65
 [verify]: ../../experiments/live/scoped_live.cpp#L2158-L2173
-[prepare]: ../../tools/arm_prebuild.py#L674-L728
+[prepare]: ../../tools/arm_prebuild.py#L716-L782
 [extract]: ../../src/cli/native_text.cpp#L90-L108
 [ranges]: ../../src/runtime/native_text.hpp#L23-L102
 [seeds]: ../../src/runtime/native_seeds.hpp#L12-L69
 [libs]: ../../src/runtime/native_text.hpp#L106-L148
-[manifest]: ../../tools/arm_prebuild.py#L155-L193
-[fingerprint]: ../../tools/arm_prebuild.py#L98-L112
-[library-id]: ../../tools/arm_prebuild.py#L140-L153
-[valid]: ../../tools/arm_prebuild.py#L479-L493
+[manifest]: ../../tools/arm_prebuild.py#L165-L210
+[fingerprint]: ../../tools/arm_prebuild.py#L104-L122
+[library-id]: ../../tools/arm_prebuild.py#L151-L162
+[valid]: ../../tools/arm_prebuild.py#L488-L500
 [discover]: ../../tools/arm_static.py#L68-L245
-[providers]: ../../tools/arm_prebuild.py#L312-L329
+[providers]: ../../tools/arm_prebuild.py#L320-L337
 [switches]: ../../tools/arm_switches.py
 [inventory]: ../../tools/arm_native.py#L145-L210
 [lower]: ../../tools/arm_native.py#L33-L56
@@ -472,14 +502,14 @@ An Automatic session may never reach a profiling report. Setting
 [profit]: ../../tools/native_graph.py#L286-L310
 [required]: ../../tools/arm_native.py#L958-L962
 [library-rule]: ../../tools/arm_native.py#L892-L901
-[compact]: ../../tools/arm_prebuild.py#L196-L261
-[units]: ../../tools/arm_prebuild.py#L264-L309
+[compact]: ../../tools/arm_prebuild.py#L213-L271
+[units]: ../../tools/arm_prebuild.py#L274-L317
 [entries]: ../../tools/arm_native.py#L430-L451
 [resume-unit]: ../../tools/arm_native.py#L695-L721
 [resume]: ../../tools/arm_resume.py#L151-L277
 [tables]: ../../tools/arm_resume.py#L46-L66
-[combined]: ../../tools/arm_prebuild.py#L390-L445
-[compile]: ../../tools/arm_prebuild.py#L583-L670
+[combined]: ../../tools/arm_prebuild.py#L397-L452
+[compile]: ../../tools/arm_prebuild.py#L615-L712
 [launch]: ../../experiments/live/main.cpp#L386-L431
 [admission]: ../../experiments/live/scoped_live.cpp#L750-L757
 [validation]: ../../src/cpu/arm_native.cpp#L943-L992
