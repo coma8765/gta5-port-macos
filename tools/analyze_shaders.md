@@ -154,7 +154,7 @@ the first call.
 If a flip follows the second call, it must match the earlier wait and the
 registered display slot. The probe checks both scratch barriers and the
 closing releases through the end of the submission. The probe can also
-use one such retired submission immediately before the requested graphics
+use one such retired submission immediately before an indexed graphics
 submission. It keeps the register state and checks for conflicting writes.
 Earlier records must contain only synchronization and blank flips.
 
@@ -169,11 +169,18 @@ immutable programs and texture can be shared as draw inputs. The color
 surface and separate mask must stay reserved for the same destination.
 
 If the probe cannot establish the write set, it reports
-`unproven_launch_writes` at the draw packet. In the ordered control, the
-second draw and the following register table pass. The next stop is
-`unsupported_operation` at the `SET_PREDICATION` packet at byte 988.
-The standalone indexed plan remains a separate check. These checks do
-not execute the draws.
+`unproven_launch_writes` at the draw packet. After the second draw and its
+register table, the probe can check a predicated call, its reset and the
+matching flip. The call cannot use the draw inputs, display slots, written
+planes or other reserved ranges. The probe checks the closing barriers and
+releases without reading the old color contents.
+
+Once both submissions retire, the probe retains their occupied ranges.
+It can then check graphics submissions that restore the three user-data
+banks and issue two timestamps and one immediate release. The command
+buffer and all three releases need fresh storage. An intervening submission
+on another queue still reports `unproven_queue_history`. The standalone
+indexed plan remains a separate check.
 
 The number after `reduced` counts parent draws. A result of zero can include
 a checked child draw. A later stop or a complete reduction is evidence of
