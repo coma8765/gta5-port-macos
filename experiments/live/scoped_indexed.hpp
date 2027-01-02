@@ -6,6 +6,7 @@
 #include "scoped_feedback.hpp"
 #include "scoped_graphics.hpp"
 #include "scoped_indexed_plan.hpp"
+#include "scoped_indexed_flip.hpp"
 #include "scoped_resources.hpp"
 #include "scoped_video.hpp"
 #include "../gpu/offline_display.hpp"
@@ -232,7 +233,14 @@ inline ScopedGraphicsResult execute_scoped_indexed(cpu::Engine& engine, const se
     // all immutable inputs before accepting any pre-wait or display draw.
     auto chain = IndexedCommandChain::capture(engine,mappings,capture,descriptor);
     const auto selection = [&] {
-        if (!chain) return scoped_detail::scan_indexed(capture,true);
+        if (!chain) {
+            auto inspect = [&](const scoped_detail::IndexedFlipProbe& probe) {
+                if (completions.busy()) throw gpu::Error{"queue_completion_pending",probe.flip};
+                indexed_detail::inspect_indexed_flip(engine,mappings,shaders,video,capture,descriptor,
+                                                    vm,std::ref(owned),probe);
+            };
+            return scoped_detail::scan_indexed(capture,true,nullptr,nullptr,std::ref(inspect));
+        }
         auto joined=capture;
         joined.commands=chain->commands();
         return scoped_detail::scan_indexed(joined,true,nullptr,&*chain);

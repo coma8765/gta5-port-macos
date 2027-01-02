@@ -94,6 +94,7 @@ struct IndexedProvenance {
     uint64_t generation;
     std::set<IndexedOperand> operands;
     const IndexedCommandChain* chain{};
+    std::function<void(size_t,const ScopedResourceRegisters&)> inspect_work{};
 
     void record(IndexedOperand operand) {
         // Bound metadata independently of retained bytes. A large backing
@@ -908,6 +909,11 @@ class Snapshotter {
         if (feedback_copy && p.data() == submission.commands.words.data() + feedback_copy) {
             program(state, 0x20c);
             return;
+        }
+        if (live && live->inspect_work && active_buffers.empty() &&
+            (op == 0x15 || op == 0x27 || op == 0x35)) {
+            result.require_complete();
+            live->inspect_work(packet_offset,state);
         }
         switch (op) {
         case 0x20:

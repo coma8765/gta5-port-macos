@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstring>
+#include <functional>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -101,8 +102,19 @@ inline DirectRun independent_direct_run(std::span<const uint32_t> p) {
     return {};
 }
 
+// Rejection diagnostics only. Never synthesize a wait, partition the draws
+// into display work or hand an executable plan to the observer.
+struct IndexedFlipProbe {
+    uint32_t handle, slot;
+    size_t flip;
+    std::span<const size_t> draws, dispatches;
+    std::span<const SyncStep> suffix; // Timestamp before the flip through the closing interrupt.
+};
+using InspectIndexedFlip = std::function<void(const IndexedFlipProbe&)>;
+
 inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capture, bool preliminary,
-                                               const IndexedLiveInventory* inventory, const IndexedCommandChain* chain) {
+                                               const IndexedLiveInventory* inventory, const IndexedCommandChain* chain,
+                                               const InspectIndexedFlip& inspect) {
     size_t at = 0;
     auto require = [&](bool ok, size_t relative = 0) {
         if (!ok) throw gpu::Error{"unsupported_scoped_indexed_submission", at + relative};
@@ -192,6 +204,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
     size_t rebind = SIZE_MAX;
     bool awaiting_flush = false, awaiting_draw = false;
     size_t expected_wait = SIZE_MAX;
+    size_t post_draw_flush = SIZE_MAX, unwaited_flip = SIZE_MAX, suffix = 0;
     // Match the live indexed renderer. Resource and compiler limits are
     // separate from the number of packets that can reuse the same inputs.
     constexpr size_t max_draws = 4096;
@@ -233,6 +246,11 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             partial_flush(0);
             awaiting_flush = false;
         }
+        if (unwaited_flip != SIZE_MAX) {
+            // One or more release/acquire pairs, closed by a final interrupt.
+            const auto count = plan.effects.size() - suffix;
+            require(p[0] == (count % 2 ? 0xc0065800 : 0xc0064900));
+        }
         if (const auto sync_words = scoped_graphics_sync_words(p)) {
             require(sync_words <= p.size());
             uint32_t label = 0;
@@ -250,6 +268,9 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
                 case SyncStep::acquire: ++plan.sync.acquires; break;
                 case SyncStep::dma: ++plan.sync.dma; break;
                 case SyncStep::release:
+                    if (unwaited_flip != SIZE_MAX)
+                        require(step.address && step.address < (1ull << 48) &&
+                                (!step.interrupt || plan.effects.size() > suffix), relative);
                     if (step.mask == UINT32_MAX) label = uint32_t(step.value);
                     if (step.interrupt) {
                         require((flipped || !plan.handle) && sync_words == p.size(), relative);
@@ -381,6 +402,7 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             ++plan.sync.acquires;
             independent_only = true;
             at = event + flush.size();
+            post_draw_flush = at;
             continue;
         }
         case 0xc0107600:
@@ -608,6 +630,16 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
             continue;
         }
         case 0xc004105c:
+            if (!plan.handle && !chain && post_draw_flush != SIZE_MAX && at == post_draw_flush + 8) {
+                const auto& stamp = plan.effects.back();
+                require(stamp.kind == SyncStep::release && stamp.offset == post_draw_flush &&
+                        stamp.timestamp && stamp.address && stamp.address < (1ull << 48) &&
+                        predicates.empty() && p[1] && p[2] < gpu::video_slot_count && p[3] == 1);
+                unwaited_flip = at;
+                suffix = plan.effects.size();
+                flipped = true;
+                break;
+            }
             require(plan.handle && plan.draws.size() > plan.pre_wait_count && p[1] == plan.handle && p[2] == plan.index && p[3] == 1);
             plan.argument = p[4] | (uint64_t(p[5]) << 32);
             flipped = true;
@@ -621,6 +653,12 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
         throw gpu::Error{"unsupported_scoped_indexed_submission",
                          std::max(plan.offscreen_draw, plan.dispatches.front())};
     if (independent_only) require(!plan.draws.empty());
+    if (unwaited_flip != SIZE_MAX) {
+        require(plan.sync.interrupt);
+        if (inspect) inspect({words[unwaited_flip+1],words[unwaited_flip+2],unwaited_flip,
+                              plan.draws,plan.dispatches,std::span(plan.effects).subspan(suffix-1)});
+        throw gpu::Error{"unverified_indexed_display_dispatch",plan.dispatches.back()};
+    }
     if (plan.handle) require(flipped && plan.sync.interrupt);
     else if (!plan.draws.empty() && !terminal_pair) {
         require(!plan.effects.empty());
@@ -637,7 +675,8 @@ inline ScopedIndexedPlan scan_indexed_packets(const gpu::SubmissionCapture& capt
 
 inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, bool preliminary,
                                       const IndexedLiveInventory* inventory = nullptr,
-                                      const IndexedCommandChain* chain = nullptr) {
+                                      const IndexedCommandChain* chain = nullptr,
+                                      const InspectIndexedFlip& inspect = {}) {
     if (inventory) chain = inventory->chain();
     if (chain) chain->validate_inputs(capture);
     if (inventory && (preliminary || &inventory->diagnostic() != &capture))
@@ -645,7 +684,7 @@ inline ScopedIndexedPlan scan_indexed(const gpu::SubmissionCapture& capture, boo
     // Submission validation reports resource or sequence offsets, not packets.
     gpu::validate_submission(capture);
     try {
-        return scan_indexed_packets(capture, preliminary, inventory, chain);
+        return scan_indexed_packets(capture, preliminary, inventory, chain, inspect);
     } catch (gpu::Error& e) {
         const auto& words = capture.commands.words;
         if (!e.stage) e.at_word("packet", words);
