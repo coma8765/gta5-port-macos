@@ -6,6 +6,8 @@ import json
 import struct
 import subprocess
 import zlib
+from pathlib import Path
+from typing import NamedTuple
 
 PRODUCER_REVISION = "7251c7a862859da6026950850db2287ae027ba14"
 
@@ -95,6 +97,7 @@ def packet_draws(segments, on_draw=None):
 
 
 def entry_point(blob, execution_model):
+    require(len(blob) >= 20 and len(blob) % 4 == 0, "invalid_spirv_size")
     words = struct.unpack(f"<{len(blob) // 4}I", blob)
     require(words[0] == 119734787, "invalid_spirv_magic")
     cursor = 5
@@ -103,10 +106,35 @@ def entry_point(blob, execution_model):
         size = words[cursor] >> 16
         require(size and cursor + size <= len(words), "invalid_spirv_instruction")
         if words[cursor] & 0xffff == 15:
+            require(size >= 4, "invalid_spirv_entry")
             name = blob[(cursor + 3) * 4:(cursor + size) * 4].split(b"\0", 1)[0]
             entries.append((words[cursor + 1], name))
         cursor += size
     require(entries == [(execution_model, b'main')], "wrong_spirv_entry")
+
+
+class ValidatedModule(NamedTuple):
+    path: Path
+    stage: str
+    digest: str
+
+
+def validate_module(path, stage, validator, offset=None, expected=None):
+    try:
+        data = path.read_bytes()
+        digest = sha(data)
+        require(expected is None or digest == expected, "spirv_digest_mismatch")
+        require(stage in ("vertex", "fragment"), "unsupported_stage")
+        entry_point(data, 0 if stage == "vertex" else 4)
+        subprocess.run([validator, "--target-env", "vulkan1.1", path], check=True)
+        require(path.read_bytes() == data, "validated_module_changed")
+        return ValidatedModule(path, stage, digest)
+    except OSError as error:
+        where = "" if offset is None else f" packet_word_offset={offset}"
+        raise type(error)(error.errno, f"{stage}{where} {error.strerror}", error.filename) from error
+    except (ValueError, subprocess.CalledProcessError) as error:
+        where = "" if offset is None else f" packet_word_offset={offset}"
+        raise ValueError(f"{stage}{where} {error}") from error
 
 
 def check_bindings(reflection, resources, diagnostics):
@@ -143,7 +171,7 @@ def verify(data, directory, validator, jobs=1):
     return verify_ordered(data, directory, validator, jobs)[0]
 
 
-def verify_ordered(data, directory, validator, jobs, *, live=False):
+def verify_ordered(data, directory, validator, jobs, *, live=False, validated=None):
     identity, segments = capture_segments(data)
     draws = packet_draws(segments)
     resources = [(base, base + len(blob)) for base, blob in segments[3:]]
@@ -184,8 +212,7 @@ def verify_ordered(data, directory, validator, jobs, *, live=False):
             if key not in modules:
                 blob = module.read_bytes()
                 require(sha(blob) == key, "spirv_digest_mismatch")
-                entry_point(blob, model)
-                modules[key] = (len(blob), model)
+                modules[key] = (len(blob), model, stage, offset)
             require(modules[key][1] == model, "module_execution_model_changed")
             require(reflection['stage'] == stage and reflection['entry_point'] == 'main', "reflection_stage_mismatch")
             require(reflection['version'] == 2 and reflection['guest_entry'] == entry, "reflection_guest_entry_mismatch")
@@ -210,8 +237,11 @@ def verify_ordered(data, directory, validator, jobs, *, live=False):
     require(manifest['unique_modules'] == len(modules), "module_count_mismatch")
     require(manifest['stage_compile_attempts'] == len(attempts), "request_count_mismatch")
     def validate(key):
-        subprocess.run([validator, "--target-env", "vulkan1.1", directory / (key + ".spv")], check=True)
+        _, _, stage, offset = modules[key]
+        return validate_module(directory / (key + ".spv"), stage, validator, offset, key)
 
     with ThreadPoolExecutor(max_workers=jobs) as workers:
-        list(workers.map(validate, modules))
+        for module in workers.map(validate, modules):
+            if validated is not None:
+                validated[module.digest] = module
     return manifest, draws

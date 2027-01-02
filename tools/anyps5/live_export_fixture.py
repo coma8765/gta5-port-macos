@@ -105,7 +105,7 @@ def execute():
         if stage == "vertex":
             resources.append(dict(set=0, binding=0, type="storage_buffer", count=1,
                                   metal_index=0, needs_byte_size=False))
-        Path(msl).write_text(stage + (" [[buffer(0)]]" if resources else ""))
+        Path(msl).write_text(f"{stage} void {stage}_main(" + ("device int* p [[buffer(0)]]" if resources else "") + ") {}")
         Path(abi).write_text(json.dumps(dict(entry_point=stage + "_main", inputs=[], outputs=[],
                                              resources=resources, push_constant=None, buffer_size_table_index=None)))
     elif name == "metal":

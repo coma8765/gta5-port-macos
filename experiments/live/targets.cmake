@@ -37,7 +37,7 @@ if(APPLE AND BUILD_TESTING)
     install(FILES
         tools/anyps5/live_export_worker.py tools/anyps5/export_shader_projection.py
         tools/anyps5/frame_manifest.py tools/anyps5/prove_dynamic_storage.py
-        tools/anyps5/metal_pack.py tools/anyps5/metal_pack_verify.py
+        tools/anyps5/metal_pack.py tools/anyps5/metal_pack_verify.py tools/anyps5/stage_compiler.py
         tools/anyps5/metal_artifact_cache.py tools/anyps5/barycentric.py
         tools/anyps5/metal_regions.py tools/anyps5/metal_ranges.py
         DESTINATION shader-tools/anyps5 COMPONENT window-shader-worker EXCLUDE_FROM_ALL)

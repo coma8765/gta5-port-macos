@@ -11,9 +11,10 @@ import subprocess
 import tempfile
 import zlib
 
-from frame_manifest import require, sha
+from frame_manifest import require, sha, validate_module
 from metal_artifact_cache import ArtifactCache, encode
-from metal_pack import CROSS_REVISION, STAGES, check_reflection, check_varyings, run, stage_abi
+from stage_compiler import (CROSS_REVISION, STAGES, check_reflection, check_varyings,
+                            lower_indexed_vertex, run, translate_stage, verify_stage)
 
 ARTIFACTS = {stage + ext for stage in STAGES for ext in (".json", ".abi.json", ".spv", ".metal")}
 
@@ -89,6 +90,7 @@ def translation_cache(root, args):
     """Only validated SPIR-V to MSL/ABI translations cross job boundaries."""
     require(root.is_absolute(), "invalid_indexed_translation_cache")
     identity = [CROSS_REVISION, sha(Path(__file__).read_bytes()),
+                sha(Path(__file__).with_name("stage_compiler.py").read_bytes()),
                 sha(Path(args.translate_stage).read_bytes()), sha(Path(args.spirv_val).read_bytes())]
     return ArtifactCache.from_namespace(root, sha(encode(identity)))
 
@@ -97,14 +99,15 @@ class WindowTranslations:
     """Process-local only. The validator, translator, flags and revision are fixed for this job."""
     def __init__(self, args):
         require(run(args.translate_stage, "--revision") == CROSS_REVISION, "wrong_spirv_cross_revision")
+        self.validator_version = run(args.spirv_val, "--version")
         self.tools = args.spirv_val, args.translate_stage
         self.remaining = 4 * 1024 * 1024
         self.stages = {}
 
-    def remember(self, key, source, abi):
+    def remember(self, key, source, abi, digest):
         size = len(key[1]) + len(source) + len(abi)
         if key not in self.stages and size <= self.remaining:
-            self.stages[key] = (source, abi)
+            self.stages[key] = (source, abi, digest)
             self.remaining -= size
 
 
@@ -131,54 +134,75 @@ def build_pair(args, snapshot, pair, identity, context=None, translations=None):
 
     store = getattr(args, "store", None)
     pending = []
+    reusable = []
     vertex_draw = None
     for stage in STAGES:
-        spv = pair / (stage + ".spv")
-        module = json.loads(artifact(spv.with_suffix(".json")))
-        binary = artifact(spv)
-        check_module(module, stage, identity, args.sha256, binary)
-        if stage == "fragment":
-            require(module["draw"] == vertex_draw, "indexed_pair_mismatch")
-        metal, abi = spv.with_suffix(".metal"), spv.with_suffix(".abi.json")
-        key = (stage, binary)
-        cached = translations.stages.get(key) if translations is not None else None
-        if cached is None:
-            run(args.spirv_val, "--target-env", "vulkan1.1", spv)
-            mode = "indexed-vertex" if stage == "vertex" else stage
-            flags = ["--inline-precise", "--scalar-regions"]
-            outputs = {"msl": metal, "abi": abi}
-            require(not any(os.path.lexists(path) for path in outputs.values()), "unexpected_indexed_artifacts")
-            inputs = [mode, flags, sha(binary)]
-            if store is None or not store.restore(inputs, outputs):
-                run(args.translate_stage, spv, mode, metal, abi, *flags)
-                if store is not None:
-                    pending.append((inputs, outputs))
-        else:
-            # Never copy metadata, bindings, draw identity or a manifest.
-            # New files are pinned and reflected against this draw below.
-            with metal.open("xb") as source, abi.open("xb") as interface:
-                source.write(cached[0])
-                interface.write(cached[1])
-        require(spv.read_bytes() == binary, "indexed_spirv_changed")
-        source, interface = artifact(metal), artifact(abi)
-        msl = source.decode()
-        reflection = stage_abi(json.loads(interface), msl)
-        require(reflection["entry_point"] == stage + "_main", "invalid_indexed_entry")
-        check_reflection(stage, reflection, module)
-        if translations is not None:
-            translations.remember(key, source, interface)
-        if stage == "vertex":
-            vertex_draw = module["draw"]
-            vertex = reflection
-        else:
-            check_varyings(vertex, reflection, module["fragment_parameters"])
-            check_exports(module["color_exports"], reflection, msl)
+        try:
+            spv = pair / (stage + ".spv")
+            module = json.loads(artifact(spv.with_suffix(".json")))
+            binary = artifact(spv)
+            check_module(module, stage, identity, args.sha256, binary)
+            if stage == "fragment":
+                require(module["draw"] == vertex_draw, "indexed_pair_mismatch")
+            metal, abi = spv.with_suffix(".metal"), spv.with_suffix(".abi.json")
+            key = (stage, binary)
+            cached = translations.stages.get(key) if translations is not None else None
+            if cached is None:
+                offset = identity["packet_word_offset"]
+                original = validate_module(spv, stage, args.spirv_val, offset, sha(binary))
+                version = translations.validator_version if translations else run(args.spirv_val, "--version")
+                flags = ["--inline-precise", "--scalar-regions"]
+                outputs = {"msl": metal, "abi": abi}
+                require(not any(os.path.lexists(path) for path in outputs.values()), "unexpected_indexed_artifacts")
+                with tempfile.TemporaryDirectory(dir=pair.parent) as scratch:
+                    effective = original
+                    if stage == "vertex":
+                        effective = lower_indexed_vertex(original, args.translate_stage, args.spirv_val,
+                                                         Path(scratch) / "vertex.spv", offset)
+                    digest = effective.digest
+                    inputs = [stage, flags, original.digest, digest]
+                    restored = store and store.restore(inputs, outputs)
+                    reflection = translate_stage(effective, args.translate_stage, metal, abi, flags,
+                                                 indexed=True, restored=restored)
+                    if restored:
+                        require(reflection["validator_version"] == version, "validator_version_mismatch")
+                    else:
+                        reflection["validator_version"] = version
+                        abi.write_bytes(encode(reflection))
+                        if store is not None:
+                            pending.append((inputs, outputs))
+            else:
+                # Never copy draw identity or producer reflection.
+                with metal.open("xb") as source, abi.open("xb") as interface:
+                    source.write(cached[0])
+                    interface.write(cached[1])
+                digest = cached[2]
+            require(spv.read_bytes() == binary, "indexed_spirv_changed")
+            source, interface = artifact(metal), artifact(abi)
+            msl = source.decode()
+            if cached is not None:
+                reflection = verify_stage(stage, json.loads(interface), msl, digest)
+            check_reflection(stage, reflection, module)
+            if translations is not None:
+                reusable.append((key, source, interface, digest))
+            if stage == "vertex":
+                vertex_draw = module["draw"]
+                vertex = reflection
+            else:
+                check_varyings(vertex, reflection, module["fragment_parameters"])
+                check_exports(module["color_exports"], reflection, msl)
+        except (ValueError, KeyError) as error:
+            if str(error).startswith(f"{stage} packet_word_offset="):
+                raise
+            raise ValueError(f"{stage} packet_word_offset={identity['packet_word_offset']} {error}") from error
     require({p.name for p in pair.iterdir()} == ARTIFACTS, "unexpected_indexed_artifacts")
     for name, digest in manifest.items():
         path = pair / name
         require(not path.is_symlink() and path.is_file() and sha(path.read_bytes()) == digest,
                 "indexed_artifact_changed")
     # Publish only after both stages, varyings and exports have been checked.
+    for entry in reusable:
+        translations.remember(*entry)
     for inputs, outputs in pending:
         store.store(inputs, outputs)
     # Pin the exact bytes produced from the checked artifacts, never a file in the published pack.

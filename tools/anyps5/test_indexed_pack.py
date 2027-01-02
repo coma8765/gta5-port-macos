@@ -248,11 +248,11 @@ class IndexedPack(unittest.TestCase):
         def launch(name, hits, misses):
             args.output = self.root / name
             args.store = exporter.translation_cache(root, args)
-            with patch.object(exporter, "run", wraps=exporter.run) as run, \
+            with patch.object(exporter, "validate_module", wraps=exporter.validate_module) as validate, \
                     patch.object(exporter, "check_reflection", wraps=exporter.check_reflection) as reflect:
                 receipt = exporter.pack(args)
             self.assertEqual((args.store.hits, args.store.misses), (hits, misses))
-            self.assertEqual(sum(c.args[0] == validator for c in run.call_args_list), 2)
+            self.assertEqual(validate.call_count, 2)
             self.assertEqual(reflect.call_count, 2)
             return receipt
 
@@ -293,14 +293,13 @@ class IndexedPack(unittest.TestCase):
             return receipt
 
         cache = exporter.WindowTranslations(args)
-        with patch.object(exporter, "run", wraps=exporter.run) as run, \
+        with patch.object(exporter, "validate_module", wraps=exporter.validate_module) as validate, \
                 patch.object(exporter, "check_reflection", wraps=exporter.check_reflection) as reflection:
             first = project(255, "first", cache)
             second = project(256, "second", cache)
             self.assertNotEqual(first[76:], second[76:])
             self.assertEqual(reflection.call_count, 4)
-            self.assertEqual([call.args[0] for call in run.call_args_list],
-                             [validator, translator, validator, translator])
+            self.assertEqual([call.args[1] for call in validate.call_args_list], ["vertex", "fragment"])
         # Fresh, uncached export must produce exactly the same receipt.
         self.assertEqual(second, project(256, "uncached", None))
         display = project(257, "display", cache)
@@ -319,11 +318,11 @@ class IndexedPack(unittest.TestCase):
             args.sha256 = exporter.sha(data)
 
         change_capacity(5)
-        with patch.object(exporter, "run", wraps=exporter.run) as run:
+        with patch.object(exporter, "validate_module", wraps=exporter.validate_module) as validate:
             updated = project(257, "updated", cache)
             self.assertNotEqual(updated[4:36], display[4:36])
             self.assertNotEqual(updated[76:], display[76:])
-            run.assert_not_called()
+            validate.assert_not_called()
         self.assertEqual(updated, project(257, "updated-uncached", None))
         change_capacity(1)
         with self.assertRaises(subprocess.CalledProcessError):
