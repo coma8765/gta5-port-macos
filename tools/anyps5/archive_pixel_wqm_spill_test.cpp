@@ -293,6 +293,28 @@ int main() {
         code[56] = drain;
         return code;
     };
+    // Spill a retired x4 from s32:35, then reuse those SGPRs for a
+    // pending x16. The first lane read precedes the guarded wait. Each
+    // subsequent read replaces s4 after its previous subtraction.
+    constexpr unsigned lanes[]{5,31,35,63};
+    auto lane_chain = [&](Code branch) {
+        auto read = [&](unsigned n) { return 0x10108u | (lanes[n]<<9); };
+        branch[26] |= 1u<<17; // v1 is local to the arm, v0 reaches it from before VCCZ
+        branch[39] = drain;
+        branch[40] = 0x08000020; // s32 - joined v0
+        auto code = extend(branch,{
+            low,half,0xd7600004,read(0),0x060202f9,add_abs,drain,
+            0x08060220,0x08000004,              // v3 = s32 - v1, v0 = s4 - v0
+            0xd7600004,read(1),0x08020204,      // v1 = s4 - v1
+            0xd7600004,read(2),0x08060604,      // v3 = s4 - v3
+            0xd7600004,read(3),0x0a000004,      // v0 = v0 - s4
+            0x3e000701});                       // v0 += v1 * v3
+        code.insert(code.begin()+14,{load[0],load[1],nop});
+        for (unsigned n = 0; n < 4; ++n)
+            code.insert(code.begin()+14+2*n,{0xd7610008,0x10000u | (lanes[n]<<9) | (32+n)});
+        code.insert(code.begin(),{0xf4280800,0xfa000040,drain});
+        return code;
+    };
     regs[0xa1b3] = regs[0xa1b4] = 0x302; // position.x in v2
     auto predicate = [&](bool varying, unsigned limit) {
         auto code = masked;
@@ -385,6 +407,30 @@ int main() {
             check(result.contains("join180_0 = p104 ? r172 : r84;"));
             check(result.contains("b0[" + std::to_string(n) + "]) - as_type<float>(join180_0)"));
             check(translate(waited,64) == result);
+        }
+        // Keep the x4 in s16:19 and retire both loads unconditionally.
+        // SAVEEXEC supplies the lane predicate without spills or wave
+        // branches. Compare both operand orders and the post-join read.
+        {
+            auto independent = reference_code;
+            independent[26] |= 1u<<17;
+            independent.insert(independent.begin()+37,4,nop);
+            independent[40] = 0x08000020;
+            independent.insert(independent.begin()+28,{
+                nop,nop,nop,nop,0x060202f9,0x2686060e,nop,
+                0x08060220,0x08000010,nop,nop,0x08020211,nop,nop,0x08060612,
+                nop,nop,0x0a000013,0x3e000701});
+            independent.insert(independent.begin()+14,8,nop);
+            independent.insert(independent.begin()+22,load.begin(),load.end());
+            independent.insert(independent.begin(),{0xf4280400,0xfa000040,drain});
+            const auto result = translate(independent,0);
+            check(result.contains("as_type<float>(b0[16]) - as_type<float>(r128)"));
+            check(result.contains("as_type<float>(b0[17]) - as_type<float>(r184)"));
+            check(result.contains("as_type<float>(b0[18]) - as_type<float>(r196)"));
+            check(result.contains("as_type<float>(r200) - as_type<float>(b0[19])"));
+            check(result.contains("join244_0 = p148 ? r240 : r128;"));
+            check(result.contains("as_type<float>(b0[0]) - as_type<float>(join244_0)"));
+            check(translate(lane_chain(branch),64) == result);
         }
         // Independent reads from s14 and s15 under SAVEEXEC. Vary the
         // number of uses without changing the control flow or the join.
@@ -803,7 +849,10 @@ int main() {
     reject_wait(34,0x10108,33); // expanded mask instead of the scalar spill
     reject_wait(37,waited[38],37); // read before the drain
     reject_wait(38,drain,38); // no second pending read
-    reject_wait(38,0x08080204,38); // unproven conditional lane reload
+    changed = waited;
+    changed[38] = 0x08080204; // the fixed lane supplies 7 after the guarded wait
+    check(translate(changed,64).contains("as_type<float>(7u) - as_type<float>(r140)"));
+    reject_wait(38,0x08080205,38); // the untouched high word is still opaque
     reject_wait(40,0x3e100901,40); // clobber the spill VGPR
     reject_wait(41,0xbeeb03ff,41); // replace VCC high
     reject_wait(45,0xbefe0402,17); // wrong local restore
@@ -848,6 +897,58 @@ int main() {
     check(translate(changed,64,{.stop=33}).empty()); // VM still outstanding at VCCZ
     changed[9] = 0xbf8c3f70;
     check(!translate(changed,64).empty());
+
+    for (unsigned limit : {7u,8u}) { // empty EXEC or a varying subset of the whole quad
+        const auto code = lane_chain(guarded(intersect(transfer(predicate(true,limit)))));
+        check(translate(code,0,{.stop=6}).empty());
+        check(translate(code,32,{.stop=6}).empty());
+        check(translate(code,64,{.stale=true,.stop=6}).empty());
+        check(translate(code,64,{.missing=true,.stop=6}).empty());
+        // Select another intact lane and use its value twice. Neither
+        // the old SGPR contents nor the first read may change the second.
+        changed = code;
+        changed[45] = code[58];
+        changed[49] = 0x08060204;
+        const auto twice = translate(changed,64);
+        check(twice.contains("as_type<float>(b0[19]) - as_type<float>(r184)"));
+        check(twice.contains("as_type<float>(b0[19]) - as_type<float>(r128)"));
+        auto reject = [&](unsigned word, uint32_t op, unsigned stop,
+                          std::source_location at = std::source_location::current()) {
+            auto bad = code;
+            bad.at(word) = op;
+            check(translate(bad,64,{.stop=stop}).empty(),at);
+        };
+        reject(2,nop,17); // x4 still pending at the first store
+        reject(39,code[39]-1,39); // VCCZ lands inside the arm
+        reject(39,code[39]+1,39); // bypass skips the local restore
+        reject(48,code[50],48); // first consumption before the guarded wait
+        reject(48,drain | 0x100,48);
+        reject(49,drain,49);
+        for (unsigned at : {44u,51u,54u,57u}) {
+            for (unsigned lane : {0u,1u,32u,33u,34u,64u}) // saved pairs, missing lane, out of range
+                reject(at+1,0x10108u | (lane<<9),at);
+            reject(at+1,0x908,at);        // dynamic selector
+            reject(at+1,code[at+1]+1,at); // wrong VGPR
+            reject(at,0xd7600005,at);     // high word instead of the checked low word
+            reject(at,0xd760000a,at);     // local restore pair
+            reject(at,0xbe8403ff,at);     // arbitrary scalar replacement
+        }
+        for (unsigned at : {50u,53u,56u}) {
+            reject(at,0x08000020,at+1); // using a stable SGPR cannot authorize the next reload
+            reject(at,0x08000005,at);   // stale high word
+            reject(at,0x0800006a,at);   // VCC literal in place of the lane value
+            reject(at,0x08000c04,at);   // undefined v6
+            reject(at,0x08001004,at);   // mixed spill VGPR as vector source
+            reject(at,0x08100004,at);   // write over both saved pairs
+        }
+        reject(59,0x0a000c04,59); // missing reverse-subtraction input
+        reject(59,0x0a000005,59); // stale scalar on the reverse path
+        reject(63,0x14108,62);    // wrong snapshot at expanded reload
+        reject(71,0xbefe0402,71); // missing original restore
+        reject(72,nop,73);        // bypass still owes the common wait
+        reject(73,0x08000004,73); // the last reload cannot survive the join
+        reject(73,0x08000220,73); // neither can an arm-only vector
+    }
 
     // Empty EXEC can still fall through when ~W supplies inactive bits.
     // At the join neither the old pair nor the replacement low word is
