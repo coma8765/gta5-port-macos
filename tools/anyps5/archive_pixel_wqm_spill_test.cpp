@@ -1,8 +1,73 @@
 #include "archive_pixel.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include <bit>
 
 using namespace archive_graphics;
 using namespace ShaderRecompiler;
+
+// Execute the generated control's mask and lane effects as a wave, then
+// independently project each fragment through the three emitted exits.
+// Vary the two comparison ballots independently of the input coverage.
+static void check_counted_waves(const RdnaProgram& program, auto check) {
+    auto at = [&](unsigned word) -> const RdnaInstruction& {
+        const auto* i = FindInstructionAtProgramCounter(program,4*word);
+        check(i != nullptr);
+        return *i;
+    };
+    const auto bound = at(32).source1.value;
+    const auto lane = at(75).source1.value;
+    check(lane < 64 && at(29).source1.value == lane && at(68).source1.value == lane);
+    constexpr uint64_t all = ~uint64_t{};
+    constexpr uint64_t masks[]{0,1,2,1ull<<63,0x5555555555555555ull,0xfedcba9876543210ull,all};
+    bool inactive_write = false, helper_only = false, empty_bypass = false, empty_fallthrough = false;
+    for (auto coverage : masks) for (auto first : masks) for (auto second : masks) {
+        uint64_t quad = 0;
+        for (unsigned q = 0; q < 64; q += 4)
+            if (coverage & (15ull<<q)) quad |= 15ull<<q;
+        auto exec = quad, saved = quad;
+        std::array<unsigned,64> spill{}, marker{}, updates{};
+        spill[lane] = at(15).source0.value;
+        while (exec) {
+            const auto n = spill[at(29).source1.value];
+            check(n <= bound);
+            const auto vote = (n < bound ? exec : 0) | ~exec;
+            exec &= vote;
+            saved &= vote;
+            if (!vote) { empty_bypass = true; break; }
+            empty_fallthrough |= !exec;
+            const auto gt = std::rotl(first,int(n)) & exec;
+            for (unsigned r = 0; r < 64; ++r) if (exec & (1ull<<r))
+                marker[r] = (gt & (1ull<<r)) ? at(63).source1.value : at(63).source0.value;
+            exec &= ~gt;
+            if (!exec) break; // nested EXECZ skips the scalar update
+            inactive_write |= !(exec & (1ull<<lane));
+            helper_only |= !(coverage & exec);
+            spill[lane] = spill[at(68).source1.value] + at(73).source1.value;
+            const auto lt = std::rotr(second,int(n)) & exec;
+            for (unsigned r = 0; r < 64; ++r) if (exec & (1ull<<r)) ++updates[r];
+            exec &= ~lt;
+            saved &= ~lt;
+            for (unsigned r = 0; r < 64; ++r) if (exec & (1ull<<r)) marker[r] = at(80).source0.value;
+        }
+        unsigned last = 0;
+        for (unsigned r = 0; r < 64; ++r) {
+            const auto bit = 1ull<<r;
+            if (!(quad & bit)) continue;
+            unsigned increments = 0, tag = 0;
+            bool kept = false;
+            for (unsigned trip = 0; trip < bound; ++trip) {
+                if (first & (1ull<<((r-trip)&63))) { tag = 9; kept = true; break; }
+                ++increments;
+                if (second & (1ull<<((r+trip)&63))) { tag = 3; break; }
+            }
+            check(updates[r] == increments && marker[r] == tag);
+            check(bool(saved & bit) == kept && kept == (tag == at(83).source0.value));
+            last = std::max(last,increments);
+        }
+        check(spill[lane] == last);
+    }
+    check(inactive_write && helper_only && empty_bypass && empty_fallthrough);
+}
 
 int main() {
     using Code = std::vector<uint32_t>;
@@ -315,6 +380,23 @@ int main() {
         code.insert(code.begin(),{0xf4280800,0xfa000040,drain});
         return code;
     };
+    // After the final MAC, select 3 on false and 9 on true. Narrow
+    // EXEC to the 3s, accumulate, increment another fixed-lane word
+    // and replace the VCC literal with a second ordered comparison.
+    auto comparison = [&](Code code, uint32_t threshold) {
+        const Code tail{
+            0x7c0800ff,threshold,               // 61: threshold > v0
+            0x020312f9,0x86860683,             // 63: v1 = VCC ? 9 : 3
+            0x7da40283,0xbf880008,             // 65: EXEC &= 3 == v1
+            0x06000700,0xd7600004,0x14708,     // 67: v0 += v3, s4 = v8[35]
+            0x3e000700,low,two,                // 70: v0 += v0 * v3
+            0x81048104,0x7c02006a};            // 73: s4++, VCC = 2.0 < v0
+        code[28] += tail.size();
+        code[39] += tail.size();
+        code[49] = 0x08060620; // s32 - position.y gives independent per-lane comparison inputs
+        code.insert(code.begin()+61,tail.begin(),tail.end());
+        return code;
+    };
     regs[0xa1b3] = regs[0xa1b4] = 0x302; // position.x in v2
     auto predicate = [&](bool varying, unsigned limit) {
         auto code = masked;
@@ -431,6 +513,37 @@ int main() {
             check(result.contains("join244_0 = p148 ? r240 : r128;"));
             check(result.contains("as_type<float>(b0[0]) - as_type<float>(join244_0)"));
             check(translate(lane_chain(branch),64) == result);
+
+            // The reference uses ordinary SGPRs, a VOP3 select and
+            // SAVEEXEC on the complement of GT. In particular unordered
+            // lanes must survive, unlike an ordered <= comparison.
+            for (uint32_t threshold : {0u,0x80000000u,0x3e800000u,0x7fc00001u,0xff800001u}) {
+                auto reference = independent;
+                reference[17] = 0xbe8803ff; // unconditional threshold in s8
+                reference[18] = threshold;
+                reference[39] = 0xbf880023;
+                reference[49] = 0x08060620;
+                reference.insert(reference.begin()+61,{
+                    0x7c080008,nop,0xd5010001,(106u<<18) | (137u<<9) | 131,
+                    0xbe94376a,0xbf880008, // save s20:21 and mask off GT
+                    0x06000700,0xbe840312,nop,0x3e000700,nop,nop,
+                    0x81048104,0x7c02000f}); // direct reads from s18 and s15
+                auto expected = translate(reference,0);
+                check(expected.contains("p244 = rdna_compare(" + std::to_string(threshold) + "u, r240, 4u);"));
+                check(expected.contains("r252 = (p244) ? 9u : 3u;"));
+                check(expected.contains("join300_0_260 = !p244 ? r280 : r240;"));
+                check(expected.contains("join300_0 = p148 ? join300_0_260 : r128;"));
+                check(expected.contains("s292 = b0[18] + 1u;"));
+                check(expected.contains("p296 = rdna_compare(1073741824u, r280, 1u);"));
+                // Identify exactly the additional equality and substitute
+                // its independent predicate before comparing all outputs.
+                auto actual = translate(comparison(lane_chain(branch),threshold),64);
+                const std::string eq = "    bool p260 = 3u == r252;\n";
+                check(actual.contains(eq) && actual.contains("join300_0_260 = p260 ?"));
+                actual.erase(actual.find(eq),eq.size());
+                actual.replace(actual.find("p260 ?"),4,"!p244");
+                check(actual == expected);
+            }
         }
         // Independent reads from s14 and s15 under SAVEEXEC. Vary the
         // number of uses without changing the control flow or the join.
@@ -948,7 +1061,203 @@ int main() {
         reject(72,nop,73);        // bypass still owes the common wait
         reject(73,0x08000004,73); // the last reload cannot survive the join
         reject(73,0x08000220,73); // neither can an arm-only vector
+
+        const auto compared = comparison(code,half);
+        check(translate(compared,0,{.stop=6}).empty());
+        check(translate(compared,32,{.stop=6}).empty());
+        check(translate(compared,64,{.missing=true,.stop=6}).empty());
+        check(translate(compared,64,{.stale=true,.stop=6}).empty());
+        auto alias = compared;
+        alias[61] = 0x7c0802ff; // v1 is replaced by the select, after comparison
+        check(translate(alias,64).contains("p244 = rdna_compare(1056964608u, r212, 4u);"));
+        auto reject_cmp = [&](unsigned word, uint32_t op, unsigned stop,
+                              std::source_location at = std::source_location::current()) {
+            auto bad = compared;
+            bad.at(word) = op;
+            check(translate(bad,64,{.stop=stop}).empty(),at);
+        };
+        reject_cmp(48,nop,48);        // no guarded drain
+        reject_cmp(59,0x08000020,61); // last conditional reload unused
+        reject_cmp(61,0x7c0200ff,61); // reversed relation
+        reject_cmp(61,0x7c0c00ff,61); // inclusive
+        reject_cmp(61,0x7c2800ff,61); // CMPX changes EXEC
+        reject_cmp(61,0x7c08006a,61); // old scalar literal
+        reject_cmp(61,0x7c080100,61); // vector in place of the literal
+        for (unsigned r : {2u,6u,8u}) { // unmodified position, undefined, mixed spill
+            reject_cmp(61,0x7c0800ff | (r<<9),61);
+            reject_cmp(74,0x7c02006a | (r<<9),74);
+        }
+        auto modified = compared;
+        modified[61] = 0x7c0800f9;
+        modified[62] = 0x06160000; // SDWA NEG
+        check(translate(modified,64,{.stop=61}).empty());
+        modified[61] = 0x7c0800fa;
+        modified[62] = 0xff080000; // cross-lane DPP
+        check(translate(modified,64).empty());
+        modified = compared;
+        modified[28] += 2;
+        modified[39] += 2;
+        modified.insert(modified.begin()+61,{low,two});
+        check(translate(modified,64,{.stop=63}).empty()); // unread VCC_LO
+        for (unsigned at : {63u,65u}) {
+            reject_cmp(at,low,at);
+            reject_cmp(at,0xbeeb03ff,at);
+            // No wave vote or SCC. Pad the two-word select on replacement.
+            for (uint32_t op : {0xbf860001u,select}) {
+                modified = compared;
+                modified[at] = op;
+                if (at == 63) modified[64] = nop;
+                check(translate(modified,64,{.stop=at}).empty());
+            }
+        }
+        for (unsigned bit : {9u,13u,14u,17u,20u,21u,25u,28u,29u})
+            reject_cmp(64,compared[64] ^ (1u<<bit),63);
+        reject_cmp(63,0x021112f9,63); // write over both spills
+        reject_cmp(64,0x86860689,63); // identical arms
+        reject_cmp(65,0x7da40289,65); // opposite result
+        reject_cmp(65,0x7da40083,65); // different VGPR
+        reject_cmp(65,0x06020301,65); // clobber the selected value
+        reject_cmp(66,0xbf890008,66); // EXECNZ
+        reject_cmp(66,0xbf880007,66);
+        reject_cmp(66,0xbf880009,66);
+        reject_cmp(67,0x06000706,67); // missing addend
+        reject_cmp(67,0x06100700,67); // overwrite both saved pairs
+        reject_cmp(68,0xd760000a,68); // overwrite local restore
+        for (unsigned lane : {0u,1u,32u,33u,34u})
+            reject_cmp(69,0x10108u | (lane<<9),68);
+        reject_cmp(70,0x56000700,70); // fused MAC
+        reject_cmp(70,0x3e0c0700,70); // missing accumulator
+        reject_cmp(71,0xbeeb03ff,71); // high word
+        reject_cmp(73,0x81048105,73); // stale high source
+        reject_cmp(73,0x810a8104,73); // local copy
+        reject_cmp(73,0x81048204,73); // wrong increment
+        reject_cmp(74,0x7c02006b,74); // VCC_HI is opaque
+        reject_cmp(74,0x7c02026a,74); // not written by the inner arm
+        reject_cmp(74,0xbf840001,74); // no scalar control flow
+        reject_cmp(75,0xbefe0402,28); // wrong local restore
+        reject_cmp(77,0x14108,76);    // original before expanded
+        reject_cmp(85,0xbefe0402,85); // stale expanded pair
+        reject_cmp(86,0x7e000220,86); // bypass still owes the wait
+        reject_cmp(86,0xbea00380,86);
+        for (unsigned r : {4u,5u,106u,107u}) reject_cmp(87,0x7e000200u | r,87);
+        reject_cmp(87,select,87);     // overflow SCC did not survive
+        reject_cmp(87,0xbf860001,87);
+        reject_cmp(87,0x7e000301,87); // select destination missing on bypass
+        modified = compared;
+        modified[28] += 2;
+        modified[39] += 2;
+        modified[66] += 2;
+        modified.insert(modified.begin()+75,{0xd7610008,0x14604});
+        check(translate(modified,64,{.stop=75}).empty()); // conditional lane write
     }
+
+    // Unlike the unbounded conditional store above, this loop starts at
+    // zero, reads the same lane twice per trip and has a unique latch.
+    // Only the lanes selecting 9 may execute the suffix before both
+    // mask pairs are recovered. v0 is carried across all three exits.
+    auto counted = [&](unsigned limit, unsigned lane) {
+        auto code = comparison(lane_chain(guarded(intersect(transfer(predicate(false,limit))))),half);
+        code[5] = initial;
+        code[16] = 0x10080u | (lane<<9);
+        code[30] = code[69] = 0x10108u | (lane<<9);
+        code[31] = 0x7e0e02f2; // reset v7 before testing the bound
+        code[32] = 0xbf048004u | (limit<<8);
+        code[33] = nop;
+        code[34] = select;
+        code[49] = 0x08060420; // s32 - position.x
+        for (unsigned word : {28u,39u,66u}) code[word] += 7;
+        code.insert(code.begin()+75,{
+            0xd7610008,0x10004u | (lane<<9),   // 75: v8[lane] = s4
+            0x8afe6a7e,0x8a8a6a0a,            // 77: remove VCC from EXEC and s10:11
+            0xbf880002,0x7e020280,0xbf82ffca}); // 79: exit or clear v1 and repeat
+        code.insert(code.begin()+83,{
+            0x7da40289,0xbf88000c,              // 83: retain 9s, skip to first reload
+            0x060000f2,low,two,0xbeeb03ff,half,
+            0x060000f9,add_abs,subtract,four,subtract,two,0x08000020});
+        return code;
+    };
+    const auto cycle = counted(3,4);
+    const auto loop_source = translate(cycle,64);
+    check(loop_source.contains("uint spill112 = 0u;"));
+    check(loop_source.contains("uint spill112v0 = r20;"));
+    check(loop_source.contains("p128 = as_type<int>(spill112) < as_type<int>(3u);"));
+    check(loop_source.contains("p136 = p128 ? true : false;"));
+    check(loop_source.contains("p148 = true && p136;"));
+    check(loop_source.contains("if (!p148) {\n        spill112v7 = r124;\n            break;"));
+    check(loop_source.contains("r252 = (p244) ? 9u : 3u;"));
+    check(loop_source.contains("p260 = 3u == r252;"));
+    check(loop_source.contains("if (!p260) {\n        spill112v0 = r240;"));
+    check(loop_source.contains("spill112Kept = true;\n            break;"));
+    check(loop_source.contains("s292 = spill112 + 1u;"));
+    check(loop_source.contains("if (p296) {\n        spill112v0 = r280;"));
+    check(loop_source.contains("spill112v7 = r124;\n        spill112 = s292;\n    }"));
+    check(loop_source.contains("join388_0 = spill112Kept ? r384 : spill112v0;"));
+    check(loop_source.contains("as_type<float>(b0[0]) - as_type<float>(join388_0)"));
+    for (unsigned lane : {4u,30u,34u,62u}) check(translate(counted(3,lane),64) == loop_source);
+    auto highest = counted(3,63);
+    check(translate(highest,64,{.stop=29}).empty()); // fourth payload word replaced the seed
+    highest[24] -= 1u<<9;
+    highest[58] -= 1u<<9;
+    check(translate(highest,64) == loop_source);
+    for (unsigned bound : {1u,3u,64u}) {
+        auto generated = counted(bound,62);
+        check(translate(generated,64).contains("as_type<int>(spill112) < as_type<int>(" +
+                                             std::to_string(bound) + "u)"));
+        check_counted_waves(RdnaInstructionDecoder{}.Decode(generated),check);
+    }
+    check(translate(cycle,32,{.stop=6}).empty() && translate(cycle,0,{.stop=6}).empty());
+    check(translate(cycle,64,{.missing=true,.stop=6}).empty());
+    check(translate(cycle,64,{.stale=true,.stop=6}).empty());
+    auto reject_cycle = [&](unsigned word, uint32_t value, unsigned stop,
+                            std::source_location at = std::source_location::current()) {
+        auto bad = cycle;
+        bad.at(word) = value;
+        check(translate(bad,64,{.stop=stop}).empty(),at);
+    };
+    reject_cycle(16,0x10881,29); // nonzero seed
+    reject_cycle(30,0x10d08,29); // absent seed
+    reject_cycle(32,0xbf048004,29); // zero bound could skip the first drain
+    reject_cycle(32,0xbf048305,29); // compare stale high SGPR
+    reject_cycle(34,0x85ea7e80,29); // reversed scalar vote
+    reject_cycle(39,cycle[39]+1,39);
+    reject_cycle(45,cycle[30],44); // expose counter to an unrelated subtraction
+    reject_cycle(48,nop,48);
+    reject_cycle(66,cycle[66]+1,66);
+    reject_cycle(69,0x14708,68); // a different, valid scalar lane
+    reject_cycle(73,0x81048105,73);
+    reject_cycle(74,nop,74);
+    reject_cycle(75,0xd7610009,75);
+    for (unsigned lane : {0u,1u,32u,33u,5u,6u,64u})
+        reject_cycle(76,0x10004u | (lane<<9),75); // protected, live, absent or out of range
+    for (unsigned src : {5u,10u,106u,107u,126u,127u})
+        reject_cycle(76,0x10800u | src,75);
+    reject_cycle(76,0x804,75); // dynamic selector
+    reject_cycle(77,0x8afe7e6a,77); // reversed ANDN2
+    reject_cycle(78,0x8a846a04,78); // scratch pair instead of local EXEC
+    reject_cycle(79,0xbf880001,28);
+    reject_cycle(80,0x7e000280,80); // clear an accumulator
+    reject_cycle(81,cycle[81]+1,75); // no checked latch for this header
+    reject_cycle(82,0xbefe0404,28);
+    reject_cycle(83,0x7da40283,83); // wrong side of the split
+    reject_cycle(84,cycle[84]-1,84);
+    reject_cycle(85,0x061002f2,85); // full write to the spill VGPR
+    reject_cycle(88,low,88);
+    reject_cycle(91,sub_abs ^ (1u<<20),90);
+    reject_cycle(96,0x08000004,96); // loop-local scalar after restore
+    reject_cycle(98,0x14108,84); // wrong pair at EXECZ target
+    reject_cycle(100,0x14308,99);
+    reject_cycle(105,0x10308,104);
+    for (unsigned r : {4u,5u,10u,11u,106u,107u}) reject_cycle(108,0x7e000200u | r,108);
+    reject_cycle(108,select,108); // no SCC survives
+    auto after_loop = cycle;
+    after_loop.insert(after_loop.begin()+108,{0xd7600004,0x10908});
+    check(translate(after_loop,64,{.stop=108}).empty()); // no wave counter after the join
+    after_loop[109] = 0x10b08;
+    check(!translate(after_loop,64).empty()); // independent lane survives the same write
+    auto next_reload = cycle;
+    next_reload[84] += 2;
+    next_reload.insert(next_reload.begin()+97,{0xd7600004,0x10b08});
+    check(translate(next_reload,64,{.stop=97}).empty()); // conditional read in retained arm
 
     // Empty EXEC can still fall through when ~W supplies inactive bits.
     // At the join neither the old pair nor the replacement low word is
