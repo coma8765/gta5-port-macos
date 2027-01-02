@@ -77,6 +77,35 @@ void display_window(bool execute, bool mixed_mask = false) {
         IndexedCompilerWindows windows(inventory,target,width,height,true);
         return windows.project(0,1,engine.memory(),registry,owned);
     };
+    {
+        const auto inventory=IndexedLiveInventory::capture(engine,mappings,registry,root,descriptor,vm,false,0,0,owned);
+        auto bindings=scoped_mixed_indexed_draws(inventory,target,width,height,true);
+        check(indexed_detail::translated_display(bindings,true));
+        auto& suffix=bindings.suffix;
+        auto reject=[&](size_t ordinal,std::string_view reason) {
+            try { (void)indexed_detail::translated_display(bindings,true); check(false); }
+            catch (const gpu::Error& e) {
+                check(e.reason==reason && e.offset==bindings.plan.draws.at(ordinal) && e.draw_index==ordinal);
+            }
+        };
+        // Model a retained draw before the wait. The suffix must use
+        // absolute ordinals even across a batch boundary.
+        bindings.plan.draws.insert(bindings.plan.draws.begin(),0);
+        bindings.plan.pre_wait_count=1;
+        reject(1,"invalid_indexed_batch_order");
+        suffix.front().first_ordinal=1;
+        auto& passes=suffix.front().passes;
+        std::swap(passes[0],passes[1]);
+        reject(1,"invalid_indexed_batch_order");
+        std::swap(passes[0],passes[1]);
+        auto last=std::move(passes.back());
+        passes.pop_back();
+        reject(2,"missing_indexed_pair");
+        suffix.push_back({2,{std::move(last)}});
+        check(indexed_detail::translated_display(bindings,true));
+        suffix.clear();
+        reject(1,"missing_indexed_pair");
+    }
     auto window=project();
     const auto wire=indexed_context_wire(1,window.pass,{});
     check(decode_indexed_context(window.capture,1,wire).draw==flip-6);
