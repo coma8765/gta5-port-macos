@@ -7,6 +7,8 @@ if(BUILD_TESTING)
     add_test(NAME gpu.host_timing COMMAND gpu_host_timing_test)
     add_test(NAME gpu.arm_host_time COMMAND "${Python3_EXECUTABLE}" -IB
         "${PROJECT_SOURCE_DIR}/tests/gpu/test_arm_host_time.py")
+    add_test(NAME gpu.golden.aw.manifest COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/gpu/golden/test_manifest.py")
 endif()
 
 if(APPLE)
@@ -546,6 +548,12 @@ if(APPLE)
         target_link_libraries(gpu_first_draw_batch_test PRIVATE gpu_batch_renderer)
         add_test(NAME gpu.first_draw.batch COMMAND gpu_first_draw_batch_test)
         set_tests_properties(gpu.first_draw.batch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+        set(golden_check "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/gpu/golden/check.py"
+            --tools "${PS5_WINDOW_SHADER_TOOLS}")
+        add_test(NAME gpu.golden.aw.translation COMMAND ${golden_check} --projected)
+        add_test(NAME gpu.golden.aw.metal COMMAND ${golden_check} --renderer "$<TARGET_FILE:gpu_observed_metal>")
+        set_tests_properties(gpu.golden.aw.translation gpu.golden.aw.metal PROPERTIES
+            SKIP_RETURN_CODE 77 TIMEOUT 180 RESOURCE_LOCK aw_shader_compiler)
         add_test(NAME gpu.observed.compiled_artifact COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/gpu/compiled_artifact.py" "$<TARGET_FILE:gpu_observed_metal>"
             "$<TARGET_FILE:gpu_draw_profiles_fixture>")
