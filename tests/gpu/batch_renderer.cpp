@@ -63,8 +63,8 @@ int topology_changes() {
     BatchRenderer renderer;
     std::vector<uint8_t> source(pitch*height, 255), target(pitch*height, 0), out;
     const BatchImage images[]{{1,width,height,pitch,source}, {2,width,height,pitch,target}};
-    constexpr Pixel green{0,255,0,255}, magenta{255,0,255,255};
-    const auto left = rectangle(cyan), right = rectangle(green);
+    constexpr Pixel yellow{255,255,0,255}, magenta{255,0,255,255};
+    const auto left = rectangle(cyan), right = rectangle(yellow);
     auto lines = rectangle(magenta);
     // Each independent pair runs through pixel centers on a different row.
     constexpr Word rows[]{1, 3, 6};
@@ -96,19 +96,30 @@ int topology_changes() {
                          {width,height},{width,height}};
     };
     BatchDraw draws[]{draw(0,left), draw(1,lines), draw(2,right)};
-    for (int pass = 0; pass < 2; ++pass) {
-        if (int rc = renderer.run(images, draws, 2, out)) return rc;
+    // Read each prefix independently, then repeat the full batch warm.
+    for (size_t count : {1, 2, 3, 3}) {
+        if (int rc = renderer.run(images, std::span(draws).first(count), 2, out)) return rc;
         check(out.size() == pitch*height, "invalid topology readback");
         for (Word y = 0; y < height; ++y) {
             const bool covered = y == 1 || y == 3 || y == 6;
             for (Word x = 0; x < width; ++x) {
-                const Pixel expected = x >= 48 ? green : covered ? magenta : x < 16 ? cyan : Pixel{};
+                const Pixel expected = count == 3 && x >= 48 ? yellow :
+                                       count >= 2 && covered ? magenta : x < 16 ? cyan : Pixel{};
                 check(std::equal(expected.begin(), expected.end(), out.begin() + pitch*y + 4*x),
                       "wrong triangle/line/triangle coverage");
             }
         }
         check(renderer.translations() == 1 && renderer.pipelines() == 1 && renderer.allocations() == 2,
               "topology change rebuilt resources");
+    }
+    // Disable red on the line pass only. The final rectangle must restore
+    // all channels even though its program is identical to the line pass.
+    draws[1].write_mask = 14;
+    if (int rc = renderer.run(images, draws, 2, out)) return rc;
+    for (Word x = 0; x < width; ++x) {
+        const Pixel expected = x >= 48 ? yellow : Pixel{0,0,255,255};
+        check(std::equal(expected.begin(), expected.end(), out.begin() + pitch + 4*x),
+              "wrong masked line coverage");
     }
     const auto before = out;
     draws[1].raster.vertex_count = 3;

@@ -96,6 +96,12 @@ if(BUILD_TESTING)
         target_link_libraries(gpu_pixel_renderer_test PRIVATE gpu_pixel_renderer)
         add_test(NAME gpu.pixel.renderer COMMAND gpu_pixel_renderer_test)
         set_tests_properties(gpu.pixel.renderer PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+        add_executable(gpu_pixel_publications ../../tests/gpu/pixel_publications.cpp)
+        target_link_libraries(gpu_pixel_publications PRIVATE gpu_pixel_renderer)
+        add_test(NAME gpu.pixel.publications COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/gpu/pixel_replay.py" --publications "$<TARGET_FILE:gpu_pixel_publications>")
+        set_tests_properties(gpu.pixel.publications PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
         add_executable(gpu_pixel_metal ../../tests/gpu/pixel_metal.mm)
         target_compile_options(gpu_pixel_metal PRIVATE -fobjc-arc)
         target_link_libraries(gpu_pixel_metal PRIVATE ps5_gpu "-framework Metal" "-framework Foundation")

@@ -10,11 +10,26 @@
 #include <algorithm>
 #include <functional>
 
-// One self-contained generated PS5S. Only the exact control words select
-// the built-in triangle. Other vertex streams require a validated RDNA pair.
-inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<uint8_t>& output,
-                         ps5::gpu::ImageView* final_layout = nullptr,
-                         std::function<void(ps5::gpu::Address, std::vector<uint8_t>)> publish = {}) {
+namespace pixel_replay {
+struct Draw {
+    ps5::gpu::ImageView texture, target;
+    ps5::gpu::RasterState raster;
+    ps5::gpu::BufferView vertices;
+};
+
+// Borrow the capture through synchronous execution. Keep the reduced events
+// (packet offsets and register snapshots) alongside the resolved draw views.
+// The views describe ranges only until the corresponding acquire has run.
+struct Plan {
+    std::vector<ps5::gpu::Snapshot> resources;
+    std::vector<ps5::gpu::OrderedEvent> events;
+    std::vector<Draw> draws;
+    std::span<const ps5::gpu::Word> vertex, fragment;
+    std::size_t record_size;
+};
+
+// Only the exact generated control words select the built-in triangle.
+inline Plan resolve(const ps5::gpu::SubmissionCapture& capture) {
     using namespace ps5::gpu;
     validate_submission(capture);
     if (capture.origin != Origin::generated) throw Error{"generated_only", 8};
@@ -55,7 +70,7 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
     };
     CommandReducer reducer(vertex.empty() ? control : typed ? attributes : pair);
     // Offline replay validates a recorded flip without presenting the target.
-    const auto events = !input.words.empty() && input.words.front() == 0xc0001200
+    auto events = !input.words.empty() && input.words.front() == 0xc0001200
         ? reducer.reduce_frame(input, capture.commands.address).events
         : reducer.reduce_ordered(input, capture.commands.address);
     const auto packets = inspect(input);
@@ -64,15 +79,7 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
                                       : address - view.address < view.bytes.size();
     };
 
-    // Validate all bindings before submitting any GPU work. The borrowed
-    // spans establish extent only. Actual bytes come from the visible version.
-    struct Draw {
-        ImageView texture, target;
-        RasterState raster;
-        BufferView vertices;
-    };
     constexpr auto xyuv_size = VertexFetch::words * sizeof(Word);
-    constexpr auto packed_limit = std::max(6 * xyuv_size, streamed_vertices * AttributeProgram::record_bytes);
     const auto record_size = typed ? AttributeProgram::record_bytes : xyuv_size;
     std::vector<Draw> draws;
     for (const auto& event : events) {
@@ -140,6 +147,17 @@ inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<
     }
     if (draws.empty()) throw Error{"workload_order", input.words.size()};
 
+    return {std::move(resources), std::move(events), std::move(draws), vertex, code, record_size};
+}
+}
+
+inline int replay_pixel(const ps5::gpu::SubmissionCapture& capture, std::vector<uint8_t>& output,
+                        ps5::gpu::ImageView* final_layout = nullptr,
+                        std::function<void(ps5::gpu::Address, std::vector<uint8_t>)> publish = {}) {
+    using namespace ps5::gpu;
+    const auto [resources, events, draws, vertex, code, record_size] = pixel_replay::resolve(capture);
+    constexpr auto packed_limit = std::max(6 * VertexFetch::words * sizeof(Word),
+                                           streamed_vertices * AttributeProgram::record_bytes);
     ResourceVersions versions(resources);
     PixelRenderer renderer;
     std::size_t index = 0;
