@@ -67,6 +67,10 @@ path. `Work::automatic` names just one case in the
 
 ## How a draw becomes a Metal pass
 
+Follow the [RDNA → SPIR-V → MSL → Metal pipeline](SHADER_PIPELINE.md)
+for the compiler inputs, artifacts and checks that connect a guest
+program to a Metal draw.
+
 For an ordered non-indexed frame, the [command reducer](../../src/gpu/commands.cpp#L285-L312)
 records draws and synchronization events with their packet offsets and
 register state. The [executor](../../experiments/live/scoped_automatic.hpp)

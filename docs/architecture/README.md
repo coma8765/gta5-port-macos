@@ -9,6 +9,7 @@ for reports from specific builds and runs.
 | --- | --- |
 | [CPU runtime](CPU_RUNTIME.md) | Program admission, instruction dispatch, guest memory and service calls |
 | [GPU architecture](GPU_RUNTIME.md) | Command submission, shader binding, Metal rendering, guest flips and window presentation |
+| [Guest shader pipeline](SHADER_PIPELINE.md) | RDNA → SPIR-V → MSL → Metal, shader reuse and verification of a draw |
 
 ## From selection to display
 
