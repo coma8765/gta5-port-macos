@@ -481,7 +481,8 @@ void verify_call_releases(std::span<const OrderedEvent> events, const call_detai
 
 std::vector<Word> verified_child(Submission input, Address commands, std::span<const Packet> body,
                                  size_t i, std::span<const OrderedEvent> events,
-                                 const std::set<Address>& releases, DepthPrefix& prefix) {
+                                 const std::set<Address>& releases, DepthPrefix& prefix,
+                                 const std::function<bool(Snapshot)>& indexed_input) {
     using call_detail::require;
     using namespace ps5::runtime::live_profile;
     require(i && i+1 < body.size() && input.words[body[i-1].offset] == 0xc0022000 &&
@@ -500,7 +501,8 @@ std::vector<Word> verified_child(Submission input, Address commands, std::span<c
             const BufferRange target{pointer(packet.payload), (packet.payload[2] & 0xfffffu) * sizeof(Word)};
             return call_detail::overlaps(target, {r.address, r.data.size()});
         };
-        if (!std::ranges::any_of(body, reserved)) available.push_back(r);
+        if (!std::ranges::any_of(body, reserved) && (!indexed_input || indexed_input(r)))
+            available.push_back(r);
     }
     auto& proof = prefix.proof;
     const auto prior_predicate = proof.predicate;
@@ -508,7 +510,11 @@ std::vector<Word> verified_child(Submission input, Address commands, std::span<c
     proof.child = {jump.child, jump.count * sizeof(Word)};
     proof.predicate = {jump.predicate, 8};
     require(!call_detail::overlaps(proof.child, proof.predicate));
-    if (prefix.call) {
+    if (indexed_input) {
+        // The adjacent queue proof accounted for both draws and every
+        // preceding packet. Only disjoint, unused owners remain visible.
+        require(!prefix.call);
+    } else if (prefix.call) {
         verify_call_releases(events, proof);
         proof.separate(proof.child);
         // The same unchanged predicate may be sampled again. Neither
@@ -1077,11 +1083,11 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     size_t indexed_marker = body.size(), delayed_grid = body.size();
     size_t prelaunch_event = body.size(), validated_cache = body.size();
     std::set<Address> releases;
-    // Only a journal-proven wait can authorize one more call, at one
-    // precise parent packet. Neither child may call another buffer.
+    // A journal-proven wait can authorize a terminal call after the
+    // volume stores or the indexed draws. Neither path permits nesting.
     bool called = false;
     DepthPrefix prefix;
-    size_t volume_wait = body.size(), second_call = body.size();
+    size_t volume_wait = body.size(), terminal_call = body.size();
     bool scratch_owned = false, command_alias = false;
     auto check_alias = [&](Address address, size_t bytes, size_t offset) {
         if (!overlaps_commands(address, bytes)) return;
@@ -1114,14 +1120,16 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
         // Only the checked return and reset can reach this terminal flip.
         // Reserve its entire allocation against both child and parent reads,
         // prior stores and every trailing release. No display data is sampled.
-        if (i == second_call + 2) {
+        if (i == terminal_call + 2) {
             if (!flip || header != 0xc004105c) throw Error{"unsupported_operation", p.offset};
             const auto w = p.payload;
             const auto slot = flip({p.offset, w[0], w[1], w[2], pointer(w.subspan(3))});
             auto& proof = prefix.proof;
             try {
                 proof.separate(slot);
-                proof.read_exact(slot);
+                // The indexed color slot was already proved and written.
+                // Its pre-draw snapshot is absent from the call's view.
+                if (!setup.packet) proof.read_exact(slot);
             } catch (const Error&) {
                 throw Error{"unsupported_operation", p.offset};
             }
@@ -1154,7 +1162,7 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (i+2 >= body.size() || input.words[body[i+1].offset] != 0xc0022000 ||
                 input.words[body[i+2].offset] != 0xc0023f01)
                 throw Error{"unsupported_operation", body[i+1].offset};
-            second_call = i+2;
+            terminal_call = i+2;
             continue;
         }
         if (!frame && policy == FramePolicy::generic && !sync.active() && marker(i)) {
@@ -1188,11 +1196,14 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
             if (reg == uc + 0x243) pending->draw.type = value;
         };
         if (!frame && mixed && policy == FramePolicy::generic && header == 0xc0023f01 &&
-            !sync.active() && (!called || i == second_call) && owns_commands()) {
+            !sync.active() && (!called || i == terminal_call) && owns_commands()) {
             try {
-                const auto child = verified_child(input, commands, body, i, *ordered, releases, prefix);
-                if (!child.empty() && return_from_child(child, input.snapshots, writable(), write, depth))
+                const auto child = verified_child(input, commands, body, i, *ordered, releases, prefix,
+                                                  setup.call_input);
+                const auto memory = setup.packet ? prefix.proof.memory : input.snapshots;
+                if (!child.empty() && return_from_child(child, memory, writable(), write, depth))
                     prefix.call = i;
+                if (setup.packet) terminal_call = i;
                 called = true;
                 continue;
             } catch (const std::runtime_error&) {

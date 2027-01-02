@@ -188,6 +188,9 @@ class CommandReducer {
     struct SetupProof {
         std::function<void(std::size_t, std::span<const OrderedEvent>)> packet;
         std::function<bool(const CommandEvent&)> launch;
+        // Only the adjacent history proof can supply unclaimed owners
+        // after an indexed launch. Also restrict the closing releases.
+        std::function<bool(Snapshot)> call_input;
     };
 
     bool (*allowed)(Word);

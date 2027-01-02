@@ -312,8 +312,11 @@ struct AdjacentSetup {
     std::span<const Word> words;
     std::span<const Snapshot> memory;
     std::span<const Packet> packets;
+    std::vector<BufferRange> programs;
     IndexedDrawProof::Owners owners{};
     std::optional<size_t> wait_index{};
+    std::optional<size_t> call{};
+    std::optional<FlipRequest> flipped{};
     std::map<Address, Word> reusable{};
     Address mask{};
     size_t draws{};
@@ -371,7 +374,7 @@ struct AdjacentSetup {
         const auto prefix = packets.first(end-packets.begin());
         const auto& port = *display.registration;
         const auto color = port.address(packets[*wait_index].payload[1]);
-        IndexedDrawProof proof{submission, draw, memory, port, owners};
+        IndexedDrawProof proof{submission, draw, memory, port, programs, owners};
         proof.setup(prefix);
         proof.bindings();
         const auto next_mask = proof.attachments(color, mask);
@@ -398,10 +401,39 @@ struct AdjacentSetup {
         return false;
     }
 
+    // extend and check_inputs excluded partial aliases, prior writes and
+    // command scratch. Every draw operand, setup table and timestamp has
+    // an exact owner, so removing its base excludes the entire allocation.
+    // Do not reinterpret a shared allocation from the retired submission.
+    bool call_input(Snapshot r) const {
+        if (!call || owners.contains(r.address) ||
+            std::ranges::find(prior.resources, r.address, &Resource::address) != prior.resources.end() ||
+            !IndexedDrawProof::outside_programs(programs, {r.address, r.data.size()})) return false;
+        const auto& port = *display.registration;
+        return std::ranges::none_of(port.addresses, [&](Address base) {
+            return r.address < base ? base-r.address < r.data.size() : r.address-base < port.allocation_size();
+        });
+    }
+
+    BufferRange flip(FlipRequest request) {
+        const auto wait = packets[*wait_index].payload;
+        if (request.handle != wait[0] || request.buffer != wait[1] || request.mode != 1)
+            throw Error{"unsupported_operation", request.offset};
+        flipped = request;
+        const auto& port = *display.registration;
+        return {port.address(request.buffer), port.allocation_size()};
+    }
+
     void check(size_t i, std::span<const OrderedEvent> events) {
         const auto& p = packets[i];
         const auto header = words[p.offset];
-        if (!wait_index) {
+        if (call) {
+            // The shared call decoder verifies the complete triplet,
+            // including the reset. Only the matching flip may follow it.
+            if ((i == *call && header == 0xc0023f01) ||
+                (i == *call+1 && header == 0xc0022000) ||
+                (i == *call+2 && header == 0xc004105c)) return;
+        } else if (!wait_index) {
             if (header == 0xc0021018) return wait(i, events);
             if (header == 0xc0107600 && p.payload[0] == 0x240) return;
             if (header == 0xc0039f00 || header == 0xc0064900) return check_owner(p);
@@ -413,6 +445,12 @@ struct AdjacentSetup {
             // rejects it. Its only writes are inside the protected parent.
             if (header == 0xc0004600 && p.payload[0] == 0x407) return;
         } else {
+            if (draws == 2 && header == 0xc0022000 && p.payload[0] == 0x31100 &&
+                packets[i-2].opcode == 0x35 && packets[i-1].opcode == 0x9f &&
+                i+1 < packets.size() && words[packets[i+1].offset] == 0xc0023f01) {
+                call = i+1;
+                return;
+            }
             // Only register and index setup can follow the barrier. UC
             // queue control tags are not ordinary register writes.
             if (!p.pairs.empty()) {
@@ -506,12 +544,21 @@ public:
             std::vector<OrderedEvent> events;
             if (!prior && mixed) {
                 mixed->check_inputs(display, commands, memory);
-                AdjacentSetup setup{*mixed, display, input.words, memory, packets};
+                AdjacentSetup setup{*mixed, display, input.words, memory, packets,
+                                    IndexedDrawProof::declarations(requested)};
+                size_t sync_start{};
                 reducer.reduce_impl(input, commands.address, &events, nullptr, FramePolicy::generic,
-                                    DrawSupport::mixed, {}, {}, {}, {
+                                    DrawSupport::mixed, {}, {}, [&](FlipRequest request) {
+                    sync_start = events.size();
+                    return setup.flip(request);
+                }, {
                     [&](size_t index, auto preceding) { setup.check(index, preceding); },
-                    [&](const CommandEvent& draw) { return setup.launch(requested, draw); }
+                    [&](const CommandEvent& draw) { return setup.launch(requested, draw); },
+                    [&](Snapshot r) { return setup.call_input(r); }
                 });
+                if (setup.flipped)
+                    check_flip_events(display, packets, std::span(events).subspan(sync_start),
+                                      setup.flipped->offset, nullptr);
                 return events;
             }
             std::optional<RenderingWaitRequest> waited;

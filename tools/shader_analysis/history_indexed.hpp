@@ -20,6 +20,7 @@ struct IndexedDrawProof {
     const CommandEvent& draw;
     std::span<const Snapshot> memory;
     const OfflineDisplay& port;
+    std::span<const BufferRange> programs;
     Owners used;
     std::set<Word> fresh{};
 
@@ -134,19 +135,25 @@ struct IndexedDrawProof {
         claim(uniform, 16);
     }
 
-    // Even a program not selected at this draw retains its header and
-    // code allocation. A conflicting declaration cannot grant write access.
-    void exclude_programs(BufferRange output) const {
+    // Reserve even unselected declarations before the first launch.
+    // Declared code may cover only part of another allocation.
+    static std::vector<BufferRange> declarations(const SubmissionCapture& submission) {
         using program_detail::read_field;
+        std::vector<BufferRange> ranges;
         for (const auto& r : submission.resources) {
             if (r.bytes.size() < 96 || read_field(r, 0, 4) != 0x34333231 || read_field(r, 4, 4) != 24)
                 continue;
-            const auto base = read_field(r, 16, 8), size = read_field(r, 68, 4);
-            // The output has a single exact owner, so another header
-            // cannot overlap it partially. Declared code can be interior.
-            check(r.address != output.address);
-            check(base < output.address ? output.address-base >= size : base-output.address >= output.bytes);
+            ranges.push_back({r.address, r.bytes.size()});
+            ranges.push_back({read_field(r, 16, 8), size_t(read_field(r, 68, 4))});
         }
+        return ranges;
+    }
+
+    static bool outside_programs(std::span<const BufferRange> programs, BufferRange owner) {
+        return std::ranges::all_of(programs, [&](BufferRange r) {
+            return r.address < owner.address ? owner.address-r.address >= r.bytes
+                                             : r.address-owner.address >= owner.bytes;
+        });
     }
 
     // The tiled display layout in scoped_indexed_draw.hpp uses FMASK at
@@ -181,8 +188,8 @@ struct IndexedDrawProof {
         // snapshots or making either available to another consumer.
         if (previous_mask) check(mask == previous_mask);
         else claim(mask, bytes);
-        exclude_programs({mask, bytes});
-        exclude_programs({color, port.allocation_size()});
+        check(outside_programs(programs, {mask, bytes}));
+        check(outside_programs(programs, {color, port.allocation_size()}));
         return mask;
     }
 };

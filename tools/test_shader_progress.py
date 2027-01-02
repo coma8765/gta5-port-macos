@@ -122,7 +122,7 @@ def arithmetic():
                    input='\n'.join(source), text=True, check=True)
 
 
-def indexed_history(run, start):
+def indexed_history(run, start, graphics_barrier):
     # Generated from tests/gpu/indexed_vertex.s (V# 1) and interpolation.s
     # (M0 in S16). The selected three indices start one element past base.
     vs = raw(0x93ebff03, 0x80008, 0x8f6a8c6b, 0x8700ff03, 0xff, 0x887c6a00,
@@ -303,6 +303,153 @@ def indexed_history(run, start):
     for base in (0x87000, 0x88000, 0x89000, 0x81000, 0x81100):
         second([context[0], base, 0, context[3], len(inputs[base])//8] + prefix,
                want=f'blocked\t{end}\tunproven_setup_owner')
+
+    # The same parent offsets must hold for either branch and every child
+    # length. The child may update SH, UC and instances, but CX is local.
+    enable = [0xc0022000, 0x31100, 0x92000, 0]
+    disable = [0xc0022000, 0x1100, 0, 0]
+    jump = [0xc0023f01, 0x93000, 0, 0x0f200002]
+    short = [0xc0002f00, 2]
+    push = [0xc0031068, 3, 0, 0, 0]
+    pop = [0xc0011068, 2, 0]
+    local = [0xc0039f00, 0x94000, 0, 0x80000000, 1]
+    child = push + local + [0xc0017600, 8, 0] + short + pop
+    set_at = after + len(restore)
+    call_at = set_at + len(enable)
+    flip_at = call_at + len(jump + disable)
+    def blocked(at):
+        return f'blocked\t{at}\tunsupported_operation'
+
+    rejected = blocked(call_at)
+    success = 'reduced\t2'
+
+    def guarded(want, body=short, value=0, change=None, suffix=(), samples=3, **kwargs):
+        words = enable + jump[:3] + [0x0f200000 | len(body)] + disable
+        assets = {**restored, 0x92000: struct.pack('<Q', value), 0x93000: raw(*body),
+                  0x95000: bytes(8), 0x96000: bytes(8)}
+        if change:
+            change(words, assets)
+        second(data=assets, draw=packet + restore + words + list(suffix),
+               want=want, samples=samples, **kwargs)
+
+    def supply(words, assets):
+        assets[0x94000] = raw(0x318, 0)
+
+    guarded(success)
+    guarded(success, child)  # A skipped child never looks up its missing table.
+    guarded(rejected, child, 1 << 32)
+    guarded(success, child, 1 << 32, supply)
+    guarded(success, [0xc0036400, *local[1:]], 1, supply)
+    guarded(success, [0xc0036300, *local[1:]], 1, supply)
+    for bad in (push, pop, push + push + pop + pop, local, short[:-1],
+                push + [0xc0004600, 0x2e] + pop,
+                jump, [jump[0], 0x90000, 0, jump[3]], enable + jump + disable, packet,
+                [0xc0031500, 1, 1, 1, 0x41], [0xc000ff00, 0], [0xc0001000, 1]):
+        guarded(rejected, bad, 1, supply)
+    guarded(f'blocked\t{call_at}\tinvalid_instances', [0xc0002f00, 0], 1)
+    guarded(f'blocked\t{call_at}\tunproven_depth_shader_state',
+            push + [0xc0004600, 0x2c, 0xc0012d00, 3, 2] + pop, 1)
+    guarded(rejected, suffix=enable + jump + disable)  # Two IBs claim the same child.
+    for extra in (enable + [jump[0], 0x98000, *jump[2:]] + disable, packet, restore, disable, short):
+        guarded(blocked(flip_at), suffix=extra)
+    # No call before draw two, without the CX table, or after a gap.
+    attempt(blocked(end + len(restore)), restore + enable + jump + disable, data=restored)
+    second(draw=packet + enable + jump + disable, want=blocked(after))
+    second(data=restored, draw=packet + restore + short + enable + jump + disable,
+           want=blocked(set_at + len(short)))
+    guarded(blocked(set_at), change=lambda p, m: p.__delitem__(slice(4, 12)))
+    guarded(rejected, change=lambda p, m: p.__delitem__(slice(8, 12)))
+    for pos, bit in [(0, 1), (1, 1), (4, 1)]:
+        guarded(blocked(set_at), change=lambda p, m: p.__setitem__(pos, p[pos] ^ bit))
+    for pos, bit in [(2, 4), (3, 1 << 16)]:
+        guarded(f'blocked\t{set_at}\tinvalid_predicate', change=lambda p, m: p.__setitem__(pos, p[pos] ^ bit))
+    for pos, bit in [(5, 2), (6, 1 << 16), (7, 2), (7, 1 << 20), (8, 1), (9, 1), (10, 16), (11, 1)]:
+        guarded(rejected, change=lambda p, m: p.__setitem__(pos, p[pos] ^ bit))
+    # An exact predicate, IB and (only when taken) table must each have
+    # their own fresh allocation. Contiguous partial snapshots don't count.
+    for addr, body, value in [(0x92000, short, 0), (0x93000, short, 0), (0x94000, child, 1)]:
+        for size in (0, 7, 9):
+            def resize(words, assets):
+                if size:
+                    assets[addr] = bytes(size)
+                else:
+                    assets.pop(addr, None)
+            guarded(rejected, body, value, resize)
+        guarded(rejected, body, value, lambda p, m: m.update({addr: bytes(4), addr+4: bytes(4)}))
+    guarded(rejected, change=lambda p, m: p.__setitem__(5, 0x92000))
+    for addr in (0x21000, 0x22000, 0x23000, 0x80300, 0x80600, 0x90000):
+        for pos in (2, 5):
+            guarded(rejected, change=lambda p, m: p.__setitem__(pos, addr))
+        guarded(rejected, push + [local[0], addr, *local[2:]] + pop, 1)
+    for addr in (0x92000, 0x93000):
+        guarded(rejected, push + [local[0], addr, *local[2:]] + pop, 1)
+    for addr in (0x110000, 0x120000, 0x81000, 0x88000, 0x89000, 0x8f000):
+        # Match the full extent, including the planes. Even a skipped IB
+        # must not be assigned one of the existing draw owners.
+        size = len(more[addr])
+        guarded(rejected, change=lambda p, m: p.__setitem__(slice(5, 8), [addr, 0, 0x0f200000 | (size//4)]))
+    guarded(rejected, shared={0x92000: bytes(8)})
+    guarded('blocked\t0\tconflicting_mixed_history', shared={0x92000: raw(1, 0)})
+    # A third slot is neither the previous flip nor the waited surface.
+    # Its interior still cannot supply a predicate, IB or register table.
+    for pos in (2, 5):
+        def in_slot(words, assets):
+            assets[0x130010] = assets.pop(words[pos])
+            words[pos] = 0x130010
+        guarded(rejected, change=in_slot, extra_slot=True)
+    guarded(rejected, push + [local[0], 0x130010, *local[2:]] + pop, 1,
+            lambda p, m: m.update({0x130010: raw(0x318, 0)}), extra_slot=True)
+    for addr in (0x4000, 0x1c000, 0x20000, 0x50000):
+        def stale(words, assets):
+            words[5] = addr - 4
+            assets[addr-4] = assets.pop(0x93000)
+        reason = 'stale_call_history' if addr == 0x4000 else 'stale_mixed_history'
+        guarded('blocked\t0\t' + reason, change=stale)
+
+    def conflict(addr):
+        def change(words, assets):
+            supply(words, assets)
+            assets[0x97000] = header(0x97000, addr+4, 8)
+        return change
+
+    for addr in (0x92000, 0x93000, 0x94000):
+        guarded(rejected, child, 1, conflict(addr))
+
+    # Derive the two scratch addresses from the parent, without counting
+    # child words. Both closing labels must still be unclaimed.
+    request = [0xc004105c, 7, 4, 1, 0, 1]
+    ending = request.copy()
+    for gcr in (0x103e0, 0x1c3e1):
+        at = flip_at + len(ending)
+        ending += graphics_barrier(at, (0x90000 + 4*(at+9) + 7) & ~7, gcr)
+    close_at = flip_at + len(ending)
+    ending += [0xc0064900, 0x06000528, 0x60000000, 0x95000, 0, 0, 0, 0,
+               0xc0064900, 0x06000528, 0x42000000, 0x96000, 0, 0, 0, 0]
+    guarded(success, child, suffix=ending, samples=4)
+    guarded(success, child, 1 << 32, supply, ending, 4)
+    guarded(blocked(flip_at+len(ending)), suffix=ending + request, samples=4)
+    for pos in (0, 1, 2, 3):
+        bad = ending.copy()
+        bad[pos] ^= 1
+        guarded(blocked(flip_at), suffix=bad, samples=4)
+    cursor = len(request)
+    while cursor < len(ending):
+        at = flip_at + cursor
+        guarded(f'blocked\t{at}\tincomplete_sync', suffix=ending[:cursor], samples=3 + int(at > close_at))
+        bad = ending.copy()
+        bad[cursor+1] ^= 1
+        guarded(f'blocked\t{at}\tunsupported_sync', suffix=bad, samples=4)
+        cursor += 2 + ((ending[cursor] >> 16) & 0x3fff)
+    assert cursor == len(ending)
+    for at in (close_at, close_at+8):
+        for addr in (0x23000, 0x80600, 0x92000, 0x94000, 0x110000, 0x120000):
+            bad = ending.copy()
+            bad[at-flip_at+3] = addr
+            guarded(f'blocked\t{at}\tunsupported_sync', child, 1, supply, bad, 4)
+    guarded(f'blocked\t{close_at}\tunsupported_sync', change=conflict(0x95000), suffix=ending, samples=4)
+    guarded(f'blocked\t{close_at}\tunsupported_sync', shared={0x95000: bytes(8)}, suffix=ending, samples=4)
+    guarded(f'blocked\t{close_at+8}\tunsupported_sync', suffix=ending[:-5] + [0x95000] + ending[-4:], samples=4)
+    guarded('blocked\t0\ttarget_clock_mismatch', suffix=ending)
 
 
 def fixtures(probe, tmp):
@@ -1284,13 +1431,14 @@ def fixtures(probe, tmp):
         many = push_cx + [0xc0002f00, 1 << 24] + pop_cx
         adjacent(f'blocked\t{restored_at}\tunsupported_draw', after=sync + draw, child=many)
 
-        def tiled_draw(want, words, resources, shared=None, **kwargs):
-            tiled = 'display_range 7 16 16 3 2 1048576 1114112 0 0 0\n'
+        def tiled_draw(want, words, resources, shared=None, samples=3, extra_slot=False, **kwargs):
+            slots = '3 1048576 1114112 1245184' if extra_slot else '2 1048576 1114112'
+            tiled = f'display_range 7 16 16 3 {slots} 0 0 0\n'
             data = successor(next_setup + other_wait + after_wait + sync + words, {**next_memory, **resources})
-            finish(want, following=data, following_clocks=3, displays=(tiled,)*4,
+            finish(want, following=data, following_clocks=samples, displays=(tiled,)*4,
                    change=lambda p, m: m.update({0x100000: bytes(65536), **(shared or {})}), **kwargs)
 
-        indexed_history(tiled_draw, restored_at)
+        indexed_history(tiled_draw, restored_at, graphics_barrier)
 
         volume(tail, 'blocked\t0\tcapture_target_mismatch', stale=True)
         rejected = f'blocked\t{12+at}\tunsupported_dispatch'
