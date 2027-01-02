@@ -198,7 +198,7 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         exec_spill.check(i,require);
         if (wqm_spill.live()) {
             require(wqm && pc >= skip_until);
-            wqm_spill.check(i,pred,sm,pending,require);
+            wqm_spill.check(i,pred,inputs,sm,pending,require);
         }
         if (entry_spill.high != entry_spill.none && entry_spill.low == entry_spill.none)
             require(!wqm && !pred.guarded() && i.op != O::SWqmB64 && i.op != O::SAndSaveexecB64 &&
@@ -355,7 +355,8 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
             require((masked_write || i.family != F::MUBUF || pc == late_descriptor.consumer ||
                      vcc_descriptor.formatted.load(pc)) &&
                     i.family != F::EXP &&
-                    i.op != O::VWritelaneB32 && (i.op != O::VReadlaneB32 || wqm_spill.filtered));
+                    (i.op != O::VWritelaneB32 || wqm_spill.counter_store(pc)) &&
+                    (i.op != O::VReadlaneB32 || wqm_spill.filtered));
             // No other control edge or scalar effect may change this mask.
             // SMEM still goes through the wave-activity check below.
             const auto end = pred.regions.back().filter_restore;
@@ -506,6 +507,10 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                                    PixelAbsExec::encoding(i),false,move_sdwa)) &&
                 plain(i.source1,mods || select_mods || compare_mods || med_abs || med_neg || packed_abs) &&
                 plain(i.source2,mods) && plain(i.source3));
+        if (wqm_spill.cycle && wqm_spill.lower(program,i,pred,inputs,spills,body,require)) {
+            pc += 4*i.wordCount;
+            continue;
+        }
         if (mask_loop && mask_loop->lower(i,pred,inputs,sm,body,read,require)) {
             if (pc == mask_loop->work.latch) {
                 skip_until = pc+8; // the checked saved-set restore is part of the loop
@@ -1427,6 +1432,11 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
         case O::VCmpxLeF32: case O::VCmpxNeqF32: case O::VCmpxNgtF32:
         case O::VCmpxLtF32: case O::VCmpxGtF32: case O::VCmpxNleF32:
         case O::VCmpxNltF32: {
+            if (i.op == O::VCmpxEqU32 && wqm_spill.filtered) {
+                const auto bit = define("bool",exec_comparison(i,read,pred.compare_float,require));
+                pred.enter(bit,pc,0,wqm_spill.filtered->copy.pair,inputs,require);
+                break;
+            }
             if (i.op == O::VCmpxLtF32 && !wqm && pred.guarded()) {
                 require(!loop && !outer && !row && !mask_loop && back_edges.empty() &&
                         !pending && choices.waiting.empty() && sm.pending_words().none() &&
@@ -1701,6 +1711,12 @@ inline PixelStage pixel_msl(const ShaderRecompiler::RdnaProgram& program, const 
                 if (dst == saved && saved != pred.none) {
                     require(request.verified_draw && lane_width == 64 && wqm);
                     wqm_spill.displace(i,key,exec_spill,pred,require);
+                    if (auto edge = back_edges.find(pc-4); edge != back_edges.end()) {
+                        require(!loop && !outer && !mask_loop && !pred.guarded() && choices.waiting.empty());
+                        save(spills.at(key));
+                        wqm_spill.begin(program,pc-4,edge->second,key,pred,inputs,sm,spills,body,require);
+                        break;
+                    }
                 }
                 save(spills.at(key));
             }
