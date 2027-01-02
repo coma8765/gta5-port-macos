@@ -16,7 +16,7 @@ from stage_compiler import (CROSS_REVISION, METAL_KIND, METAL_STANDARD, STAGES, 
                             check_varyings, constant_storage_address_space, push_dwords, run,
                             stage_abi, translate_stage)
 from barycentric import fragment_module, plan, vertex_module
-from frame_manifest import PRODUCER_REVISION, is_digest, require, sha, validate_module, verify_ordered
+from frame_manifest import PRODUCER_REVISION, is_digest, require, sha, stage_context, validate_module, verify_ordered
 
 def json_bytes(value):
     return (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
@@ -140,7 +140,8 @@ def _identify(helper, validator, metal, metallib, assembler, disassembler, inlin
         toolchain = {f"{name}_sha256": value for name, value in zip(files, digests)}
         require(revision.result() == CROSS_REVISION, "unexpected_spirv_cross_revision")
 
-    toolchain.update(validator_version=validator_version.result(), spirv_cross_revision=CROSS_REVISION, metal_version=metal_version.result(),
+    toolchain.update(validator_version=validator_version.result(), spirv_cross_revision=CROSS_REVISION,
+                     metal_version=metal_version.result(),
                      metallib_version=library_version.result(), standard=METAL_STANDARD,
                      resource_mode="discrete")
     if assembler is not None:
@@ -157,7 +158,8 @@ def _identify(helper, validator, metal, metallib, assembler, disassembler, inlin
     source = Path(__file__).resolve()
     resources = Path(resources.result())
     namespace = ArtifactCache.namespace(toolchain, resources,
-        [source, source.with_name("stage_compiler.py"), source.with_name("barycentric.py"), source.with_name("frame_manifest.py"),
+        [source, source.with_name("stage_compiler.py"), source.with_name("barycentric.py"),
+         source.with_name("frame_manifest.py"),
          source.with_name("metal_artifact_cache.py"), source.with_name("metal_regions.py"),
          source.with_name("metal_ranges.py")])
     return CompilerIdentity(toolchain, namespace, resources)
@@ -373,7 +375,8 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
                 source = draw.get(stage, {})
                 if "module" not in source:
                     return {"status": "unavailable", "reason": source.get("error", "source_stage_unavailable")}
-                replacement = lower(stage, source, lowering, row["packet_word_offset"]) if lowering is not None else None
+                with stage_context(stage, row["packet_word_offset"]):
+                    replacement = lower(stage, source, lowering, row["packet_word_offset"]) if lowering else None
                 stage_result = translate(stage, source, replacement).copy()
                 reflection = (snapshot / source["reflection"]).read_bytes()
                 stage_result.update(request_sha256=source["request_sha256"],
@@ -414,9 +417,11 @@ def _pack(capture, frame, output, helper, validator, metal, metallib, assembler=
                         wait(results)
                         for stage, result in zip(STAGES, results):
                             row[stage] = result.result()
-                            require(row[stage]["status"] == "translated", "barycentric_stage_translation_unavailable")
-                    check_varyings(row["vertex"]["binding_remap"], row["fragment"]["binding_remap"],
-                                   reflections["fragment"]["fragment_parameters"], lowering)
+                            if row[stage]["status"] != "translated":
+                                raise ValueError(f"{stage}: {row[stage]['reason']}")
+                    with stage_context("fragment", row["packet_word_offset"]):
+                        check_varyings(row["vertex"]["binding_remap"], row["fragment"]["binding_remap"],
+                                       reflections["fragment"]["fragment_parameters"], lowering)
                     key = tuple(row[stage]["translation_key"] for stage in STAGES)
                     if key not in pair_cache:
                         pair_cache[key] = workers.submit(link, key)

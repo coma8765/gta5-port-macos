@@ -1,12 +1,13 @@
 """Validated graphics stage translation shared by ordered and indexed packs."""
 
+import base64
 import json
 from pathlib import Path
 import re
 import subprocess
 
 from barycentric import FRAGMENT_TOKEN, VERTEX_TOKEN
-from frame_manifest import require, sha, validate_module
+from frame_manifest import PRODUCER_REVISION, require, sha, validate_module
 from metal_regions import optimize as optimize_regions
 
 CROSS_REVISION = "d8e3e2b141b8c8a167b2e3984736a6baacff316c"
@@ -230,7 +231,7 @@ def lower_indexed_vertex(module, helper, validator, output, offset=None):
 
 
 def translate_stage(module, helper, metal, abi, flags, *, indexed=False,
-                    constant_storage=False, restored=False):
+                    constant_storage=False, restored=False, original_digest=None):
     """Consume a validated module. Recheck cached code before per-draw reflection."""
     stage = module.stage
     mode = "lowered-indexed-vertex" if indexed and stage == "vertex" else stage
@@ -248,7 +249,15 @@ def translate_stage(module, helper, metal, abi, flags, *, indexed=False,
             source = optimize_regions(source)
         if source != original:
             metal.write_text(source)
-    return verify_stage(stage, bindings, source, module.digest, restored)
+    remap = verify_stage(stage, bindings, source, module.digest, restored)
+    if indexed and original_digest is not None and original_digest != module.digest:
+        # Indexed consumers pin eight files, including the original module.
+        # Preserve transformed input inside the authenticated stage ABI.
+        encoded = base64.b64encode(module.path.read_bytes()).decode("ascii")
+        if restored:
+            require(remap.get("translated_spirv_base64") == encoded, "cached_indexed_module_mismatch")
+        remap["translated_spirv_base64"] = encoded
+    return remap
 
 
 def verify_stage(stage, bindings, source, digest, restored=True):
@@ -257,7 +266,7 @@ def verify_stage(stage, bindings, source, digest, restored=True):
             re.findall(r"\b(vertex|fragment|kernel)\s+\w+\s+(\w+)\s*\(", source) == [(stage, entry)],
             "wrong_metal_entry_point")
     evidence = dict(translated_spirv_sha256=digest, msl_sha256=sha(source.encode()),
-                    spirv_cross_revision=CROSS_REVISION)
+                    spirv_cross_revision=CROSS_REVISION, compiler_revision=PRODUCER_REVISION)
     if restored:
         require(all(bindings.get(key) == value for key, value in evidence.items()),
                 "cached_stage_identity_mismatch")

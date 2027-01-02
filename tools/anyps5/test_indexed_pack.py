@@ -294,11 +294,13 @@ class IndexedPack(unittest.TestCase):
 
         cache = exporter.WindowTranslations(args)
         with patch.object(exporter, "validate_module", wraps=exporter.validate_module) as validate, \
+                patch.object(exporter, "translate_stage", wraps=exporter.translate_stage) as translate, \
                 patch.object(exporter, "check_reflection", wraps=exporter.check_reflection) as reflection:
             first = project(255, "first", cache)
             second = project(256, "second", cache)
             self.assertNotEqual(first[76:], second[76:])
             self.assertEqual(reflection.call_count, 4)
+            self.assertEqual(translate.call_count, 2)
             self.assertEqual([call.args[1] for call in validate.call_args_list], ["vertex", "fragment"])
         # Fresh, uncached export must produce exactly the same receipt.
         self.assertEqual(second, project(256, "uncached", None))
@@ -492,6 +494,10 @@ class IndexedPack(unittest.TestCase):
             self.assertEqual(state, dict(shader_mask=0xffffff, target_mask=15, export_formats=0x454444))
             abi = json.loads((pair / "fragment.abi.json").read_bytes())
             msl = (pair / "fragment.metal").read_text()
+            self.assertEqual(abi["translated_spirv_sha256"], module["spirv_sha256"])
+            self.assertEqual(abi["msl_sha256"], exporter.sha(msl.encode()))
+            self.assertEqual(abi["spirv_cross_revision"], exporter.CROSS_REVISION)
+            self.assertTrue(abi["validator_version"])
             self.assertEqual(len(abi["outputs"]), 6)
             self.assertEqual(exporter.check_exports(state, abi, msl), [0])
             abi["outputs"].pop()
@@ -506,7 +512,7 @@ class IndexedPack(unittest.TestCase):
         self.assertFalse(args.output.exists())
         args.sha256 = self.digest
         args.spirv_val = self.root / "missing-validator"
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaisesRegex(FileNotFoundError, "vertex packet_word_offset=35"):
             exporter.pack(args)
         self.assertFalse(args.output.exists())
 

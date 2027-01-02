@@ -1,5 +1,6 @@
 """Generated stage contract checks. No capture or Metal device required."""
 
+import base64
 import json
 from pathlib import Path
 import subprocess
@@ -28,7 +29,9 @@ class StageContract(unittest.TestCase):
     def test_consumed_module(self):
         effective = lower_indexed_vertex(self.vertex, helper, validator, self.lowered, 35)
         self.assertNotEqual(self.vertex.digest, effective.digest)
-        abi = translate_stage(effective, helper, self.metal, self.abi, [], indexed=True)
+        abi = translate_stage(effective, helper, self.metal, self.abi, [], indexed=True,
+                              original_digest=self.vertex.digest)
+        self.assertEqual(base64.b64decode(abi["translated_spirv_base64"]), self.lowered.read_bytes())
         self.assertEqual(abi["translated_spirv_sha256"], sha(self.lowered.read_bytes()))
         self.assertEqual(abi["msl_sha256"], sha(self.metal.read_bytes()))
         self.assertEqual(json.loads(self.abi.read_bytes())["entry_point"], "vertex_main")

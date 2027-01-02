@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import zlib
 
-from frame_manifest import require, sha, validate_module
+from frame_manifest import require, sha, stage_context, validate_module
 from metal_artifact_cache import ArtifactCache, encode
 from stage_compiler import (CROSS_REVISION, STAGES, check_reflection, check_varyings,
                             lower_indexed_vertex, run, translate_stage, verify_stage)
@@ -136,8 +136,9 @@ def build_pair(args, snapshot, pair, identity, context=None, translations=None):
     pending = []
     reusable = []
     vertex_draw = None
+    offset = identity["packet_word_offset"]
     for stage in STAGES:
-        try:
+        with stage_context(stage, offset):
             spv = pair / (stage + ".spv")
             module = json.loads(artifact(spv.with_suffix(".json")))
             binary = artifact(spv)
@@ -148,8 +149,7 @@ def build_pair(args, snapshot, pair, identity, context=None, translations=None):
             key = (stage, binary)
             cached = translations.stages.get(key) if translations is not None else None
             if cached is None:
-                offset = identity["packet_word_offset"]
-                original = validate_module(spv, stage, args.spirv_val, offset, sha(binary))
+                original = validate_module(spv, stage, args.spirv_val, expected=sha(binary))
                 version = translations.validator_version if translations else run(args.spirv_val, "--version")
                 flags = ["--inline-precise", "--scalar-regions"]
                 outputs = {"msl": metal, "abi": abi}
@@ -163,7 +163,8 @@ def build_pair(args, snapshot, pair, identity, context=None, translations=None):
                     inputs = [stage, flags, original.digest, digest]
                     restored = store and store.restore(inputs, outputs)
                     reflection = translate_stage(effective, args.translate_stage, metal, abi, flags,
-                                                 indexed=True, restored=restored)
+                                                 indexed=True, restored=restored,
+                                                 original_digest=original.digest)
                     if restored:
                         require(reflection["validator_version"] == version, "validator_version_mismatch")
                     else:
@@ -182,6 +183,9 @@ def build_pair(args, snapshot, pair, identity, context=None, translations=None):
             msl = source.decode()
             if cached is not None:
                 reflection = verify_stage(stage, json.loads(interface), msl, digest)
+            else:
+                require(sha(source) == reflection["msl_sha256"] and json.loads(interface) == reflection,
+                        "indexed_translation_changed")
             check_reflection(stage, reflection, module)
             if translations is not None:
                 reusable.append((key, source, interface, digest))
@@ -191,10 +195,6 @@ def build_pair(args, snapshot, pair, identity, context=None, translations=None):
             else:
                 check_varyings(vertex, reflection, module["fragment_parameters"])
                 check_exports(module["color_exports"], reflection, msl)
-        except (ValueError, KeyError) as error:
-            if str(error).startswith(f"{stage} packet_word_offset="):
-                raise
-            raise ValueError(f"{stage} packet_word_offset={identity['packet_word_offset']} {error}") from error
     require({p.name for p in pair.iterdir()} == ARTIFACTS, "unexpected_indexed_artifacts")
     for name, digest in manifest.items():
         path = pair / name

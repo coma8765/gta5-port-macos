@@ -784,6 +784,7 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
         std::printf("mode=vertex_metadata_only stage=vertex request_ready=1 linked_programs=%zu wave=%u first_user_sgpr=%u vertex_resources=%u descriptor_ranges=%zu selected_ranges=%zu selected_bytes=%zu memory_regions=%zu compile_invoked=0\n", programs.linked.size(), context.waveSize, context.userDataBaseRegister, vertex.info.resourcesNum, vertex.descriptor_ranges, vertex.selected_ranges, vertex.selected_bytes, memory.size());
         return 0;
     }
+    const char* compiling = "vertex";
     try {
         const auto compiled = guest_shader::compile_stage(request);
         const auto& result = *compiled;
@@ -796,6 +797,7 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
             const auto fragment_spv = (dir / "fragment.spv").string();
             const auto fragment_json = (dir / "fragment.json").string();
             if (fs::exists(dir)) throw std::runtime_error("pair_output_directory_exists");
+            compiling = "fragment";
             const auto pixel = guest_shader::compile_stage(fragment_request(programs, *first, memory));
             const auto& pixel_result = *pixel;
             if (!fs::create_directory(dir)) throw std::runtime_error("cannot_create_pair_output_directory");
@@ -813,8 +815,9 @@ int run_control(const char* path, bool compile_mode, const char* output, const c
     } catch (const std::exception& error) {
         std::string_view text(error.what());
         const auto category = text.find("memory") != std::string_view::npos || text.find("read") != std::string_view::npos ? "memory" : text.find("unsupported") != std::string_view::npos ? "unsupported" : text.find("SPIR") != std::string_view::npos ? "spirv" : "compiler";
-        std::fprintf(stderr, "vertex_compile_error=%s\n", error.what());
-        std::printf("mode=vertex_compile stage=vertex compile_success=0 reason=%s\n", category);
+        std::fprintf(stderr, "%s_compile_error=%s packet_word_offset=%zu\n", compiling, error.what(), first->offset);
+        std::printf("mode=%s stage=%s compile_success=0 reason=%s\n",
+                    pair_dir ? "pair" : "vertex_compile", compiling, category);
         return 3;
     }
     return 0;

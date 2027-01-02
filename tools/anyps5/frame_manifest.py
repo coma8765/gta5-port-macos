@@ -1,6 +1,7 @@
 """Check ordered shader artifacts against the exact PS5S capture."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 import struct
@@ -119,8 +120,26 @@ class ValidatedModule(NamedTuple):
     digest: str
 
 
-def validate_module(path, stage, validator, offset=None, expected=None):
+class StageError(ValueError):
+    """A failure already attributed to its first stage and packet."""
+
+
+@contextmanager
+def stage_context(stage, offset=None):
+    where = stage if offset is None else f"{stage} packet_word_offset={offset}"
     try:
+        yield
+    except StageError:
+        raise
+    except OSError as error:
+        # Preserve FileNotFoundError for callers that diagnose missing tools.
+        raise type(error)(error.errno, f"{where} {error.strerror}", error.filename) from error
+    except (KeyError, ValueError, subprocess.CalledProcessError) as error:
+        raise StageError(f"{where} {error}") from error
+
+
+def validate_module(path, stage, validator, offset=None, expected=None):
+    with stage_context(stage, offset):
         data = path.read_bytes()
         digest = sha(data)
         require(expected is None or digest == expected, "spirv_digest_mismatch")
@@ -129,12 +148,6 @@ def validate_module(path, stage, validator, offset=None, expected=None):
         subprocess.run([validator, "--target-env", "vulkan1.1", path], check=True)
         require(path.read_bytes() == data, "validated_module_changed")
         return ValidatedModule(path, stage, digest)
-    except OSError as error:
-        where = "" if offset is None else f" packet_word_offset={offset}"
-        raise type(error)(error.errno, f"{stage}{where} {error.strerror}", error.filename) from error
-    except (ValueError, subprocess.CalledProcessError) as error:
-        where = "" if offset is None else f" packet_word_offset={offset}"
-        raise ValueError(f"{stage}{where} {error}") from error
 
 
 def check_bindings(reflection, resources, diagnostics):
@@ -190,38 +203,37 @@ def verify_ordered(data, directory, validator, jobs, *, live=False, validated=No
         diagnostics = row["missing_or_unsupported_inputs"]
         require(isinstance(diagnostics, list), "invalid_draw_diagnostics")
         keys = []
-        for model, stage, entry in [(0, "vertex", vs), (4, "fragment", ps)]:
-            if live or f"{stage}_guest_entry" in row:
-                require(row[f'{stage}_guest_entry'] == entry, "bound_stage_entry_mismatch")
-            if stage not in row:
-                continue
-            result = row[stage]
-            require(entry and result['guest_entry'] == entry, "stage_entry_mismatch")
-            request = result["request_sha256"]
-            require(is_digest(request), "invalid_stage_request_digest")
-            attempts.add(request)
-            if "error" in result:
-                require('module' not in result, "failed_stage_has_module")
-                continue
-            key = result["module_sha256"]
-            require(is_digest(key), "invalid_module_digest")
-            require(result['module'] == key + '.spv', "invalid_module_path")
-            require(result['reflection'] == f'{offset}-{stage}.json', "invalid_reflection_path")
-            module = directory / result["module"]
-            reflection = json.loads((directory / result["reflection"]).read_bytes())
-            if key not in modules:
-                blob = module.read_bytes()
-                require(sha(blob) == key, "spirv_digest_mismatch")
-                modules[key] = (len(blob), model, stage, offset)
-            require(modules[key][1] == model, "module_execution_model_changed")
-            require(reflection['stage'] == stage and reflection['entry_point'] == 'main', "reflection_stage_mismatch")
-            require(reflection['version'] == 2 and reflection['guest_entry'] == entry, "reflection_guest_entry_mismatch")
-            require(reflection['spirv_sha256'] == key and reflection['spirv_words'] * 4 == modules[key][0], "reflection_spirv_mismatch")
-            require(reflection['capture_sha256'] == manifest['capture_sha256'], "reflection_capture_mismatch")
-            require(reflection['draw'] == dict(queue=identity[1], sequence=identity[2], packet_word_offset=offset, first_vertex=first, vertex_count=count), "reflection_draw_mismatch")
-            if live:
-                check_bindings(reflection, resources, diagnostics)
-            keys.append(request)
+        for stage, entry in [("vertex", vs), ("fragment", ps)]:
+            with stage_context(stage, offset):
+                if live or f"{stage}_guest_entry" in row:
+                    require(row[f'{stage}_guest_entry'] == entry, "bound_stage_entry_mismatch")
+                if stage not in row:
+                    continue
+                result = row[stage]
+                require(entry and result['guest_entry'] == entry, "stage_entry_mismatch")
+                request = result["request_sha256"]
+                require(is_digest(request), "invalid_stage_request_digest")
+                attempts.add(request)
+                if "error" in result:
+                    require('module' not in result, "failed_stage_has_module")
+                    continue
+                key = result["module_sha256"]
+                require(is_digest(key), "invalid_module_digest")
+                require(result['module'] == key + '.spv', "invalid_module_path")
+                require(result['reflection'] == f'{offset}-{stage}.json', "invalid_reflection_path")
+                module = directory / result["module"]
+                reflection = json.loads((directory / result["reflection"]).read_bytes())
+                if key not in modules:
+                    modules[key] = (module.stat().st_size, stage, offset)
+                require(modules[key][1] == stage, "module_execution_model_changed")
+                require(reflection['stage'] == stage and reflection['entry_point'] == 'main', "reflection_stage_mismatch")
+                require(reflection['version'] == 2 and reflection['guest_entry'] == entry, "reflection_guest_entry_mismatch")
+                require(reflection['spirv_sha256'] == key and reflection['spirv_words'] * 4 == modules[key][0], "reflection_spirv_mismatch")
+                require(reflection['capture_sha256'] == manifest['capture_sha256'], "reflection_capture_mismatch")
+                require(reflection['draw'] == dict(queue=identity[1], sequence=identity[2], packet_word_offset=offset, first_vertex=first, vertex_count=count), "reflection_draw_mismatch")
+                if live:
+                    check_bindings(reflection, resources, diagnostics)
+                keys.append(request)
         with_diagnostics += bool(diagnostics)
         if len(keys) == 2:
             pair = sha((capture_sha + "".join(keys)).encode("ascii"))
@@ -237,11 +249,11 @@ def verify_ordered(data, directory, validator, jobs, *, live=False, validated=No
     require(manifest['unique_modules'] == len(modules), "module_count_mismatch")
     require(manifest['stage_compile_attempts'] == len(attempts), "request_count_mismatch")
     def validate(key):
-        _, _, stage, offset = modules[key]
+        _, stage, offset = modules[key]
         return validate_module(directory / (key + ".spv"), stage, validator, offset, key)
 
     with ThreadPoolExecutor(max_workers=jobs) as workers:
-        for module in workers.map(validate, modules):
-            if validated is not None:
-                validated[module.digest] = module
+        checked = list(workers.map(validate, modules))
+    if validated is not None:
+        validated.update((module.digest, module) for module in checked)
     return manifest, draws

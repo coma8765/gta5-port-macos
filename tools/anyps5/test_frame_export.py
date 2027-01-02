@@ -101,11 +101,17 @@ def check_worker(tools):
         assert f"Metal artifact cache hits={hits} misses={3 - hits}" in log, log
         pack = json.loads((frame / "pack/pack.json").read_bytes())
         assert pack["translated_pairs"] == 2 and pack["unique_linked_libraries"] == 1
+        assert pack["toolchain"]["validator_version"]
         for row in pack["draws"]:
             reflection = json.loads((frame / "export" / row["vertex"]["reflection_path"]).read_bytes())
             assert reflection["bindings"][0]["guest_descriptor"] == [0x7000, 32 << 16, capacity, 0]
             # AIR embeds the output path. Compare the linked artifact via the sidecar digest.
             for stage in ("vertex", "fragment"):
+                result = row[stage]
+                remap = result["binding_remap"]
+                assert remap["translated_spirv_sha256"] == result.get("translated_spirv_sha256", result["module_sha256"])
+                assert remap["msl_sha256"] == result["msl_sha256"]
+                assert remap["spirv_cross_revision"] == pack["toolchain"]["spirv_cross_revision"]
                 del row[stage]["air_sha256"]
         return pack
 

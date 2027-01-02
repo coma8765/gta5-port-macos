@@ -107,6 +107,52 @@ the Metal helper `prepare_color_runs`. For a [translated indexed display pass](.
 the [indexed compiler](../../experiments/live/scoped_indexed_live.mm) has
 separate tool settings.
 
+## Guest shader entry points
+
+The table groups callers by the code that produces their shaders. A bypass
+runs its own implementation of guest work. None of the bypasses below is
+a recovery path for a failed shared compilation.
+
+| Entry and guest stage | Producer | Metal consumer | SPIR-V route |
+| --- | --- | --- | --- |
+| Automatic full or projected draw, vertex and fragment | [LiveExporter](../../tools/anyps5/export_shader_projection.py) runs [first_draw](../../tools/anyps5/first_draw.cpp) with `--frame` and [metal_pack](../../tools/anyps5/metal_pack.py) | [Compiled draw renderer](../../experiments/gpu/compiled_artifact.mm) loads the linked library | Shared, including triangle barycentric lowering |
+| Indexed pair, tail or window, vertex and fragment | [Indexed requests](../../tools/anyps5/indexed_stage_request.hpp) feed the indexed modes of first_draw and [indexed_pack](../../tools/anyps5/indexed_pack.py) | [indexed_pair_functions](../../experiments/gpu/indexed_pair_import.inc) compiles the pinned MSL on device | Shared, including vertex ballot lowering |
+| Offline ordered replay and [goldens](../../tests/gpu/golden/check.py), vertex and fragment | The ordered exporter produces the pack used by [offline_render](../../experiments/gpu/offline_render.cpp) | Compiled draw renderer | Shared when replaying the pack |
+| Indexed color and feedback, vertex and fragment | [Indexed](../../experiments/gpu/scoped_indexed.mm) and [feedback](../../experiments/live/scoped_feedback.mm) passes embed MSL | Color run pipelines in the same passes | Bypass |
+| Live and offline batches, vertex and fragment | [BatchRenderer](../../src/gpu/metal/batch_renderer.mm) emits primitive, procedural, color, filter, composite, interpolation, masked and modulation MSL | BatchRenderer compiles the variants | Bypass |
+| Triangle and pixel replay, vertex and fragment | [Offscreen](../../experiments/gpu/offscreen.mm) uses emitted or reference source. [Pixel renderer](../../experiments/gpu/pixel_renderer.mm) uses decoded stage emitters | Offscreen and pixel render pipelines | Bypass |
+| Live dispatch, compute | [Scoped compute](../../experiments/live/scoped_compute.hpp) and [indexed dispatch handling](../../experiments/live/scoped_indexed_compute.hpp) recognize specific layouts | CPU write staging or dedicated kernels such as [block move](../../experiments/live/scoped_block_move.mm) and [R16 upload](../../experiments/live/scoped_r16_upload.mm) | Bypass |
+| Fill, standalone dispatch and mixed replay, compute | [Fill renderer](../../src/gpu/metal/fill_renderer.mm) and [compute renderer](../../experiments/gpu/compute.mm) emit MSL. Offline [fill](../../experiments/gpu/offline_fill.mm), [clear](../../experiments/gpu/offline_clear.mm) and [upload](../../experiments/gpu/offline_upload.mm) use dedicated kernels | Each renderer builds its own compute pipeline | Bypass |
+| First draw control, vertex or pair | first_draw compile and `--pair` modes emit modules and optional metadata | No automatic consumer. [compile_modules](../../tools/anyps5/metal/compile_modules.mm) and [execute_draw](../../tools/anyps5/metal/execute_draw.mm) accept standalone modules | Shared RDNA producer, separate diagnostic Cross bridge |
+| Archive graphics and wave probes, vertex or fragment | [archive_spirv](../../tools/anyps5/archive-spirv.md) can supply synthetic state. Wave and [dense fragment](../../tools/anyps5/metal/dense_fragment.md) probes accept modules | [Diagnostic Metal bridge](../../tools/anyps5/metal/metal_stage.hpp) or probe pipelines, sometimes using a compute kernel for a graphics stage | Separate SPIR-V path |
+| Archive replay and analyzer, vertex or fragment | [archive_replay](../../tools/anyps5/archive_replay.mm) and [probe](../../tools/shader_analysis/probe.cpp) call vertex_msl or pixel_msl | Archive replay device or [analyzer compiler](../../tools/shader_analysis/metal.mm) | Direct MSL bypass. Decode and IR checks, including compute analysis, have no Metal consumer |
+| Generated regression tests, vertex and fragment | [Full and projected fixture](../../tools/anyps5/test_frame_export.py) and [indexed fixture](../../tools/anyps5/test_indexed_pack.py) drive the packers. [Stage contract](../../tools/anyps5/test_stage_compiler.py) starts at assembled SPIR-V | Ordered worker links libraries. Indexed and stage checks inspect MSL and bindings | Shared. Worker doubles exercise the protocol only |
+| Emitter and renderer tests, graphics and compute | Archive unit tests and [GPU tests](../../tests/gpu), including [masked](../../tests/gpu/masked_metal.mm) and [executor](../../tests/gpu/metal_executor.mm) cases, use the corresponding direct emitters or fixture source | Source comparisons or test Metal pipelines | Bypass where direct or embedded source is used |
+
+### Shared stage contract
+
+[compile_stage](../../tools/anyps5/stage_compiler.hpp) takes an AnyPS5
+`RecompileRequest`. The caller supplies verified RDNA spans, the guest
+entry and stage, register and wave state, linkage, target and resource
+layout. Keep the backing memory alive through the call. The indexed path
+uses bounded resource capture. Each draw keeps its own reflection,
+specialization values, push data and resource bindings.
+
+[validate_module](../../tools/anyps5/frame_manifest.py) checks the stage,
+single `main` entry and Vulkan 1.1 validity. The [stage translator](../../tools/anyps5/stage_compiler.py)
+checks the module digest, Metal entry, slots and varyings. Both packers
+compare the result with producer reflection and check linkage before
+publishing. The binding map records `translated_spirv_sha256` for the
+exact Cross input and `msl_sha256` for the final source. Ordered packs
+retain changed modules as files. Indexed pairs retain the original
+`.spv` and put changed bytes in `translated_spirv_base64` inside the
+hashed stage ABI, preserving the eight-file manifest. Use the ordered
+toolchain record or indexed ABI to identify the validator and Cross builds.
+
+Host presentation, surface transport and readback do not establish guest
+shader coverage. A successful translation alone establishes neither
+pipeline execution nor a visible frame.
+
 ## When results become visible
 
 **Guest memory.** The [write set](../../experiments/live/scoped_write_set.hpp)
