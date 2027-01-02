@@ -30,6 +30,7 @@ struct PixelWqmSpill {
     };
     std::optional<Filter> filtered;
     bool recovering = false;
+    std::bitset<108> bypass; // SGPRs still outstanding on the taken VCCZ edge
 
     const Lanes& next() const { return expanded.high != none ? expanded : original; }
     bool live() const { return next().high != none; }
@@ -82,7 +83,8 @@ struct PixelWqmSpill {
             if (expanded.high == none) {
                 // Protect both original words through the normal outer restore.
                 pred.saved = pair;
-                *this = {};
+                // A pending read can outlive both EXEC snapshots.
+                *this = {.bypass = bypass};
                 return;
             }
             // Both words passed the ordinary scalar overwrite checks.
@@ -128,6 +130,36 @@ struct PixelWqmSpill {
         pred.enter(pred.masks[local].bit,i.programCounter,i.branchTarget,local,inputs,require);
     }
 
+    // Only a full LGKM drain with VM_CNT and EXP_CNT left at their maxima.
+    // The guarded arm cannot issue memory operations. Its sole outstanding
+    // read must be one intact, direct x16 buffer load from before VCCZ.
+    void wait(const Instruction& i, const PixelPredicates& pred, ScalarMemory& sm,
+              std::span<const Read> reads, auto require) {
+        require(i.family == F::SOPP && i.wordCount == 1 && i.rawWords[0] == 0xbf8cc07fu &&
+                i.sourceCount == 1 && i.source0.kind == K::LiteralConstant && i.source0.value == 0xc07fu);
+        const auto words = sm.pending_words();
+        if (!filtered) {
+            // Only a common wait can discharge the bypass after the join.
+            require(!pred.guarded() && words == bypass);
+            sm.wait();
+            bypass.reset();
+            return;
+        }
+        require(bypass.none() && words.count() == 16 && !reads.empty() &&
+                reads.back().prefix() && reads.back().bytes == 64);
+        unsigned first = 0;
+        while (!words[first]) ++first;
+        require(words == (std::bitset<108>(0xffff) << first));
+        // Inspect the reaching load and word indices on the waited edge.
+        // Two adjacent x8 loads do not establish the same counter state.
+        sm.wait();
+        for (unsigned offset : {0u,8u}) {
+            const auto ref = sm.reference(first+offset,8);
+            require(ref.load == int(reads.size()-1) && ref.word == offset);
+        }
+        bypass = words;
+    }
+
     // The VCCZ decision precedes any scratch writes. Even an empty EXEC
     // can reach these scalar instructions. Translate the fallthrough with
     // its own definitions and let join() forget every written word. The
@@ -136,6 +168,13 @@ struct PixelWqmSpill {
         const auto& arm = pred.regions.back();
         const auto source = filtered->source;
         require(arm.condition == pred.masks[arm.restore].bit && pred.scc.empty());
+        if (i.op == O::SWaitcnt) {
+            // This scalar effect also runs on empty-EXEC fallthrough.
+            // wait() checks the counters and the complete pending set.
+            require(arm.written[106] && arm.written[source] && !arm.written[107] &&
+                    !pred.literals[106].empty() && pred.masks[106].bit.empty());
+            return;
+        }
         if (i.op == O::SMovB32) {
             // save() checks the pending word and invalidates the entire
             // ballot. Its untouched high half remains opaque on both edges.
@@ -223,7 +262,7 @@ struct PixelWqmSpill {
     // The lane handlers check the keys and pending writes. Keep the two
     // stores adjacent and the two reloads adjacent. Permit only operations
     // with known effects while the snapshot is live.
-    void check(const Instruction& i, PixelPredicates& pred, auto require) {
+    void check(const Instruction& i, PixelPredicates& pred, ScalarMemory& sm, bool& pending, auto require) {
         if (!live()) return;
         const auto previous_orn = std::exchange(orn_pair,none);
         const auto previous_vcc = std::exchange(vcc_pair,none);
@@ -248,6 +287,14 @@ struct PixelWqmSpill {
                     i.wordCount == 1 && i.rawWords[0] == (0xbefe0400u | filtered->copy.pair));
             // The guarded path already owns the restore through its region.
             if (!pred.guarded()) pred.copies.push_back(filtered->copy);
+            if (bypass.any()) {
+                // Both paths retain the same scalar definitions. Readiness
+                // on fallthrough alone cannot justify a read or overwrite.
+                require(pred.guarded() && !pending && sm.pending_words().none() &&
+                        (pred.regions.back().written & bypass).none());
+                sm.restore_pending(bypass);
+                pending = true;
+            }
             filtered.reset();
             recovering = true;
             return;

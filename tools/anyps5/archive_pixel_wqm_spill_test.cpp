@@ -282,6 +282,17 @@ int main() {
         code.insert(code.begin(),load.begin(),load.end());
         return code;
     };
+    // Leave the x16 read outstanding across VCCZ. Wait inside the arm
+    // before the first payload use and again after both restores.
+    constexpr uint32_t drain = 0xbf8cc07f;
+    auto conditional_wait = [&](Code branch) {
+        auto body = accumulate;
+        body.insert(body.begin()+6,drain);
+        auto code = with_load(extend(branch,body));
+        code[2] = nop;
+        code[56] = drain;
+        return code;
+    };
     regs[0xa1b3] = regs[0xa1b4] = 0x302; // position.x in v2
     auto predicate = [&](bool varying, unsigned limit) {
         auto code = masked;
@@ -351,6 +362,29 @@ int main() {
             check(result.contains("as_type<float>(1073741824u) + -abs(as_type<float>(r156))"));
             check(result.contains("join176_0 = p104 ? r168 : r84;"));
             check(translate(with_load(extend(branch,body)),64) == result);
+        }
+        // The reference retires the read unconditionally before SAVEEXEC.
+        // Compare every word, including a consumer after reconvergence.
+        // The two paths must produce the same lane select even when an
+        // empty EXEC falls through because VCC has inactive bits set.
+        for (unsigned n = 0; n < 16; ++n) {
+            const auto sub = 0x08080220u+n, reverse = 0x0a08082fu-n;
+            auto waited = conditional_wait(branch);
+            waited[38] = sub;
+            waited[39] = reverse;
+            waited[57] = 0x08000020u+n;
+            Code straight{nop,nop,nop,nop,0x060200f9,0x2686060e,nop,
+                          sub,reverse,0xd5410000,257u | (260u<<9) | (256u<<18),
+                          nop,0x060000f9,0x3686060f};
+            auto independent = reference_code;
+            independent.insert(independent.begin()+37,4,nop); // align the post-restore consumer
+            independent.insert(independent.begin()+28,straight.begin(),straight.end());
+            independent = with_load(independent);
+            independent.at(57) = waited.at(57);
+            const auto result = translate(independent,0);
+            check(result.contains("join180_0 = p104 ? r172 : r84;"));
+            check(result.contains("b0[" + std::to_string(n) + "]) - as_type<float>(join180_0)"));
+            check(translate(waited,64) == result);
         }
         // Independent reads from s14 and s15 under SAVEEXEC. Vary the
         // number of uses without changing the control flow or the join.
@@ -651,7 +685,7 @@ int main() {
     reject_read(36,0xbeea0404,36); // clobber both VCC words
     reject_read(36,0xbeea0304,36); // conditional scalar in place of the literal
     reject_read(36,0xbf860005,36); // no vote on either literal
-    reject_read(36,0xbf8cc07f,36); // a conditional wait could execute even with empty EXEC
+    reject_read(36,drain,36); // no reaching load
     reject_read(36,0x3e00006a,36); // no scalar VCC factor
     reject_read(38,low,38); // earlier reads cannot authorize clobbering the new definition
     reject_read(42,0xbefe0402,14); // skip the filtered restore
@@ -689,7 +723,7 @@ int main() {
     }
     reject_mac(39,0x3e000820,39); // even a ready scalar is not a vector factor
     reject_mac(39,0x56000901,39); // fused encoding
-    reject_mac(39,0xbf8cc07f,39); // no conditional wait
+    reject_mac(39,drain,39); // the load already retired
     for (auto [first,second] : {std::pair{0x3e0008f9u,0x06060601u}, // SDWA
                                 {0x3e0008fau,0xff080001u},         // quad permutation
                                 {0xd51f8000u,0x00020901u}}) {      // VOP3 clamp
@@ -731,6 +765,89 @@ int main() {
     reject_mac(54,0xbefe0402,54); // stale expanded pair
     reject_mac(55,0x7e000301,55); // arm-only factor on the bypass
     reject_mac(55,0x7e00026a,55); // no surviving VCC literal
+
+    const auto waited = conditional_wait(arm);
+    check(translate(waited,0,{.stop=6}).empty());
+    check(translate(waited,32,{.stop=6}).empty());
+    check(translate(waited,64,{.stale=true,.stop=6}).empty());
+    check(translate(waited,64,{.missing=true,.stop=6}).empty());
+    // Vary the load destination and offset independently of the spills.
+    for (unsigned base : {20u,32u,88u}) {
+        auto code = waited;
+        code[0] = 0xf4300000u | (base<<6);
+        code[1] += 16;
+        code[38] = 0x08080200u | base;
+        code[39] = 0x0a080800u | (base+15);
+        const auto result = translate(code,64);
+        check(result.contains("b0[4]") && result.contains("b0[19]"));
+    }
+    auto reject_wait = [&](unsigned word, uint32_t op, unsigned stop,
+                           std::source_location at = std::source_location::current()) {
+        for (unsigned limit : {7u,8u}) {
+            auto code = conditional_wait(guarded(intersect(transfer(predicate(true,limit)))));
+            code.at(word) = op;
+            check(translate(code,64,{.stop=stop}).empty(),at);
+        }
+    };
+    // Both the arm and the common drain need the precise SOPP encoding.
+    // Exercise every field, including the split VM count and reserved bit.
+    for (unsigned at : {37u,56u}) {
+        for (unsigned bit = 0; bit < 16; ++bit) reject_wait(at,drain ^ (1u<<bit),at);
+        reject_wait(at,0xbbfdc07f,at); // SOPK also decodes as SWaitcnt
+    }
+    reject_wait(0,0xf42c0800,37); // a short load
+    reject_wait(0,0xf4100800,37); // a raw load
+    reject_wait(2,drain,37); // no outstanding read
+    reject_wait(28,waited[28]-1,28); // bypass lands inside the arm
+    reject_wait(28,waited[28]+1,28); // bypass skips the restore
+    reject_wait(34,0x10108,33); // expanded mask instead of the scalar spill
+    reject_wait(37,waited[38],37); // read before the drain
+    reject_wait(38,drain,38); // no second pending read
+    reject_wait(38,0x08080204,38); // unproven conditional lane reload
+    reject_wait(40,0x3e100901,40); // clobber the spill VGPR
+    reject_wait(41,0xbeeb03ff,41); // replace VCC high
+    reject_wait(45,0xbefe0402,17); // wrong local restore
+    reject_wait(46,0xd7600020,46); // expanded reload would overwrite pending s32
+    reject_wait(47,0x14108,46); // original lane before expanded
+    reject_wait(55,0xbefe0402,55); // stale expanded pair
+    reject_wait(56,nop,58); // no common drain before export
+    for (unsigned r : {32u,39u,47u}) {
+        reject_wait(56,0x7e000200u | r,56); // bypass RAW
+        reject_wait(56,0xbe800380u | (r<<16),56); // bypass WAW
+    }
+    for (unsigned r : {4u,5u,106u,107u}) reject_wait(57,0x7e000200u | r,57);
+    reject_wait(57,0x7e000301,57); // an arm-only vector cannot escape
+    reject_wait(57,select,57); // no SCC proof after reconvergence
+    changed = waited;
+    changed[33] = drain;
+    changed[34] = nop;
+    check(translate(changed,64,{.stop=33}).empty()); // missing scalar transfer
+    changed = waited;
+    std::rotate(changed.begin()+35,changed.begin()+37,changed.begin()+38);
+    check(!translate(changed,64).empty()); // the wait preserves the VCC literal
+    changed[36] = low;
+    changed[37] = two;
+    check(translate(changed,64,{.stop=36}).empty()); // waiting did not consume it
+    changed = waited;
+    changed.insert(changed.begin()+56,0xbe8c240a);
+    changed[58] = 0xbefe040c;
+    check(translate(changed,64,{.stop=57}).empty()); // a second guard cannot prove a common drain
+    changed = waited;
+    changed.insert(changed.begin()+56,{0xf4200c06,0xfa000020}); // s48 from intact s12:15
+    check(translate(changed,64,{.stop=58}).empty()); // different pending set after restore
+    // Neither an additional load nor two adjacent x8 reads can stand
+    // in for the single x16 transaction, even with the same first word.
+    for (bool split : {false,true}) {
+        auto code = waited;
+        if (split) code[0] = 0xf42c0800;
+        code.insert(code.begin()+2,{split ? 0xf42c0a00u : 0xf4200c00u,0xfa000020});
+        check(translate(code,64,{.stop=39}).empty());
+    }
+    changed = waited;
+    changed.insert(changed.begin()+5,{0x7e180281,0x7e1a0281,0xf0000108,0x0004050c,0xbf8c3f71});
+    check(translate(changed,64,{.stop=33}).empty()); // VM still outstanding at VCCZ
+    changed[9] = 0xbf8c3f70;
+    check(!translate(changed,64).empty());
 
     // Empty EXEC can still fall through when ~W supplies inactive bits.
     // At the join neither the old pair nor the replacement low word is
