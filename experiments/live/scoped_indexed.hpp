@@ -15,6 +15,33 @@
 
 namespace ps5::runtime::live_profile {
 namespace indexed_detail {
+// Decide from the registered vertex metadata even if the entire suffix
+// is missing. Check the original ordinals before staging any prefix work.
+inline bool translated_display(const MixedIndexedBindings& bindings, bool compiler) {
+    const auto& plan = bindings.plan;
+    const auto& draws = bindings.display;
+    if (draws.empty()) throw std::runtime_error("incomplete_indexed_draws");
+    if (!compiler || !gpu::program_detail::read_field(draws.front().vertex.header,8,8)) {
+        if (!bindings.suffix.empty()) throw std::runtime_error("invalid_indexed_display");
+        return false;
+    }
+    size_t ordinal = plan.pre_wait_count;
+    auto fail = [&](const char* reason) {
+        throw gpu::Error{.reason=reason, .offset=plan.draws.at(ordinal), .draw_index=ordinal};
+    };
+    for (const auto& batch : bindings.suffix) {
+        if (ordinal >= plan.draws.size()) throw std::runtime_error("invalid_indexed_display");
+        if (batch.first_ordinal != ordinal || batch.passes.empty()) fail("invalid_indexed_batch_order");
+        for (const auto& pass : batch.passes) {
+            if (ordinal >= plan.draws.size()) throw gpu::Error{"invalid_indexed_batch_order",pass.draw};
+            if (pass.draw != plan.draws[ordinal]) fail("invalid_indexed_batch_order");
+            ++ordinal;
+        }
+    }
+    if (ordinal < plan.draws.size()) fail("missing_indexed_pair");
+    return true;
+}
+
 inline auto with_translated_display_load(ScopedWriteSet& journal, gpu::TiledSurface surface,
         std::span<const uint8_t> original, uint64_t mask, size_t mask_size, auto&& prepare) {
     return with_display_load(journal,surface,original,mask,mask_size,[&](auto initial,bool overwrite) {
@@ -72,7 +99,7 @@ inline ScopedGraphicsResult execute_captured(cpu::Engine& engine, const services
     pass.dispatch = plan.offscreen_dispatch;
     std::vector<IndexedPassBindings> passes;
     const bool independent = !plan.handle && !plan.draws.empty();
-    const bool translated = mixed && !mixed->suffix.empty();
+    const bool translated = mixed && translated_display(*mixed,indexed_queue.has_compiler());
     auto next_raster = (mixed && (translated || plan.pre_wait_count)) ||
                        (independent && inventory && inventory->chain())
         ? indexed_queue.pending(*inventory) : indexed_queue.pending(capture,independent,inventory);

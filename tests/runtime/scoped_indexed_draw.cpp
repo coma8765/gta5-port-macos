@@ -330,6 +330,51 @@ void indexed_intervals() {
     }, "unsupported_scoped_indexed_packet");
 }
 
+// The dedicated feedback planner separates the producer from plan.draws.
+// The compiler wire still counts it before both display draws.
+void feedback_context() {
+    Fixture f;
+    auto& w = f.capture.commands.words;
+    const auto display = std::exchange(w, Words{});
+    f.bank(0xc0039f00,0x20000,{0x318,0x400,0x8e,3});
+    f.bank(0xc0036300,0x21000,{0xc8,0x300,0xc9,0,8,0x310,9,0,12,0x420});
+    f.bank(0xc0036400,0x22000,{0x242,4,0x24a,11});
+    f.emit({0xc0002f00,2,0xc0012600,indices,0,0xc0001300,10,0xc0017a00,0x20000243,0x400});
+    OffscreenBindings feedback{.draw=w.size()};
+    f.emit({0xc0033500,3,1,3,0});
+    feedback.dispatch = w.size();
+    f.emit({0xc0031500,16,16,1,0x41});
+    const auto wait = w.size();
+    w.insert(w.end(),display.begin(),display.end());
+    const auto draws = scoped_indexed_draws(f.capture,handle,slot,target,width,height,nullptr,{},&feedback);
+    check(draws.size()==2 && draws.front().offset==wait+f.first);
+    const IndexedPassBindings producer{feedback.draw,feedback.index,feedback.cx,feedback.sh,feedback.uc};
+    auto roundtrip = [&](size_t ordinal,const IndexedPassBindings& pass) {
+        return decode_indexed_context(f.capture,ordinal,indexed_context_wire(ordinal,pass,{}));
+    };
+    const auto decoded = roundtrip(0,producer);
+    check(decoded.index.address==indices+2 && decoded.index.bytes==6 && decoded.index.instances==2 &&
+          decoded.uc.at(0x24a)==11 && decoded.cx.at(0x318)==0x400 && decoded.cx.at(0x8e)==3 &&
+          decoded.sh.at(0xc8)==0x300 && decoded.sh.at(8)==0x310 && decoded.sh.at(12)==0x420);
+    // Reduce the same display register writes as independent passes to
+    // recover the original banks before the embedded path rebases indices.
+    auto inputs = f.capture;
+    inputs.commands.words.assign(display.begin()+4,display.begin()+f.second+5);
+    std::vector<IndexedPassBindings> passes;
+    scoped_indexed_draws(inputs,0,0,0,0,0,nullptr,{},nullptr,&passes);
+    check(passes.size()==draws.size());
+    for (auto& pass : passes) pass.draw += wait+4;
+    const auto& consumer = passes.front();
+    const auto first = roundtrip(1,consumer);
+    const auto second = roundtrip(2,passes.back());
+    check(first.index.address==indices+4 && first.index.bytes==24 && first.index.instances==1 &&
+          first.cx.at(0x318)==target>>8 && first.uc.at(0x24a)==0 && first.sh.at(12)==texture>>8 &&
+          first.sh.at(0xc8)==draws.front().vertex.entry>>8 && first.sh.at(8)==draws.front().fragment.entry>>8);
+    check(second.draw==draws.back().offset && second.index.address==indices+28 && second.index.bytes==12);
+    try { (void)roundtrip(0,consumer); check(false); }
+    catch (const std::runtime_error& e) { check(std::string_view(e.what())=="invalid_indexed_context"); }
+}
+
 void feedback_interval() {
     auto bind = [](Word type, Word count, Word instances) {
         Fixture f;
@@ -846,6 +891,7 @@ void mixed_bindings(bool compiler = false, bool retained = false, bool segmented
         }
     }
     check(ordinal == count && result.display.size() == 2);
+    check(!indexed_detail::translated_display(result,false));
     for (const auto& draw : result.display)
         check(draw.offset == result.plan.draws[ordinal++] && draw.vertex.entry == vs_code+256 &&
               draw.fragment.entry == ps_code && draw.matrix_address == matrix && draw.texture[0] == 1);
@@ -1266,6 +1312,7 @@ int main(int argc, char** argv) try {
     split_matrix(true);
     split_matrix(false);
     indexed_intervals();
+    feedback_context();
     feedback_interval();
     // Metadata-selected fetches follow each validated table index, unlike
     // the immediate descriptor used by the clip-space program.

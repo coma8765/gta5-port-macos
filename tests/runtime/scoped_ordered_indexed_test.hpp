@@ -32,8 +32,9 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
     ordered_grid_test(engine,mappings,input,descriptor,state);
     split_attachment_test(input,descriptor,plan,bindings,state);
     GeneratedPairs pack;
-    for (std::string_view fault : {"swap","directories","color","segment","ordinal","offset","bounds","stage","stale","program","binding","shape","abi_shape","array","source","write","atomic"}) {
+    for (std::string_view fault : {"missing","swap","directories","color","segment","ordinal","offset","bounds","stage","stale","program","binding","shape","abi_shape","array","source","write","atomic"}) {
         pack.write(input,bindings,fault);
+        if (fault=="missing") pack.pins.pop_back();
         ScopedIndexedWork work;
         work.launches.push_back({state,{}});
         ScopedWriteSet journal(engine,mappings,input,descriptor);
@@ -48,7 +49,9 @@ void ordered_indexed_test(cpu::Engine& engine, const services::ScopedMap& mappin
         } catch (const gpu::Error& e) {
             const std::string_view reason = e.reason;
             check(rendered == (fault=="swap" || fault=="directories" ? 0 : 1) && work.next == rendered);
-            check(reason == (fault=="swap" ? "indexed_pair_manifest_mismatch" :
+            if (fault=="missing") check(e.offset==plan.draws.at(1));
+            check(reason == (fault=="missing" ? "missing_indexed_pair" :
+                fault=="swap" ? "indexed_pair_manifest_mismatch" :
                 fault=="color" ? "indexed_pair_color_mismatch" :
                 (fault=="write" || fault=="atomic") ? "indexed_pair_storage_access" :
                 fault=="source" ? "indexed_pair_artifact_mismatch" :
