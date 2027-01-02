@@ -126,6 +126,36 @@ void test_admission(const std::filesystem::path& root) {
         VerifiedShaderPacks(fixture::other_toolchain).restore(dir, digest);
     });
 
+    // Extend a minimal fixture with the existing pack's optional stage files.
+    const auto extra = root / "stage-files";
+    fixture::write_pack(capture, extra);
+    const auto pack = extra / "pack/pack.json";
+    std::ifstream input(pack);
+    std::string row{std::istreambuf_iterator<char>(input), {}};
+    constexpr std::string_view prefix = R"("vertex":{)";
+    const auto stage = row.find(prefix) + prefix.size();
+    const auto msl = extra / "pack/vertex.metal";
+    const auto hash = fixture::save(msl, "vertex source");
+    row.insert(stage, std::format(R"("msl_path":"vertex.metal","msl_sha256":"{}",)", hash));
+    const auto pinned = fixture::save(pack, row);
+    const auto checked = packs.restore(extra, pinned);
+    fixture::save(msl, "fragment source");
+    rejects("ordered_pack_msl_hash_mismatch", [&] { packs.restore(extra, pinned); });
+    check(!checked->current(), "changed MSL treated as current");
+    fixture::save(msl, "vertex source");
+    auto swapped = row;
+    const auto abi = fixture::save(extra / "pack/vertex.json", fixture::remap(false));
+    swapped.insert(stage, std::format(R"("abi_path":"vertex.json","abi_sha256":"{}",)", abi));
+    const auto mismatch = fixture::save(pack, swapped);
+    rejects("ordered_pack_abi_mismatch", [&] { packs.restore(extra, mismatch); });
+    auto wrong_key = row;
+    wrong_key.insert(stage, R"("translation_key":"other",)");
+    const auto conflicting = fixture::save(pack, wrong_key);
+    rejects("ordered_pack_stage_identity_mismatch", [&] { packs.restore(extra, conflicting); });
+    row.insert(stage, R"("translated_spirv_path":"vertex.spv",)");
+    const auto incomplete = fixture::save(pack, row);
+    rejects("ordered_pack_stage_identity_mismatch", [&] { packs.restore(extra, incomplete); });
+
     auto unrelated = capture;
     fixture::resource(unrelated, fixture::fragment).bytes[0] ^= 1;
     rejects("compiled_draw_capture_mismatch", [&] {

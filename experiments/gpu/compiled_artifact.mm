@@ -1690,6 +1690,18 @@ std::vector<uint8_t> load_pack_library(const std::filesystem::path& root, NSDict
     const auto verify = [&](NSString* name, const CompiledModule& module) {
         const auto exported = object(export_row[name]), packed = object(packed_row[name]);
         const auto variant = object(translation[name]);
+        // Only the realtime importer requests range metadata.
+        if (range_independent) {
+            for (NSString* field in @[@"translation_key", @"entry_point", @"translated_spirv_path",
+                                      @"translated_spirv_sha256"]) {
+                if ((packed[field] || variant[field]) && ![packed[field] isEqual:variant[field]])
+                    fail("ordered_pack_stage_identity_mismatch");
+            }
+            if ((variant[@"artifact_path"] || variant[@"artifact_sha256"]) &&
+                (![variant[@"artifact_path"] isEqual:translation[@"artifact_path"]] ||
+                 ![variant[@"artifact_sha256"] isEqual:translation[@"artifact_sha256"]]))
+                fail("ordered_pack_library_hash_mismatch");
+        }
         // Barycentric lowering bakes the starting vertex into the rewritten SPIR-V.
         // Fail closed on either stage, including an unknown future rewrite.
         if (variant[@"translated_spirv_path"] || variant[@"translated_spirv_sha256"] ||
@@ -2938,7 +2950,8 @@ NSString* checked_toolchain(NSDictionary* pack) {
     return compiler;
 }
 
-void check_pair(NSString* capture, NSDictionary* entry, NSDictionary* packed, const CompiledDraw& draw) {
+void check_pair(NSString* capture, NSDictionary* entry, NSDictionary* packed, const CompiledDraw& draw,
+                const std::filesystem::path& pack_root) {
     if (![entry[@"metal_translation_manifest"] isEqual:packed[@"metal_translation_manifest"]])
         fail("ordered_pack_translation_manifest_mismatch");
     std::string identity = capture.UTF8String;
@@ -2954,6 +2967,21 @@ void check_pair(NSString* capture, NSDictionary* entry, NSDictionary* packed, co
             integer(stage[@"guest_entry"], UINT64_MAX) != module.guest_entry ||
             integer(result[@"guest_entry"], UINT64_MAX) != module.guest_entry)
             fail("ordered_pack_stage_identity_mismatch");
+        // Minimal v1 packs can omit intermediate files. When present,
+        // include them in the same read set as the original module and library.
+        const auto verify = [&](NSString* path, NSString* hash, const char* reason) {
+            if (!result[path] && !result[hash]) return std::vector<uint8_t>{};
+            if (!result[path] || !result[hash]) fail(reason);
+            auto bytes = read(artifact_path(pack_root, result[path]).c_str());
+            if (![digest(bytes) isEqual:result[hash]]) fail(reason);
+            return bytes;
+        };
+        verify(@"msl_path", @"msl_sha256", "ordered_pack_msl_hash_mismatch");
+        const auto abi = verify(@"abi_path", @"abi_sha256", "ordered_pack_abi_hash_mismatch");
+        if (!abi.empty() && ![json_bytes(abi) isEqual:result[@"binding_remap"]])
+            fail("ordered_pack_abi_mismatch");
+        verify(@"air_path", @"air_sha256", "ordered_pack_air_hash_mismatch");
+        verify(@"translated_spirv_path", @"translated_spirv_sha256", "ordered_pack_stage_identity_mismatch");
         identity += request.UTF8String;
     }
     if (![text_digest(identity) isEqual:entry[@"pair_id"]]) fail("ordered_pack_draw_identity_mismatch");
@@ -3034,7 +3062,7 @@ std::vector<OrderedReplayArtifact> import_realtime_shader_artifacts(
             if (![digest(draw.vertex.spirv) isEqual:vertex[@"module_sha256"]] ||
                 ![digest(draw.fragment.spirv) isEqual:fragment[@"module_sha256"]])
                 fail("ordered_frame_artifact_identity_mismatch");
-            check_pair(capture_hash, entry, object(packed[i]), draw);
+            check_pair(capture_hash, entry, object(packed[i]), draw, pack_root);
             bool reusable = false;
             std::optional<Word> basis;
             auto library = load_pack_library(pack_root, pack, object(packed[i]), entry, root, draw, range_proof, &reusable,

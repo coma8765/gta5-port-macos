@@ -136,6 +136,54 @@ class CacheTest(unittest.TestCase):
         self.initial.store(self.inputs, self.files)
         self.assertTrue(self.cache().restore(self.inputs, self.outputs))
 
+    def test_mixed_stage_outputs_miss_without_touching_siblings(self):
+        other = self.inputs.copy()
+        other[1] = "fragment"
+        self.files["abi"].write_bytes(b"fragment ABI")
+        self.initial.store(other, self.files)
+        path = self.initial.path(self.inputs)
+        data = json.loads(path.read_bytes())
+        # The transplanted ABI still matches its own checksum.
+        data["artifacts"]["abi"] = json.loads(self.initial.path(other).read_bytes())["artifacts"]["abi"]
+        path.write_text(json.dumps(data))
+        warm = self.cache()
+        self.assertFalse(warm.restore(self.inputs, self.outputs))
+        self.assertFalse(any(p.exists() for p in self.outputs.values()))
+        self.assertTrue(warm.restore(other, self.outputs))
+        self.assertEqual(self.outputs["abi"].read_bytes(), b"fragment ABI")
+
+    def test_legacy_indexed_translation_keeps_per_file_checks(self):
+        inputs = ["indexed-vertex", ["--inline-precise", "--scalar-regions"], "module"]
+        files = {name: self.files[name] for name in ("msl", "abi")}
+        outputs = {name: self.outputs[name] for name in files}
+        self.initial.store(inputs, files)
+        path = self.initial.path(inputs)
+        data = json.loads(path.read_bytes())
+        del data["entry_sha256"]
+        path.write_text(json.dumps(data))
+        self.assertTrue(self.cache().restore(inputs, outputs))
+        data["artifacts"]["abi"]["sha256"] = "0" * 64
+        path.write_text(json.dumps(data))
+        self.assertFalse(self.cache().restore(inputs, outputs))
+
+    def test_specialization_type_is_part_of_identity(self):
+        path = self.initial.path(self.inputs)
+        data = json.loads(path.read_bytes())
+        data["inputs"][-1] = 0  # Python compares 0 equal to False.
+        path.write_text(json.dumps(data))
+        self.assertFalse(self.cache().restore(self.inputs, self.outputs))
+
+    def test_interrupted_replace_keeps_previous_entry(self):
+        path = self.initial.path(self.inputs)
+        before = path.read_bytes()
+        self.files["air"].write_bytes(b"new")
+        with patch("metal_artifact_cache.os.replace", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.initial.store(self.inputs, self.files)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(self.cache().restore(self.inputs, self.outputs))
+        self.assertEqual(self.outputs["air"].read_bytes(), b"air")
+
     def test_empty_output_does_not_replace_success(self):
         self.files["air"].write_bytes(b"")
         with self.assertRaisesRegex(ValueError, "empty_metal_cache_artifact"):
