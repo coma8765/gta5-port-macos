@@ -504,7 +504,7 @@ struct PixelWqmSpill {
         auto& c = *cycle;
         auto& work = c.work;
         const unsigned pc = i.programCounter;
-        if (retained_arm(pc)) return retained(program,i,pred,inputs,require);
+        if (retained_arm(pc)) return retained(program,i,pred,inputs,spills,require);
         if (pc == work.latch+4) return false; // ordinary local EXEC restore
         auto leave = [&](const std::string& condition, bool keep) {
             body += "        if (" + condition + ") {\n";
@@ -581,11 +581,39 @@ struct PixelWqmSpill {
         return true;
     }
 
+    // Start a temporary with a full write under the retained EXEC. A
+    // source written in this same straight-line arm covers helpers too.
+    // The shared ALU reads it before put(), so an undefined self-alias
+    // cannot supply its own input. Never manufacture a value for EXECZ.
+    static void retained_definition(const Instruction& i, const PixelPredicates::Region& arm,
+                                    const PixelInputs& inputs, const Spills& spills, auto require) {
+        const unsigned dst = i.destination.reg;
+        const auto spill = spills.lower_bound(dst*64);
+        require(dst >= inputs.allocated && (spill == spills.end() || spill->first/64 != dst));
+        auto local = [&](unsigned r) {
+            return r < arm.before.size() && inputs.get(r,require) != arm.before[r];
+        };
+        if (i.op == O::VAddF32) {
+            const unsigned src = i.source1.reg;
+            require(literal_binary(i) && local(src) &&
+                    i.rawWords[0] == (0x060000ffu | (dst<<17) | (src<<9)) &&
+                    i.rawWords[1] == i.source0.value);
+            return;
+        }
+        // Propagate a retained-only factor through non-fused MADMK.
+        // Its separate addend must also have been written in this arm.
+        const unsigned factor = i.source0.reg, addend = i.source2.reg;
+        require(i.op == O::VMadmkF32 && vector_math(i) && i.sourceCount == 3 &&
+                local(factor) && arm.before[factor].empty() && local(addend) &&
+                i.rawWords[0] == (0x40000100u | (dst<<17) | (addend<<9) | factor) &&
+                i.rawWords[1] == i.source1.value);
+    }
+
     // CMPX immediately retests the selected true value. Only those
     // lanes survived in the restored set, and none executed the latch
     // move. The outer spill reload is unconditional even on EXECZ.
     bool retained(const ShaderRecompiler::RdnaProgram& program, const Instruction& i,
-                  PixelPredicates& pred, const PixelInputs& inputs, auto require) {
+                  PixelPredicates& pred, const PixelInputs& inputs, const Spills& spills, auto require) {
         auto& c = *cycle;
         const auto pc = i.programCounter;
         if (pc == c.work.latch+8) {
@@ -639,10 +667,14 @@ struct PixelWqmSpill {
         require(i.destination.kind == K::VectorRegister && i.destination.reg != expanded.high/64);
         const bool reloaded = arm.written[scratch];
         if (reloaded) {
-            // Require a complete bypass value for each retained result.
-            // EXECZ skips the read and all these writes as a unit.
+            const auto dst = i.destination.reg;
             require(!pred.literals[scratch].empty() && !arm.written[scratch+1] &&
-                    i.destination.reg < arm.before.size() && !arm.before[i.destination.reg].empty());
+                    dst < arm.before.size());
+            // An empty entry stays empty in arm.before. The only reads
+            // before join() are lane-local under the unchanged guard.
+            // At the expanded reload join() drops every such definition.
+            if (arm.before[dst].empty() && inputs.regs[dst].empty())
+                retained_definition(i,arm,inputs,spills,require);
             if (vector_math(i)) return false;
         }
         require(i.family == F::VOP2 && i.sourceCount == 2 && i.source1.kind == K::VectorRegister);
