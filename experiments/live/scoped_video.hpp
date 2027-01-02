@@ -135,6 +135,23 @@ public:
     // The first graphics submission starts from known empty shader state.
     // Do not assume a reset for later submissions.
     bool fresh_graphics() const { return !graphics_started; }
+    // Inspection only. Do not return a color address to a readback consumer.
+    void validate_first_compressed_slot(const cpu::Engine& engine, const services::ScopedMap& mappings,
+                                        uint32_t handle, uint32_t index) const {
+        const auto* group = registration(handle);
+        if (!fresh_graphics() || current_index != UINT32_MAX || !handle || blank_handle() != handle ||
+            !group || !group->compressed() || !group->contains(index))
+            throw std::runtime_error("invalid_scoped_surface_flip");
+        const auto size = group->validate(services::VideoBuffers::Policy::scoped);
+        const auto slot = index - group->start;
+        auto owned = [&](uint64_t address, uint64_t bytes) {
+            return !mappings.gpu_alias_overlaps(address,bytes) && mappings.gpu_readable(engine,address,bytes) &&
+                   mappings.gpu_writable(engine,address,bytes);
+        };
+        if (!owned(group->addresses[slot],size) || !owned(group->metadata[slot],group->metadata_size()))
+            throw std::runtime_error("unowned_scoped_surface");
+    }
+
     void validate_first_flip(cpu::Engine& engine, const services::ScopedMap& mappings,
                              uint32_t handle, uint32_t index) const {
         if (graphics_started) throw std::runtime_error("invalid_scoped_surface_flip");

@@ -28,7 +28,9 @@ void check(bool ok) {
 
 #include "scoped_indexed_segments_test.hpp"
 #include "scoped_automatic_test.hpp"
+#include "scoped_indexed_flip_test.hpp"
 int main() try {
+    indexed_flip_test();
     indexed_segments_test();
     for (bool shifted : {false, true}) {
         auto live = observed_fixture();

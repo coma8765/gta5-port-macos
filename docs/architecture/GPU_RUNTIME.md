@@ -65,6 +65,18 @@ path. `Work::automatic` names just one case in the
 | Registers, labels, waits and copies | Update queue state or guest memory. A [synchronization packet](../../experiments/live/scoped_sync.hpp) can complete without a draw. |
 | Compute | [Check the program and dependencies](../../experiments/live/scoped_compute_submission.hpp). The runtime implements [specific kernel layouts](../../experiments/live/scoped_compute.hpp) and rejects unsupported ones. |
 
+For a first indexed flip without a render wait, the
+[planner](../../experiments/live/scoped_indexed_plan.hpp) can diagnose a
+post-draw nine-user dispatch followed by its flush, a timestamp, the flip,
+release/acquire pairs and a final interrupt. The
+[live inspection](../../experiments/live/scoped_indexed_flip.hpp) checks
+the compressed slot, release destinations, draw attachments and registered
+programs in a private snapshot. It stops on missing evidence and never
+returns an executable plan. A user value naming display metadata proves
+neither a store nor the contents of that plane. The
+[generated regression](../../tests/runtime/scoped_indexed_flip_test.hpp)
+checks that staging color and draw keys leaves display keys untouched.
+
 ## How a draw becomes a Metal pass
 
 For an ordered non-indexed frame, the [command reducer](../../src/gpu/commands.cpp#L285-L312)
