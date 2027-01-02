@@ -588,10 +588,13 @@ struct PixelWqmSpill {
     static void retained_definition(const Instruction& i, const PixelPredicates::Region& arm,
                                     const PixelInputs& inputs, const Spills& spills, auto require) {
         const unsigned dst = i.destination.reg;
-        const auto spill = spills.lower_bound(dst*64);
-        require(dst >= inputs.allocated && (spill == spills.end() || spill->first/64 != dst));
+        auto unspilled = [&](unsigned r) {
+            const auto spill = spills.lower_bound(r*64);
+            return spill == spills.end() || spill->first/64 != r;
+        };
+        require(dst >= inputs.allocated && unspilled(dst));
         auto local = [&](unsigned r) {
-            return r < arm.before.size() && inputs.get(r,require) != arm.before[r];
+            return r < arm.before.size() && unspilled(r) && inputs.get(r,require) != arm.before[r];
         };
         if (i.op == O::VAddF32) {
             const unsigned src = i.source1.reg;
@@ -600,11 +603,12 @@ struct PixelWqmSpill {
                     i.rawWords[1] == i.source0.value);
             return;
         }
-        // Propagate a retained-only factor through non-fused MADMK.
-        // Its separate addend must also have been written in this arm.
+        // MADMK reads factor * literal + addend, never the old destination.
+        // Either source may have a bypass value. Require a newer definition
+        // for each under this EXEC, leaving both entry versions for join().
         const unsigned factor = i.source0.reg, addend = i.source2.reg;
         require(i.op == O::VMadmkF32 && vector_math(i) && i.sourceCount == 3 &&
-                local(factor) && arm.before[factor].empty() && local(addend) &&
+                local(factor) && local(addend) &&
                 i.rawWords[0] == (0x40000100u | (dst<<17) | (addend<<9) | factor) &&
                 i.rawWords[1] == i.source1.value);
     }
