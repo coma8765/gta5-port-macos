@@ -570,6 +570,7 @@ def compile_headers(headers, compile_unit, result):
     available = available_memory()
     job = arm_admission.current.get()
     if job:
+        job.progress()  # Generation finished.
         # Bound every possible refill, including shared and library headers.
         # Include the generator high-water mark even if some pages were
         # released. Unknown measurements keep the ticket exclusive.
@@ -604,6 +605,8 @@ def compile_headers(headers, compile_unit, result):
             done, _ = wait(active, return_when=FIRST_COMPLETED)
             for future in done:
                 times[active.pop(future)] = future.result()
+            if job:
+                job.progress()
     result.update(compile_cpu_limit=cpus, compile_budget_mib=(available // 2) >> 20,
                   compile_batches=groups, compile_workers=peak)
     return times
@@ -653,6 +656,7 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
         command[command.index(str(ROOT / 'src/cpu/arm_native.cpp'))] = path.name
         command[command.index('-o') + 1] = str(obj)
         compile_source(command, path.parent)
+        arm_admission.current.get().progress()
         objects.append(obj)
     for name in ('spans.o', 'entries.o'):
         obj = stage / name
@@ -694,6 +698,7 @@ def compile_worker(build, args, rx, base, entry, stage, result, *, seeds, frames
     else:
         run(link, build, 'static_link_failed')
     result['link_ms'] = elapsed(start)
+    arm_admission.current.get().progress()
     start = time.monotonic_ns()
     worker.chmod(0o700)
     if audit:
@@ -757,7 +762,8 @@ def prepare(build, source, result, *, audit=None, display_label=None):
             if audit and result['cache_hit'] != (audit.phase == 'warm'):
                 raise Failure('unexpected_cache_state')
             if not result['cache_hit']:
-                with arm_admission.reserve(private, result, match=match, capacity=available_memory):
+                with arm_admission.reserve(private, result, match=match, capacity=available_memory,
+                                           publication=lock):
                     worker = compile_worker(build, args, rx, base, entry, stage, result,
                                             seeds=seeds, frames=frames, libraries=libraries,
                                             audit=audit, renderer=renderer)

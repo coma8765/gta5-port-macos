@@ -14,6 +14,11 @@ import arm_admission as admission
 import arm_prebuild as prebuild
 
 
+def stub_recipe(root):
+    tool = str(root / 'stub')
+    return ([tool], [tool, 'unit.o'], '')
+
+
 def helper(pipe, root, build, payload, capacity, label):
     os.umask(0o077)
     os.environ.pop('PS5_COLD_LEASE', None)
@@ -22,8 +27,11 @@ def helper(pipe, root, build, payload, capacity, label):
     prebuild.available_memory = lambda: next(snapshots) if snapshots else capacity
     admission.generation_peak = lambda: 64 << 20
     os.cpu_count = lambda: 12
-    prebuild.recipe = lambda build: ()
-    prebuild.fingerprint = lambda *args, **kwargs: 'fixed'
+    if payload == b'inodes':
+        prebuild.recipe = lambda build: stub_recipe(root)
+    else:
+        prebuild.recipe = lambda build: ()
+        prebuild.fingerprint = lambda *args, **kwargs: 'fixed'
     prebuild.read_libraries = lambda *args: []
     prebuild.read_seeds = lambda *args, **kwargs: ([], {})
 
@@ -82,6 +90,8 @@ def helper(pipe, root, build, payload, capacity, label):
             prebuild.next_batch = batch
             prebuild.compile_headers([header] * 12, unit, result)
         prebuild.compile_headers([header], unit, result)
+        if payload == b'long':
+            barrier('compiled')
         worker = stage / 'ps5_live'
         worker.write_bytes(payload)
         worker.chmod(0o700)
@@ -93,7 +103,7 @@ def helper(pipe, root, build, payload, capacity, label):
     try:
         prebuild.prepare(root / build, payload, result, display_label=label)
         if result['cache_hit']:
-            assert result['key_wait_ms'] == 1000 and result['admission_ms'] == 0
+            assert result['key_wait_ms'] == clock[0] * 1000 and result['admission_ms'] == 0
         else:
             assert result['key_wait_ms'] == 0 and result['admission_ms'] == clock[0] * 1000
         pipe.send('hit' if result['cache_hit'] else 'published')
@@ -188,12 +198,63 @@ class Admission(unittest.TestCase):
         self.expect(later, 'eight', 'go')
         self.expect(later, 'stopped', 'go')
 
+    def test_completed_unit_renews_both_waits_and_coalesced_queue(self):
+        first = self.start(payload=b'long')
+        self.expect(first, 'generate')
+        self.expect(first, 'compile', 'go')
+        same = self.start(payload=b'long')
+        self.expect(same, 'waiting')
+        other = self.start('b', b'other')
+        self.expect(other, 'waiting')
+        behind = self.start('b', b'other')
+        self.expect(behind, 'waiting')
+        for peer in (same, other, behind):
+            self.expect(peer, 'waiting', 1800)
+        self.expect(first, 'compiled', 'go')
+        for peer in (same, other, behind):
+            self.expect(peer, 'waiting', 1)
+            self.expect(peer, 'waiting', 1859)
+        self.expect(first, 'published', 'go')
+        self.expect(same, 'verify', 'go')
+        self.expect(same, 'hit')
+        self.expect(other, 'generate', 'go')
+        self.finish(other)
+        self.expect(behind, 'verify', 'go')
+        self.expect(behind, 'hit')
+
+    def test_distinct_object_inodes_change_real_fingerprint(self):
+        tool = self.root / 'stub'
+        tool.touch()
+        args = stub_recipe(self.root)
+        keys = []
+        for name in ('a', 'b'):
+            build = self.root / name
+            for filename in ('ps5_live', 'ps5_native_text', 'unit.o'):
+                path = build / filename
+                path.write_bytes(b'x')
+                os.utime(path, (100, 100))
+            keys.append(prebuild.fingerprint(build, args))
+        self.assertNotEqual((self.root / 'a/unit.o').stat().st_ino,
+                            (self.root / 'b/unit.o').stat().st_ino)
+        self.assertNotEqual(*keys)
+        first = self.start('a', b'inodes')
+        self.expect(first, 'generate')
+        self.expect(first, 'compile', 'go')
+        other = self.start('b', b'inodes')
+        self.expect(other, 'waiting')
+        self.expect(first, 'published', 'go')
+        self.expect(other, 'generate', 'go')
+        self.finish(other)
+
     def test_only_the_later_waiter_can_expire(self):
         first = self.start()
         self.expect(first, 'generate')
+        self.expect(first, 'compile', 'go')
         later = self.start('b', b'full')
         self.expect(later, 'waiting')
-        self.expect(first, 'compile', 'go')
+        same = self.start()
+        self.expect(same, 'waiting')
+        self.expect(same, 'timeout', 3660)
         self.expect(later, 'waiting', 3599)
         self.expect(later, 'timeout', 2)
         self.expect(first, 'published', 'go')
@@ -258,6 +319,9 @@ class Admission(unittest.TestCase):
         self.expect(first, 'generate')
         second = self.start('b')
         self.expect(second, 'waiting')
+        same = self.start()
+        self.expect(same, 'waiting')
+        self.expect(same, 'cancelled', 'fail')
         self.expect(second, 'cancelled', 'fail')
         self.expect(first, 'cancelled', 'fail')
         retry = self.start()

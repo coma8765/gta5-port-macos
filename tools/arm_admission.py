@@ -37,8 +37,19 @@ def try_lock(stream):
         return False
 
 
+def stamp(stream):
+    # Compare metadata for change only. All deadlines use monotonic time.
+    return os.fstat(stream.fileno()).st_mtime_ns
+
+
 def acquire(stream, deadline):
+    # Publication owners mark completed work. The queue gate is never marked.
+    previous = stamp(stream)
     while not try_lock(stream):
+        observed = stamp(stream)
+        if observed != previous:
+            previous = observed
+            deadline = time.monotonic() + WAIT_SECONDS
         pause(deadline)
 
 
@@ -62,6 +73,7 @@ class Ticket(NamedTuple):
     cpus: int
     budget: int
     match: bytes = b''
+    progress: int = 0
 
     def fits(self, earlier):
         # Count every earlier request, including waiters. Later arrivals
@@ -83,7 +95,7 @@ def generation_peak():
 
 
 class Reservation:
-    def __init__(self, directory, private, result, match=None, capacity=None):
+    def __init__(self, directory, private, result, match=None, capacity=None, publication=None):
         self.directory = directory
         self.stream = None
         self.private = private
@@ -92,6 +104,13 @@ class Reservation:
         self.number = None
         self.match = match
         self.capacity = capacity
+        self.publication = publication
+
+    def progress(self):
+        # Only completed stages or units count. Never refresh on a timer.
+        os.utime(self.stream.fileno())
+        if self.publication is not None:
+            os.utime(self.publication.fileno())
 
     def live(self):
         # Only queue mutations take the gate. Probe other open descriptions
@@ -105,7 +124,7 @@ class Reservation:
                     path.unlink()
                 else:
                     match = peer.read(32)  # SHA-256 of the pre-display key
-                    peers.append(Ticket(*map(int, path.stem.split('-')), match=match))
+                    peers.append(Ticket(*map(int, path.stem.split('-')), match=match, progress=stamp(peer)))
         return sorted(peers)
 
     def enter(self, jobs=1, cost=0, cpus=1, budget=0):
@@ -115,6 +134,7 @@ class Reservation:
         deadline = start + WAIT_SECONDS
         generation = self.number is None
         snapshot = None
+        previous = None
         while True:
             probe = False
             with lock_file(self.directory / 'gate', self.private, create=True) as gate:
@@ -127,6 +147,14 @@ class Reservation:
                     if not try_lock(self.stream):
                         raise RuntimeError('busy new reservation')
                 earlier = [row for row in peers if row.number < self.number]
+                if earlier:
+                    # Watch the oldest blocker only. Relay its progress to
+                    # coalescing callers while this key is itself queued.
+                    head = (earlier[0].number, earlier[0].progress)
+                    if previous is not None and head != previous:
+                        deadline = time.monotonic() + WAIT_SECONDS
+                        self.progress()
+                    previous = head
                 if cost:
                     ticket = Ticket(self.number, jobs, cost, cpus, budget)
                     if ticket.fits(earlier):
@@ -158,14 +186,15 @@ class Reservation:
 
 
 @contextmanager
-def reserve(private, result, *, match=None, capacity=None):
+def reserve(private, result, *, match=None, capacity=None, publication=None):
     directory = root()
     directory.mkdir(mode=0o700, exist_ok=True)
     private(directory)
-    job = Reservation(directory, private, result, match, capacity)
+    job = Reservation(directory, private, result, match, capacity, publication)
     token = current.set(job)
     try:
         job.enter()
+        job.progress()  # Admitted to generation.
         yield
     finally:
         current.reset(token)

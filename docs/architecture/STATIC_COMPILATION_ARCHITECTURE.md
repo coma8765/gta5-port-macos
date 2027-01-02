@@ -144,12 +144,19 @@ its largest completed child. This is an estimate. The second helper checks
 its own generated headers and fresh capacity before compiling. Unknown
 capacity, full queues, oversized units and audited preparations require
 exclusive access. Different build fingerprints prevent sharing even when
-the source is the same.
+the source is the same. For example, separately created link objects can
+have identical bytes, relative paths and timestamps but different inodes.
 
 The helper passes its locked file descriptor to child commands alongside
 any audit lease. The last close releases the reservation. The next queue
-scan removes abandoned tickets. Each lock or admission wait has a one-hour
-limit. A timeout fails preparation. The [process tests](../../tests/cpu/test_arm_admission.py)
+scan removes abandoned tickets. A waiter times out after one hour without
+observed progress. Admission, generation, completed compiler batches,
+assembly units and linking mark the private lock files. Waiters compare
+modification stamps for change and use a monotonic clock for elapsed time.
+The queue tracks only its oldest blocker and relays progress to callers
+waiting for the same key. Later arrivals and polling cannot extend a
+stalled owner's wait. A single stage without a completion for an hour
+can still time out its waiters. The [process tests](../../tests/cpu/test_arm_admission.py)
 use private locks and simulated capacity.
 
 The helper builds in a private temporary directory. It checks
@@ -268,7 +275,7 @@ compare compiler changes separately from timed worker preparation.
    `std::span` representation with the same compiler, headers and flags as
    the owner. An unknown layout stops preparation before signing.
 
-   The [Clang job queue](../../tools/arm_prebuild.py#L525-L609) estimates
+   The [Clang job queue](../../tools/arm_prebuild.py#L525-L612) estimates
    512 MiB plus 32 times the generated source bytes per job and budgets
    half of available memory. A unit larger than the budget can run alone.
    With more units than CPUs, the scheduler can bring forward units
@@ -470,14 +477,14 @@ An Automatic session may never reach a profiling report. Setting
 [ci]: ../../.github/static-build.sh#L7-L20
 [local]: ../../apps/macos/CMakeLists.txt#L23-L34
 [unbound]: ../../src/cpu/static_unbound.hpp#L1-L8
-[main]: ../../tools/arm_prebuild.py#L780-L893
+[main]: ../../tools/arm_prebuild.py#L786-L899
 [inspect]: ../../apps/macos/SourceSession.mm#L47-L64
 [standby]: ../../apps/macos/Runner.mm#L74-L99
 [request]: ../../apps/macos/Runner.mm#L150-L172
 [pin]: ../../src/runtime/selected_executable.hpp#L41-L56
 [extract-error]: ../../tools/arm_prebuild.py#L61-L65
 [verify]: ../../experiments/live/scoped_live.cpp#L2158-L2173
-[prepare]: ../../tools/arm_prebuild.py#L711-L776
+[prepare]: ../../tools/arm_prebuild.py#L716-L782
 [extract]: ../../src/cli/native_text.cpp#L90-L108
 [ranges]: ../../src/runtime/native_text.hpp#L23-L102
 [seeds]: ../../src/runtime/native_seeds.hpp#L12-L69
@@ -502,7 +509,7 @@ An Automatic session may never reach a profiling report. Setting
 [resume]: ../../tools/arm_resume.py#L151-L277
 [tables]: ../../tools/arm_resume.py#L46-L66
 [combined]: ../../tools/arm_prebuild.py#L397-L452
-[compile]: ../../tools/arm_prebuild.py#L612-L707
+[compile]: ../../tools/arm_prebuild.py#L615-L712
 [launch]: ../../experiments/live/main.cpp#L386-L431
 [admission]: ../../experiments/live/scoped_live.cpp#L750-L757
 [validation]: ../../src/cpu/arm_native.cpp#L943-L992
