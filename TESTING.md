@@ -34,3 +34,15 @@ Expect the manifest, translation and Metal checks on macOS. Without an
 `AW` environment variable, the two image-dependent tests skip. An invalid
 path or a different inventory fails. A missing Metal device skips GPU
 execution. Check the skipped list before reporting coverage.
+
+## Compute Metal goldens
+
+With the shader build configured above, run the [isolated compute checks](docs/testing/COMPUTE_GOLDENS.md)
+on macOS. Only the inventory check needs `AW`. The generated fill control
+counts as zero Animal Well executions.
+
+```sh
+cmake --build build-shaders --parallel 3 --target shader_probe compute_golden golden_fill_control
+AW="$AW" ctest --test-dir build-shaders --no-tests=error --output-on-failure \
+  -R '^gpu[.](golden[.]compute[.]|fill[.]metal$)'
+```
