@@ -56,6 +56,12 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
   target_compile_definitions(shader_probe PRIVATE CHECK_COMPUTE_FIXTURE=1)
+  add_executable(compute_dispatch_test compute_dispatch_test.cpp
+    "${EMULATOR_ROOT}/src/gpu/commands.cpp" "${EMULATOR_ROOT}/src/gpu/submission.cpp")
+  target_include_directories(compute_dispatch_test PRIVATE "${direct}" "${EMULATOR_ROOT}/src" "${EMULATOR_ROOT}/include")
+  target_link_libraries(compute_dispatch_test PRIVATE frontend ZLIB::ZLIB)
+  add_test(NAME gpu.compute_dispatch COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_compute_dispatch.py" "$<TARGET_FILE:compute_dispatch_test>")
   add_test(NAME gpu.geometry_front COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/front_boundary/test_boundary.py" "$<TARGET_FILE:shader_probe>")
   add_test(NAME gpu.indexed_images COMMAND "${Python3_EXECUTABLE}" -B
