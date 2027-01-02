@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import fcntl
 import gc
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -266,6 +267,22 @@ def compact_heads(blocks, graphs):
     return blocks.keys() - keep
 
 
+def stripe_routes(weights, count):
+    """Keep the original rotation unless whole stripes lower the peak load."""
+    peak = max(sum(weights[i::count]) for i in range(count))
+    loads = [0] * count
+    routes = [0] * len(weights)
+    # Stable sort preserves emission order for equal weights. Break load
+    # ties by unit index, then emit in the original order, not weight order.
+    for i in sorted(range(len(weights)), key=weights.__getitem__, reverse=True):
+        unit = min(range(count), key=loads.__getitem__)
+        routes[i] = unit
+        loads[unit] += weights[i]
+    if max(loads) < peak:
+        return routes
+    return [i % count for i in range(len(weights))]
+
+
 class ImageUnits:
     """Route complete graph and block definitions to private C++ units."""
 
@@ -285,13 +302,17 @@ class ImageUnits:
         # for small fixtures. Keep graph wrappers together with their graph.
         self.compact = compact_heads(blocks, graphs)
         ordinary = len(blocks) - len(self.compact)
-        work = sum(len(seq) for pc, seq in blocks.items() if pc not in self.compact)
-        # Size units by the instructions Clang must specialize. Interleave
-        # adjacent groups to spread long runs of expensive blocks.
+        # Match the emitter's non-compact iteration order, including the tail.
+        lengths = (len(seq) for pc, seq in blocks.items() if pc not in self.compact)
+        weights = [sum(islice(lengths, BLOCKS_PER_STRIPE))
+                   for _ in range(0, ordinary, BLOCKS_PER_STRIPE)]
+        work = sum(weights)
         count = (work + INSTRUCTIONS_PER_UNIT - 1) // INSTRUCTIONS_PER_UNIT
         count = min(24, max(2, count))
         width = max(1, (ordinary + count - 1) // count)
         self.width = min(BLOCKS_PER_STRIPE, width)
+        # Narrow stripes already have a separate unit each.
+        self.routes = range(count) if len(weights) <= count else stripe_routes(weights, count)
         print('#include "shared.hpp"', file=owner)
         self.parts = [self.image(f'image{index}.hpp') for index in range(count)]
         self.next = self.graph = 0
@@ -308,7 +329,7 @@ class ImageUnits:
             self.stream = self.parts[self.graph % len(self.parts)]
             self.graph += 1
         else:
-            self.stream = self.parts[(self.next // self.width) % len(self.parts)]
+            self.stream = self.parts[self.routes[self.next // self.width]]
             self.next += 1
 
 

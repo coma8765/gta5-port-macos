@@ -222,6 +222,9 @@ class ImagePlacement(unittest.TestCase):
         if code:
             code[max(code)][-1][2][:] = [0]
         code[instructions + 64] = block(size=64)  # Shared bodies do not size ordinary units.
+        return self.start(code)
+
+    def start(self, code):
         files = ExitStack()
         self.addCleanup(files.close)
         owner = StringIO()
@@ -230,6 +233,54 @@ class ImagePlacement(unittest.TestCase):
         with patch.object(Path, 'open', side_effect=lambda mode: StringIO()):
             units.start(owner, code, [])
         return units
+
+    def route_cycle(self, sizes, count, *, mixed=False):
+        code = {}
+        for pc, size in enumerate(sizes):
+            code[pc] = block((pc + 1) % len(sizes), size=size)
+            if mixed and pc == 63:
+                code[-1] = block(size=64)
+        units = self.start(code)
+        self.assertEqual(units.compact, {-1} if mixed else set())
+        self.assertEqual(len(units.parts), count)
+        heads = [[] for _ in units.parts]
+        graph = 0
+        for pc in code:
+            if pc in units.compact:
+                continue
+            if mixed and pc % 73 == 0:
+                units.function(graph=True)
+                self.assertIs(units.stream, units.parts[graph % count])
+                graph += 1
+            units.function()
+            heads[units.parts.index(units.stream)].append(pc)
+        self.assertEqual(sorted(pc for part in heads for pc in part), list(range(len(sizes))))
+        for part in heads:
+            self.assertEqual(part, sorted(part))
+        return heads
+
+    def test_long_stripes_at_each_phase(self):
+        for phase in range(4):
+            with self.subTest(phase=phase):
+                sizes = [64 if (pc // 128) % 4 == phase else 1 for pc in range(4096)]
+                heads = self.route_cycle(sizes, 4)
+                self.assertEqual([sum(sizes[pc] for pc in part) for part in heads], [17152] * 4)
+                self.assertEqual(list(map(len, heads)), [1024] * 4)
+
+    def test_balanced_cycles_keep_original_routes(self):
+        for sizes in ([64 if pc % 4 == 0 else 1 for pc in range(4096)], [17] * 4096,
+                      [2] * 128 + [1] * 256 + [2] * 128):
+            count = 4 if len(sizes) == 4096 else 2
+            expected = [[] for _ in range(count)]
+            for pc in range(len(sizes)):
+                expected[(pc // 128) % count].append(pc)
+            self.assertEqual(self.route_cycle(sizes, count), expected)
+
+    def test_partial_stripe_with_compact_head_and_graphs(self):
+        sizes = ([3] * 128 + [1] * 128) * 2 + [64] * 3
+        expected = [list(range(128)) + [512, 513, 514], list(range(128, 512))]
+        for _ in range(2):
+            self.assertEqual(self.route_cycle(sizes, 2, mixed=True), expected)
 
     def test_instruction_weight_and_compiler_unit_bounds(self):
         size = prebuild.INSTRUCTIONS_PER_UNIT
