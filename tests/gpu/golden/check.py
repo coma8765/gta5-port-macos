@@ -114,6 +114,7 @@ def main():
     parser.add_argument("--image", type=Path, default=os.environ.get("AW") or None)
     parser.add_argument("--manifest", type=Path, default=HERE / "aw.csv")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--graphics", action="store_true", help="check verified offscreen draws")
     mode.add_argument("--metal", action="store_true")
     mode.add_argument("--candidate", type=Path, help="write a new review CSV after complete Metal execution")
     args = parser.parse_args()
@@ -135,6 +136,11 @@ def main():
         if len(sources) != 1 or sources[0][3] != "ok":
             raise ValueError("embedded shader extraction failed")
         inventory((s.stage, s.digest, s.refs) for s in shaders)
+        if args.graphics:
+            import graphics
+            programs = {(s.stage, s.digest): s.path.read_bytes() for s in shaders if s.stage != "compute"}
+            return graphics.verify(args.probe, programs)
+
         def run(device):
             command = [args.probe, "--metal" if device else "--no-metal", "--golden"]
             output = subprocess.check_output(command + [s.path for s in shaders], text=True, timeout=90)

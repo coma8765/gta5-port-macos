@@ -1,8 +1,11 @@
 """Public CI checks for the AW golden contract. No shader code or device required."""
 from collections import Counter
+from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
 import check
+import graphics
 
 
 class AnimalWell(unittest.TestCase):
@@ -46,6 +49,40 @@ class AnimalWell(unittest.TestCase):
             for u in (.25, .75):
                 expected.extend(round(255*x) for x in (u, v, .25 + u/8, .5 + v/8))
         self.assertEqual(self.pixels("1717ddd01785"), bytes(expected))
+
+    def test_graphics_cases(self):
+        accepted = {(r["stage"], r["sha256"]): b"" for r in self.rows if r["rgba8"]}
+        case = graphics.masked_constant(accepted)
+        self.assertEqual(case.expected, bytes([64, 128, 255, 32])*4)
+        cases = graphics.expectations([case, case, replace(case, fixture="second")])
+        self.assertEqual(len(cases), 2)
+        self.assertEqual(len({key[:2] for key in cases}), 1)
+        changed = replace(case, expected=bytes([65])+case.expected[1:])
+        with self.assertRaisesRegex(ValueError, "conflicting graphics"):
+            graphics.expectations([case, changed])
+        with self.assertRaisesRegex(ValueError, r"readback mismatch \(0,0\) R"):
+            changed.check(case.expected)
+        for invalid in (replace(case, data=b""), replace(case, pixel=case.pixel[:12])):
+            with self.assertRaisesRegex(ValueError, "context:"):
+                invalid.run("unused", True)
+
+    @patch("shader_analysis.pixel_draws.subprocess.run")
+    def test_graphics_outcomes(self, run):
+        case = graphics.DrawCase("test", graphics.PRIMITIVE, graphics.CONSTANT, 1, 32, b"x", bytes(16),
+                                 (0x10000, 0x20000))
+        result = run.return_value
+        result.returncode = 2
+        for reason in ("context: absent draw", "translation: rejected", "metal: compile failed"):
+            result.stderr = reason.encode()
+            with self.assertRaisesRegex(ValueError, reason):
+                case.run("probe", True)
+        result.returncode = 0
+        result.stdout = b"unavailable\n"
+        self.assertIsNone(case.run("probe", True))
+        with self.assertRaisesRegex(ValueError, "invalid draw"):
+            case.run("probe", False)
+        result.stdout = b"00"*16 + b"\n"
+        case.check(case.run("probe", True))
 
     def test_regressions_are_visible(self):
         check.compare(self.rows, reversed(self.rows), True)

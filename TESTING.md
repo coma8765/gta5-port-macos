@@ -31,6 +31,21 @@ AW="$AW" ctest --test-dir build-shaders --no-tests=error --output-on-failure \
 ```
 
 Expect the manifest, translation and Metal checks on macOS. Without an
-`AW` environment variable, the two image-dependent tests skip. An invalid
+`AW` environment variable, image-dependent tests skip. An invalid
 path or a different inventory fails. A missing Metal device skips GPU
 execution. Check the skipped list before reporting coverage.
+
+### Verified graphics draws
+
+With the same probe and image, run the [paired graphics control](docs/testing/SHADER_GOLDENS.md#verified-graphics-draws) alone.
+
+```sh
+AW="$AW" ctest --test-dir build-shaders --no-tests=error -V \
+  -R '^gpu[.]golden[.]aw[.]graphics$'
+```
+
+This test validates a generated draw, binds both real stages and checks
+the 2×2 Metal readback. Missing image configuration or a missing device
+skips execution. A failed context check, translation, binding or byte
+comparison fails the test. Count this result separately from the 35
+isolated readbacks.
