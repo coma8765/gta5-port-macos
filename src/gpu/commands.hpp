@@ -185,6 +185,10 @@ class CommandReducer {
     friend class OfflineHistory;
     using WaitProof = std::function<void(RenderingWaitRequest, std::span<const BufferRange>)>;
     using FlipProof = std::function<BufferRange(FlipRequest)>;
+    struct SetupProof {
+        std::function<void(std::size_t, std::span<const OrderedEvent>)> packet;
+        std::function<bool(const CommandEvent&)> launch;
+    };
 
     bool (*allowed)(Word);
     std::shared_ptr<const RegisterFile> state;
@@ -194,7 +198,8 @@ class CommandReducer {
                                           DrawSupport support = DrawSupport::automatic,
                                           const std::function<void(std::span<const Word>)>& depth = {},
                                           const WaitProof& wait = {},
-                                          const FlipProof& flip = {});
+                                          const FlipProof& flip = {},
+                                          const SetupProof& setup = {});
 public:
     explicit CommandReducer(bool (*filter)(Word) = nullptr) : allowed(filter) {}
     std::vector<CommandEvent> reduce(Submission input);

@@ -2,6 +2,7 @@
 #include "../../experiments/gpu/capture_stream.hpp"
 #include "../../experiments/gpu/offline_sync.hpp"
 #include "../../experiments/gpu/offline_depth.hpp"
+#include "history_indexed.hpp"
 #include <charconv>
 #include <fstream>
 #include <set>
@@ -260,6 +261,7 @@ inline void check_flip_events(const DisplayPrefix& display, std::span<const Pack
 struct MixedPrefix {
     std::vector<BufferRange> reserved;
     std::vector<Resource> resources;
+    FlipRequest last_flip{};
 
     void finish(SubmissionCapture& capture, const DisplayPrefix& display, FlipRequest flip) {
         // All scratch writes are inside the protected parent. The wait proof
@@ -276,12 +278,13 @@ struct MixedPrefix {
             if (r.address != port.address(flip.buffer))
                 display.check_slots({r.address, r.bytes.size()}, flip.offset);
         reserved.push_back({port.address(flip.buffer), port.allocation_size()});
+        last_flip = flip;
         resources = std::move(capture.resources);
     }
 
-    void check_setup(const DisplayPrefix& display, const WordBuffer& commands,
-                     std::span<const Snapshot> memory, std::span<const Packet> packets) const {
-        require(display.continuous, "stale_display_registration");
+    void check_inputs(const DisplayPrefix& display, const WordBuffer& commands,
+                      std::span<const Snapshot> memory) const {
+        require(display.continuous && display.registration, "stale_display_registration");
         // extend() bounded every range to the 48-bit guest address space.
         auto fresh = [&](Address address, size_t bytes, std::span<const uint8_t> shared = {}) {
             display.check_fresh(address, bytes, 0);
@@ -298,27 +301,133 @@ struct MixedPrefix {
         fresh(commands.address, size);
         display.check_slots({commands.address, size}, 0);
         for (const auto& r : memory) fresh(r.address, r.data.size(), r.data);
+    }
+};
 
-        // Only register setup and independently owned timestamps can precede
-        // the next wait. Leave the wait itself to the ordinary reducer.
-        std::set<Address> owners;
-        for (const auto& p : packets) {
-            const auto header = commands.words[p.offset];
-            if (header == 0xc0021018) break;
-            if (header == 0xc0107600 && p.payload[0] == 0x240) continue;
-            const bool table = header == 0xc0039f00;
-            if (!table && header != 0xc0064900) throw Error{"unsupported_operation", p.offset};
-            const auto w = p.payload;
-            const Address base = table ? p.address : w[2] | (Address(w[3]) << 32);
-            const size_t bytes = table ? p.pairs.size()*sizeof(Word) : 8;
-            const auto it = std::ranges::find(memory, base, &Snapshot::address);
-            if (!base || it == memory.end() || it->data.size() != bytes || !owners.insert(base).second)
+// Check the successor on the same reducer, at the original packet boundaries.
+// No other queue or intervening submission can supply any of these owners.
+struct AdjacentSetup {
+    const MixedPrefix& prior;
+    const DisplayPrefix& display;
+    std::span<const Word> words;
+    std::span<const Snapshot> memory;
+    std::span<const Packet> packets;
+    IndexedDrawProof::Owners owners{};
+    std::optional<size_t> wait_index{};
+    std::map<Address, Word> reusable{};
+    Address mask{};
+    size_t draws{};
+
+    void check_owner(const Packet& p) {
+        const bool table = !p.pairs.empty();
+        const auto w = p.payload;
+        const Address base = table ? p.address : w[2] | (Address(w[3]) << 32);
+        const size_t bytes = table ? p.pairs.size()*sizeof(Word) : 8;
+        const auto it = std::ranges::find(memory, base, &Snapshot::address);
+        if (!base || it == memory.end() || it->data.size() != bytes)
+            throw Error{"unproven_setup_owner", p.offset};
+        if (!owners.emplace(base, IndexedDrawProof::Owner::exclusive).second) {
+            // A second setup can reread the same immutable table in the
+            // same bank. Never reopen a timestamp, attachment or mask.
+            auto previous = reusable.find(base);
+            if (!table || previous == reusable.end() || previous->second != p.opcode)
                 throw Error{"unproven_setup_owner", p.offset};
-            display.check_slots({base, bytes}, p.offset);
-            if (!table && (w[0] != 0x06000528 || w[1] != 0x60000000 || w[4] || w[5] || w[6] ||
-                           std::ranges::find(resources, base, &Resource::address) != resources.end()))
-                throw Error{"unproven_setup_release", p.offset};
+            reusable.erase(previous);
         }
+        display.check_slots({base, bytes}, p.offset);
+        if (!table && (base % 8 || w[0] != 0x06000528 || w[1] != 0x60000000 || w[4] || w[5] || w[6] ||
+                       std::ranges::find(prior.resources, base, &Resource::address) != prior.resources.end()))
+            throw Error{"unproven_setup_release", p.offset};
+    }
+
+    void wait(size_t i, std::span<const OrderedEvent> events) {
+        const auto& p = packets[i];
+        auto release_at = [&](size_t event, size_t packet) {
+            const auto* e = std::get_if<SyncEvent>(&events[event]);
+            return e && e->kind == SyncOp::standalone_release && e->offset == packets[packet].offset;
+        };
+        // A user bank and CX restore each end with an owned timestamp.
+        // A third timestamp must immediately follow the wait.
+        if (i != 4 || words[packets[0].offset] != 0xc0107600 || words[packets[2].offset] != 0xc0039f00 ||
+            events.size() != 2 || !release_at(0, 1) || !release_at(1, 3) || p.payload[2] ||
+            i+1 == packets.size())
+            throw Error{"unsupported_operation", p.offset};
+
+        const auto& port = *display.registration;
+        const auto handle = p.payload[0], slot = p.payload[1];
+        if (handle != port.handle || handle != prior.last_flip.handle || !port.contains(slot) ||
+            slot == prior.last_flip.buffer || display.written[slot])
+            throw Error{"unproven_rendering_wait", p.offset};
+        const auto surface = std::ranges::find(memory, port.address(slot), &Snapshot::address);
+        if (surface == memory.end() || surface->data.size() != port.allocation_size())
+            throw Error{"unproven_wait_surface", p.offset};
+        wait_index = i;
+    }
+
+    bool launch(const SubmissionCapture& submission, const CommandEvent& draw) try {
+        if (draws == 2 || !wait_index || !draw.is_reduced_draw()) return false;
+        const auto end = std::ranges::lower_bound(packets, draw.offset, {}, &Packet::offset);
+        if (end == packets.end() || end->offset != draw.offset || end->opcode != 0x35) return false;
+        const auto prefix = packets.first(end-packets.begin());
+        const auto& port = *display.registration;
+        const auto color = port.address(packets[*wait_index].payload[1]);
+        IndexedDrawProof proof{submission, draw, memory, port, owners};
+        proof.setup(prefix);
+        proof.bindings();
+        const auto next_mask = proof.attachments(color, mask);
+        // Both destinations have exact, disjoint snapshot owners. The
+        // prefix check already excluded reserved writes and partial aliases.
+        for (auto base : {color, next_mask}) {
+            if (std::ranges::find(prior.resources, base, &Resource::address) != prior.resources.end())
+                return false;
+        }
+        owners = std::move(proof.used);
+        if (!draws) {
+            owners.emplace(color, IndexedDrawProof::Owner::exclusive);
+            mask = next_mask;
+            for (const auto& p : prefix)
+                if (!p.pairs.empty()) reusable.emplace(p.address, p.opcode);
+        } else {
+            reusable.clear();
+        }
+        ++draws;
+        return true;
+    } catch (const Error&) {
+        return false;
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+
+    void check(size_t i, std::span<const OrderedEvent> events) {
+        const auto& p = packets[i];
+        const auto header = words[p.offset];
+        if (!wait_index) {
+            if (header == 0xc0021018) return wait(i, events);
+            if (header == 0xc0107600 && p.payload[0] == 0x240) return;
+            if (header == 0xc0039f00 || header == 0xc0064900) return check_owner(p);
+        } else if (i == *wait_index+1) {
+            if (header != 0xc0064900) throw Error{"invalid_wait_release", p.offset};
+            return check_owner(p);
+        } else if (i == *wait_index+2) {
+            // The shared reducer consumes the entire scratch barrier or
+            // rejects it. Its only writes are inside the protected parent.
+            if (header == 0xc0004600 && p.payload[0] == 0x407) return;
+        } else {
+            // Only register and index setup can follow the barrier. UC
+            // queue control tags are not ordinary register writes.
+            if (!p.pairs.empty()) {
+                check_owner(p);
+                if (p.opcode == 0x64) {
+                    for (size_t j = 0; j < p.pairs.size(); j += 2)
+                        if (p.pairs[j] == 0x342) throw Error{"unsupported_register", p.offset};
+                }
+                return;
+            }
+            if (p.opcode == 0x76 || header == 0xc0002f00 || header == 0xc0012600 ||
+                header == 0xc0001300 || header == 0xc0017a00 ||
+                header == 0xc0033500 || header == 0xc0042700 || header == 0xc0012d00) return;
+        }
+        throw Error{"unsupported_operation", p.offset};
     }
 };
 } // namespace history
@@ -394,12 +503,17 @@ public:
                 }
             }
             require(clocks == entry.clocks, "target_clock_mismatch");
-            if (!prior && mixed) {
-                mixed->check_setup(display, commands, memory, packets);
-                // Retain the same SH, CX, UC and draw state across retirement.
-                return reducer.reduce_generic_ordered(input, commands.address);
-            }
             std::vector<OrderedEvent> events;
+            if (!prior && mixed) {
+                mixed->check_inputs(display, commands, memory);
+                AdjacentSetup setup{*mixed, display, input.words, memory, packets};
+                reducer.reduce_impl(input, commands.address, &events, nullptr, FramePolicy::generic,
+                                    DrawSupport::mixed, {}, {}, {}, {
+                    [&](size_t index, auto preceding) { setup.check(index, preceding); },
+                    [&](const CommandEvent& draw) { return setup.launch(requested, draw); }
+                });
+                return events;
+            }
             std::optional<RenderingWaitRequest> waited;
             std::optional<FlipRequest> flipped;
             size_t sync_start{};

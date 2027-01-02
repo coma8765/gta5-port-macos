@@ -155,10 +155,25 @@ If a flip follows the second call, it must match the earlier wait and the
 registered display slot. The probe checks both scratch barriers and the
 closing releases through the end of the submission. The probe can also
 use one such retired submission immediately before the requested graphics
-submission. It keeps the register state, checks for conflicting writes and
-verifies the next register setup. A subsequent rendering wait still needs
-its own proof. Earlier records must contain only synchronization and blank
-flips.
+submission. It keeps the register state and checks for conflicting writes.
+Earlier records must contain only synchronization and blank flips.
+
+In that adjacent submission, the next rendering wait must name a different
+registered slot on the same port. The probe checks the surface, register
+tables, timestamp destinations and scratch barrier before it examines a
+draw. It checks up to two indexed draws, including the registered programs,
+index range, vertex inputs, texture and uniform reads. The second draw
+needs fresh shader, user configuration and index setup. It can retain
+context registers only if the attachment layout still matches. Only the
+immutable programs and texture can be shared as draw inputs. The color
+surface and separate mask must stay reserved for the same destination.
+
+If the probe cannot establish the write set, it reports
+`unproven_launch_writes` at the draw packet. In the ordered control, the
+second draw and the following register table pass. The next stop is
+`unsupported_operation` at the `SET_PREDICATION` packet at byte 988.
+The standalone indexed plan remains a separate check. These checks do
+not execute the draws.
 
 The number after `reduced` counts parent draws. A result of zero can include
 a checked child draw. A later stop or a complete reduction is evidence of

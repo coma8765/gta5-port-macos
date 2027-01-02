@@ -995,7 +995,8 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                                                        FrameCommands* frame, FramePolicy policy,
                                                        DrawSupport support,
                                                        const std::function<void(std::span<const Word>)>& depth,
-                                                       const WaitProof& wait, const FlipProof& flip) try {
+                                                       const WaitProof& wait, const FlipProof& flip,
+                                                       const SetupProof& setup) try {
     auto current = state;
     std::shared_ptr<RegisterFile> pending;
     std::vector<CommandEvent> events;
@@ -1004,6 +1005,10 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
                     input.words.size_bytes() > (Address{1} << 48) - commands))
         throw Error{"invalid_command_range", 0, commands, input.words.size_bytes(), "metadata"};
     auto emit = [&](CommandEvent event) {
+        // Only the history reader can prove a launch against this exact
+        // frozen state. Reject before publishing the event on failure.
+        if (setup.packet && (!setup.launch || !setup.launch(event)))
+            throw Error{"unproven_launch_writes", event.offset};
         if (ordered) ordered->emplace_back(event);
         else events.push_back(event);
         pending.reset();
@@ -1099,6 +1104,13 @@ std::vector<CommandEvent> CommandReducer::reduce_impl(Submission input, Address 
     for (size_t i = 0; i < body.size(); ++i) {
         const auto& p = body[i];
         const auto header = input.words[p.offset];
+        // The adjacent queue proof checks the wait against the original
+        // packet order and the releases already reduced on this queue.
+        // Keep one register file, command extent and sync stream throughout.
+        if (setup.packet) {
+            setup.packet(i, *ordered);
+            if (header == 0xc0021018 && !sync.active() && !p.payload[2]) continue;
+        }
         // Only the checked return and reset can reach this terminal flip.
         // Reserve its entire allocation against both child and parent reads,
         // prior stores and every trailing release. No display data is sampled.

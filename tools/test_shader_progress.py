@@ -122,6 +122,189 @@ def arithmetic():
                    input='\n'.join(source), text=True, check=True)
 
 
+def indexed_history(run, start):
+    # Generated from tests/gpu/indexed_vertex.s (V# 1) and interpolation.s
+    # (M0 in S16). The selected three indices start one element past base.
+    vs = raw(0x93ebff03, 0x80008, 0x8f6a8c6b, 0x8700ff03, 0xff, 0x887c6a00,
+             0xbf900009, 0x81ea6bc0, 0x90fe6ac1, 0xf8000941, 0, 0x81ea00c0, 0xbf8cff0f, 0x90fe6ac1,
+             0xf4080406, 0xfa000010, 0xbf8cc07f, 0xe0342018, 0x80040605, 0xe0382000, 0x80040805,
+             0x7e040280, 0x7e0602f2, 0xbf8c3f70, 0xf80008cf, 0x03020706, 0xf800023f, 0x0b0a0908,
+             0xf800020f, 0x03030303, 0xbf810000, 0)
+    ps = raw(0xbfa00001, 0xbefc0310, 0xbeea047e, 0xbefe0a7e,
+             0xc8200400, 0xc8240500, 0xc8300200, 0xc8280000, 0xc8250501, 0xc8210401,
+             0xf0800f08, 0x00400408, 0xc82c0100, 0xc8000300, 0xc8290001, 0xc8310201,
+             0xc82d0101, 0xc8010301, 0xbf8c3f70, 0x1008090a, 0x100a1705, 0x100c1906,
+             0x100e0f00, 0x5e120f06, 0x5e100b04, 0xbefe046a, 0xf8001c0f, 0x908, 0xbf810000, 0, 0, 0)
+
+    def header(base, code, slot, size=128):
+        data = shader_header(1 if slot == 8 else 2, slot)
+        struct.pack_into('<Q', data, 16, code)
+        struct.pack_into('<Q', data, 32, base+96)
+        struct.pack_into('<I', data, 68, size)
+        struct.pack_into('<I', data, 100, code >> 8)
+        return data
+
+    cx = {0x318: 0x1100, 0x390: 0, 0x31b: 0, 0x31c: 0xa828, 0x31d: 0, 0x31e: 0x48,
+          0x31f: 0x1200, 0x398: 0, 0x321: 0x1100, 0x3a0: 0, 0x323: 0, 0x324: 0,
+          0x325: 0, 0x3a8: 0, 0x3b8: 0x4dc6c000, 0x3b0: (15 << 14) | 15,
+          0x1e0: 0x65010504, 0x8e: 15, 0x8f: 15, 0x1c5: 4, 0x2d5: 0x02002000,
+          0x200: 0, 0x201: 0, 0x203: 0x10, 0x204: 0x1080000, 0x205: 0x240, 0x292: 2,
+          0x1b6: 2, 0x1b3: 2, 0x1b4: 2, 0x1b8: 0x1000000}
+    sh = {0xc8: 0x810, 0xc9: 0, 8: 0x820, 9: 0, 0x8b: 0x30010, 0xb: 0x20}
+    uc = {0x242: 4, 0x24a: 0}
+    inputs = {0x110000: bytes(65536), 0x120000: bytes(4096),
+              0x81000: vs, 0x82000: ps, 0x81100: header(0x81100, 0x81000, 0xc8),
+              0x82100: header(0x82100, 0x82000, 8), 0x83004: raw(0, 2, 1), 0x84000: bytes(120),
+              0x85000: bytes(64), 0x86010: raw(0x84000, 40 << 16, 3, 0x5204),
+              0x87000: raw(0x26e1, 0x42021, 0x62021, 0x81c61),
+              0x88000: bytes(256), 0x89000: bytes(16)}
+    vertex = [0xc0087600, 0x8c, 0x85000, 16 << 16, 4, 0x4dfac, 0x86000, 0, 0x87000, 0]
+    pixel = [0xc0107600, 12, 0x880, 0x03800000, 0, 0x90100fac, 0, 0x700000, 0, 0,
+             0x92, 0xfff000, 0x6500000, 0, 0x89000, 16 << 16, 1, 0x4dfac]
+    index = [0xc0002f00, 1, 0xc0012600, 0x83000, 0, 0xc0001300, 8, 0xc0017a00, 0x20000243, 0x401]
+    packet = [0xc0033500, 3, 1, 3, 0]
+
+    def attempt(want=None, after=(), context=cx, shaders=sh, config=uc, data=inputs,
+                bank=vertex+pixel, setup=index, draw=packet, **kwargs):
+        assets = dict(data)
+        prefix = []
+        for op, address, regs in [(0x9f, 0x80000, context), (0x63, 0x80100, shaders), (0x64, 0x80200, config)]:
+            assets[address] = raw(*(v for item in regs.items() for v in item))
+            prefix += [0xc0030000 | (op << 8), address, 0, 0x80000000, len(regs)]
+        prefix += bank + setup
+        run(want or f'blocked\t{start+len(prefix)}\tunproven_launch_writes',
+            prefix + draw + list(after), assets, **kwargs)
+
+    attempt('reduced\t1')
+    end = start + 15 + len(vertex + pixel + index + packet)
+    table = [0xc0036300, 0x80100, 0, 0x80000000, len(sh)]
+    attempt('reduced\t1', table)
+    attempt(f'blocked\t{end+len(table)}\tunproven_launch_writes', table + packet)
+    attempt(f'blocked\t{end+len(table)}\tunproven_setup_owner', table * 2)
+    for base, size in [(0x120000, 4096), (0x110000, 65536), (0x23000, 8), (0x80100, len(sh)*8)]:
+        attempt(f'blocked\t{end}\tunproven_setup_owner', [0xc0039f00, base, 0, 0x80000000, size//8])
+    attempt(after=[0xc0017600, 9, 0], shaders={k: v for k, v in sh.items() if k != 9})
+    attempt(shaders={**sh, 0xc9: 1})
+    attempt(shaders={**sh, 0xb: 0x21})
+    attempt(shaders={**sh, 0x48: 1})
+    attempt(shaders={8: 0x820, **sh})  # Nonadjacent LO and HI.
+    attempt(config={**uc, 0x24a: 0xffffffff})
+    attempt(config={**uc, 0x242: 17})
+    attempt(setup=index[:-1] + [0x441])
+    attempt(setup=index[2:])
+    attempt(draw=packet[:-1] + [0x20])
+    attempt(draw=[0xc0042700, 3, 0x83004, 0, 3, 0])
+    attempt(bank=vertex + pixel[:-4] + [0x87000] + pixel[-3:])  # Aliased metadata and uniform.
+    attempt(bank=vertex + pixel[:2] + [0x1200] + pixel[3:])
+    for reg, value in [(0x318, 0x1000), (0x390, 0x100), (0x31f, 0x1100), (0x31f, 0x1201),
+                       (0x321, 0), (0x325, 1), (0x3a8, 1), (0x3b0, 0), (0x31c, 0x8028),
+                       (0x200, 1), (0x201, 1), (0x202, 1), (0x2e5, 1), (0x2e6, 1), (0x8e, 0xff),
+                       (0x1c5, 0x44), (0x2d5, 0)]:
+        attempt(context={**cx, reg: value})
+    for address in inputs.keys() - {0x110000}:
+        attempt(data={**inputs, address: inputs[address][:-1]})
+    for address, replacement in [
+            (0x81000, vs[:68] + raw(0xe01c2000) + vs[72:]),  # Buffer store.
+            (0x82000, ps[:40] + raw(0xf0200f10) + ps[44:]),  # Image store.
+            (0x82000, raw(0xffffffff) + ps[4:]), (0x81100, inputs[0x81100][:-4] + raw(1)),
+            (0x82200, header(0x82200, 0x82000, 8)), (0x83004, raw(0, 3, 1)),
+            (0x86010, raw(0x84000, 40 << 16, 2, 0x5204)), (0x87000, bytes(16))]:
+        attempt(data={**inputs, address: replacement})
+    attempt(data={k: v for k, v in inputs.items() if k != 0x120000})
+    # Even an unselected registration cannot own either writable plane.
+    for base in (0x120000, 0x110000):
+        size = len(inputs[base])
+        attempt(data={**inputs, base: ps + bytes(size-len(ps)), 0x82200: header(0x82200, base, 8, size)})
+    attempt(data={**inputs, 0x82200: header(0x82200, 0x120100, 8)})
+    attempt(shared={0x120000: bytes(4096)})
+    attempt('blocked\t0\tconflicting_mixed_history', shared={0x88000: bytes([1])*256})
+    attempt('reduced\t1', shared={0x88000: bytes(256)})
+    # The second child can leave a different stage bound across retirement.
+    attempt(child=[0xc0017600, 0x48, 1])
+
+    # Rebind the same programs and texture, with a different index buffer,
+    # base vertex, stream, metadata and both uniforms. The selected vertex
+    # interval now begins one stride into a four-record stream.
+    more = {**inputs, 0x8a004: raw(2, 0, 1), 0x8b028: bytes(120), 0x8c000: bytes(64),
+            0x8d010: raw(0x8b000, 40 << 16, 4, 0x5204), 0x8e000: inputs[0x87000],
+            0x8f000: bytes(16), 0x80300: raw(0x24a, 1)}
+    context = [0xc0039f00, 0x80000, 0, 0x80000000, len(cx)]
+    config = [0xc0036400, 0x80200, 0, 0x80000000, len(uc)]
+    offset = [0xc0036400, 0x80300, 0, 0x80000000, 1]
+    vs_users = vertex[:2] + [0x8c000] + vertex[3:6] + [0x8d000, 0, 0x8e000, 0]
+    ps_users = pixel[:-4] + [0x8f000] + pixel[-3:]
+    setup = index[:3] + [0x8a000] + index[4:]
+    updates = [context, table, config, vs_users, ps_users, offset,
+               setup[:2], setup[2:5], setup[5:7], setup[7:]]
+    prefix = sum(updates, [])
+    before_pixel = context + table + config + vs_users
+    second_at = end + len(prefix)
+    after = second_at + len(packet)
+
+    def second(words=prefix, data=more, draw=packet, want=None, **kwargs):
+        attempt(want or f'blocked\t{end+len(words)}\tunproven_launch_writes',
+                words + draw, data=data, **kwargs)
+
+    for i in range(len(updates)+1):
+        second(sum(updates[:i], []), draw=[], want='reduced\t1')
+    second(want='reduced\t2')
+    second(prefix[len(context):], want='reduced\t2')  # Retain the checked CX state.
+    second(draw=packet[:-1], want=f'blocked\t{second_at}\ttruncated_packet')
+    second(draw=packet * 2, want=f'blocked\t{after}\tunproven_launch_writes')
+    restore = [context[0], 0x80600, 0, context[3], 1]
+    restored = {**more, 0x80600: raw(0xc, 0)}
+    second(data=restored, draw=packet + restore, want='reduced\t2')
+    second(data=restored, draw=packet + restore + [0xc0022000, 0x1100, 0, 0],
+           want=f'blocked\t{after+len(restore)}\tunsupported_operation')
+    for i in range(1, len(updates)):
+        second(sum(updates[:i] + updates[i+1:], []))  # No stale setup from draw one.
+    # The missing final user word has the right value on draw one. A write
+    # after draw two cannot complete this draw's descriptor either.
+    partial = [ps_users[0] - (1 << 16)] + ps_users[1:-1]
+    second(before_pixel + partial + offset + setup, draw=packet + [0xc0017600, 0x1b, ps_users[-1]])
+    second(context + config + vs_users + ps_users + offset + setup, draw=packet + table)
+    second(prefix[:-1] + [0x441])
+    second(draw=[packet[0], 3, 6, 3, 0], want=f'blocked\t{second_at}\tinvalid_index_extent')
+    second(draw=packet[:-1] + [0x20])
+    for address in more.keys() - inputs.keys() - {0x80300}:
+        second(data={**more, address: more[address][:-1]})
+    for address, value in [(0x8a004, raw(0, 3, 1)), (0x8e000, bytes(16)),
+                           (0x8d010, raw(0x8b000, 40 << 16, 3, 0x5204)),
+                           (0x80300, raw(0x24a, 0xffffffff))]:
+        second(data={**more, address: value})
+    second(want='blocked\t0\tconflicting_mixed_history', shared={0x8f000: bytes([1])*16})
+
+    # A new SH table must resolve both whole registrations and decode the
+    # selected code again, even when draw one used a valid pixel program.
+    alternate = {**more, 0x91000: ps, 0x91100: header(0x91100, 0x91000, 8)}
+    for regs, valid in [({**sh, 8: 0x910}, True), ({**sh, 8: 0x920}, False),
+                        ({**sh, 9: 1}, False), ({k: v for k, v in sh.items() if k != 9}, False)]:
+        new_sh = [table[0], 0x80400, 0, table[3], len(regs)]
+        changed = context + new_sh + sum(updates[2:], [])
+        assets = {**alternate, 0x80400: raw(*(v for item in regs.items() for v in item))}
+        second(changed, assets, want='reduced\t2' if valid else None)
+        if valid:
+            second(changed, {**assets, 0x91000: ps[:40] + raw(0xf0200f10) + ps[44:]})
+            second(changed, {**assets, 0x91100: assets[0x91100][:-4] + raw(1)})
+
+    # A replacement mask with its own allocation is still a different
+    # destination. Neither previous plane is an input or a setup table.
+    for reg, value in [(0x31f, 0x1300), (0x31f, 0x1100), (0x318, 0x1200), (0x321, 0x1000),
+                       (0x398, 1), (0x201, 1), (0x8e, 0xff), (0x325, 1)]:
+        second(prefix + [context[0], 0x80500, 0, context[3], 1],
+               {**more, 0x80500: raw(reg, value), 0x130000: bytes(4096)})
+    for base in (0x110000, 0x120000):
+        second(draw=packet + [context[0], base, 0, context[3], len(inputs[base])//8],
+               want=f'blocked\t{after}\tunproven_setup_owner')
+        second(data={**more, 0x8d010: raw(base-40, 40 << 16, 4, 0x5204)})
+        second(before_pixel + ps_users[:2] + [base >> 8] + ps_users[3:] + offset + setup)
+    for base in (0x87000, 0x89000, 0x8e000, 0x23000):
+        second(before_pixel + ps_users[:-4] + [base] + ps_users[-3:] + offset + setup)
+    for base in (0x87000, 0x88000, 0x89000, 0x81000, 0x81100):
+        second([context[0], base, 0, context[3], len(inputs[base])//8] + prefix,
+               want=f'blocked\t{end}\tunproven_setup_owner')
+
+
 def fixtures(probe, tmp):
     def shader(name, body):
         code = program(body)
@@ -565,11 +748,11 @@ def fixtures(probe, tmp):
             return body + raw(zlib.crc32(body))
 
         def check_history(target, want, first=prior, replace=None, ranges=bytes(16), stale=False, clocks=0,
-                          displays=(), following=None, alter=None):
+                          displays=(), following=None, following_clocks=2, alter=None):
             journal = 'PS5GPU 1\n'
             records = [(first, 1, 1, 1), (prior, 2, 1, 1), (target, 1, 3, clocks)]
             if following:
-                records.append((following, 1, 5, 2))
+                records.append((following, 1, 5, following_clocks))
             for i, (data, queue, serial, samples) in enumerate(records, 1):
                 path = history/str(i)
                 path.mkdir(exist_ok=True)
@@ -1015,6 +1198,99 @@ def fixtures(probe, tmp):
                following=successor(other, {**owners, 0x110000: bytes(8)}))
         history_after_flip('blocked\t0\tunsupported_operation', successor(draw + next_setup))
         history_after_flip(boundary)
+
+        # The previous flip still owns slot 3. The next wait can name slot
+        # 4 only with its own complete allocation and a third timestamp.
+        other_wait = [0xc0021018, 7, 4, 0]
+        after_wait = close[:3] + [0x23000] + close[4:]
+        next_memory = {**owners, 0x23000: bytes(8), 0x110000: bytes(16*16*4)}
+        next_at = len(next_setup)
+        stamp_at = next_at + len(other_wait)
+        barrier_at = stamp_at + len(after_wait)
+        scratch_at = 0x90000 + 4 * (barrier_at + 8 + 1)
+        sync = graphics_barrier(barrier_at, scratch_at + (-scratch_at % 8))
+        restored_at = barrier_at + len(sync)
+
+        def adjacent(want, bank=next_setup, request=other_wait, stamp=after_wait, after=(),
+                     assets=next_memory, registration=pair_display[0], samples=3, **kwargs):
+            data = successor(bank + request + stamp + list(after), assets)
+            finish(want, following=data, following_clocks=samples,
+                   displays=pair_display + (registration,), **kwargs)
+
+        adjacent('reduced\t0')
+        adjacent('reduced\t0', after=sync, child=unbound, value=0)
+        detached = subprocess.check_output([probe, '--no-metal', '--steps-submission'],
+                                           input=successor(next_setup + other_wait + after_wait + sync, next_memory))
+        assert detached.decode().strip() == boundary
+        for field, value in [(1, 8), (2, 3), (2, 2), (2, 5), (2, 0xffffffff)]:
+            bad = other_wait.copy()
+            bad[field] = value
+            adjacent(f'blocked\t{next_at}\tunproven_rendering_wait', request=bad)
+        adjacent(boundary, request=other_wait[:-1] + [1])
+        adjacent(boundary, bank=users + restore + leading + trailing)
+        adjacent(boundary, bank=leading + users + restore + trailing)
+        adjacent(boundary, stamp=[], samples=2)
+        adjacent(f'blocked\t{stamp_at}\tinvalid_wait_release', stamp=other_wait + after_wait)
+        adjacent(f'blocked\t{barrier_at}\tunsupported_operation', after=other_wait)
+        adjacent('blocked\t0\tstale_display_registration', registration='')
+        adjacent('blocked\t0\tstale_display_registration', registration=pair_display[0].replace('16 0\n', '17 0\n'))
+        adjacent('blocked\t0\tqueue_sequence_gap', replace=('suspend 1 4\n', ''))
+        adjacent('blocked\t0\tsuspend_before_retirement', replace=('retire 3\n', ''))
+        adjacent('blocked\t0\tunproven_queue_history', first=submission(draw).read_bytes())
+        adjacent('blocked\t0\ttarget_clock_mismatch', samples=2)
+        adjacent('blocked\t0\ttarget_clock_mismatch', samples=4)
+        for size in (0, 1023, 1025):
+            changed = next_memory.copy()
+            if size:
+                changed[0x110000] = bytes(size)
+            else:
+                del changed[0x110000]
+            adjacent(f'blocked\t{next_at}\tunproven_wait_surface', assets=changed)
+        stale = stamp[:3] + [0x110008] + stamp[4:]
+        adjacent('blocked\t0\tstale_call_history',
+                 first=submission(stale, resources=[(0x110008, bytes(8))]).read_bytes())
+        adjacent('blocked\t0\tstale_mixed_history', assets={**next_memory, 0x100004: bytes(4)})
+        adjacent('blocked\t0\tconflicting_mixed_history', assets={**next_memory, 0x14000: raw(2, 0)})
+        for address in (0x21000, 0x22000, 0x14000, 0x110008):
+            adjacent(f'blocked\t{stamp_at}\tunproven_setup_owner',
+                     stamp=after_wait[:3] + [address] + after_wait[4:])
+        adjacent(f'blocked\t{stamp_at}\tunproven_setup_release',
+                 stamp=after_wait[:3] + [0xb000] + after_wait[4:], assets={**next_memory, 0xb000: raw(1, 0)})
+        adjacent(f'blocked\t{stamp_at}\tunproven_setup_release', stamp=after_wait[:-1] + [1])
+        adjacent(f'blocked\t{restored_at-8}\ttruncated_packet', after=sync[:-1])
+        adjacent(f'blocked\t{barrier_at}\tunsupported_sync', after=sync[:-8])
+        adjacent(f'blocked\t{barrier_at}\tunsupported_sync', after=graphics_barrier(barrier_at, first[22]))
+        # After the barrier, a table cannot consume a timestamp or smuggle
+        # queue tags through the UC bank. A draw still has unknown writes.
+        table = [0xc0036400, 0x24000, 0, 0x80000000, 1]
+        adjacent('reduced\t0', after=sync + table, assets={**next_memory, 0x24000: raw(0x242, 9)})
+        adjacent(f'blocked\t{restored_at}\tunsupported_register', after=sync + table,
+                 assets={**next_memory, 0x24000: raw(0x342, 0)})
+        # Old label bytes are not evidence about the new table contents.
+        adjacent(f'blocked\t{restored_at}\tunproven_setup_owner', after=sync + [table[0], 0x23000] + table[2:],
+                 assets={**next_memory, 0x23000: raw(0x342, 0)})
+        for extra in (other_wait, request, [0xc0031500, 1, 1, 1, 0x41], enable):
+            adjacent(f'blocked\t{restored_at}\tunsupported_operation', after=sync + extra)
+        adjacent(f'blocked\t{restored_at}\tunproven_launch_writes', after=sync + draw)
+        index_setup = [0xc0002f00, 1, 0xc0012600, 0x9000, 0, 0xc0001300, 3,
+                       0xc0017a00, 0x20000243, 0x400]
+        offset_draw = [0xc0033500, 3, 0, 3, 0]
+        draw_at = restored_at + len(index_setup)
+        adjacent(f'blocked\t{draw_at}\tunproven_launch_writes', after=sync + index_setup + offset_draw * 2)
+        adjacent(f'blocked\t{draw_at}\tinvalid_index_extent',
+                 after=sync + index_setup + [offset_draw[0], 3, 1, 3, 0])
+        # NUM_INSTANCES survives a CX pop and retirement. An empty reducer
+        # would instead see a legal three-vertex draw, as in the case above.
+        many = push_cx + [0xc0002f00, 1 << 24] + pop_cx
+        adjacent(f'blocked\t{restored_at}\tunsupported_draw', after=sync + draw, child=many)
+
+        def tiled_draw(want, words, resources, shared=None, **kwargs):
+            tiled = 'display_range 7 16 16 3 2 1048576 1114112 0 0 0\n'
+            data = successor(next_setup + other_wait + after_wait + sync + words, {**next_memory, **resources})
+            finish(want, following=data, following_clocks=3, displays=(tiled,)*4,
+                   change=lambda p, m: m.update({0x100000: bytes(65536), **(shared or {})}), **kwargs)
+
+        indexed_history(tiled_draw, restored_at)
 
         volume(tail, 'blocked\t0\tcapture_target_mismatch', stale=True)
         rejected = f'blocked\t{12+at}\tunsupported_dispatch'
