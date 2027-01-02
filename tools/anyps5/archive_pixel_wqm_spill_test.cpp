@@ -6,62 +6,69 @@
 using namespace archive_graphics;
 using namespace ShaderRecompiler;
 
-// Execute the generated control's mask and lane effects as a wave, then
-// independently project each fragment through the three emitted exits.
-// Vary the two comparison ballots independently of the input coverage.
-static void check_counted_waves(const RdnaProgram& program, unsigned word, auto check, auto reference) {
-    auto at = [&](unsigned word) -> const RdnaInstruction& {
+static auto counted_words(const RdnaProgram& program, auto check) {
+    return [&program,check](unsigned word) -> const RdnaInstruction& {
         const auto* i = FindInstructionAtProgramCounter(program,4*word);
         check(i != nullptr);
         return *i;
     };
+}
+
+// Only v0 is supplied on entry. Return intermediate results too, so a
+// later subtraction cannot conceal the sign of a zero or a NaN operand.
+static auto retained_values(const RdnaProgram& program, float input, float scratch, auto check) {
+    const auto at = counted_words(program,check);
+    const auto join = at(84).branchTarget/4;
+    std::array<std::optional<float>,8> v;
+    v[0] = input;
+    auto read = [&](const RdnaOperand& src) {
+        float x;
+        switch (src.kind) {
+        case RdnaOperandKind::VectorRegister: x = v.at(src.reg).value(); break;
+        case RdnaOperandKind::ScalarRegister:
+            check(src.reg == at(97).destination.reg);
+            x = scratch;
+            break;
+        case RdnaOperandKind::VccHi: x = std::bit_cast<float>(at(88).source0.value); break;
+        case RdnaOperandKind::LiteralConstant: x = std::bit_cast<float>(src.value); break;
+        case RdnaOperandKind::IntegerInlineConstant: check(!src.value); x = 0; break;
+        default: throw std::runtime_error("unexpected retained operand");
+        }
+        if (src.absolute) x = std::abs(x);
+        return src.negate ? -x : x;
+    };
+    for (unsigned pc = 99; pc < join;) {
+        const auto& op = at(pc);
+        const float x = read(op.source0), y = read(op.source1);
+        auto& dst = v.at(op.destination.reg);
+        switch (op.op) {
+        case RdnaOpcode::VAddF32: dst = x+y; break;
+        case RdnaOpcode::VSubF32: dst = x-y; break;
+        case RdnaOpcode::VMaxF32: dst = std::fmax(x,y); break;
+        case RdnaOpcode::VMulF32: dst = x*y; break;
+        case RdnaOpcode::VMadmkF32: {
+            check(op.opcodeId == 0x20);
+            volatile float product = x*y; // round before adding, even with host contraction
+            dst = product + read(op.source2);
+            break;
+        }
+        default: throw std::runtime_error("unexpected retained arithmetic");
+        }
+        pc += op.wordCount;
+    }
+    return v;
+}
+
+// Execute the generated control's mask and lane effects as a wave, then
+// independently project each fragment through the three emitted exits.
+// Vary the two comparison ballots independently of the input coverage.
+static void check_counted_waves(const RdnaProgram& program, unsigned word, auto check, auto reference) {
+    const auto at = counted_words(program,check);
     const auto bound = at(32).source1.value;
     const auto lane = at(75).source1.value;
     check(lane < 64 && at(29).source1.value == lane && at(68).source1.value == lane);
     const auto join = at(84).branchTarget/4;
     check(at(97).destination.reg == at(join-1).source0.reg);
-    // Execute the generated arithmetic on a retained lane. Only v0 is
-    // supplied on entry. Reading a temporary too early must fail.
-    auto execute = [&](float input, float scratch) {
-        std::array<std::optional<float>,8> v;
-        v[0] = input;
-        auto read = [&](const RdnaOperand& src) {
-            float x;
-            switch (src.kind) {
-            case RdnaOperandKind::VectorRegister: x = v.at(src.reg).value(); break;
-            case RdnaOperandKind::ScalarRegister:
-                check(src.reg == at(97).destination.reg);
-                x = scratch;
-                break;
-            case RdnaOperandKind::VccHi: x = std::bit_cast<float>(at(88).source0.value); break;
-            case RdnaOperandKind::LiteralConstant: x = std::bit_cast<float>(src.value); break;
-            case RdnaOperandKind::IntegerInlineConstant: check(!src.value); x = 0; break;
-            default: throw std::runtime_error("unexpected retained operand");
-            }
-            if (src.absolute) x = std::abs(x);
-            return src.negate ? -x : x;
-        };
-        for (unsigned pc = 99; pc < join;) {
-            const auto& op = at(pc);
-            const float x = read(op.source0), y = read(op.source1);
-            auto& dst = v.at(op.destination.reg);
-            switch (op.op) {
-            case RdnaOpcode::VAddF32: dst = x+y; break;
-            case RdnaOpcode::VSubF32: dst = x-y; break;
-            case RdnaOpcode::VMaxF32: dst = std::max(x,y); break;
-            case RdnaOpcode::VMulF32: dst = x*y; break;
-            case RdnaOpcode::VMadmkF32: {
-                check(op.opcodeId == 0x20);
-                volatile float product = x*y; // round before adding, even with host contraction
-                dst = product + read(op.source2);
-                break;
-            }
-            default: throw std::runtime_error("unexpected retained arithmetic");
-            }
-            pc += op.wordCount;
-        }
-        return v[0].value();
-    };
     constexpr float payload[]{7.0f,-8.0f,0.5f,0.0f};
     constexpr uint64_t all = ~uint64_t{};
     constexpr uint64_t masks[]{0,1,2,1ull<<63,0x5555555555555555ull,0xfedcba9876543210ull,all};
@@ -135,7 +142,8 @@ static void check_counted_waves(const RdnaProgram& program, unsigned word, auto 
             // inputs independent of the bypass and of both ballots.
             const float before = float(r + increments);
             const float input = (int((r+increments)%17)-8) / 8.0f;
-            const float after = (exec & bit) ? execute(input,scratch.value()) : before;
+            const float after = (exec & bit) ?
+                retained_values(program,input,scratch.value(),check)[0].value() : before;
             check(after == (kept ? reference(input,payload[word]) : before));
             last = std::max(last,increments);
         }
@@ -1612,6 +1620,114 @@ int main() {
     for (unsigned use : {113u,118u}) {
         auto leak = versions;
         leak.insert(leak.begin()+use,0x7e000305); // v5 after either restore
+        check(translate(leak,64,{.stop=use}).empty());
+    }
+
+    // Both inputs have older loop values. Neither the maximum nor the
+    // difference exists on the bypass. Consume both before reconvergence.
+    const auto maximum = retained(cycle,2,{
+        0x060200ff,half,       // 99: v1 = 0.5 + v0
+        0x060000ff,0xbf000000, // 101: v0 = -0.5 + v0
+        0x200a0101,            // 103: v5 = max(v1,v0)
+        0x080c0105,            // 104: v6 = v5 - v0
+        0x08000306});          // 105: v0 = v6 - v1
+    const auto peak = "r412 = as_type<uint>(fmax(as_type<float>(r396), as_type<float>(r404)))";
+    const auto difference = "r416 = as_type<uint>(as_type<float>(r412) - as_type<float>(r404))";
+    for (bool reverse : {false,true}) {
+        auto code = maximum;
+        if (reverse) std::swap(code[100],code[102]);
+        const auto source = translate(code,64);
+        check(source.contains(peak) && source.contains(difference));
+        check(source.contains("r420 = as_type<uint>(as_type<float>(r416) - as_type<float>(r396))"));
+        check(source.contains("join428_0 = spill112Kept ? r424 : spill112v0;") &&
+              source.contains("join428_1 = spill112Kept ? r396 : spill112v1;") &&
+              !source.contains("join428_5") && !source.contains("join428_6"));
+        check_counted_waves(RdnaInstructionDecoder{}.Decode(code),2,check,[](float input, float scalar) {
+            // With these exact operands, max(x,y) - y - x = -min(x,y).
+            return scalar + (input-0.5f);
+        });
+    }
+    // Adding -0 preserves each zero sign. Check the two intermediate
+    // results directly, including a subtraction halfway between floats.
+    constexpr uint32_t neg_zero = 0x80000000, nan = 0x7fc01234, inf = 0x7f800000;
+    struct Pair { uint32_t x, y, maximum, difference; };
+    for (auto [x,y,m,s] : {Pair{0,neg_zero,0,0}, Pair{neg_zero,0,0,0},
+                           Pair{neg_zero,neg_zero,neg_zero,0}, Pair{nan,two,two,0},
+                           Pair{half,nan,half,nan}, Pair{nan,nan+1,nan,nan},
+                           Pair{inf,half,inf,inf}, Pair{half,inf,inf,nan},
+                           Pair{0x3f800000,0xb3800000,0x3f800000,0x3f800000}}) {
+        auto code = maximum;
+        code[100] = x;
+        code[102] = y;
+        const auto source = translate(code,64);
+        check(source.contains(peak) && source.contains(difference));
+        const auto values = retained_values(RdnaInstructionDecoder{}.Decode(code),-0.0f,0.5f,check);
+        for (auto [r,expected] : {std::pair{5u,m},std::pair{6u,s}}) {
+            const float value = values[r].value();
+            check(expected == nan ? std::isnan(value) : std::bit_cast<uint32_t>(value) == expected);
+        }
+    }
+    for (unsigned dst : {0u,1u}) {
+        auto alias = maximum;
+        alias[103] = 0x20000101u | (dst<<17);
+        alias[104] = 0x080c0100u | dst;
+        const auto source = translate(alias,64);
+        check(source.contains(peak) && source.contains(dst ? difference :
+              "r416 = as_type<uint>(as_type<float>(r412) - as_type<float>(r412))"));
+        if (dst) check(source.contains("join428_1 = spill112Kept ? r412 : spill112v1;"));
+    }
+    auto same = maximum;
+    same[103] = 0x200a0100;
+    check(translate(same,64).contains("r412 = as_type<uint>(fmax(as_type<float>(r404), as_type<float>(r404)))"));
+    auto reject_max = [&](unsigned word, uint32_t value, unsigned stop,
+                          std::source_location at = std::source_location::current()) {
+        auto bad = maximum;
+        bad.at(word) = value;
+        check(translate(bad,64,{.stop=stop}).empty(),at);
+    };
+    reject_max(99,0x060000ff,103);  // only the loop version of v1 survives
+    reject_max(103,0x200a0080,103); // inline zero
+    reject_max(103,0x200a0004,103); // scratch SGPR
+    reject_max(103,0x1e0a0101,103); // minimum
+    reject_max(104,0x0a0c0105,104); // reverse subtraction
+    for (unsigned writer : {99u,101u}) {
+        // A valid new source can still overlap a scalar spill outside
+        // the mask VGPR. Check each side independently.
+        auto overlap = maximum;
+        overlap[writer] = 0x060e00ff;
+        overlap[103] = writer == 99 ? 0x200a0107 : 0x200a0f01;
+        check(translate(overlap,64).contains(peak));
+        overlap.insert(overlap.begin()+25,{0xd7610007,0x10c80});
+        check(translate(overlap,64,{.stop=105}).empty());
+    }
+    for (unsigned n : {103u,104u}) {
+        const unsigned dst = n == 103 ? 5 : 6;
+        // Missing self-alias, stale loop value, mask spill or absent VGPR.
+        for (unsigned r : {dst,7u,8u,9u}) {
+            reject_max(n,(maximum[n] & ~255u) | r,n);
+            reject_max(n,maximum[n] | (r<<9),n);
+        }
+        reject_max(n,(maximum[n] & ~(255u<<17)) | (8u<<17),n);
+        auto conflict = maximum;
+        conflict.insert(conflict.begin()+25,{0xd7610000u | dst,0x10c80});
+        check(translate(conflict,64,{.stop=n+2}).empty());
+        for (auto [ext,flags] : {std::pair{249u,0x06060600u}, {249u,0x06061400u},
+                                 {249u,0x06062600u}, {250u,0xff080000u}}) {
+            auto bad = maximum;
+            bad[n] = (bad[n] & ~511u) | ext;
+            bad[n+1] = flags | (maximum[n] & 255u);
+            check(translate(bad,64,{.stop=n}).empty());
+        }
+    }
+    reject_max(84,maximum[84]-1,84); // skip to a consumer
+    reject_max(104,0xbefe040a,104);  // restore between MAX and SUB
+    reject_max(105,0xbefe0404,105);  // restore before the last use
+    reject_max(110,0x14308,109);     // crossed high words
+    reject_max(111,0xbefe0404,111);
+    reject_max(116,0xbefe0402,116);
+    for (unsigned use : {112u,117u}) for (unsigned r : {5u,6u}) {
+        auto leak = maximum;
+        leak.insert(leak.begin()+use,0x7e000300u | r);
         check(translate(leak,64,{.stop=use}).empty());
     }
 

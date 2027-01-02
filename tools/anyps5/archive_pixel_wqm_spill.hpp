@@ -603,6 +603,16 @@ struct PixelWqmSpill {
                     i.rawWords[1] == i.source0.value);
             return;
         }
+        // The two-vector MAX and SUB read both current lane values and
+        // replace a full DWORD. Leave fmax and ordered x-y to the ALU.
+        if (i.op == O::VMaxF32 || i.op == O::VSubF32) {
+            const unsigned x = i.source0.reg, y = i.source1.reg;
+            const auto op = i.op == O::VMaxF32 ? 0x20000100u : 0x08000100u;
+            require(vector_math(i) && i.source0.kind == K::VectorRegister &&
+                    local(x) && local(y) &&
+                    i.rawWords[0] == (op | (dst<<17) | (y<<9) | x));
+            return;
+        }
         // MADMK reads factor * literal + addend, never the old destination.
         // Either source may have a bypass value. Require a newer definition
         // for each under this EXEC, leaving both entry versions for join().
