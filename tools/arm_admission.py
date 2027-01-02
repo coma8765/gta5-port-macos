@@ -1,9 +1,10 @@
-"""Per-user admission for static preparation. No game or cache identifiers."""
+"""Per-user admission for static preparation. Only aggregate costs and a private equality digest."""
 from contextlib import contextmanager
 from contextvars import ContextVar
 import fcntl
 import os
 from pathlib import Path
+import resource
 import time
 from typing import NamedTuple
 
@@ -60,25 +61,37 @@ class Ticket(NamedTuple):
     cost: int
     cpus: int
     budget: int
+    match: bytes = b''
 
-    def fits(self, peers):
+    def fits(self, earlier):
         # Count every earlier request, including waiters. Later arrivals
         # cannot repeatedly take the capacity needed by a queued job.
-        prefix = [peer for peer in peers if peer.number < self.number]
-        if not prefix:
+        if not earlier:
             return True
-        prefix.append(self)
+        prefix = [*earlier, self]
         return (sum(row.jobs for row in prefix) <= min(row.cpus for row in prefix)
                 and sum(row.cost for row in prefix) <= min(row.budget for row in prefix))
 
 
+def generation_peak():
+    # Darwin reports bytes. Include the largest completed helper child.
+    if os.uname().sysname != 'Darwin':
+        return 0
+    owner = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    children = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    return owner + children if owner > 0 and children >= 0 else 0
+
+
 class Reservation:
-    def __init__(self, directory, private, result):
+    def __init__(self, directory, private, result, match=None, capacity=None):
         self.directory = directory
         self.stream = None
         self.private = private
         self.result = result
         self.path = None
+        self.number = None
+        self.match = match
+        self.capacity = capacity
 
     def live(self):
         # Only queue mutations take the gate. Probe other open descriptions
@@ -91,43 +104,65 @@ class Reservation:
                 if try_lock(peer):
                     path.unlink()
                 else:
-                    peers.append(Ticket(*map(int, path.stem.split('-'))))
+                    match = peer.read(32)  # SHA-256 of the pre-display key
+                    peers.append(Ticket(*map(int, path.stem.split('-')), match=match))
         return sorted(peers)
 
     def enter(self, jobs=1, cost=0, cpus=1, budget=0):
-        # Generation has no calibrated bound. Its zero budget is exclusive.
-        # Rejoin at the tail for compilation so a waiting generator can
-        # produce its own measured demand before small queues run together.
+        # The generation ticket stays exclusive until its owner can publish
+        # a measured compiler reservation in place. Never yield FIFO position.
         start = time.monotonic()
         deadline = start + WAIT_SECONDS
-        ticket = None
+        generation = self.number is None
+        snapshot = None
         while True:
+            probe = False
             with lock_file(self.directory / 'gate', self.private, create=True) as gate:
                 acquire(gate, deadline)
                 peers = self.live()
-                if ticket is None:
-                    number = peers[-1].number + 1 if peers else 1
-                    ticket = Ticket(number, jobs, cost, cpus, budget)
-                    path = self.directory / ('-'.join(map(str, ticket)) + '.job')
-                    if self.path is None:
-                        self.stream = lock_file(path, self.private, create=True)
-                        if not try_lock(self.stream):
-                            raise RuntimeError('busy new reservation')
-                    else:
-                        self.path.rename(path)
-                    self.path = path
-                if ticket.fits(peers):
+                if self.number is None:
+                    self.number = peers[-1].number + 1 if peers else 1
+                    self.path = self.directory / f'{self.number}-1-0-1-0.job'
+                    self.stream = lock_file(self.path, self.private, create=True)
+                    if not try_lock(self.stream):
+                        raise RuntimeError('busy new reservation')
+                earlier = [row for row in peers if row.number < self.number]
+                if cost:
+                    ticket = Ticket(self.number, jobs, cost, cpus, budget)
+                    if ticket.fits(earlier):
+                        if self.match:
+                            self.stream.write(self.match)
+                        self.path = self.path.rename(self.directory / (
+                            f'{self.number}-{jobs}-{cost}-{cpus}-{budget}.job'))
+                        break
+                elif not earlier:
                     break
-            pause(deadline)
+                elif (generation and self.match and len(earlier) == 1
+                      and earlier[0].cost and earlier[0].match == self.match):
+                    # Use the matching compiler's measured inputs and peak.
+                    # Keep our own ticket exclusive to later jobs
+                    # until we check our actual headers and fresh capacity.
+                    if snapshot is not None:
+                        estimate = Ticket(self.number, earlier[0].jobs, earlier[0].cost,
+                                          os.cpu_count() or 1, snapshot)
+                        if snapshot and estimate.fits(earlier):
+                            break
+                    else:
+                        # Probe outside the gate, then recheck ownership.
+                        probe = True
+            if probe:
+                snapshot = self.capacity() // 2
+            else:
+                pause(deadline)
         self.result['admission_ms'] += (time.monotonic() - start) * 1000
 
 
 @contextmanager
-def reserve(private, result):
+def reserve(private, result, *, match=None, capacity=None):
     directory = root()
     directory.mkdir(mode=0o700, exist_ok=True)
     private(directory)
-    job = Reservation(directory, private, result)
+    job = Reservation(directory, private, result, match, capacity)
     token = current.set(job)
     try:
         job.enter()

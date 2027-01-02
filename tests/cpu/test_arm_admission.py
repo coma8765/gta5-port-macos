@@ -2,6 +2,7 @@
 import multiprocessing
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
@@ -13,11 +14,13 @@ import arm_admission as admission
 import arm_prebuild as prebuild
 
 
-def helper(pipe, root, build, payload, capacity):
+def helper(pipe, root, build, payload, capacity, label):
     os.umask(0o077)
     os.environ.pop('PS5_COLD_LEASE', None)
     admission.root = lambda: root / 'locks'
-    prebuild.available_memory = lambda: capacity
+    snapshots = iter(capacity) if isinstance(capacity, tuple) else None
+    prebuild.available_memory = lambda: next(snapshots) if snapshots else capacity
+    admission.generation_peak = lambda: 64 << 20
     os.cpu_count = lambda: 12
     prebuild.recipe = lambda build: ()
     prebuild.fingerprint = lambda *args, **kwargs: 'fixed'
@@ -28,10 +31,20 @@ def helper(pipe, root, build, payload, capacity):
         pipe.send(event)
         if not pipe.poll(10):
             raise TimeoutError(event)
-        if pipe.recv() == 'fail':
+        reply = pipe.recv()
+        if reply == 'fail':
             raise prebuild.Failure('cancelled')
+        return reply
 
-    admission.pause = lambda deadline: barrier('waiting')
+    # Exercise the real deadline logic without sleeping.
+    clock = [0]
+
+    def advance(_):
+        reply = barrier('waiting')
+        clock[0] += reply if isinstance(reply, int) else 1
+
+    admission.time = SimpleNamespace(monotonic=lambda: clock[0], sleep=advance)
+    prebuild.time = SimpleNamespace(monotonic=admission.time.monotonic, monotonic_ns=lambda: clock[0] * 10**9)
 
     def run(command, cwd, reason):
         if reason == 'static_signature_failed':
@@ -78,8 +91,14 @@ def helper(pipe, root, build, payload, capacity):
     prebuild.compile_worker = compile_worker
     result = {}
     try:
-        prebuild.prepare(root / build, payload, result)
+        prebuild.prepare(root / build, payload, result, display_label=label)
+        if result['cache_hit']:
+            assert result['key_wait_ms'] == 1000 and result['admission_ms'] == 0
+        else:
+            assert result['key_wait_ms'] == 0 and result['admission_ms'] == clock[0] * 1000
         pipe.send('hit' if result['cache_hit'] else 'published')
+    except admission.AdmissionTimeout:
+        pipe.send('timeout')
     except prebuild.Failure as exc:
         pipe.send(str(exc))
 
@@ -95,10 +114,10 @@ class Admission(unittest.TestCase):
         location.start()
         self.addCleanup(location.stop)
 
-    def start(self, build='a', payload=b'x', capacity=16 << 30):
+    def start(self, build='a', payload=b'x', capacity=16 << 30, label=None):
         ctx = multiprocessing.get_context('spawn')
         pipe, child = ctx.Pipe()
-        process = ctx.Process(target=helper, args=(child, self.root, build, payload, capacity))
+        process = ctx.Process(target=helper, args=(child, self.root, build, payload, capacity, label))
         process.start()
         child.close()
 
@@ -136,19 +155,63 @@ class Admission(unittest.TestCase):
         self.expect(same, 'hit')
         self.finish(other)
 
-    def test_distinct_keys_and_roots_share_small_compiles(self):
-        for build, payload in [('a', b'y'), ('b', b'z')]:
-            with self.subTest(build=build):
-                first = self.start('a', payload)
-                self.expect(first, 'generate')
-                second = self.start(build, b'w' if build == 'a' else payload)
-                self.expect(second, 'waiting')
-                self.expect(first, 'waiting', 'go')
-                self.expect(second, 'generate', 'go')
-                self.expect(second, 'compile', 'go')
-                self.expect(first, 'compile', 'go')
-                for pipe in (first, second):
-                    self.expect(pipe, 'published', 'go')
+    def test_matching_inputs_across_roots_share_small_compiles(self):
+        first = self.start()
+        self.expect(first, 'generate')
+        second = self.start('b')
+        self.expect(second, 'waiting')
+        self.expect(first, 'compile', 'go')
+        self.expect(second, 'generate', 'go')
+        self.expect(second, 'compile', 'go')
+        for pipe in (first, second):
+            self.expect(pipe, 'published', 'go')
+
+    def test_display_keys_can_share_measured_inputs(self):
+        first = self.start(label='Scanout')
+        self.expect(first, 'generate')
+        self.expect(first, 'compile', 'go')
+        second = self.start(label='Present')
+        self.expect(second, 'generate')
+        self.expect(second, 'compile', 'go')
+        for pipe in (first, second):
+            self.expect(pipe, 'published', 'go')
+
+    def test_later_exclusive_generation_cannot_overtake(self):
+        first = self.start()
+        self.expect(first, 'generate')
+        later = self.start('a', b'full')
+        self.expect(later, 'waiting')
+        self.expect(first, 'compile', 'go')
+        self.expect(later, 'waiting', 'go')
+        self.expect(first, 'published', 'go')
+        self.expect(later, 'generate', 'go')
+        self.expect(later, 'eight', 'go')
+        self.expect(later, 'stopped', 'go')
+
+    def test_only_the_later_waiter_can_expire(self):
+        first = self.start()
+        self.expect(first, 'generate')
+        later = self.start('b', b'full')
+        self.expect(later, 'waiting')
+        self.expect(first, 'compile', 'go')
+        self.expect(later, 'waiting', 3599)
+        self.expect(later, 'timeout', 2)
+        self.expect(first, 'published', 'go')
+        retry = self.start('b', b'full')
+        self.expect(retry, 'generate')
+        self.expect(retry, 'eight', 'go')
+        self.expect(retry, 'stopped', 'go')
+
+    def test_capacity_loss_after_shared_generation(self):
+        first = self.start()
+        self.expect(first, 'generate')
+        self.expect(first, 'compile', 'go')
+        second = self.start('b', capacity=(16 << 30, 0))
+        self.expect(second, 'generate')
+        self.expect(second, 'waiting', 'go')
+        self.expect(first, 'published', 'go')
+        self.expect(second, 'compile', 'go')
+        self.expect(second, 'published', 'go')
 
     def test_unknown_and_oversized_stay_exclusive(self):
         for capacity in (0, 1 << 30):
@@ -179,17 +242,16 @@ class Admission(unittest.TestCase):
         self.finish(later)
 
     def test_smaller_snapshot_limits_combined_reservations(self):
-        first = self.start(capacity=1536 << 20)
+        # Two compiler estimates fit 1088 MiB until we charge both 64 MiB peaks.
+        first = self.start(capacity=2176 << 20)
         self.expect(first, 'generate')
         second = self.start('b')
         self.expect(second, 'waiting')
-        self.expect(first, 'waiting', 'go')
-        self.expect(second, 'generate', 'go')
-        self.expect(second, 'waiting', 'go')
         self.expect(first, 'compile', 'go')
+        self.expect(second, 'waiting', 'go')
         self.expect(first, 'published', 'go')
-        self.expect(second, 'compile', 'go')
-        self.expect(second, 'published', 'go')
+        self.expect(second, 'generate', 'go')
+        self.finish(second)
 
     def test_cancelled_waiter_and_failed_owner(self):
         first = self.start()
@@ -226,13 +288,11 @@ class Admission(unittest.TestCase):
         self.assertTrue(admission.Ticket(2, 1, 1, 12, 100).fits([first]))
         self.assertFalse(admission.Ticket(2, 2, 1, 12, 100).fits([first]))
 
-    def test_unsafe_directory_and_timeout(self):
+    def test_unsafe_directory(self):
         admission.root().symlink_to(self.root / 'c')
         with self.assertRaises(prebuild.Failure):
             with admission.reserve(prebuild.private, dict(admission_ms=0)):
                 self.fail('unsafe directory')
-        with self.assertRaises(TimeoutError):
-            admission.pause(0)
 
 
 if __name__ == '__main__':

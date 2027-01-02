@@ -571,10 +571,14 @@ def compile_headers(headers, compile_unit, result):
     job = arm_admission.current.get()
     if job:
         # Bound every possible refill, including shared and library headers.
-        # Keep the exclusive generation ticket for a full or unknown budget.
-        cost = sum(map(compiler_cost, sizes))
-        if len(sizes) < cpus and cost < available // 2:
+        # Include the generator high-water mark even if some pages were
+        # released. Unknown measurements keep the ticket exclusive.
+        peak = arm_admission.generation_peak()
+        cost = peak + sum(map(compiler_cost, sizes))
+        if peak and len(sizes) < cpus and cost < available // 2:
             job.enter(len(sizes), cost, cpus, available // 2)
+        else:
+            job.enter()
     groups, active = [], {}
     # Only promote a unit if its text alone exceeds one CPU's share of
     # the queue. Sorting every unit by size clusters large allocations.
@@ -733,6 +737,9 @@ def prepare(build, source, result, *, audit=None, display_label=None):
         if libraries:
             inputs.append([image.identity() for image in libraries])
         key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+        # Match the full build and extracted input identity before any
+        # display-only key suffix. Never expose the cache key in a filename.
+        match = None if audit else hashlib.sha256(key.encode()).digest()
         renderer = None
         if display_label:
             renderer = b'PS5R0001' + bytes.fromhex(key) + display_label.encode('ascii')
@@ -740,7 +747,9 @@ def prepare(build, source, result, *, audit=None, display_label=None):
         result['identity_ms'] = elapsed(start)
         slot = directory / key
         with arm_admission.lock_file(directory / (key + '.lock'), private, create=True) as lock:
+            start = time.monotonic_ns()
             arm_admission.acquire(lock, time.monotonic() + arm_admission.WAIT_SECONDS)
+            result['key_wait_ms'] = elapsed(start)
             result['admission_ms'] = 0
             start = time.monotonic_ns()
             result['cache_hit'] = valid(slot, key)
@@ -748,7 +757,7 @@ def prepare(build, source, result, *, audit=None, display_label=None):
             if audit and result['cache_hit'] != (audit.phase == 'warm'):
                 raise Failure('unexpected_cache_state')
             if not result['cache_hit']:
-                with arm_admission.reserve(private, result):
+                with arm_admission.reserve(private, result, match=match, capacity=available_memory):
                     worker = compile_worker(build, args, rx, base, entry, stage, result,
                                             seeds=seeds, frames=frames, libraries=libraries,
                                             audit=audit, renderer=renderer)
